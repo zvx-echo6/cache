@@ -22,6 +22,8 @@ pub mod entries;
 pub mod identity;
 pub mod index;
 pub mod transport;
+#[cfg(test)]
+mod runtime_tests;
 mod ip_policy;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
@@ -4228,6 +4230,8 @@ impl SyncEngine {
         };
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
         let net: Arc<dyn Transport> = iroh_net.clone();
+        #[cfg(test)]
+        let net = runtime_tests::inject(net);
         steps.step("endpoint bound");
 
         let (w2, l2) = (wanted.clone(), lent.clone());
@@ -4446,7 +4450,12 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
-            "bluetooth_start" => Ok(json!({"ok": true, "handle": inner.net.bluetooth_start()?})),
+            "bluetooth_start" => {
+                // FFI callers have no Tokio context. CoreBluetooth prepares asynchronously, and that task must belong to
+                // this engine's long-lived runtime rather than an absent or unrelated caller runtime.
+                let _context = self.rt.enter();
+                Ok(json!({"ok": true, "handle": inner.net.bluetooth_start()?}))
+            }
             "bluetooth_stop" => {
                 inner.net.bluetooth_stop();
                 Ok(json!({"ok": true}))
