@@ -339,7 +339,8 @@ pub trait Handler: Send + Sync + 'static {
     }
     fn notify(&self, from: PublicKey, body: Vec<u8>);
     /// A linked device is reachable again: its announce was heard after a stretch with none (more than [`REACHABLE_GAP`]), after a
-    /// link to it closed or a request to it failed, or for the first time. Called from the node's event task: do not block.
+    /// link to it closed or a request to it failed, or an authenticated request succeeds after an earlier failure. Called
+    /// from the node's event task: do not block.
     fn reachable(&self, _peer: PublicKey) {}
     /// A link to or from a linked device closed: why (`reason`), how long it had been open, and the round trip time measured
     /// when it opened (when known). Called from the node's event task: do not block. Prns's event carries nothing more.
@@ -398,9 +399,9 @@ struct State {
     link_to: HashMap<[u8; 32], LinkId>,
     /// When each linked device's announce was last heard.
     last_announce: HashMap<[u8; 32], std::time::Instant>,
-    /// Linked devices a link to which closed, or a request to which failed, since their announce was last heard: the next
-    /// announce says they are reachable again ([`Handler::reachable`]).
-    down: HashSet<[u8; 32]>,
+    /// Each failure has a distinct version. An authenticated request may recover the version observed before it started,
+    /// never a newer failure. Recovery is delivered once, by its success event or the next announce.
+    down: HashMap<[u8; 32], Arc<()>>,
     /// Link -> when it was seen first and the round trip time it opened with (for the line that says why it closed).
     link_info: HashMap<LinkId, (std::time::Instant, Option<u64>)>,
     /// The entry points known to the node (on or off), by id.
@@ -417,7 +418,17 @@ struct State {
     handler: Option<Arc<dyn Handler>>,
 }
 
+/// A retained Arc makes failure versions immune to reuse while an older request is still in flight.
+fn clear_observed_down(down: &mut HashMap<[u8; 32], Arc<()>>, peer: &[u8; 32], observed: Option<&Arc<()>>) -> bool {
+    let Some(observed) = observed else { return false };
+    if down.get(peer).is_some_and(|current| Arc::ptr_eq(current, observed)) {
+        down.remove(peer);
+        true
+    } else { false }
+}
+
 enum Ev {
+    RecoveredRequest { peer: PublicKey, observed: Arc<()> },
     Announce {
         destination: DestinationHash,
         via: Via,
@@ -473,6 +484,7 @@ pub struct RnsNode {
     #[cfg(feature = "rnode")]
     rnode_ifaces: Arc<Mutex<Vec<personal_rns::interfaces::InterfaceId>>>,
     state: Arc<Mutex<State>>,
+    recovery_tx: mpsc::UnboundedSender<Ev>,
     /// Random per node: keys the fingerprint of an entry point's settings, so a changed passphrase is noticed without keeping it.
     entry_salt: [u8; 32],
     speeds: Arc<Speeds>,
@@ -537,6 +549,7 @@ impl RnsNode {
         }
         let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
         let observer_tx = tx.clone();
+        let recovery_tx = tx.clone();
         let clients: Vec<String> = cfg
             .interfaces
             .iter()
@@ -836,6 +849,14 @@ impl RnsNode {
             tasks.push(tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
                     match ev {
+                        Ev::RecoveredRequest { peer, observed } => {
+                            let recovered = {
+                                let mut s = state.lock().unwrap();
+                                s.peers.contains(peer.as_bytes()) && clear_observed_down(&mut s.down, peer.as_bytes(), Some(&observed))
+                            };
+                            // Keep recovery callbacks on this event task and outside the state lock, as for announces.
+                            if recovered { handler.reachable(peer); }
+                        }
                         Ev::Announce { destination, via, iface } => {
                             // A frame that passed the interface's IFAC check and parsed as an announce: on an entry point that is
                             // the proof the network name and passphrase match.
@@ -871,7 +892,7 @@ impl RnsNode {
                                 s.heard.insert(k, via);
                                 let now = std::time::Instant::now();
                                 let late = s.last_announce.insert(k, now).is_some_and(|t| now.duration_since(t).as_millis() as u64 > reach_gap_ms.load(std::sync::atomic::Ordering::Relaxed));
-                                let was_down = s.down.remove(&k);
+                                let was_down = s.down.remove(&k).is_some();
                                 if late || was_down {
                                     again = Some(k);
                                 }
@@ -921,10 +942,10 @@ impl RnsNode {
                             let info = s.link_info.remove(&link);
                             s.identity_on_link.remove(&link);
                             if let Some((d, _)) = s.verified.remove(&link) {
-                                s.down.insert(d);
+                                s.down.insert(d, Arc::new(()));
                             }
                             let gone: Vec<[u8; 32]> = s.link_to.iter().filter(|(_, l)| **l == link).map(|(k, _)| *k).collect();
-                            s.down.extend(gone);
+                            s.down.extend(gone.into_iter().map(|peer| (peer, Arc::new(()))));
                             s.link_to.retain(|_, l| *l != link);
                             drop(s);
                             if let Some(k) = who.and_then(|k| PublicKey::from_bytes(&k).ok()) {
@@ -1148,6 +1169,7 @@ impl RnsNode {
             nearby,
             peers_dest,
             state,
+            recovery_tx,
             entry_salt,
             speeds,
             reach_gap_ms,
@@ -1494,7 +1516,7 @@ impl RnsNode {
     fn forget_link(&self, peer: &PublicKey) {
         let mut s = self.state.lock().unwrap();
         s.link_to.remove(peer.as_bytes());
-        s.down.insert(*peer.as_bytes());
+        s.down.insert(*peer.as_bytes(), Arc::new(()));
     }
 
     /// Asks a linked device on `path`.
@@ -1509,6 +1531,7 @@ impl RnsNode {
         if self.speeds.probe_due(peer) {
             link = self.probe(peer, link, timeout).await?;
         }
+        let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
             self.handle.request_with_response_timeout(
@@ -1524,6 +1547,9 @@ impl RnsNode {
                 let body = unpack_bin(reply)?;
                 if body == NOT_LINKED {
                     bail!(NOT_LINKED_ERROR);
+                }
+                if let Some(observed) = observed_down {
+                    let _ = self.recovery_tx.send(Ev::RecoveredRequest { peer: *peer, observed });
                 }
                 Ok(body)
             }
@@ -2127,5 +2153,40 @@ fn apply_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, salt: &[u8;
         if e.on {
             attach_entry(handle, &mut s, e);
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_hint_tests {
+    use super::*;
+
+    #[test]
+    fn a_success_recovers_only_the_failure_it_observed_once() {
+        let peer = [7; 32];
+        let hint = Arc::new(());
+        let mut down = HashMap::from([(peer, hint.clone())]);
+        assert!(clear_observed_down(&mut down, &peer, Some(&hint)));
+        assert!(!clear_observed_down(&mut down, &peer, Some(&hint)), "a later announce/success cannot repeat the recovery");
+        assert!(down.is_empty());
+    }
+
+    #[test]
+    fn an_older_success_cannot_erase_a_newer_failure() {
+        let peer = [7; 32];
+        let old = Arc::new(());
+        let newer = Arc::new(());
+        let mut down = HashMap::from([(peer, newer.clone())]);
+        assert!(!clear_observed_down(&mut down, &peer, Some(&old)));
+        assert!(Arc::ptr_eq(down.get(&peer).unwrap(), &newer));
+        assert!(clear_observed_down(&mut down, &peer, Some(&newer)));
+    }
+
+    #[test]
+    fn a_request_started_healthy_cannot_clear_a_later_failure() {
+        let peer = [7; 32];
+        let newer = Arc::new(());
+        let mut down = HashMap::from([(peer, newer.clone())]);
+        assert!(!clear_observed_down(&mut down, &peer, None));
+        assert!(Arc::ptr_eq(down.get(&peer).unwrap(), &newer));
     }
 }

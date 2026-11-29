@@ -266,6 +266,30 @@ fn two_idle_summary_devices_make_no_rounds_after_the_first_catch_up() {
     close(t);
 }
 
+// A real link close before successful catch-up must not leave a second recovery for a later ordinary announce.
+#[test]
+fn successful_catch_up_supersedes_an_old_link_failure_before_the_next_announce() {
+    // Timer 5 s on both: the old behaviour is a round every 5 s on each.
+    let t = pair(&[("first.txt", "one")], &["trace-idle-rounds"], &["trace-idle-rounds"], (5, 600), (5, 600));
+    let fb = t.fb.clone();
+    t.until("the first file on B", || fb.join("first.txt").exists());
+    // Mechanism control only: close both existing Reticulum links, then perform real successful catch-up before the idle window.
+    call(t.a(), "test_relink", json!({"peer": peer_id(&t.da)}));
+    call(t.b(), "test_relink", json!({"peer": peer_id(&t.db)}));
+    t.settle();
+    let settled = idle_snapshot(&t);
+    // Past anything the catch-up woke (a reachable-again note at the start, the last round's own wake).
+    std::thread::sleep(Duration::from_secs(12));
+    let idle_start = idle_snapshot(&t);
+    let (a0, b0) = (rounds(t.a()), rounds(t.b()));
+    // Nothing happening is the point here, so this one is a fixed wait: 4 timer intervals.
+    std::thread::sleep(Duration::from_secs(20));
+    let (da, db) = (rounds(t.a()) - a0, rounds(t.b()) - b0);
+    let idle_end = idle_snapshot(&t);
+    assert!(da == 0 && db == 0, "idle summary devices still ran rounds: A {da}, B {db}; snapshots [quiet, rounds, asked, notices, error]: settled={settled:?} start={idle_start:?} end={idle_end:?}; {}", idle_failure_trace(&t));
+    close(t);
+}
+
 // --- Away and back ---
 
 #[test]

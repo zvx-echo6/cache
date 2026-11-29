@@ -1,6 +1,6 @@
 //! cache.log says why a Reticulum link closed: the node tells its handler the reason when a link to a linked device closes.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,15 +16,46 @@ type Closed = (PublicKey, String, Option<u64>, Option<u64>);
 #[derive(Default)]
 struct Rec {
     closed: Mutex<Vec<Closed>>,
+    reachable: AtomicUsize,
 }
 impl Handler for Rec {
     fn request(&self, _: Asker, _: &str, _: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    fn reachable(&self, _: PublicKey) {
+        self.reachable.fetch_add(1, Ordering::Relaxed);
+    }
     fn link_closed(&self, peer: PublicKey, reason: &str, secs: Option<u64>, rtt: Option<u64>) {
         self.closed.lock().unwrap().push((peer, reason.to_string(), secs, rtt));
     }
+}
+
+/// No successful request follows the close: the fresh announce must still deliver recovery, without the 95 s gap path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_link_still_recovers_on_announce_without_a_successful_request() {
+    let started = Instant::now();
+    let (a, b, ka, _kb, ra, _rb) = two(Arc::new(AtomicBool::new(false))).await;
+    b.request(&ka.public(), "/x", b"", Duration::from_secs(10)).await.unwrap();
+    let before = ra.reachable.load(Ordering::Relaxed);
+    b.relink(&ka.public());
+    let end = Instant::now() + Duration::from_secs(10);
+    while ra.closed.lock().unwrap().is_empty() {
+        assert!(Instant::now() < end, "the authenticated link closes");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Announce timestamps have whole-second precision; ensure this announce is newer than the one already retained.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    b.announce().await.unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while ra.reachable.load(Ordering::Relaxed) == before {
+        assert!(Instant::now() < end, "the announce delivers the pending recovery");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ra.reachable.load(Ordering::Relaxed), before + 1);
+    assert!(started.elapsed() < cache_rns::REACHABLE_GAP, "recovery must not depend on a long announce gap");
+    a.stop();
+    b.stop();
 }
 
 /// A TCP relay that can go silent (the connection stays up, nothing crosses): the blackhole of a Wi-Fi path that has gone away.
