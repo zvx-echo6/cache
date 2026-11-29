@@ -244,6 +244,24 @@ impl Schedule {
         }
     }
 
+    fn probe_budget_ready(&self, now: Instant) -> bool {
+        let floor = if self.path_constrained {
+            MOVEMENT_MIN
+        } else {
+            Duration::from_secs(5)
+        };
+        self.path_ready
+            && !self
+                .last_probe
+                .is_some_and(|last| now.duration_since(last) < floor)
+    }
+
+    /// Entry/recovery work interrupts routine sleep only when the shared budget admits it.
+    pub(crate) fn refresh_due(&self, now: Instant) -> bool {
+        self.probe_budget_ready(now)
+            && self.probes.values().any(|p| p.forced && !p.in_flight && p.due <= now)
+    }
+
     /// Select one missing, bound destination fairly. A request still in flight is never selected again.
     pub fn probe(
         &mut self,
@@ -266,15 +284,7 @@ impl Schedule {
                 forced: false,
             });
         }
-        let floor = if self.path_constrained {
-            MOVEMENT_MIN
-        } else {
-            Duration::from_secs(5)
-        };
-        if self
-            .last_probe
-            .is_some_and(|last| now.duration_since(last) < floor)
-        {
+        if !self.probe_budget_ready(now) {
             return None;
         }
         let dest = self
@@ -585,6 +595,47 @@ mod tests {
         assert!(s.probe(&[a], now).is_some());
         s.new_node();
         assert!(s.probe(&[a], now + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn queued_refresh_interrupts_sleep_only_at_the_shared_admission_floor() {
+        let now = Instant::now();
+        let a = DestinationHash::new([1; 16]);
+        let b = DestinationHash::new([2; 16]);
+        for constrained in [false, true] {
+            let mut s = Schedule::default();
+            s.refresh_paths(&[a, b], now);
+            assert!(!s.refresh_due(now), "no usable path context yet");
+            s.path_context(true, constrained);
+            assert!(s.refresh_due(now), "queued before the sleeper checks");
+            let (_, va) = s.probe(&[], now).unwrap();
+            let floor = if constrained { MOVEMENT_MIN } else { Duration::from_secs(5) };
+            assert!(!s.refresh_due(now + floor - Duration::from_millis(1)));
+            assert!(s.refresh_due(now + floor), "second stored destination is not stranded");
+            assert_eq!(s.probe(&[], now + floor).map(|x| x.0), Some(b));
+            assert!(!s.refresh_due(now + floor * 2), "in-flight work is not duplicated");
+            s.probed(a, va, now + floor * 2, false);
+            assert!(!s.refresh_due(now + floor * 3), "ordinary failed retries do not become forced wakes");
+        }
+    }
+
+    #[test]
+    fn routine_missing_peers_do_not_interrupt_sleep_and_old_nodes_do_not_own_refreshes() {
+        let now = Instant::now();
+        let a = DestinationHash::new([1; 16]);
+        let mut s = Schedule::default();
+        let old = s.new_node();
+        s.path_context(true, false);
+        let (_, version) = s.probe(&[a], now).unwrap();
+        s.probed(a, version, now, false);
+        assert!(!s.refresh_due(now + Duration::from_secs(10)));
+        s.refresh_paths(&[a], now + Duration::from_secs(10));
+        assert!(s.refresh_due(now + Duration::from_secs(10)));
+        s.new_node();
+        assert!(!s.is_node(old));
+        assert!(!s.refresh_due(now + Duration::from_secs(10)));
+        s.path_context(true, false);
+        assert!(s.refresh_due(now + Duration::from_secs(10)));
     }
 
     #[test]

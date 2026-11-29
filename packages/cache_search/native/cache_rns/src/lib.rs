@@ -1146,6 +1146,13 @@ impl RnsNode {
                     let from = std::time::Instant::now();
                     while from.elapsed() < Duration::from_millis(path_every_ms.load(std::sync::atomic::Ordering::Relaxed)) {
                         tokio::time::sleep(Duration::from_millis(200)).await;
+                        // Connect/recovery refreshes are durable queued work, independent of the
+                        // routine interval. Recheck on the existing bounded poll, never bypassing
+                        // admission floors or letting an old node drain its replacement's queue.
+                        let policy = schedule.lock().unwrap();
+                        if !policy.is_node(schedule_generation) || policy.refresh_due(std::time::Instant::now()) {
+                            break;
+                        }
                     }
                 }
             }));
