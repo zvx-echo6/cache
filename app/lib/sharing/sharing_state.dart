@@ -17,6 +17,7 @@ import '../platform/multicast_lock.dart';
 import '../platform/bluetooth.dart';
 import 'bluetooth_session.dart';
 import 'identity_keep.dart';
+import 'sync_diagnostics.dart';
 import 'install_marker.dart';
 import 'share_rules.dart' show kSettingsShareId;
 
@@ -1001,16 +1002,24 @@ class _PhoneDriver implements SharingDriver {
     }
   }
 
+  final _diagnostics = SyncDiagnostics();
+
   @override
   Future<void> refresh() async {
     final c = _core;
     if (c == null) return;
+    final trace = _diagnostics.beginStatus();
     try {
       s.status = await c.call('status');
+      _diagnostics.endStatus(trace);
+      final dir = _lastConfig?['dir'];
+      if (!_disposed && dir is String) _diagnostics.observe(s.status, storePath: dir);
       s._drainNow();
       s._noteShareChanges();
       s._changed();
-    } catch (_) {}
+    } catch (e) {
+      _diagnostics.endStatus(trace, error: e);
+    }
     // The entry points (step 4); an engine without them leaves the list as it was.
     try {
       s.entries = EntryPoint.listFrom(await c.call('entry_points'));
@@ -1279,6 +1288,7 @@ class _PhoneDriver implements SharingDriver {
   @override
   void dispose() {
     _disposed = true;
+    _diagnostics.dispose();
     _slowStart?.cancel();
     _drain?.cancel();
     _poll?.cancel();
