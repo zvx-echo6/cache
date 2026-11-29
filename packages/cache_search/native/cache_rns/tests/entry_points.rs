@@ -521,26 +521,52 @@ async fn a_silent_rnsd_is_connected_with_nothing_heard_yet() {
 /// it) and a request goes through again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn when_the_entry_in_use_dies_the_peer_is_reached_through_the_other_entry() {
-    let (p1, p2) = (free_port(), free_port());
+    let p1 = free_port();
     let mut s1 = StandIn::server(p1, Some((NAME1, PASS1)), true);
+    let p2 = free_port();
     let mut s2 = StandIn::server(p2, Some((NAME2, PASS2)), true);
     let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
-    let two = |p: &str| {
+    let two = |p: &str, second_on: bool| {
         vec![
             Iface::Entry(entry(&format!("{p}1"), p1, Some(NAME1), Some(PASS1), true)),
-            Iface::Entry(entry(&format!("{p}2"), p2, Some(NAME2), Some(PASS2), true)),
+            Iface::Entry(entry(&format!("{p}2"), p2, Some(NAME2), Some(PASS2), second_on)),
         ]
     };
-    let (a, rec_a) = start(&ka, two("e"), vec![&kb]).await;
-    let (_b, _) = start(&kb, two("f"), vec![&ka]).await;
+    let startup_deadline = Instant::now() + Duration::from_secs(60);
+    let (a, rec_a) = start(&ka, two("e", true), vec![&kb]).await;
+    let (b, _) = start(&kb, two("f", false), vec![&ka]).await;
     until("a reaches b", 60, || matches!(a.via(&kb.public()), Some(Via::Entry(_)))).await;
+    assert_eq!(a.via(&kb.public()), Some(Via::Entry("e1".to_string())));
+    assert!(rec_a.moved.lock().unwrap().is_empty(), "the first route learned is not a move");
+    // Each entry announces when it connects. A later startup announce can legitimately replace the first route; timestamps
+    // have whole-second precision. Exercise that ordering explicitly, within the original 60 s startup budget.
+    // Both stand-ins stay bound; only B's second entry is delayed, so its port cannot be taken by another test.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    b.set_entry_points(&[
+        entry("f1", p1, Some(NAME1), Some(PASS1), true),
+        entry("f2", p2, Some(NAME2), Some(PASS2), true),
+    ]);
+    while a.via(&kb.public()) != Some(Via::Entry("e2".to_string())) || rec_a.moved.lock().unwrap().is_empty() {
+        assert!(Instant::now() < startup_deadline, "the second entry's startup announce moves the route within 60 s");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    {
+        let m = rec_a.moved.lock().unwrap();
+        assert_eq!(m.len(), 1, "exactly one move when the second entry starts: {m:?}");
+        assert_eq!(m[0].0, format!("127.0.0.1:{p2}"));
+        assert_eq!(m[0].1, format!("127.0.0.1:{p1}"));
+        assert_eq!(m[0].2, RouteFrom::Announce);
+    }
+    assert_eq!(a.route_via(destination_for(&kb).unwrap()).await, Some(Via::Entry("e2".to_string())), "the routing table agrees with the startup move");
+    let startup_moves = rec_a.moved.lock().unwrap().len();
+    // Once both entries have announced, the stable route says nothing more.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(rec_a.moved.lock().unwrap().len(), startup_moves, "no additional route-move line while the route is stable");
     let first = match a.via(&kb.public()) {
         Some(Via::Entry(id)) => id,
         v => panic!("not through an entry: {v:?}"),
     };
-    // The first route learned is not a move, and a stable route says nothing.
-    tokio::time::sleep(Duration::from_secs(8)).await;
-    assert!(rec_a.moved.lock().unwrap().is_empty(), "no route-move line while the route is stable: {:?}", rec_a.moved.lock().unwrap());
+    assert_eq!(a.route_via(destination_for(&kb).unwrap()).await, Some(Via::Entry(first.clone())), "the route to stop is the one currently in use");
     let r = a.request(&kb.public(), "/x", b"one", Duration::from_secs(20)).await;
     assert_eq!(r.expect("a request over the first entry"), b"one".to_vec());
     // Stop the stand-in the route runs through.
@@ -554,13 +580,13 @@ async fn when_the_entry_in_use_dies_the_peer_is_reached_through_the_other_entry(
     println!("failover took {:?}", stopped.elapsed());
     // Exactly one line for the move, naming the new entry's address and the old one's; none more while the route holds.
     let (new_port, old_port) = if other == "e2" { (p2, p1) } else { (p1, p2) };
-    until("one route-move line", 10, || !rec_a.moved.lock().unwrap().is_empty()).await;
+    until("one failover route-move line", 10, || rec_a.moved.lock().unwrap().len() > startup_moves).await;
     tokio::time::sleep(Duration::from_secs(12)).await;
     {
         let m = rec_a.moved.lock().unwrap();
-        assert_eq!(m.len(), 1, "exactly one route-move line: {m:?}");
-        assert_eq!(m[0].0, format!("127.0.0.1:{new_port}"));
-        assert_eq!(m[0].1, format!("127.0.0.1:{old_port}"));
+        assert_eq!(m.len(), startup_moves + 1, "exactly one failover route-move line: {m:?}");
+        assert_eq!(m[startup_moves].0, format!("127.0.0.1:{new_port}"));
+        assert_eq!(m[startup_moves].1, format!("127.0.0.1:{old_port}"));
     }
     assert_eq!(a.route_via(destination_for(&kb).unwrap()).await, Some(Via::Entry(other.to_string())), "the routing table agrees");
     let mut got = None;
