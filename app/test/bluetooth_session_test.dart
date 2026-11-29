@@ -5,6 +5,7 @@ import 'package:cache/platform/bluetooth.dart';
 import 'package:cache/platform/app_log.dart';
 import 'package:cache/sharing/bluetooth_session.dart';
 import 'package:cache/sharing/sharing_state.dart';
+import 'package:cache/location/position_source.dart' show Fix;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
 import 'browse/fakes.dart' show testPolicy;
@@ -59,8 +60,10 @@ class _AppleAccess extends _Platform {
 class _Sync extends FakeSync {
   static int nextHandle = 100;
   int? handle;
+  final locations = <Map<String, Object?>>[];
   @override Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
     switch (method) {
+      case 'set_announce_location': locations.add(Map.of(args)); return {'ok': true};
       case 'bluetooth_status': return {'handle': handle, 'peers': 0};
       case 'bluetooth_start': return {'ok': true, 'handle': handle ??= nextHandle++};
       case 'bluetooth_stop': handle = null; return {'ok': true};
@@ -70,6 +73,51 @@ class _Sync extends FakeSync {
 }
 
 void main() {
+  test('existing sharing tick forwards changed fresh fixes and unknown without starting another owner', () async {
+    final dir = await Directory.systemTemp.createTemp('announce-location');
+    final platform = _Platform();
+    final policy = testPolicy(wifi: false);
+    final sync = _Sync();
+    Fix? latest = Fix(lat: 0, lon: 0, accuracyM: 5, time: DateTime.now());
+    final sharing = SharingState(policy: policy, supportDir: () async => dir, kinds: const [], bluetooth: platform,
+      announceLocation: () => latest, opener: (_) async => sync);
+    var disposed = false;
+    try {
+      await sharing.setUp();
+      expect(sync.locations, hasLength(1));
+      expect(sync.locations.single['fix'], isA<Map>());
+      await Future<void>.delayed(const Duration(milliseconds: 2150));
+      expect(sync.locations, hasLength(1), reason: 'same fix is coalesced');
+      latest = Fix(lat: 0, lon: 0, accuracyM: 80, time: DateTime.now());
+      await Future<void>.delayed(const Duration(milliseconds: 2150));
+      expect(sync.locations.last, {'fix': null});
+      final n = sync.locations.length;
+      latest = null;
+      await Future<void>.delayed(const Duration(milliseconds: 2150));
+      expect(sync.locations, hasLength(n), reason: 'unknown is also coalesced');
+      sharing.dispose();
+      disposed = true;
+      latest = Fix(lat: 1, lon: 1, accuracyM: 5, time: DateTime.now());
+      await Future<void>.delayed(const Duration(milliseconds: 2150));
+      expect(sync.locations, hasLength(n), reason: 'disposed owner sends nothing');
+      expect(platform.requests, 0, reason: 'no permission request');
+      // The next owner receives the same unknown input once, regardless of the prior owner's cache.
+      latest = null;
+      final fresh = _Sync();
+      final again = SharingState(policy: policy, supportDir: () async => dir, kinds: const [], bluetooth: _Platform(),
+        announceLocation: () => latest, opener: (_) async => fresh);
+      try {
+        await again.init();
+        expect(fresh.locations, [{'fix': null}]);
+      } finally { again.dispose(); }
+
+    } finally {
+      if (!disposed) sharing.dispose();
+      await Future<void>.delayed(Duration.zero);
+      policy.settings.dispose();
+      await dir.delete(recursive: true);
+    }
+  });
   group('Apple readiness sequence', () {
     test('authorization then power readiness waits without a startup error', () async {
       final platform = _AppleAccess();

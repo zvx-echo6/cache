@@ -442,6 +442,7 @@ class _CacheAppState extends State<CacheApp> {
 
   // Sharing and sync: Cache's own folders, by kind.
   late final SharingState sharing = SharingState(
+    announceLocation: () => location.enabled && location.fixIsCurrent() ? location.fix : null,
     policy: policy,
     supportDir: () async => Directory(await appSupportPath()),
     // Ignored in a browser: Cache Server names itself.

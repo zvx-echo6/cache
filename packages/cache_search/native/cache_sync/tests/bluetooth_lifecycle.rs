@@ -73,6 +73,8 @@ fn linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied() {
     let a = engine(&tmp.path().join("a"), true);
     let b = engine(&tmp.path().join("b"), true);
     for e in [&a, &b] {
+        // No GPS must still permit discovery and transfer over a newly usable local member.
+        e.call("set_announce_location", &json!({"fix": null})).unwrap();
         e.call("set_policy", &json!({"network": true, "ip_network": false})).unwrap();
     }
     let ah = a.call("bluetooth_start", &json!({})).unwrap()["handle"].as_u64().unwrap();
@@ -150,4 +152,28 @@ fn linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied() {
     a.close();
     b.close();
     assert!(android_bridge(ah).is_none() && android_bridge(bh).is_none());
+}
+
+#[test]
+fn announcement_location_is_local_optional_and_strictly_qualified() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), true);
+    let before = e.call("status", &json!({})).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let good = json!({"lat": 0.0, "lon": 0.0, "accuracy_m": 5.0, "at_ms": now});
+    e.call("set_announce_location", &json!({"fix": good})).unwrap();
+    for bad in [json!({}), json!({"fix": {}}), json!({"fix": {"lat": 91.0, "lon": 0.0, "accuracy_m": 5.0, "at_ms": now}}),
+        json!({"fix": {"lat": 0.0, "lon": 0.0, "accuracy_m": 51.0, "at_ms": now}}),
+        json!({"fix": {"lat": 0.0, "lon": 0.0, "accuracy_m": 5.0, "at_ms": now - 121_000}}),
+        json!({"fix": {"lat": 0.0, "lon": 0.0, "accuracy_m": 5.0, "at_ms": now + 60_000}})] {
+        assert!(e.call("set_announce_location", &bad).is_err());
+    }
+    e.call("set_announce_location", &json!({"fix": null})).unwrap();
+    e.call("set_policy", &json!({"network": true, "ip_network": false})).unwrap();
+    let after = e.call("status", &json!({})).unwrap();
+    assert_eq!(before["id"], after["id"]);
+    assert_eq!(before["peers"], after["peers"]);
+    assert_eq!(after["ip_network"], false);
+    assert!(after.get("location").is_none(), "coordinates never enter status");
+    e.close();
 }

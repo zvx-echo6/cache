@@ -85,6 +85,7 @@ pub struct MultiTransport {
     iroh: Arc<IrohTransport>,
     rns: RwLock<Option<Rns>>,
     restart_gate: tokio::sync::Mutex<()>,
+    schedule: Arc<Mutex<cache_rns::announce_policy::Schedule>>,
     /// What the node was started with, to start it again (a used-up Nearby pairing pool).
     start_args: Mutex<Option<StartArgs>>,
     /// Linked devices (iroh ids) and the Reticulum destination of each, when known (hex).
@@ -160,6 +161,7 @@ impl MultiTransport {
     pub fn new(iroh: Arc<IrohTransport>, peers: impl IntoIterator<Item = (String, Option<String>)>) -> Arc<MultiTransport> {
         Arc::new(MultiTransport {
             iroh, rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()),
+            schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
             last_via: Mutex::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
             entry_caps: Mutex::default(), probe_ms: AtomicU64::new(u64::MAX),
@@ -193,7 +195,7 @@ impl MultiTransport {
             blobs: Some(a.blobs.clone()),
             pair_local_tcp: a.pair_local_tcp,
         };
-        let node = Arc::new(RnsNode::start(cfg, Arc::new(Serving { serve: a.serve.clone() })).await?);
+        let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
         node.set_former(&self.former_keys());
         node.set_entry_caps(&self.entry_caps.lock().unwrap());
@@ -590,6 +592,11 @@ impl Transport for MultiTransport {
                 EntryStatus { id, state, checked }
             })
             .collect()
+    }
+
+    fn announce_location(&self, fix: Option<(f64, f64, f64, u64)>) {
+        let fix = fix.map(|(lat, lon, accuracy_m, at_ms)| cache_rns::announce_policy::LocationFix { lat, lon, accuracy_m, at_ms });
+        self.schedule.lock().unwrap().location(fix, std::time::Instant::now(), crate::now_ms());
     }
 
     fn ip_allowed(&self) -> bool { self.iroh.ip_allowed() }

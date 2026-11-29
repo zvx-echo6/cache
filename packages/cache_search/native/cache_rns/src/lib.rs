@@ -22,6 +22,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use iroh::{PublicKey, SecretKey, Signature};
 use personal_rns::engine::LinkClosedReason;
 use personal_rns::interfaces::{ConnectionState, IfacContext, IfacSize, InterfaceId};
+use announce_policy::{Carrier, ReadyInterface, Schedule};
+pub mod announce_policy;
 use personal_rns::identity::IdentityHash;
 use personal_rns::prelude::*;
 /// The wiping string an [`EntryPoint`]'s passphrase is held in.
@@ -70,7 +72,6 @@ const NOT_LINKED_ERROR: &str = "the other device says this device is not linked"
 pub fn is_not_linked(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.to_string() == NOT_LINKED_ERROR)
 }
-const ANNOUNCE_EVERY: Duration = Duration::from_secs(30);
 const PATH_EVERY: Duration = Duration::from_secs(5);
 /// While connected, an entry point is announced on once every this long (and once when it connects), so a path survives an rnsd restart.
 pub const ENTRY_ANNOUNCE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -81,7 +82,7 @@ pub const NOT_ANSWERING_AFTER: Duration = Duration::from_secs(20);
 pub const DROP_REANNOUNCE_GAP: Duration = Duration::from_secs(30);
 /// How often entry points are looked at.
 const ENTRY_POLL: Duration = Duration::from_secs(1);
-/// A linked device whose announce is heard again after this long without one (three of its announces missed) is reachable again.
+/// Legacy short-gap fixture value; production recovery no longer infers failure from announce silence.
 pub const REACHABLE_GAP: Duration = Duration::from_secs(95);
 
 /// The 64-byte Reticulum identity secret (X25519 then Ed25519, RNS's layout) for a device's iroh key.
@@ -338,8 +339,8 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
     fn notify(&self, from: PublicKey, body: Vec<u8>);
-    /// A linked device is reachable again: its announce was heard after a stretch with none (more than [`REACHABLE_GAP`]), after a
-    /// link to it closed or a request to it failed, or an authenticated request succeeds after an earlier failure. Called
+    /// A linked device recovered: an announce followed an observed closed link/failed request,
+    /// or an authenticated request superseded an earlier failure. Silence alone is not failure. Called
     /// from the node's event task: do not block.
     fn reachable(&self, _peer: PublicKey) {}
     /// A link to or from a linked device closed: why (`reason`), how long it had been open, and the round trip time measured
@@ -399,6 +400,7 @@ struct State {
     link_to: HashMap<[u8; 32], LinkId>,
     /// When each linked device's announce was last heard.
     last_announce: HashMap<[u8; 32], std::time::Instant>,
+    path_flights: HashMap<[u8; 16], tokio::sync::watch::Receiver<Option<bool>>>,
     /// Each failure has a distinct version. An authenticated request may recover the version observed before it started,
     /// never a newer failure. Recovery is delivered once, by its success event or the next announce.
     down: HashMap<[u8; 32], Arc<()>>,
@@ -484,11 +486,13 @@ pub struct RnsNode {
     #[cfg(feature = "rnode")]
     rnode_ifaces: Arc<Mutex<Vec<personal_rns::interfaces::InterfaceId>>>,
     state: Arc<Mutex<State>>,
+    schedule: Arc<Mutex<Schedule>>,
+    schedule_generation: u64,
     recovery_tx: mpsc::UnboundedSender<Ev>,
     /// Random per node: keys the fingerprint of an entry point's settings, so a changed passphrase is noticed without keeping it.
     entry_salt: [u8; 32],
     speeds: Arc<Speeds>,
-    /// How long without an announce makes a linked device reachable again, in ms ([`REACHABLE_GAP`] unless a test changed it).
+    /// Explicit legacy test override only; u64::MAX disables silence-only recovery (production default).
     reach_gap_ms: Arc<std::sync::atomic::AtomicU64>,
     /// How often the periodic path request loop asks (ms); tests lengthen it ([`RnsNode::set_path_every`]).
     path_every_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -504,6 +508,11 @@ pub struct RnsNode {
 impl RnsNode {
     /// Starts the node on the current tokio runtime.
     pub async fn start(cfg: Config, handler: Arc<dyn Handler>) -> Result<RnsNode> {
+        Self::start_with_schedule(cfg, handler, Arc::new(Mutex::new(Schedule::default()))).await
+    }
+
+    pub async fn start_with_schedule(cfg: Config, handler: Arc<dyn Handler>, schedule: Arc<Mutex<Schedule>>) -> Result<RnsNode> {
+        let schedule_generation = schedule.lock().unwrap().new_node();
         let identity = Zeroizing::new(identity_secret_for(&cfg.device));
         let destination = PreConfiguredDestination::Single {
             resource_strategy: ResourceStrategy::Accept {
@@ -578,7 +587,6 @@ impl RnsNode {
             Some(report.value)
         }
         };
-        #[cfg(feature = "rnode")]
         let rnode_ids: Arc<Mutex<Vec<personal_rns::interfaces::InterfaceId>>> = Arc::default();
         #[cfg(feature = "rnode")]
         let rnode_ids_thread = rnode_ids.clone();
@@ -836,7 +844,7 @@ impl RnsNode {
             ..Default::default()
         }));
 
-        let reach_gap_ms = Arc::new(std::sync::atomic::AtomicU64::new(REACHABLE_GAP.as_millis() as u64));
+        let reach_gap_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let path_every_ms = Arc::new(std::sync::atomic::AtomicU64::new(PATH_EVERY.as_millis() as u64));
         let speeds = Speeds::new();
         // Events: heard announces, identities on links, hellos, requests, notifications.
@@ -891,7 +899,10 @@ impl RnsNode {
                                 // notices, cover it (and a round at that instant can ask before the link can be made).
                                 s.heard.insert(k, via);
                                 let now = std::time::Instant::now();
-                                let late = s.last_announce.insert(k, now).is_some_and(|t| now.duration_since(t).as_millis() as u64 > reach_gap_ms.load(std::sync::atomic::Ordering::Relaxed));
+                                // Production has no silence-only recovery: a six-hour refresh is normal.
+                                // Explicit test overrides retain the old short-gap fixture seam.
+                                let previous = s.last_announce.insert(k, now);
+                                let late = cfg!(feature = "test-hooks") && previous.is_some_and(|t| now.duration_since(t).as_millis() as u64 > reach_gap_ms.load(std::sync::atomic::Ordering::Relaxed));
                                 let was_down = s.down.remove(&k).is_some();
                                 if late || was_down {
                                     again = Some(k);
@@ -1099,44 +1110,43 @@ impl RnsNode {
             }));
         }
 
-        // Paths: a stored destination with no path yet gets a standard path request (so a routed destination, behind
-        // ordinary transport nodes, is reachable without its announce having reached us directly).
+        // One fair scheduled probe at a time, with per-destination backoff and a global
+        // constrained-carrier floor. Explicit request-driven discovery remains prompt.
         {
             let handle = handle.clone();
             let state = state.clone();
+            let schedule = schedule.clone();
             let path_every_ms = path_every_ms.clone();
             tasks.push(tokio::spawn(async move {
+                // At most one new probe per opportunity; a slow destination cannot block a
+                // different peer's next opportunity. Dropping the owner cancels all children.
+                let mut work = tokio::task::JoinSet::new();
                 loop {
-                    let missing: Vec<([u8; 32], DestinationHash)> = {
+                    while work.try_join_next().is_some() {}
+                    let missing: Vec<DestinationHash> = {
                         let s = state.lock().unwrap();
-                        s.destination_of
-                            .iter()
-                            .filter(|(k, _)| !s.heard.contains_key(*k))
-                            .map(|(k, d)| (*k, *d))
-                            .collect()
+                        s.destination_of.iter().filter(|(k, _)| !s.heard.contains_key(*k)).map(|(_, d)| *d).collect()
                     };
-                    for (k, d) in missing {
-                        find_path(&handle, &state, k, d).await;
+                    let selected = {
+                        let mut policy = schedule.lock().unwrap();
+                        if !policy.is_node(schedule_generation) { break; }
+                        if work.len() < 3 { policy.probe(&missing, std::time::Instant::now()) } else { None }
+                    };
+                    if let Some((destination, version)) = selected {
+                        let peer = state.lock().unwrap().destination_of.iter().find(|(_, d)| **d == destination).map(|(k, _)| *k);
+                        let (handle, state, schedule) = (handle.clone(), state.clone(), schedule.clone());
+                        work.spawn(async move {
+                            let success = match peer {
+                                Some(k) => find_path(&handle, &state, k, destination).await,
+                                None => false,
+                            };
+                            schedule.lock().unwrap().probed(destination, version, std::time::Instant::now(), success);
+                        });
                     }
-                    // The wait is read again every 200 ms, so a test that lengthens it takes effect at once.
                     let from = std::time::Instant::now();
                     while from.elapsed() < Duration::from_millis(path_every_ms.load(std::sync::atomic::Ordering::Relaxed)) {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
-                }
-            }));
-        }
-
-        // Announces (empty app data): at start, then every 30 s, on every interface that is not an entry point (Wi-Fi, and
-        // the carriers tests attach). An entry point is announced on once when it connects, then every 6 h ([`entry_monitor`]).
-        {
-            let handle = handle.clone();
-            let state = state.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut tick = tokio::time::interval(ANNOUNCE_EVERY);
-                loop {
-                    tick.tick().await;
-                    announce_off_entries(&handle, &state, me).await;
                 }
             }));
         }
@@ -1155,7 +1165,7 @@ impl RnsNode {
         {
             let handle = handle.clone();
             let state = state.clone();
-            tasks.push(tokio::spawn(entry_monitor(handle, state, me)));
+            tasks.push(tokio::spawn(entry_monitor(handle, state, me, schedule.clone(), schedule_generation, rnode_ids.clone())));
         }
 
         Ok(RnsNode {
@@ -1169,6 +1179,8 @@ impl RnsNode {
             nearby,
             peers_dest,
             state,
+            schedule,
+            schedule_generation,
             recovery_tx,
             entry_salt,
             speeds,
@@ -1274,10 +1286,11 @@ impl RnsNode {
         route_via(&self.handle, &self.state, destination).await
     }
 
-    /// Announces now (for example after a network change), on every interface but the entry points ([`entry_monitor`] announces
-    /// on those when they connect). The app data is empty.
+    /// Queues a bounded, coalesced announcement after a network change. Entry points have their
+    /// own connect/refresh schedule. App data stays empty; acceptance is not physical delivery.
     pub async fn announce(&self) -> Result<()> {
-        announce_off_entries(&self.handle, &self.state, self.me).await;
+        let mut schedule = self.schedule.lock().unwrap();
+        if schedule.is_node(self.schedule_generation) { schedule.wake(std::time::Instant::now()); }
         Ok(())
     }
 
@@ -1747,7 +1760,35 @@ async fn find_path(
     peer: [u8; 32],
     destination: DestinationHash,
 ) -> bool {
-    match tokio::time::timeout(Duration::from_secs(10), handle.request_path(destination)).await {
+    // Coalesce demand and scheduled discovery of the same destination, including cancellation.
+    let (mut receiver, sender) = {
+        let mut s = state.lock().unwrap();
+        match s.path_flights.get(destination.as_bytes()) {
+            Some(receiver) => (receiver.clone(), None),
+            None => {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                s.path_flights.insert(*destination.as_bytes(), receiver.clone());
+                (receiver, Some(sender))
+            }
+        }
+    };
+    let Some(sender) = sender else {
+        return receiver.wait_for(|value| value.is_some()).await.map(|value| value.unwrap_or(false)).unwrap_or(false);
+    };
+    struct Flight {
+        state: Arc<Mutex<State>>,
+        destination: DestinationHash,
+        sender: tokio::sync::watch::Sender<Option<bool>>,
+    }
+    impl Drop for Flight {
+        fn drop(&mut self) {
+            let incomplete = self.sender.borrow().is_none();
+            if incomplete { self.sender.send_replace(Some(false)); }
+            self.state.lock().unwrap().path_flights.remove(self.destination.as_bytes());
+        }
+    }
+    let flight = Flight { state: state.clone(), destination, sender };
+    let result = match tokio::time::timeout(Duration::from_secs(10), handle.request_path(destination)).await {
         Ok(Ok(_)) => {
             // A path found by a request brings no announce of its own to hear (it may already be in the table), so the interface of
             // the route is read from the routing table. An announce heard meanwhile (or before) has set the better answer: only
@@ -1770,7 +1811,9 @@ async fn find_path(
             true
         }
         _ => false,
-    }
+    };
+    flight.sender.send_replace(Some(result));
+    result
 }
 
 /// The linked device whose hello checked out on `link`, if it still does: the identity on the link is the one the hello
@@ -1929,9 +1972,9 @@ fn observe_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>) {
     }
 }
 
-/// Entry points: looks at them every second; when one has connected, announces on it once and sends path requests for every stored
-/// linked device; announces on a connected one again every [`ENTRY_ANNOUNCE_EVERY`].
-async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: DestinationHash) {
+/// Entry points retain connect/six-hour announces. Path discovery joins the bounded fair sweep;
+/// raw usable-member transitions schedule the other carriers without waiting for routine refresh.
+async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64, rnode_ids: Arc<Mutex<Vec<InterfaceId>>>) {
     let mut tick = tokio::time::interval(ENTRY_POLL);
     // Which interfaces were online when last looked at, and when the last re-announce for a drop was made (node-wide).
     let mut was_online: HashMap<InterfaceId, bool> = HashMap::new();
@@ -1939,31 +1982,66 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
     loop {
         tick.tick().await;
         observe_entries(&handle, &state);
+        let entries: Vec<_> = state.lock().unwrap().iface_entry.keys().copied().collect();
+        let rnodes = rnode_ids.lock().unwrap().clone();
+        let inventory = handle.interface_inventory();
+        let ready: Vec<_> = inventory.iter().filter_map(|item| {
+            let snapshot = &item.snapshot;
+            if entries.contains(&snapshot.id) || snapshot.connection != ConnectionState::Connected { return None; }
+            let carrier = if rnodes.contains(&snapshot.id) {
+                Carrier::Constrained
+            } else {
+                match snapshot.id.kind() {
+                    // Supervisors are not a new usable member; announce on each actual peer.
+                    Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer) => return None,
+                    Some(InterfaceKind::WifiPeer | InterfaceKind::BluetoothPeer | InterfaceKind::TcpClient | InterfaceKind::TcpServerPeer) => Carrier::Local,
+                    _ => Carrier::Constrained,
+                }
+            };
+            Some(ReadyInterface { id: snapshot.id, epoch: item.attachment_epoch, carrier })
+        }).collect();
+        let now = std::time::Instant::now();
+        let due = {
+            let mut policy = schedule.lock().unwrap();
+            if !policy.is_node(schedule_generation) { break; }
+            policy.observe(&ready, now, rand::random());
+            let entry_ready = inventory.iter().any(|i| entries.contains(&i.snapshot.id) && matches!(i.snapshot.connection, ConnectionState::Connected | ConnectionState::Degraded));
+            let constrained = inventory.iter().any(|i| !entries.contains(&i.snapshot.id)
+                && matches!(i.snapshot.connection, ConnectionState::Connected | ConnectionState::Degraded)
+                && (rnodes.contains(&i.snapshot.id) || !matches!(i.snapshot.id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::WifiPeer | InterfaceKind::BluetoothAuto | InterfaceKind::BluetoothPeer | InterfaceKind::TcpClient | InterfaceKind::TcpServer | InterfaceKind::TcpServerPeer))));
+            policy.path_context(entry_ready || !ready.is_empty(), constrained);
+            policy.due(now, rand::random())
+        };
+        for id in due {
+            let accepted = handle.announce_now(AnnounceNow { destination: me, target: AnnounceTarget::Interface(id), app_data: AnnounceAppData::Data(Default::default()) }).await.is_ok();
+            let mut policy = schedule.lock().unwrap();
+            if policy.is_node(schedule_generation) { policy.announced(id, std::time::Instant::now(), accepted, rand::random()); }
+        }
         // An interface that was up and is not any more (an entry lost, Wi-Fi gone): once per [`DROP_REANNOUNCE_GAP`] at most, the node
         // announces itself once on each interface still up, entries included, so peers learn the new path to it.
         {
             let snaps = handle.interfaces();
             let online = |c: ConnectionState| matches!(c, ConnectionState::Connected | ConnectionState::Degraded);
-            let dropped = snaps.iter().any(|x| was_online.get(&x.id) == Some(&true) && !online(x.connection));
+            let dropped = was_online.iter().any(|(id, up)| *up && !snaps.iter().any(|x| x.id == *id && online(x.connection)));
             was_online = snaps.iter().map(|x| (x.id, online(x.connection))).collect();
             let now = std::time::Instant::now();
             if dropped && last_drop_announce.is_none_or(|t| now.duration_since(t) >= DROP_REANNOUNCE_GAP) {
                 last_drop_announce = Some(now);
-                for x in snaps.iter().filter(|x| online(x.connection)) {
-                    let _ = handle
-                        .announce_now(AnnounceNow {
-                            destination: me,
-                            target: AnnounceTarget::Interface(x.id),
-                            app_data: AnnounceAppData::Data(Default::default()),
-                        })
-                        .await;
+                {
+                    let mut policy = schedule.lock().unwrap();
+                    if policy.is_node(schedule_generation) { policy.wake(now); }
+                }
+                // Entry-point behavior is unchanged; other carriers share their policy budget.
+                let entry_ids: Vec<_> = state.lock().unwrap().iface_entry.keys().copied().collect();
+                for x in snaps.iter().filter(|x| online(x.connection) && entry_ids.contains(&x.id)) {
+                    let _ = handle.announce_now(AnnounceNow { destination: me, target: AnnounceTarget::Interface(x.id), app_data: AnnounceAppData::Data(Default::default()) }).await;
                 }
             }
         }
         let (announce, connected, dests, lost) = {
             let mut s = state.lock().unwrap();
-            // Entries that lost their connection: their routes go, and the devices reached through them are asked for a path at once
-            // (a path through another entry, or Wi-Fi, is then learned); the periodic loop keeps asking while they are unreachable.
+            // A lost entry drops its routes and queues discovery through the same shared probe budget.
+            // Demand-driven requests can still discover a route promptly.
             let ids: Vec<String> = s
                 .entries
                 .iter_mut()
@@ -1992,11 +2070,9 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
                 s.destination_of.iter().map(|(k, d)| (*k, *d)).collect();
             (announce, connected, dests, lost)
         };
-        for (k, d) in lost {
-            let (handle, state) = (handle.clone(), state.clone());
-            tokio::spawn(async move {
-                find_path(&handle, &state, k, d).await;
-            });
+        if !lost.is_empty() {
+            let mut policy = schedule.lock().unwrap();
+            if policy.is_node(schedule_generation) { policy.refresh_paths(&lost.iter().map(|(_, d)| *d).collect::<Vec<_>>(), std::time::Instant::now()); }
         }
         for iid in announce {
             let _ = handle
@@ -2009,35 +2085,9 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
         }
         if connected {
             // Every stored linked device, at once (the periodic loop asks only for the ones not heard yet).
-            for (k, d) in dests {
-                let (handle, state) = (handle.clone(), state.clone());
-                tokio::spawn(async move {
-                    find_path(&handle, &state, k, d).await;
-                });
-            }
+            let mut policy = schedule.lock().unwrap();
+            if policy.is_node(schedule_generation) { policy.refresh_paths(&dests.iter().map(|(_, d)| *d).collect::<Vec<_>>(), std::time::Instant::now()); }
         }
-    }
-}
-
-/// The periodic announce: on every interface except the entry points.
-async fn announce_off_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, me: DestinationHash) {
-    let ids: Vec<InterfaceId> = {
-        let s = state.lock().unwrap();
-        handle
-            .interfaces()
-            .iter()
-            .map(|x| x.id)
-            .filter(|id| !s.iface_entry.contains_key(id))
-            .collect()
-    };
-    for id in ids {
-        let _ = handle
-            .announce_now(AnnounceNow {
-                destination: me,
-                target: AnnounceTarget::Interface(id),
-                app_data: AnnounceAppData::Data(Default::default()),
-            })
-            .await;
     }
 }
 

@@ -5131,6 +5131,25 @@ impl SyncEngine {
                     Err(_) => json!({"refused": true}),
                 })
             }
+            "set_announce_location" => {
+                let fix = match args.get("fix") {
+                    Some(Value::Null) => None,
+                    Some(Value::Object(f)) => {
+                        let get = |key: &str| f.get(key).and_then(Value::as_f64).ok_or_else(|| anyhow!("invalid announcement location"));
+                        let (lat, lon, accuracy) = (get("lat")?, get("lon")?, get("accuracy_m")?);
+                        let at = f.get("at_ms").and_then(Value::as_u64).ok_or_else(|| anyhow!("invalid announcement location time"))?;
+                        let now = now_ms();
+                        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0
+                            || !accuracy.is_finite() || !(0.0..=50.0).contains(&accuracy) || at > now || now - at > 120_000 {
+                            bail!("invalid announcement location");
+                        }
+                        Some((lat, lon, accuracy, at))
+                    }
+                    _ => bail!("announcement location fix is required"),
+                };
+                inner.net.announce_location(fix);
+                Ok(json!({"ok": true}))
+            }
             "set_policy" => {
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
                     inner.network.store(n, Ordering::Relaxed);

@@ -232,6 +232,8 @@ pub trait Transport: Send + Sync + 'static {
     fn entry_status(&self) -> Vec<EntryStatus> {
         Vec::new()
     }
+    /// Private local scheduling input; never included in a request or announce payload.
+    fn announce_location(&self, _fix: Option<(f64, f64, f64, u64)>) {}
     /// Outbound IP permission is independent of whether a local carrier may keep syncing.
     fn ip_allowed(&self) -> bool { true }
     fn set_ip_allowed(&self, _on: bool) -> BoxFut<'_, Result<()>> {

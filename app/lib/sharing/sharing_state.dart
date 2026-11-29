@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import '../background/background_lock.dart';
 import '../background/sync_background.dart' show syncBackgroundDir, writeSyncConfig;
 import '../files.dart';
+import '../location/position_source.dart' show Fix;
 import '../settings/data_kinds.dart';
 import '../settings/data_policy.dart';
 import '../settings/space.dart' show reserveFor, totalBytesOnDisk;
@@ -56,6 +57,7 @@ class SharingState extends ChangeNotifier {
     InstallMarkerStore? installMarker,
     IdentityKeepStore? identityKeep,
     this.beforeSync,
+    this.announceLocation,
   }) : _log = log ?? ((l) => logInfo(l)),
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
@@ -81,6 +83,9 @@ class SharingState extends ChangeNotifier {
   /// Run, and waited for, before a Sync now round starts: the notebook pass that writes pending notebook changes into the share
   /// folder (it otherwise runs 2 s after a change and every 2 minutes), so the round carries the latest change.
   final Future<void> Function()? beforeSync;
+
+  /// Reads only the existing location owner's latest fix. Never starts GPS or asks permission.
+  final Fix? Function()? announceLocation;
 
   Future<void> _prepare() async {
     try {
@@ -805,6 +810,7 @@ class _PhoneDriver implements SharingDriver {
         await s._multicast!.acquire();
       }
       _core = await s._opener(config);
+      _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
       lock.engineStarted(kSyncWork);
       // A key the engine has just made (every copy was gone) is kept now; a copy that cannot be written is tried at the next start.
       if (marker != null && keep != null) {
@@ -816,6 +822,7 @@ class _PhoneDriver implements SharingDriver {
       }
       await _writeSnapshot();
       await _applyPolicy();
+      await _feedAnnounceLocation();
       await refresh();
       await _retire();
       await _repointAll();
@@ -1002,6 +1009,29 @@ class _PhoneDriver implements SharingDriver {
     }
   }
 
+  String? _sentAnnounceLocation;
+
+  Future<void> _feedAnnounceLocation() async {
+    final source = s.announceLocation, core = _core;
+    if (_disposed || source == null || core == null) return;
+    final f = source();
+    final age = f == null ? null : DateTime.now().difference(f.time);
+    final valid = f != null && f.lat.isFinite && f.lon.isFinite && f.lat.abs() <= 90 && f.lon.abs() <= 180 &&
+        f.accuracyM.isFinite && f.accuracyM >= 0 && f.accuracyM <= 50 && age != null && !age.isNegative && age <= const Duration(minutes: 2);
+    final args = <String, Object?>{'fix': valid ? <String, Object?>{
+      'lat': f.lat, 'lon': f.lon, 'accuracy_m': f.accuracyM, 'at_ms': f.time.millisecondsSinceEpoch,
+    } : null};
+    final encoded = jsonEncode(args);
+    if (encoded == _sentAnnounceLocation) return;
+    try {
+      await core.call('set_announce_location', args);
+      if (!_disposed) _sentAnnounceLocation = encoded;
+    } catch (e) {
+      // A scheduling hint must never stop sync, and positions must never reach a log.
+      s._log('Announcement location unavailable (${e.runtimeType})');
+    }
+  }
+
   final _diagnostics = SyncDiagnostics();
 
   @override
@@ -1036,6 +1066,7 @@ class _PhoneDriver implements SharingDriver {
     _tickBusy = true;
     try {
       if (_bluetooth != null) await _applyPolicy();
+      await _feedAnnounceLocation();
       // The engine's lines said since the last look (the one-time store move's summary, left-out files and dropped tags) go to
       // the app's log (cache.log) as well as the Activity.
       s._drainNow();
