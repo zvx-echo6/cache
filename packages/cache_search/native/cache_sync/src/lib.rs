@@ -25,6 +25,8 @@ pub mod transport;
 #[cfg(test)]
 mod runtime_tests;
 mod ip_policy;
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub mod test_round_trace;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
 #[cfg(target_os = "android")]
@@ -1049,6 +1051,8 @@ struct Inner {
     /// (the first cause that woke it since it last ran).
     due_why: Mutex<HashMap<String, String>>,
     wake_why: Mutex<Option<String>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    test_round_trace: std::sync::OnceLock<test_round_trace::Target>,
     /// When each linked device was last asked in a round (the safety round counts from it).
     last_contact: Mutex<HashMap<String, Instant>>,
     /// Folders whose counter or epoch moved and whose linked devices have not been told yet, and the wake that says so.
@@ -2160,6 +2164,11 @@ impl Inner {
         self.summary_peers.lock().unwrap().contains(peer) || !self.mirror_files(peer, &[]).is_empty()
     }
 
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    fn trace_round_phase(&self, phase: test_round_trace::Phase, counts: bool) {
+        if let Some(target) = self.test_round_trace.get() { target.record(phase, test_round_trace::Cause::None, counts); }
+    }
+
     /// Whether `peer` needs no timer round: it answers summaries, was last reached over Reticulum (so it sends notices and is
     /// found again when reachable), and its last round was good. Any other device keeps today's round every interval.
     fn quiet_peer(&self, peer: &str) -> bool {
@@ -3014,7 +3023,11 @@ impl Inner {
 
     /// A round over what `scope` covers only (Sync now for one device, one kind or one item); the same steps as [`Inner::round`].
     async fn round_with(self: &Arc<Self>, scope: &Scope) {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
         let _one = self.round.lock().await;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.trace_round_phase(test_round_trace::Phase::Acquired, scope.counts());
         if !self.store_ready.load(Ordering::SeqCst) {
             // The file store is being moved to its new format; nothing is scanned or fetched until it is done.
             return;
@@ -3162,6 +3175,12 @@ impl Inner {
         if scope.counts() {
             run.rounds += 1;
             run.last_round = Some(now_ms());
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        {
+            let rounds = run.rounds;
+            drop(run);
+            if let Some(target) = self.test_round_trace.get() { target.completed(scope.counts(), rounds); }
         }
     }
 
@@ -4098,6 +4117,10 @@ impl SyncEngine {
                     inner2.loop_scope()
                 };
                 first = false;
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if let Some(target) = inner2.test_round_trace.get() {
+                    target.record(test_round_trace::Phase::Selected, test_round_trace::Cause::reasons(&causes), scope.counts());
+                }
                 inner2.say_round(&causes, asks);
                 // The round runs as a task of its own: if it panics, only that round ends, and the next one comes after the usual
                 // wait (in the loop itself a panic would end every later round until the app is started again).
@@ -4300,6 +4323,8 @@ impl SyncEngine {
             wake_due: Notify::new(),
             due_why: Mutex::new(HashMap::new()),
             wake_why: Mutex::new(None),
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            test_round_trace: std::sync::OnceLock::new(),
             last_contact: Mutex::new(HashMap::new()),
             notice_dirty: Mutex::new(HashSet::new()),
             notice_wake: Notify::new(),
@@ -4444,6 +4469,13 @@ impl SyncEngine {
         Ok(json!({"ok": true, "peer": hello.key, "name": hello.name}))
     }
 
+    /// Debug test hook only: one fixture-owned, bounded sink; no client method or release symbol.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn test_set_round_trace(&self, endpoint: test_round_trace::Endpoint, trace: Arc<test_round_trace::RoundTrace>) -> bool {
+        let run = self.inner.run.lock().unwrap();
+        self.inner.test_round_trace.set(test_round_trace::Target { trace, endpoint, rounds: AtomicU64::new(run.rounds) }).is_ok()
+    }
+
     /// The whole interface: `method` with JSON `args`, a JSON answer. Errors come back as `{"error": "..."}` from the C ABI.
     pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
         let inner = &self.inner;
@@ -4483,6 +4515,10 @@ impl SyncEngine {
                 // One whole round now, and back when it is over.
                 let inner2 = inner.clone();
                 let scope = Scope { peer: s("peer"), ..Scope::default() };
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if let Some(target) = inner2.test_round_trace.get() {
+                    target.record(test_round_trace::Phase::Selected, test_round_trace::Cause::Manual, scope.counts());
+                }
                 self.rt.block_on(async move { inner2.round_with(&scope).await });
                 Ok(json!({}))
             }

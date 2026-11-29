@@ -79,6 +79,8 @@ struct Pair {
     port: u16,
     a: Option<SyncEngine>,
     b: Option<SyncEngine>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    round_trace: Option<std::sync::Arc<cache_sync::test_round_trace::RoundTrace>>,
 }
 
 impl Pair {
@@ -137,12 +139,23 @@ fn pair(files: &[(&str, &str)], hooks_a: &[&str], hooks_b: &[&str], ta: (u64, u6
     }
     let a = eng(&da, "Desk", Some(port), None, ta.0, ta.1);
     let b = eng(&db, "Phone", None, Some(port), tb.0, tb.1);
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    let round_trace = if hooks_a.contains(&"trace-idle-rounds") && hooks_b.contains(&"trace-idle-rounds") {
+        use cache_sync::test_round_trace::{Endpoint, RoundTrace};
+        let trace = std::sync::Arc::new(RoundTrace::default());
+        assert!(a.test_set_round_trace(Endpoint::A, trace.clone()));
+        assert!(b.test_set_round_trace(Endpoint::B, trace.clone()));
+        Some(trace)
+    } else { None };
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     wait("both sides to hold the address", 20, || saved_peer(&da)["rns"]["dest"].is_string() && saved_peer(&db)["rns"]["dest"].is_string());
     call(&a, "share_add", json!({"id": "fam", "name": "Family", "path": fa}));
     call(&b, "share_add", json!({"id": "fam", "name": "Family", "path": fb}));
-    Pair { _tmp: tmp, da, db, fa, fb, port, a: Some(a), b: Some(b) }
+    Pair { _tmp: tmp, da, db, fa, fb, port, a: Some(a), b: Some(b),
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        round_trace,
+    }
 }
 
 fn close(mut t: Pair) {
@@ -214,23 +227,42 @@ fn an_entry_added_on_a_reaches_a_quiet_b_within_seconds() {
     close(t);
 }
 
+// Fixed metadata only. Reading the status/counters sends no requests and wakes no round.
+type IdleEndpointSnapshot = (bool, u64, (u64, u64, u64), (u64, u64), bool);
+fn idle_snapshot(t: &Pair) -> [IdleEndpointSnapshot; 2] {
+    [(t.a(), &t.da), (t.b(), &t.db)].map(|(e, dir)| {
+        let status = call(e, "status", json!({}));
+        let error = status["peers"].as_array().unwrap().iter().any(|p| !p["error"].is_null());
+        (quiet(e, &peer_id(dir)), status["rounds"].as_u64().unwrap(), asked(e), notices(e), error)
+    })
+}
+
+fn idle_failure_trace(t: &Pair) -> String {
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    if let Some(trace) = &t.round_trace { return format!("{:?}", trace.snapshot()); }
+    let _ = t;
+    "diagnostics disabled".to_string()
+}
+
 // --- Nothing runs on a timer between two devices that answer summaries ---
 
 #[test]
 fn two_idle_summary_devices_make_no_rounds_after_the_first_catch_up() {
     // Timer 5 s on both: the old behaviour is a round every 5 s on each.
-    let t = pair(&[("first.txt", "one")], &[], &[], (5, 600), (5, 600));
+    let t = pair(&[("first.txt", "one")], &["trace-idle-rounds"], &["trace-idle-rounds"], (5, 600), (5, 600));
     let fb = t.fb.clone();
     t.until("the first file on B", || fb.join("first.txt").exists());
     t.settle();
+    let settled = idle_snapshot(&t);
     // Past anything the catch-up woke (a reachable-again note at the start, the last round's own wake).
     std::thread::sleep(Duration::from_secs(12));
+    let idle_start = idle_snapshot(&t);
     let (a0, b0) = (rounds(t.a()), rounds(t.b()));
     // Nothing happening is the point here, so this one is a fixed wait: 4 timer intervals.
     std::thread::sleep(Duration::from_secs(20));
     let (da, db) = (rounds(t.a()) - a0, rounds(t.b()) - b0);
-    eprintln!("rounds over 20 s: A {da}, B {db}");
-    assert!(da == 0 && db == 0, "idle summary devices still ran rounds: A {da}, B {db}");
+    let idle_end = idle_snapshot(&t);
+    assert!(da == 0 && db == 0, "idle summary devices still ran rounds: A {da}, B {db}; snapshots [quiet, rounds, asked, notices, error]: settled={settled:?} start={idle_start:?} end={idle_end:?}; {}", idle_failure_trace(&t));
     close(t);
 }
 
