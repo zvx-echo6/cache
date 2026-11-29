@@ -1,0 +1,1706 @@
+[
+  {
+    "page": 1,
+    "key": "roster",
+    "mode": "text",
+    "rect": [
+      199.035,
+      711.517,
+      337.365,
+      723.982
+    ],
+    "source": "form1[0].P1[0].title[0].roster[0]"
+  },
+  {
+    "page": 1,
+    "key": "evac",
+    "mode": "equals:Urgent",
+    "rect": [
+      148.635,
+      695.919,
+      158.635,
+      705.919
+    ],
+    "source": "form1[0].P1[0].title[0].evac_urgent[0]"
+  },
+  {
+    "page": 1,
+    "key": "evac",
+    "mode": "equals:Priority",
+    "rect": [
+      206.235,
+      695.919,
+      216.235,
+      705.919
+    ],
+    "source": "form1[0].P1[0].title[0].evac_priority[0]"
+  },
+  {
+    "page": 1,
+    "key": "evac",
+    "mode": "equals:Routine",
+    "rect": [
+      267.435,
+      695.919,
+      277.435,
+      705.919
+    ],
+    "source": "form1[0].P1[0].title[0].evac_routine[0]"
+  },
+  {
+    "page": 2,
+    "key": "roster",
+    "mode": "text",
+    "rect": [
+      199.035,
+      724.658,
+      337.365,
+      740.182
+    ],
+    "source": "form1[0].P2[0].title[0].roster[0]"
+  },
+  {
+    "page": 2,
+    "key": "evac",
+    "mode": "equals:Urgent",
+    "rect": [
+      148.635,
+      709.06,
+      158.635,
+      719.06
+    ],
+    "source": "form1[0].P2[0].title[0].evac_urgent[0]"
+  },
+  {
+    "page": 2,
+    "key": "evac",
+    "mode": "equals:Priority",
+    "rect": [
+      206.235,
+      709.06,
+      216.235,
+      719.06
+    ],
+    "source": "form1[0].P2[0].title[0].evac_priority[0]"
+  },
+  {
+    "page": 2,
+    "key": "evac",
+    "mode": "equals:Routine",
+    "rect": [
+      267.435,
+      709.06,
+      277.435,
+      719.06
+    ],
+    "source": "form1[0].P2[0].title[0].evac_routine[0]"
+  },
+  {
+    "page": 1,
+    "key": "name",
+    "mode": "text",
+    "rect": [
+      109.035,
+      671.736,
+      294.165,
+      684.201
+    ],
+    "source": "form1[0].P1[0].info[0].name[0]"
+  },
+  {
+    "page": 1,
+    "key": "last4",
+    "mode": "text",
+    "rect": [
+      343.035,
+      671.736,
+      391.365,
+      684.201
+    ],
+    "source": "form1[0].P1[0].info[0].last4[0]"
+  },
+  {
+    "page": 1,
+    "key": "date",
+    "mode": "text",
+    "rect": [
+      223.016,
+      656.435,
+      296.546,
+      668.9
+    ],
+    "source": "form1[0].P1[0].info[0].date[0]"
+  },
+  {
+    "page": 1,
+    "key": "time",
+    "mode": "text",
+    "rect": [
+      341.816,
+      656.435,
+      393.746,
+      668.9
+    ],
+    "source": "form1[0].P1[0].info[0].time[0]"
+  },
+  {
+    "page": 1,
+    "key": "service",
+    "mode": "text",
+    "rect": [
+      87.435,
+      641.134,
+      132.165,
+      653.599
+    ],
+    "source": "form1[0].P1[0].info[0].service[0]"
+  },
+  {
+    "page": 1,
+    "key": "unit",
+    "mode": "text",
+    "rect": [
+      170.235,
+      641.134,
+      258.165,
+      653.599
+    ],
+    "source": "form1[0].P1[0].info[0].unit[0]"
+  },
+  {
+    "page": 1,
+    "key": "allergies",
+    "mode": "text",
+    "rect": [
+      332.235,
+      641.134,
+      391.365,
+      653.599
+    ],
+    "source": "form1[0].P1[0].info[0].allergies[0]"
+  },
+  {
+    "page": 1,
+    "key": "sex",
+    "mode": "equals:M",
+    "rect": [
+      69.435,
+      657.668,
+      79.435,
+      667.668
+    ],
+    "source": "form1[0].P1[0].info[0].male[0]"
+  },
+  {
+    "page": 1,
+    "key": "sex",
+    "mode": "equals:F",
+    "rect": [
+      103.635,
+      657.668,
+      113.635,
+      667.668
+    ],
+    "source": "form1[0].P1[0].info[0].female[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Artillery",
+    "mode": "mechanism:Artillery",
+    "rect": [
+      44.235,
+      602.586,
+      54.235,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_artillery[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Blunt",
+    "mode": "mechanism:Blunt",
+    "rect": [
+      116.235,
+      602.586,
+      126.235,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_blunt[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Burn",
+    "mode": "mechanism:Burn",
+    "rect": [
+      163.035,
+      602.586,
+      173.035,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_burn[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Fall",
+    "mode": "mechanism:Fall",
+    "rect": [
+      209.835,
+      602.586,
+      219.835,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_fall[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Grenade",
+    "mode": "mechanism:Grenade",
+    "rect": [
+      253.035,
+      602.586,
+      263.035,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_grenade[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_GSW",
+    "mode": "mechanism:GSW",
+    "rect": [
+      314.235,
+      602.586,
+      324.235,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_gsw[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_IED",
+    "mode": "mechanism:IED",
+    "rect": [
+      361.035,
+      602.586,
+      371.035,
+      612.586
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_ied[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Landmine",
+    "mode": "mechanism:Landmine",
+    "rect": [
+      44.235,
+      587.285,
+      54.235,
+      597.285
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_landmine[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_MVC",
+    "mode": "mechanism:MVC",
+    "rect": [
+      116.235,
+      587.285,
+      126.235,
+      597.285
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_mvc[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_RPG",
+    "mode": "mechanism:RPG",
+    "rect": [
+      163.035,
+      587.285,
+      173.035,
+      597.285
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_rpg[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_Other",
+    "mode": "mechanism:Other",
+    "rect": [
+      209.835,
+      587.285,
+      219.835,
+      597.285
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_other[0]"
+  },
+  {
+    "page": 1,
+    "key": "mechanism_other",
+    "mode": "other",
+    "rect": [
+      260.235,
+      586.052,
+      391.365,
+      598.517
+    ],
+    "source": "form1[0].P1[0].mech[0].mechanism_specify[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_right_arm_type",
+    "mode": "text",
+    "rect": [
+      76.995,
+      527.911,
+      117.765,
+      540.376
+    ],
+    "source": "form1[0].P1[0].injury[0].r_arm_r_leg[0].#subform[0].r_arm_type[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_right_arm_time",
+    "mode": "text",
+    "rect": [
+      76.995,
+      512.61,
+      117.765,
+      525.075
+    ],
+    "source": "form1[0].P1[0].injury[0].r_arm_r_leg[0].#subform[0].r_arm_time[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_left_arm_type",
+    "mode": "text",
+    "rect": [
+      253.395,
+      527.911,
+      294.165,
+      540.376
+    ],
+    "source": "form1[0].P1[0].injury[0].r_body_and_left[0].#subform[0].#subform[1].l_arm_type[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_left_arm_time",
+    "mode": "text",
+    "rect": [
+      253.395,
+      512.61,
+      294.165,
+      525.075
+    ],
+    "source": "form1[0].P1[0].injury[0].r_body_and_left[0].#subform[0].#subform[1].l_arm_time[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_right_leg_type",
+    "mode": "text",
+    "rect": [
+      76.995,
+      355.469,
+      117.765,
+      367.934
+    ],
+    "source": "form1[0].P1[0].injury[0].r_arm_r_leg[0].#subform[1].r_leg_type[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_right_leg_time",
+    "mode": "text",
+    "rect": [
+      76.995,
+      340.168,
+      117.765,
+      352.633
+    ],
+    "source": "form1[0].P1[0].injury[0].r_arm_r_leg[0].#subform[1].r_leg_time[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_left_leg_type",
+    "mode": "text",
+    "rect": [
+      253.395,
+      355.469,
+      294.165,
+      367.934
+    ],
+    "source": "form1[0].P1[0].injury[0].r_body_and_left[0].#subform[0].#subform[2].l_leg_type[0]"
+  },
+  {
+    "page": 1,
+    "key": "tq_left_leg_time",
+    "mode": "text",
+    "rect": [
+      253.395,
+      340.168,
+      294.165,
+      352.633
+    ],
+    "source": "form1[0].P1[0].injury[0].r_body_and_left[0].#subform[0].#subform[2].l_leg_time[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_time",
+    "mode": "text",
+    "rect": [
+      163.035,
+      294.991,
+      216.765,
+      307.456
+    ],
+    "source": "form1[0].P1[0].signs[0].time1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_pulse",
+    "mode": "pulse:1",
+    "rect": [
+      163.035,
+      279.69,
+      216.765,
+      292.155
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pulse1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_systolic",
+    "mode": "text",
+    "rect": [
+      163.035,
+      264.389,
+      183.466,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureA1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_diastolic",
+    "mode": "text",
+    "rect": [
+      196.336,
+      264.389,
+      216.767,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureB1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_respiratory",
+    "mode": "text",
+    "rect": [
+      163.035,
+      249.088,
+      216.765,
+      261.553
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].respRate1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_oxygen",
+    "mode": "text",
+    "rect": [
+      163.035,
+      233.787,
+      216.765,
+      246.252
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].o2sat1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_avpu",
+    "mode": "text",
+    "rect": [
+      160.92,
+      218.486,
+      218.88,
+      230.951
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].avpu1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v1_pain",
+    "mode": "text",
+    "rect": [
+      160.92,
+      203.185,
+      218.88,
+      215.65
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pain1[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_time",
+    "mode": "text",
+    "rect": [
+      222.435,
+      294.991,
+      276.165,
+      307.456
+    ],
+    "source": "form1[0].P1[0].signs[0].time2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_pulse",
+    "mode": "pulse:2",
+    "rect": [
+      222.435,
+      279.69,
+      276.165,
+      292.155
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pulse2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_systolic",
+    "mode": "text",
+    "rect": [
+      222.437,
+      264.389,
+      242.868,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureA2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_diastolic",
+    "mode": "text",
+    "rect": [
+      255.738,
+      264.389,
+      276.169,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureB2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_respiratory",
+    "mode": "text",
+    "rect": [
+      222.435,
+      249.088,
+      276.165,
+      261.553
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].respRate2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_oxygen",
+    "mode": "text",
+    "rect": [
+      222.435,
+      233.787,
+      276.165,
+      246.252
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].o2sat2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_avpu",
+    "mode": "text",
+    "rect": [
+      220.32,
+      218.486,
+      278.28,
+      230.951
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].avpu2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v2_pain",
+    "mode": "text",
+    "rect": [
+      220.32,
+      203.185,
+      278.28,
+      215.65
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pain2[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_time",
+    "mode": "text",
+    "rect": [
+      281.835,
+      294.991,
+      335.565,
+      307.456
+    ],
+    "source": "form1[0].P1[0].signs[0].time3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_pulse",
+    "mode": "pulse:3",
+    "rect": [
+      281.835,
+      279.69,
+      335.565,
+      292.155
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pulse3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_systolic",
+    "mode": "text",
+    "rect": [
+      281.839,
+      264.389,
+      302.27,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureA3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_diastolic",
+    "mode": "text",
+    "rect": [
+      315.14,
+      264.389,
+      335.571,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureB3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_respiratory",
+    "mode": "text",
+    "rect": [
+      281.835,
+      249.088,
+      335.565,
+      261.553
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].respRate3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_oxygen",
+    "mode": "text",
+    "rect": [
+      281.835,
+      233.787,
+      335.565,
+      246.252
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].o2sat3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_avpu",
+    "mode": "text",
+    "rect": [
+      279.72,
+      218.486,
+      337.68,
+      230.951
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].avpu3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v3_pain",
+    "mode": "text",
+    "rect": [
+      279.72,
+      203.185,
+      337.68,
+      215.65
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pain3[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_time",
+    "mode": "text",
+    "rect": [
+      341.235,
+      294.991,
+      394.965,
+      307.456
+    ],
+    "source": "form1[0].P1[0].signs[0].time4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_pulse",
+    "mode": "pulse:4",
+    "rect": [
+      341.235,
+      279.69,
+      394.965,
+      292.155
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pulse4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_systolic",
+    "mode": "text",
+    "rect": [
+      341.241,
+      264.389,
+      361.672,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureA4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_diastolic",
+    "mode": "text",
+    "rect": [
+      374.542,
+      264.389,
+      394.965,
+      276.854
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].bloodPressureB4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_respiratory",
+    "mode": "text",
+    "rect": [
+      341.235,
+      249.088,
+      394.965,
+      261.553
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].respRate4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_oxygen",
+    "mode": "text",
+    "rect": [
+      341.235,
+      233.787,
+      394.965,
+      246.252
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].o2sat4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_avpu",
+    "mode": "text",
+    "rect": [
+      339.12,
+      218.486,
+      397.08,
+      230.951
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].avpu4[0]"
+  },
+  {
+    "page": 1,
+    "key": "v4_pain",
+    "mode": "text",
+    "rect": [
+      339.12,
+      203.185,
+      397.08,
+      215.65
+    ],
+    "source": "form1[0].P1[0].signs[0].#subform[0].pain4[0]"
+  },
+  {
+    "page": 2,
+    "key": "tq_category_Extremity",
+    "mode": "flag",
+    "rect": [
+      78.12,
+      673.87,
+      88.12,
+      683.87
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_TQ_Extremity[0]"
+  },
+  {
+    "page": 2,
+    "key": "tq_category_Junctional",
+    "mode": "flag",
+    "rect": [
+      142.92,
+      673.87,
+      152.92,
+      683.87
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_TQ_Junctional[0]"
+  },
+  {
+    "page": 2,
+    "key": "tq_category_Truncal",
+    "mode": "flag",
+    "rect": [
+      214.92,
+      673.87,
+      224.92,
+      683.87
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_TQ_Truncal[0]"
+  },
+  {
+    "page": 2,
+    "key": "dressing_Hemostatic",
+    "mode": "flag",
+    "rect": [
+      108.72,
+      658.569,
+      118.72,
+      668.569
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_Dressing_Hemostatic[0]"
+  },
+  {
+    "page": 2,
+    "key": "dressing_Pressure",
+    "mode": "flag",
+    "rect": [
+      184.32,
+      658.569,
+      194.32,
+      668.569
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_Dressing_Pressure[0]"
+  },
+  {
+    "page": 2,
+    "key": "dressing_Other",
+    "mode": "flag",
+    "rect": [
+      249.12,
+      658.569,
+      259.12,
+      668.569
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_Dressing_Other[0]"
+  },
+  {
+    "page": 2,
+    "key": "airway_Intact",
+    "mode": "flag",
+    "rect": [
+      54.72,
+      643.268,
+      64.72,
+      653.268
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_A_Intact[0]"
+  },
+  {
+    "page": 2,
+    "key": "airway_NPA",
+    "mode": "flag",
+    "rect": [
+      99.72,
+      643.268,
+      109.72,
+      653.268
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_A_NPA[0]"
+  },
+  {
+    "page": 2,
+    "key": "airway_CRIC",
+    "mode": "flag",
+    "rect": [
+      139.32,
+      643.268,
+      149.32,
+      653.268
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_A_CRIC[0]"
+  },
+  {
+    "page": 2,
+    "key": "airway_ET-Tube",
+    "mode": "flag",
+    "rect": [
+      184.32,
+      643.268,
+      194.32,
+      653.268
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_A_ET-Tube[0]"
+  },
+  {
+    "page": 2,
+    "key": "airway_SGA",
+    "mode": "flag",
+    "rect": [
+      249.12,
+      643.268,
+      259.12,
+      653.268
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_A_SGA[0]"
+  },
+  {
+    "page": 2,
+    "key": "breathing_O2",
+    "mode": "flag",
+    "rect": [
+      54.72,
+      627.967,
+      64.72,
+      637.967
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_B_O2[0]"
+  },
+  {
+    "page": 2,
+    "key": "breathing_Needle-D",
+    "mode": "flag",
+    "rect": [
+      87.12,
+      627.967,
+      97.12,
+      637.967
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_B_NeedleD[0]"
+  },
+  {
+    "page": 2,
+    "key": "breathing_Chest-Tube",
+    "mode": "flag",
+    "rect": [
+      148.32,
+      627.967,
+      158.32,
+      637.967
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_B_Chest-Tube[0]"
+  },
+  {
+    "page": 2,
+    "key": "breathing_Chest-Seal",
+    "mode": "flag",
+    "rect": [
+      223.92,
+      627.967,
+      233.92,
+      637.967
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_B_ChestSeal[0]"
+  },
+  {
+    "page": 2,
+    "key": "tq_types",
+    "mode": "text",
+    "rect": [
+      303.435,
+      672.637,
+      391.365,
+      685.102
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_TQ_type[0]"
+  },
+  {
+    "page": 2,
+    "key": "dressing_types",
+    "mode": "text",
+    "rect": [
+      303.435,
+      657.336,
+      391.365,
+      669.801
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_C_Dressing_type[0]"
+  },
+  {
+    "page": 2,
+    "key": "airway_types",
+    "mode": "text",
+    "rect": [
+      303.435,
+      642.035,
+      391.365,
+      654.5
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_A_type[0]"
+  },
+  {
+    "page": 2,
+    "key": "breathing_types",
+    "mode": "text",
+    "rect": [
+      303.435,
+      626.734,
+      391.365,
+      639.199
+    ],
+    "source": "form1[0].P2[0].treatments[0].CAB[0].treatment_B_type[0]"
+  },
+  {
+    "page": 2,
+    "key": "hypothermia_type",
+    "mode": "text",
+    "rect": [
+      235.035,
+      345.21,
+      391.365,
+      357.675
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_type[0]"
+  },
+  {
+    "page": 2,
+    "key": "notes",
+    "mode": "notes",
+    "rect": [
+      33.435,
+      235.05,
+      394.965,
+      324.014
+    ],
+    "source": "form1[0].P2[0].notes[0]"
+  },
+  {
+    "page": 2,
+    "key": "responder",
+    "mode": "text",
+    "rect": [
+      123.435,
+      207.509,
+      283.365,
+      220.672
+    ],
+    "source": "form1[0].P2[0].FR[0].firstResponder_name[0]"
+  },
+  {
+    "page": 2,
+    "key": "responder_last4",
+    "mode": "text",
+    "rect": [
+      343.035,
+      207.509,
+      391.365,
+      220.672
+    ],
+    "source": "form1[0].P2[0].FR[0].firstResponder_last4[0]"
+  },
+  {
+    "page": 2,
+    "key": "other_Combat pill pack",
+    "mode": "flag",
+    "rect": [
+      87.435,
+      361.744,
+      97.435,
+      371.744
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_CombatPillPack[0]"
+  },
+  {
+    "page": 2,
+    "key": "other_Eye shield",
+    "mode": "flag",
+    "rect": [
+      195.435,
+      361.744,
+      205.435,
+      371.744
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_EyeShield[0]"
+  },
+  {
+    "page": 2,
+    "key": "other_Splint",
+    "mode": "flag",
+    "rect": [
+      332.235,
+      361.744,
+      342.235,
+      371.744
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_Splint[0]"
+  },
+  {
+    "page": 2,
+    "key": "other_Hypothermia prevention",
+    "mode": "flag",
+    "rect": [
+      62.235,
+      346.443,
+      72.235,
+      356.443
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_HypothermiaPrevention[0]"
+  },
+  {
+    "page": 2,
+    "key": "eye_right",
+    "mode": "flag",
+    "rect": [
+      274.635,
+      361.744,
+      284.635,
+      371.744
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_R[0]"
+  },
+  {
+    "page": 2,
+    "key": "eye_left",
+    "mode": "flag",
+    "rect": [
+      303.435,
+      361.744,
+      313.435,
+      371.744
+    ],
+    "source": "form1[0].P2[0].treatments[0].other[0].treatment_other_L[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_1_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      586.953,
+      238.365,
+      602.477
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Name1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_1_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      586.953,
+      290.565,
+      602.477
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Volume1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_1_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      586.953,
+      342.765,
+      602.477
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Route1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_1_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      586.953,
+      394.965,
+      602.477
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Time1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_2_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      568.593,
+      238.365,
+      584.117
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Name2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_2_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      568.593,
+      290.565,
+      584.117
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Volume2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_2_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      568.593,
+      342.765,
+      584.117
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Route2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Fluid_2_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      568.593,
+      394.965,
+      584.117
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[1].treatment_C_Fluid_Time2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_1_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      550.233,
+      238.365,
+      565.757
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Name1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_1_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      550.233,
+      290.565,
+      565.757
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Volume1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_1_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      550.233,
+      342.765,
+      565.757
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Route1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_1_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      550.233,
+      394.965,
+      565.757
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Time1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_2_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      531.873,
+      238.365,
+      547.397
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Name2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_2_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      531.873,
+      290.565,
+      547.397
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Volume2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_2_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      531.873,
+      342.765,
+      547.397
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Route2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Blood product_2_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      531.873,
+      394.965,
+      547.397
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[0].#subform[2].treatment_C_BloodProduct_Time2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_1_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      492.092,
+      238.365,
+      507.616
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Name1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_1_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      492.092,
+      290.565,
+      507.616
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Dose1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_1_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      492.092,
+      342.765,
+      507.616
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Route1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_1_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      492.092,
+      394.965,
+      507.616
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Time1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_2_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      473.732,
+      238.365,
+      489.256
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Name2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_2_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      473.732,
+      290.565,
+      489.256
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Dose2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_2_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      473.732,
+      342.765,
+      489.256
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Route2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_2_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      473.732,
+      394.965,
+      489.256
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Time2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_3_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      455.372,
+      238.365,
+      470.896
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Name3[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_3_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      455.372,
+      290.565,
+      470.896
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Dose3[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_3_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      455.372,
+      342.765,
+      470.896
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Route3[0]"
+  },
+  {
+    "page": 2,
+    "key": "Analgesic_3_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      455.372,
+      394.965,
+      470.896
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[4].treatment_MEDS_Analgesic_Time3[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_1_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      437.012,
+      238.365,
+      452.536
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Name1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_1_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      437.012,
+      290.565,
+      452.536
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Dose1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_1_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      437.012,
+      342.765,
+      452.536
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Route1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_1_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      437.012,
+      394.965,
+      452.536
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Time1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_2_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      418.652,
+      238.365,
+      434.176
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Name2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_2_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      418.652,
+      290.565,
+      434.176
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Dose2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_2_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      418.652,
+      342.765,
+      434.176
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Route2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Antibiotic_2_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      418.652,
+      394.965,
+      434.176
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[5].treatment_MEDS_Antibiotic_Time2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_1_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      400.292,
+      238.365,
+      415.816
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Name1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_1_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      400.292,
+      290.565,
+      415.816
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Dose1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_1_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      400.292,
+      342.765,
+      415.816
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Route1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_1_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      400.292,
+      394.965,
+      415.816
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Time1[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_2_name",
+    "mode": "text",
+    "rect": [
+      132.435,
+      381.932,
+      238.365,
+      397.456
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Name2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_2_amount",
+    "mode": "text",
+    "rect": [
+      244.035,
+      381.932,
+      290.565,
+      397.456
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Dose2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_2_route",
+    "mode": "text",
+    "rect": [
+      296.235,
+      381.932,
+      342.765,
+      397.456
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Route2[0]"
+  },
+  {
+    "page": 2,
+    "key": "Other medication_2_time",
+    "mode": "text",
+    "rect": [
+      348.435,
+      381.932,
+      394.965,
+      397.456
+    ],
+    "source": "form1[0].P2[0].treatments[0].cMEDS[0].#subform[3].#subform[6].treatment_MEDS_Other_Time2[0]"
+  }
+]

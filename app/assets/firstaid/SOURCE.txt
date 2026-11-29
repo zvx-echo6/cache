@@ -1,0 +1,5 @@
+DD Form 1380, July 2025, updated 20250721, U.S. Department of Defense.
+Official source: https://www.esd.whs.mil/Portals/54/Documents/DD/forms/dd/dd1380.pdf
+Source sha256: supplied in verification/tccc-local-2026-11-27, outside the app.
+Front/back figures extracted from the official PDF's embedded images, unmodified.
+Two official blank page backgrounds rendered at 200 dpi. No anatomy or burn percentages added.

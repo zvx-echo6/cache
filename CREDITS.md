@@ -50,6 +50,25 @@ No data, library content or language model ships inside Cache. The maps, library
 - LLVM libc++ (libc++_shared.so from the Android NDK): Apache-2.0 with LLVM exceptions.
 - Flutter and Dart (framework, engine and tools): BSD-3-Clause, Copyright the Flutter Authors and the Dart project authors. The licenses of the libraries inside the Flutter engine are listed under Open-source licenses.
 
+## First-aid guide references
+
+The offline guides contain original factual summaries based on the sources linked on each page. The choking guides follow the 2025 American Heart Association sequence, with separate infant and age-1-and-older instructions. Source illustrations and algorithm posters are not reproduced.
+
+- MedlinePlus, National Library of Medicine, First Aid: https://medlineplus.gov/firstaid.html
+- CDC, Personal Needs: https://www.cdc.gov/prepare-your-health/take-action/personal-needs.html
+- American Heart Association, 2025 Pediatric Basic Life Support, Foreign-Body Airway Obstruction: https://cpr.heart.org/en/resuscitation-science/cpr-and-ecc-guidelines/pediatric-basic-life-support
+- American Red Cross, Adult and Child Choking: https://www.redcross.org/take-a-class/resources/learn-first-aid/adult-child-choking
+- American Red Cross, Infant Choking, positioning reference: https://www.redcross.org/take-a-class/resources/learn-first-aid/infant-choking
+
+## TCCC PDF export
+
+- pdf 3.13.1 (searchable PDF creation): Apache-2.0, Copyright (C) 2017 David PHAM-VAN and contributors. https://github.com/DavBfr/dart_pdf
+- barcode 2.2.9 (a pdf dependency): Apache-2.0, Copyright (C) 2020 David PHAM-VAN and contributors. https://github.com/DavBfr/dart_barcode
+- bidi 2.0.13 (bidirectional text): MIT, Copyright (c) 2020 Mahdi K. Fard. https://github.com/xclud/dart_bidi
+- path_parsing 1.1.0 (a pdf dependency): MIT, Copyright (c) 2018 Dan Field. https://github.com/flutter/packages/tree/main/third_party/packages/path_parsing
+- DD Form 1380, July 2025, and its front/back figures: U.S. Department of Defense government form. The original layout and figures are retained for explicit two-page export. https://www.esd.whs.mil/Portals/54/Documents/DD/forms/dd/dd1380.pdf
+- Installed package license texts are retained in app/assets/firstaid/*-LICENSE; Flutter's Open-source licenses also includes these packages.
+
 ## Artwork
 
 - The Cache logo, wordmarks, app icons, launch scene and module tiles are the project's own artwork (see assets/brand in the repository).

@@ -97,7 +97,7 @@ void main() {
   });
 
   testWidgets(
-    'the five offline guides are listed after CPR and open their guide pages',
+    'the offline guides are listed after CPR and open their guide pages',
     (tester) async {
       final dir = Directory.systemTemp.createTempSync('first-aid-guides');
       final prefs = CprPrefs(settingsDirOverride: dir);
@@ -112,12 +112,12 @@ void main() {
       expect(find.text('Guides'), findsOneWidget);
       for (final guide in firstAidGuides) {
         final row = find.byKey(ValueKey('first-aid-guide-${guide.title}'));
-        await tester.ensureVisible(row);
+        await tester.scrollUntilVisible(row, 200, scrollable: find.byType(Scrollable).first);
         expect(find.text(guide.subtitle), findsOneWidget);
         await tester.tap(row);
         await tester.pumpAndSettle();
         expect(find.text(guide.title), findsOneWidget);
-        expect(find.text('What to do'), findsOneWidget);
+        expect(find.text(guide.actionsHeading), findsOneWidget);
         expect(find.byKey(const ValueKey('guide-call')), findsNothing);
         expect(
           find.textContaining(guide.actions.first),

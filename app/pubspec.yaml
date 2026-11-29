@@ -34,6 +34,7 @@ dependencies:
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
+  pdf: 3.13.1
   path_provider: ^2.1.6
   file_picker: ^13.2.0
   cache_llama:
@@ -140,6 +141,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/firstaid/
     # The road sources data file: 511 sites, WZDx feeds, key steps (schema, version, updated; a newer copy can override it later).
     - assets/roads/road_sources.json
     # The base-map template (colours are palette roles) and the map fonts that ship with the app.

@@ -12,12 +12,17 @@ class FirstAidGuide {
     this.signs,
     this.actions,
     this.source,
-    this.url,
-  );
+    this.url, {
+    this.isEmergency = true,
+    this.actionsHeading = 'What to do',
+    this.numberedActions = true,
+  });
 
   final String title, subtitle, emergency;
   final List<String> signs, actions;
   final String source, url;
+  final bool isEmergency, numberedActions;
+  final String actionsHeading;
 }
 
 const firstAidGuides = <FirstAidGuide>[
@@ -102,6 +107,64 @@ const firstAidGuides = <FirstAidGuide>[
     'MedlinePlus, National Library of Medicine, Poisoning',
     'https://medlineplus.gov/poisoning.html',
   ),
+  FirstAidGuide(
+    "Choking: adults and children",
+    "Age 1 year and older",
+    "For severe choking, call emergency services and begin first aid. These steps are for people age 1 year and older. Infants need different care.",
+    [
+      "Severe choking: Unable to speak or breathe, or a weak or silent cough.",
+      "If the person can cough strongly, encourage coughing and watch closely. Do not give back blows or thrusts while the cough is effective.",
+    ],
+    [
+      "Have someone call emergency services. If alone with a phone, use speakerphone and follow the dispatcher while helping.",
+      "Lean the person forward, supporting the chest. Give 5 separate back blows with the heel of your hand between the shoulder blades.",
+      "Give 5 abdominal thrusts: Stand behind them, put a fist just above the navel and below the breastbone, grasp it with your other hand, and pull inward and upward.",
+      "Use chest thrusts instead of abdominal thrusts if the person is pregnant or you cannot reach around their abdomen.",
+      "Alternate 5 back blows and 5 thrusts until the blockage clears or the person becomes unresponsive. Stop if normal breathing or effective coughing returns.",
+      "If unresponsive, lower them to a firm, flat surface and start CPR, beginning with compressions. Follow dispatcher instructions. When opening the airway for breaths, remove an object only if you can see it. Never sweep blindly with your fingers.",
+    ],
+    "American Red Cross, Adult and Child Choking; American Heart Association, 2025 guidance",
+    "https://www.redcross.org/take-a-class/resources/learn-first-aid/adult-child-choking",
+  ),
+  FirstAidGuide(
+    "Choking: infants",
+    "Younger than 1 year",
+    "Severe choking in an infant is an emergency. Call emergency services. Never use abdominal thrusts on an infant.",
+    [
+      "Severe choking: Unable to cry or breathe, or a weak or silent cough.",
+      "If the infant coughs effectively or makes sounds, allow coughing and watch closely for worsening.",
+    ],
+    [
+      "Have someone call emergency services. If alone with a phone, use speakerphone and follow the dispatcher while helping.",
+      "Support the head and neck. Hold the infant face down along your forearm, resting your arm on your thigh, with the head lower than the chest.",
+      "Give 5 separate back blows with the heel of your hand between the shoulder blades.",
+      "Supporting the head and neck, turn the infant face up with the head still lower than the chest. Use the heel of one hand on the breastbone to give 5 chest thrusts.",
+      "Repeat 5 back blows and 5 chest thrusts until the blockage clears or the infant becomes unresponsive. Stop if normal breathing or effective coughing returns.",
+      "If unresponsive, place the infant on a firm, flat surface and start infant CPR, beginning with compressions. Follow dispatcher instructions. When opening the airway for breaths, remove an object only if visible. Never sweep blindly with your fingers.",
+    ],
+    "American Heart Association, 2025 Pediatric Basic Life Support, Foreign-Body Airway Obstruction",
+    "https://cpr.heart.org/en/resuscitation-science/cpr-and-ecc-guidelines/pediatric-basic-life-support",
+  ),
+  FirstAidGuide(
+    "First-aid kit",
+    "A starter list to tailor",
+    "Start with basic supplies, then tailor the kit to the people, activities and places it needs to cover. This is a preparation guide, not a complete kit for every situation.",
+    [],
+    [
+      "Dressings: Adhesive bandages in useful sizes, sterile gauze pads and medical tape.",
+      "Cleaning and protection: Antiseptic wipes and disposable non-latex gloves.",
+      "Tools: Scissors, tweezers and an easy-to-read digital thermometer.",
+      "Reference: First-aid instructions and emergency contact information. Take a first-aid and CPR course so you can use supplies confidently.",
+      "Personal needs: Consider the ages, allergies, medical conditions and accessibility needs of the people using the kit. Include prescribed emergency medicines or medical devices as advised by their clinician; follow labels and storage instructions.",
+      "Activity and location: Adapt quantities and supplies for home, car, work, travel or outdoor use. Consider how many people are involved, likely injuries, trip length and distance from medical help.",
+      "Storage and upkeep: Keep supplies together and easy for intended users to find, while protecting medicines and sharp items from children. Check expiry dates and packaging; replace used, expired or damaged supplies.",
+    ],
+    "MedlinePlus, National Library of Medicine, First Aid; CDC, Personal Needs",
+    "https://medlineplus.gov/firstaid.html",
+    isEmergency: false,
+    actionsHeading: "Starter supplies and tailoring",
+    numberedActions: false,
+  ),
 ];
 
 class FirstAidGuideScreen extends StatefulWidget {
@@ -146,7 +209,7 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
-          if (_canCall)
+          if (guide.isEmergency && _canCall)
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: SizedBox(
@@ -172,7 +235,7 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
             Text(
               guide.emergency,
               style: TextStyle(
-                color: k.emergency,
+                color: guide.isEmergency ? k.emergency : k.text,
                 fontWeight: FontWeight.w700,
                 fontSize: 16,
                 height: 1.4,
@@ -202,7 +265,7 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
               ),
             ),
           ],
-          _heading(context, 'What to do'),
+          _heading(context, guide.actionsHeading),
           _card(
             context,
             Column(
@@ -212,7 +275,7 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
                     child: Text(
-                      '${i + 1}. ${guide.actions[i]}',
+                      '${guide.numberedActions ? '${i + 1}.' : '•'} ${guide.actions[i]}',
                       style: TextStyle(
                         color: k.text,
                         fontSize: 16,

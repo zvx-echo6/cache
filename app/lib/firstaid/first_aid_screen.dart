@@ -13,6 +13,8 @@ import 'cpr_metronome.dart';
 import 'cpr_prefs.dart';
 import 'emergency_number.dart';
 import 'first_aid_guides.dart';
+import 'tccc_screen.dart';
+import 'tccc_store.dart';
 
 /// WORDING (the reminder the owner approved, shown before the metronome starts).
 const String kCprReminder = 'Push hard and fast in the center of the chest, 5–6 cm (2–2.4 in) deep. Let the chest come all the way back up.';
@@ -54,6 +56,18 @@ class FirstAidScreen extends StatelessWidget {
               subtitle: Text('Keeps the beat for chest compressions', style: TextStyle(fontSize: 15, color: k.secondary)),
               trailing: Icon(Icons.chevron_right, color: k.secondary),
               onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CprScreen(prefs: prefs, feedback: feedback, canCall: canCall, openDialer: openDialer))),
+            ),
+          ),
+          Card(
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            child: ListTile(
+              key: const ValueKey('tccc-cards'),
+              minTileHeight: 72,
+              leading: Icon(Icons.assignment_outlined, color: k.accent, size: 30),
+              title: const Text('TCCC cards', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              subtitle: const Text('Record casualty details and care given'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TcccCardsScreen(store: TcccStore(supportOverride: prefs.settingsDirOverride)))),
             ),
           ),
           Padding(

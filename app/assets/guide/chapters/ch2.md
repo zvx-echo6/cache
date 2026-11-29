@@ -103,7 +103,9 @@ For bigger icons, go to ["Settings" > "Appearance"](cache://settings/appearance)
 
 ## First aid
 
-"First aid" is in "Modules", after "Notebooks". It holds one tool so far: the "CPR metronome". It keeps the beat for chest compressions. It works with no connection.
+"First aid" is in "Modules", after "Notebooks". It holds the "CPR metronome", offline first-aid guides, a first-aid kit guide and "TCCC cards". The metronome keeps the beat for chest compressions. These tools work with no connection.
+
+## Use the CPR metronome
 
 1. Open "First aid", then tap "CPR metronome".
 2. Choose "With breaths (30:2)" or "Hands-only". The chosen one has a check mark. It opens on "Hands-only".
@@ -115,11 +117,46 @@ For bigger icons, go to ["Settings" > "Appearance"](cache://settings/appearance)
 
 Each beat gives a short tick and a short vibration. Turn either one off with "Sound" and "Vibration" on the start screen. Cache remembers your choice. The tick plays even when the phone is set to silent. The screen stays on while the metronome runs.
 
+The start screen shows a reminder: "Push hard and fast in the center of the chest, 5–6 cm (2–2.4 in) deep. Let the chest come all the way back up." Under it, the line "Source: MedlinePlus, National Library of Medicine" links to [medlineplus.gov/cpr.html](https://medlineplus.gov/cpr.html).
+
+## Call emergency services from First aid
+
 "Call emergency services" is on every screen of the metronome. It opens the phone's dialer with the emergency number for your region filled in: 911 in the US and Canada, 999 in the UK, 000 in Australia, 111 in New Zealand, and 112 elsewhere. You then tap call in the dialer. Cache never places the call itself. The metronome keeps beating while the dialer is open, if Cache stays in front.
 
 - On a computer or in a browser there is no phone dialer, so the "Call emergency services" button is not shown. Everything else works, with the beat on the screen only.
 
-The start screen shows a reminder: "Push hard and fast in the center of the chest, 5–6 cm (2–2.4 in) deep. Let the chest come all the way back up." Under it, the line "Source: MedlinePlus, National Library of Medicine" links to [medlineplus.gov/cpr.html](https://medlineplus.gov/cpr.html).
+
+
+
+## Offline first-aid guides
+
+Below the metronome and TCCC cards, choose Severe bleeding, Stroke, Heart attack, Heat illness, Poisoning, Choking: adults and children, Choking: infants, or First-aid kit. The text is stored in the app. Each guide links to its source; opening that source needs a connection. On a phone, an emergency guide can open the emergency dialer without placing a call.
+
+The choking guides are separate by age. Choose the adult and child guide for someone age 1 year or older, or the infant guide for someone younger than 1 year. Follow the guide and the emergency dispatcher's instructions. The metronome's adult compression-depth reminder is not infant CPR guidance.
+
+"First-aid kit" is a preparation guide with starter supplies and advice on tailoring them to people, activities and distance from medical help. It has no checkboxes, saved inventory or reminders, and does not show the emergency-call button.
+
+## Create and edit TCCC cards
+
+Open "First aid", then "TCCC cards".
+
+1. Tap "New card". The body map opens immediately; you do not have to enter a name first.
+2. Choose "Front" or "Back". Tap the injury location. Pinch to zoom, or use the zoom and fit buttons. Tap an existing X to edit that mark.
+3. Select the recorded mechanism. "All mechanisms" shows the remaining choices from DD Form 1380. Choose only what is known.
+4. If needed, tap "Add tourniquet" at that mark. Enter the known limb, type and application time. Adding a tourniquet keeps the injury mechanism. "Remove tourniquet only" keeps the injury mark.
+5. Tap "Save card". Unknown details can stay blank. Times are not filled from the current clock. Close the details panel to return to the map; close does not save the card.
+
+"More details" contains optional patient and evacuation details, four timed observations, source-form treatments, fluids, blood products, medications, notes and responder details. "Add observation" opens the first observation. In these detailed forms, "Apply to card" returns your edits to the card; then tap "Save card". Back from a detail form cancels that form's changes. Back from the card offers to discard unsaved changes or keep editing.
+
+## TCCC card storage and sync
+
+Open "First aid", then "TCCC cards". Cards are kept in Cache on this device, separately from Notebooks, model tools and notebook sharing or sync. They are not medical treatment instructions. In a browser, cards stay in that browser's storage; clearing site data removes them. They are not sent to Cache's backend computer.
+
+To delete a saved card, return to the card list, tap its delete button and confirm "Delete". Deleting a card does not remove PDFs you already exported. Losing this device or its app data can lose these local records; keep an explicit PDF when you need a copy elsewhere.
+
+## Export a TCCC card as PDF
+
+To export, choose "Export PDF" or "Export two-sided PDF" in the card menu, review the prompt and tap "Export PDF". Choose the destination in the file picker; a browser downloads the file. The two-page PDF uses the July 2025 DD Form 1380 layout and includes recorded text and injury marks. Export does not enable syncing. Anyone you give the PDF to can read its patient information. An unsupported character or text that will not fit legibly stops export with an explanation; the record is unchanged. Canceling the file picker leaves the card unchanged.
 
 ## Tablets
 

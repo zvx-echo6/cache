@@ -1,0 +1,64 @@
+{
+  "guides": [
+    {
+      "title": "Choking: adults and children",
+      "subtitle": "Age 1 year and older",
+      "emergency": "For severe choking, call emergency services and begin first aid. These steps are for people age 1 year and older. Infants need different care.",
+      "signs": [
+        "Severe choking: Unable to speak or breathe, or a weak or silent cough.",
+        "If the person can cough strongly, encourage coughing and watch closely. Do not give back blows or thrusts while the cough is effective."
+      ],
+      "actions": [
+        "Have someone call emergency services. If alone with a phone, use speakerphone and follow the dispatcher while helping.",
+        "Lean the person forward, supporting the chest. Give 5 separate back blows with the heel of your hand between the shoulder blades.",
+        "Give 5 abdominal thrusts: Stand behind them, put a fist just above the navel and below the breastbone, grasp it with your other hand, and pull inward and upward.",
+        "Use chest thrusts instead of abdominal thrusts if the person is pregnant or you cannot reach around their abdomen.",
+        "Alternate 5 back blows and 5 thrusts until the blockage clears or the person becomes unresponsive. Stop if normal breathing or effective coughing returns.",
+        "If unresponsive, lower them to a firm, flat surface and start CPR, beginning with compressions. Follow dispatcher instructions. When opening the airway for breaths, remove an object only if you can see it. Never sweep blindly with your fingers."
+      ],
+      "source": "American Red Cross, Adult and Child Choking; American Heart Association, 2025 guidance",
+      "url": "https://www.redcross.org/take-a-class/resources/learn-first-aid/adult-child-choking",
+      "emergencyGuide": true
+    },
+    {
+      "title": "Choking: infants",
+      "subtitle": "Younger than 1 year",
+      "emergency": "Severe choking in an infant is an emergency. Call emergency services. Never use abdominal thrusts on an infant.",
+      "signs": [
+        "Severe choking: Unable to cry or breathe, or a weak or silent cough.",
+        "If the infant coughs effectively or makes sounds, allow coughing and watch closely for worsening."
+      ],
+      "actions": [
+        "Have someone call emergency services. If alone with a phone, use speakerphone and follow the dispatcher while helping.",
+        "Support the head and neck. Hold the infant face down along your forearm, resting your arm on your thigh, with the head lower than the chest.",
+        "Give 5 separate back blows with the heel of your hand between the shoulder blades.",
+        "Supporting the head and neck, turn the infant face up with the head still lower than the chest. Use the heel of one hand on the breastbone to give 5 chest thrusts.",
+        "Repeat 5 back blows and 5 chest thrusts until the blockage clears or the infant becomes unresponsive. Stop if normal breathing or effective coughing returns.",
+        "If unresponsive, place the infant on a firm, flat surface and start infant CPR, beginning with compressions. Follow dispatcher instructions. When opening the airway for breaths, remove an object only if visible. Never sweep blindly with your fingers."
+      ],
+      "source": "American Heart Association, 2025 Pediatric Basic Life Support, Foreign-Body Airway Obstruction",
+      "url": "https://cpr.heart.org/en/resuscitation-science/cpr-and-ecc-guidelines/pediatric-basic-life-support",
+      "emergencyGuide": true
+    },
+    {
+      "title": "First-aid kit",
+      "subtitle": "A starter list to tailor",
+      "emergency": "Start with basic supplies, then tailor the kit to the people, activities and places it needs to cover. This is a preparation guide, not a complete kit for every situation.",
+      "signs": [],
+      "actionsHeading": "Starter supplies and tailoring",
+      "actions": [
+        "Dressings: Adhesive bandages in useful sizes, sterile gauze pads and medical tape.",
+        "Cleaning and protection: Antiseptic wipes and disposable non-latex gloves.",
+        "Tools: Scissors, tweezers and an easy-to-read digital thermometer.",
+        "Reference: First-aid instructions and emergency contact information. Take a first-aid and CPR course so you can use supplies confidently.",
+        "Personal needs: Consider the ages, allergies, medical conditions and accessibility needs of the people using the kit. Include prescribed emergency medicines or medical devices as advised by their clinician; follow labels and storage instructions.",
+        "Activity and location: Adapt quantities and supplies for home, car, work, travel or outdoor use. Consider how many people are involved, likely injuries, trip length and distance from medical help.",
+        "Storage and upkeep: Keep supplies together and easy for intended users to find, while protecting medicines and sharp items from children. Check expiry dates and packaging; replace used, expired or damaged supplies."
+      ],
+      "source": "MedlinePlus, National Library of Medicine, First Aid; CDC, Personal Needs",
+      "url": "https://medlineplus.gov/firstaid.html",
+      "emergencyGuide": false,
+      "numberedActions": false
+    }
+  ]
+}
