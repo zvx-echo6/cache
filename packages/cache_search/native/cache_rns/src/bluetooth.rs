@@ -236,6 +236,138 @@ mod tests {
         fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {}
     }
 
+    /// Exercises the pinned native bridge, not a mock policy or a physical Apple adapter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejecting_a_duplicate_keeps_the_admitted_ios_gatt_connection() {
+        use personal_rns::interfaces::bluetooth_auto::{AppleHost, Control, PeerDiscoveryGroups, CONTROL_MAX_LEN};
+        use personal_rns::interfaces::DiscoveryGroupSet;
+
+        async fn wait(what: &str, mut ready: impl FnMut() -> bool) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < end, "{what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        async fn setup() -> (RnsNode, AndroidSession, AndroidBleBridge, BleIdentity) {
+            let key = SecretKey::generate();
+            let node = RnsNode::start(Config {
+                device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
+                paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false,
+            }, Arc::new(NoRequests)).await.unwrap();
+            let session = AndroidSession::attach(&node, &key).unwrap();
+            let bridge = android_bridge(session.handle()).unwrap();
+            wait("virtual radio requested", || bridge.radio_state() != 0).await;
+            bridge.set_psm(0x0081);
+            let mut identity = [0; 16];
+            assert_eq!(bridge.local_identity(&mut identity), 16);
+            identity[0] ^= 0x80;
+            (node, session, bridge, BleIdentity::new(identity))
+        }
+        async fn outgoing(bridge: &AndroidBleBridge, id: u32) -> Control {
+            let mut bytes = [0; CONTROL_MAX_LEN];
+            let mut len = 0;
+            wait("native greeting queued", || {
+                len = bridge.control_out(id, &mut bytes);
+                len != 0
+            }).await;
+            let message = Control::decode(&bytes[..len]).expect("typed native greeting");
+            assert!(bridge.commit_control_out(id));
+            message
+        }
+        async fn greet(bridge: &AndroidBleBridge, id: u32, address: [u8; 6], peer: BleIdentity, dialed: bool) {
+            assert!(bridge.link_up(id, address, None, dialed));
+            if dialed {
+                assert!(matches!(outgoing(bridge, id).await, Control::Hello { .. }));
+            }
+            let endpoint = Endpoint::CoreBluetooth(AppleHost::Ios);
+            let capabilities = LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 };
+            let discovery_groups = PeerDiscoveryGroups::Explicit(DiscoveryGroupSet::reticulum().hashes());
+            let message = if dialed {
+                Control::Welcome { identity: peer, endpoint, capabilities, peer_rssi: None, discovery_groups }
+            } else {
+                Control::Hello { identity: peer, endpoint, capabilities, peer_rssi: None, discovery_groups }
+            };
+            let mut bytes = [0; CONTROL_MAX_LEN];
+            let len = message.encode(&mut bytes).unwrap();
+            assert_eq!(bridge.control_in(id, &bytes[..len]), AndroidBleIngressAdmission::Accepted);
+            if !dialed {
+                assert!(matches!(outgoing(bridge, id).await, Control::Welcome { .. }));
+            }
+        }
+
+        // Zero saved Cache peers does not prevent native admission. Android advertises a
+        // real PSM, while the synthetic iOS greeting has the shipped GATT-only capability.
+        let (node, session, bridge, peer) = setup().await;
+        greet(&bridge, 10, [2, 0, 0, 0, 0, 10], peer, true).await;
+        wait("fresh iOS greeting admitted", || session.peers() == 1).await;
+        assert_eq!(bridge.next_close(), None);
+        println!("fixture=single_ios session={} conn=10 saved_peers=0 native_peers=1 queued_closes=0", session.handle());
+        drop(session);
+        node.stop();
+
+        let mut results = Vec::new();
+        for (same_address, incumbent_dialed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (node, session, bridge, peer) = setup().await;
+            let incumbent = [2, 0, 0, 0, 0, 11];
+            let challenger = if same_address { incumbent } else { [2, 0, 0, 0, 0, 12] };
+            greet(&bridge, 11, incumbent, peer, incumbent_dialed).await;
+            wait("incumbent admitted before challenger", || session.peers() == 1).await;
+            assert_eq!(bridge.next_close(), None);
+            let before = session.peers();
+            greet(&bridge, 12, challenger, peer, !incumbent_dialed).await;
+            let mut closes = Vec::new();
+            wait("duplicate policy requested physical close", || {
+                while let Some(id) = bridge.next_close() { closes.push(id); }
+                !closes.is_empty()
+            }).await;
+            closes.sort_unstable();
+            // Acknowledge the actual commands, as Kotlin closeLink does. Observe the resulting
+            // member count as well as the command list; do not infer readiness from its shape.
+            for id in &closes { bridge.disconnected(*id); }
+            let expected_observed_members = usize::from(!(closes.contains(&11) && closes.contains(&12)));
+            wait("physical-close effects reached member state", || session.peers() == expected_observed_members).await;
+            let after = session.peers();
+            println!("fixture=duplicate_ios same_address={same_address} winning_challenger={incumbent_dialed} session={} incumbent=11 challenger=12 before={before} queued_closes={closes:?} after={after}", session.handle());
+            results.push((same_address, incumbent_dialed, closes, after));
+            drop(session);
+            node.stop();
+        }
+        for (same_address, incumbent_dialed, closes, after) in results {
+            let rejected = if incumbent_dialed { 11 } else { 12 };
+            assert_eq!((closes, after), (vec![rejected], 1), "only the losing connection may close; same_address={same_address}, winning_challenger={incumbent_dialed}");
+        }
+
+        // Wrong-phase greeting: exercise actual HandshakeFailed cleanup, not just
+        // dropping a test link. A valid incumbent at the same address must survive.
+        let (node, session, bridge, peer) = setup().await;
+        let address = [2, 0, 0, 0, 0, 11];
+        greet(&bridge, 11, address, peer, false).await;
+        wait("incumbent ready before failed handshake", || session.peers() == 1).await;
+        assert!(bridge.link_up(12, address, None, true));
+        assert!(matches!(outgoing(&bridge, 12).await, Control::Hello { .. }));
+        let wrong_phase = Control::Hello {
+            identity: peer, endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
+            capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
+            peer_rssi: None, discovery_groups: PeerDiscoveryGroups::Explicit(DiscoveryGroupSet::reticulum().hashes()),
+        };
+        let mut bytes = [0; CONTROL_MAX_LEN];
+        let len = wrong_phase.encode(&mut bytes).unwrap();
+        assert_eq!(bridge.control_in(12, &bytes[..len]), AndroidBleIngressAdmission::Accepted);
+        let mut closes = Vec::new();
+        wait("failed handshake physical close", || {
+            while let Some(id) = bridge.next_close() { closes.push(id); }
+            !closes.is_empty()
+        }).await;
+        closes.sort_unstable();
+        for id in &closes { bridge.disconnected(*id); }
+        println!("fixture=failed_handshake_ios incumbent=11 challenger=12 queued_closes={closes:?} after={}", session.peers());
+        assert_eq!(closes, [12]);
+        assert_eq!(session.peers(), 1);
+        drop(session);
+        node.stop();
+    }
+
     /// The native adapter boundary in software: two separate Android bridges joined by a virtual GATT link. Real Prns BLE
     /// negotiation, fragmentation and bounded queues carry Reticulum announces, identified links and a resource response.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

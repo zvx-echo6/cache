@@ -1,0 +1,397 @@
+{
+  "upstream": "https://github.com/KenAKAFrosty/Prns",
+  "revision": "92a9613fd3fa2cdd827f2e222f65d4a305360463",
+  "tag": "v0.3.8-hotfix.1",
+  "package": "prns-ffi0.3.8",
+  "purpose": "Private Android connection close ownership repair for Cache",
+  "copied_from": "committed Git objects, not workingtree or held vendor",
+  "original_files": [
+    {
+      "upstream_path": "LICENSE-APACHE",
+      "packaged_path": "LICENSE-APACHE",
+      "bytes": 11360,
+      "sha256": "c10feb7b34593505604abed81a9dcbb3d7001436442b6394d51ae2fa2107ec03",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "LICENSE-MIT",
+      "packaged_path": "LICENSE-MIT",
+      "bytes": 1073,
+      "sha256": "5bf49eb9322d0041f79e6b64d26f1cc8f3afbac69241f4798d5bd5b82ce6c094",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/Cargo.lock",
+      "packaged_path": "Cargo.lock",
+      "bytes": 18286,
+      "sha256": "6f116dd07067806c7578ac22e0c3e8c8a0c003481702a9441708fa1347337a45",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/Cargo.toml",
+      "packaged_path": "Cargo.toml",
+      "bytes": 4750,
+      "sha256": "e00dcc3c5dc5dfaa1071cdf44c0fe19904db97d7143feedf62c53a3302b1f9fb",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/README.md",
+      "packaged_path": "README.md",
+      "bytes": 447,
+      "sha256": "bba1cea59e13defcfeb4836cb5489865c3d267e7f4de13bcb1ee2d5f1e2b8325",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/clippy.toml",
+      "packaged_path": "clippy.toml",
+      "bytes": 116,
+      "sha256": "d3b45f1de20b36f4c831e0e27fbf246d1fd73341343aa882d81813bb4470ff42",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/examples/discover.rs",
+      "packaged_path": "examples/discover.rs",
+      "bytes": 1673,
+      "sha256": "402e2c43260cf6ac41af8dfc4fdd24124c87c0170eef2f386ce1266c0afe96e0",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/android/backend.rs",
+      "packaged_path": "src/bluetooth_auto/android/backend.rs",
+      "bytes": 3943,
+      "sha256": "43d888b07930e9f34bcedac3e9c24480f9dff28433888702fe807b5976be0d0e",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/android/bridge.rs",
+      "packaged_path": "src/bluetooth_auto/android/bridge.rs",
+      "bytes": 23783,
+      "sha256": "3b9a36a7d20b6d57e1c2cff504595dc70262dc35e21fc626f9f8ef3d7d3e0bde",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/android/link.rs",
+      "packaged_path": "src/bluetooth_auto/android/link.rs",
+      "bytes": 8453,
+      "sha256": "31cb2231c7aa9ab0aa6f82e1214bbbd0c652dd4b2d849d095be773de649ad071",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/android/mod.rs",
+      "packaged_path": "src/bluetooth_auto/android/mod.rs",
+      "bytes": 472,
+      "sha256": "6aa16307b657ca1aebdfc0fdd1a537bfaa2fb73cddc5572131d3a33d7c094279",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/android/outbound.rs",
+      "packaged_path": "src/bluetooth_auto/android/outbound.rs",
+      "bytes": 5396,
+      "sha256": "18b465cdbd61cc45aad6388fd7121f1bdd28ed4c5edd9ed95f364c9561d33f56",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/android/tests.rs",
+      "packaged_path": "src/bluetooth_auto/android/tests.rs",
+      "bytes": 9858,
+      "sha256": "18eb08cca45c485f1f32e118235cfe623e42933229ea57b3828140eba5c7aed4",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/backend.rs",
+      "packaged_path": "src/bluetooth_auto/macos/backend.rs",
+      "bytes": 46180,
+      "sha256": "0b35de6ad56b6d74019bf09305f481d28b3bc491bbc20e6c9e84130297268635",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/central.rs",
+      "packaged_path": "src/bluetooth_auto/macos/central.rs",
+      "bytes": 78045,
+      "sha256": "df39011783426aae235db4f406b241d3928b23e9f473c6256e7f257fc247d141",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/data_plane.rs",
+      "packaged_path": "src/bluetooth_auto/macos/data_plane.rs",
+      "bytes": 12724,
+      "sha256": "064c90d4cd0675e559234b3b0c7c770223711f6c6b12825e06fa11ecbf80ec36",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/discovery.rs",
+      "packaged_path": "src/bluetooth_auto/macos/discovery.rs",
+      "bytes": 7055,
+      "sha256": "0d24d38835f42c487a6be8c629da959b6b429b49416db01d925b96b875b34d2d",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/gatt_link.rs",
+      "packaged_path": "src/bluetooth_auto/macos/gatt_link.rs",
+      "bytes": 27126,
+      "sha256": "bc5ec4021f662c65b66f8ec8f457e5a750b3bce5150c78ef60f536e57a798c6c",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/gatt_write.rs",
+      "packaged_path": "src/bluetooth_auto/macos/gatt_write.rs",
+      "bytes": 6109,
+      "sha256": "3dcac236d19bfe8aac0169233f52e2695544bb1d7caaa6e0cf63cf7d4f506606",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/l2cap_lifecycle.rs",
+      "packaged_path": "src/bluetooth_auto/macos/l2cap_lifecycle.rs",
+      "bytes": 9266,
+      "sha256": "87117e6553093451d43e4f66ac5e3b3917867c268afeacab048a13ecc7d88fb2",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/mod.rs",
+      "packaged_path": "src/bluetooth_auto/macos/mod.rs",
+      "bytes": 12941,
+      "sha256": "e45d12340f22f1d46f276efec17c9c6cca4fa57793d6b7e9ab8c5249b54b931e",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/peripheral.rs",
+      "packaged_path": "src/bluetooth_auto/macos/peripheral.rs",
+      "bytes": 39618,
+      "sha256": "f7c2ff78ab59ba6b0da11b027dc60e9dfe05807499f617d6c927891e09513f5b",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/peripheral_tests.rs",
+      "packaged_path": "src/bluetooth_auto/macos/peripheral_tests.rs",
+      "bytes": 4079,
+      "sha256": "2067cd86ee8338b7cbe6a511912fdf2aea53b22fa22ef8326291a230b4ed93d6",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/peripheral_write.rs",
+      "packaged_path": "src/bluetooth_auto/macos/peripheral_write.rs",
+      "bytes": 7525,
+      "sha256": "3192061a65281e922b9c85b74acfdb85b93e16ddc90d56e61b3c309bde6a9bd9",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/peripheral_write_tests.rs",
+      "packaged_path": "src/bluetooth_auto/macos/peripheral_write_tests.rs",
+      "bytes": 20427,
+      "sha256": "5d614c68ae2b1cf68c3d4931dc38c2a83022fa893f1503ba71feee1662009e73",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/radio_lifecycle_tests.rs",
+      "packaged_path": "src/bluetooth_auto/macos/radio_lifecycle_tests.rs",
+      "bytes": 2400,
+      "sha256": "3107adeb302d0bc3d4d4e71b204194037010df9d6f76334a4077fd7840be8b67",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/restoration_recovery_tests.rs",
+      "packaged_path": "src/bluetooth_auto/macos/restoration_recovery_tests.rs",
+      "bytes": 13674,
+      "sha256": "82f0dcc9a89d9c5f13976d2ddb18e1a1055be1031963cea36cda24acfe6d8517",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/macos/tests.rs",
+      "packaged_path": "src/bluetooth_auto/macos/tests.rs",
+      "bytes": 32402,
+      "sha256": "919de1f5fef07595d13104823e91e1b4921251785f19107da044574a68dcbeda",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/mod.rs",
+      "packaged_path": "src/bluetooth_auto/mod.rs",
+      "bytes": 133,
+      "sha256": "9626d2f0a5733d019a5c4f71644a6732aa6f8520f423b5aa2df35d796047228f",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/backend.rs",
+      "packaged_path": "src/bluetooth_auto/windows/backend.rs",
+      "bytes": 15447,
+      "sha256": "4478459fb9ed62e56f3134f852caa9136043a1c6b7ec3cbccf0aee47ff615472",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/central.rs",
+      "packaged_path": "src/bluetooth_auto/windows/central.rs",
+      "bytes": 11672,
+      "sha256": "05b064aa2807c4fd015562dc32715b6fe0968f1ec30341bc01d5c0eee786246f",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/data_plane.rs",
+      "packaged_path": "src/bluetooth_auto/windows/data_plane.rs",
+      "bytes": 12287,
+      "sha256": "96b1c4c98f0ea887019a7f215f0d7bb6e9d858859881edb6f39a2c018e3a8abd",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/mod.rs",
+      "packaged_path": "src/bluetooth_auto/windows/mod.rs",
+      "bytes": 3885,
+      "sha256": "c09e08845e0c1e5a4c64efa9b2fb88f7399c3d601246b59f47ec949982eadb6e",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/peripheral.rs",
+      "packaged_path": "src/bluetooth_auto/windows/peripheral.rs",
+      "bytes": 17320,
+      "sha256": "3bbbf38ab99e65db34212c90d85a3a78d6881fb14844b4c5bc39152c31c081bf",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/tests.rs",
+      "packaged_path": "src/bluetooth_auto/windows/tests.rs",
+      "bytes": 5490,
+      "sha256": "8c8f125f02b3a7aa88256aa8478f6b70f37011724fa9e20f34c8e573cdd3edfa",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/bluetooth_auto/windows/watcher.rs",
+      "packaged_path": "src/bluetooth_auto/windows/watcher.rs",
+      "bytes": 7480,
+      "sha256": "ce1a932c7626e17fa49f03fb8d372d1d334d9341653e12feb3303b015e581cfb",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/console.rs",
+      "packaged_path": "src/console.rs",
+      "bytes": 1851,
+      "sha256": "15f5ab0467787f47955ac2672e12c0ad1de4ed8a2371b30a5be1b533cbab89c3",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/detached_spawn.rs",
+      "packaged_path": "src/detached_spawn.rs",
+      "bytes": 14142,
+      "sha256": "e388ba4072eb9b400aa397d780d3815402717bb44a06feea67f12a3a208985da",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/ethernet/device.rs",
+      "packaged_path": "src/ethernet/device.rs",
+      "bytes": 3202,
+      "sha256": "9ae87169449bdb3291f12bc839ac566b47e7c9ff7be8fcf78a3749f6041f7667",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/ethernet/link_monitor/mod.rs",
+      "packaged_path": "src/ethernet/link_monitor/mod.rs",
+      "bytes": 5116,
+      "sha256": "a44265e862e5d5ede032c0a531099bed8b29f4dd0d5ad8650bee6ab8bbd00fbd",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/ethernet/link_monitor/tests.rs",
+      "packaged_path": "src/ethernet/link_monitor/tests.rs",
+      "bytes": 2130,
+      "sha256": "7a0e86bce6bf79fe4bbf0869287b3e00d4dd6f044b60233b4fbf7d87b8e6e6a8",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/ethernet/mod.rs",
+      "packaged_path": "src/ethernet/mod.rs",
+      "bytes": 10044,
+      "sha256": "32da7f49ff79989c96f31957dfa03672cc0658d9d303c49f2eeb4008f1ee8eb2",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/lib.rs",
+      "packaged_path": "src/lib.rs",
+      "bytes": 1031,
+      "sha256": "58653b260c1b55bbe18b4926553878a584583f6c61b692e7dce28ebc9ae6ac20",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/mdns/macos.rs",
+      "packaged_path": "src/mdns/macos.rs",
+      "bytes": 64416,
+      "sha256": "ced2670e82a2d1b46553fe5292eadf39ae65f6ea303f526b8d79866c9fb4af94",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/mdns/mod.rs",
+      "packaged_path": "src/mdns/mod.rs",
+      "bytes": 67,
+      "sha256": "3116cd70604bfde7dfd4683619c97774b6b0ab6dab6857183fc03202a55fcdb1",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/serial.rs",
+      "packaged_path": "src/serial.rs",
+      "bytes": 3063,
+      "sha256": "045c9c926457eaa12bfbe81ecffc3222dd0e9f4a7db7bb129657eb9697d710a9",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/usb_hotplug.rs",
+      "packaged_path": "src/usb_hotplug.rs",
+      "bytes": 2202,
+      "sha256": "0eef45fa0875284bf7f38d7ba4c1c1cae686523cb298dcd2026f2fed63f9cf34",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/usb_serial.rs",
+      "packaged_path": "src/usb_serial.rs",
+      "bytes": 9443,
+      "sha256": "8708657cbb7bc09c7211a5e54d1de371bfa8ec1f8643f352823e982c81d00710",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/wifi_aware/android.rs",
+      "packaged_path": "src/wifi_aware/android.rs",
+      "bytes": 11236,
+      "sha256": "93a1bfd237a01639c81e4a54a79cfb6e156f0ce5db36638f8473b73c06531c5a",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/wifi_aware/mod.rs",
+      "packaged_path": "src/wifi_aware/mod.rs",
+      "bytes": 17,
+      "sha256": "a0d17afa6efc9ee7e176ac0bc84f4eac8926b6cb1325a49b2966170527c8976f",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/wifi_direct/android.rs",
+      "packaged_path": "src/wifi_direct/android.rs",
+      "bytes": 13186,
+      "sha256": "16d27c6c2600c0bfc37eaeda05252cb00361054eac6926dadb82f908e54eb1a7",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/wifi_direct/mod.rs",
+      "packaged_path": "src/wifi_direct/mod.rs",
+      "bytes": 65,
+      "sha256": "ba9dfabef08c0d7cab77b58b1a298b774cb2406cdcb2eaf33d51ec95ff14c04a",
+      "mode": "0o664"
+    },
+    {
+      "upstream_path": "prns-ffi/src/wifi_direct/windows.rs",
+      "packaged_path": "src/wifi_direct/windows.rs",
+      "bytes": 7890,
+      "sha256": "fcc58bcc7e0a17a658dfc361913babc2070c5487a1c928708a8c93dee28f0bf9",
+      "mode": "0o664"
+    }
+  ],
+  "original_archive_sha256": "3ba4fadbda301ad51206156d7f025f3651f218f60bf2b2d4910ed74203e11be8",
+  "manifest_delta": "prns-core sibling path to exact same Git/tag source used by Cache; all other features/deps/lints unchanged",
+  "implementation_deltas": {
+    "production": [
+      "src/bluetooth_auto/android/bridge.rs",
+      "src/bluetooth_auto/android/link.rs",
+      "src/bluetooth_auto/android/backend.rs"
+    ],
+    "focused_tests": [
+      "src/bluetooth_auto/android/tests.rs",
+      "inline receive-test setup in link.rs"
+    ],
+    "manifest": "prns-core siblingpath to existing exact Cache git/tag source; standalone workspace marker retained in final package",
+    "public_contract": "No core/wire/publicAPI/pairpolicy change; explicitclose_by_address stillclosesall intentionally; runtimecleanup nowprivateconn/incarnation ownership",
+    "temporary_proof_graph": "Separate evidence records transient unit workspace membership and optional log lock edge; not partofshippingpackage"
+  }
+}

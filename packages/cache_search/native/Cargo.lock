@@ -6331,7 +6331,6 @@ dependencies = [
 [[package]]
 name = "prns-ffi"
 version = "0.3.8"
-source = "git+https://github.com/KenAKAFrosty/Prns?tag=v0.3.8-hotfix.1#92a9613fd3fa2cdd827f2e222f65d4a305360463"
 dependencies = [
  "cfg-if",
  "dispatch2",
