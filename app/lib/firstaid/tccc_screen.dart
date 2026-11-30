@@ -19,7 +19,7 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
   Future<void> _open(TcccRecord? record) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => TcccEditor(store: widget.store, record: record),
+        builder: (_) => TcccEditor(store: widget.store, record: record, exporter: (r) => exportTcccPdf(r, diagnostics: widget.store.diagnostics)),
       ),
     );
     if (mounted) _refresh();

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:cache_search/diagnostics.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 import '../video/token_store.dart';
 import '../weather/source_health.dart';
@@ -42,15 +44,24 @@ const String _rejected = "Kagi didn't accept this key. Check you copied all of i
 /// A rejected key is the core's own `key_missing` ("That source isn't available right now.": the core reads Kagi's `general.invalid_token` and a
 /// 401/403 as that), never a bare status code here. Any other bad status comes back as `fetch_failed` with "(HTTP n)" in its detail:
 /// 5xx is Kagi's own trouble; no status at all is a connection that did not work.
-KeyCheck keyCheckFromToolContent(String content) {
+KeyCheck keyCheckFromToolContent(String content,
+    {void Function(DiagnosticOutcome, DiagnosticReason)? observe}) {
+  void report(DiagnosticOutcome outcome, DiagnosticReason reason) {
+    try { observe?.call(outcome, reason); } catch (_) {}
+  }
   Map<String, dynamic>? j;
   try {
     final d = jsonDecode(content);
     if (d is Map<String, dynamic>) j = d;
   } catch (_) {}
-  if (j == null || j['ok'] != false) return const KeyCheck.ok();
+  if (j == null || j['ok'] != false) {
+    report(DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    return const KeyCheck.ok();
+  }
   final e = j['error'];
   final type = e is Map ? '${e['type']}' : '';
+  report(diagnosticCoreFailureIsCancellation(type) ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+      diagnosticCoreFailureReason(type));
   final detail = e is Map ? '${e['detail']}' : '';
   switch (type) {
     case 'key_missing':
@@ -110,14 +121,49 @@ class WebSearchSetup extends ChangeNotifier {
     SearchProbe? searchProbe,
     KeyChecker? check,
     ConnectionProbe? probe,
-  }) : check = check ?? _viaCore(searchProbe),
+    this.diagnostics,
+  }) : check = check ?? _viaCore(searchProbe, diagnostics),
        probe = probe ?? ConnectivityProbe();
 
   /// The check through the core's own web_search: the request the assistant will make, so a key that passes works.
-  static KeyChecker _viaCore(SearchProbe? p) => (key) async {
-    if (p == null) return const KeyCheck.failed("Couldn't check the key. Try again.");
-    return keyCheckFromToolContent(await p(key));
-  };
+  static final Object _checkContextKey = Object();
+
+  static KeyChecker _viaCore(SearchProbe? p, DiagnosticRecorderGetter? diagnostics) {
+    late final KeyChecker checker;
+    checker = (key) async {
+      final source = Zone.current[_checkContextKey];
+      final recorder = source is _KeyCheckSource && identical(source.checker, checker)
+          ? source.owner?.target : diagnosticRecorder(diagnostics);
+      final span = _webSpan(recorder, DiagnosticSuboperation.webSearchCheck);
+      try {
+        if (p == null) {
+          _webEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+          return const KeyCheck.failed("Couldn't check the key. Try again.");
+        }
+        return keyCheckFromToolContent(await p(key), observe: (outcome, reason) => _webEnd(span, outcome, reason));
+      } catch (e) {
+        _webFailure(span, e);
+        rethrow;
+      }
+    };
+    return checker;
+  }
+
+  /// Observe one existing checker without replacing its virtual getter or callback.
+  Future<KeyCheck> checkKey(String key, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.apiKeyCheck);
+    try {
+      final source = check;
+      final result = await runZoned(() => source(key),
+          zoneValues: {_checkContextKey: _KeyCheckSource(source, recorder)});
+      _webCheckResult(span, result);
+      return result;
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
+    }
+  }
 
   /// Where the key is kept in secure storage.
   static const String keyName = 'search.kagi.key';
@@ -125,6 +171,7 @@ class WebSearchSetup extends ChangeNotifier {
   /// The provider the search core knows (cs_set_web).
   static const String provider = 'kagi';
 
+  final DiagnosticRecorderGetter? diagnostics;
   final AppSettings settings;
   final TokenStore secrets;
 
@@ -169,28 +216,50 @@ class WebSearchSetup extends ChangeNotifier {
   bool get active => _hasKey && settings.webSearchOn;
 
   /// Reads again whether a key is saved.
-  Future<void> rescanKey() async {
+  Future<void> rescanKey({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.apiKeyRescan);
     try {
-      _hasKey = (await secrets.read(keyName))?.isNotEmpty == true;
-    } catch (_) {
-      _hasKey = false;
+      final storage = _webSpan(recorder, DiagnosticSuboperation.apiKeyRead);
+      try {
+        _hasKey = (await secrets.read(keyName))?.isNotEmpty == true;
+        _webEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _webFailure(storage, e);
+        _hasKey = false;
+      }
+      notifyListeners();
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
     }
-    notifyListeners();
   }
 
-  Future<void> init() async {
+  Future<void> init({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.webSearchInit);
     try {
-      _hasKey = (await secrets.read(keyName))?.isNotEmpty == true;
-    } catch (_) {
-      _hasKey = false;
+      final storage = _webSpan(recorder, DiagnosticSuboperation.apiKeyRead);
+      try {
+        _hasKey = (await secrets.read(keyName))?.isNotEmpty == true;
+        _webEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _webFailure(storage, e);
+        _hasKey = false;
+      }
+      notifyListeners();
+      _lastOn = settings.webSearchOn;
+      settings.addListener(_onSettings);
+      try {
+        _sub = probe.changes.listen((_) => apply());
+      } catch (e) { span?.event(DiagnosticPhase.ignored, reason: DiagnosticReason.exception); }
+      await apply(diagnostics: () => recorder);
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
     }
-    notifyListeners();
-    _lastOn = settings.webSearchOn;
-    settings.addListener(_onSettings);
-    try {
-      _sub = probe.changes.listen((_) => apply());
-    } catch (_) {}
-    await apply();
   }
 
   bool _lastOn = false;
@@ -203,59 +272,103 @@ class WebSearchSetup extends ChangeNotifier {
 
   /// Checks [raw] with the provider and, only if it is accepted, saves it (turning nothing on). A key that fails the check is
   /// not saved. Returns the check, whose message says why when it failed.
-  Future<KeyCheck> saveKey(String raw) async {
-    final key = raw.trim();
-    if (key.isEmpty) return const KeyCheck.failed('Paste your key first.');
-    final KeyCheck r;
+  Future<KeyCheck> saveKey(String raw, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
     try {
-      r = await check(key);
-    } catch (_) {
-      return const KeyCheck.failed("Couldn't check the key. Try again.");
-    }
-    if (!r.ok) {
-      // The check lent the core the key for one search: put the core's settings back.
-      await apply();
+      final key = raw.trim();
+      if (key.isEmpty) { _webEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const KeyCheck.failed('Paste your key first.'); }
+      final KeyCheck r;
+      try {
+        r = await checkKey(key, diagnostics: () => recorder);
+      } catch (e) {
+        _webFailure(span, e);
+        return const KeyCheck.failed("Couldn't check the key. Try again.");
+      }
+      if (!r.ok) {
+        _webEnd(span, DiagnosticOutcome.failed, DiagnosticReason.unknown);
+        // The check lent the core the key for one search: put the core's settings back.
+        await apply(diagnostics: () => recorder);
+        return r;
+      }
+      final storage = _webSpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
+      try {
+        await secrets.write(keyName, key);
+        _webEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _webFailure(storage, e);
+        _webFailure(span, e);
+        return const KeyCheck.failed("The key was accepted but couldn't be saved on this device.");
+      }
+      _hasKey = true;
+      _lastFailure = SourceFailure.none;
+      notifyListeners();
+      await apply(diagnostics: () => recorder);
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
       return r;
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
     }
-    try {
-      await secrets.write(keyName, key);
-    } catch (_) {
-      return const KeyCheck.failed("The key was accepted but couldn't be saved on this device.");
-    }
-    _hasKey = true;
-    _lastFailure = SourceFailure.none;
-    notifyListeners();
-    await apply();
-    return r;
   }
 
   /// Keeps a key a linked device sent (it was checked there) and uses it at once; the switch stays as the settings say.
-  Future<void> keepKey(String raw) async {
-    final key = raw.trim();
-    if (key.isEmpty) return;
-    await secrets.write(keyName, key);
-    _hasKey = true;
-    _lastFailure = SourceFailure.none;
-    notifyListeners();
-    await apply();
+  Future<void> keepKey(String raw, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
+    try {
+      final key = raw.trim();
+      if (key.isEmpty) { _webEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+      final storage = _webSpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
+      try {
+        await secrets.write(keyName, key);
+        _webEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) { _webFailure(storage, e); rethrow; }
+      _hasKey = true;
+      _lastFailure = SourceFailure.none;
+      notifyListeners();
+      await apply(diagnostics: () => recorder);
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Forgets the key. The switch stays as it is: with no key Ask quietly uses what is on the device.
-  Future<void> removeKey() async {
+  Future<void> removeKey({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.apiKeyRemove, write: true);
     try {
-      await secrets.delete(keyName);
-    } catch (_) {}
-    _hasKey = false;
-    _lastFailure = SourceFailure.none;
-    notifyListeners();
-    await apply();
+      final storage = _webSpan(recorder, DiagnosticSuboperation.apiKeyRemove, write: true);
+      try {
+        await secrets.delete(keyName);
+        _webEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) { _webFailure(storage, e); }
+      _hasKey = false;
+      _lastFailure = SourceFailure.none;
+      notifyListeners();
+      await apply(diagnostics: () => recorder);
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Sets the person's switch. It is always usable; with no key web search stays silent ([active] needs both).
-  Future<void> setEnabled(bool on) async {
-    settings.setWebSearchOn(on);
-    notifyListeners();
-    await apply();
+  Future<void> setEnabled(bool on, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.webSearchApply, write: true);
+    try {
+      settings.setWebSearchOn(on);
+      notifyListeners();
+      await apply(diagnostics: () => recorder);
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _webFailure(span, e);
+      rethrow;
+    }
   }
 
   Map<String, dynamic>? _request;
@@ -265,24 +378,40 @@ class WebSearchSetup extends ChangeNotifier {
   Map<String, dynamic>? get requestWeb => _request;
 
   /// Tells the search core: provider, key and online, or nothing when web search is off.
-  Future<void> apply() async {
+  Future<void> apply({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _webSpan(recorder, DiagnosticSuboperation.webSearchApply, write: true);
     try {
-      if (!active) {
-        _request = null;
-        await setWeb(null, null, false);
-        return;
+      try {
+        if (!active) {
+          _request = null;
+          await setWeb(null, null, false);
+          _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+          return;
+        }
+        final storage = _webSpan(recorder, DiagnosticSuboperation.apiKeyRead);
+        final String? key;
+        try {
+          key = await secrets.read(keyName);
+          _webEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+        } catch (e) { _webFailure(storage, e); rethrow; }
+        if (key == null || key.isEmpty) {
+          _request = null;
+          await setWeb(null, null, false);
+          _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+          return;
+        }
+        final online = await probe.current() != ConnectionKind.none;
+        _request = key.startsWith('keystore://') ? {'provider': provider, 'reference': key, 'online': online} : null;
+        await setWeb(provider, key, online);
+      } catch (e) {
+        _webFailure(span, e);
+        logError('Web search setup', error: e);
       }
-      final key = await secrets.read(keyName);
-      if (key == null || key.isEmpty) {
-        _request = null;
-        await setWeb(null, null, false);
-        return;
-      }
-      final online = await probe.current() != ConnectionKind.none;
-      _request = key.startsWith('keystore://') ? {'provider': provider, 'reference': key, 'online': online} : null;
-      await setWeb(provider, key, online);
+      _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
-      logError('Web search setup', error: e);
+      _webFailure(span, e);
+      rethrow;
     }
   }
 
@@ -293,3 +422,22 @@ class WebSearchSetup extends ChangeNotifier {
     super.dispose();
   }
 }
+
+class _KeyCheckSource {
+  _KeyCheckSource(this.checker, DiagnosticRecorder? recorder)
+      : owner = recorder == null ? null : WeakReference(recorder);
+  final KeyChecker checker;
+  final WeakReference<DiagnosticRecorder>? owner;
+}
+DiagnosticSpan? _webSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation, {bool write = false}) =>
+    diagnosticBegin(() => recorder, write ? DiagnosticOperation.settingsWrite : DiagnosticOperation.settingsRead, suboperation: operation);
+void _webEnd(DiagnosticSpan? span, DiagnosticOutcome outcome, [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+void _webCheckResult(DiagnosticSpan? span, KeyCheck result) => _webEnd(span,
+    result.ok ? DiagnosticOutcome.completedUnknown : DiagnosticOutcome.failed, DiagnosticReason.unknown);
+void _webFailure(DiagnosticSpan? span, Object error) => _webEnd(span,
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled
+        : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+    error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+        : error is TimeoutException ? DiagnosticReason.timeout : error is FormatException ? DiagnosticReason.decode : DiagnosticReason.exception);

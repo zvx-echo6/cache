@@ -3,9 +3,11 @@
 // audio session (the silent switch does not mute it). Elsewhere (a computer, a browser) there is no sound or buzz: the screen shows the beat.
 
 import 'dart:math' as math;
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import 'cpr_metronome.dart';
 
@@ -55,24 +57,70 @@ bool get cprHasFeedback => !kIsWeb && (defaultTargetPlatform == TargetPlatform.a
 
 /// The phone's tick and buzz; on any other platform it does nothing.
 class ChannelCprFeedback implements CprFeedback {
-  ChannelCprFeedback({this.channel = kCprChannel, bool? available}) : _available = available ?? cprHasFeedback;
+  ChannelCprFeedback({this.channel = kCprChannel, bool? available, this.diagnostics}) : _available = available ?? cprHasFeedback;
 
   final MethodChannel channel;
   final bool _available;
+  final DiagnosticRecorderGetter? diagnostics;
+  _ChannelCprSession? _diagnosticSession;
+  static final Object _cueKey = Object();
+  static final Object _nullCue = Object();
 
-  Future<void> _call(String method, [Object? args]) async {
-    if (!_available) return;
+  _ChannelCprSession? get _sourceSession {
+    final cue = Zone.current[_cueKey];
+    if (identical(cue, _nullCue)) return null;
+    return cue is _ChannelCprSession ? cue : _diagnosticSession;
+  }
+
+  Future<void> _call(String method, [Object? args, _ChannelCprSession? source]) async {
+    final session = source ?? _sourceSession;
+    final control = switch (method) {
+      'begin' => DiagnosticSuboperation.cprFeedbackBegin,
+      'end' => DiagnosticSuboperation.cprFeedbackEnd,
+      _ => null,
+    };
+    final span = control == null ? null : session?.begin(control);
+    if (!_available) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+      return;
+    }
     try {
       await channel.invokeMethod<void>(method, args);
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
     } on MissingPluginException {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+      _failure(session, method, DiagnosticOutcome.skipped, DiagnosticReason.unsupported);
       // Flutter-only tests and hosts without the native side.
     } on PlatformException {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      _failure(session, method, DiagnosticOutcome.failed, DiagnosticReason.exception);
       // No sound is better than a beat that stops.
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      _failure(session, method, DiagnosticOutcome.failed, DiagnosticReason.exception);
+      rethrow;
     }
   }
 
+  void _failure(_ChannelCprSession? session, String method, DiagnosticOutcome outcome, DiagnosticReason reason) {
+    if (session == null || !identical(session, _diagnosticSession)) return;
+    final (bit, operation) = switch (method) {
+      'tick' => (1, DiagnosticSuboperation.cprTickFailure),
+      'buzz' => (2, DiagnosticSuboperation.cprBuzzFailure),
+      'cue' => (4, DiagnosticSuboperation.cprCueFailure),
+      _ => (0, DiagnosticSuboperation.none),
+    };
+    if (bit == 0 || (session.failures & bit) != 0) return;
+    session.failures |= bit;
+    session.begin(operation)?.end(outcome, reason: reason);
+  }
+
   @override
-  Future<void> begin() => _call('begin', {'wav': cprTickWav()});
+  Future<void> begin() {
+    final session = _ChannelCprSession(diagnosticRecorder(diagnostics));
+    _diagnosticSession = session;
+    return _call('begin', {'wav': cprTickWav()}, session);
+  }
 
   @override
   Future<void> end() => _call('end');
@@ -84,11 +132,30 @@ class ChannelCprFeedback implements CprFeedback {
   Future<void> buzz() => _call('buzz', {'ms': kCprBuzzMs});
 
   @override
-  Future<void> breathsCue({required bool sound, required bool vibration}) async {
-    if (sound) await tick();
-    if (vibration) await buzz();
-    await Future<void>.delayed(kCprCueGap);
-    if (sound) await tick();
-    if (vibration) await buzz();
+  Future<void> breathsCue({required bool sound, required bool vibration}) {
+    final session = _sourceSession;
+    // Values only: preserve virtual calls, the returned body Future and its error zone.
+    return runZoned(() async {
+      try {
+        if (sound) await tick();
+        if (vibration) await buzz();
+        await Future<void>.delayed(kCprCueGap);
+        if (sound) await tick();
+        if (vibration) await buzz();
+      } catch (_) {
+        _failure(session, 'cue', DiagnosticOutcome.failed, DiagnosticReason.exception);
+        rethrow;
+      }
+    }, zoneValues: {_cueKey: session ?? _nullCue});
   }
+}
+
+class _ChannelCprSession {
+  _ChannelCprSession(DiagnosticRecorder? recorder)
+      : owner = recorder == null ? null : WeakReference(recorder);
+  final WeakReference<DiagnosticRecorder>? owner;
+  int failures = 0;
+
+  DiagnosticSpan? begin(DiagnosticSuboperation operation) => diagnosticBegin(
+      () => owner?.target, DiagnosticOperation.cprFeedback, suboperation: operation);
 }

@@ -1,4 +1,5 @@
 import 'api_keys.dart';
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
 import '../search/index_scheduler.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -22,6 +23,7 @@ Future<void> openInSystemBrowser(String url) => InAppBrowser.openWithSystemBrows
 /// service, the live data sources (weather, alerts, fires), the storage measurements and how to open a link.
 class SettingsHub {
   SettingsHub({
+    this.diagnostics,
     required this.settings,
     required this.policy,
     required this.webSearch,
@@ -34,6 +36,7 @@ class SettingsHub {
     this.openUrl = openInSystemBrowser,
   });
 
+  final DiagnosticRecorderGetter? diagnostics;
   final AppSettings settings;
   final DataPolicy policy;
   final WebSearchSetup webSearch;
@@ -57,7 +60,7 @@ class SettingsHub {
   ShareItemOpener? openShareItem;
 
   /// The key registry and what is done with each key (Settings > API keys, the shortcut rows, the sheet).
-  late final ApiKeys apiKeys = ApiKeys(weather: weather, webSearch: webSearch, settings: settings);
+  late final ApiKeys apiKeys = ApiKeys(weather: weather, webSearch: webSearch, settings: settings, diagnostics: diagnostics);
 
   Listenable get changes => Listenable.merge([settings, webSearch, storage, weather]);
 }

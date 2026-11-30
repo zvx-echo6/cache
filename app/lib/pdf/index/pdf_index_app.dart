@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
 
 import '../../app_fs.dart';
 
@@ -18,8 +19,9 @@ PdfZimRef pdfZimRef(SourcesState sources, ZimFile z) =>
 
 /// The app's PDF indexing over the Library's ZIMs (keyword only), on the search core's PDF calls ([CorePdfIndex]); a core
 /// without them shows nothing about it.
-PdfIndexState appPdfIndex({required SourcesState sources, PdfIndexCore? core}) =>
+PdfIndexState appPdfIndex({required SourcesState sources, PdfIndexCore? core, DiagnosticRecorderGetter? diagnostics}) =>
     PdfIndexState(
+      diagnostics: diagnostics,
       core: core ?? CorePdfIndex(sources),
       zims: () => [for (final z in sources.zims) pdfZimRef(sources, z)],
       changes: sources,

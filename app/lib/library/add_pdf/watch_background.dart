@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache_search/diagnostics.dart';
 import 'package:cache_ocr/cache_ocr.dart' show deviceOcrEngine;
 
 import '../../app_fs.dart';
@@ -59,8 +60,15 @@ int countNewFiles(WatchedFolder f, List<FolderFile> listed) {
 }
 
 /// Schedules the detect task while folders are watched, and cancels it when none are. Android only.
-Future<void> scheduleWatchDetect({required bool anyFolders, bool? android}) async {
-  if (!(android ?? Platform.isAndroid)) return;
+Future<void> scheduleWatchDetect({required bool anyFolders, bool? android, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.watchScheduleDetect);
+  try {
+  if (!(android ?? Platform.isAndroid)) {
+    span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+    return;
+  }
   try {
     await backgroundReady;
     if (!anyFolders) {
@@ -70,19 +78,44 @@ Future<void> scheduleWatchDetect({required bool anyFolders, bool? android}) asyn
     }
     await backgroundScheduler.periodic(kWatchDetectTask, every: kWatchDetectEvery, constraints: BackgroundPresets.light());
   } catch (e) {
+    span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
     logError('Watch a folder: the background check could not be scheduled', error: e);
+  }
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
   }
 }
 
 /// Queues one add task (while charging, not on a low battery). [next]: a slice queues the one after it; [delay]: held by heat or
 /// the battery, it tries again later. Android only.
-Future<void> scheduleWatchAdd({bool next = false, Duration delay = Duration.zero, bool? android}) async {
-  if (!(android ?? Platform.isAndroid)) return;
+Future<void> scheduleWatchAdd({bool next = false, Duration delay = Duration.zero, bool? android, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.watchScheduleAdd);
+  try {
+  if (!(android ?? Platform.isAndroid)) {
+    span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+    return;
+  }
   try {
     await backgroundReady;
     await backgroundScheduler.once(kWatchAddTask, constraints: BackgroundPresets.charging(), delay: delay, after: next);
   } catch (e) {
+    span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
     logError('Watch a folder: adding in the background could not be scheduled', error: e);
+  }
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
   }
 }
 
@@ -112,7 +145,12 @@ Future<String> backgroundHandOff({
   required bool Function() hasWork,
   required Future<void> Function() queueAdd,
   Duration wait = kHandOffWait,
+ DiagnosticRecorderGetter? diagnostics,
 }) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.watchHandOff);
+  try {
   logInfo('Background hand-off: waiting for index work to stop');
   final stopped = await closed.then((_) => true).timeout(wait, onTimeout: () => false);
   logInfo(stopped
@@ -129,16 +167,32 @@ Future<String> backgroundHandOff({
     return 'nothing';
   }
   await queueAdd();
+  span?.event(DiagnosticPhase.queued, reason: stopped ? DiagnosticReason.none : DiagnosticReason.timeout);
   logInfo('Background hand-off: lock released; adding queued for the background while charging');
   return stopped ? 'queued' : 'queued after wait';
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
+  }
 }
 
 /// The detect job: counts what is new in each watched folder that can be reached, records it, and queues an add when there is
 /// any. Not while Cache is open (Cache checks for itself then).
-Future<String> watchDetectJob({required String support, BackgroundLock? lock, WatchFolderAccess access = const WatchFolderAccess(), Future<void> Function()? queueAdd, DateTime Function()? clock}) async {
+Future<String> watchDetectJob({required String support, BackgroundLock? lock, WatchFolderAccess access = const WatchFolderAccess(), Future<void> Function()? queueAdd, DateTime Function()? clock, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.backgroundRun, suboperation: DiagnosticSuboperation.watchDetect);
+  try {
   final l = lock ?? BackgroundLock(Directory(backgroundDir(support)));
-  if (l.appOpen) return 'skipped: Cache is open';
-  final folders = await readWatchedFolders(support);
+  if (l.appOpen) {
+    span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.lifecycle);
+    return 'skipped: Cache is open';
+  }
+  final folders = await readWatchedFolders(support, diagnostics: recording);
   if (folders.isEmpty) return 'no folders';
   final record = <String, Object?>{};
   var total = 0, looked = 0;
@@ -151,6 +205,7 @@ Future<String> watchDetectJob({required String support, BackgroundLock? lock, Wa
       total += n;
       record[f.id] = {'new': n, 'at': (clock ?? DateTime.now)().toIso8601String()};
     } catch (e) {
+      span?.event(DiagnosticPhase.decided, reason: DiagnosticReason.io);
       logError('Watch a folder: a folder could not be listed in the background', error: e);
     }
   }
@@ -158,21 +213,50 @@ Future<String> watchDetectJob({required String support, BackgroundLock? lock, Wa
     final out = watchDetectFile(support);
     await out.parent.create(recursive: true);
     await out.writeAsString(jsonEncode(record), flush: true);
-  } catch (_) {}
+  } catch (_) {
+    span?.event(DiagnosticPhase.decided, reason: DiagnosticReason.io);
+  }
   if (total > 0) await (queueAdd ?? scheduleWatchAdd)();
+  span?.event(DiagnosticPhase.decided, measures: {DiagnosticMeasure.count: looked, DiagnosticMeasure.completed: total});
   return '$total new in $looked of ${folders.length} folders';
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
+  }
 }
 
 /// The watched folders as `watched.json` keeps them (read only).
-Future<List<WatchedFolder>> readWatchedFolders(String support) async {
+Future<List<WatchedFolder>> readWatchedFolders(String support, {DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.settingsRead, suboperation: DiagnosticSuboperation.watchReadFolders);
+  try {
   try {
     final f = File('$support${Platform.pathSeparator}ingest${Platform.pathSeparator}watched.json');
-    if (!f.existsSync()) return const [];
+    if (!f.existsSync()) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+      return const [];
+    }
     final j = jsonDecode(await f.readAsString()) as Map;
-    return [for (final e in (j['folders'] as List? ?? const [])) WatchedFolder.fromJson((e as Map).cast<String, dynamic>())];
+    final found = [for (final e in (j['folders'] as List? ?? const [])) WatchedFolder.fromJson((e as Map).cast<String, dynamic>())];
+    span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: found.length});
+    return found;
   } catch (e) {
+    span?.end(DiagnosticOutcome.failed, reason: e is FileSystemException ? DiagnosticReason.io : DiagnosticReason.decode);
     logError('Watch a folder: the list could not be read in the background', error: e);
     return const [];
+  }
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
   }
 }
 
@@ -188,7 +272,15 @@ Future<String> watchAddJob({
   Duration budget = kAddPdfSliceBudget,
   Future<void> Function({bool next, Duration delay})? queue,
   IndexThrottle? throttle,
+ DiagnosticRecorderGetter? diagnostics,
 }) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.backgroundRun, suboperation: DiagnosticSuboperation.watchAdd);
+  var terminal = DiagnosticOutcome.completedUnknown;
+  var terminalReason = DiagnosticReason.unknown;
+  Map<DiagnosticMeasure, num> terminalMeasures = const {};
+  try {
   final l = lock ?? BackgroundLock(Directory(backgroundDir(support)));
   final again = queue ?? ({bool next = false, Duration delay = Duration.zero}) => scheduleWatchAdd(next: next, delay: delay);
   // the app's own indexing rules: its throttle (thermal headroom and status, battery, the person's speed) over cache_device's
@@ -198,10 +290,12 @@ Future<String> watchAddJob({
   if (first != null) {
     if (throttle == null) th.dispose();
     await again(delay: kWatchAddRetry);
+    span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
     return 'held: $first';
   }
   if (!l.hold(kAddPdfWork)) {
     if (throttle == null) th.dispose();
+    span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.lifecycle);
     return l.appOpen ? 'skipped: Cache is open' : 'skipped: another run is adding';
   }
   final before = indexThrottleShared;
@@ -227,6 +321,12 @@ Future<String> watchAddJob({
       lookEvery: kFgsLookEvery,
       held: () async => addPdfHeld(th),
     ).run();
+    terminal = r.stopped > 0 ? DiagnosticOutcome.failed : r.more ? DiagnosticOutcome.held : DiagnosticOutcome.succeeded;
+    terminalReason = r.stopped > 0 ? DiagnosticReason.unknown : !r.more ? DiagnosticReason.none
+        : r.why == 'time' ? DiagnosticReason.budget : r.why == 'app' ? DiagnosticReason.lifecycle : DiagnosticReason.policyHeld;
+    terminalMeasures = {DiagnosticMeasure.completed: r.added, DiagnosticMeasure.count: r.stopped};
+    span?.event(DiagnosticPhase.decided, reason: r.more ? (r.why == 'time' ? DiagnosticReason.budget : r.why == 'app' ? DiagnosticReason.lifecycle : DiagnosticReason.policyHeld) : DiagnosticReason.none,
+        measures: {DiagnosticMeasure.completed: r.added, DiagnosticMeasure.count: r.stopped});
     // more to do: the next slice, unless Cache took over (it carries on itself)
     if (r.more && r.why != 'app') await again(next: r.why == 'time', delay: r.why == 'time' ? Duration.zero : kWatchAddRetry);
     return r.words;
@@ -239,6 +339,14 @@ Future<String> watchAddJob({
     if (watch == null) w.dispose();
     if (state == null) s.dispose();
     l.release(kAddPdfWork);
+  }
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(terminal, reason: terminalReason, measures: terminalMeasures);
   }
 }
 
@@ -323,7 +431,15 @@ Future<FgsAddEnd> fgsAddJob({
   bool resume = false,
   bool anyway = false,
   Future<void> Function({bool next, Duration delay})? queue,
+ DiagnosticRecorderGetter? diagnostics,
 }) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.backgroundRun, suboperation: DiagnosticSuboperation.watchAdd);
+  var terminal = DiagnosticOutcome.completedUnknown;
+  var terminalReason = DiagnosticReason.unknown;
+  Map<DiagnosticMeasure, num> terminalMeasures = const {};
+  try {
   final l = lock ?? BackgroundLock(Directory(backgroundDir(support)));
   final again = queue ?? ({bool next = false, Duration delay = Duration.zero}) => scheduleWatchAdd(next: next, delay: delay);
   final th = throttle ?? IndexThrottle(read: battery, mobile: Platform.isAndroid || Platform.isIOS, speed: await _indexSpeed());
@@ -338,6 +454,7 @@ Future<FgsAddEnd> fgsAddJob({
   if (first != null) {
     dispose();
     control.result = FgsAddResult(at: DateTime.now(), why: first, total: 0, added: 0, failedIds: const [], leftIds: const [], batteryPercent: th.reading?.percent, warm: th.reading?.thermal.hot ?? false);
+    span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
     return FgsAddEnd('held: $first');
   }
   // The one lock. Cache is still in front as the service starts (its hand-off lets go in a moment), and the hand-off may have
@@ -462,6 +579,19 @@ Future<FgsAddEnd> fgsAddJob({
     if (throttle == null) th.dispose();
     if (state == null) s.dispose();
     l.release(kAddPdfWork);
+    terminal = result.failedIds.isNotEmpty ? DiagnosticOutcome.failed : result.leftIds.isNotEmpty ? DiagnosticOutcome.held
+        : ids.isEmpty ? DiagnosticOutcome.skipped : DiagnosticOutcome.succeeded;
+    terminalReason = result.failedIds.isNotEmpty ? DiagnosticReason.unknown : result.leftIds.isNotEmpty ? DiagnosticReason.policyHeld
+        : ids.isEmpty ? DiagnosticReason.unknown : DiagnosticReason.none;
+    terminalMeasures = {DiagnosticMeasure.total: result.total, DiagnosticMeasure.completed: result.added, DiagnosticMeasure.count: result.failedIds.length};
+  }
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(terminal, reason: terminalReason, measures: terminalMeasures);
   }
 }
 
@@ -497,14 +627,29 @@ Future<IndexSpeed> _indexSpeed() async {
 }
 
 /// The app writes what the add task needs (see [watchAddContextFile]).
-Future<void> writeWatchAddContext({required String support, Map<String, dynamic>? bookshelves}) async {
+Future<void> writeWatchAddContext({required String support, Map<String, dynamic>? bookshelves, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  DiagnosticRecorder? recording() => recorder;
+  final span = diagnosticBegin(recording, DiagnosticOperation.settingsWrite, suboperation: DiagnosticSuboperation.watchContextWrite);
+  try {
   try {
     final f = watchAddContextFile(support);
     await f.parent.create(recursive: true);
     final tmp = File('${f.path}.tmp');
     await tmp.writeAsString(jsonEncode({'bookshelves': bookshelves}), flush: true);
     await tmp.rename(f.path);
+    span?.event(DiagnosticPhase.published);
+    span?.end(DiagnosticOutcome.succeeded);
   } catch (e) {
+    span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.io);
     logError('Watch a folder: what the background needs could not be written', error: e);
+  }
+
+  } catch (error) {
+    span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
+    rethrow;
+  } finally {
+    if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
   }
 }

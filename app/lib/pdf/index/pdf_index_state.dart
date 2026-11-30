@@ -1,3 +1,4 @@
+import 'package:cache_search/diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -132,6 +133,7 @@ const int kPdfLongJobBattery = 50;
 class PdfIndexState extends ChangeNotifier {
   PdfIndexState({
     required this.core,
+    this.diagnostics,
     required this.zims,
     required this.indexesDir,
     required this.recordFile,
@@ -150,6 +152,7 @@ class PdfIndexState extends ChangeNotifier {
   }
 
   final PdfIndexCore core;
+  final DiagnosticRecorderGetter? diagnostics;
   final List<PdfZimRef> Function() zims;
   final Listenable? changes;
 
@@ -210,9 +213,9 @@ class PdfIndexState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<T> _trace<T>(PdfZimRef z, String step, Future<T> Function() action) {
+  Future<T> _trace<T>(PdfZimRef z, String step, Future<T> Function() action, {DiagnosticSuboperation suboperation = DiagnosticSuboperation.unknown}) {
     _startingStep(z, step);
-    return tracePdfOperation(step, action, job: _job(z), alive: () => !_disposed, timers: _diagnosticTimers);
+    return tracePdfOperation(step, action, diagnostics: diagnostics, suboperation: suboperation, job: _job(z), alive: () => !_disposed, timers: _diagnosticTimers);
   }
 
   /// [z]'s PDF list: the one kept for its uuid when there is one (a ZIM file never changes, so its list never does), else listed
@@ -226,7 +229,7 @@ class PdfIndexState extends ChangeNotifier {
     if (kept != null) return Future.value(kept);
     return _reading[uuid] ??= () async {
       try {
-        final list = await _trace(z, 'Listing PDFs', () => core.zimPdfs(uuid));
+        final list = await _trace(z, 'Listing PDFs', () => core.zimPdfs(uuid), suboperation: DiagnosticSuboperation.pdfList);
         logInfo('PDF list contains ${list.pdfs.length} PDFs, ${list.bytes} bytes', job: _job(z));
         await _keepList(list);
         return list;
@@ -294,7 +297,7 @@ class PdfIndexState extends ChangeNotifier {
   Future<void> init() async {
     if (_loaded) return;
     try {
-      await tracePdfOperation('Preparing PDF indexing', core.prepare, alive: () => !_disposed, timers: _diagnosticTimers);
+      await tracePdfOperation('Preparing PDF indexing', core.prepare, diagnostics: diagnostics, suboperation: DiagnosticSuboperation.pdfPrepare, alive: () => !_disposed, timers: _diagnosticTimers);
       _indexes = (await indexesDir()).path;
       final f = await recordFile();
       _listsDir = '${f.parent.path}${Platform.pathSeparator}pdf-lists';
@@ -630,6 +633,7 @@ class PdfIndexState extends ChangeNotifier {
     for (final p in picks) {
       final run = PdfIndexRun(
         core: core,
+        diagnostics: diagnostics,
         paths: paths,
         zimName: _zimName(z, list),
         list: ZimPdfList(zimUuid: list.zimUuid, zimName: list.zimName, pdfs: [p]),
@@ -644,7 +648,7 @@ class PdfIndexState extends ChangeNotifier {
       _samples.add(run);
       run.addListener(sampleStep);
       try {
-        final result = await _trace(z, 'Timing PDF sample $sampleNumber of ${picks.length}', run.run);
+        final result = await _trace(z, 'Timing PDF sample $sampleNumber of ${picks.length}', run.run, suboperation: DiagnosticSuboperation.pdfSample);
         logInfo('PDF sample $sampleNumber ended ${result.name}${run.failure == null ? '' : ': ${run.failure!.message}'}', job: _job(z));
       } finally {
         run.removeListener(sampleStep);
@@ -703,7 +707,7 @@ class PdfIndexState extends ChangeNotifier {
         _pickingPath = path;
         final z = _zim(path);
         if (z == null || z.uuid == null) continue;
-        final e = _estimates[path] ?? await _trace(z, 'Estimating PDF work', () => measure(z));
+        final e = _estimates[path] ?? await _trace(z, 'Estimating PDF work', () => measure(z), suboperation: DiagnosticSuboperation.pdfEstimate);
         if (e == null) continue;
         final usable = space(File(z.path).parent.path).usable;
         if (usable != null && e.needBytes > usable) {
@@ -750,6 +754,7 @@ class PdfIndexState extends ChangeNotifier {
     await _put(z.fileName, {'pause': null});
     final run = _run = PdfIndexRun(
       core: core,
+      diagnostics: diagnostics,
       paths: paths,
       zimName: _zimName(z, list),
       previousZimUuid: _previous(z, list),
@@ -903,7 +908,7 @@ class PdfIndexState extends ChangeNotifier {
     _failures.remove(z.path);
     _blocked.remove(z.path);
     _holds.remove(z.path);
-    await _trace(z, 'Saving PDF start state', () => _put(z.fileName, {'pause': null}));
+    await _trace(z, 'Saving PDF start state', () => _put(z.fileName, {'pause': null}), suboperation: DiagnosticSuboperation.pdfSaveStart);
     if (!_queue.contains(z.path) && z.path != _runPath) _queue.insert(0, z.path);
     notifyListeners();
     unawaited(_next(forced: z.path));

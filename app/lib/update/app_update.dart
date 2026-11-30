@@ -1,4 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
+
+import 'package:cache_search/diagnostics.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 import '../net/fetch.dart';
 import '../search/core_config.dart' show kDataBaseUrl;
@@ -47,13 +51,14 @@ abstract class AppUpdateSource {
 /// Each platform names the build that is out for it (a store can lag the other); a platform without its own block uses the
 /// top-level build. A file in another format, or one that cannot be read, is no update.
 class ReleaseFileSource implements AppUpdateSource {
-  ReleaseFileSource({required this.installedBuild, String? platform, Future<String> Function(Uri url)? fetch, Uri? url})
+  ReleaseFileSource({required this.installedBuild, String? platform, Future<String> Function(Uri url)? fetch, Uri? url, this.diagnostics})
       : platform = platform ?? (plat.isIOS ? 'ios' : 'android'),
         _fetch = fetch ?? ((u) => fetchText(u, maxBytes: 64 * 1024, timeout: const Duration(seconds: 20))),
         url = url ?? Uri.parse(kAppReleaseUrl);
 
   /// The installed build number (pubspec's `+<build>`, the same on both phones).
   final int installedBuild;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// `ios` or `android`.
   final String platform;
@@ -62,28 +67,70 @@ class ReleaseFileSource implements AppUpdateSource {
 
   @override
   Future<AppUpdate?> check() async {
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _updateSpan(recorder, DiagnosticSuboperation.updateReleaseCheck);
     try {
-      return parse(await _fetch(url));
-    } catch (_) {
+      final fetching = _updateSpan(recorder, DiagnosticSuboperation.updateReleaseFetch);
+      final String text;
+      try {
+        text = await _fetch(url);
+        fetching?.end(DiagnosticOutcome.succeeded);
+      } catch (e) {
+        _updateFailure(fetching, e);
+        rethrow;
+      }
+      final result = parse(text, diagnostics: () => recorder);
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      return result;
+    } catch (e) {
+      _updateFailure(span, e);
       return null;
     }
   }
 
   /// The update [text] (the release file) offers this phone, or null.
-  AppUpdate? parse(String text) {
-    final j = jsonDecode(text);
-    if (j is! Map || j['format'] != kAppReleaseFormat) return null;
-    final mine = j[platform] is Map ? j[platform] as Map : const {};
-    final build = (mine['build'] ?? j['build']) as num?;
-    final version = j['version'];
-    if (build == null || version is! String || build.toInt() <= installedBuild) return null;
-    final link = mine['link'];
-    return AppUpdate(
-      version: version,
-      build: build.toInt(),
-      notes: j['notes'] is String ? j['notes'] as String : null,
-      link: link is String ? Uri.tryParse(link) : null,
-      published: j['published'] is String ? j['published'] as String : null,
-    );
+  AppUpdate? parse(String text, {DiagnosticRecorderGetter? diagnostics}) {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _updateSpan(recorder, DiagnosticSuboperation.updateReleaseParse);
+    try {
+      final j = jsonDecode(text);
+      if (j is! Map || j['format'] != kAppReleaseFormat) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+        return null;
+      }
+      final mine = j[platform] is Map ? j[platform] as Map : const {};
+      final build = (mine['build'] ?? j['build']) as num?;
+      final version = j['version'];
+      if (build == null || version is! String) {
+        span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.decode);
+        return null;
+      }
+      if (build.toInt() <= installedBuild) {
+        span?.end(DiagnosticOutcome.succeeded, flags: {DiagnosticFlag.available: false});
+        return null;
+      }
+      final link = mine['link'];
+      final result = AppUpdate(
+        version: version,
+        build: build.toInt(),
+        notes: j['notes'] is String ? j['notes'] as String : null,
+        link: link is String ? Uri.tryParse(link) : null,
+        published: j['published'] is String ? j['published'] as String : null,
+      );
+      span?.end(DiagnosticOutcome.succeeded, flags: {DiagnosticFlag.available: true});
+      return result;
+    } catch (e) {
+      _updateFailure(span, e);
+      rethrow;
+    }
   }
 }
+
+DiagnosticSpan? _updateSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation) =>
+    diagnosticBegin(() => recorder, DiagnosticOperation.updateCheck, suboperation: operation);
+void _updateFailure(DiagnosticSpan? span, Object error) => span?.end(
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code)
+        ? DiagnosticOutcome.cancelled : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+    reason: error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+        : error is TimeoutException ? DiagnosticReason.timeout : error is FormatException || error is TypeError
+        ? DiagnosticReason.decode : DiagnosticReason.exception);

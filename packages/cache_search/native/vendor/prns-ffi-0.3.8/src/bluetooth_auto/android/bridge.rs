@@ -13,6 +13,13 @@ use prns_core::interfaces::bluetooth_auto::{BleAddress, BleIdentity, PeerProtoco
 use super::outbound::{BoundedByteQueue, BoundedMessageQueue};
 use super::{RADIO_ADVERTISING, RADIO_ENABLED, RADIO_SCANNING};
 
+#[cfg(feature="cache-diagnostics")]
+static DIAGNOSTIC_OBJECTS:AtomicU64=AtomicU64::new(0);
+#[cfg(feature="cache-diagnostics")]
+fn diagnostic_object()->u64 {
+    DIAGNOSTIC_OBJECTS.fetch_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<((1u64<<53)-1)).then_some(n+1)).ok().map(|n|n+1).unwrap_or(0)
+}
+
 const CONTROL_IN_DEPTH: usize = 8;
 const DATA_IN_DEPTH: usize = 16;
 const OUTBOUND_BYTE_CAP: usize = 8 * prns_core::interfaces::bluetooth_auto::BLE_HW_MTU;
@@ -143,6 +150,8 @@ impl LinkRecord {
 /// A physical connection's ownership survives negotiation into both data halves.
 /// Neither a duplicate address nor a reused connection ID names this incarnation.
 pub(super) struct LinkCloseGuard {
+    #[cfg(feature="cache-diagnostics")]
+    pub(super) diagnostic_object: u64,
     shared: Weak<Shared>,
     conn_id: u32,
     incarnation: Arc<()>,
@@ -150,7 +159,11 @@ pub(super) struct LinkCloseGuard {
 
 impl LinkCloseGuard {
     pub(super) fn new(shared: &Arc<Shared>, conn_id: u32, incarnation: Arc<()>) -> Self {
-        Self { shared: Arc::downgrade(shared), conn_id, incarnation }
+        Self {
+            #[cfg(feature="cache-diagnostics")]
+            diagnostic_object: diagnostic_object(),
+            shared: Arc::downgrade(shared), conn_id, incarnation
+        }
     }
 }
 
@@ -257,6 +270,8 @@ impl RadioState {
 }
 
 pub(super) struct Shared {
+    #[cfg(feature="cache-diagnostics")]
+    diagnostic_object: u64,
     radio: Mutex<RadioState>,
     local_identity: Mutex<Option<[u8; 16]>>,
     pub(super) psm: Mutex<Option<u16>>,
@@ -276,6 +291,8 @@ impl Shared {
         let Ok(mut links) = self.links.lock() else { return false };
         let Some(link) = links.get_mut(&conn_id) else { return true };
         if !Arc::ptr_eq(link.incarnation(), incarnation) || !matches!(link, LinkRecord::Active(_)) {
+            #[cfg(feature="cache-diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=7u64,phaseCode=6u64,outcomeCode=7u64,reasonCode=6u64,resultApplied=false);
             return true;
         }
         let Ok(mut requests) = self.close_requests.lock() else { return false };
@@ -283,6 +300,8 @@ impl Shared {
             return false;
         }
         let queued = link.request_close();
+        #[cfg(feature="cache-diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=7u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,resultApplied=queued);
         drop(requests);
         drop(links);
         if queued {
@@ -309,6 +328,8 @@ impl AndroidBleBridge {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Shared {
+                #[cfg(feature="cache-diagnostics")]
+                diagnostic_object: diagnostic_object(),
                 radio: Mutex::new(RadioState::default()),
                 local_identity: Mutex::new(None),
                 psm: Mutex::new(None),
@@ -349,6 +370,8 @@ impl AndroidBleBridge {
     }
 
     pub fn set_radio_mode(&self, mode: RadioMode) {
+        #[cfg(feature="cache-diagnostics")]
+        tracing::info!(target:"cache::diagnostics",objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object,operationCode=1u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=if mode.is_on(){0u64}else{11u64},radioEnabled=mode.is_on());
         let enabled = mode.is_on();
         if let Ok(mut radio) = self.shared.radio.lock() {
             radio.enabled = enabled;
@@ -498,6 +521,7 @@ impl AndroidBleBridge {
         )
     }
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_link_admission",skip_all,fields(operationCode=3u64,objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object)))]
     fn link_up_with_protocol(
         &self,
         conn_id: u32,
@@ -521,6 +545,8 @@ impl AndroidBleBridge {
         let incarnation = Arc::new(());
         if let Ok(mut links) = self.shared.links.lock() {
             if links.len() >= PEER_CAPACITY || links.contains_key(&conn_id) {
+                #[cfg(feature="cache-diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=3u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=if links.len()>=PEER_CAPACITY{31u64}else{6u64},dialed=dialed);
                 return false;
             }
             let replaced = links.insert(
@@ -577,6 +603,8 @@ impl AndroidBleBridge {
             return false;
         }
         self.shared.events_ready.notify_one();
+        #[cfg(feature="cache-diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=3u64,phaseCode=2u64,outcomeCode=1u64,reasonCode=0u64,dialed=dialed);
         true
     }
 
@@ -663,7 +691,10 @@ impl AndroidBleBridge {
         }
     }
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_disconnect",skip_all,fields(operationCode=7u64,objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object)))]
     pub fn disconnected(&self, conn_id: u32) {
+        #[cfg(feature="cache-diagnostics")]
+        tracing::info!(target:"cache::diagnostics",objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object,operationCode=7u64,phaseCode=6u64,outcomeCode=9u64,reasonCode=53u64);
         let removed = if let Ok(mut links) = self.shared.links.lock() {
             let removed = links.remove(&conn_id);
             if let Ok(mut closes) = self.shared.close_requests.lock() {

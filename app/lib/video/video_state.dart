@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 import '../app_fs.dart';
 
@@ -82,6 +83,30 @@ class DownloadTask {
   String? error;
   VideoJob? job;
 
+  // The recorder owns active spans; a retained UI row must not own a recording.
+  WeakReference<DiagnosticSpan>? _diagnosticSpan;
+  WeakReference<DiagnosticRecorder>? _diagnosticRecorder;
+
+  void _pruneDiagnostic() {
+    if (_diagnosticSpan?.target?.isOpen != true || _diagnosticRecorder?.target == null) {
+      _diagnosticSpan = null;
+      _diagnosticRecorder = null;
+    }
+  }
+
+  void _observe(DiagnosticRecorder? recorder, DiagnosticSuboperation operation) {
+    final span = _videoSpan(recorder, operation);
+    _diagnosticSpan = span == null ? null : WeakReference(span);
+    _diagnosticRecorder = span == null || recorder == null ? null : WeakReference(recorder);
+  }
+
+  void _retire(DiagnosticSpan? observed) {
+    if (identical(_diagnosticSpan?.target, observed)) {
+      _diagnosticSpan = null;
+      _diagnosticRecorder = null;
+    }
+  }
+
   /// Stopped before it began because the phone is on mobile data and downloads on mobile data are off.
   bool blockedByMobile = false;
 
@@ -96,7 +121,7 @@ class DownloadTask {
 /// The video connector as the app uses it: instances, logins (tokens in secure storage), browse calls with the
 /// token and one automatic refresh, downloads with progress, the saved videos, and citation links.
 class VideoState extends ChangeNotifier {
-  VideoState({this.dirOverride, this.nativeFactory, TokenStore? tokens, this.policy, VideoPrefs? prefs, this.captionSearch = const CaptionSearchMissing(), this.spaceOf, this.indexesDir, this.webFs})
+  VideoState({this.dirOverride, this.nativeFactory, TokenStore? tokens, this.policy, VideoPrefs? prefs, this.captionSearch = const CaptionSearchMissing(), this.spaceOf, this.indexesDir, this.webFs, this.diagnostics})
       : tokens = tokens ?? const SecureTokenStore(),
         // ignore: prefer_initializing_formals
         _prefs = prefs;
@@ -145,6 +170,7 @@ class VideoState extends ChangeNotifier {
   final Directory? dirOverride;
   final CsNativeFactory? nativeFactory;
   final TokenStore tokens;
+  final DiagnosticRecorderGetter? diagnostics;
 
   VideoCore? _core;
   bool get ready => _core != null;
@@ -162,59 +188,82 @@ class VideoState extends ChangeNotifier {
 
   static CsNative _defaultNative() => FfiCsNative.open();
 
-  Future<void> init() async {
-    if (plat.isWeb) {
-      await _initWeb();
-      return;
-    }
-    final Directory dir;
-    if (dirOverride != null) {
-      dir = dirOverride!;
-    } else {
-      dir = Directory('${await appFilesPath()}/videos');
-    }
-    this.dir = dir;
-    await dir.create(recursive: true);
-    if (_prefs == null && dirOverride == null) {
-      try {
-        _prefs = VideoPrefs(file: File('${await appSupportPath()}${Platform.pathSeparator}video-prefs.json'));
-      } catch (_) {}
-    }
-    await prefs.load();
+  Future<void> init({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoInit);
     try {
-      _core = await VideoCore.open(dir.path, indexesDir: (await indexesDir?.call())?.path, native: nativeFactory ?? _defaultNative);
+      if (plat.isWeb) {
+        await _initWeb(diagnostics: () => recorder);
+        return;
+      }
+      final Directory dir;
+      if (dirOverride != null) {
+        dir = dirOverride!;
+      } else {
+        dir = Directory('${await appFilesPath()}/videos');
+      }
+      this.dir = dir;
+      await dir.create(recursive: true);
+      if (_prefs == null && dirOverride == null) {
+        try {
+          _prefs = VideoPrefs(file: File('${await appSupportPath()}${Platform.pathSeparator}video-prefs.json'));
+        } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _videoReason(e)); }
+      }
+      await prefs.load();
+      final opening = _videoSpan(recorder, DiagnosticSuboperation.videoCoreOpen);
+      try {
+        _core = await VideoCore.open(dir.path, indexesDir: (await indexesDir?.call())?.path, native: nativeFactory ?? _defaultNative);
+        _videoEnd(opening, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _videoFailure(opening, e);
+        _videoFailure(span, e);
+        unavailable = e is CacheSearchException ? e.message : 'Videos are not available on this device';
+        notifyListeners();
+        return;
+      }
+      await refresh(diagnostics: () => recorder);
+      unawaited(_repairSaved(diagnostics: () => recorder));
     } catch (e) {
-      unavailable = e is CacheSearchException ? e.message : 'Videos are not available on this device';
-      notifyListeners();
-      return;
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
-    await refresh();
-    unawaited(_repairSaved());
   }
 
   /// Saved HLS videos from before saved videos were rewritten as plain MP4 (Android's player read them as their first few
   /// seconds) are rewritten once, in the background after start: on the video engine's own thread, one at a time, after a pause
   /// so the start itself is not slowed. The list is read again when it ends.
-  Future<void> _repairSaved() async {
-    if (!saved.any((v) => v.source.startsWith('hls') && !v.remuxed)) return;
-    await Future<void>.delayed(repairAfter);
-    final core = _core;
-    if (core == null) return;
+  Future<void> _repairSaved({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoRepair);
     try {
-      final job = await core.startRepair();
-      if (job == null) return;
+      if (!saved.any((v) => v.source.startsWith('hls') && !v.remuxed)) { _videoEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+      await Future<void>.delayed(repairAfter);
+      final core = _core;
+      if (core == null) { _videoEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
       try {
-        while (true) {
-          final p = await job.progress();
-          if (p.isFinished) break;
-          await Future<void>.delayed(const Duration(seconds: 2));
+        final job = await core.startRepair();
+        if (job == null) { _videoEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+        try {
+          while (true) {
+            final p = await job.progress();
+            if (p.isFinished) { _videoJobEnd(span, p); break; }
+            await Future<void>.delayed(const Duration(seconds: 2));
+          }
+        } finally {
+          await job.free();
         }
-      } finally {
-        await job.free();
+        await refresh(diagnostics: () => recorder);
+      } catch (e) {
+        _videoCaughtFailure(span, recorder, DiagnosticSuboperation.videoRepair, e);
+        logError('Saved videos could not be rewritten as plain MP4', error: e);
       }
-      await refresh();
     } catch (e) {
-      logError('Saved videos could not be rewritten as plain MP4', error: e);
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
   }
 
@@ -223,41 +272,73 @@ class VideoState extends ChangeNotifier {
 
   /// A browser: the engine is on the server (its helper's video core), the videos are saved into `<docs>/videos` there, and the
   /// downloads run on the server, so they go on with no tab open.
-  Future<void> _initWeb() async {
-    _prefs ??= VideoPrefs(fs: webFs ?? createAppFs());
-    await prefs.load();
+  Future<void> _initWeb({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoInit);
     try {
-      final core = await VideoCore.open('', native: nativeFactory ?? _defaultNative);
-      _core = core;
-      _webDirPath = core.dir;
-      VideoMedia.root = core.dir;
+      _prefs ??= VideoPrefs(fs: webFs ?? createAppFs());
+      await prefs.load();
+      final opening = _videoSpan(recorder, DiagnosticSuboperation.videoCoreOpen);
+      try {
+        final core = await VideoCore.open('', native: nativeFactory ?? _defaultNative);
+        _core = core;
+        _webDirPath = core.dir;
+        VideoMedia.root = core.dir;
+        _videoEnd(opening, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _videoFailure(opening, e);
+        _videoFailure(span, e);
+        unavailable = e is CacheSearchException ? e.message : 'Videos are not available on this device';
+        notifyListeners();
+        return;
+      }
+      await refresh(diagnostics: () => recorder);
     } catch (e) {
-      unavailable = e is CacheSearchException ? e.message : 'Videos are not available on this device';
-      notifyListeners();
-      return;
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
-    await refresh();
   }
 
   /// A browser: the server's downloads this tab does not know (started in another tab or before a reload) join [tasks]. A finished
   /// one already in [saved] is let go without a row.
-  Future<void> _adoptServerJobs() async {
-    if (!plat.isWeb) return;
+  Future<void> _adoptServerJobs({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoAdoptJobs);
     try {
-      for (final j in await core.jobs()) {
-        final i = j.info;
-        if (taskFor(i.instance, i.video) != null) continue;
-        final t = taskFromServerJob(i);
-        if (t.phase == DownloadPhase.running) {
-          t.job = j.job;
-          tasks.add(t);
-          _ensurePolling();
-        } else {
-          await j.job.free();
-          if (!(t.phase == DownloadPhase.done && savedFor(i.instance, i.video) != null)) tasks.add(t);
+      if (!plat.isWeb) { _videoEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unsupported); return; }
+      try {
+        for (final j in await core.jobs()) {
+          final i = j.info;
+          if (taskFor(i.instance, i.video) != null) continue;
+          final t = taskFromServerJob(i);
+          t._observe(recorder, DiagnosticSuboperation.videoAdoptJobs);
+          final observation = t._diagnosticSpan?.target;
+          observation?.event(DiagnosticPhase.received);
+          if (t.phase == DownloadPhase.running) {
+            t.job = j.job;
+            tasks.add(t);
+            _ensurePolling();
+          } else {
+            switch (t.phase) {
+              case DownloadPhase.running: break;
+              case DownloadPhase.done: _videoEnd(observation, DiagnosticOutcome.succeeded);
+              case DownloadPhase.cancelled: _videoEnd(observation, DiagnosticOutcome.cancelled, DiagnosticReason.coreCancelled);
+              case DownloadPhase.failed: _videoFailure(observation, CacheSearchException(i.errorCode ?? 'internal', ''));
+            }
+            t._retire(observation);
+            await j.job.free();
+            if (!(t.phase == DownloadPhase.done && savedFor(i.instance, i.video) != null)) tasks.add(t);
+          }
         }
-      }
-    } catch (_) {}
+      } catch (e) { _videoFailure(span, e); }
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// A download task for what the server reports of a download.
@@ -280,23 +361,33 @@ class VideoState extends ChangeNotifier {
   }
 
   /// Reloads the instance list and the saved videos from the core.
-  Future<void> refresh() async {
+  Future<void> refresh({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoRefresh);
     try {
-      instances = await core.instances();
-      saved = await core.downloads();
-      for (final i in instances) {
-        final u = await tokens.read(_k(i.id, 'user'));
-        if (u != null) _users[i.id] = u;
-      }
-    } catch (_) {}
-    await _adoptServerJobs();
-    if (!_disposed) notifyListeners();
+      try {
+        instances = await core.instances();
+        saved = await core.downloads();
+        for (final i in instances) {
+          final u = await _readToken(_k(i.id, 'user'), diagnostics: () => recorder);
+          if (u != null) _users[i.id] = u;
+        }
+      } catch (e) { _videoFailure(span, e); }
+      await _adoptServerJobs(diagnostics: () => recorder);
+      if (!_disposed) notifyListeners();
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// A device-to-device sync added, changed or removed files in these shared folders: the saved videos are read again when
   /// the videos folder is one, so the Videos page shows what arrived without a restart (a download does the same by [refresh]).
   Future<void> shareChanged(Set<String> shareIds) async {
-    if (shareIds.contains('videos')) await refresh();
+    final recorder = diagnosticRecorder(diagnostics);
+    if (shareIds.contains('videos')) await refresh(diagnostics: () => recorder);
   }
 
   static String _k(String instance, String what) => 'video.$instance.$what';
@@ -316,94 +407,192 @@ class VideoState extends ChangeNotifier {
   // ---- instances and login
 
   Future<VideoInstance> addInstance(String url) async {
-    final i = await core.addInstance(url);
-    await refresh();
-    return i;
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoInstanceAdd);
+    try {
+      final i = await core.addInstance(url);
+      await refresh(diagnostics: () => recorder);
+      return i;
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   Future<void> removeInstance(String id, {bool deleteDownloads = false}) async {
-    await core.removeInstance(id, deleteDownloads: deleteDownloads);
-    await _forget(id);
-    _users.remove(id);
-    await refresh();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoInstanceRemove);
+    try {
+      await core.removeInstance(id, deleteDownloads: deleteDownloads);
+      await _forget(id, diagnostics: () => recorder);
+      _users.remove(id);
+      await refresh(diagnostics: () => recorder);
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
-  Future<void> _forget(String id) async {
-    for (final w in ['access', 'refresh', 'user']) {
-      await tokens.delete(_k(id, w));
+  Future<void> _forget(String id, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoTokenWrite);
+    try {
+      for (final w in ['access', 'refresh', 'user']) {
+        await tokens.delete(_k(id, w));
+      }
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
   }
 
   Future<void> login(String instance, String username, String password, {String? otp}) async {
-    final t = await core.login(instance, username, password, otp: otp);
-    await _store(instance, t);
-    await tokens.write(_k(instance, 'user'), username);
-    _users[instance] = username;
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoLogin);
+    try {
+      final t = await core.login(instance, username, password, otp: otp);
+      await _store(instance, t, diagnostics: () => recorder);
+      await tokens.write(_k(instance, 'user'), username);
+      _users[instance] = username;
+      notifyListeners();
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// How the site lets people sign in (its public config); the user name and password form alone when it cannot be read.
   Future<VideoAuthMethods> authMethods(String instance) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoAuthMethods);
     try {
-      return await core.authMethods(instance);
-    } catch (_) {
-      return const VideoAuthMethods(password: true, external: [], returnPrefix: '');
+      try {
+        return await core.authMethods(instance);
+      } catch (e) {
+        _videoFailure(span, e);
+        return const VideoAuthMethods(password: true, external: [], returnPrefix: '');
+      }
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
   }
 
   /// Finishes a sign-in with the site's external auth plugin: trades the one-time token its /login page got for the usual
   /// tokens, kept in secure storage like a password login (the refresh token works the same).
   Future<void> loginExternal(String instance, String username, String externalAuthToken) async {
-    final t = await core.loginExternal(instance, username, externalAuthToken);
-    await _store(instance, t);
-    await tokens.write(_k(instance, 'user'), username);
-    _users[instance] = username;
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoLoginExternal);
+    try {
+      final t = await core.loginExternal(instance, username, externalAuthToken);
+      await _store(instance, t, diagnostics: () => recorder);
+      await tokens.write(_k(instance, 'user'), username);
+      _users[instance] = username;
+      notifyListeners();
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
-  Future<void> logout(String instance) async {
-    await _forget(instance);
-    _users.remove(instance);
-    notifyListeners();
+  Future<void> logout(String instance, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoLogout);
+    try {
+      await _forget(instance, diagnostics: () => recorder);
+      _users.remove(instance);
+      notifyListeners();
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
-  Future<void> _store(String instance, VideoTokens t) async {
-    await tokens.write(_k(instance, 'access'), t.accessToken);
-    if (t.refreshToken != null) await tokens.write(_k(instance, 'refresh'), t.refreshToken!);
+  Future<void> _store(String instance, VideoTokens t, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoTokenWrite);
+    try {
+      await tokens.write(_k(instance, 'access'), t.accessToken);
+      if (t.refreshToken != null) await tokens.write(_k(instance, 'refresh'), t.refreshToken!);
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
+  }
+
+  Future<String?> _readToken(String key, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoTokenRead);
+    try {
+      return await tokens.read(key);
+    } catch (e) { _videoFailure(span, e); rethrow; }
+    finally { _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// Runs [call] with the instance's access token (null when signed out). If the instance refuses the token, the
   /// refresh token is traded for a new one and the call is repeated once; if that fails too the login is dropped.
-  Future<T> withToken<T>(String instance, Future<T> Function(String? token) call) async {
-    final access = await tokens.read(_k(instance, 'access'));
+  Future<T> withToken<T>(String instance, Future<T> Function(String? token) call, {DiagnosticRecorderGetter? diagnostics, DiagnosticSuboperation operation = DiagnosticSuboperation.videoTokenRead}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, operation);
     try {
-      return await call(access);
-    } on CacheSearchException catch (e) {
-      final refresh = await tokens.read(_k(instance, 'refresh'));
-      if (e.code != 'auth_failed' || access == null || refresh == null) rethrow;
+      final access = await _readToken(_k(instance, 'access'), diagnostics: () => recorder);
       try {
-        final t = await core.refresh(instance, refresh);
-        await _store(instance, t);
-        return await call(t.accessToken);
-      } on CacheSearchException {
-        await logout(instance);
-        rethrow;
+        return await call(access);
+      } on CacheSearchException catch (e) {
+        span?.event(DiagnosticPhase.received, reason: diagnosticCoreFailureReason(e.code));
+        final refresh = await _readToken(_k(instance, 'refresh'), diagnostics: () => recorder);
+        if (e.code != 'auth_failed' || access == null || refresh == null) rethrow;
+        try {
+          final refreshing = _videoSpan(recorder, DiagnosticSuboperation.videoTokenRefresh);
+          final VideoTokens t;
+          try {
+            t = await core.refresh(instance, refresh);
+            _videoEnd(refreshing, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+          } catch (e) { _videoFailure(refreshing, e); rethrow; }
+          await _store(instance, t, diagnostics: () => recorder);
+          return await call(t.accessToken);
+        } on CacheSearchException catch (e) {
+          _videoFailure(span, e);
+          await logout(instance, diagnostics: () => recorder);
+          rethrow;
+        }
       }
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
   }
 
   // ---- browse
 
   Future<ChannelPage> channels(String instance, {String? search, int start = 0}) =>
-      withToken(instance, (t) => core.channels(instance, search: search, start: start, token: t));
+      withToken(instance, (t) => core.channels(instance, search: search, start: start, token: t), operation: DiagnosticSuboperation.videoBrowseChannels);
 
   Future<VideoPage> list(String instance, {String? channel, int start = 0}) =>
-      withToken(instance, (t) => core.list(instance, channel: channel, start: start, token: t));
+      withToken(instance, (t) => core.list(instance, channel: channel, start: start, token: t), operation: DiagnosticSuboperation.videoBrowseList);
 
   Future<VideoPage> search(String instance, String query, {int start = 0}) =>
-      withToken(instance, (t) => core.search(instance, query, start: start, token: t));
+      withToken(instance, (t) => core.search(instance, query, start: start, token: t), operation: DiagnosticSuboperation.videoSearch);
 
-  Future<VideoDetails> details(String instance, String uuid) => withToken(instance, (t) => core.get(instance, uuid, token: t));
+  Future<VideoDetails> details(String instance, String uuid) => withToken(instance, (t) => core.get(instance, uuid, token: t), operation: DiagnosticSuboperation.videoDetails);
 
   // ---- downloads
 
@@ -423,44 +612,55 @@ class VideoState extends ChangeNotifier {
 
   /// Starts downloading [option] of [d]. The sizes shown to the user come from the same list.
   Future<DownloadTask> download(VideoDetails d, VideoOption option, {bool anyway = false}) async {
+    final recorder = diagnosticRecorder(diagnostics);
     tasks.removeWhere((t) => t.instance == d.instance && t.uuid == d.uuid && !t.isActive);
     final task = DownloadTask(instance: d.instance, uuid: d.uuid, title: d.title, choice: option.key, label: option.label, expectedSize: option.size);
     tasks.add(task);
-    await _start(task, anyway: anyway);
+    await _start(task, anyway: anyway, diagnostics: () => recorder);
     return task;
   }
 
   /// Continues a cancelled or failed download from the partial file.
   Future<void> retry(DownloadTask task, {bool anyway = false}) async {
+    final recorder = diagnosticRecorder(diagnostics);
     task
       ..phase = DownloadPhase.running
       ..error = null;
-    await _start(task, anyway: anyway);
+    await _start(task, anyway: anyway, diagnostics: () => recorder);
   }
 
-  Future<void> _start(DownloadTask task, {bool anyway = false}) async {
-    task.blockedByMobile = false;
-    notifyListeners();
+  Future<void> _start(DownloadTask task, {bool anyway = false, DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    task._observe(recorder, DiagnosticSuboperation.videoDownloadStart);
+    final span = task._diagnosticSpan?.target;
     try {
-      await policy?.checkDownload(anyway: anyway);
-    } on MobileDataBlocked catch (e) {
-      task
-        ..phase = DownloadPhase.failed
-        ..blockedByMobile = true
-        ..error = e.message;
+      task.blockedByMobile = false;
       notifyListeners();
-      return;
-    }
-    try {
-      final token = await tokens.read(_k(task.instance, 'access'));
-      task.job = await core.startDownload(task.instance, task.uuid, choice: task.choice, token: token, title: task.title, label: task.label);
-      _ensurePolling();
-    } catch (e) {
-      task
-        ..phase = DownloadPhase.failed
-        ..error = videoErrorText(e);
-    }
-    notifyListeners();
+      try {
+        await policy?.checkDownload(anyway: anyway);
+      } on MobileDataBlocked catch (e) {
+        _videoEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+        task
+          ..phase = DownloadPhase.failed
+          ..blockedByMobile = true
+          ..error = e.message;
+        notifyListeners();
+        return;
+      }
+      try {
+        final token = await _readToken(_k(task.instance, 'access'), diagnostics: () => recorder);
+        task.job = await core.startDownload(task.instance, task.uuid, choice: task.choice, token: token, title: task.title, label: task.label);
+        span?.event(DiagnosticPhase.admitted);
+        _ensurePolling();
+      } catch (e) {
+        _videoFailure(span, e);
+        task
+          ..phase = DownloadPhase.failed
+          ..error = videoErrorText(e);
+      }
+      notifyListeners();
+    } catch (e) { _videoFailure(span, e); rethrow; }
+    finally { task._pruneDiagnostic(); }
   }
 
   void _ensurePolling() {
@@ -468,10 +668,13 @@ class VideoState extends ChangeNotifier {
   }
 
   /// Reads the progress of every running download once.
-  Future<void> pollOnce() async {
+  Future<void> pollOnce({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     var anyRunning = false;
     var finished = false;
     for (final t in tasks.where((t) => t.isActive && t.job != null)) {
+      t._pruneDiagnostic();
+      final observation = t._diagnosticSpan?.target;
       try {
         final p = await t.job!.progress();
         t
@@ -490,10 +693,14 @@ class VideoState extends ChangeNotifier {
             t.error = videoErrorText(CacheSearchException(p.errorCode ?? 'internal', p.errorMessage ?? ''));
         }
         if (t.phase != DownloadPhase.running) {
+          _videoJobEnd(observation, p);
+          t._retire(observation);
           await t.job!.free();
           t.job = null;
         }
       } catch (e) {
+        _videoCaughtFailure(observation, recorder, DiagnosticSuboperation.videoDownloadTerminal, e);
+        t._retire(observation);
         t
           ..phase = DownloadPhase.failed
           ..error = videoErrorText(e);
@@ -503,49 +710,89 @@ class VideoState extends ChangeNotifier {
       _poll?.cancel();
       _poll = null;
     }
-    if (finished) await refresh();
+    if (finished) await refresh(diagnostics: () => recorder);
     if (!_disposed) notifyListeners();
   }
 
   /// Stops a running download; the partial file is kept so [retry] continues it.
-  Future<void> cancel(DownloadTask task) async {
-    await task.job?.cancel();
-    await pollOnce();
+  Future<void> cancel(DownloadTask task, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoDownloadCancel);
+    try {
+      await task.job?.cancel();
+      await pollOnce(diagnostics: () => recorder);
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// Pauses a running download: it stops and keeps what it has (its row reads Paused); [retry] continues it.
   Future<void> pause(DownloadTask task) async {
-    task.pausing = true;
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoDownloadPause);
     try {
-      await cancel(task);
-    } finally {
-      task.pausing = false;
+      task.pausing = true;
       notifyListeners();
+      try {
+        await cancel(task, diagnostics: () => recorder);
+      } finally {
+        task.pausing = false;
+        notifyListeners();
+      }
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
   }
 
   /// Removes a download and what it saved: a running one stops first; the partial file goes with it.
   Future<void> remove(DownloadTask task) async {
-    if (task.isActive) await cancel(task);
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoDownloadRemove);
     try {
-      await core.delete(task.instance, task.uuid);
-    } catch (_) {}
-    tasks.remove(task);
-    notifyListeners();
+      if (task.isActive) await cancel(task, diagnostics: () => recorder);
+      try {
+        await core.delete(task.instance, task.uuid);
+      } catch (e) { _videoFailure(span, e); }
+      task._diagnosticSpan = null;
+      task._diagnosticRecorder = null;
+      tasks.remove(task);
+      notifyListeners();
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// Removes a finished or failed task from the list.
   void dismiss(DownloadTask task) {
+    task._diagnosticSpan = null;
+    task._diagnosticRecorder = null;
     tasks.remove(task);
     notifyListeners();
   }
 
   Future<void> deleteSaved(DownloadedVideo d) async {
-    await core.delete(d.instance, d.uuid);
-    tasks.removeWhere((t) => t.instance == d.instance && t.uuid == d.uuid && !t.isActive);
-    prefs.clearPosition(VideoPrefs.keyOf(instance: d.instance, uuid: d.uuid));
-    await refresh();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoSavedDelete);
+    try {
+      await core.delete(d.instance, d.uuid);
+      tasks.removeWhere((t) => t.instance == d.instance && t.uuid == d.uuid && !t.isActive);
+      prefs.clearPosition(VideoPrefs.keyOf(instance: d.instance, uuid: d.uuid));
+      await refresh(diagnostics: () => recorder);
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// The saved videos whose captions are being fetched again.
@@ -553,19 +800,31 @@ class VideoState extends ChangeNotifier {
 
   /// Fetches again only the captions [d] is missing (the video file stays); null when that worked, else what to tell the person.
   Future<String?> fetchMissingCaptions(DownloadedVideo d) async {
-    final key = '${d.instance}/${d.uuid}';
-    fetchingCaptions.add(key);
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoCaptionsFetch);
     try {
-      final token = await tokens.read(_k(d.instance, 'access'));
-      final after = await core.fetchMissingCaptions(d.instance, d.uuid, token: token);
-      await refresh();
-      return after.missingCaptions.isEmpty ? null : "${missingCaptionsLine(after)} Check the connection and try again.";
+      final key = '${d.instance}/${d.uuid}';
+      fetchingCaptions.add(key);
+      notifyListeners();
+      try {
+        final token = await _readToken(_k(d.instance, 'access'), diagnostics: () => recorder);
+        final after = await core.fetchMissingCaptions(d.instance, d.uuid, token: token);
+        await refresh(diagnostics: () => recorder);
+        _videoEnd(span, after.missingCaptions.isEmpty ? DiagnosticOutcome.succeeded : DiagnosticOutcome.completedUnknown,
+            after.missingCaptions.isEmpty ? DiagnosticReason.none : DiagnosticReason.unknown);
+        return after.missingCaptions.isEmpty ? null : "${missingCaptionsLine(after)} Check the connection and try again.";
+      } catch (e) {
+        _videoFailure(span, e);
+        return videoErrorText(e);
+      } finally {
+        fetchingCaptions.remove(key);
+        if (!_disposed) notifyListeners();
+      }
     } catch (e) {
-      return videoErrorText(e);
+      _videoFailure(span, e);
+      rethrow;
     } finally {
-      fetchingCaptions.remove(key);
-      if (!_disposed) notifyListeners();
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     }
   }
 
@@ -589,9 +848,18 @@ class VideoState extends ChangeNotifier {
   /// Where to open [video] (a link, uuid or short uuid) at [offsetS]: the saved file when it is downloaded, else a
   /// stream. [instance] only matters for a bare id.
   Future<VideoTarget> resolve(String video, {String? instance, double? offsetS}) async {
-    final inst = instance ?? _instanceOfLink(video);
-    final token = inst == null ? null : await tokens.read(_k(inst, 'access'));
-    return core.resolve(video, instance: instance, offsetS: offsetS, token: token);
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoResolve);
+    try {
+      final inst = instance ?? _instanceOfLink(video);
+      final token = inst == null ? null : await _readToken(_k(inst, 'access'), diagnostics: () => recorder);
+      return await core.resolve(video, instance: instance, offsetS: offsetS, token: token);
+    } catch (e) {
+      _videoFailure(span, e);
+      rethrow;
+    } finally {
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    }
   }
 
   /// The instance id (host, with `_port`) of a video link, or null for a bare id.
@@ -603,12 +871,50 @@ class VideoState extends ChangeNotifier {
 
   @override
   void dispose() {
-    _disposed = true;
-    _poll?.cancel();
-    _core?.close();
-    super.dispose();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _videoSpan(recorder, DiagnosticSuboperation.videoCoreClose);
+    try {
+      _disposed = true;
+      _poll?.cancel();
+      _core?.close();
+      super.dispose();
+      _videoEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) { _videoFailure(span, e); rethrow; }
+    finally {
+      for (final task in tasks) {
+        task._diagnosticSpan = null;
+        task._diagnosticRecorder = null;
+      }
+    }
   }
 }
 
 /// "480p · 54 MB" for a download choice.
 String optionLine(VideoOption o) => o.size == null ? o.label : '${o.label} · ${formatBytes(o.size!)}';
+
+DiagnosticSpan? _videoSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation) =>
+    diagnosticBegin(() => recorder, DiagnosticOperation.job, suboperation: operation);
+void _videoEnd(DiagnosticSpan? span, DiagnosticOutcome outcome, [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+DiagnosticReason _videoReason(Object error) => error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+    : error is TimeoutException ? DiagnosticReason.timeout : error is FileSystemException ? DiagnosticReason.io
+    : error is FormatException ? DiagnosticReason.decode : DiagnosticReason.exception;
+void _videoFailure(DiagnosticSpan? span, Object error) => _videoEnd(span,
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled
+        : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed, _videoReason(error));
+void _videoJobEnd(DiagnosticSpan? span, JobProgress progress) {
+  switch (progress.state) {
+    case JobState.running: break;
+    case JobState.done: _videoEnd(span, DiagnosticOutcome.succeeded);
+    case JobState.cancelled: _videoEnd(span, DiagnosticOutcome.cancelled, DiagnosticReason.coreCancelled);
+    case JobState.failed: _videoFailure(span, CacheSearchException(progress.errorCode ?? 'internal', ''));
+  }
+}
+
+// A completed native report stays completed if a later local cleanup fails.
+// The catch is observed independently by this invocation, not attributed to a task.
+void _videoCaughtFailure(DiagnosticSpan? original, DiagnosticRecorder? recorder,
+    DiagnosticSuboperation operation, Object error) {
+  _videoFailure(original?.isOpen == true ? original : _videoSpan(recorder, operation), error);
+}

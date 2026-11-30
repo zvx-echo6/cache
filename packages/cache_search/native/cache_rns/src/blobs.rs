@@ -68,6 +68,18 @@ pub struct WindowFailure {
 fn record_failure(slot: &mut Option<WindowFailure>, mut current: WindowFailure, kind: WindowFailureKind, since: std::time::Instant) {
     current.kind = kind;
     current.elapsed_ms = since.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    #[cfg(feature="diagnostics")]
+    {
+        let reason=match kind {
+            WindowFailureKind::LocalClass|WindowFailureKind::LocalSize|WindowFailureKind::RateFloor|WindowFailureKind::ProviderRefusal=>70u64,
+            WindowFailureKind::RateBudget=>72,WindowFailureKind::ElapsedBudget=>73,
+            WindowFailureKind::Verification=>74,WindowFailureKind::StoreTask=>75,WindowFailureKind::MalformedReply=>90,
+            WindowFailureKind::Request=>match current.phase {RequestPhase::ResponseDeadline=>68,RequestPhase::NativeRequest=>69,RequestPhase::Decode=>90,RequestPhase::NotLinked=>63,_=>1},
+            WindowFailureKind::Unknown=>1,
+        };
+        tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=if matches!(kind,WindowFailureKind::LocalClass|WindowFailureKind::LocalSize|WindowFailureKind::RateBudget|WindowFailureKind::ElapsedBudget|WindowFailureKind::ProviderRefusal|WindowFailureKind::RateFloor){6u64}else{2u64},reasonCode=reason,
+            requestedStartChunk=current.start_chunk,requestedEndChunk=current.end_chunk,verifiedBytes=current.verified_bytes,elapsedNs=current.elapsed_ms.saturating_mul(1_000_000));
+    }
     *slot = Some(current);
 }
 
@@ -132,10 +144,14 @@ pub(crate) fn decode_want(b: &[u8]) -> Option<(Hash, u64, u64)> {
     Some((hash, start, end))
 }
 
+#[cfg(feature="diagnostics")]
+fn diagnostic_speed(speed:Speed)->u64 {match speed {Speed::Slow=>1,Speed::Medium=>2,Speed::Fast=>3}}
+
 /// The serving side: answers a window request from a linked device, for the class `speed` this end judges the link to be.
 ///
 /// `cap` is the most a file may be for the route the asker comes in by (an entry point's cap; none: no cap): a bigger file is
 /// answered [`OVER_CAP`].
+#[cfg_attr(feature="diagnostics",tracing::instrument(target="cache::diagnostics",name="serve_window",skip_all,fields(operationCode=14u64,requestKindCode=7u64,transportKindCode=1u64,localSpeedClassCode=diagnostic_speed(speed))))]
 pub(crate) async fn serve_window(store: &Store, body: &[u8], speed: Speed, cap: Option<u64>) -> Vec<u8> {
     let Some((hash, start, end)) = decode_want(body) else { return vec![REFUSED] };
     if end <= start || end - start > WINDOW_CHUNKS {
@@ -143,16 +159,26 @@ pub(crate) async fn serve_window(store: &Store, body: &[u8], speed: Speed, cap: 
     }
     // A window bigger than the class carries, or any window on a Slow link, is not served.
     if speed.window_chunks().is_none_or(|w| end - start > w) {
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=70u64,requestedStartChunk=start,requestedEndChunk=end,localSpeedClassCode=diagnostic_speed(speed));
         return vec![TOO_SLOW];
     }
     let store = store.clone();
+    #[cfg(feature="diagnostics")]
+    let diagnostic=tracing::Span::current();
     let served = tokio::task::spawn_blocking(move || {
+        #[cfg(feature="diagnostics")]
+        let _diagnostic_enter=diagnostic.enter();
         match store.status(&hash) {
             Ok(Status::Complete { size }) => {
                 if !speed.carries_file(size) {
+                    #[cfg(feature="diagnostics")]
+                    tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=70u64,localSpeedClassCode=diagnostic_speed(speed));
                     return Err(TOO_SLOW);
                 }
                 if cap.is_some_and(|c| size > c) {
+                    #[cfg(feature="diagnostics")]
+                    tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=71u64);
                     return Err(OVER_CAP);
                 }
             }
@@ -164,8 +190,16 @@ pub(crate) async fn serve_window(store: &Store, body: &[u8], speed: Speed, cap: 
     })
     .await;
     match served {
-        Ok(Ok(v)) => v,
-        Ok(Err(b)) => vec![b],
+        Ok(Ok(v)) => {
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=v.len() as u64,requestedStartChunk=start,requestedEndChunk=end);
+            v
+        },
+        Ok(Err(b)) => {
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=if b==MISSING{91u64}else{93u64});
+            vec![b]
+        },
         _ => vec![MISSING],
     }
 }
@@ -206,6 +240,7 @@ pub async fn fetch(
 
 /// The same fetch, with optional fixed failure metadata for Cache's existing log sink.
 /// This is an internal Rust seam; it adds no application, status or wire method.
+#[cfg_attr(feature="diagnostics",tracing::instrument(target="cache::diagnostics",name="fetch_windows",skip_all,fields(operationCode=14u64,requestKindCode=7u64,transportKindCode=1u64)))]
 pub async fn fetch_diagnosed(
     node: &RnsNode,
     peer: &PublicKey,
@@ -253,6 +288,8 @@ pub async fn fetch_diagnosed(
                 // A resumed fetch says at once how much it already holds.
                 at += len;
                 f.have = (at * CHUNK).min(f.size);
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=5u64,outcomeCode=5u64,reasonCode=0u64,skippedWindowCount=f.skipped,verifiedBytes=f.have);
                 progress(&f);
                 continue;
             }
@@ -265,6 +302,8 @@ pub async fn fetch_diagnosed(
             record_failure(failure, current, WindowFailureKind::RateBudget, since);
             return Err(too_slow("finishing the next window would take over a minute at this speed"));
         }
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,requestedStartChunk=at,requestedEndChunk=at+len,localSpeedClassCode=diagnostic_speed(class));
         let asked = std::time::Instant::now();
         let reply = match node.request_diagnosed(peer, BLOB_PATH, &encode_want(&hash, at, at + len), window_timeout.min(budget), &mut current.phase).await {
             Ok(r) => r,
@@ -279,6 +318,11 @@ pub async fn fetch_diagnosed(
                 return Err(e);
             },
         };
+        #[cfg(feature="diagnostics")]
+        if reply.first()!=Some(&OK) {
+            let reason=match reply.first() {Some(&MISSING)=>91u64,Some(&NOT_READY)=>92,Some(&TOO_SLOW)=>70,Some(&OVER_CAP)=>71,_=>93};
+            tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=5u64,outcomeCode=6u64,reasonCode=reason,requestedStartChunk=at,requestedEndChunk=at+len);
+        }
         match reply.first() {
             Some(&OK) => {}
             Some(&MISSING) => bail!("the other device does not have this file"),
@@ -328,6 +372,8 @@ pub async fn fetch_diagnosed(
         f.windows += 1;
         at += len;
         f.have = (at * CHUNK).min(f.size);
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=15u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,verifiedBytes=f.have,windowCount=f.windows,requestedStartChunk=current.start_chunk,requestedEndChunk=current.end_chunk);
         progress(&f);
         if slow_for_class && f.have < f.size {
             current.verified_bytes = f.have;
@@ -340,6 +386,8 @@ pub async fn fetch_diagnosed(
         bail!("the file is not complete after the last window");
     }
     f.have = f.size;
+    #[cfg(feature="diagnostics")]
+    tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,verifiedBytes=f.have,windowCount=f.windows,skippedWindowCount=f.skipped);
     Ok(f)
 }
 

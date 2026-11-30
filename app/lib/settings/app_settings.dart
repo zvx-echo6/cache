@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:cache_search/diagnostics.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 import 'package:flutter/foundation.dart';
 
@@ -77,10 +79,11 @@ enum AlertDelivery {
 /// may use mobile data, and the web search switch. Saved in preferences.json beside the app's other
 /// settings and read back at start. (The key to a service is not here: keys live in secure storage.)
 class AppSettings extends ChangeNotifier {
-  AppSettings({this.settingsDirOverride});
+  AppSettings({this.settingsDirOverride, this.diagnostics});
 
   /// Test hook.
   final Directory? settingsDirOverride;
+  final DiagnosticRecorderGetter? diagnostics;
 
   PopUpFor _popUpFor = PopUpFor.serious;
   bool _toldNoPopUps = false;
@@ -164,19 +167,35 @@ class AppSettings extends ChangeNotifier {
   static const String _name = 'preferences.json';
 
   Future<void> init() async {
-    final fs = createAppFs(supportOverride: settingsDirOverride);
-    await fs.mkdir(AppRoot.support, '');
-    _fs = fs;
-    await _read();
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsInit);
+    try {
+      final fs = createAppFs(supportOverride: settingsDirOverride);
+      await fs.mkdir(AppRoot.support, '');
+      _fs = fs;
+      await _read(diagnostics: () => recorder);
+      notifyListeners();
+      _settingsEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _settingsFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Reads preferences.json again (a change from a linked device was applied to the file on the server) and tells listeners,
   /// without saving: the change came from the file.
   Future<void> reload() async {
-    if (_fs == null) return;
-    await _read();
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsReload);
+    try {
+      if (_fs == null) { span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable); return; }
+      await _read(diagnostics: () => recorder);
+      notifyListeners();
+      _settingsEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _settingsFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Keys this build does not know (written by a newer or an older build), kept and written back as they were, so moving between
@@ -191,102 +210,127 @@ class AppSettings extends ChangeNotifier {
   /// Each setting is read on its own: one that cannot be read keeps its default and the rest are still read (one bad value used
   /// to leave every setting after it at its default, and the next save wrote those defaults over the person's choices). A file
   /// that is not readable at all is kept beside it (preferences.json.unreadable) before anything is written over it.
-  Future<void> _read() async {
-    final fs = _fs!;
-    final bytes = await fs.readBytes(AppRoot.support, _name);
-    if (bytes == null) return;
-    Map<String, dynamic> j;
+  Future<void> _read({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsRead);
     try {
-      j = (jsonDecode(utf8.decode(bytes)) as Map).cast<String, dynamic>();
-    } catch (_) {
+      final fs = _fs!;
+      final bytes = await fs.readBytes(AppRoot.support, _name);
+      if (bytes == null) { _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+      Map<String, dynamic> j;
+      final parsing = _settingsSpan(recorder, DiagnosticSuboperation.settingsParse);
       try {
-        await fs.copy(AppRoot.support, _name, '$_name.unreadable');
-      } catch (_) {}
-      return;
-    }
-    void each(void Function() read) {
-      try {
-        read();
-      } catch (_) {}
-    }
+        j = (jsonDecode(utf8.decode(bytes)) as Map).cast<String, dynamic>();
+        _settingsEnd(parsing, DiagnosticOutcome.succeeded);
+      } catch (e) {
+        _settingsFailure(parsing, e);
+        _settingsFailure(span, e);
+        final preservation = _settingsSpan(recorder, DiagnosticSuboperation.settingsUnreadablePreserve, write: true);
+        try {
+          await fs.copy(AppRoot.support, _name, '$_name.unreadable');
+          _settingsEnd(preservation, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+        } catch (e) { _settingsFailure(preservation, e); }
+        return;
+      }
+      var parseFailures = 0;
+      void each(void Function() read) {
+        try {
+          read();
+        } catch (_) { parseFailures++; }
+      }
 
-    // Before the one choice there was a pop-up switch: off reads as None.
-    each(() => _popUpFor = j['popUpFor'] != null ? PopUpFor.byName(j['popUpFor']) : (j['alertPopups'] == false ? PopUpFor.none : PopUpFor.serious));
-    each(() => _toldNoPopUps = j['toldNoPopUps'] == true);
-    each(() {
-      final q = j['quiet'];
-      if (q is Map) {
-        _quiet = QuietHours(
-          on: q['on'] != false,
-          from: ((q['from'] as num?)?.toInt() ?? 22 * 60).clamp(0, 1439),
-          to: ((q['to'] as num?)?.toInt() ?? 6 * 60).clamp(0, 1439),
-        );
-      }
-    });
-    each(() => _mobileForDownloads = j['mobileForDownloads'] == true);
-    each(() => _indexingNormal = j['indexingSpeed'] == 'normal');
-    each(() => _webSearchOn = j['webSearchOn'] == true);
-    each(() => _carSeen = j['carSeen'] == true);
-    each(() => _carVoiceCardDone = j['carVoiceCardDone'] == true);
-    each(() => _liveOn = _strings(j['liveSourcesOn']).toSet());
-    each(() => _roadSources = [for (final m in (j['roadSources'] is List ? j['roadSources'] as List : const [])) if (m is Map) m.cast<String, dynamic>()]);
-    each(() {
-      final ww = j['weatherWatch'];
-      if (ww is Map && ww['format'] == kWeatherWatchFormat) {
-        _watched = {
-          if (ww['here'] != false) kWatchHere,
-          for (final r in _strings(ww['regions'])) 'region:$r',
-          for (final k in _strings(ww['places'])) 'place:$k',
-        };
-      } else if (j['watchedPlaces'] is List) {
-        // 1.0.28 and before: one list of ids, which the Places notebook showed. Read as it is (the choices are the person's).
-        _watched = _strings(j['watchedPlaces']).toSet();
-      }
-    });
-    each(() {
-      if (j['seenSavedPlaces'] is List) _seenPlaces = _strings(j['seenSavedPlaces']).toSet();
-    });
-    each(() => _defaultsSeen = _strings(j['liveDefaultsSeen']).toSet());
-    each(() {
-      final u = j['catalogueUrl'];
-      _catalogueUrl = u is String && u.trim().isNotEmpty ? u.trim() : null;
-    });
-    each(() => _extraCatalogues = _strings(j['extraCatalogues']));
-    _other = {for (final e in j.entries) if (!_known.contains(e.key)) e.key: e.value};
+      // Before the one choice there was a pop-up switch: off reads as None.
+      each(() => _popUpFor = j['popUpFor'] != null ? PopUpFor.byName(j['popUpFor']) : (j['alertPopups'] == false ? PopUpFor.none : PopUpFor.serious));
+      each(() => _toldNoPopUps = j['toldNoPopUps'] == true);
+      each(() {
+        final q = j['quiet'];
+        if (q is Map) {
+          _quiet = QuietHours(
+            on: q['on'] != false,
+            from: ((q['from'] as num?)?.toInt() ?? 22 * 60).clamp(0, 1439),
+            to: ((q['to'] as num?)?.toInt() ?? 6 * 60).clamp(0, 1439),
+          );
+        }
+      });
+      each(() => _mobileForDownloads = j['mobileForDownloads'] == true);
+      each(() => _indexingNormal = j['indexingSpeed'] == 'normal');
+      each(() => _webSearchOn = j['webSearchOn'] == true);
+      each(() => _carSeen = j['carSeen'] == true);
+      each(() => _carVoiceCardDone = j['carVoiceCardDone'] == true);
+      each(() => _liveOn = _strings(j['liveSourcesOn']).toSet());
+      each(() => _roadSources = [for (final m in (j['roadSources'] is List ? j['roadSources'] as List : const [])) if (m is Map) m.cast<String, dynamic>()]);
+      each(() {
+        final ww = j['weatherWatch'];
+        if (ww is Map && ww['format'] == kWeatherWatchFormat) {
+          _watched = {
+            if (ww['here'] != false) kWatchHere,
+            for (final r in _strings(ww['regions'])) 'region:$r',
+            for (final k in _strings(ww['places'])) 'place:$k',
+          };
+        } else if (j['watchedPlaces'] is List) {
+          // 1.0.28 and before: one list of ids, which the Places notebook showed. Read as it is (the choices are the person's).
+          _watched = _strings(j['watchedPlaces']).toSet();
+        }
+      });
+      each(() {
+        if (j['seenSavedPlaces'] is List) _seenPlaces = _strings(j['seenSavedPlaces']).toSet();
+      });
+      each(() => _defaultsSeen = _strings(j['liveDefaultsSeen']).toSet());
+      each(() {
+        final u = j['catalogueUrl'];
+        _catalogueUrl = u is String && u.trim().isNotEmpty ? u.trim() : null;
+      });
+      each(() => _extraCatalogues = _strings(j['extraCatalogues']));
+      _other = {for (final e in j.entries) if (!_known.contains(e.key)) e.key: e.value};
+      span?.end(parseFailures == 0 ? DiagnosticOutcome.succeeded : DiagnosticOutcome.completedUnknown,
+          reason: parseFailures == 0 ? DiagnosticReason.none : DiagnosticReason.decode,
+          measures: {if (parseFailures > 0) DiagnosticMeasure.count: parseFailures});
+    } catch (e) {
+      _settingsFailure(span, e);
+      rethrow;
+    }
   }
 
   static List<String> _strings(Object? v) => v is List ? [for (final e in v) if (e is String && e.isNotEmpty) e] : <String>[];
 
   void _save() {
-    notifyListeners();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsWrite, write: true);
     try {
-      final fs = _fs;
-      if (fs == null) return;
-      fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode({
-        ..._other,
-        'popUpFor': _popUpFor.name,
-        if (_toldNoPopUps) 'toldNoPopUps': true,
-        'quiet': {'on': _quiet.on, 'from': _quiet.from, 'to': _quiet.to},
-        'mobileForDownloads': _mobileForDownloads,
-        'indexingSpeed': _indexingNormal ? 'normal' : 'gentle',
-        'webSearchOn': _webSearchOn,
-        if (_carSeen) 'carSeen': true,
-        if (_carVoiceCardDone) 'carVoiceCardDone': true,
-        'liveSourcesOn': _liveOn.toList()..sort(),
-        'watchedPlaces': _watched.toList()..sort(),
-        'weatherWatch': {
-          'format': kWeatherWatchFormat,
-          'here': watchHere,
-          'regions': watchedRegions.toList()..sort(),
-          'places': watchedSavedPlaces.toList()..sort(),
-        },
-        if (_seenPlaces != null) 'seenSavedPlaces': _seenPlaces!.toList()..sort(),
-        if (_defaultsSeen.isNotEmpty) 'liveDefaultsSeen': _defaultsSeen.toList()..sort(),
-        'catalogueUrl': _catalogueUrl,
-        'extraCatalogues': _extraCatalogues,
-        if (_roadSources.isNotEmpty) 'roadSources': _roadSources,
-      }));
-    } catch (_) {}
+      notifyListeners();
+      try {
+        final fs = _fs;
+        if (fs == null) { _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+        fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode({
+          ..._other,
+          'popUpFor': _popUpFor.name,
+          if (_toldNoPopUps) 'toldNoPopUps': true,
+          'quiet': {'on': _quiet.on, 'from': _quiet.from, 'to': _quiet.to},
+          'mobileForDownloads': _mobileForDownloads,
+          'indexingSpeed': _indexingNormal ? 'normal' : 'gentle',
+          'webSearchOn': _webSearchOn,
+          if (_carSeen) 'carSeen': true,
+          if (_carVoiceCardDone) 'carVoiceCardDone': true,
+          'liveSourcesOn': _liveOn.toList()..sort(),
+          'watchedPlaces': _watched.toList()..sort(),
+          'weatherWatch': {
+            'format': kWeatherWatchFormat,
+            'here': watchHere,
+            'regions': watchedRegions.toList()..sort(),
+            'places': watchedSavedPlaces.toList()..sort(),
+          },
+          if (_seenPlaces != null) 'seenSavedPlaces': _seenPlaces!.toList()..sort(),
+          if (_defaultsSeen.isNotEmpty) 'liveDefaultsSeen': _defaultsSeen.toList()..sort(),
+          'catalogueUrl': _catalogueUrl,
+          'extraCatalogues': _extraCatalogues,
+          if (_roadSources.isNotEmpty) 'roadSources': _roadSources,
+        }));
+      } catch (e) { _settingsFailure(span, e); }
+      _settingsEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _settingsFailure(span, e);
+      rethrow;
+    }
   }
 
   void setPopUpFor(PopUpFor v) {
@@ -446,3 +490,13 @@ class AppSettings extends ChangeNotifier {
     return AlertDelivery.normal;
   }
 }
+
+DiagnosticSpan? _settingsSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation, {bool write = false}) =>
+    diagnosticBegin(() => recorder, write ? DiagnosticOperation.settingsWrite : DiagnosticOperation.settingsRead, suboperation: operation);
+void _settingsEnd(DiagnosticSpan? span, DiagnosticOutcome outcome, [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+void _settingsFailure(DiagnosticSpan? span, Object error) => _settingsEnd(span,
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+    error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+        : error is FileSystemException ? DiagnosticReason.io : error is FormatException ? DiagnosticReason.decode : DiagnosticReason.exception);

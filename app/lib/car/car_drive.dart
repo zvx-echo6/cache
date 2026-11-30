@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import '../location/position_source.dart';
 import '../nav/nav_position.dart';
@@ -10,10 +11,13 @@ import '../nav/nav_position.dart';
 /// `onAutoDriveEnabled`, which Google Play's review uses), a drive along the chosen route. Guidance itself does not know the
 /// difference: the same [NavState] turns the fixes into maneuvers, prompts and arrival either way.
 class CarDriveSource implements NavPositionSource {
-  CarDriveSource(this.real, {required this.route, this.tick = const Duration(seconds: 1), DateTime Function()? clock})
+  CarDriveSource(this.real, {required this.route, this.tick = const Duration(seconds: 1), DateTime Function()? clock, this.diagnostics})
       : _clock = clock ?? DateTime.now;
 
   final NavPositionSource real;
+
+  /// Independently observed control only; NavPositionSource carries no parent recording.
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// The route guidance is on when it starts.
   final MapRoute? Function() route;
@@ -30,21 +34,31 @@ class CarDriveSource implements NavPositionSource {
 
   @override
   Stream<Fix> start({required String title, required String text}) {
-    final r = route();
-    _drive?.stop();
-    _drive = null;
-    if (!simulate || r == null || r.points.length < 2) return real.start(title: title, text: text);
-    final d = SimulatedDrive(r.points, speedMps: simulatedSpeed(r), tick: tick, clock: _clock);
-    _drive = d;
-    return d.start();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.carCapability, suboperation: DiagnosticSuboperation.carDriveStart);
+    try {
+      final r = route();
+      _drive?.stop();
+      _drive = null;
+      if (!simulate || r == null || r.points.length < 2) return real.start(title: title, text: text);
+      final d = SimulatedDrive(r.points, speedMps: simulatedSpeed(r), tick: tick, clock: _clock);
+      _drive = d;
+      return d.start();
+    } catch (e) { _driveFailure(span, e); rethrow; }
+    finally { if (span?.isOpen == true) span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown); }
   }
 
   @override
   Future<void> stop() async {
-    final d = _drive;
-    _drive = null;
-    d?.stop();
-    await real.stop();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.carCapability, suboperation: DiagnosticSuboperation.carDriveStop);
+    try {
+      final d = _drive;
+      _drive = null;
+      d?.stop();
+      await real.stop();
+    } catch (e) { _driveFailure(span, e); rethrow; }
+    finally { if (span?.isOpen == true) span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown); }
   }
 }
 
@@ -131,3 +145,9 @@ double _bearingDeg(GeoPoint a, GeoPoint b) {
   final x = math.cos(rad(a.lat)) * math.sin(rad(b.lat)) - math.sin(rad(a.lat)) * math.cos(rad(b.lat)) * math.cos(rad(b.lon - a.lon));
   return (math.atan2(y, x) * 180 / math.pi + 360) % 360;
 }
+
+void _driveFailure(DiagnosticSpan? span, Object error) => span?.end(
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled
+        : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+    reason: error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+        : error is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception);

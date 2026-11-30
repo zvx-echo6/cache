@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Result};
+#[cfg(all(feature="diagnostics",target_os="ios"))]
+use tracing::Instrument;
 use iroh::SecretKey;
 use personal_rns::interfaces::bluetooth_auto::{AndroidHost, BleIdentity, Endpoint, LinkCapabilities, RadioMode, BLE_HW_MTU};
 use personal_rns::interfaces::InterfaceId;
@@ -63,6 +65,10 @@ impl AndroidSession {
     /// Attaches a portable BLE supervisor; no Android API or real radio is accessed here.
     pub fn attach(node: &crate::RnsNode, device: &SecretKey) -> Result<Self> {
         let handle = new_handle()?;
+        #[cfg(feature="diagnostics")]
+        let diagnostic=tracing::info_span!(target:"cache::diagnostics","ble_adapter",operationCode=1u64,adapterGeneration=handle,nodeGeneration=node.diagnostic_generation,objectKindCode=3u64,objectGeneration=handle);
+        #[cfg(feature="diagnostics")]
+        let _diagnostic_enter=diagnostic.enter();
         let bridge = AndroidBleBridge::new();
         let identity = identity(device);
         bridge.set_local_identity(identity);
@@ -122,11 +128,13 @@ struct AppleState {
 impl AppleSession {
     pub fn attach(node: &crate::RnsNode, device: &SecretKey) -> Result<Self> {
         let handle = new_handle()?;
+        #[cfg(feature="diagnostics")]
+        let diagnostic=tracing::info_span!(target:"cache::diagnostics","ble_adapter",operationCode=1u64,adapterGeneration=handle,nodeGeneration=node.diagnostic_generation,objectKindCode=3u64,objectGeneration=handle);
         let state = std::sync::Arc::new(Mutex::new(AppleState::default()));
         let preparing = state.clone();
         let host = node.handle.clone();
         let identity = identity(device);
-        let preparation = tokio::spawn(async move {
+        let work=async move {
             use prns_ffi::bluetooth_auto::macos::MacosBleBackend;
             use personal_rns::interfaces::bluetooth_auto::{AppleHost, Endpoint};
             match MacosBleBackend::new(identity).await {
@@ -143,7 +151,11 @@ impl AppleSession {
                 }
                 Err(error) => { preparing.lock().unwrap().error = Some(format!("CoreBluetooth: {error:?}")); }
             }
-        });
+        };
+        #[cfg(feature="diagnostics")]
+        let preparation=tokio::spawn(work.instrument(diagnostic));
+        #[cfg(not(feature="diagnostics"))]
+        let preparation=tokio::spawn(work);
         Ok(Self { handle, node: node.handle.clone(), state, preparation })
     }
     pub fn handle(&self) -> u64 { self.handle }

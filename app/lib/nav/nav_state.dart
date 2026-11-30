@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 
 import '../car/car_overlay.dart' show pointAtFraction;
@@ -109,6 +110,7 @@ class NavState extends ChangeNotifier {
     this.rerouteTimeout = const Duration(seconds: 25),
     this.arrivalEndAfter = const Duration(minutes: 5),
     this.prefs,
+    this.diagnostics,
   }) : _clock = clock ?? DateTime.now {
     location.addListener(_onLocation);
     restored = _restore();
@@ -116,6 +118,7 @@ class NavState extends ChangeNotifier {
 
   /// Where the way of travel and its options are remembered across restarts; null remembers nothing (tests).
   final TravelPrefs? prefs;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// Completes when what was remembered has been read and applied (immediately when nothing is remembered).
   late final Future<void> restored;
@@ -290,7 +293,8 @@ class NavState extends ChangeNotifier {
   }
 
   /// Add stop: [p] joins the route shown, after the stops it has. False when no route is shown or it has [maxStops].
-  Future<bool> addStop(MapPlace p) async {
+  Future<bool> addStop(MapPlace p, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     if (phase != NavPhase.previewing || selected == null) return false;
     if (stops.length >= maxStops) {
       _events.add(const NavNotice('A route has at most 10 stops'));
@@ -298,7 +302,7 @@ class NavState extends ChangeNotifier {
     }
     stops = [...stops, p];
     notifyListeners();
-    await _fetchRoutes();
+    await _fetchRoutes(diagnostics: () => recorder);
     return true;
   }
 
@@ -345,12 +349,18 @@ class NavState extends ChangeNotifier {
   /// guidance carries on along a new route from where the phone is, through it and the other stops ahead, to the destination.
   /// False, with the route as it was, when there is no guidance to add to (not guiding, arrived, no fix yet, a new route
   /// already being worked out), when the route has [maxStops], or when no route through the stop could be found.
-  Future<bool> addStopWhileGuiding(MapPlace p) async {
+  Future<bool> addStopWhileGuiding(MapPlace p, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceAddStop);
     final f = lastFix;
     final to = selected;
-    if (!guiding || arrived || rerouting || f == null || to == null || route == null) return false;
+    if (!guiding || arrived || rerouting || f == null || to == null || route == null) {
+      _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+      return false;
+    }
     if (stops.length >= maxStops) {
       _events.add(const NavNotice('A route has at most 10 stops'));
+      _navEnd(span, DiagnosticOutcome.held, DiagnosticReason.capacity);
       return false;
     }
     final before = stops;
@@ -375,7 +385,10 @@ class NavState extends ChangeNotifier {
       final r = await backend.route(
           from: {'lat': f.lat, 'lon': f.lon, 'name': 'Your location'}, to: to.toEnd(), via: _via(skipPassed: true), mode: mode, landAccess: offroad ? landAccess : null, alternatives: 0,
           avoidHighways: _sendAvoidHighways, avoidTolls: _sendAvoidTolls);
-      if (!guiding) return false;
+      if (!guiding) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return false;
+      }
       if (r.ok) {
         routes = [r];
         routeIndex = 0;
@@ -386,11 +399,14 @@ class NavState extends ChangeNotifier {
         progress = null;
         _routeStops = _aheadIndexes();
         added = true;
+        _navEnd(span, DiagnosticOutcome.succeeded);
         logInfo('Guidance: a stop was added, the new route goes through ${stopsAhead.length} of ${stops.length} stops');
       } else {
+        _navEnd(span, DiagnosticOutcome.failed, _navRouteReason(r));
         _events.add(NavNotice(routeErrorText(r)));
       }
-    } catch (_) {
+    } catch (e) {
+      _navFailure(span, e);
       _events.add(const NavNotice('Could not work out a new route'));
     } finally {
       if (!added && guiding) {
@@ -542,19 +558,31 @@ class NavState extends ChangeNotifier {
   }
 
   Future<void> _runSearch(String text, {required bool meaning}) async {
-    if (text.trim().isEmpty) return;
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _navSpan(recorder, DiagnosticSuboperation.navSearch, search: true);
+    if (text.trim().isEmpty) {
+      _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+      return;
+    }
     final seq = ++_searchSeq;
     searching = true;
     // The saved places that match come first (saved_first.dart), and stay when the place search fails.
     var saved = const <MapPlace>[];
+    final savedSpan = _navSpan(recorder, DiagnosticSuboperation.navSavedPlaces,
+        search: true, parent: span?.context);
     try {
       saved = [for (final s in await backend.savedPlaces()) savedAsPlace(s)];
-    } catch (_) {
+      _navEnd(savedSpan, DiagnosticOutcome.succeeded);
+    } catch (e) {
+      _navFailure(savedSpan, e);
       // An old core without saved places: the place search alone.
     }
     try {
       final r = await backend.search(text, near: mapCentre ?? here, limit: 10, meaning: meaning);
-      if (seq != _searchSeq) return;
+      if (seq != _searchSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
       results = savedFirst(text, saved, r.results);
       searchError = null;
       final words = meaning && r.kind == 'text';
@@ -569,8 +597,14 @@ class NavState extends ChangeNotifier {
       };
       // The places states have their own lines; the free-text warning is for a core older than them.
       if (r.warning != null && r.warningCode == null) searchNote = r.warning;
+      span?.event(DiagnosticPhase.received, measures: {DiagnosticMeasure.count: r.results.length});
+      _navEnd(span, DiagnosticOutcome.succeeded);
     } catch (e) {
-      if (seq != _searchSeq) return;
+      if (seq != _searchSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
+      _navFailure(span, e);
       searchError = e is CacheSearchException ? e.message : 'Search failed';
       results = savedFirst(text, saved, const []);
       placesState = PlacesState.ok;
@@ -769,10 +803,11 @@ class NavState extends ChangeNotifier {
   /// Directions from the phone's position to [to]. The app's own screens do not ask while guiding (they say to finish or end
   /// the route first); if this is reached while guiding all the same, guidance is ended first, so its position service is
   /// never left running behind a preview.
-  Future<void> openDirections(MapPlace to) async {
+  Future<void> openDirections(MapPlace to, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     // Emergency routing lasts for one trip: a destination that is not the one being previewed starts a trip on Standard.
     final sameTrip = phase == NavPhase.previewing && selected?.id == to.id;
-    if (guiding) await end();
+    if (guiding) await end(diagnostics: () => recorder);
     if (!sameTrip && landAccess != 'pragmatic') {
       landAccess = 'pragmatic';
     }
@@ -780,7 +815,7 @@ class NavState extends ChangeNotifier {
     phase = NavPhase.previewing;
     searchOpen = false;
     notifyListeners();
-    await _fetchRoutes();
+    await _fetchRoutes(diagnostics: () => recorder);
   }
 
   /// Choose the way of travel by its engine id (see [mode]): the options of Walk, Bike and ATV, or a way of travel as it was last
@@ -880,12 +915,17 @@ class NavState extends ChangeNotifier {
     unawaited(_fetchRoutes());
   }
 
-  Future<void> _fetchRoutes() async {
+  Future<void> _fetchRoutes({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _navSpan(recorder, DiagnosticSuboperation.navRoutePreview);
     _waitingForPosition = false;
     final to = selected;
     final fromPin = fromPlace;
     final from = fromPin == null ? here : GeoPoint(fromPin.lat, fromPin.lon);
-    if (to == null) return;
+    if (to == null) {
+      _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+      return;
+    }
     final seq = ++_routeSeq;
     routes = const [];
     routeIndex = 0;
@@ -896,6 +936,7 @@ class NavState extends ChangeNotifier {
       _waitingForPosition = true;
       routeError = 'Your position is not known yet. Turn on location to get directions from where you are.';
       notifyListeners();
+      _navEnd(span, DiagnosticOutcome.held, DiagnosticReason.unavailable);
       return;
     }
     routing = true;
@@ -911,8 +952,12 @@ class NavState extends ChangeNotifier {
           alternatives: stops.isEmpty ? 2 : 0,
           avoidHighways: _sendAvoidHighways,
           avoidTolls: _sendAvoidTolls);
-      if (seq != _routeSeq) return;
+      if (seq != _routeSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
       if (!r.ok) {
+        _navEnd(span, DiagnosticOutcome.failed, _navRouteReason(r));
         routeError = routeErrorText(r);
         offroadDataMissing = offroad && r.errors.isNotEmpty && r.errors.first.code == 'not_set_up';
         outsideMaps = r.errors.isNotEmpty && r.errors.first.code == 'out_of_coverage';
@@ -922,9 +967,14 @@ class NavState extends ChangeNotifier {
         if (off != null) _events.add(NavNotice(offroadNoticeText(off.reason)));
         // The off-road data has a hole along the way and the route goes around it (the core's offroad_data_gap warning).
         if (r.warnings.any((w) => w.code == 'offroad_data_gap')) _events.add(const NavNotice('Off-road data missing here, so the route goes around it.'));
+        _navEnd(span, DiagnosticOutcome.succeeded);
       }
     } catch (e) {
-      if (seq != _routeSeq) return;
+      if (seq != _routeSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
+      _navFailure(span, e);
       routeError = e is CacheSearchException ? (e.code == 'unsupported' ? 'Directions are not available in this build yet' : e.message) : 'Could not get directions';
     } finally {
       if (seq == _routeSeq) routing = false;
@@ -974,44 +1024,57 @@ class NavState extends ChangeNotifier {
   ///
   /// [quietOpening]: the opening line is not spoken for this start (Siri started the route and says its own words); every later
   /// prompt is spoken as usual.
-  Future<void> start({bool quietOpening = false}) async {
+  Future<void> start({bool quietOpening = false, DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceStart);
     final r = route;
-    if (r == null || phase != NavPhase.previewing) return;
-    _cancelArrivalEnd();
-    phase = NavPhase.guiding;
-    arrived = false;
-    _rerouteGen++;
-    rerouting = false;
-    _reroutingSince = null;
-    progress = null;
-    _sendRoute = true;
-    _routeStarted = false;
-    _quietOpening = quietOpening;
-    _lastReroute = null;
-    _passedStops.clear();
-    _routeStops = _aheadIndexes();
-    _engine = GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName);
-    onFollow?.call(FollowMode.headingUp);
-    notifyListeners();
-    final name = r.destinationName.isEmpty ? 'your destination' : r.destinationName;
-    // Notification permission is not asked here: a system prompt left unanswered held the position back. It is asked when
-    // weather and alerts are switched on; without it guidance still runs (Android 13 and later then hide its notification).
-    location.holdStream(true);
-    if (phase != NavPhase.guiding) {
-      location.holdStream(false);
+    if (r == null || phase != NavPhase.previewing) {
+      _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return;
     }
-    _fixSub = positionSource.start(title: 'Cache navigation', text: 'Guiding you to $name').listen(_onFix, onError: _onFixError);
-    _simulated = simulatedDrive?.call() ?? false;
-    _startGuidanceLog();
-    // The route's own time at the start, and at arrival the time the drive took (numbers only): a drive in the log then says
-    // how far the router's estimate was from the drive.
-    _startedAt = _clock();
-    _plannedS = r.durationS;
-    logInfo('Guidance: the route\'s time is ${r.durationS} s for ${r.distanceM.round()} m');
-    // The first fix may already be known; the stream gives the next ones.
-    final f = location.fix;
-    if (f != null && !(simulatedDrive?.call() ?? false)) unawaited(_handleFix(f));
+    try {
+      _cancelArrivalEnd();
+      phase = NavPhase.guiding;
+      arrived = false;
+      _rerouteGen++;
+      rerouting = false;
+      _reroutingSince = null;
+      progress = null;
+      _sendRoute = true;
+      _routeStarted = false;
+      _quietOpening = quietOpening;
+      _lastReroute = null;
+      _passedStops.clear();
+      _routeStops = _aheadIndexes();
+      _engine = GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName);
+      onFollow?.call(FollowMode.headingUp);
+      notifyListeners();
+      final name = r.destinationName.isEmpty ? 'your destination' : r.destinationName;
+      // Notification permission is not asked here: a system prompt left unanswered held the position back. It is asked when
+      // weather and alerts are switched on; without it guidance still runs (Android 13 and later then hide its notification).
+      location.holdStream(true, diagnostics: () => recorder);
+      if (phase != NavPhase.guiding) {
+        location.holdStream(false, diagnostics: () => recorder);
+      _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
+        return;
+      }
+      _fixSub = positionSource.start(title: 'Cache navigation', text: 'Guiding you to $name').listen(_onFix, onError: _onFixError);
+      _simulated = simulatedDrive?.call() ?? false;
+      _startGuidanceLog(recorder: recorder);
+      // The route's own time at the start, and at arrival the time the drive took (numbers only): a drive in the log then says
+      // how far the router's estimate was from the drive.
+      _startedAt = _clock();
+      _plannedS = r.durationS;
+      logInfo('Guidance: the route\'s time is ${r.durationS} s for ${r.distanceM.round()} m');
+      // The first fix may already be known; the stream gives the next ones.
+      final f = location.fix;
+      if (f != null && !(simulatedDrive?.call() ?? false)) unawaited(_handleFix(f));
+      span?.event(DiagnosticPhase.admitted);
+      _navEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _navFailure(span, e);
+      rethrow;
+    }
   }
 
   /// When this guidance started, and the time the route said then (see [start]).
@@ -1031,6 +1094,10 @@ class NavState extends ChangeNotifier {
   /// The position stream reported an error. Before, nothing listened for it; it is counted and logged, and the stream goes on.
   void _onFixError(Object e) {
     _diag.streamErrors++;
+    if (_diag.streamErrors == 1) {
+      final span = _navSpan(_guidanceRecorder?.target, DiagnosticSuboperation.navPositionStreamFailure);
+      _navFailure(span, e);
+    }
     _diag.streamFailures.failed('Guidance: the position stream reported an error', e, _clock());
   }
 
@@ -1040,8 +1107,15 @@ class NavState extends ChangeNotifier {
 
   final _GuidanceDiag _diag = _GuidanceDiag();
   Timer? _guidanceLogTimer;
+  WeakReference<DiagnosticRecorder>? _guidanceRecorder;
+  // Diagnostic ownership only; product guidance counters and decisions are untouched.
+  int _guidanceDiagnosticWindow = 0;
+  bool _progressFailureRecorded = false;
 
-  void _startGuidanceLog() {
+  void _startGuidanceLog({DiagnosticRecorder? recorder}) {
+    _guidanceRecorder = recorder == null ? null : WeakReference(recorder);
+    _guidanceDiagnosticWindow++;
+    _progressFailureRecorded = false;
     _guidanceLogTimer?.cancel();
     _diag.reset(_clock());
     logInfo('Guidance: started, waiting for fixes from the position service${_simulated ? ' (a simulated drive)' : ''}');
@@ -1089,7 +1163,24 @@ class NavState extends ChangeNotifier {
       if (rerouting && _reroutingSince != null) 'a new route has been worked out for ${now.difference(_reroutingSince!).inSeconds}s',
     ];
     logInfo('Guidance: ${parts.join(', ')}');
+    final span = _navSpan(_guidanceRecorder?.target, DiagnosticSuboperation.navGuidanceSummary);
+    if (span != null && span.isOpen) {
+      span.end(DiagnosticOutcome.succeeded, measures: {
+        DiagnosticMeasure.locationFixCount: d.fixes,
+        DiagnosticMeasure.locationStreamErrorCount: d.streamErrors,
+        DiagnosticMeasure.navigationProgressCount: d.progressCalls,
+        DiagnosticMeasure.navigationProgressErrorCount: d.progressErrors,
+        DiagnosticMeasure.navigationRerouteFailureCount: d.rerouteFailures,
+        DiagnosticMeasure.navigationRerouteHeldCount: d.reroutesSkipped,
+      });
+    }
     d.next(now);
+    _guidanceDiagnosticWindow++;
+    _progressFailureRecorded = false;
+    // A recording change takes effect for the next existing summary window.
+    // Work already awaiting a progress reply keeps its captured recorder.
+    final recorder = diagnosticRecorder(diagnostics);
+    _guidanceRecorder = recorder == null ? null : WeakReference(recorder);
   }
 
   static String _age(DateTime now, DateTime t) {
@@ -1134,6 +1225,10 @@ class NavState extends ChangeNotifier {
   }
 
   Future<void> _progressFor(Fix f) async {
+    // Observation belongs to this guidance window even if the await crosses a
+    // recording restart. It creates no span for ordinary successful progress.
+    final recorder = _guidanceRecorder?.target;
+    final diagnosticWindow = _guidanceDiagnosticWindow;
     final r = route;
     if (r == null || !guiding) return;
     _diag.progressCalls++;
@@ -1184,7 +1279,7 @@ class NavState extends ChangeNotifier {
         if (began != null) logInfo('Guidance: arrived after ${_clock().difference(began).inSeconds} s; the route\'s time at the start was $_plannedS s');
         return;
       }
-      if (p.offRoute) await _reroute(f);
+      if (p.offRoute) await _reroute(f, diagnostics: () => recorder);
       notifyListeners();
     } catch (e) {
       // A bad update is skipped; the next fix tries again. A core that lost the route is sent it again.
@@ -1192,6 +1287,11 @@ class NavState extends ChangeNotifier {
       // It is counted for the guidance line and logged (the first, then at most once a minute): before, a drive whose every
       // update failed left nothing in the log.
       _diag.progressErrors++;
+      if (diagnosticWindow == _guidanceDiagnosticWindow && !_progressFailureRecorded) {
+        _progressFailureRecorded = true;
+        final span = _navSpan(recorder, DiagnosticSuboperation.navProgressFailure);
+        _navFailure(span, e);
+      }
       _diag.firstProgressError ??= _GuidanceDiag.describe(e);
       _diag.progressFailures.failed('Guidance: a progress update failed', e, _clock());
     }
@@ -1201,7 +1301,9 @@ class NavState extends ChangeNotifier {
   /// Add stop while guiding move it on too, so an answer from before them is never applied after them.
   int _rerouteGen = 0;
 
-  Future<void> _reroute(Fix f) async {
+  Future<void> _reroute(Fix f, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    DiagnosticSpan? span;
     final now = _clock();
     if (rerouting) {
       _diag.reroutesSkipped++;
@@ -1221,9 +1323,12 @@ class NavState extends ChangeNotifier {
     final to = selected;
     if (old == null || to == null) {
       _diag.rerouteFailures++;
+      span = _navSpan(recorder, DiagnosticSuboperation.navReroute);
+      _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       logError('Guidance: off the route, but there is ${old == null ? 'no route' : 'no destination'} to work out a new one for');
       return;
     }
+    span = _navSpan(recorder, DiagnosticSuboperation.navReroute);
     final gen = ++_rerouteGen;
     rerouting = true;
     _reroutingSince = now;
@@ -1243,6 +1348,7 @@ class NavState extends ChangeNotifier {
               to: to.toEnd(), via: _via(skipPassed: true), mode: mode, landAccess: offroad ? landAccess : null, alternatives: 0, avoidHighways: _sendAvoidHighways, avoidTolls: _sendAvoidTolls)
           .timeout(rerouteTimeout);
       if (gen != _rerouteGen || !guiding || !identical(selected, to)) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         logInfo('Guidance: a new route came after guidance had moved on, it is not used');
         return;
       }
@@ -1256,22 +1362,31 @@ class NavState extends ChangeNotifier {
         progress = null;
         _routeStops = _aheadIndexes();
         logInfo('Guidance: off the route, the new route goes through ${stopsAhead.length} of ${stops.length} stops');
+        _navEnd(span, DiagnosticOutcome.succeeded);
       } else {
+        _navEnd(span, DiagnosticOutcome.failed, _navRouteReason(r));
         _diag.rerouteFailures++;
         logError('Guidance: off the route, no new route (${r.errors.isEmpty ? 'no error code' : r.errors.first.code})');
         _events.add(NavNotice(routeErrorText(r)));
       }
     } on TimeoutException {
-      if (gen == _rerouteGen && guiding) {
+      final current = gen == _rerouteGen && guiding;
+      _navEnd(span, current ? DiagnosticOutcome.timedOut : DiagnosticOutcome.staleResult,
+          current ? DiagnosticReason.timeout : DiagnosticReason.staleGeneration);
+      if (current) {
         _diag.rerouteFailures++;
         logError('Guidance: off the route, no new route within ${rerouteTimeout.inSeconds}s; the next fix off the route asks again');
         _events.add(const NavNotice('Could not work out a new route'));
       }
     } catch (e) {
-      if (gen == _rerouteGen && guiding) {
+      final current = gen == _rerouteGen && guiding;
+      if (current) {
+        _navFailure(span, e);
         _diag.rerouteFailures++;
         logError('Guidance: off the route, working out a new route failed: ${_GuidanceDiag.describe(e)}');
         _events.add(const NavNotice('Could not work out a new route'));
+      } else {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
       }
     } finally {
       // Only the newest request lets go of the flag: one that was overtaken (a new drive, Add stop) leaves the newer one's.
@@ -1296,7 +1411,7 @@ class NavState extends ChangeNotifier {
   /// Lets go of what guidance holds to follow the phone: its fixes, the position service (with its notification and wake
   /// lock) and the hold on the map's own position stream. The guidance fix is forgotten with them, so [here] is the phone's
   /// own position again. Calling it again is harmless.
-  Future<void> _stopTracking() async {
+  Future<void> _stopTracking({DiagnosticRecorder? recorder}) async {
     _stopGuidanceLog();
     final sub = _fixSub;
     _fixSub = null;
@@ -1306,7 +1421,7 @@ class NavState extends ChangeNotifier {
       await sub?.cancel();
       await positionSource.stop();
     } finally {
-      location.holdStream(false);
+      location.holdStream(false, diagnostics: () => recorder);
     }
   }
 
@@ -1332,36 +1447,47 @@ class NavState extends ChangeNotifier {
   }
 
   /// End guidance: stop the position service and the voice, back to the map with the place still selected.
-  Future<void> end() async {
+  Future<void> end({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceStop);
     _cancelArrivalEnd();
-    if (!guiding) return;
-    await _stopTracking();
-    logInfo('Guidance: ended, the position service is let go');
-    // What was passed belongs to the drive that is over: the next route's stops are all ahead (a stale mark hid the stop
-    // added to the next route from the car's route screen).
-    _passedStops.clear();
-    _routeStops = const [];
-    if (_simulated) {
-      // A simulated drive's fixes went to the location service as guidance fixes do ([_onFix]), so its last point was left
-      // there as the phone's position: the map, "here" and the car's home map all showed it until something read a real
-      // position. It is forgotten, and the phone's real position is read again (no prompt: only a permission already given).
-      _simulated = false;
-      location.forgetPublished();
-      unawaited(location.request(explain: () async => false));
+    if (!guiding) {
+      _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
+      return;
     }
-    await speaker.stop();
-    phase = NavPhase.browsing;
-    routes = const [];
-    fromPlace = null;
-    stops = const [];
-    progress = null;
-    arrived = false;
-    _rerouteGen++;
-    rerouting = false;
-    _reroutingSince = null;
-    lastFix = null;
-    onFollow?.call(FollowMode.follow);
-    notifyListeners();
+    try {
+      await _stopTracking(recorder: recorder);
+      logInfo('Guidance: ended, the position service is let go');
+      // What was passed belongs to the drive that is over: the next route's stops are all ahead (a stale mark hid the stop
+      // added to the next route from the car's route screen).
+      _passedStops.clear();
+      _routeStops = const [];
+      if (_simulated) {
+        // A simulated drive's fixes went to the location service as guidance fixes do ([_onFix]), so its last point was left
+        // there as the phone's position: the map, "here" and the car's home map all showed it until something read a real
+        // position. It is forgotten, and the phone's real position is read again (no prompt: only a permission already given).
+        _simulated = false;
+        location.forgetPublished();
+        unawaited(location.request(explain: () async => false, diagnostics: () => recorder));
+      }
+      await speaker.stop();
+      phase = NavPhase.browsing;
+      routes = const [];
+      fromPlace = null;
+      stops = const [];
+      progress = null;
+      arrived = false;
+      _rerouteGen++;
+      rerouting = false;
+      _reroutingSince = null;
+      lastFix = null;
+      onFollow?.call(FollowMode.follow);
+      notifyListeners();
+      _navEnd(span, DiagnosticOutcome.succeeded);
+    } catch (e) {
+      _navFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Done with the place too: clear everything.
@@ -1478,4 +1604,26 @@ double _haversineM(double lat1, double lon1, double lat2, double lon2) {
   final dLat = rad(lat2 - lat1), dLon = rad(lon2 - lon1);
   final a = math.pow(math.sin(dLat / 2), 2) + math.cos(rad(lat1)) * math.cos(rad(lat2)) * math.pow(math.sin(dLon / 2), 2);
   return 2 * r * math.asin(math.sqrt(a));
+}
+
+DiagnosticSpan? _navSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation suboperation,
+    {bool search = false, DiagnosticContext? parent}) => diagnosticBegin(() => recorder,
+        search ? DiagnosticOperation.search : DiagnosticOperation.navigation,
+        suboperation: suboperation, parent: parent);
+
+void _navEnd(DiagnosticSpan? span, DiagnosticOutcome outcome,
+    [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+
+DiagnosticReason _navRouteReason(MapRoute route) => route.errors.isEmpty
+    ? DiagnosticReason.unknown : diagnosticRouteFailureReason(route.errors.first.code);
+
+void _navFailure(DiagnosticSpan? span, Object error) {
+  final cancelled = error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code);
+  _navEnd(span, cancelled ? DiagnosticOutcome.cancelled
+      : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+      error is CacheSearchException
+          ? diagnosticCoreFailureReason(error.code)
+          : error is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception);
 }

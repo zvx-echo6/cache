@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import '../app_fs.dart';
@@ -56,11 +57,14 @@ enum ZimPhase { waiting, indexing, ready, failed }
 /// starts the index job of every new ZIM, and answers the assistant's search and read calls.
 class SourcesState extends ChangeNotifier implements SearchAccess {
   SourcesState({
+    this.diagnostics,
     this.zimsDirOverride,
     this.indexesDirOverride,
     this.nativeFactory,
     this.coreExtras,
   });
+
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// Test hooks.
   final Directory? zimsDirOverride;
@@ -202,6 +206,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
         plat.isWeb ? const <SourceConfig>[] : _configs(),
         extra: extra,
         native: nativeFactory ?? _defaultNative,
+        diagnostics: diagnostics,
       );
     } catch (e, stack) {
       logError('Search core startup failed', error: e, stack: stack);
@@ -238,7 +243,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   /// the browser then shows what a phone without one shows. Without an answer the sections are empty, as they were.
   Future<Map<String, dynamic>> _webExtras() async {
     try {
-      return webExtrasFrom(await HttpTransport().call('server.features', const {}));
+      return webExtrasFrom(await HttpTransport(diagnostics: diagnostics).call('server.features', const {}));
     } catch (e) {
       logError('Server features', error: e);
       return const <String, dynamic>{};

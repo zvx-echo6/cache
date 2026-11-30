@@ -7,6 +7,7 @@ import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'cache_llama_bindings.dart';
+import 'llama_observation.dart';
 import 'load_options.dart';
 import 'partial_message.dart';
 import 'warm_result.dart';
@@ -15,16 +16,19 @@ import 'warm_stop.dart';
 /// Owns one loaded model. All native calls that can take time (load, start, token loop, parse) run
 /// in a long-lived background isolate; [stop] calls cl_stop directly (it is thread-safe).
 class LlamaSession {
-  LlamaSession();
+  LlamaSession({this.observe});
+
+  final LlamaObservationFactory? observe;
+  int _workerGeneration = 0;
 
   Isolate? _isolate;
   SendPort? _toWorker;
   ReceivePort? _fromWorker;
-  Completer<void>? _ready;
+  _Observed<Completer<void>>? _ready;
   int _nextId = 1;
-  final Map<int, Completer<Map<String, dynamic>>> _loads = {};
-  final Map<int, StreamController<PartialMessage>> _gens = {};
-  final Map<int, Completer<WarmResult>> _warms = {};
+  final Map<int, _Observed<Completer<Map<String, dynamic>>>> _loads = {};
+  final Map<int, _Generation> _gens = {};
+  final Map<int, _Observed<Completer<WarmResult>>> _warms = {};
   int? _warmId; // the read ahead in flight (not a check)
   final WarmStopPolicy _policy = WarmStopPolicy(); // what Stop does while a read ahead runs
   int _qid = 0; // the unique number of each question sent (cl_start_q / cl_cancel_question)
@@ -32,7 +36,7 @@ class LlamaSession {
   int _joinedQid = 0;
   CacheLlamaBindings? _mainBindings; // only used for cl_stop
   int _handleAddress = 0;
-  final Map<int, Completer<String?>> _frees = {};
+  final Map<int, _Observed<Completer<String?>>> _frees = {};
 
   /// What the allocator gave back after the last [unload] (cl_release_free_memory's JSON), or null (not known, older library).
   String? lastFreeReport;
@@ -57,54 +61,89 @@ class LlamaSession {
   /// Where a generation waits on a server; the phone runs the model itself, so it never waits: always null.
   Stream<int?> get queuePosition => const Stream<int?>.empty();
 
-  Future<void> _ensureWorker() async {
-    if (_ready != null) return _ready!.future;
-    _ready = Completer<void>();
-    final rp = ReceivePort();
-    _fromWorker = rp;
-    rp.listen(_onMessage);
-    final errors = ReceivePort();
-    errors.listen((dynamic e) => _failAll('The model engine crashed: ${(e as List).first}'));
-    _isolate = await Isolate.spawn(workerEntry, rp.sendPort, debugName: 'cache_llama', onError: errors.sendPort);
-    return _ready!.future;
+  Future<void> _ensureWorker({LlamaObservationTicket? parent}) async {
+    if (_ready != null) return _ready!.value.future;
+    final observation = beginLlamaObservation(observe, LlamaOperation.workerStart, parent: parent);
+    try {
+      final generation = ++_workerGeneration;
+      _ready = _Observed(Completer<void>(), observation, generation);
+      final rp = ReceivePort();
+      _fromWorker = rp;
+      rp.listen(_onMessage);
+      final errors = ReceivePort();
+      errors.listen((dynamic e) {
+        observation?.end(LlamaOutcome.failed, reason: LlamaReason.workerExit);
+        beginLlamaObservation(observe, LlamaOperation.workerExit)?.end(LlamaOutcome.failed,
+            reason: LlamaReason.workerExit, counters: LlamaCounters(workerGeneration: generation));
+        _failAll('The model engine crashed: ${(e as List).first}');
+      });
+      observation?.event(LlamaPhase.queued, counters: LlamaCounters(workerGeneration: generation));
+      _isolate = await Isolate.spawn(workerEntry, rp.sendPort, debugName: 'cache_llama', onError: errors.sendPort);
+      return _ready!.value.future;
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.exception);
+      rethrow;
+    }
   }
 
   void _onMessage(dynamic m) {
     if (m is SendPort) {
       _toWorker = m;
-      _ready!.complete();
+      _ready!.value.complete();
+      _ready!.observation?.end(LlamaOutcome.succeeded, counters: LlamaCounters(workerGeneration: _ready!.generation));
       return;
     }
     final msg = m as Map;
     final id = msg['id'] as int;
     switch (msg['type']) {
       case 'freed':
-        _frees.remove(id)?.complete(msg['purge'] as String?);
+        final pending = _frees.remove(id);
+        pending?.observation?.end(LlamaOutcome.succeeded,
+            counters: LlamaCounters(requestId: id, workerGeneration: pending.generation));
+        pending?.value.complete(msg['purge'] as String?);
       case 'loaded':
-        _loads.remove(id)?.complete(msg.cast<String, dynamic>());
+        final pending = _loads.remove(id);
+        pending?.observation?.event(LlamaPhase.received,
+            counters: LlamaCounters(requestId: id, workerGeneration: pending.generation));
+        pending?.value.complete(msg.cast<String, dynamic>());
       case 'partial':
-        _gens[id]?.add(PartialMessage.fromJson(jsonDecode(msg['json'] as String) as Map<String, dynamic>));
+        final pending = _gens[id];
+        if (pending != null) {
+          pending.value.add(PartialMessage.fromJson(jsonDecode(msg['json'] as String) as Map<String, dynamic>));
+          if (!pending.firstOutput) {
+            pending.firstOutput = true;
+            pending.observation?.event(LlamaPhase.firstPartial,
+                counters: LlamaCounters(requestId: id, questionId: pending.questionId, workerGeneration: pending.generation));
+          }
+        }
       case 'final':
-        final c = _gens.remove(id);
-        c?.add(PartialMessage.fromJson(jsonDecode(msg['json'] as String) as Map<String, dynamic>,
-            isFinal: true,
-            promptTokens: msg['promptTokens'] as int,
-            generatedTokens: msg['generatedTokens'] as int,
-            reusedTokens: msg['reusedTokens'] as int?,
-            startMs: msg['startMs'] as int?,
-            firstTokenMs: msg['firstTokenMs'] as int?,
-            totalMs: msg['totalMs'] as int?,
-            prefixNote: msg['prefixNote'] as String?));
-        c?.close();
+        final pending = _gens.remove(id);
+        if (pending != null) {
+          final result = PartialMessage.fromJson(jsonDecode(msg['json'] as String) as Map<String, dynamic>,
+              isFinal: true,
+              promptTokens: msg['promptTokens'] as int,
+              generatedTokens: msg['generatedTokens'] as int,
+              reusedTokens: msg['reusedTokens'] as int?,
+              startMs: msg['startMs'] as int?,
+              firstTokenMs: msg['firstTokenMs'] as int?,
+              totalMs: msg['totalMs'] as int?,
+              prefixNote: msg['prefixNote'] as String?);
+          pending.value.add(result);
+          pending.observation?.end(result.parseError == null ? LlamaOutcome.completedUnknown : LlamaOutcome.failed,
+              reason: result.parseError == null ? LlamaReason.unknown : LlamaReason.decode,
+              counters: LlamaCounters(requestId: id, questionId: pending.questionId, workerGeneration: pending.generation,
+                  promptTokens: result.promptTokens, generatedTokens: result.generatedTokens, reusedTokens: result.reusedTokens));
+        }
+        pending?.value.close();
       case 'warmed':
-        final c = _warms.remove(id);
+        final pending = _warms.remove(id);
         var joined = false;
         if (id == _warmId) {
           joined = _policy.joined;
           _warmId = null;
           _policy.warmEnded();
         }
-        c?.complete(WarmResult(
+        pending?.value.complete(WarmResult(
           switch (msg['rc'] as int) {
             0 => WarmOutcome.covered,
             1 => WarmOutcome.read,
@@ -116,28 +155,44 @@ class LlamaSession {
           joined: joined,
           error: msg['error'] as String?,
         ));
+        pending?.observation?.end(switch (msg['rc'] as int) {
+          0 || 1 => LlamaOutcome.succeeded,
+          2 => LlamaOutcome.cancelled,
+          3 => LlamaOutcome.skipped,
+          _ => LlamaOutcome.failed,
+        }, counters: LlamaCounters(requestId: id, workerGeneration: pending.generation,
+            nativeCode: msg['rc'] as int, promptTokens: msg['tokens'] as int));
       case 'error':
-        final c = _gens.remove(id);
-        c?.addError(msg['contextFull'] == true
+        final pending = _gens.remove(id);
+        pending?.value.addError(msg['contextFull'] == true
             ? ContextFullException(msg['error'] as String)
             : StateError(msg['error'] as String));
-        c?.close();
+        pending?.observation?.end(LlamaOutcome.failed,
+            reason: msg['contextFull'] == true ? LlamaReason.contextFull : LlamaReason.exception,
+            counters: LlamaCounters(requestId: id, questionId: pending.questionId, workerGeneration: pending.generation));
+        pending?.value.close();
     }
   }
 
   void _failAll(String why) {
-    for (final c in _loads.values) {
-      c.complete({'error': why});
+    for (final pending in _loads.values) {
+      pending.observation?.end(LlamaOutcome.failed, reason: LlamaReason.workerExit);
+      pending.value.complete({'error': why});
     }
     _loads.clear();
-    for (final c in _gens.values) {
-      c.addError(StateError(why));
-      c.close();
+    for (final pending in _gens.values) {
+      pending.value.addError(StateError(why));
+      pending.observation?.end(LlamaOutcome.failed, reason: LlamaReason.workerExit);
+      pending.value.close();
     }
     _gens.clear();
+    for (final pending in _warms.values) {
+      pending.observation?.end(LlamaOutcome.failed, reason: LlamaReason.workerExit);
+    }
     _endWarms(why);
-    for (final c in _frees.values) {
-      c.complete(null);
+    for (final pending in _frees.values) {
+      pending.observation?.end(LlamaOutcome.failed, reason: LlamaReason.workerExit);
+      pending.value.complete(null);
     }
     _frees.clear();
     _handleAddress = 0;
@@ -149,10 +204,13 @@ class LlamaSession {
   /// [prereadMbps]: the gentle pre-read rate in MB/s after the load (default [kDefaultPrereadMbps]; 0: off). [nUbatch]: test builds
   /// only, the context's n_ubatch (0: llama.cpp's default).
   Future<ModelInfo> load(String path, {int nCtx = 8192, bool repackWeights = false, String? prefixDir, int prereadMbps = kDefaultPrereadMbps, int nUbatch = 0}) async {
-    await _ensureWorker();
+    final observation = beginLlamaObservation(observe, LlamaOperation.load);
+    try {
+    await _ensureWorker(parent: observation);
     final id = _nextId++;
     final c = Completer<Map<String, dynamic>>();
-    _loads[id] = c;
+    final generation = _workerGeneration;
+    _loads[id] = _Observed(c, observation, generation);
     _handleAddress = 0;
     _toWorker!.send({
       'type': 'load',
@@ -161,18 +219,30 @@ class LlamaSession {
       'nCtx': nCtx,
       'options': llamaLoadOptions(prefixDir: prefixDir, repackWeights: repackWeights, prereadMbps: prereadMbps, nUbatch: nUbatch),
     });
+    observation?.event(LlamaPhase.sent, counters: LlamaCounters(requestId: id, workerGeneration: generation));
     final r = await c.future;
-    if (r['error'] != null) throw StateError(r['error'] as String);
+    if (r['error'] != null) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.unknown);
+      throw StateError(r['error'] as String);
+    }
     _handleAddress = r['handle'] as int;
     _mainBindings ??= CacheLlamaBindings.open();
-    return ModelInfo.fromJson(jsonDecode(r['info'] as String) as Map<String, dynamic>);
+    final info = ModelInfo.fromJson(jsonDecode(r['info'] as String) as Map<String, dynamic>);
+    observation?.end(LlamaOutcome.succeeded, counters: LlamaCounters(requestId: id, workerGeneration: generation));
+    return info;
+    } catch (error) {
+      observation?.end(LlamaOutcome.failed, reason: error is FormatException ? LlamaReason.decode : LlamaReason.exception);
+      rethrow;
+    }
   }
 
   /// Runs one generation. [request] is OpenAI style: {messages: [...], tools: [...]}.
   /// Emits the message parsed so far as tokens arrive, then a final message (isFinal = true).
   /// Cancelling the subscription stops the generation.
   Stream<PartialMessage> generate(Map<String, dynamic> request) {
+    final observation = beginLlamaObservation(observe, LlamaOperation.generate);
     if (!isLoaded) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.notLoaded);
       return Stream.error(StateError('No model is loaded'));
     }
     final id = _nextId++;
@@ -186,13 +256,19 @@ class LlamaSession {
     c = StreamController<PartialMessage>(onCancel: () {
       if (_gens.containsKey(id)) stop();
     });
-    _gens[id] = c;
+    _gens[id] = _Generation(c, observation, _workerGeneration, qid);
     // "max_tokens" caps what one request generates; the worker counts the tokens (the native request ignores the key).
     final max = request['max_tokens'];
     // The stop epoch as of now (the question is queued): a stop that comes before the worker starts it, behind a read ahead for
     // example, ends it at once; a stop from before it was queued does not.
     final epoch = _handleAddress == 0 ? 0 : (_mainBindings?.clStopEpoch?.call(Pointer<Void>.fromAddress(_handleAddress)) ?? 0);
+    try {
     _toWorker!.send({'type': 'generate', 'id': id, 'request': jsonEncode(request), 'maxTokens': max is int && max > 0 ? max : null, 'epoch': epoch, 'qid': qid});
+      observation?.event(LlamaPhase.sent, counters: LlamaCounters(requestId: id, questionId: qid, workerGeneration: _workerGeneration));
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.exception);
+      rethrow;
+    }
     return c.stream;
   }
 
@@ -202,10 +278,14 @@ class LlamaSession {
   /// It runs in the worker isolate in order with the generations: a question sent while it reads waits behind it and then reuses
   /// what it read. It never loads the model: with none, or an older library, it is [WarmOutcome.skipped].
   Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) {
-    if (!isLoaded || _toWorker == null) return Future.value(const WarmResult(WarmOutcome.skipped, error: 'no model is loaded'));
+    final observation = beginLlamaObservation(observe, checkOnly ? LlamaOperation.warmCheck : LlamaOperation.warm);
+    if (!isLoaded || _toWorker == null) {
+      observation?.end(LlamaOutcome.skipped, reason: LlamaReason.notLoaded);
+      return Future.value(const WarmResult(WarmOutcome.skipped, error: 'no model is loaded'));
+    }
     final id = _nextId++;
     final c = Completer<WarmResult>();
-    _warms[id] = c;
+    _warms[id] = _Observed(c, observation, _workerGeneration);
     if (!checkOnly) {
       _warmId = id;
       _policy.warmQueued();
@@ -213,7 +293,13 @@ class LlamaSession {
     // The stop epoch as of now, read here on the main isolate as cl_stop is called from here: a stop between this send and the
     // worker's cl_warm (the worker may be busy) is then seen by cl_warm, which reads nothing.
     final epoch = _handleAddress == 0 ? 0 : (_mainBindings?.clStopEpoch?.call(Pointer<Void>.fromAddress(_handleAddress)) ?? 0);
+    try {
     _toWorker!.send({'type': 'warm', 'id': id, 'request': jsonEncode(request), 'checkOnly': checkOnly, 'epoch': epoch});
+      observation?.event(LlamaPhase.sent, counters: LlamaCounters(requestId: id, workerGeneration: _workerGeneration));
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.exception);
+      rethrow;
+    }
     return c.future;
   }
 
@@ -222,13 +308,15 @@ class LlamaSession {
   void cancelWarm() {
     _policy.backgrounded(); // from now a Stop is a full stop again
     if (_warmId != null && _policy.canStopRead && _handleAddress != 0) {
+      _warms[_warmId]?.observation?.event(LlamaPhase.stopRequested);
       _mainBindings?.clStop(Pointer<Void>.fromAddress(_handleAddress));
     }
   }
 
   void _endWarms(String why) {
     for (final c in _warms.values) {
-      c.complete(WarmResult(WarmOutcome.skipped, error: why));
+      c.value.complete(WarmResult(WarmOutcome.skipped, error: why));
+      c.observation?.end(LlamaOutcome.skipped, reason: LlamaReason.lifecycle);
     }
     _warms.clear();
     _warmId = null;
@@ -240,17 +328,30 @@ class LlamaSession {
   /// the question's stream ends at once, empty, as a stop before the first token does). A second Stop, a Stop with Cache in the
   /// background, and a Stop with no question joined are the native stop as always ([WarmStopPolicy]).
   void stop() {
-    if (_handleAddress == 0) return;
+    final observation = beginLlamaObservation(observe, LlamaOperation.stop);
+    try {
+    if (_handleAddress == 0) {
+      observation?.end(LlamaOutcome.skipped, reason: LlamaReason.notLoaded);
+      return;
+    }
+    observation?.event(LlamaPhase.stopRequested);
     final handle = Pointer<Void>.fromAddress(_handleAddress);
     final gen = _joinedGenId;
     if (_policy.onStop() == StopAction.cancelQuestion && _mainBindings?.clCancelQuestion != null && gen != null && _gens.containsKey(gen)) {
       _mainBindings!.clCancelQuestion!(handle, _joinedQid);
       final c = _gens.remove(gen);
-      c?.add(const PartialMessage(isFinal: true));
-      c?.close();
+      c?.value.add(const PartialMessage(isFinal: true));
+      c?.observation?.end(LlamaOutcome.cancelled, reason: LlamaReason.lifecycle);
+      c?.value.close();
+      observation?.end(LlamaOutcome.completedUnknown);
       return;
     }
     _mainBindings?.clStop(handle);
+    observation?.end(LlamaOutcome.completedUnknown);
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.exception);
+      rethrow;
+    }
   }
 
   void _stopNative() {
@@ -261,23 +362,35 @@ class LlamaSession {
   /// once the worker has freed the handle and asked the allocator to give the memory back ([lastFreeReport]), or after
   /// [freeTimeout]: what follows (a memory reading, the next load) sees the memory free.
   Future<void> unload() async {
-    if (_toWorker == null) return;
+    final observation = beginLlamaObservation(observe, LlamaOperation.unload);
+    try {
+    if (_toWorker == null) {
+      observation?.end(LlamaOutcome.skipped, reason: LlamaReason.notLoaded);
+      return;
+    }
     _stopNative();
     _handleAddress = 0;
     for (final c in _gens.values) {
-      c.close();
+      c.value.close();
+      c.observation?.end(LlamaOutcome.cancelled, reason: LlamaReason.lifecycle);
     }
     _gens.clear();
     _endWarms('the model was unloaded');
     // The worker frees the handle once the stopped generation has ended, then answers.
     final id = _nextId++;
     final done = Completer<String?>();
-    _frees[id] = done;
+    _frees[id] = _Observed(done, observation, _workerGeneration);
     _toWorker!.send({'type': 'free', 'id': id});
+    observation?.event(LlamaPhase.sent, counters: LlamaCounters(requestId: id, workerGeneration: _workerGeneration));
     lastFreeReport = await done.future.timeout(freeTimeout, onTimeout: () {
       _frees.remove(id);
+      observation?.end(LlamaOutcome.timedOut, reason: LlamaReason.timeout);
       return null;
     });
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.exception);
+      rethrow;
+    }
   }
 
   /// Frees the model and ends the background isolate.
@@ -286,7 +399,8 @@ class LlamaSession {
     _toWorker?.send({'type': 'free'});
     _handleAddress = 0;
     for (final c in _gens.values) {
-      c.close();
+      c.value.close();
+      c.observation?.end(LlamaOutcome.cancelled, reason: LlamaReason.lifecycle);
     }
     _gens.clear();
     _endWarms('the model was unloaded');
@@ -299,6 +413,20 @@ class LlamaSession {
     _fromWorker = null;
     _ready = null;
   }
+}
+
+// Observer metadata shares the original pending entry lifetime; no observer map,
+// queue, transport message or native call is added.
+class _Observed<T> {
+  _Observed(this.value, this.observation, this.generation);
+  final T value;
+  final LlamaObservationTicket? observation;
+  final int generation;
+}
+class _Generation extends _Observed<StreamController<PartialMessage>> {
+  _Generation(super.value, super.observation, super.generation, this.questionId);
+  final int questionId;
+  bool firstOutput = false;
 }
 
 // ---------------------------------------------------------------- worker isolate

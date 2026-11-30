@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import '../app_fs.dart';
 import '../platform.dart' as plat;
@@ -15,9 +16,10 @@ enum LocationProblem { off, permissionDenied, permissionBlocked, serviceOff, noF
 /// The phone's GPS position: asks for permission only when it is first needed, keeps the latest fix while
 /// the app is on screen, and can be turned off in one switch.
 class LocationService extends ChangeNotifier with WidgetsBindingObserver {
-  LocationService({PositionSource? source, this.settingsDirOverride, this.onFix}) : _source = source ?? GeolocatorSource();
+  LocationService({PositionSource? source, this.settingsDirOverride, this.onFix, this.diagnostics}) : _source = source ?? GeolocatorSource();
 
   final PositionSource _source;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// Test hook: a test cannot set plat.isWeb (a compile-time define), so it sets this to run the browser path.
   @visibleForTesting
@@ -97,8 +99,8 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   bool _resumeIsCurrent(int generation) =>
       !_disposed && enabled && _foreground && generation == _resumeGeneration;
 
-  void _clearFix(LocationProblem reason) {
-    _unlisten();
+  void _clearFix(LocationProblem reason, {DiagnosticRecorderGetter? diagnostics}) {
+    _unlisten(diagnostics: diagnostics);
     fix = null;
     problem = reason;
     onFix?.call(null);
@@ -108,31 +110,51 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   static const String _name = 'location.json';
 
   Future<void> init() async {
-    final fs = createAppFs(supportOverride: settingsDirOverride);
-    await fs.mkdir(AppRoot.support, '');
-    _fs = fs;
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationInitialize);
     try {
-      final text = await fs.readString(AppRoot.support, _name);
-      if (text != null) {
-        enabled = (jsonDecode(text) as Map)['enabled'] != false;
+      final fs = createAppFs(supportOverride: settingsDirOverride);
+      await fs.mkdir(AppRoot.support, '');
+      _fs = fs;
+      try {
+        final text = await fs.readString(AppRoot.support, _name);
+        if (text != null) {
+          enabled = (jsonDecode(text) as Map)['enabled'] != false;
+        }
+      } catch (_) {
+        _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
       }
-    } catch (_) {}
-    if (_disposed) return;
-    WidgetsBinding.instance.addObserver(this);
-    // Never asks: it only picks the position up again if the permission was already given.
-    if (enabled) {
-      final currentPermission = await _safe(_source.permission, LocationPermissionState.notAsked);
-      if (_disposed) return;
-      permission = currentPermission;
-      if (permission == LocationPermissionState.granted) _listen();
+      if (_disposed) {
+        _locationEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
+        return;
+      }
+      WidgetsBinding.instance.addObserver(this);
+      // Never asks: it only picks the position up again if the permission was already given.
+      if (enabled) {
+        final currentPermission = await _safe(_source.permission, LocationPermissionState.notAsked, recorder: recorder);
+        if (_disposed) {
+          _locationEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
+          return;
+        }
+        permission = currentPermission;
+        if (permission == LocationPermissionState.granted) _listen(diagnostics: () => recorder);
+      }
+      notifyListeners();
+      _locationEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (_) {
+      _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
+      rethrow;
     }
-    notifyListeners();
   }
 
-  Future<T> _safe<T>(Future<T> Function() f, T orElse) async {
+  Future<T> _safe<T>(Future<T> Function() f, T orElse, {DiagnosticRecorder? recorder}) async {
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationPermissionCheck, permission: true);
     try {
-      return await f();
+      final value = await f();
+      _locationEnd(span, DiagnosticOutcome.succeeded);
+      return value;
     } catch (_) {
+      _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
       return orElse;
     }
   }
@@ -168,48 +190,76 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   /// Makes sure there is a recent position, for a user who needs it now. If the permission was never asked,
   /// [explain] is shown first (a polite reason and a choice); the system prompt only follows a yes.
   /// Returns true when a position was read.
-  Future<bool> request({required Future<bool> Function() explain}) async {
-    if (_disposed) return false;
+  Future<bool> request({required Future<bool> Function() explain, DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationRequest);
+    DiagnosticSpan? stage;
+    bool finish(DiagnosticOutcome outcome, DiagnosticReason reason) {
+      _locationEnd(span, outcome, reason);
+      return false;
+    }
+    if (_disposed) return finish(DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
     if (!enabled) {
       problem = LocationProblem.off;
       notifyListeners();
-      return false;
+      return finish(DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
     }
-    if (busy) return false;
+    if (busy) return finish(DiagnosticOutcome.held, DiagnosticReason.policyHeld);
     _invalidateResume();
     busy = true;
     notifyListeners();
     try {
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationPermissionCheck, permission: true);
       final currentPermission = await _source.permission();
-      if (_disposed || !enabled) return false;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (_disposed || !enabled) return finish(DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
       permission = currentPermission;
       if (permission == LocationPermissionState.notAsked || permission == LocationPermissionState.denied) {
-        if (!await explain() || _disposed || !enabled) return false;
+        final explained = await explain();
+        if (!explained || _disposed || !enabled) {
+          return finish(explained ? DiagnosticOutcome.staleResult : DiagnosticOutcome.skipped,
+              explained ? DiagnosticReason.lifecycle : DiagnosticReason.denied);
+        }
+        stage = _locationSpan(recorder, DiagnosticSuboperation.locationPermissionPrompt, permission: true);
         final prompted = await _source.requestPermission();
-        if (_disposed || !enabled) return false;
+        _locationEnd(stage, DiagnosticOutcome.succeeded);
+        stage = null;
+        if (_disposed || !enabled) return finish(DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
         permission = prompted;
       }
       if (permission == LocationPermissionState.deniedForever) {
         problem = LocationProblem.permissionBlocked;
-        return false;
+        return finish(DiagnosticOutcome.failed, DiagnosticReason.denied);
       }
       if (permission != LocationPermissionState.granted) {
         problem = LocationProblem.permissionDenied;
-        return false;
+        return finish(DiagnosticOutcome.failed, DiagnosticReason.denied);
       }
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationServiceCheck);
       final serviceOn = await _source.serviceEnabled();
-      if (_disposed || !enabled) return false;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (_disposed || !enabled) return finish(DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
       _serviceAvailable = serviceOn;
       if (!serviceOn) {
         problem = LocationProblem.serviceOff;
-        return false;
+        return finish(DiagnosticOutcome.failed, DiagnosticReason.unavailable);
       }
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationCurrentFix);
       final current = await _source.current();
-      if (_disposed || !enabled) return false;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (_disposed || !enabled) return finish(DiagnosticOutcome.staleResult, DiagnosticReason.lifecycle);
       _publish(current);
-      _listen();
+      _listen(diagnostics: () => recorder);
+      _locationEnd(span, DiagnosticOutcome.succeeded);
       return true;
-    } catch (_) {
+    } catch (e) {
+      final reason = e is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception;
+      final outcome = e is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed;
+      _locationEnd(stage, outcome, reason);
+      _locationEnd(span, outcome, reason);
       if (!_disposed && enabled) problem = LocationProblem.noFix;
       return false;
     } finally {
@@ -218,9 +268,12 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  void _listen() {
+  void _listen({DiagnosticRecorderGetter? diagnostics}) {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationStreamSubscribe);
     if (_disposed || !enabled || !_serviceAvailable || permission != LocationPermissionState.granted ||
         _resuming || _sub != null || !_shown || _held) {
+      _locationEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return;
     }
     final now = DateTime.now();
@@ -228,38 +281,59 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     // A fix read just before the stream started (request, resume) is held from its own arrival on.
     _streamSince = held != null && at != null && now.difference(held.time) <= _defaultMaxAge ? at : now;
     _streamOk = true;
-    _sub = _source.stream().listen((f) {
-      if (!_disposed && enabled && _shown && !_held) {
-        if (!_streamOk) {
-          _streamOk = true;
-          _streamSince = DateTime.now();
+    try {
+      _sub = _source.stream().listen((f) {
+        if (!_disposed && enabled && _shown && !_held) {
+          if (!_streamOk) {
+            _streamOk = true;
+            _streamSince = DateTime.now();
+            // An unsolicited health transition is a new observation, not completion
+            // of an old request. Never emit a record for each ordinary fix.
+            _locationHealth(this.diagnostics, recovered: true);
+          }
+          _publish(f);
         }
-        _publish(f);
-      }
-    }, onError: (Object _) {
-      _streamOk = false;
-      if (_disposed || !enabled || !_shown || _held) return;
-      problem = LocationProblem.noFix;
-      notifyListeners();
-    });
+      }, onError: (Object _) {
+        final wasOk = _streamOk;
+        _streamOk = false;
+        if (_disposed || !enabled || !_shown || _held) return;
+        if (wasOk) _locationHealth(this.diagnostics, recovered: false);
+        problem = LocationProblem.noFix;
+        notifyListeners();
+      });
+      span?.event(DiagnosticPhase.admitted);
+      _locationEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (_) {
+      _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   /// Navigation reads the position through its own service (a foreground service with a notification) while guidance runs, and
   /// the plugin shares one position stream between every listener in the app: a stream already running here would be the one
   /// guidance got, without the foreground service, and the position would stop with the screen locked. So this stream lets go
   /// while [hold] is true (and the last fix stays), and starts again when it is false.
-  void holdStream(bool hold) {
+  void holdStream(bool hold, {DiagnosticRecorderGetter? diagnostics}) {
     if (_disposed) return;
     _held = hold;
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     if (hold) {
       // Not awaited: the plugin drops its shared stream the moment the last listener cancels, which happens inside this call, and
       // a cancel that waits on the platform would hold guidance up (and a widget test with it).
       final s = _sub;
       _sub = null;
       _streamOk = false;
-      unawaited(s?.cancel());
+      final span = _locationSpan(recorder, DiagnosticSuboperation.locationStreamStop);
+      try {
+        unawaited(s?.cancel());
+        _locationEnd(span, s == null ? DiagnosticOutcome.skipped : DiagnosticOutcome.completedUnknown,
+            s == null ? DiagnosticReason.unavailable : DiagnosticReason.unknown);
+      } catch (_) {
+        _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
+        rethrow;
+      }
     } else if (enabled && permission == LocationPermissionState.granted) {
-      _listen();
+      _listen(diagnostics: () => recorder);
     }
   }
 
@@ -290,10 +364,20 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     if (!_carScreen) _unlisten();
   }
 
-  void _unlisten() {
-    _sub?.cancel();
-    _sub = null;
-    _streamOk = false;
+  void _unlisten({DiagnosticRecorderGetter? diagnostics}) {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationStreamStop);
+    final hadSubscription = _sub != null;
+    try {
+      _sub?.cancel();
+      _sub = null;
+      _streamOk = false;
+      _locationEnd(span, hadSubscription ? DiagnosticOutcome.completedUnknown : DiagnosticOutcome.skipped,
+          hadSubscription ? DiagnosticReason.unknown : DiagnosticReason.unavailable);
+    } catch (_) {
+      _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   /// The setting: off stops reading the position and forgets the last fix.
@@ -329,9 +413,22 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     Duration maxAge = const Duration(minutes: 2),
     Duration webTimeout = const Duration(seconds: 6),
   }) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationChatPrepare);
+    DiagnosticSpan? stage;
+    var result = DiagnosticOutcome.completedUnknown;
+    var reason = DiagnosticReason.unknown;
+    var cached = false;
     final web = debugWeb ?? plat.isWeb;
     if (web && webTimeout > timeout) timeout = webTimeout;
-    if (_disposed || !enabled || !_foreground || isCancelled()) return null;
+    if (_disposed || !enabled || !_foreground) {
+      _locationEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
+      return null;
+    }
+    if (isCancelled()) {
+      _locationEnd(span, DiagnosticOutcome.cancelled, DiagnosticReason.cancelled);
+      return null;
+    }
     bool recent(Fix? f) {
       if (!_plausible(f)) return false;
       final age = DateTime.now().difference(f!.time);
@@ -339,39 +436,76 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     }
     // A failed or timed-out refresh never throws the fix away: it is used while it is current, and kept (for the map) when not.
     Fix? held() => fixIsCurrent(maxAge: maxAge) ? fix : null;
-    if (busy) return held();
+    if (busy) {
+      final value = held();
+      _locationCachedEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld, value != null);
+      return value;
+    }
     final generation = _resumeGeneration;
     var expired = false;
     final started = DateTime.now();
     var asked = false;
-    bool valid() => !expired && !isCancelled() && _resumeIsCurrent(generation);
+    bool valid() {
+      if (expired) return false;
+      if (isCancelled()) {
+        result = DiagnosticOutcome.cancelled; reason = DiagnosticReason.cancelled;
+        return false;
+      }
+      if (!_resumeIsCurrent(generation)) {
+        result = DiagnosticOutcome.staleResult; reason = DiagnosticReason.staleGeneration;
+        return false;
+      }
+      return true;
+    }
     Future<Fix?> read() async {
       final wasUnasked = permission == LocationPermissionState.notAsked && fix == null && problem == null;
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationPermissionCheck, permission: true);
       final access = await _source.permission();
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
       if (!valid()) return null;
       permission = access;
       if (access != LocationPermissionState.granted) {
+        result = access == LocationPermissionState.notAsked ? DiagnosticOutcome.skipped : DiagnosticOutcome.failed;
+        reason = access == LocationPermissionState.notAsked ? DiagnosticReason.unavailable : DiagnosticReason.denied;
         if (!(wasUnasked && access == LocationPermissionState.notAsked)) {
           _clearFix(access == LocationPermissionState.deniedForever
-              ? LocationProblem.permissionBlocked : LocationProblem.permissionDenied);
+              ? LocationProblem.permissionBlocked : LocationProblem.permissionDenied, diagnostics: () => recorder);
         }
         return null;
       }
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationServiceCheck);
       final serviceOn = await _source.serviceEnabled();
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
       if (!valid()) return null;
       _serviceAvailable = serviceOn;
       if (!serviceOn) {
-        _clearFix(LocationProblem.serviceOff);
+        result = DiagnosticOutcome.failed; reason = DiagnosticReason.unavailable;
+        _clearFix(LocationProblem.serviceOff, diagnostics: () => recorder);
         return null;
       }
-      if (fixIsCurrent(maxAge: maxAge)) return fix;
-      if (_held) return null;
+      if (fixIsCurrent(maxAge: maxAge)) { cached = true; return fix; }
+      if (_held) {
+        result = DiagnosticOutcome.held; reason = DiagnosticReason.policyHeld;
+        return null;
+      }
       asked = true;
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationCurrentFix);
       final current = await _source.current();
-      if (!valid() || _held) return null;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (!valid()) return null;
+      if (_held) {
+        result = DiagnosticOutcome.held; reason = DiagnosticReason.policyHeld;
+        return null;
+      }
       // A newer stream fix may have arrived during the one-shot request.
-      if (fixIsCurrent(maxAge: maxAge) && !fix!.time.isBefore(current.time)) return fix;
-      if (!recent(current)) return null;
+      if (fixIsCurrent(maxAge: maxAge) && !fix!.time.isBefore(current.time)) { cached = true; return fix; }
+      if (!recent(current)) {
+        result = DiagnosticOutcome.skipped; reason = DiagnosticReason.unavailable;
+        return null;
+      }
       _publish(current);
       return current;
     }
@@ -380,12 +514,24 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
       final read0 = await read().timeout(timeout, onTimeout: () {
         expired = true;
         outcome = 'timed out';
+        _locationEnd(stage, DiagnosticOutcome.timedOut, DiagnosticReason.timeout);
+        _locationEnd(span, DiagnosticOutcome.timedOut, DiagnosticReason.timeout);
         return null;
       });
       if (read0 == null && outcome == 'ok') outcome = 'no fix';
+      if (result == DiagnosticOutcome.completedUnknown) {
+        result = read0 == null ? DiagnosticOutcome.skipped : DiagnosticOutcome.succeeded;
+        reason = read0 == null ? DiagnosticReason.unavailable : DiagnosticReason.none;
+      }
+      // Observe the attempt before its existing held-fix fallback.
+      _locationCachedEnd(span, result, reason, cached);
       return read0 ?? held();
-    } catch (_) {
+    } catch (e) {
       outcome = 'failed';
+      final failure = e is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed;
+      final why = e is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception;
+      _locationEnd(stage, failure, why);
+      _locationEnd(span, failure, why);
       return held(); // Location failure must never prevent an ordinary chat.
     } finally {
       if (web) {
@@ -403,28 +549,46 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   /// A return from system settings may change permission or the location switch.
   /// Recheck silently; guidance retains ownership of its own position stream.
   Future<void> _recoverOnResume(int generation) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _locationSpan(recorder, DiagnosticSuboperation.locationResume);
+    DiagnosticSpan? stage;
     _resuming = true;
     _serviceAvailable = false;
     var mayListen = false;
     try {
       final wasUnasked = permission == LocationPermissionState.notAsked && fix == null && problem == null;
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationPermissionCheck, permission: true);
       final currentPermission = await _source.permission();
-      if (!_resumeIsCurrent(generation)) return;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (!_resumeIsCurrent(generation)) {
+        _locationEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
       permission = currentPermission;
       if (permission != LocationPermissionState.granted) {
         if (wasUnasked && permission == LocationPermissionState.notAsked) {
           notifyListeners();
+          _locationEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
           return;
         }
         _clearFix(permission == LocationPermissionState.deniedForever
             ? LocationProblem.permissionBlocked
-            : LocationProblem.permissionDenied);
+            : LocationProblem.permissionDenied, diagnostics: () => recorder);
+        _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.denied);
         return;
       }
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationServiceCheck);
       final serviceOn = await _source.serviceEnabled();
-      if (!_resumeIsCurrent(generation)) return;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (!_resumeIsCurrent(generation)) {
+        _locationEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
       if (!serviceOn) {
-        _clearFix(LocationProblem.serviceOff);
+        _clearFix(LocationProblem.serviceOff, diagnostics: () => recorder);
+        _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.unavailable);
         return;
       }
       _serviceAvailable = true;
@@ -432,20 +596,39 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
       problem = null;
       if (_held) {
         notifyListeners();
+        _locationEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld);
         return;
       }
+      stage = _locationSpan(recorder, DiagnosticSuboperation.locationCurrentFix);
       final current = await _source.current();
-      if (!_resumeIsCurrent(generation) || _held) return;
+      _locationEnd(stage, DiagnosticOutcome.succeeded);
+      stage = null;
+      if (!_resumeIsCurrent(generation)) {
+        _locationEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
+      if (_held) {
+        _locationEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+        return;
+      }
       _publish(current);
-    } catch (_) {
-      if (!_resumeIsCurrent(generation)) return;
+      _locationEnd(span, DiagnosticOutcome.succeeded);
+    } catch (e) {
+      final outcome = e is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed;
+      final why = e is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception;
+      _locationEnd(stage, outcome, why);
+      if (!_resumeIsCurrent(generation)) {
+        _locationEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
+      _locationEnd(span, outcome, why);
       // A failed fix can still recover through the stream after valid permission
       // and service checks. Failed checks must not retain a stale core position.
-      _clearFix(LocationProblem.noFix);
+      _clearFix(LocationProblem.noFix, diagnostics: () => recorder);
     } finally {
       if (_resumeIsCurrent(generation)) {
         _resuming = false;
-        if (mayListen) _listen();
+        if (mayListen) _listen(diagnostics: () => recorder);
       }
     }
   }
@@ -476,5 +659,30 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _unlisten();
     super.dispose();
+  }
+}
+
+// Closed diagnostic fields only: neither a Fix nor platform error text enters the recorder.
+DiagnosticSpan? _locationSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation suboperation,
+    {bool permission = false}) => diagnosticBegin(() => recorder,
+        permission ? DiagnosticOperation.permission : DiagnosticOperation.location,
+        suboperation: suboperation);
+
+void _locationEnd(DiagnosticSpan? span, DiagnosticOutcome outcome,
+    [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+
+void _locationHealth(DiagnosticRecorderGetter? diagnostics, {required bool recovered}) {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _locationSpan(recorder, DiagnosticSuboperation.locationStreamHealth);
+  _locationEnd(span, recovered ? DiagnosticOutcome.succeeded : DiagnosticOutcome.failed,
+      recovered ? DiagnosticReason.none : DiagnosticReason.exception);
+}
+
+void _locationCachedEnd(DiagnosticSpan? span, DiagnosticOutcome outcome,
+    DiagnosticReason reason, bool cached) {
+  if (span != null && span.isOpen) {
+    span.end(outcome, reason: reason, flags: {DiagnosticFlag.cached: cached});
   }
 }

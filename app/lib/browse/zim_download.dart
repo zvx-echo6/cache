@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:xml/xml.dart';
 
@@ -92,13 +93,22 @@ class DownloadResult {
 class ZimDownloader {
   ZimDownloader({
     this.freeSpace = allowedBytesOnDisk,
+    this.diagnostics,
     HttpClient Function()? clientFactory,
     @visibleForTesting this.writeChunk = _writeChunk,
     this.stallTimeout = const Duration(seconds: 60),
   }) : _clientFactory = clientFactory ?? _defaultClient;
 
+  /// Rebinds observation for an owner's existing operation without changing its
+  /// client factory, disk policy, writer or timeout. The original stays live.
+  ZimDownloader withDiagnostics(DiagnosticRecorderGetter? diagnostics) => ZimDownloader(
+    freeSpace: freeSpace, clientFactory: _clientFactory, writeChunk: writeChunk,
+    stallTimeout: stallTimeout, diagnostics: diagnostics,
+  );
+
   /// The free space a download may use (the pre-check: see [usableBytesOnDisk]).
   final FreeSpace freeSpace;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// Writes one chunk of the body; tests give one that fails the way a full disk does.
   final Future<void> Function(RandomAccessFile file, List<int> chunk) writeChunk;
@@ -124,9 +134,42 @@ class ZimDownloader {
     void Function(int done, int total)? onProgress,
     void Function()? onVerifying,
     CancelToken? cancel,
+  }) {
+    final recorder = diagnosticRecorder(diagnostics);
+    DiagnosticRecorder? recording() => recorder;
+    final span = diagnosticBegin(recording, DiagnosticOperation.download, suboperation: DiagnosticSuboperation.downloadFile);
+    return runWithDiagnosticContext(span, () async {
+      try {
+        final result = await _download(url: url, part: part, sha256Url: sha256Url, md5Url: md5Url,
+            expectedSha256: expectedSha256, onProgress: onProgress, onVerifying: onVerifying,
+            cancel: cancel, span: span, recording: recording);
+        span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.bytes: result.bytes},
+            flags: {DiagnosticFlag.verified: result.verified});
+        return result;
+      } catch (error) {
+        span?.end(error is DownloadException && error.code == 'cancelled' ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+            reason: error is DownloadException ? downloadFailureReason(error) : DiagnosticReason.exception);
+        rethrow;
+      }
+    });
+  }
+
+  Future<DownloadResult> _download({
+    required Uri url,
+    required File part,
+    Uri? sha256Url,
+    Uri? md5Url,
+    String? expectedSha256,
+    void Function(int done, int total)? onProgress,
+    void Function()? onVerifying,
+    CancelToken? cancel,
+    DiagnosticSpan? span,
+    DiagnosticRecorderGetter? recording,
   }) async {
     // While Ask answers, a download that has not started waits (see chat/ask_focus.dart); one running is held in _fetchBody.
+    span?.event(DiagnosticPhase.waiting);
     await askIdle(worker: 'Downloads');
+    span?.event(DiagnosticPhase.admitted);
     final client = _clientFactory();
     cancel?._onCancel(() => client.close(force: true));
     try {
@@ -143,6 +186,8 @@ class ZimDownloader {
           onProgress,
           onVerifying,
           cancel,
+          span,
+          recording,
         );
       }
       // 1. The real address (the mirror) and the exact size.
@@ -175,22 +220,8 @@ class ZimDownloader {
         );
       }
 
-      // 5. Verify.
-      if (expected != null) {
-        await askIdle(worker: 'Downloads'); // the check reads the whole file: not while Ask answers
-        onVerifying?.call();
-        final got = await _hashFile(part.path, expected.kind);
-        _checkCancel(cancel);
-        if (got != expected.hex) {
-          try {
-            part.deleteSync();
-          } catch (_) {}
-          throw const DownloadException(
-            'The file did not match its published checksum, so it was thrown away. Try again.',
-            code: 'checksum',
-          );
-        }
-      }
+      span?.event(DiagnosticPhase.received, measures: {DiagnosticMeasure.bytes: size});
+      if (expected != null) await _verify(part, expected, cancel, onVerifying, recording);
       return DownloadResult(
         file: part,
         bytes: size,
@@ -251,18 +282,24 @@ class ZimDownloader {
     void Function(int, int)? onProgress,
     void Function()? onVerifying,
     CancelToken? cancel,
+    DiagnosticSpan? span,
+    DiagnosticRecorderGetter? recording,
   ) async {
     Object? lastError;
     var allMissing = true;
     var spaceChecked = false;
+    var attempt = 0;
     for (final mirror in meta.mirrors) {
+      span?.event(attempt == 0 ? DiagnosticPhase.admitted : DiagnosticPhase.retrying, measures: {DiagnosticMeasure.attempt: ++attempt});
       _checkCancel(cancel);
+      final mirrorSpan = diagnosticBegin(recording, DiagnosticOperation.download, suboperation: DiagnosticSuboperation.downloadMirror);
       try {
         final head = await _resolve(client, mirror, cancel, mirror: true);
         final total = head.length;
         if (meta.size != null && total != meta.size) {
           allMissing = false;
           lastError = const DownloadException('The download server sent a file of the wrong size. Try again.', code: 'network');
+          mirrorSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.decode);
           continue;
         }
         final have = part.existsSync() ? part.lengthSync() : 0;
@@ -282,44 +319,42 @@ class ZimDownloader {
             code: 'network',
           );
         }
-        // Verify against the metalink's hash.
-        await askIdle(worker: 'Downloads'); // the check reads the whole file: not while Ask answers
-        onVerifying?.call();
-        final got = await _hashFile(part.path, expected.kind);
-        _checkCancel(cancel);
-        if (got != expected.hex) {
-          try {
-            part.deleteSync();
-          } catch (_) {}
-          throw const DownloadException(
-            'The file did not match its published checksum, so it was thrown away. Try again.',
-            code: 'checksum',
-          );
-        }
+        span?.event(DiagnosticPhase.received, measures: {DiagnosticMeasure.bytes: size});
+        await runWithDiagnosticContext(mirrorSpan, () => _verify(part, expected, cancel, onVerifying, recording));
+        mirrorSpan?.end(DiagnosticOutcome.succeeded);
         return DownloadResult(file: part, bytes: size, verified: true, checksumKind: expected.kind);
       } on _MirrorStatus catch (e) {
+        mirrorSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.transport, measures: {DiagnosticMeasure.osCode: e.status});
         if (e.status != 404 && e.status != 410 && e.status < 500) rethrow;
         if (e.status != 404 && e.status != 410) allMissing = false;
         lastError = e;
       } on SocketException catch (e) {
+        mirrorSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.transport);
         _checkCancel(cancel);
         allMissing = false;
         lastError = e;
       } on HttpException catch (e) {
+        mirrorSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.transport);
         _checkCancel(cancel);
         allMissing = false;
         lastError = e;
       } on HandshakeException catch (e) {
+        mirrorSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.transport);
         allMissing = false;
         lastError = e;
       } on TimeoutException catch (e) {
+        mirrorSpan?.end(DiagnosticOutcome.timedOut, reason: DiagnosticReason.timeout);
         _checkCancel(cancel);
         allMissing = false;
         lastError = e;
       } on DownloadException catch (e) {
+        mirrorSpan?.end(e.code == 'cancelled' ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed, reason: downloadFailureReason(e));
         if (e.code != 'network') rethrow;
         allMissing = false;
         lastError = e;
+      } catch (_) {
+        mirrorSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+        rethrow;
       }
     }
     if (allMissing) {
@@ -329,6 +364,29 @@ class ZimDownloader {
       );
     }
     throw lastError!;
+  }
+
+  Future<void> _verify(File part, _Checksum expected, CancelToken? cancel,
+      void Function()? onVerifying, DiagnosticRecorderGetter? recording) async {
+    final span = diagnosticBegin(recording, DiagnosticOperation.verify, suboperation: DiagnosticSuboperation.downloadVerify);
+    try {
+      span?.event(DiagnosticPhase.waiting);
+      await askIdle(worker: 'Downloads');
+      onVerifying?.call();
+      final got = await _hashFile(part.path, expected.kind);
+      _checkCancel(cancel);
+      if (got != expected.hex) {
+        try { part.deleteSync(); } catch (_) {}
+        throw const DownloadException(
+          'The file did not match its published checksum, so it was thrown away. Try again.', code: 'checksum');
+      }
+      span?.event(DiagnosticPhase.verified, flags: {DiagnosticFlag.verified: true});
+      span?.end(DiagnosticOutcome.succeeded);
+    } catch (error) {
+      span?.end(error is DownloadException && error.code == 'cancelled' ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+          reason: error is DownloadException ? downloadFailureReason(error) : DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   /// Kiwix's metalink for [url] (`<url>.meta4`, on the same host), or null when there is none or it cannot be read.
@@ -624,3 +682,12 @@ Future<String> _hashFile(String path, String kind) => Isolate.run(() async {
 /// The hex digest of a file (sha256 or md5), for tests and for checking a finished file again.
 Future<String> hashFile(String path, {String kind = 'sha256'}) =>
     _hashFile(path, kind);
+
+DiagnosticReason downloadFailureReason(DownloadException error) => switch (error.code) {
+  'no_space' => DiagnosticReason.capacity,
+  'checksum' => DiagnosticReason.verification,
+  'cancelled' => DiagnosticReason.cancelled,
+  'network' => DiagnosticReason.transport,
+  'not_mirrored' => DiagnosticReason.unavailable,
+  _ => DiagnosticReason.unknown,
+};

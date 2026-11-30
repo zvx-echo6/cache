@@ -36,4 +36,6 @@ zim = { path = "vendor/zim-0.5.0" }
 
 # Keep Android physical cleanup scoped to its connection incarnation.
 [patch."https://github.com/KenAKAFrosty/Prns"]
+prns-core = { path = "vendor/prns-diagnostics-92a9613/prns-core" }
+prns-interfaces-tokio = { path = "vendor/prns-diagnostics-92a9613/prns-interfaces-tokio" }
 prns-ffi = { path = "vendor/prns-ffi-0.3.8" }

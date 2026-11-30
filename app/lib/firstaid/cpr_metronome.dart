@@ -4,6 +4,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:cache_search/diagnostics.dart';
 
 /// Chest compressions a minute. Fixed: the metronome has no setting for it.
 const int kCprPerMinute = 110;
@@ -57,10 +58,13 @@ class CprMetronome extends ChangeNotifier {
     this.log,
     this.sound = true,
     this.vibration = true,
+    this.diagnostics,
   })  : _now = now ?? DateTime.now,
         _timer = timer ?? Timer.new;
 
   final CprFeedback feedback;
+  final DiagnosticRecorderGetter? diagnostics;
+  _CprDiagnosticSession? _diagnosticSession;
   final DateTime Function() _now;
   final CprTimerFactory _timer;
   final Future<void> Function(bool on)? keepAwake;
@@ -122,34 +126,59 @@ class CprMetronome extends ChangeNotifier {
 
   /// Start: the screen is kept awake, the first compression is given at once and the beat goes on from it.
   Future<void> start() async {
-    if (running || _disposed) return;
-    _phase = CprPhase.pushing;
-    _startedAt = _now();
-    _count = 0;
-    totalBeats = 0;
-    _clockSecond = 0;
-    if (!_awake) {
-      _awake = true;
-      unawaited(keepAwake?.call(true));
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.cprFeedback,
+        suboperation: DiagnosticSuboperation.cprSessionStart);
+    try {
+      if (running || _disposed) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.lifecycle);
+        return;
+      }
+      final session = _CprDiagnosticSession(recorder);
+      _diagnosticSession = session;
+      _phase = CprPhase.pushing;
+      _startedAt = _now();
+      _count = 0;
+      totalBeats = 0;
+      _clockSecond = 0;
+      if (!_awake) {
+        _awake = true;
+        unawaited(keepAwake?.call(true));
+      }
+      unawaited(_safe(feedback.begin(), session, _CprFeedbackOperation.begin));
+      notifyListeners();
+      log?.call('CPR metronome start mode=${mode.name} rate=$kCprPerMinute sound=$sound vibration=$vibration');
+      _begin(_now());
+      _tickClock();
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    unawaited(_safe(feedback.begin()));
-    notifyListeners();
-    log?.call('CPR metronome start mode=${mode.name} rate=$kCprPerMinute sound=$sound vibration=$vibration');
-    _begin(_now());
-    _tickClock();
   }
 
   /// Stop: back to ready, the screen is let go, nothing is kept.
   Future<void> stop() async {
-    if (!running) return;
-    _cancelTimers();
-    log?.call('CPR metronome stop after ${elapsed.inSeconds} s, $totalBeats compressions');
-    _phase = CprPhase.ready;
-    _count = 0;
-    _breathsLeft = 0;
-    _startedAt = null;
-    await _release();
-    notifyListeners();
+    final session = _diagnosticSession;
+    final span = session?.begin(DiagnosticSuboperation.cprSessionStop);
+    try {
+      if (!running) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.lifecycle);
+        return;
+      }
+      _cancelTimers();
+      log?.call('CPR metronome stop after ${elapsed.inSeconds} s, $totalBeats compressions');
+      _phase = CprPhase.ready;
+      _count = 0;
+      _breathsLeft = 0;
+      _startedAt = null;
+      await _release();
+      notifyListeners();
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   /// "Continue" on the breaths prompt: the pushing starts again at once.
@@ -159,18 +188,32 @@ class CprMetronome extends ChangeNotifier {
   }
 
   Future<void> _release() async {
-    if (_awake) {
-      _awake = false;
-      unawaited(keepAwake?.call(false));
+    final session = _diagnosticSession;
+    final span = session?.begin(DiagnosticSuboperation.cprSessionRelease);
+    try {
+      if (_awake) {
+        _awake = false;
+        unawaited(keepAwake?.call(false));
+      }
+      unawaited(_safe(feedback.end(), session, _CprFeedbackOperation.end));
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    unawaited(_safe(feedback.end()));
   }
 
-  Future<void> _safe(Future<void> f) async {
+  Future<void> _safe(Future<void> f, _CprDiagnosticSession? session, _CprFeedbackOperation operation) async {
     try {
       await f;
     } catch (_) {
       // A sound or a buzz that fails must never stop the beat.
+      if (session == null || !identical(session, _diagnosticSession)) return;
+      final bit = 1 << operation.index;
+      if ((session.failures & bit) != 0) return;
+      session.failures |= bit;
+      session.begin(DiagnosticSuboperation.cprFeedbackFailure)?.end(
+          DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
     }
   }
 
@@ -198,11 +241,12 @@ class CprMetronome extends ChangeNotifier {
 
   void _onBeat() {
     if (_phase != CprPhase.pushing || _disposed) return;
+    final session = _diagnosticSession;
     _count++;
     totalBeats++;
     log?.call('CPR beat $totalBeats at ${_now().difference(_startedAt!).inMilliseconds} ms');
-    if (sound) unawaited(_safe(feedback.tick()));
-    if (vibration) unawaited(_safe(feedback.buzz()));
+    if (sound) unawaited(_safe(feedback.tick(), session, _CprFeedbackOperation.tick));
+    if (vibration) unawaited(_safe(feedback.buzz(), session, _CprFeedbackOperation.buzz));
     notifyListeners();
     if (mode == CprMode.withBreaths && _count >= kCprCompressions) {
       _startBreaths();
@@ -213,11 +257,12 @@ class CprMetronome extends ChangeNotifier {
   }
 
   void _startBreaths() {
+    final session = _diagnosticSession;
     _phase = CprPhase.breaths;
     _breathsLeft = kCprBreathsSeconds;
     _breathsAt = _now();
     log?.call('CPR breaths pause at ${_now().difference(_startedAt!).inMilliseconds} ms');
-    if (sound || vibration) unawaited(_safe(feedback.breathsCue(sound: sound, vibration: vibration)));
+    if (sound || vibration) unawaited(_safe(feedback.breathsCue(sound: sound, vibration: vibration), session, _CprFeedbackOperation.cue));
     notifyListeners();
     _scheduleBreaths(1);
   }
@@ -262,15 +307,36 @@ class CprMetronome extends ChangeNotifier {
 
   @override
   void dispose() {
-    _disposed = true;
-    _cancelTimers();
-    if (_awake) {
-      _awake = false;
-      unawaited(keepAwake?.call(false));
+    final session = _diagnosticSession;
+    final span = session?.begin(DiagnosticSuboperation.cprSessionRelease);
+    try {
+      _disposed = true;
+      _cancelTimers();
+      if (_awake) {
+        _awake = false;
+        unawaited(keepAwake?.call(false));
+      }
+      if (_phase != CprPhase.ready) unawaited(_safe(feedback.end(), session, _CprFeedbackOperation.end));
+      super.dispose();
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    if (_phase != CprPhase.ready) unawaited(_safe(feedback.end()));
-    super.dispose();
   }
+}
+
+// One bounded diagnostic token per start; no recorder ownership or per-beat records.
+enum _CprFeedbackOperation { begin, end, tick, buzz, cue }
+
+class _CprDiagnosticSession {
+  _CprDiagnosticSession(DiagnosticRecorder? recorder)
+      : owner = recorder == null ? null : WeakReference(recorder);
+  final WeakReference<DiagnosticRecorder>? owner;
+  int failures = 0;
+
+  DiagnosticSpan? begin(DiagnosticSuboperation operation) => diagnosticBegin(
+      () => owner?.target, DiagnosticOperation.cprFeedback, suboperation: operation);
 }
 
 /// The running time as mm:ss.

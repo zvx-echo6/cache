@@ -9,12 +9,15 @@ import 'dart:js_interop';
 import 'package:web/web.dart' as web;
 
 import 'llm_remote_events.dart';
+import 'llama_observation.dart';
 import 'llm_remote_unload.dart';
 import 'partial_message.dart';
 import 'warm_result.dart';
 
 class LlamaSession {
-  LlamaSession();
+  LlamaSession({this.observe});
+
+  final LlamaObservationFactory? observe;
 
   String? _modelId;
   _Run? _run;
@@ -32,24 +35,39 @@ class LlamaSession {
   /// Throws a [StateError] with the reason on failure.
   /// [repackWeights], [prefixDir] and [prereadMbps] are the phone's (the server decides for its own model): not used here.
   Future<ModelInfo> load(String path, {int nCtx = 8192, bool repackWeights = false, String? prefixDir, int prereadMbps = kDefaultPrereadMbps, int nUbatch = 0}) async {
+    final observation = beginLlamaObservation(observe, LlamaOperation.load);
+    var reason = LlamaReason.exception;
+    try {
     _modelId = null;
     final r = await _post('/api/llm/load', {'v': 1, 'model': path, 'n_ctx': nCtx});
+    observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
     final body = await _text(r);
+    if (!r.ok) reason = LlamaReason.transport;
     if (!r.ok) throw StateError(llmErrorMessage(body, 'The server could not load the model (HTTP ${r.status})'));
     final j = jsonDecode(body) as Map<String, dynamic>;
     final result = j['result'];
     if (j['ok'] != true || result is! Map) throw StateError(llmErrorMessage(body, 'The server sent no model information'));
     _modelId = path;
-    return ModelInfo.fromJson(result.cast<String, dynamic>());
+    final info = ModelInfo.fromJson(result.cast<String, dynamic>());
+    observation?.end(LlamaOutcome.succeeded);
+    return info;
+    } catch (error) {
+      observation?.end(LlamaOutcome.failed, reason: error is FormatException ? LlamaReason.decode : reason);
+      rethrow;
+    }
   }
 
   /// Runs one generation. [request] is OpenAI style: {messages: [...], tools: [...]}.
   /// Emits the message parsed so far as tokens arrive, then a final message (isFinal = true).
   /// Cancelling the subscription stops the generation.
   Stream<PartialMessage> generate(Map<String, dynamic> request) {
+    final observation = beginLlamaObservation(observe, LlamaOperation.generate);
     final id = _modelId;
-    if (id == null) return Stream.error(StateError('No model is loaded'));
-    final run = _Run();
+    if (id == null) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.notLoaded);
+      return Stream.error(StateError('No model is loaded'));
+    }
+    final run = _Run(observation);
     _run = run;
     late StreamController<PartialMessage> c;
     c = StreamController<PartialMessage>(onCancel: () {
@@ -60,25 +78,31 @@ class LlamaSession {
   }
 
   /// Reads the prompt start ahead on the phone (cl_warm). The server keeps its own prompt start, so here there is nothing to do.
-  Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) async => const WarmResult(WarmOutcome.skipped);
+  Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) async {
+    beginLlamaObservation(observe, checkOnly ? LlamaOperation.warmCheck : LlamaOperation.warm)
+        ?.end(LlamaOutcome.skipped, reason: LlamaReason.unsupported);
+    return const WarmResult(WarmOutcome.skipped);
+  }
 
   /// Stops a read ahead (none here).
   void cancelWarm() {}
 
   Future<void> _pump(_Run run, String id, Map<String, dynamic> request, StreamController<PartialMessage> c) async {
-    void fail(Object e) {
+    void fail(Object e, {LlamaReason reason = LlamaReason.exception}) {
+      run.observation?.end(LlamaOutcome.failed, reason: reason);
       if (!c.isClosed) c.addError(e);
     }
 
     try {
       final r = await _post('/api/llm/generate', {'v': 1, 'model': id, 'request': request}, signal: run.abort.signal);
+      run.observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
       if (!r.ok) {
-        fail(StateError(llmErrorMessage(await _text(r), 'The server could not start the answer (HTTP ${r.status})')));
+        fail(StateError(llmErrorMessage(await _text(r), 'The server could not start the answer (HTTP ${r.status})')), reason: LlamaReason.transport);
         return;
       }
       final body = r.body;
       if (body == null) {
-        fail(StateError('The server sent no answer'));
+        fail(StateError('The server sent no answer'), reason: LlamaReason.decode);
         return;
       }
       var ended = false;
@@ -88,31 +112,45 @@ class LlamaSession {
         switch (e) {
           case LlmStarted():
             _queue.add(null);
+            run.observation?.event(LlamaPhase.sent);
           case LlmQueued(:final position):
             _queue.add(position);
+            run.observation?.event(LlamaPhase.queued, counters: LlamaCounters(queuePosition: position));
           case LlmPartial(:final message):
             _queue.add(null);
             c.add(message);
+            if (!run.firstPartial) {
+              run.firstPartial = true;
+              run.observation?.event(LlamaPhase.firstPartial);
+            }
           case LlmDone(:final message):
             _queue.add(null);
             c.add(message);
+            run.observation?.end(message.parseError == null ? LlamaOutcome.completedUnknown : LlamaOutcome.failed,
+                reason: message.parseError == null ? LlamaReason.unknown : LlamaReason.decode,
+                counters: LlamaCounters(promptTokens: message.promptTokens, generatedTokens: message.generatedTokens));
             ended = true;
           case LlmError():
             _queue.add(null);
-            fail(e.toException());
+            fail(e.toException(), reason: e.code == 'context_full' ? LlamaReason.contextFull : LlamaReason.unknown);
             ended = true;
         }
         if (ended) break;
       }
-      if (!ended && !run.aborted) fail(StateError('The connection to the model was cut off'));
+      if (!ended && !run.aborted) fail(StateError('The connection to the model was cut off'), reason: LlamaReason.transport);
     } catch (e) {
       // Our own abort (stop or cancel) is not an error.
-      if (!run.aborted) fail(e is StateError ? e : StateError('The connection to the model failed: $e'));
+      if (!run.aborted) {
+        fail(e is StateError ? e : StateError('The connection to the model failed: $e'),
+            reason: e is FormatException ? LlamaReason.decode : LlamaReason.transport);
+      }
     } finally {
       run.finished = true;
       if (identical(_run, run)) _run = null;
       _queue.add(null);
       if (!c.isClosed) await c.close();
+      run.observation?.end(run.aborted ? LlamaOutcome.cancelled : LlamaOutcome.completedUnknown,
+          reason: run.aborted ? LlamaReason.lifecycle : LlamaReason.unknown);
     }
   }
 
@@ -120,22 +158,35 @@ class LlamaSession {
   /// started, this asks it to stop that generation (by its id, so nobody else's) and goes on reading. Before that (still waiting in
   /// the queue, or being prepared) there is no id to stop, so the request is closed and the stream ends with no message.
   void stop() {
+    final observation = beginLlamaObservation(observe, LlamaOperation.stop);
     final run = _run;
-    if (run == null || run.aborted || run.stopping) return;
+    if (run == null || run.aborted || run.stopping) {
+      observation?.end(LlamaOutcome.skipped, reason: LlamaReason.unknown);
+      return;
+    }
+    observation?.event(LlamaPhase.stopRequested);
     switch (run.state.stopAction) {
       case LlmStopAction.abort:
         _abort(run);
+        observation?.end(LlamaOutcome.completedUnknown);
       case LlmStopAction.requestStop:
         run.stopping = true;
-        unawaited(_requestStop(run));
+        unawaited(_requestStop(run, observation));
     }
   }
 
-  Future<void> _requestStop(_Run run) async {
+  Future<void> _requestStop(_Run run, LlamaObservationTicket? observation) async {
     try {
       final r = await _post('/api/llm/stop', {'v': 1, 'id': run.state.id});
-      if (r.ok) return;
-    } catch (_) {}
+      observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
+      if (r.ok) {
+        observation?.end(LlamaOutcome.completedUnknown);
+        return;
+      }
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.transport);
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: LlamaReason.transport);
+    }
     // The server could not be told: close the request, which frees the server's turn all the same.
     _abort(run);
   }
@@ -144,6 +195,7 @@ class LlamaSession {
   void _abort(_Run run) {
     if (run.aborted) return;
     run.aborted = true;
+    run.observation?.event(LlamaPhase.stopRequested);
     run.abort.abort();
   }
 
@@ -153,12 +205,22 @@ class LlamaSession {
   /// Frees the model on the server (it is shared by every browser, so for all of them), then forgets it here. Throws a [StateError]
   /// with the reason when the server could not do it; the model is then still loaded there, and this session keeps it.
   Future<void> unload() async {
+    final observation = beginLlamaObservation(observe, LlamaOperation.unload);
+    var reason = LlamaReason.exception;
+    try {
     stop();
     await unloadOnServer((path, body) async {
       final r = await _post(path, body);
+      observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
+      if (!r.ok) reason = LlamaReason.transport;
       return LlmHttpReply(r.status, await _text(r));
     });
     _modelId = null;
+    observation?.end(LlamaOutcome.succeeded);
+    } catch (_) {
+      observation?.end(LlamaOutcome.failed, reason: reason);
+      rethrow;
+    }
   }
 
   Future<void> dispose() async {
@@ -169,6 +231,9 @@ class LlamaSession {
 }
 
 class _Run {
+  _Run(this.observation);
+  final LlamaObservationTicket? observation;
+  bool firstPartial = false;
   final web.AbortController abort = web.AbortController();
   final LlmRunState state = LlmRunState();
   bool stopping = false;

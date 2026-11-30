@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:cache_search/diagnostics.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 import '../roads/road_sources.dart';
 import '../weather/connector.dart';
@@ -106,11 +108,12 @@ String _cap(String s) => s.isEmpty ? s : '${s[0].toUpperCase()}${s.substring(1)}
 
 /// The master list's controller: the records, each key's state and the actions on it.
 class ApiKeys extends ChangeNotifier {
-  ApiKeys({required this.weather, required this.webSearch, required this.settings}) {
+  ApiKeys({required this.weather, required this.webSearch, required this.settings, this.diagnostics}) {
     weather.addListener(_note);
     webSearch.addListener(_note);
   }
 
+  final DiagnosticRecorderGetter? diagnostics;
   final WeatherState weather;
   final WebSearchSetup webSearch;
   final AppSettings settings;
@@ -293,82 +296,141 @@ class ApiKeys extends ChangeNotifier {
     return id == null ? null : weather.sourceById(id);
   }
 
-  Future<KeyCheck> _check(KeyProvider p, String key) async {
-    if (p.kind == KeyKind.kagi) {
-      try {
-        return await webSearch.check(key);
-      } catch (_) {
-        return const KeyCheck.failed("Couldn't check the key. Try again.");
+  Future<KeyCheck> _check(KeyProvider p, String key, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _apiSpan(recorder, DiagnosticSuboperation.apiKeyCheck);
+    try {
+      if (p.kind == KeyKind.kagi) {
+        try {
+          final result = await webSearch.checkKey(key, diagnostics: () => recorder);
+          _apiCheckResult(span, result);
+          return result;
+        } catch (e) {
+          _apiFailure(span, e);
+          return const KeyCheck.failed("Couldn't check the key. Try again.");
+        }
       }
+      final c = _connectorFor(p);
+      if (c == null) { _apiEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const KeyCheck.failed("Couldn't check the key. Try again."); }
+      final result = await weather.checkKey(c, key, diagnostics: () => recorder);
+      _apiCheckResult(span, result);
+      return result;
+    } catch (e) {
+      _apiFailure(span, e);
+      rethrow;
     }
-    final c = _connectorFor(p);
-    if (c == null) return const KeyCheck.failed("Couldn't check the key. Try again.");
-    return weather.checkKey(c, key);
   }
 
   /// Saves [raw]: checked with the provider first (a key that fails is not saved), or kept as it is when [check] is false (offline, or a
   /// provider at its limit). Saving turns nothing on.
   Future<KeyCheck> save(KeyProvider p, String raw, {bool check = true}) async {
-    final key = raw.trim();
-    if (key.isEmpty) return const KeyCheck.failed('Paste your key first.');
-    if (check) {
-      final r = await _check(p, key);
-      if (!r.ok) {
-        if (p.kind == KeyKind.kagi) await webSearch.apply();
-        return r;
-      }
-      _tested[p.id] = (DateTime.now(), true);
-    } else {
-      _tested.remove(p.id);
-    }
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _apiSpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
     try {
-      if (p.kind == KeyKind.kagi) {
-        await webSearch.keepKey(key);
+      final key = raw.trim();
+      if (key.isEmpty) { _apiEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const KeyCheck.failed('Paste your key first.'); }
+      if (check) {
+        final r = await _check(p, key, diagnostics: () => recorder);
+        if (!r.ok) {
+          _apiEnd(span, DiagnosticOutcome.failed, DiagnosticReason.unknown);
+          if (p.kind == KeyKind.kagi) await webSearch.apply(diagnostics: () => recorder);
+          return r;
+        }
+        _tested[p.id] = (DateTime.now(), true);
       } else {
-        await weather.keepKey(p.id, key);
+        _tested.remove(p.id);
       }
-    } catch (_) {
-      return const KeyCheck.failed("The key was accepted but couldn't be saved on this device.");
+      try {
+        if (p.kind == KeyKind.kagi) {
+          await webSearch.keepKey(key, diagnostics: () => recorder);
+        } else {
+          await weather.keepKey(p.id, key, diagnostics: () => recorder);
+        }
+      } catch (e) {
+        _apiFailure(span, e);
+        return const KeyCheck.failed("The key was accepted but couldn't be saved on this device.");
+      }
+      notifyListeners();
+      _apiEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      return const KeyCheck.ok();
+    } catch (e) {
+      _apiFailure(span, e);
+      rethrow;
     }
-    notifyListeners();
-    return const KeyCheck.ok();
   }
 
   /// Reads which keys are saved again (a browser: the server's keystore changed without this tab saving anything), and tells the lists.
   Future<void> rescan() async {
-    await webSearch.rescanKey();
-    await weather.rescanKeys();
-    _note();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _apiSpan(recorder, DiagnosticSuboperation.apiKeyRescan);
+    try {
+      await webSearch.rescanKey(diagnostics: () => recorder);
+      await weather.rescanKeys(diagnostics: () => recorder);
+      _note();
+      _apiEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _apiFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Test key: one request with the saved key. The result is kept for the row's Status.
   Future<KeyCheck> test(KeyProvider p) async {
-    final key = await _read(p);
-    if (key == null || key.isEmpty) return const KeyCheck.failed('No key is saved.');
-    // A key kept on a Cache server is not readable here: the server checks it (a browser has the reference only).
-    final r = key.startsWith('keystore://') ? const KeyCheck.ok() : await _check(p, key);
-    _tested[p.id] = (DateTime.now(), r.ok);
-    notifyListeners();
-    return r;
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _apiSpan(recorder, DiagnosticSuboperation.apiKeyTest);
+    try {
+      final key = await _read(p, diagnostics: () => recorder);
+      if (key == null || key.isEmpty) { _apiEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const KeyCheck.failed('No key is saved.'); }
+      // A key kept on a Cache server is not readable here: the server checks it (a browser has the reference only).
+      final reference = key.startsWith('keystore://');
+      final r = reference ? const KeyCheck.ok() : await _check(p, key, diagnostics: () => recorder);
+      if (reference) span?.event(DiagnosticPhase.ignored, reason: DiagnosticReason.unknown);
+      _tested[p.id] = (DateTime.now(), r.ok);
+      notifyListeners();
+      _apiCheckResult(span, r);
+      return r;
+    } catch (e) {
+      _apiFailure(span, e);
+      rethrow;
+    }
   }
 
-  Future<String?> _read(KeyProvider p) async {
+  Future<String?> _read(KeyProvider p, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _apiSpan(recorder, DiagnosticSuboperation.apiKeyRead);
     try {
-      return await weather.secrets.read(p.storageName);
-    } catch (_) {
-      return null;
+      try {
+        final value = await weather.secrets.read(p.storageName);
+        _apiEnd(span, value == null ? DiagnosticOutcome.skipped : DiagnosticOutcome.completedUnknown,
+            value == null ? DiagnosticReason.unavailable : DiagnosticReason.unknown);
+        return value;
+      } catch (e) {
+        _apiFailure(span, e);
+        return null;
+      }
+    } catch (e) {
+      _apiFailure(span, e);
+      rethrow;
     }
   }
 
   /// Removes the key on this device. It turns nothing off: the features keep their switches and quietly use what is on the device.
   Future<void> remove(KeyProvider p) async {
-    if (p.kind == KeyKind.kagi) {
-      await webSearch.removeKey();
-    } else {
-      await weather.removeKey(p.id);
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _apiSpan(recorder, DiagnosticSuboperation.apiKeyRemove, write: true);
+    try {
+      if (p.kind == KeyKind.kagi) {
+        await webSearch.removeKey(diagnostics: () => recorder);
+      } else {
+        await weather.removeKey(p.id, diagnostics: () => recorder);
+      }
+      _tested.remove(p.id);
+      notifyListeners();
+      _apiEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _apiFailure(span, e);
+      rethrow;
     }
-    _tested.remove(p.id);
-    notifyListeners();
   }
 }
 
@@ -389,3 +451,16 @@ List<KeyProvider> syncableProviders(ApiKeys k) => [for (final p in k.saved) if (
 
 /// The data file's site of a road key, or null.
 RoadSite? siteOf(ApiKeys k, KeyProvider p) => p.kind == KeyKind.road ? k.weather.roads?.file.sites.where((s) => s.keyAlias == p.id).firstOrNull : null;
+
+DiagnosticSpan? _apiSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation, {bool write = false}) =>
+    diagnosticBegin(() => recorder, write ? DiagnosticOperation.settingsWrite : DiagnosticOperation.settingsRead, suboperation: operation);
+void _apiEnd(DiagnosticSpan? span, DiagnosticOutcome outcome, [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+void _apiCheckResult(DiagnosticSpan? span, KeyCheck result) => _apiEnd(span,
+    result.ok ? DiagnosticOutcome.completedUnknown : DiagnosticOutcome.failed, DiagnosticReason.unknown);
+void _apiFailure(DiagnosticSpan? span, Object error) => _apiEnd(span,
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled
+        : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+    error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+        : error is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception);

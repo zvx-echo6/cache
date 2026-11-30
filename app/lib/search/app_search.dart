@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
+import 'package:cache_search/diagnostics.dart';
 
 /// One thing Home's search found: shown with its module's icon, its name, and the module's name on the second line.
 class AppSearchResult {
@@ -33,10 +34,17 @@ abstract class AppSearchProvider {
   Future<List<AppSearchResult>> search(String query, {int limit = 8});
 }
 
+/// Optional finite diagnostic identity; third-party/test providers need not implement it.
+abstract interface class DiagnosticSearchProvider {
+  DiagnosticSuboperation get diagnosticSuboperation;
+}
+
 /// Home's search across every module: each provider is asked at once (in list order), and the results come back as one list, best
 /// match first. A provider that fails, or runs past [timeout], adds nothing.
 class AppSearch {
-  AppSearch(this.providers, {this.timeout = const Duration(seconds: 4)});
+  AppSearch(this.providers, {this.timeout = const Duration(seconds: 4), this.diagnostics});
+
+  final DiagnosticRecorderGetter? diagnostics;
 
   final List<AppSearchProvider> providers;
   final Duration timeout;
@@ -57,13 +65,50 @@ class AppSearch {
 
     await Future.wait([
       for (final p in providers)
-        p.search(q).timeout(timeout, onTimeout: () => const <AppSearchResult>[]).catchError((Object _) => const <AppSearchResult>[]).then((l) {
+        _searchProvider(p, q).then((l) {
           if (l.isEmpty) return;
           found.addAll(l);
           onPartial?.call(best());
         }),
     ]);
     return best();
+  }
+
+  DiagnosticSuboperation _providerOperation(AppSearchProvider provider) {
+    try {
+      return provider is DiagnosticSearchProvider
+          ? (provider as DiagnosticSearchProvider).diagnosticSuboperation
+          : DiagnosticSuboperation.unknown;
+    } catch (_) {
+      return DiagnosticSuboperation.unknown;
+    }
+  }
+
+  Future<List<AppSearchResult>> _searchProvider(AppSearchProvider provider, String query) {
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.search,
+        suboperation: _providerOperation(provider));
+    var ended = false;
+    // Keep synchronous provider throws synchronous; only the existing future
+    // errors/timeouts are converted to empty results.
+    try {
+      return runWithDiagnosticContext(span, () => provider.search(query))
+          .timeout(timeout, onTimeout: () {
+            ended = true;
+            span?.end(DiagnosticOutcome.timedOut, reason: DiagnosticReason.timeout);
+            return const <AppSearchResult>[];
+          }).catchError((Object error) {
+            ended = true;
+            span?.end(error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+                reason: error is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception);
+            return const <AppSearchResult>[];
+          }).then((results) {
+            if (!ended) span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: results.length});
+            return results;
+          });
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
+    }
   }
 }
 

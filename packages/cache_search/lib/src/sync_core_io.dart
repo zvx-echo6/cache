@@ -7,9 +7,11 @@ import 'dart:isolate';
 import 'package:ffi/ffi.dart';
 
 import 'errors.dart';
+import 'sync_core_lifetime.dart';
 
 typedef _OpenC = Pointer<Void> Function(Pointer<Utf8>);
-typedef _CallC = Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>);
+typedef _CallC =
+    Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>);
 typedef _CloseC = Void Function(Pointer<Void>);
 typedef _Close = void Function(Pointer<Void>);
 typedef _FreeC = Void Function(Pointer<Utf8>);
@@ -21,7 +23,9 @@ typedef _ErrC = Pointer<Utf8> Function(Pointer<Void>);
 /// The core library: [path] when given (the Cache Server helper, which is told the library's full path), else the platform's name.
 DynamicLibrary _openLib([String? path]) {
   if (path != null) return DynamicLibrary.open(path);
-  if (Platform.isAndroid || Platform.isLinux) return DynamicLibrary.open('libcache_search.so');
+  if (Platform.isAndroid || Platform.isLinux) {
+    return DynamicLibrary.open('libcache_search.so');
+  }
   if (Platform.isWindows) return DynamicLibrary.open('cache_search.dll');
   if (Platform.isIOS || Platform.isMacOS) return DynamicLibrary.process();
   throw UnsupportedError('Unsupported platform: ${Platform.operatingSystem}');
@@ -41,7 +45,7 @@ class SyncCore {
 
   final int _address;
   final String? _path;
-  bool _closed = false;
+  final _lifetime = SyncCoreLifetime();
 
   /// The lines the engine has said about its start (one per step, with the time since it began) since the last call, oldest first;
   /// they are cleared. The engine never calls into Dart (a callback aborted the process in a background isolate): the app asks, after
@@ -54,7 +58,12 @@ class SyncCore {
       final text = _take(lib, take());
       if (text == null) return const [];
       final j = jsonDecode(text);
-      return j is List ? [for (final l in j) if (l is String) l] : const [];
+      return j is List
+          ? [
+              for (final l in j)
+                if (l is String) l,
+            ]
+          : const [];
     } catch (_) {
       return const [];
     }
@@ -62,14 +71,20 @@ class SyncCore {
 
   /// Starts the engine with [config] (`dir`, `name`, and the optional discovery and relay settings). [libraryPath] is the full path of
   /// the core library, for a host that was given it (the Cache Server helper); the apps leave it out and the platform's name is used.
-  static Future<SyncCore> open(Map<String, Object?> config, {String? libraryPath}) async {
+  static Future<SyncCore> open(
+    Map<String, Object?> config, {
+    String? libraryPath,
+  }) async {
     final cfg = jsonEncode(config);
     final address = await Isolate.run(() {
       final lib = _openLib(libraryPath);
       final open = lib.lookupFunction<_OpenC, _OpenC>('cs_sync_open');
       final p = using((a) => open(cfg.toNativeUtf8(allocator: a)));
       if (p == nullptr) {
-        final err = _take(lib, lib.lookupFunction<_ErrC, _ErrC>('cs_last_error')(nullptr));
+        final err = _take(
+          lib,
+          lib.lookupFunction<_ErrC, _ErrC>('cs_last_error')(nullptr),
+        );
         throw CacheSearchException.fromJson(err);
       }
       return p.address;
@@ -78,31 +93,67 @@ class SyncCore {
   }
 
   /// One method with [args]; the answer, or a [CacheSearchException] with the engine's reason.
-  Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
-    if (_closed) throw CacheSearchException('sync', 'Sharing is stopped');
-    final address = _address;
-    final path = _path;
-    final a = jsonEncode(args);
-    final out = await Isolate.run(() {
-      final lib = _openLib(path);
-      final call = lib.lookupFunction<_CallC, _CallC>('cs_sync_call');
-      return using((al) => _take(lib, call(Pointer<Void>.fromAddress(address), method.toNativeUtf8(allocator: al), a.toNativeUtf8(allocator: al))));
-    });
-    final j = out == null ? null : jsonDecode(out);
-    if (j is! Map<String, dynamic>) throw CacheSearchException('sync', 'No answer from the sync engine');
-    // `kind` (when the engine gives one) is the stable name of a failure the app tells apart; the text is only for people.
-    if (j['error'] is String) throw CacheSearchException(j['kind'] is String ? j['kind'] as String : 'sync', j['error'] as String);
-    return j;
+  Future<Map<String, dynamic>> call(
+    String method, [
+    Map<String, Object?> args = const {},
+  ]) async {
+    if (!_lifetime.tryAcquire()) {
+      throw CacheSearchException('sync', 'Sharing is stopped');
+    }
+    try {
+      final address = _address;
+      final path = _path;
+      final a = jsonEncode(args);
+      final out = await _callNative(address, path, method, a);
+      final j = out == null ? null : jsonDecode(out);
+      if (j is! Map<String, dynamic>) {
+        throw CacheSearchException('sync', 'No answer from the sync engine');
+      }
+      // `kind` (when the engine gives one) is the stable name of a failure the app tells apart; the text is only for people.
+      if (j['error'] is String) {
+        throw CacheSearchException(
+          j['kind'] is String ? j['kind'] as String : 'sync',
+          j['error'] as String,
+        );
+      }
+      return j;
+    } finally {
+      _lifetime.release();
+    }
   }
 
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
+  Future<void> close() {
+    // Capture only primitives for the worker. The lifetime object/this must not
+    // enter Isolate.run's closure context.
     final address = _address;
     final path = _path;
-    await Isolate.run(() {
-      final lib = _openLib(path);
-      lib.lookupFunction<_CloseC, _Close>('cs_sync_close')(Pointer<Void>.fromAddress(address));
-    });
+    return _lifetime.close(() => _closeNative(address, path));
   }
 }
+
+Future<void> _closeNative(int address, String? path) => Isolate.run(() {
+  final lib = _openLib(path);
+  lib.lookupFunction<_CloseC, _Close>('cs_sync_close')(
+    Pointer<Void>.fromAddress(address),
+  );
+});
+
+Future<String?> _callNative(
+  int address,
+  String? path,
+  String method,
+  String a,
+) => Isolate.run(() {
+  final lib = _openLib(path);
+  final call = lib.lookupFunction<_CallC, _CallC>('cs_sync_call');
+  return using(
+    (al) => _take(
+      lib,
+      call(
+        Pointer<Void>.fromAddress(address),
+        method.toNativeUtf8(allocator: al),
+        a.toNativeUtf8(allocator: al),
+      ),
+    ),
+  );
+});

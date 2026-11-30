@@ -11,6 +11,9 @@ name = "cache-sync"
 path = "src/bin/cache_sync.rs"
 
 [dependencies]
+arc-swap = { version = "=1.9.3", optional = true, default-features = false }
+tracing = { version = "=0.1.44", optional = true, default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "=0.3.23", optional = true, default-features = false, features = ["registry"] }
 cache_store = { path = "../cache_store" }
 # Pinned to releases at least two weeks old; iroh-blobs 0.103 is the release built on iroh 1.x.
 iroh = "=1.3.0"
@@ -40,6 +43,7 @@ cache_rns = { path = "../cache_rns", features = ["bluetooth"] }
 cache_rns = { path = "../cache_rns", features = ["bluetooth"] }
 
 [features]
+diagnostics = ["dep:arc-swap", "dep:tracing", "dep:tracing-subscriber", "cache_rns/diagnostics"]
 # Enables the mobile bridge on a software-only host for carrier/lifecycle verification. Android includes it natively.
 bluetooth = ["cache_rns/bluetooth"]
 # Lets the tests cut a write off half way, as if the app were stopped, hold a rescan part way, make one round panic, make one

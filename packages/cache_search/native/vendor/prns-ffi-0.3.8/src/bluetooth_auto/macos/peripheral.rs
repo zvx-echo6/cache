@@ -189,7 +189,16 @@ impl PeripheralPeerSession {
     }
 }
 
+#[cfg(feature="cache-diagnostics")]
+static DIAGNOSTIC_OBJECTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="cache-diagnostics")]
+fn diagnostic_object()->u64 {
+    DIAGNOSTIC_OBJECTS.try_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<((1u64<<53)-1)).then_some(n+1)).ok().map(|n|n+1).unwrap_or(0)
+}
+
 pub(super) struct PeripheralDelegateIvars {
+    #[cfg(feature="cache-diagnostics")]
+    diagnostic_object:u64,
     manager_signals: ManagerSignalSender,
     inbound: tokio_mpsc::Sender<GattLink>,
     characteristic: RefCell<Retained<CBMutableCharacteristic>>,
@@ -483,6 +492,10 @@ define_class!(
             peripheral: &CBPeripheralManager,
             requests: &NSArray<CBATTRequest>,
         ) {
+            #[cfg(feature="cache-diagnostics")]
+            let diagnostic=tracing::info_span!(target:"cache::diagnostics","apple_incoming_write",operationCode=5u64,objectKindCode=7u64,objectGeneration=self.ivars().diagnostic_object);
+            #[cfg(feature="cache-diagnostics")]
+            let _diagnostic_enter=diagnostic.enter();
             let first = requests.iter().next();
             respond_to_write_batch(
                 first.as_deref(),
@@ -504,7 +517,11 @@ define_class!(
                 },
                 |first, outcome| {
                     let result = match outcome {
-                        Ok(()) => CBATTError::Success,
+                        Ok(()) => {
+                            #[cfg(feature="cache-diagnostics")]
+                            tracing::info!(target:"cache::diagnostics",objectKindCode=7u64,objectGeneration=self.ivars().diagnostic_object,operationCode=6u64,phaseCode=3u64,outcomeCode=1u64,reasonCode=0u64,inbound=true);
+                            CBATTError::Success
+                        },
                         Err(WriteError::InsufficientResources) => CBATTError::InsufficientResources,
                         Err(WriteError::InvalidOffset) => CBATTError::InvalidOffset,
                         Err(WriteError::InvalidValueLength) => {
@@ -556,6 +573,8 @@ define_class!(
             self.reap_closed_state_on_queue();
             // SAFETY: the supplied characteristic is live and its UUID is immutable.
             let uuid = unsafe { characteristic.UUID() };
+            #[cfg(feature="cache-diagnostics")]
+            tracing::info!(target:"cache::diagnostics",objectKindCode=7u64,objectGeneration=self.ivars().diagnostic_object,operationCode=7u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=53u64,inbound=true);
             let unsubscribed_protocol = if cbuuid_eq(&uuid, &control_uuid()) {
                 Some(PeerProtocol::Native)
             } else if cbuuid_eq(&uuid, &columba_tx_uuid()) {
@@ -662,6 +681,8 @@ impl PeripheralDelegate {
             )
         };
         let this = Self::alloc().set_ivars(PeripheralDelegateIvars {
+            #[cfg(feature="cache-diagnostics")]
+            diagnostic_object:diagnostic_object(),
             manager_signals,
             inbound,
             characteristic: RefCell::new(characteristic),

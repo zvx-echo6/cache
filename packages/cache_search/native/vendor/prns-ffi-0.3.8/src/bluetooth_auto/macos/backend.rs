@@ -649,6 +649,7 @@ impl MacosBleBackend {
         })
     }
 
+    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_backend_prepare", skip_all, fields(operationCode=1u64)))]
     pub async fn new(identity: BleIdentity) -> Result<Self, MacosBleError> {
         Self::prepare(identity).await?.ready().await
     }

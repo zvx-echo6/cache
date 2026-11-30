@@ -7,6 +7,7 @@ publish = false
 description = "Reticulum for Cache (1.2 spike): a device's Reticulum node on Prns, with its identity derived from and vouched for by its iroh key"
 
 [features]
+diagnostics = ["dep:tracing", "prns-interfaces-tokio?/cache-diagnostics", "prns-ffi?/cache-diagnostics"]
 default = []
 # RNode stays opt-in while its software/hardware proofs are outstanding; Prns's rnode feature pulls in bluer/dbus.
 rnode = ["personal-rns/rnode"]
@@ -16,6 +17,7 @@ bluetooth = ["dep:prns-ffi", "dep:prns-interfaces-tokio"]
 test-hooks = []
 
 [dependencies]
+tracing = { version = "=0.1.44", optional = true, default-features = false, features = ["std", "attributes"] }
 # Prns, pinned to a git tag: crates.io still serves 0.3.7, which hangs on two request paths fixed in 0.3.8 (Prns #286, #287).
 # MIT OR Apache-2.0. Its provenance (how closely it follows the Python reference) is the owner's decision before anything ships.
 personal-rns = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", features = ["tokio-host", "tcp", "config", "serial", "udp", "pipe", "i2p", "wifi-auto"] }

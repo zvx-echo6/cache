@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:cache_llama/cache_llama.dart';
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:http/http.dart' as http;
@@ -81,6 +82,7 @@ class SearchEmbedder {
     CacheEmbedder Function(String path)? make,
     bool? remote,
     this.serverReady,
+    this.diagnostics,
   }) : remote = remote ?? plat.isWeb,
        _make = make ?? ((p) => CacheEmbedder(modelPath: p, threads: benchEmbedThreads > 0 ? benchEmbedThreads : 4)..onTiming = logInfo);
 
@@ -92,29 +94,50 @@ class SearchEmbedder {
 
   /// Web: whether the server's search model is ready (null: ask the server and see).
   final bool Function()? serverReady;
+  final DiagnosticRecorderGetter? diagnostics;
   final CacheEmbedder Function(String path) _make;
   CacheEmbedder? _embedder;
 
   /// The model id and vector of [text], or null when the model file is not there.
-  Future<(String, List<double>)?> embed(String text) async {
-    var e = _embedder;
-    if (remote) {
-      if (serverReady != null && !serverReady!()) return null;
-      e ??= _embedder = _make(fileName);
-      try {
-        return (e.modelId, await e.embed(text));
-      } on EmbedRemoteException catch (err) {
-        // The model is not on the server (its download has started): keywords, as a phone without the model.
-        if (err.modelMissing) return null;
-        rethrow;
+  Future<(String, List<double>)?> embed(String text, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelGenerate,
+        suboperation: DiagnosticSuboperation.searchEmbed);
+    try {
+      var e = _embedder;
+      if (remote) {
+        if (serverReady != null && !serverReady!()) {
+          span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+          return null;
+        }
+        e ??= _embedder = _make(fileName);
+        try {
+          final result = (e.modelId, await e.embed(text));
+          span?.end(DiagnosticOutcome.succeeded);
+          return result;
+        } on EmbedRemoteException catch (err) {
+          // The model is not on the server (its download has started): keywords, as a phone without the model.
+          span?.end(DiagnosticOutcome.failed,
+              reason: err.modelMissing ? DiagnosticReason.unavailable : DiagnosticReason.unknown);
+          if (err.modelMissing) return null;
+          rethrow;
+        }
       }
+      if (e == null) {
+        final file = File('${(await modelsDir()).path}${Platform.pathSeparator}$fileName');
+        if (!file.existsSync()) {
+          span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+          return null;
+        }
+        e = _embedder = _make(file.path);
+      }
+      final result = (e.modelId, await e.embed(text));
+      span?.end(DiagnosticOutcome.succeeded);
+      return result;
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    if (e == null) {
-      final file = File('${(await modelsDir()).path}${Platform.pathSeparator}$fileName');
-      if (!file.existsSync()) return null;
-      e = _embedder = _make(file.path);
-    }
-    return (e.modelId, await e.embed(text));
   }
 
   /// True while the model is held warm ([warm] ran and [release] has not).
@@ -123,28 +146,57 @@ class SearchEmbedder {
 
   /// Loads the model now and holds it (no idle release) until [release]. False when there is no model file here (nothing was
   /// loaded) or the browser holds the model on the server. A load that fails throws.
-  Future<bool> warm() async {
-    if (remote) return false;
-    var e = _embedder;
-    if (e == null) {
-      final file = File('${(await modelsDir()).path}${Platform.pathSeparator}$fileName');
-      if (!file.existsSync()) return false;
-      e = _embedder ??= _make(file.path);
+  Future<bool> warm({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelLoad,
+        suboperation: DiagnosticSuboperation.searchEmbedWarm);
+    try {
+      if (remote) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+        return false;
+      }
+      var e = _embedder;
+      if (e == null) {
+        final file = File('${(await modelsDir()).path}${Platform.pathSeparator}$fileName');
+        if (!file.existsSync()) {
+          span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+          return false;
+        }
+        e = _embedder ??= _make(file.path);
+      }
+      e.keepLoaded = true;
+      _warm = true;
+      await e.warm();
+      span?.end(DiagnosticOutcome.succeeded);
+      return true;
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    e.keepLoaded = true;
-    _warm = true;
-    await e.warm();
-    return true;
   }
 
   /// Lets the model go from memory and goes back to loading on use and idling out. True when there was a model to let go.
-  bool release() {
-    final e = _embedder;
-    _warm = false;
-    if (e == null) return false;
-    e.keepLoaded = false;
-    e.free();
-    return true;
+  bool release({DiagnosticRecorderGetter? diagnostics}) {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelUnload,
+        suboperation: DiagnosticSuboperation.searchEmbedRelease);
+    try {
+      final e = _embedder;
+      _warm = false;
+      if (e == null) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+        return false;
+      }
+      e.keepLoaded = false;
+      e.free();
+      // free() requests unloading; it does not report a native unload acknowledgement.
+      span?.event(DiagnosticPhase.admitted);
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      return true;
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   /// The map search's query vector.
@@ -173,6 +225,7 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
     this.pollInterval = const Duration(seconds: 2),
     Future<MemoryReading?> Function()? readMemoryNow,
     Map<String, int> Function()? readCounters,
+    this.diagnostics,
   }) : _readMemory = readMemoryNow ?? readMemory,
        _readCounters = readCounters ?? _processCounters,
        _modelsDir = modelsDir,
@@ -185,6 +238,7 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
       make: make,
       remote: this.remote,
       serverReady: () => _server?.ready ?? false,
+      diagnostics: diagnostics,
     );
     app.addListener(notifyListeners);
     downloads?.addListener(notifyListeners);
@@ -193,6 +247,7 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
   /// The app's search model (set up at start); null in tests that don't need it.
   static SearchModel? shared;
 
+  final DiagnosticRecorderGetter? diagnostics;
   final AppState app;
   final ModelDownloads? downloads;
   final SearchModelSpec spec;
@@ -218,12 +273,18 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
   ServerEmbedderStatus? get serverStatus => _server;
 
   /// Web: asks the server whether it has the search model. An answer that cannot be had leaves the last one.
-  Future<void> refreshServer() async {
+  Future<void> refreshServer({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelLoad,
+        suboperation: DiagnosticSuboperation.searchModelServerRefresh);
     try {
       final r = await _http('GET', '/api/models/embedder', null);
       final st = r.status == 200 ? ServerEmbedderStatus.parse(r.body) : null;
       if (st != null) _setServer(st);
+      span?.end(st == null ? DiagnosticOutcome.failed : DiagnosticOutcome.succeeded,
+          reason: st == null ? (r.status == 200 ? DiagnosticReason.decode : DiagnosticReason.transport) : DiagnosticReason.none);
     } catch (e) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       logInfo('The server\'s search model could not be read', detail: '$e');
     }
   }
@@ -266,20 +327,33 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
 
   /// Web: has the server download its search model, and follows the download until it ends.
   Future<void> _ensureOnServer() async {
-    if (state == SearchModelState.ready) return;
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelLoad,
+        suboperation: DiagnosticSuboperation.searchModelServerEnsure);
+    if (state == SearchModelState.ready) {
+      span?.end(DiagnosticOutcome.skipped);
+      return;
+    }
     try {
       final r = await _http('POST', '/api/models/embedder/download', '{}');
       final st = r.status == 200 ? ServerEmbedderStatus.parse(r.body) : null;
       if (st == null) {
+        span?.end(DiagnosticOutcome.failed, reason: r.status == 200 ? DiagnosticReason.decode : DiagnosticReason.transport);
         _setServer(ServerEmbedderStatus(ServerEmbedderState.error, error: 'The server could not start the download (HTTP ${r.status})'));
         return;
       }
       _setServer(st);
+      span?.event(DiagnosticPhase.admitted);
       while (!_disposed && _server?.state == ServerEmbedderState.downloading) {
         await Future<void>.delayed(pollInterval);
-        if (!_disposed) await refreshServer();
+        if (!_disposed) await refreshServer(diagnostics: () => recorder);
       }
+      // Remote status is not local hash verification or publication.
+      span?.end(_disposed ? DiagnosticOutcome.staleResult
+          : _server?.state == ServerEmbedderState.error ? DiagnosticOutcome.failed : DiagnosticOutcome.completedUnknown,
+          reason: _disposed ? DiagnosticReason.lifecycle : DiagnosticReason.unknown);
     } catch (e) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       _setServer(ServerEmbedderStatus(ServerEmbedderState.error, error: 'The server could not be reached: $e'));
     }
   }
@@ -305,39 +379,66 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
   /// [warmMargin]); a search then finds it loaded. Never throws; call it without awaiting. Does nothing in a browser, where the
   /// server holds the model, when the model is not here, when memory is short or unknown, or when it is loaded or loading.
   Future<void> warmLoad() {
-    if (remote || _disposed) return Future.value();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelLoad,
+        suboperation: DiagnosticSuboperation.searchModelWarmLoad);
+    if (remote || _disposed) {
+      span?.end(DiagnosticOutcome.skipped, reason: remote ? DiagnosticReason.unsupported : DiagnosticReason.lifecycle);
+      return Future.value();
+    }
+    span?.event(DiagnosticPhase.queued);
     // One load at a time: a call that comes while one runs (a resume right after a release) goes after it.
-    final run = (_warmRun ?? Future<void>.value()).then((_) => _warmLoad());
+    final run = (_warmRun ?? Future<void>.value()).then((_) => _warmLoad(recorder, span));
     _warmRun = run;
     return run.whenComplete(() {
       if (identical(_warmRun, run)) _warmRun = null;
     });
   }
 
-  Future<void> _warmLoad() async {
+  Future<void> _warmLoad(DiagnosticRecorder? recorder, DiagnosticSpan? span) async {
     _warmWanted = true;
     try {
       final entry = app.searchModel;
-      if (entry == null || embedder.isWarm || !_foreground) return;
+      if (entry == null) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+        return;
+      }
+      if (embedder.isWarm) {
+        span?.end(DiagnosticOutcome.skipped);
+        return;
+      }
+      if (!_foreground) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.lifecycle);
+        return;
+      }
       final need = entry.size + warmMargin;
       final reading = await _readMemory();
-      if (!_warmWanted || _disposed) return;
+      if (!_warmWanted || _disposed) {
+        span?.end(DiagnosticOutcome.staleResult, reason: DiagnosticReason.lifecycle);
+        return;
+      }
       if (reading == null || reading.avail < need) {
+        span?.end(DiagnosticOutcome.held, reason: reading == null ? DiagnosticReason.unavailable : DiagnosticReason.capacity);
         logInfo('Search model: warm load skipped (${reading == null ? 'memory unknown' : 'available ${mbOf(reading.avail)} MB'}, needs ${mbOf(need)} MB)');
         return;
       }
       logInfo('Search model: warm load started');
       final before = _readCounters();
       final sw = Stopwatch()..start();
-      final loaded = await embedder.warm();
-      if (!loaded) return;
+      final loaded = await embedder.warm(diagnostics: () => recorder);
+      if (!loaded) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+        return;
+      }
       final after = _readCounters();
       logInfo('Search model: loaded in ${sw.elapsedMilliseconds} ms (${_countersText(before, after)})');
       // Let go while it loaded (Cache went to the back, or memory ran short): the release came first and wins.
-      if (!_warmWanted) embedder.release();
+      if (!_warmWanted) embedder.release(diagnostics: () => recorder);
+      span?.end(DiagnosticOutcome.succeeded);
     } catch (e) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       logError('Search model: warm load', error: e);
-      embedder.release();
+      embedder.release(diagnostics: () => recorder);
     }
   }
 
@@ -393,16 +494,33 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
 
   @override
   Future<QueryVector?> vectorFor(String model, String text) async {
-    final SearchEmbedder e;
-    if (remote && model != spec.fileName) return null;
-    if (model == spec.fileName) {
-      e = embedder;
-    } else {
-      if (!_plainName(model)) return null;
-      e = _others.putIfAbsent(model, () => SearchEmbedder(modelsDir: _modelsDir, fileName: model, make: _make));
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.modelGenerate,
+        suboperation: DiagnosticSuboperation.searchModelVector);
+    try {
+      final SearchEmbedder e;
+      if (remote && model != spec.fileName) {
+        span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+        return null;
+      }
+      if (model == spec.fileName) {
+        e = embedder;
+      } else {
+        if (!_plainName(model)) {
+          span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+          return null;
+        }
+        e = _others.putIfAbsent(model, () => SearchEmbedder(modelsDir: _modelsDir,
+            fileName: model, make: _make, diagnostics: diagnostics));
+      }
+      final v = await e.embed(text, diagnostics: () => recorder);
+      span?.end(v == null ? DiagnosticOutcome.completedUnknown : DiagnosticOutcome.succeeded,
+          reason: v == null ? DiagnosticReason.unknown : DiagnosticReason.none);
+      return v == null ? null : QueryVector(v.$1, v.$2);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    final v = await e.embed(text);
-    return v == null ? null : QueryVector(v.$1, v.$2);
   }
 
   @override

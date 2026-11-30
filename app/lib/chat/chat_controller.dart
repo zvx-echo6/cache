@@ -1,3 +1,4 @@
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -93,6 +94,7 @@ const String kCoreDidNotStart = "Cache's search couldn't start, so this wasn't a
 /// first question.
 class ChatController extends ChangeNotifier {
   ChatController({
+    this.diagnostics,
     required this.tools,
     this.newNumbering,
     this.newHost,
@@ -123,6 +125,7 @@ class ChatController extends ChangeNotifier {
 
   /// The search core's tools for a new chat (cs_tool_schemas, cs_tool); null (or returning null): [tools] are used.
   /// It gets the chat's numbering, whose conversation the core's tools number their sources in.
+  final DiagnosticRecorderGetter? diagnostics;
   final ToolHost? Function(ResultNumbering? numbering)? newHost;
 
   /// Whether the phone's location is known right now, for the system prompt.
@@ -349,7 +352,7 @@ class ChatController extends ChangeNotifier {
       numbering = newNumbering?.call();
     }
     final loop = ToolLoop(
-      backend: backend,
+      diagnostics: diagnostics,      backend: backend,
       tools: tools,
       numbering: numbering,
       host: newHost?.call(numbering),

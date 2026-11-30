@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:cache_llama/cache_llama.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import '../actions/confirm.dart';
 
@@ -122,6 +123,7 @@ class ToolLoop {
     this.enableThinking = kEnableThinking,
     this.numbering,
     this.host,
+    this.diagnostics,
     List<Map<String, dynamic>> history = const [],
     Iterable<NumberedResult> knownResults = const [],
   })
@@ -144,6 +146,7 @@ class ToolLoop {
   static final _callNumber = RegExp(r'^call_(\d+)$');
 
   final ModelBackend backend;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// Builds the system prompt for each turn (local time and location change); null: [kSystemPrompt].
   final String Function()? systemPrompt;
@@ -422,16 +425,20 @@ class ToolLoop {
 
   /// Runs one tool call and returns the tool message content: `[n] title — snippet`, one per line.
   Future<String> _runCall(ToolCall call) async {
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.toolCall, suboperation: diagnosticToolSuboperation(call.name));
     final clock = Stopwatch()..start();
     logInfo('Ask tool ${call.name} starts');
     try {
-      return await _runCallInner(call);
+      return await runWithDiagnosticContext(span, () => _runCallInner(call, span));
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     } finally {
       logInfo('Ask tool ${call.name} finished in ${clock.elapsedMilliseconds} ms');
     }
   }
 
-  Future<String> _runCallInner(ToolCall call) async {
+  Future<String> _runCallInner(ToolCall call, DiagnosticSpan? span) async {
     _callResults = const [];
     _callRoutes = const [];
     final host = this.host;
@@ -446,21 +453,35 @@ class ToolLoop {
         _callResults = [for (final id in r.ids) _results[id.n]!.result];
         _callRoutes = r.navigationActions;
         if (r.navigationActions.isNotEmpty) onNavigationActions?.call(r.navigationActions);
+        // The host result is opaque text, not a typed tool outcome.
+        span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
         return r.content;
       } catch (e) {
+        span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
         return 'Error: the tool failed ($e).';
       }
     }
     final tool = _tools[call.name];
-    if (tool == null) return 'Error: there is no tool called ${call.name}.';
+    if (tool == null) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.unavailable);
+      return 'Error: there is no tool called ${call.name}.';
+    }
     try {
-      if (tool is TextTool) return await tool.runText(call.argumentsMap, (n) => _results[n]);
+      if (tool is TextTool) {
+        final text = await tool.runText(call.argumentsMap, (n) => _results[n]);
+        span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+        return text;
+      }
       final found = await tool.run(call.argumentsMap);
-      if (found.isEmpty) return 'No results.';
+      if (found.isEmpty) {
+        span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: 0});
+        return 'No results.';
+      }
       final numbering = this.numbering;
       if (numbering != null) {
         final message = await numbering.format(found);
         await _syncIds(numbering, found);
+        span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: found.length});
         return message;
       }
       final lines = <String>[];
@@ -469,8 +490,10 @@ class ToolLoop {
         _results[n.id] = n;
         lines.add('[${n.id}] ${r.title} — ${r.snippet}');
       }
+      span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: found.length});
       return lines.join('\n');
     } catch (e) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       return 'Error: the tool failed ($e).';
     }
   }

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache_search/diagnostics.dart';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 import '../../platform/app_log.dart';
@@ -11,11 +12,14 @@ Future<T> tracePdfOperation<T>(
   String step,
   Future<T> Function() action, {
   String? job,
+  DiagnosticRecorderGetter? diagnostics,
+  DiagnosticSuboperation suboperation = DiagnosticSuboperation.unknown,
   bool Function()? alive,
   Set<Timer>? timers,
   Duration pendingEvery = const Duration(seconds: 30),
   Future<String> Function()? memory,
 }) async {
+  final span = diagnosticBegin(diagnostics, DiagnosticOperation.ingest, suboperation: suboperation);
   final elapsed = Stopwatch()..start();
   logInfo('PDF $step starts; ${memoryNow()}', job: job);
   var sampling = false;
@@ -45,10 +49,15 @@ Future<T> tracePdfOperation<T>(
   });
   timers?.add(pending);
   try {
-    final result = await action();
+    final result = await runWithDiagnosticContext(span, action);
+    span?.end(DiagnosticOutcome.completedUnknown);
     logInfo('PDF $step done in ${elapsed.elapsedMilliseconds} ms; ${memoryNow()}', job: job);
     return result;
   } catch (error, stack) {
+    final cancelled = error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code);
+    span?.end(cancelled ? DiagnosticOutcome.cancelled : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+        reason: error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+            : error is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception);
     final code = error is CacheSearchException ? ' (${error.code})' : '';
     logError('PDF $step failed$code after ${elapsed.elapsedMilliseconds} ms', error: error, stack: stack, job: job);
     rethrow;

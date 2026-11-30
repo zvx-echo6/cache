@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import '../diagnostics.dart';
 import 'core_dispatch.dart';
 import 'core_transport.dart';
 import 'errors.dart';
@@ -24,8 +25,8 @@ class SearchCore {
   /// Starts the transport and opens the core with [sources]. Throws a [CacheSearchException] if the native
   /// library is missing on this platform or cs_open fails. [extra] holds the other sections of the cs_open config
   /// (user, live, places, routing, ...), see cache_search.h.
-  static Future<SearchCore> open(List<SourceConfig> sources, {Map<String, dynamic>? extra, CsNativeFactory native = _openNative, CoreTransport? transport}) async {
-    final core = SearchCore._(transport ?? await openDefaultTransport(native));
+  static Future<SearchCore> open(List<SourceConfig> sources, {Map<String, dynamic>? extra, CsNativeFactory native = _openNative, CoreTransport? transport, DiagnosticRecorderGetter? diagnostics}) async {
+    final core = SearchCore._(transport ?? await openDefaultTransport(native, diagnostics: diagnostics));
     try {
       await core._call('open', {'sources': jsonSources(sources), 'extra': extra});
     } catch (_) {

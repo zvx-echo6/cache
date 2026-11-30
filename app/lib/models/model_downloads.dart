@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import '../app_state.dart';
 import '../browse/zim_download.dart';
@@ -68,10 +69,11 @@ String? modelDownloadLine() {
 }
 
 class ModelDownloads extends ChangeNotifier {
-  ModelDownloads({required this.app, this.policy, HfHub? hub, ZimDownloader? downloader, this.searchModel, ServerModels? server})
-    : hub = hub ?? HfHub(),
+  ModelDownloads({required this.app, this.policy, HfHub? hub, ZimDownloader? downloader, this.searchModel, ServerModels? server, this.diagnostics})
+    : _ownsDownloader = downloader == null,
+      hub = hub ?? HfHub(),
       _server = server ?? (plat.isWeb ? ServerModels() : null),
-      _downloader = downloader ?? ZimDownloader(freeSpace: usableBytesOnDisk) {
+      _downloader = downloader ?? ZimDownloader(freeSpace: usableBytesOnDisk, diagnostics: diagnostics) {
     // In a browser the server runs the downloads: see what it is doing now (a tab opened while one runs shows it).
     if (_server != null) unawaited(refreshRemote());
     // A download waiting for Wi-Fi starts by itself once the connection allows it.
@@ -104,9 +106,11 @@ class ModelDownloads extends ChangeNotifier {
   static ModelDownloads? shared;
 
   final AppState app;
+  final DiagnosticRecorderGetter? diagnostics;
   final DataPolicy? policy;
   final HfHub hub;
   final ZimDownloader _downloader;
+  final bool _ownsDownloader;
 
   HfFile? current;
   int done = 0;
@@ -202,13 +206,32 @@ class ModelDownloads extends ChangeNotifier {
   /// Downloads [f], continuing a partly downloaded file. While another download runs, [f] waits its turn in the queue (its row says
   /// "Waiting for (the running one) to finish"). A chat model brings the search model after it when that is missing; it starts once
   /// the chat model has finished.
-  Future<void> start(HfFile f, {bool anyway = false}) async {
-    if (_server != null) return _startRemote(f, anyway: anyway);
-    if (app.modelsDir == null) return;
+  Future<void> start(HfFile f, {bool anyway = false}) {
+    final recorder = diagnosticRecorder(diagnostics);
+    DiagnosticRecorder? recording() => recorder;
+    final span = diagnosticBegin(recording, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.modelDownloadStart);
+    return runWithDiagnosticContext(span, () async {
+      try {
+        await _start(f, anyway: anyway, span: span, recording: recording);
+        if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
+      } catch (_) {
+        span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+        rethrow;
+      }
+    });
+  }
+
+  Future<void> _start(HfFile f, {bool anyway = false, DiagnosticSpan? span, required DiagnosticRecorderGetter recording}) async {
+    if (_server != null) return _startRemote(f, anyway: anyway, requestSpan: span, recording: recording);
+    if (app.modelsDir == null) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+      return;
+    }
     final search = isSearchModel(f);
     paused.remove(f.fileName);
     failed.remove(f.fileName);
     if (busy) {
+      span?.event(DiagnosticPhase.queued);
       if (current!.fileName != f.fileName && !queue.any((q) => q.fileName == f.fileName)) {
         queue.add(f);
         notifyListeners();
@@ -228,6 +251,7 @@ class ModelDownloads extends ChangeNotifier {
     try {
       await policy?.checkDownload(anyway: anyway);
     } on MobileDataBlocked catch (b) {
+      span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
       _starting.remove(f.fileName);
       // The search model may start on its own, with no screen to ask: the reason is shown as its stop.
       if (search) {
@@ -241,7 +265,7 @@ class ModelDownloads extends ChangeNotifier {
     }
     final sm = searchModel;
     if (!search && sm != null && app.searchModel == null && !searchModelQueued) queue.add(sm);
-    final ok = await _run(f, search: search);
+    final ok = await _run(f, search: search, recording: recording);
     // A paused or failed download holds what waits after it: the queue goes on when it has finished.
     final next = ok && queue.isNotEmpty ? queue.removeAt(0) : null;
     notifyListeners();
@@ -249,7 +273,24 @@ class ModelDownloads extends ChangeNotifier {
   }
 
   /// Runs one download; true when the file is in place.
-  Future<bool> _run(HfFile f, {required bool search}) async {
+  Future<bool> _run(HfFile f, {required bool search, required DiagnosticRecorderGetter recording}) {
+    final span = diagnosticBegin(recording, DiagnosticOperation.download, suboperation: DiagnosticSuboperation.modelDownloadRun);
+    return runWithDiagnosticContext(span, () async {
+      try {
+        final ok = await _runObserved(f, search: search, span: span, recording: recording);
+        if (span?.isOpen ?? false) {
+          span?.end(ok ? DiagnosticOutcome.succeeded : DiagnosticOutcome.failed,
+              reason: ok ? DiagnosticReason.none : DiagnosticReason.unknown);
+        }
+        return ok;
+      } catch (_) {
+        span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+        rethrow;
+      }
+    });
+  }
+
+  Future<bool> _runObserved(HfFile f, {required bool search, DiagnosticSpan? span, DiagnosticRecorderGetter? recording}) async {
     var ok = false;
     _starting.remove(f.fileName);
     _gotBytes = false;
@@ -264,7 +305,9 @@ class ModelDownloads extends ChangeNotifier {
     final part = _partFor(f);
     try {
       await part.parent.create(recursive: true);
-      await _downloader.download(
+      span?.event(DiagnosticPhase.admitted, measures: {DiagnosticMeasure.completed: done, DiagnosticMeasure.total: total});
+      final downloader = _ownsDownloader ? _downloader.withDiagnostics(recording) : _downloader;
+      final downloaded = await downloader.download(
         url: hub.downloadUrl(f),
         part: part,
         expectedSha256: f.sha256,
@@ -281,7 +324,15 @@ class ModelDownloads extends ChangeNotifier {
         },
       );
       final dest = File('${app.modelsDir!.path}${Platform.pathSeparator}${f.fileName}');
-      await renameOver(part, dest.path);
+      final published = diagnosticBegin(recording, DiagnosticOperation.publish, suboperation: DiagnosticSuboperation.modelPublish);
+      try {
+        await renameOver(part, dest.path);
+        published?.event(DiagnosticPhase.published, flags: {DiagnosticFlag.published: true, DiagnosticFlag.verified: downloaded.verified});
+        published?.end(DiagnosticOutcome.succeeded);
+      } catch (_) {
+        published?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.io);
+        rethrow;
+      }
       await app.refreshModels();
       if (!search) {
         for (final m in app.models) {
@@ -290,6 +341,7 @@ class ModelDownloads extends ChangeNotifier {
       }
       ok = true;
     } on DownloadException catch (e) {
+      span?.end(e.code == 'cancelled' ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed, reason: downloadFailureReason(e));
       if (e.code == 'cancelled') {
         if (_pausing == f.fileName) paused.add(f.fileName);
       } else {
@@ -304,6 +356,7 @@ class ModelDownloads extends ChangeNotifier {
         }
       }
     } catch (e) {
+      span?.end(DiagnosticOutcome.failed, reason: e is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
       failed[f.fileName] = '$e';
       if (search) {
         searchModelError = '$e';
@@ -464,16 +517,24 @@ class ModelDownloads extends ChangeNotifier {
   }
 
   /// Asks the server how its downloads stand and brings this object to it; keeps asking every second while one is active.
-  Future<void> refreshRemote() async {
+  Future<void> refreshRemote() => _refreshRemote(diagnostics);
+
+  Future<void> _refreshRemote(DiagnosticRecorderGetter? recording) async {
     final server = _server;
     if (server == null || _disposed) return;
+    final span = diagnosticBegin(recording, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.modelDownloadRemoteRefresh);
     try {
       final list = await server.downloads();
       final ready = await server.searchModelReady();
-      if (_disposed) return;
+      if (_disposed) {
+        span?.end(DiagnosticOutcome.staleResult, reason: DiagnosticReason.lifecycle);
+        return;
+      }
       _serverProblem = null;
       await _applyRemote(list, ready);
+      span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: list.length});
     } catch (e) {
+      span?.end(DiagnosticOutcome.failed, reason: e is ServerModelsException && e.status == 401 ? DiagnosticReason.coreUnauthorized : DiagnosticReason.transport);
       // Not reachable now, or the session ended: the rows of what was going say so (their progress is no longer known), and the
       // next ask may work. Logged when it starts, not at every ask.
       final words = e is ServerModelsException && e.status == 401 ? 'Sign in again.' : 'The server could not be reached.';
@@ -560,7 +621,7 @@ class ModelDownloads extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> _startRemote(HfFile f, {bool anyway = false}) async {
+  Future<void> _startRemote(HfFile f, {bool anyway = false, DiagnosticSpan? requestSpan, required DiagnosticRecorderGetter recording}) async {
     final server = _server!;
     final name = f.fileName;
     final search = isSearchModel(f);
@@ -582,6 +643,7 @@ class ModelDownloads extends ChangeNotifier {
     try {
       await policy?.checkDownload(anyway: anyway);
     } on MobileDataBlocked catch (b) {
+      requestSpan?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
       _starting.remove(name);
       _asked.remove(name);
       if (search) {
@@ -602,7 +664,10 @@ class ModelDownloads extends ChangeNotifier {
         final withSearch = sm != null && !_searchReady && !searchModelQueued;
         await server.add(f, search: withSearch);
       }
+      requestSpan?.event(DiagnosticPhase.admitted);
     } on ServerModelsException catch (e) {
+      requestSpan?.end(DiagnosticOutcome.failed, reason: e.status == 401 ? DiagnosticReason.coreUnauthorized : DiagnosticReason.transport,
+          measures: {DiagnosticMeasure.osCode: e.status});
       _asked.remove(name);
       failed[name] = e.message;
       if (search) {
@@ -613,7 +678,7 @@ class ModelDownloads extends ChangeNotifier {
     } finally {
       _starting.remove(name);
     }
-    await refreshRemote();
+    await _refreshRemote(recording);
   }
 
   void _pauseRemote(HfFile f) {

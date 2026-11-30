@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../platform/app_recording_base.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../desktop/desktop.dart';
@@ -156,7 +157,7 @@ class _StoragePageState extends State<StoragePage> {
             AdvancedRow(
               key: const ValueKey('storage-advanced'),
               status: linuxUi ? 'Log: ${logLevelTitle(_serverLog?.level ?? appLog.level)}' : 'Background indexing: ${s.indexingNormal ? 'Normal' : 'Gentle'} · Log: ${logLevelTitle(appLog.level)}',
-              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => IndexingSpeedPage(settings: s, weather: d.hub.weather, serverLog: _serverLog))).then((_) => _serverLog?.refresh()),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => IndexingSpeedPage(settings: s, weather: d.hub.weather, serverLog: _serverLog, recording: d.recording))).then((_) => _serverLog?.refresh()),
             ),
           ],
         );
@@ -243,9 +244,10 @@ class _Bar extends StatelessWidget {
 /// own log: how much it keeps, Share log and Clear log; and the Source list address, where the list of weather and alerts sources
 /// comes from.
 class IndexingSpeedPage extends StatefulWidget {
-  const IndexingSpeedPage({super.key, required this.settings, this.log, this.weather, this.serverLog});
+  const IndexingSpeedPage({super.key, required this.settings, this.log, this.weather, this.serverLog, this.recording});
 
   final AppSettings settings;
+  final AppRecording? recording;
 
   /// The log (the app's own by default).
   final AppLog? log;
@@ -260,6 +262,25 @@ class IndexingSpeedPage extends StatefulWidget {
   State<IndexingSpeedPage> createState() => _IndexingSpeedPageState();
 }
 
+String _technicalRecordingStatus(AppRecordingStatus status) {
+  if (status.phase == AppRecordingPhase.unsupported) return 'Not available in this browser';
+  final phase = switch (status.phase) {
+    AppRecordingPhase.off => 'Off', AppRecordingPhase.busy => 'Working',
+    AppRecordingPhase.recording => 'Recording', AppRecordingPhase.stillStopping => 'Still stopping',
+    AppRecordingPhase.unsupported => 'Not available',
+  };
+  final failure = switch (status.failure) {
+    AppRecordingFailure.none => null, AppRecordingFailure.capacity => 'Recording storage is protected',
+    AppRecordingFailure.io => 'Recording storage unavailable',
+    AppRecordingFailure.invalidData => 'Saved recording unavailable',
+    AppRecordingFailure.unavailable => 'Recording unavailable',
+    AppRecordingFailure.shareFailed => 'Could not share recording',
+  };
+  return [phase, ?failure,
+    if (status.phase == AppRecordingPhase.recording && !status.nativeAvailable) 'Native details unavailable',
+    if (status.hasLoss) 'Some events omitted or not saved'].join(' · ');
+}
+
 class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
   AppSettings get settings => widget.settings;
   WeatherState? get weather => widget.weather;
@@ -269,6 +290,7 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
   void initState() {
     super.initState();
     _server?.refresh();
+    widget.recording?.prepare();
   }
 
   Future<void> _shareServerLog(BuildContext context) async {
@@ -303,8 +325,9 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
     final k = context.t;
     final log = widget.log ?? appLog;
     final server = _server;
+    final recording = widget.recording;
     return ListenableBuilder(
-      listenable: Listenable.merge([settings, log, ?server, ?weather]),
+      listenable: Listenable.merge([settings, log, ?server, ?weather, ?recording]),
       builder: (context, _) {
         final level = server?.level ?? log.level;
         Widget choice(String key, String title, String status, bool normal) => SettingsRow(
@@ -326,6 +349,34 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
                 choice('indexing-normal', 'Normal', 'Finishes sooner, uses more battery', true),
               ],
             ),
+            if (recording != null) ...[
+              SettingsGroup(
+                label: 'Technical recording',
+                rows: [
+                  SettingsRow(
+                    key: const ValueKey('technical-recording-start'),
+                    title: 'Start recording',
+                    status: [Part(_technicalRecordingStatus(recording.status))],
+                    chevron: false,
+                    onTap: recording.canStart ? recording.start : null,
+                  ),
+                  SettingsRow(
+                    key: const ValueKey('technical-recording-stop'),
+                    title: 'Stop recording',
+                    chevron: false,
+                    onTap: recording.canStop ? recording.stop : null,
+                  ),
+                  Builder(builder: (shareContext) => SettingsRow(
+                    key: const ValueKey('technical-recording-share'),
+                    icon: Icons.ios_share,
+                    title: 'Share recording',
+                    chevron: false,
+                    onTap: recording.canShare ? () => recording.share(shareContext) : null,
+                  )),
+                ],
+              ),
+              const NoteText('Records supported technical events. Sharing uses a snapshot of the available data.'),
+            ],
             SettingsGroup(
               label: 'Log level',
               rows: [

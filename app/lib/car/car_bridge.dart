@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show WidgetsBinding;
@@ -55,9 +56,11 @@ class CarBridge {
     this.pins,
     this.places,
     this.throttle = const Duration(milliseconds: 250),
+    this.diagnostics,
   })  : _channel = channel ?? const MethodChannel('co.cache/car'),
         _glyphs = glyphs ?? MapAssets.glyphsUrl;
 
+  final DiagnosticRecorderGetter? diagnostics;
   final NavState nav;
   final MapsState maps;
   final CarDriveSource drive;
@@ -113,14 +116,21 @@ class CarBridge {
   /// The phone map's pins for the car's map (car_pins.dart); null: the car's map draws none.
   final CarPins? pins;
 
-  Future<void> _ready() async {
-    final r = ready;
-    if (r == null) return;
+  Future<void> _ready({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carReadyWait);
     try {
-      await r().timeout(readyWait);
-    } catch (_) {
-      // Not open in time: answer with what there is.
-    }
+      final r = ready;
+      if (r == null) return;
+      try {
+        await r().timeout(readyWait);
+      } catch (e) {
+        _carFailure(span, e);
+        // Not open in time: answer with what there is.
+      }
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// True while the car screen is attached (see the class comment).
@@ -133,76 +143,115 @@ class CarBridge {
   String? _lastStyleKey;
   bool _answeringStyle = false;
   bool _started = false;
+  int _diagnosticConnection = 0;
+  _CarSendFailureGate? _sendFailureGate;
+
+  CarSendScope _captureScope(DiagnosticRecorderGetter? getter) {
+    final recorder = diagnosticRecorder(getter);
+    return CarSendScope._(recorder, _failureGate(recorder));
+  }
+
+  _CarSendFailureGate? _failureGate(DiagnosticRecorder? recorder) {
+    if (recorder == null) return null;
+    var gate = _sendFailureGate;
+    if (gate == null || gate.connection != _diagnosticConnection || !identical(gate.owner.target, recorder)) {
+      gate = _CarSendFailureGate(recorder, _diagnosticConnection);
+      _sendFailureGate = gate;
+    }
+    return gate;
+  }
 
   /// Places the car was last shown, by id, so a tap in the car picks the very place the phone found.
   final Map<String, MapPlace> _shown = {};
 
   Future<void> start() async {
-    if (_started) return;
-    _started = true;
-    _channel.setMethodCallHandler(_onCall);
-    nav.addListener(_schedule);
-    nav.location.addListener(_onLocation);
-    elevation?.addListener(_schedule);
-    settings?.addListener(_onSettings);
-    phoneDrive?.addListener(_onPhoneDrive);
-    _lastTheme = carShows;
-    maps.addListener(_onMaps);
-    _events = nav.events.listen(_onEvent);
-    pins?.bind(connected: connected, send: _send);
+    final source = _captureScope(diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carBridgeStart);
     try {
-      // The native side may have a car session already (the car started the app): it answers with whether it does.
-      final r = await _channel.invokeMethod<Object?>('hello');
-      if (r is Map && r['connected'] == true) _setConnected(true);
-    } on MissingPluginException {
-      // No car side on this platform or in this build (the tests): nothing to link.
-    } on PlatformException {
-      // Same.
-    }
+      if (_started) return;
+      _started = true;
+      _channel.setMethodCallHandler(_onCall);
+      nav.addListener(_schedule);
+      nav.location.addListener(_onLocation);
+      elevation?.addListener(_schedule);
+      settings?.addListener(_onSettings);
+      phoneDrive?.addListener(_onPhoneDrive);
+      _lastTheme = carShows;
+      maps.addListener(_onMaps);
+      _events = nav.events.listen(_onEvent);
+      pins?.bind(connected: connected, send: _send);
+      try {
+        // The native side may have a car session already (the car started the app): it answers with whether it does.
+        final r = await _channel.invokeMethod<Object?>('hello');
+        if (r is Map && r['connected'] == true) _setConnected(true, sendScope: source);
+      } on MissingPluginException catch (e) {
+        _carFailure(span, e);
+        // No car side on this platform or in this build (the tests): nothing to link.
+      } on PlatformException catch (e) {
+        _carFailure(span, e);
+        // Same.
+      }
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   void dispose() {
-    _pushTimer?.cancel();
-    nav.removeListener(_schedule);
-    if (_started) nav.location.removeListener(_onLocation);
-    elevation?.removeListener(_schedule);
-    settings?.removeListener(_onSettings);
-    phoneDrive?.removeListener(_onPhoneDrive);
-    maps.removeListener(_onMaps);
-    _events?.cancel();
-    pins?.dispose();
-    unawaited(places?.close());
-    if (_started) _channel.setMethodCallHandler(null);
-    connected.dispose();
+    final source = _captureScope(diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carBridgeClose);
+    try {
+      _pushTimer?.cancel();
+      nav.removeListener(_schedule);
+      if (_started) nav.location.removeListener(_onLocation);
+      elevation?.removeListener(_schedule);
+      settings?.removeListener(_onSettings);
+      phoneDrive?.removeListener(_onPhoneDrive);
+      maps.removeListener(_onMaps);
+      _events?.cancel();
+      pins?.dispose();
+      unawaited(places?.close());
+      if (_started) _channel.setMethodCallHandler(null);
+      connected.dispose();
+      _sendFailureGate = null;
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
-  void _setConnected(bool on) {
+  void _setConnected(bool on, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) {
     if (connected.value == on) return;
-    connected.value = on;
-    if (on) {
-      _lastTrip = null;
-      _lastRouteSig = null;
-      _pushedPhase = null;
-      _schedule();
-      // The tile server may have lost its socket while the app was in the back: a new port reloads the car's map ([_onMaps]).
-      unawaited(maps.engine.recheckServer());
-      onCarSeen?.call();
-      final c = onConnected;
-      if (c != null) unawaited(c().catchError((Object _) {}));
-      // Saved places the car asked for before the core was open: tell it to ask again once it is.
-      unawaited(_ready().then((_) => _send('savedChanged', null)));
-    } else {
-      carries?.value = CarExtras.never;
-      // The car's own handle goes with the car; its next call opens it again.
-      unawaited(places?.close());
-      // The car went away. A real drive goes on: the phone keeps guiding, and the car shows it again when it connects again
-      // (the trip is pushed on connecting). A simulated test drive is the deliberate exception: it exists only for the car
-      // (Google's review asks for it through the car), so it ends with the car session and the phone is back on its real
-      // position.
-      final testDrive = drive.simulating;
-      drive.simulate = false;
-      if (testDrive && nav.guiding) unawaited(nav.end());
-    }
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carConnection);
+    try {
+      _diagnosticConnection++;
+      connected.value = on;
+      if (on) {
+        _lastTrip = null;
+        _lastRouteSig = null;
+        _pushedPhase = null;
+        _schedule();
+        // The tile server may have lost its socket while the app was in the back: a new port reloads the car's map ([_onMaps]).
+        unawaited(maps.engine.recheckServer());
+        onCarSeen?.call();
+        final c = onConnected;
+        if (c != null) unawaited(c().catchError((Object e) { _carFailure(_carSpan(recorder, DiagnosticSuboperation.carConnection), e); }));
+        // Saved places the car asked for before the core was open: tell it to ask again once it is.
+        unawaited(_ready(sendScope: source).then((_) => _send('savedChanged', null, sendScope: source)));
+      } else {
+        carries?.value = CarExtras.never;
+        // The car's own handle goes with the car; its next call opens it again.
+        unawaited(places?.close());
+        // The car went away. A real drive goes on: the phone keeps guiding, and the car shows it again when it connects again
+        // (the trip is pushed on connecting). A simulated test drive is the deliberate exception: it exists only for the car
+        // (Google's review asks for it through the car), so it ends with the car session and the phone is back on its real
+        // position.
+        final testDrive = drive.simulating;
+        drive.simulate = false;
+        if (testDrive && nav.guiding) unawaited(nav.end(diagnostics: () => recorder));
+      }
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   // ---- pushing to the car ------------------------------------------------------------------------------------
@@ -298,140 +347,183 @@ class CarBridge {
     return carTrip(nav, position: pos, heading: heading, elevation: elevation?.profile, climbAhead: elevation?.climbAhead, theme: carShows, overlay: overlay?.call());
   }
 
-  Future<void> push() async {
+  Future<void> push({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
     if (!connected.value) return;
     _pushedPhase = nav.phase;
     final trip = snapshot();
     final text = jsonEncode(trip);
     if (text != _lastTrip) {
       _lastTrip = text;
-      await _send('trip', trip);
+      await _send('trip', trip, sendScope: source);
     }
     final sig = '${nav.phase.name}|${nav.routeIndex}|${[for (final r in nav.routes) r.routeId].join(',')}';
     if (sig != _lastRouteSig) {
       _lastRouteSig = sig;
       final shown = nav.phase == NavPhase.browsing ? const <MapRoute>[] : nav.routes;
-      await _send('route', {'geojson': jsonEncode(routeGeoJson(shown, nav.routeIndex)), 'bounds': shown.isEmpty ? null : shown[nav.routeIndex.clamp(0, shown.length - 1)].bounds});
+      await _send('route', {'geojson': jsonEncode(routeGeoJson(shown, nav.routeIndex)), 'bounds': shown.isEmpty ? null : shown[nav.routeIndex.clamp(0, shown.length - 1)].bounds}, sendScope: source);
     }
   }
 
-  Future<void> _send(String method, Object? args) async {
+  Future<void> _send(String method, Object? args, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+
     try {
       await _channel.invokeMethod<void>(method, args);
-    } on MissingPluginException {
-      _setConnected(false);
-    } on PlatformException {
+    } on MissingPluginException catch (e) {
+      source._failed(e);
+      _setConnected(false, sendScope: source);
+    } on PlatformException catch (e) {
+      source._failed(e);
       // The car side went away between the check and the call.
     }
+    catch (e) { source._failed(e); rethrow; }
   }
 
   /// A spoken prompt is about to play. The Android car side takes navigation audio focus for it and answers nothing. The
   /// iPhone car side answers how iOS wants a prompt given at this moment (the audio session's prompt style): [kPromptNormal],
   /// [kPromptShort] or [kPromptNone]; see [CarAwareSpeaker]. Null with no car, or from a car side that does not say.
-  Future<String?> prompt(String text) async {
-    if (!connected.value) return null;
+  Future<String?> prompt(String text, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carPrompt);
     try {
-      final answer = await _channel.invokeMethod<Object?>('prompt', {'text': text});
-      return answer is String ? answer : null;
-    } on MissingPluginException {
-      _setConnected(false);
-    } on PlatformException {
-      // The car side went away between the check and the call.
-    }
-    return null;
+      if (!connected.value) return null;
+      try {
+        final answer = await _channel.invokeMethod<Object?>('prompt', {'text': text});
+        span?.event(DiagnosticPhase.received, flags: {DiagnosticFlag.available: answer == kPromptNormal || answer == kPromptShort || answer == kPromptNone});
+        return answer is String ? answer : null;
+      } on MissingPluginException catch (e) {
+        _carFailure(span, e);
+        _setConnected(false, sendScope: source);
+      } on PlatformException catch (e) {
+        _carFailure(span, e);
+        // The car side went away between the check and the call.
+      }
+      return null;
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
-  Future<void> promptStop() async {
-    if (connected.value) await _send('promptStop', null);
+  Future<void> promptStop({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carPromptStop);
+    try {
+      if (connected.value) await _send('promptStop', null, sendScope: source._withFallback(span));
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// The phone's voice has said every prompt it was given: the car side lets the audio session (iPhone) or the navigation
   /// focus (Android) go at once.
-  Future<void> promptDone() async {
-    if (connected.value) await _send('promptDone', null);
+  Future<void> promptDone({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carPromptDone);
+    try {
+      if (connected.value) await _send('promptDone', null, sendScope: source._withFallback(span));
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   // ---- the car asking --------------------------------------------------------------------------------------
 
   Future<Object?> _onCall(MethodCall call) async {
-    final a = call.arguments is Map ? (call.arguments as Map).cast<String, Object?>() : const <String, Object?>{};
-    logInfo('Car asks: ${call.method}');
-    // Saved places and search wait for the core only when they go through it ([_saved], [_search]).
-    if (const {'directions', 'navigateTo', 'start', 'addStop'}.contains(call.method)) await _ready();
-    switch (call.method) {
-      case 'connected':
-        _setConnected(a['on'] == true);
-        return null;
-      case 'extras':
-        // Received and unused: the phone's drive screen always shows the mini map and the elevation, whatever the car carries. The
-        // call is still answered, for the car sides, pending a cleanup there.
-        carries?.value = carExtrasFrom(a['carries']);
-        return null;
-      case 'snapshot':
-        return snapshot();
-      case 'style':
-        // The car says its day or night (`dark`) with each style request: it decides the theme until one is picked.
-        final dark = a['dark'];
-        return style(dark: dark is bool ? dark : null);
-      case 'saved':
-        return [for (final p in await savedPlaces()) _placeOut(p)];
-      case 'search':
-        return [for (final p in await search((a['query'] ?? '') as String)) _placeOut(p)];
-      case 'directions':
-        final p = _shown[a['id']];
-        if (p == null) return false;
-        unawaited(nav.openDirections(p));
-        return true;
-      case 'addStop':
-        // Add stop on the car: a place the car was shown joins the route. Before Start it is added as the phone's own Add
-        // stop adds it (after the stops there are); during the drive it becomes the next stop.
-        final p = _shown[a['id']];
-        if (p == null) return false;
-        final added = nav.guiding ? await nav.addStopWhileGuiding(p) : await nav.addStop(p);
-        if (added) await push();
-        return added;
-      case 'selectRoute':
-        nav.selectRoute((a['index'] as num?)?.toInt() ?? 0);
-        return null;
-      case 'start':
-        await nav.start();
-        return nav.guiding;
-      case 'cancel':
-        if (nav.phase == NavPhase.previewing) nav.cancelDirections();
-        return null;
-      case 'stop':
-        final wasGuiding = nav.guiding;
-        await nav.end();
-        // The car has the ended trip before this is answered.
-        await push();
-        // Whether a route was running (Siri's "End route" says "No route is running." when none was); the car sides ignore it.
-        return wasGuiding;
-      case 'voice':
-        if ((a['on'] == true) != nav.voiceOn) nav.toggleVoice();
-        return nav.voiceOn;
-      case 'answer':
-        // An assistant's question about the trip (Android Auto, `geo.action:?act=eta` and the like): said by the phone's voice
-        // straight away, even when guidance prompts are off, since the driver asked.
-        // `say: false` (Siri on an iPhone says the words itself): the words only, nothing spoken by the phone.
-        final text = carAnswer(nav, a['kind'] as String?);
-        logInfo('Car answers (${a['kind']}): $text');
-        if (a['say'] != false) await nav.speaker.speak(text);
-        return text;
-      case 'autoDrive':
-        drive.simulate = a['on'] == true;
-        return null;
-      case 'navigateTo':
-        return navigateTo(
-          lat: (a['lat'] as num?)?.toDouble(),
-          lon: (a['lon'] as num?)?.toDouble(),
-          query: a['query'] as String?,
-          start: a['start'] != false,
-          stop: a['stop'] == true,
-          search: a['search'] == true,
-          fromSiri: a['fromSiri'] == true,
-        );
-    }
-    throw MissingPluginException(call.method);
+    final source = _captureScope(diagnostics);
+    final recorder = source._recorder;
+    final operation = switch (call.method) {
+      'directions' => DiagnosticSuboperation.carRequestDirections,
+      'addStop' => DiagnosticSuboperation.carRequestAddStop,
+      'start' => DiagnosticSuboperation.carRequestStart,
+      'stop' => DiagnosticSuboperation.carRequestStop,
+      'navigateTo' => DiagnosticSuboperation.carRequestNavigate,
+      'connected' || 'extras' || 'snapshot' || 'style' || 'saved' || 'search' || 'selectRoute' || 'cancel' || 'voice' || 'answer' || 'autoDrive' => null,
+      _ => DiagnosticSuboperation.carRequestUnknown,
+    };
+    final span = operation == null ? null : _carSpan(recorder, operation);
+    try {
+      final a = call.arguments is Map ? (call.arguments as Map).cast<String, Object?>() : const <String, Object?>{};
+      logInfo('Car asks: ${call.method}');
+      // Saved places and search wait for the core only when they go through it ([_saved], [_search]).
+      if (const {'directions', 'navigateTo', 'start', 'addStop'}.contains(call.method)) await _ready(sendScope: source);
+      switch (call.method) {
+        case 'connected':
+          _setConnected(a['on'] == true, sendScope: source);
+          return null;
+        case 'extras':
+          // Received and unused: the phone's drive screen always shows the mini map and the elevation, whatever the car carries. The
+          // call is still answered, for the car sides, pending a cleanup there.
+          carries?.value = carExtrasFrom(a['carries']);
+          return null;
+        case 'snapshot':
+          return snapshot();
+        case 'style':
+          // The car says its day or night (`dark`) with each style request: it decides the theme until one is picked.
+          final dark = a['dark'];
+          return await style(dark: dark is bool ? dark : null, sendScope: source);
+        case 'saved':
+          return [for (final p in await savedPlaces(sendScope: source)) _placeOut(p)];
+        case 'search':
+          return [for (final p in await search((a['query'] ?? '') as String, sendScope: source)) _placeOut(p)];
+        case 'directions':
+          final p = _shown[a['id']];
+          if (p == null) return false;
+          unawaited(nav.openDirections(p, diagnostics: () => recorder));
+          return true;
+        case 'addStop':
+          // Add stop on the car: a place the car was shown joins the route. Before Start it is added as the phone's own Add
+          // stop adds it (after the stops there are); during the drive it becomes the next stop.
+          final p = _shown[a['id']];
+          if (p == null) return false;
+          final added = nav.guiding ? await nav.addStopWhileGuiding(p, diagnostics: () => recorder) : await nav.addStop(p, diagnostics: () => recorder);
+          if (added) await push(sendScope: source);
+          return added;
+        case 'selectRoute':
+          nav.selectRoute((a['index'] as num?)?.toInt() ?? 0);
+          return null;
+        case 'start':
+          await nav.start(diagnostics: () => recorder);
+          return nav.guiding;
+        case 'cancel':
+          if (nav.phase == NavPhase.previewing) nav.cancelDirections();
+          return null;
+        case 'stop':
+          final wasGuiding = nav.guiding;
+          await nav.end(diagnostics: () => recorder);
+          // The car has the ended trip before this is answered.
+          await push(sendScope: source);
+          // Whether a route was running (Siri's "End route" says "No route is running." when none was); the car sides ignore it.
+          return wasGuiding;
+        case 'voice':
+          if ((a['on'] == true) != nav.voiceOn) nav.toggleVoice();
+          return nav.voiceOn;
+        case 'answer':
+          // An assistant's question about the trip (Android Auto, `geo.action:?act=eta` and the like): said by the phone's voice
+          // straight away, even when guidance prompts are off, since the driver asked.
+          // `say: false` (Siri on an iPhone says the words itself): the words only, nothing spoken by the phone.
+          final text = carAnswer(nav, a['kind'] as String?);
+          logInfo('Car answers (${a['kind']}): $text');
+          if (a['say'] != false) await nav.speaker.speak(text);
+          return text;
+        case 'autoDrive':
+          drive.simulate = a['on'] == true;
+          return null;
+        case 'navigateTo':
+          return await navigateTo(
+            lat: (a['lat'] as num?)?.toDouble(),
+            lon: (a['lon'] as num?)?.toDouble(),
+            query: a['query'] as String?,
+            start: a['start'] != false,
+            stop: a['stop'] == true,
+            search: a['search'] == true,
+            fromSiri: a['fromSiri'] == true,
+            sendScope: source,
+          );
+      }
+      throw MissingPluginException(call.method);
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   Map<String, Object?> _placeOut(MapPlace p) {
@@ -444,99 +536,139 @@ class CarBridge {
   /// [dark] is the car's own day or night, when it says it), with the colors of the route and the position for the lines the car
   /// adds on top, the theme's name, and `followsCar`: whether the car's day or night decides the theme now (no theme picked),
   /// so the car asks for its style again when its day or night changes, and only then.
-  Future<Map<String, Object?>?> style({bool? dark}) async {
-    if (dark != null && dark != _carDark) {
-      _carDark = dark;
-      final t = carShows;
-      if (t != _lastTheme) {
-        // The car's day or night changed the theme (none picked): the trip goes out with the new palette. The car is already
-        // loading its style, so no `styleChanged`.
-        _lastTheme = t;
-        _schedule();
+  Future<Map<String, Object?>?> style({bool? dark, DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carStyle);
+    try {
+      if (dark != null && dark != _carDark) {
+        _carDark = dark;
+        final t = carShows;
+        if (t != _lastTheme) {
+          // The car's day or night changed the theme (none picked): the trip goes out with the new palette. The car is already
+          // loading its style, so no `styleChanged`.
+          _lastTheme = t;
+          _schedule();
+        }
       }
-    }
-    if (!maps.engine.ready) return null;
-    // The style must point at a tile server that answers (iOS can take its socket away while the app is in the back). A new port
-    // found here is in the style being answered, so it does not also send styleChanged.
-    _answeringStyle = true;
-    try {
-      await maps.engine.recheckServer();
-    } finally {
-      _answeringStyle = false;
-    }
-    final palette = mapPaletteFor(carShows);
-    // The pins' pictures follow the map's look (Tactical has its own).
-    pins?.setTactical(palette.id == CacheThemeId.tactical);
-    pins?.setFlat(isFlatIconTheme(palette.id));
-    final String glyphs;
-    try {
-      glyphs = await _glyphs();
-    } catch (_) {
-      return null;
-    }
-    _lastStyleKey = _carStyleKey;
-    return {
-      'style': await maps.styleJson(palette, glyphs),
-      'theme': palette.id.name,
-      'followsCar': !(themeChosen?.call() ?? true),
-      'colors': {for (final r in const ['route', 'routeCasing', 'routeOffroad', 'routeAlternate', 'position', 'positionRing', 'pin']) r: palette.css(r)},
-    };
+      if (!maps.engine.ready) return null;
+      // The style must point at a tile server that answers (iOS can take its socket away while the app is in the back). A new port
+      // found here is in the style being answered, so it does not also send styleChanged.
+      _answeringStyle = true;
+      try {
+        await maps.engine.recheckServer();
+      } finally {
+        _answeringStyle = false;
+      }
+      final palette = mapPaletteFor(carShows);
+      // The pins' pictures follow the map's look (Tactical has its own).
+      pins?.setTactical(palette.id == CacheThemeId.tactical);
+      pins?.setFlat(isFlatIconTheme(palette.id));
+      final String glyphs;
+      try {
+        glyphs = await _glyphs();
+      } catch (e) {
+        _carFailure(span, e);
+        return null;
+      }
+      _lastStyleKey = _carStyleKey;
+      return {
+        'style': await maps.styleJson(palette, glyphs),
+        'theme': palette.id.name,
+        'followsCar': !(themeChosen?.call() ?? true),
+        'colors': {for (final r in const ['route', 'routeCasing', 'routeOffroad', 'routeAlternate', 'position', 'positionRing', 'pin']) r: palette.css(r)},
+      };
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// The saved places, as places to go to.
-  Future<List<MapPlace>> savedPlaces() async {
+  Future<List<MapPlace>> savedPlaces({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carSavedPlaces);
     try {
-      final saved = await _saved();
-      logInfo('Car: ${saved.length} saved places');
-      return [for (final s in saved) savedAsPlace(s)];
-    } catch (e, st) {
-      logError('Car: saved places could not be read', error: e, stack: st);
-      return const [];
-    }
+      try {
+        final saved = await _saved(sendScope: source);
+        logInfo('Car: ${saved.length} saved places');
+        return [for (final s in saved) savedAsPlace(s)];
+      } catch (e, st) {
+        _carFailure(span, e);
+        logError('Car: saved places could not be read', error: e, stack: st);
+        return const [];
+      }
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// The saved places from the car's own handle, else from the main core once it is open.
-  Future<List<SavedPlaceRecord>> _saved() async {
-    final own = places;
-    if (own != null) {
-      try {
-        return await own.savedPlaces();
-      } catch (e, st) {
-        logError('Car: own places handle', error: e, stack: st);
+  Future<List<SavedPlaceRecord>> _saved({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carSavedPlaces);
+    try {
+      final own = places;
+      if (own != null) {
+        final attempt = _carSpan(recorder, DiagnosticSuboperation.carSavedPlaces);
+        try {
+          final result = await own.savedPlaces();
+          _carEnd(attempt, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+          return result;
+        } catch (e, st) {
+          _carFailure(attempt, e);
+          logError('Car: own places handle', error: e, stack: st);
+        }
       }
-    }
-    await _ready();
-    return nav.backend.savedPlaces();
+      await _ready(sendScope: source);
+      return await nav.backend.savedPlaces();
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// The map search by name, address and category word: on the car's own handle, else on the main core once it is open.
-  Future<MapSearchResponse> _search(String q) async {
-    final own = places;
-    if (own != null) {
-      try {
-        return await own.search(q, near: nav.here, limit: 10);
-      } catch (e, st) {
-        logError('Car: own places handle', error: e, stack: st);
+  Future<MapSearchResponse> _search(String q, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carSearch);
+    try {
+      final own = places;
+      if (own != null) {
+        final attempt = _carSpan(recorder, DiagnosticSuboperation.carSearch);
+        try {
+          final result = await own.search(q, near: nav.here, limit: 10);
+          _carEnd(attempt, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+          return result;
+        } catch (e, st) {
+          _carFailure(attempt, e);
+          logError('Car: own places handle', error: e, stack: st);
+        }
       }
-    }
-    await _ready();
-    return nav.backend.search(q, near: nav.here, limit: 10, meaning: false);
+      await _ready(sendScope: source);
+      return await nav.backend.search(q, near: nav.here, limit: 10, meaning: false);
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// The saved places that match come first, by the phone's rule (saved_first.dart), then the map search by name, address and
   /// category word only: the car never asks for a query vector, so the search model is not loaded for it (owner's decision).
   /// Every car search path (the car's search box, a name in a navigation request) comes through here.
-  Future<List<MapPlace>> search(String query) async {
-    final q = query.trim();
-    if (q.isEmpty) return const [];
-    final saved = await savedPlaces();
-    List<MapPlace> found = const [];
+  Future<List<MapPlace>> search(String query, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carSearch);
     try {
-      final r = await _search(q);
-      // A kind of place (the engine says so) lists nearest first; a name keeps the engine's order (car_nearest.dart).
-      found = carResults(r, nav.here ?? nav.mapCentre);
-    } catch (_) {}
-    return savedFirst(q, saved, found).take(12).toList();
+      final q = query.trim();
+      if (q.isEmpty) return const [];
+      final saved = await savedPlaces(sendScope: source);
+      List<MapPlace> found = const [];
+      try {
+        final r = await _search(q, sendScope: source);
+        // A kind of place (the engine says so) lists nearest first; a name keeps the engine's order (car_nearest.dart).
+        found = carResults(r, nav.here ?? nav.mapCentre);
+      } catch (e) { _carFailure(span, e); }
+      return savedFirst(q, saved, found).take(12).toList();
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   /// A navigation request from another app or the assistant (Android Auto's `androidx.car.app.action.NAVIGATE` with a `geo:`
@@ -553,38 +685,44 @@ class CarBridge {
   /// destination, guidance is not started, and `added` says whether the stop was added (when not, the phone's notice says
   /// why, as for the car's Add stop). A name that is not saved comes back as the places found with `forStop`, for the car to
   /// list for Add stop. With no route there are no destinations to keep: it is a plain navigation request.
-  Future<Map<String, Object?>> navigateTo({double? lat, double? lon, String? query, bool start = true, bool stop = false, bool search = false, bool fromSiri = false}) async {
-    final asStop = stop && (nav.guiding || (nav.phase == NavPhase.previewing && nav.selected != null));
-    final q = (query ?? '').trim();
-    MapPlace? to;
-    if (search && q.isNotEmpty) {
-      // A voice search (Android `geo:?q=`): always the list of places found, even for a saved place's exact name.
-      return {'places': [for (final p in await this.search(q)) _placeOut(p)]};
-    }
-    if (lat != null && lon != null && !(lat == 0 && lon == 0)) {
-      to = MapPlace.pin(lat, lon, name: q.isEmpty ? 'Dropped pin' : q);
-    } else if (q.isNotEmpty) {
-      final saved = [for (final s in await savedPlaces()) if (savedMatch(s.name, q) == 0) s];
-      if (saved.isNotEmpty) {
-        to = saved.first;
-      } else {
-        return {'places': [for (final p in await this.search(q)) _placeOut(p)], if (asStop) 'forStop': true};
+  Future<Map<String, Object?>> navigateTo({double? lat, double? lon, String? query, bool start = true, bool stop = false, bool search = false, bool fromSiri = false, DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+    final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final recorder = source._recorder;
+    final span = _carSpan(recorder, DiagnosticSuboperation.carNavigate);
+    try {
+      final asStop = stop && (nav.guiding || (nav.phase == NavPhase.previewing && nav.selected != null));
+      final q = (query ?? '').trim();
+      MapPlace? to;
+      if (search && q.isNotEmpty) {
+        // A voice search (Android `geo:?q=`): always the list of places found, even for a saved place's exact name.
+        return {'places': [for (final p in await this.search(q, sendScope: source)) _placeOut(p)]};
       }
-    }
-    if (to == null) return {'places': const [], if (asStop) 'forStop': true};
-    _placeOut(to);
-    if (asStop) {
-      final added = nav.guiding ? await nav.addStopWhileGuiding(to) : await nav.addStop(to);
-      if (added) await push();
-      return {'started': nav.guiding, 'id': to.id, 'added': added};
-    }
-    if (nav.guiding) await nav.end();
-    await nav.openDirections(to);
-    // Siri says "Starting the route to <name>" itself: the phone's opening line is left out for this start.
-    if (start && nav.route != null) await nav.start(quietOpening: fromSiri);
-    // Siri says the route's time and distance itself, in the words of the opening line that is left out for it.
-    final summary = nav.guiding ? nav.routeSummary : null;
-    return {'started': nav.guiding, 'id': to.id, 'name': to.name, 'lat': to.lat, 'lon': to.lon, 'summary': ?summary};
+      if (lat != null && lon != null && !(lat == 0 && lon == 0)) {
+        to = MapPlace.pin(lat, lon, name: q.isEmpty ? 'Dropped pin' : q);
+      } else if (q.isNotEmpty) {
+        final saved = [for (final s in await savedPlaces(sendScope: source)) if (savedMatch(s.name, q) == 0) s];
+        if (saved.isNotEmpty) {
+          to = saved.first;
+        } else {
+          return {'places': [for (final p in await this.search(q, sendScope: source)) _placeOut(p)], if (asStop) 'forStop': true};
+        }
+      }
+      if (to == null) return {'places': const [], if (asStop) 'forStop': true};
+      _placeOut(to);
+      if (asStop) {
+        final added = nav.guiding ? await nav.addStopWhileGuiding(to, diagnostics: () => recorder) : await nav.addStop(to, diagnostics: () => recorder);
+        if (added) await push(sendScope: source);
+        return {'started': nav.guiding, 'id': to.id, 'added': added};
+      }
+      if (nav.guiding) await nav.end(diagnostics: () => recorder);
+      await nav.openDirections(to, diagnostics: () => recorder);
+      // Siri says "Starting the route to <name>" itself: the phone's opening line is left out for this start.
+      if (start && nav.route != null) await nav.start(quietOpening: fromSiri, diagnostics: () => recorder);
+      // Siri says the route's time and distance itself, in the words of the opening line that is left out for it.
+      final summary = nav.guiding ? nav.routeSummary : null;
+      return {'started': nav.guiding, 'id': to.id, 'name': to.name, 'lat': to.lat, 'lon': to.lon, 'summary': ?summary};
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 }
 
@@ -601,45 +739,108 @@ const String kPromptNone = 'none';
 /// On an iPhone with its car screen attached the car side says how iOS wants the prompt given. For a short one it has played
 /// a tone itself; for that and for none the phone's voice says nothing. Any other answer, or none, and the prompt is spoken.
 class CarAwareSpeaker implements Speaker {
-  CarAwareSpeaker(this.inner, {required this.car}) {
+  CarAwareSpeaker(this.inner, {required this.car, this.diagnostics}) {
     final idle = inner;
     if (idle is IdleSpeaker) {
       idle.onIdle = () {
+        final recorder = diagnosticRecorder(diagnostics);
+        final source = CarSendScope._(recorder, null);
         try {
-          unawaited(car()?.promptDone());
-        } catch (_) {}
+          unawaited(car()?.promptDone(sendScope: source));
+        } catch (e) { _carFailure(_carSpan(recorder, DiagnosticSuboperation.carPromptDone), e); }
       };
     }
   }
 
+  final DiagnosticRecorderGetter? diagnostics;
   final Speaker inner;
   final CarBridge? Function() car;
 
   @override
   Future<void> speak(String text) async {
-    // Nothing to say: the car side is not asked, so it neither makes the audio session active nor plays a tone for it.
-    if (text.trim().isEmpty) return;
-    final bridge = car();
-    String? how;
+    final recorder = diagnosticRecorder(diagnostics);
+    final source = CarSendScope._(recorder, null);
+    final span = _carSpan(recorder, DiagnosticSuboperation.carSpeak);
     try {
-      how = await bridge?.prompt(text);
-    } catch (_) {}
-    final silent = how == kPromptShort || how == kPromptNone;
-    // What the car side answered, and where the phone app was (no words of the prompt: roads, places). Only with a car
-    // attached.
-    if (bridge != null && bridge.connected.value) {
-      logInfo("Car prompts: the car side answered ${how ?? 'nothing'} with the app ${WidgetsBinding.instance.lifecycleState?.name ?? 'not started'}; "
-          "the phone's voice ${silent ? 'stays silent' : 'speaks'}");
-    }
-    if (silent) return;
-    await inner.speak(text);
+      // Nothing to say: the car side is not asked, so it neither makes the audio session active nor plays a tone for it.
+      if (text.trim().isEmpty) return;
+      final bridge = car();
+      String? how;
+      try {
+        how = await bridge?.prompt(text, sendScope: source);
+      } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _carReason(e)); }
+      final silent = how == kPromptShort || how == kPromptNone;
+      // What the car side answered, and where the phone app was (no words of the prompt: roads, places). Only with a car
+      // attached.
+      if (bridge != null && bridge.connected.value) {
+        logInfo("Car prompts: the car side answered ${how ?? 'nothing'} with the app ${WidgetsBinding.instance.lifecycleState?.name ?? 'not started'}; "
+            "the phone's voice ${silent ? 'stays silent' : 'speaks'}");
+      }
+      if (silent) return;
+      await inner.speak(text);
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   @override
   Future<void> stop() async {
-    await inner.stop();
+    final recorder = diagnosticRecorder(diagnostics);
+    final source = CarSendScope._(recorder, null);
+    final span = _carSpan(recorder, DiagnosticSuboperation.carPromptStop);
     try {
-      await car()?.promptStop();
-    } catch (_) {}
+      await inner.stop();
+      try {
+        await car()?.promptStop(sendScope: source);
+      } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _carReason(e)); }
+    } catch (e) { _carFailure(span, e); rethrow; }
+    finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
+  }
+}
+
+DiagnosticSpan? _carSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation) =>
+    diagnosticBegin(() => recorder, DiagnosticOperation.carCapability, suboperation: operation);
+void _carEnd(DiagnosticSpan? span, DiagnosticOutcome outcome, [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span?.isOpen == true) span?.end(outcome, reason: reason);
+}
+DiagnosticReason _carReason(Object error) => error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+    : error is MissingPluginException ? DiagnosticReason.unsupported : error is TimeoutException ? DiagnosticReason.timeout
+    : error is FormatException ? DiagnosticReason.decode : DiagnosticReason.exception;
+void _carFailure(DiagnosticSpan? span, Object error) => _carEnd(span,
+    error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled
+        : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed, _carReason(error));
+
+/// Opaque immutable source for owned car calls; an empty source preserves explicit off.
+/// It carries no vehicle, route, speech, payload or remote identity.
+class CarSendScope {
+  CarSendScope._(DiagnosticRecorder? recorder, this._gate)
+      : _owner = recorder == null ? null : WeakReference(recorder), _fallback = null;
+  CarSendScope._fallback(CarSendScope source, DiagnosticSpan? span)
+      : _owner = source._owner, _gate = source._gate,
+        _fallback = span == null ? null : WeakReference(span);
+  final WeakReference<DiagnosticRecorder>? _owner;
+  final _CarSendFailureGate? _gate;
+  final WeakReference<DiagnosticSpan>? _fallback;
+  DiagnosticRecorder? get _recorder => _owner?.target;
+  CarSendScope _withFallback(DiagnosticSpan? span) => _gate == null ? CarSendScope._fallback(this, span) : this;
+  void _failed(Object error) {
+    final gate = _gate;
+    if (gate != null) { gate.failed(error); }
+    else { _carFailure(_fallback?.target, error); }
+  }
+}
+
+// One weak token per recorded connection. Pending sends keep only their original token;
+// a late old completion cannot consume a replacement token's first-error gate.
+class _CarSendFailureGate {
+  _CarSendFailureGate(DiagnosticRecorder recorder, this.connection) : owner = WeakReference(recorder);
+  final WeakReference<DiagnosticRecorder> owner;
+  final int connection;
+  bool reported = false;
+  void failed(Object error) {
+    if (reported) return;
+    final span = _carSpan(owner.target, DiagnosticSuboperation.carSendFailure);
+    if (span == null) return;
+    reported = true;
+    _carFailure(span, error);
   }
 }

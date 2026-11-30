@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
+import 'browse/zim_download_test.dart' show FakeKiwix;
 
 import 'package:cache/browse/zim_download.dart';
 import 'package:cache/maps/geo.dart';
@@ -11,6 +14,8 @@ import 'package:cache/regions/ui/region_actions.dart';
 import 'package:cache/regions/ui/region_page.dart';
 import 'package:cache/regions/ui/regions_list_sheet.dart';
 import 'package:cache/regions/ui/regions_screen.dart';
+import 'package:cache_search/diagnostics.dart';
+import '../../packages/cache_search/test/component_recording_fixture.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -54,6 +59,8 @@ final _nevada = _pack('nevada', 'Nevada', [-120.7, 34.5, -113.3, 42.5], 250 << 2
 
 /// The download of a pack: the bytes written to the hidden file, its URL and checksum noted.
 class _Packs extends ZimDownloader {
+  _Packs({this.failure});
+  final DownloadException? failure;
   final List<(Uri, String?)> fetched = [];
 
   @override
@@ -68,6 +75,7 @@ class _Packs extends ZimDownloader {
     CancelToken? cancel,
   }) async {
     fetched.add((url, expectedSha256));
+    if (failure != null) throw failure!;
     await part.writeAsBytes(utf8.encode('pack'));
     return DownloadResult(file: part, bytes: 4, verified: true, checksumKind: 'sha256');
   }
@@ -84,7 +92,99 @@ Future<void> _settleUntil(WidgetTester tester, bool Function() done, {int turns 
   await tester.pump(const Duration(milliseconds: 50));
 }
 
+// This one fixture exercises the owned default client against its local server.
+// Keep Flutter's global HTTP override untouched for every other widget test.
+class _LocalFixtureHttp extends HttpOverrides {}
+
 void main() {
+  testWidgets('region default downloader retains operation recording across a stop/restart', (tester) async {
+    final first = componentRecording(), second = componentRecording(generation: 2);
+    var current = first;
+    Future<DiagnosticSnapshot>? stopped;
+    var switched = false;
+    final body = Uint8List.fromList(List.generate(4096, (i) => i % 251));
+    final fake = FakeKiwix(body); await tester.runAsync(fake.start);
+    final s = await SettingsRig.create(tester);
+    final core = FakeRegions(tileDir: '${s.dir.path}/regions/tiles/2026-10');
+    Directory(core.tileDir).createSync(recursive: true);
+    final pack = {..._idaho, 'bytes': body.length + 100, 'files': {'offroad.sqlite': {
+      'path': 'offroad-2026-10/idaho/offroad.sqlite', 'url': fake.url.toString(),
+      'bytes': body.length, 'sha256': sha256.convert(body).toString()}}};
+    final offroadWeb = FakeWeb()..files['${kOffroadBaseUrl}current.json'] = utf8.encode(_catalogue([pack]));
+    final catalogue = RegionCatalogue(dir: () async => Directory('${s.dir.path}/region-catalogue'), fetch: regionWeb().fetch);
+    final regions = RegionsState(policy: s.policy, supportDir: () async => s.dir, catalogue: catalogue,
+      maps: s.maps, opener: (_) async => core,
+      offroadCatalogue: OffroadCatalogue(dir: () async => Directory('${s.dir.path}/region-catalogue'), fetch: offroadWeb.fetch),
+      diagnostics: () => current);
+    regions.addListener(() {
+      if (!switched && first.snapshot().records.any((e) => e.kind == DiagnosticRecordKind.spanStart &&
+          e.suboperation == DiagnosticSuboperation.regionPackFetch)) {
+        switched = true;
+        stopped = first.stop(drainBudget: const Duration(seconds: 1));
+        current = second;
+      }
+    });
+    await tester.runAsync(() => HttpOverrides.runWithHttpOverrides(() async {
+      await s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+      await regions.init();
+      final county = (await catalogue.shard('us'))[_county]!;
+      await catalogue.geometry(county);
+      await regions.download(county, routing: true, map: false, offroad: true, anyway: true);
+    }, _LocalFixtureHttp()));
+    final file = File('${s.dir.path}/regions/offroad/offroad-2026-10/idaho/offroad.sqlite');
+    await _settleUntil(tester, file.existsSync);
+    await tester.runAsync(() async { await stopped; });
+    expect(switched, true);
+    expect(file.readAsBytesSync(), body);
+    expect(second.snapshot().records.where((e) => e.operation == DiagnosticOperation.download ||
+      e.operation == DiagnosticOperation.verify || e.operation == DiagnosticOperation.publish ||
+      e.suboperation == DiagnosticSuboperation.regionPackRemoteFetch), isEmpty);
+    await tester.pumpWidget(const SizedBox()); regions.dispose(); await s.dispose(tester); await tester.runAsync(fake.stop);
+    await tester.runAsync(() => second.stop(drainBudget: const Duration(seconds: 1)));
+  });
+
+  testWidgets('diagnostic region pack publication follows accepted verification and never a failed checksum', (tester) async {
+    for (final enabled in [false, true]) {
+      for (final mismatch in [false, true]) {
+        final recording = componentRecording();
+        final s = await SettingsRig.create(tester);
+        final core = FakeRegions(tileDir: '${s.dir.path}/regions/tiles/2026-10');
+        Directory(core.tileDir).createSync(recursive: true);
+        final offroadWeb = FakeWeb()..files['${kOffroadBaseUrl}current.json'] = utf8.encode(_catalogue([_idaho]));
+        final catalogue = RegionCatalogue(dir: () async => Directory('${s.dir.path}/region-catalogue'), fetch: regionWeb().fetch);
+        final packs = _Packs(failure: mismatch ? const DownloadException('private-path/message', code: 'checksum') : null);
+        final regions = RegionsState(policy: s.policy, supportDir: () async => s.dir, catalogue: catalogue,
+          maps: s.maps, opener: (_) async => core,
+          offroadCatalogue: OffroadCatalogue(dir: () async => Directory('${s.dir.path}/region-catalogue'), fetch: offroadWeb.fetch),
+          packDownloader: packs, diagnostics: enabled ? () => recording : null);
+        await tester.runAsync(() async {
+          await s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+          await regions.init();
+          final county = (await catalogue.shard('us'))[_county]!;
+          await catalogue.geometry(county);
+          await regions.download(county, routing: true, map: false, offroad: true, anyway: true);
+        });
+        await _settleUntil(tester, () => packs.fetched.isNotEmpty &&
+          (mismatch || File('${s.dir.path}/regions/offroad/offroad-2026-10/idaho/offroad.sqlite').existsSync()) &&
+          (!enabled || componentEnds(recording).any((e) => e.suboperation == DiagnosticSuboperation.regionPackFetch)));
+        final file = File('${s.dir.path}/regions/offroad/offroad-2026-10/idaho/offroad.sqlite');
+        expect(file.existsSync(), !mismatch);
+        if (enabled) {
+          final publications = componentEnds(recording).where((e) => e.suboperation == DiagnosticSuboperation.regionPackPublish);
+          expect(publications.length, mismatch ? 0 : 1);
+          if (mismatch) {
+            expect(componentEnds(recording).singleWhere((e) => e.suboperation == DiagnosticSuboperation.regionPackFetch).reason, DiagnosticReason.verification);
+          } else {
+            expect(publications.single.outcome, DiagnosticOutcome.succeeded);
+          }
+        }
+        expect(componentExport(recording), isNot(contains('private-path')));
+        await tester.pumpWidget(const SizedBox()); regions.dispose(); await s.dispose(tester);
+        await recording.stop(drainBudget: const Duration(seconds: 1));
+      }
+    }
+  });
+
   group('the catalogue and the packs a region needs', () {
     final packs = parseOffroadCatalogue(_catalogue([_idaho, _utah, _nevada, {'id': 'broken'}]));
 

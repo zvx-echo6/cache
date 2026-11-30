@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import '../chat/system_prompt.dart';
 import '../chat/navigation_action.dart';
@@ -12,9 +13,10 @@ import 'core_numbering.dart';
 /// through the core's dispatch (cs_tool). It numbers sources in the chat's [CoreNumbering] conversation, which
 /// is the one saved and restored with the chat; that numbering is freed by the loop, not here.
 class CoreToolHost implements ToolHost {
-  CoreToolHost({required this.core, required this.numbering, this.lookupRoute, this.queryVector, this.runAction, this.onWebSearch});
+  CoreToolHost({required this.core, required this.numbering, this.lookupRoute, this.queryVector, this.runAction, this.onWebSearch, this.diagnostics});
 
   final SearchCore core;
+  final DiagnosticRecorderGetter? diagnostics;
   final CoreNumbering numbering;
   final Future<MapRoute> Function(String routeId)? lookupRoute;
 
@@ -77,37 +79,53 @@ class CoreToolHost implements ToolHost {
   Future<List<Map<String, dynamic>>> schemas() => core.toolSchemas();
 
   @override
-  Future<HostToolResult> call(String name, Map<String, dynamic> args, DateTime now) async {
-    var sent = args;
-    final query = args['query'];
-    final timing = Stopwatch()..start();
-    if (name == 'search' && query is String && queryVector != null) {
-      final v = await queryVector!(query);
-      if (v != null) sent = {...args, 'query_vector': v.toJson()};
+  Future<HostToolResult> call(String name, Map<String, dynamic> args, DateTime now) {
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.toolCall, suboperation: diagnosticToolSuboperation(name));
+    return runWithDiagnosticContext(span, () => _call(name, args, now, span));
+  }
+
+  Future<HostToolResult> _call(String name, Map<String, dynamic> args, DateTime now, DiagnosticSpan? span) async {
+    var outcome = DiagnosticOutcome.completedUnknown;
+    try {
+      var sent = args;
+      final query = args['query'];
+      final timing = Stopwatch()..start();
+      if (name == 'search' && query is String && queryVector != null) {
+        final v = await queryVector!(query);
+        if (v != null) sent = {...args, 'query_vector': v.toJson()};
+      }
+      final embedMs = timing.elapsedMilliseconds;
+      final conv = await numbering.conversation;
+      final o = await conv.tool(name, sent, now: isoWithOffset(now));
+      if (name == 'web_search') onWebSearch?.call(o.content);
+      if (name == 'search') logInfo('Search timing: embed $embedMs ms, core ${timing.elapsedMilliseconds - embedMs} ms');
+      var content = o.content;
+      var ids = [for (final i in o.ids) NumberedAddress(n: i.n, address: i.address, title: i.title, link: i.link, time: i.time, pdfPage: i.pdfPage, quote: i.quote, timeEnd: i.timeEnd, lang: i.lang)];
+      final run = name == 'act' ? hostRun(content) : null;
+      if (run != null) {
+        // A read or open action: the app runs it and the core's answer to the reply is what the model sees, numbered in this chat.
+        final before = {for (final i in await conv.ids()) i.n};
+        final fields = run['fields'] is Map ? (run['fields'] as Map).cast<String, dynamic>() : <String, dynamic>{};
+        final result = runAction == null
+            ? {'ok': false, 'error': {'type': 'unknown_action', 'detail': 'This action is not installed.'}}
+            : await runAction!(run['action'] as String, fields);
+        // Existing action contract fields, not the model-visible tool text.
+        if (result['ok'] == false) outcome = DiagnosticOutcome.failed;
+        if (result['ok'] == true && result['status'] == 'done') outcome = DiagnosticOutcome.succeeded;
+        content = await conv.actFinish(run['run_id'] as String, finishReply(result));
+        ids = [for (final i in await conv.ids()) if (!before.contains(i.n)) NumberedAddress(n: i.n, address: i.address, title: i.title, link: i.link, time: i.time, pdfPage: i.pdfPage, quote: i.quote, timeEnd: i.timeEnd, lang: i.lang)];
+      }
+      final result = HostToolResult(
+        content: content,
+        ids: ids,
+        navigationActions: await actionsFor(name, content, ids, lookupRoute ?? core.mapRouteById),
+      );
+      span?.end(outcome, reason: outcome == DiagnosticOutcome.succeeded ? DiagnosticReason.none : DiagnosticReason.unknown);
+      return result;
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     }
-    final embedMs = timing.elapsedMilliseconds;
-    final conv = await numbering.conversation;
-    final o = await conv.tool(name, sent, now: isoWithOffset(now));
-    if (name == 'web_search') onWebSearch?.call(o.content);
-    if (name == 'search') logInfo('Search timing: embed $embedMs ms, core ${timing.elapsedMilliseconds - embedMs} ms');
-    var content = o.content;
-    var ids = [for (final i in o.ids) NumberedAddress(n: i.n, address: i.address, title: i.title, link: i.link, time: i.time, pdfPage: i.pdfPage, quote: i.quote, timeEnd: i.timeEnd, lang: i.lang)];
-    final run = name == 'act' ? hostRun(content) : null;
-    if (run != null) {
-      // A read or open action: the app runs it and the core's answer to the reply is what the model sees, numbered in this chat.
-      final before = {for (final i in await conv.ids()) i.n};
-      final fields = run['fields'] is Map ? (run['fields'] as Map).cast<String, dynamic>() : <String, dynamic>{};
-      final result = runAction == null
-          ? {'ok': false, 'error': {'type': 'unknown_action', 'detail': 'This action is not installed.'}}
-          : await runAction!(run['action'] as String, fields);
-      content = await conv.actFinish(run['run_id'] as String, finishReply(result));
-      ids = [for (final i in await conv.ids()) if (!before.contains(i.n)) NumberedAddress(n: i.n, address: i.address, title: i.title, link: i.link, time: i.time, pdfPage: i.pdfPage, quote: i.quote, timeEnd: i.timeEnd, lang: i.lang)];
-    }
-    return HostToolResult(
-      content: content,
-      ids: ids,
-      navigationActions: await actionsFor(name, content, ids, lookupRoute ?? core.mapRouteById),
-    );
   }
 
   @override

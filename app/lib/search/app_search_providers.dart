@@ -1,3 +1,4 @@
+import 'package:cache_search/diagnostics.dart';
 import 'package:cache_search/cache_search.dart' show GeoPoint, MapPlace, SearchHit;
 import 'package:flutter/material.dart';
 
@@ -33,7 +34,9 @@ bool isEpubHit(String address) => address.startsWith('zimepub:');
 
 /// The Library: the items by name, and the pages that match (the search core's search of the ZIMs and libraries): ZIM
 /// pages, passages of PDFs, words said in videos (their captions) and passages of EPUB books.
-class LibrarySearchProvider implements AppSearchProvider {
+class LibrarySearchProvider implements AppSearchProvider, DiagnosticSearchProvider {
+  @override
+  DiagnosticSuboperation get diagnosticSuboperation => DiagnosticSuboperation.searchLibrary;
   LibrarySearchProvider({required this.sources, required this.openZim, required this.openAddress, this.openVideo, this.openPassage});
 
   final SourcesState sources;
@@ -124,10 +127,13 @@ class LibrarySearchProvider implements AppSearchProvider {
 
 /// Places and addresses: the saved places that match first (saved_first.dart), then the map's own place search, nearest to
 /// where the phone is.
-class PlacesSearchProvider implements AppSearchProvider {
-  PlacesSearchProvider({required this.backend, required this.near, required this.open, this.distance});
+class PlacesSearchProvider implements AppSearchProvider, DiagnosticSearchProvider {
+  @override
+  DiagnosticSuboperation get diagnosticSuboperation => DiagnosticSuboperation.searchProvider;
+  PlacesSearchProvider({required this.backend, required this.near, required this.open, this.distance, this.diagnostics});
 
   final MapBackend backend;
+  final DiagnosticRecorderGetter? diagnostics;
   final GeoPoint? Function() near;
   final void Function(MapPlace p) open;
 
@@ -143,16 +149,22 @@ class PlacesSearchProvider implements AppSearchProvider {
   @override
   Future<List<AppSearchResult>> search(String query, {int limit = 8}) async {
     var saved = const <MapPlace>[];
+    final savedSpan = diagnosticBegin(diagnostics, DiagnosticOperation.search, suboperation: DiagnosticSuboperation.searchPlacesSaved);
     try {
-      saved = [for (final s in await backend.savedPlaces()) savedAsPlace(s)];
+      saved = [for (final s in await runWithDiagnosticContext(savedSpan, backend.savedPlaces)) savedAsPlace(s)];
+      savedSpan?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: saved.length});
     } catch (_) {
+      savedSpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       // No saved places from this core: the place search alone.
     }
     var found = const <MapPlace>[];
     if (backend.available) {
+      final nearbySpan = diagnosticBegin(diagnostics, DiagnosticOperation.search, suboperation: DiagnosticSuboperation.searchPlacesNearby);
       try {
-        found = (await backend.search(query, near: near(), limit: limit)).results;
+        found = (await runWithDiagnosticContext(nearbySpan, () => backend.search(query, near: near(), limit: limit))).results;
+        nearbySpan?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.count: found.length});
       } catch (_) {
+        nearbySpan?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
         if (saved.isEmpty) rethrow;
       }
     }
@@ -178,7 +190,9 @@ class PlacesSearchProvider implements AppSearchProvider {
 }
 
 /// Maps: the layers by name (opening one shows it on the map).
-class LayersSearchProvider implements AppSearchProvider {
+class LayersSearchProvider implements AppSearchProvider, DiagnosticSearchProvider {
+  @override
+  DiagnosticSuboperation get diagnosticSuboperation => DiagnosticSuboperation.searchMapLayers;
   LayersSearchProvider({required this.maps, required this.open});
 
   final MapsState maps;

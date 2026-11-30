@@ -23,11 +23,13 @@ include = ["src/**", "tests/**", "!tests/**/__pycache__/**", "!tests/**/*.pyc", 
 path = "src/lib.rs"
 
 [features]
+cache-diagnostics = ["dep:tracing", "tracing?/attributes", "prns-core/cache-diagnostics"]
 default = []
 log = ["dep:log"]
 linux-packet = ["dep:libc"]
 
 [dependencies]
+tracing = { version = "=0.1.44", optional = true, default-features = false, features = ["std"] }
 cfg-if = "1.0"
 portable-atomic = { version = "1", default-features = false, features = ["fallback", "std"] }
 

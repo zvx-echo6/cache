@@ -8,3 +8,5 @@ export 'embed_remote.dart' show EmbedHttp, EmbedRemoteException, ServerEmbedderS
 export 'load_options.dart' show llamaLoadOptions, kDefaultPrereadMbps;
 export 'warm_result.dart' show WarmResult, WarmOutcome;
 export 'warm_stop.dart' show WarmStopPolicy, StopAction;
+
+export 'llama_observation.dart' show LlamaOperation, LlamaPhase, LlamaOutcome, LlamaReason, LlamaCounters, LlamaObservation, LlamaObservationFactory;

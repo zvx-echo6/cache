@@ -608,6 +608,8 @@ pub(super) enum RestorationDisconnectAction {
 }
 
 pub(super) struct CentralPeerSession {
+    #[cfg(feature="cache-diagnostics")]
+    diagnostic_ack_owner:Option<tracing::Span>,
     address: BleAddress,
     control_tx: tokio_mpsc::Sender<Control>,
     completion_tx: Option<oneshot::Sender<DialCompletion>>,
@@ -632,6 +634,8 @@ impl CentralPeerSession {
             data_tx,
             profile: CentralProfile::Discovering,
             restoration: RestorationRecovery::NotRequired,
+            #[cfg(feature="cache-diagnostics")]
+            diagnostic_ack_owner:None,
             acknowledged_write: None,
             unacknowledged_write: None,
         }
@@ -989,6 +993,11 @@ impl CentralPeerSession {
             return false;
         }
         if let Some(pending) = self.acknowledged_write.take() {
+            #[cfg(feature="cache-diagnostics")]
+            {
+                let owner=self.diagnostic_ack_owner.take().unwrap_or_else(tracing::Span::none);
+                tracing::info!(target:"cache::diagnostics",parent:&owner,operationCode=6u64,phaseCode=4u64,outcomeCode=if result.is_ok(){1u64}else{2u64},reasonCode=if result.is_ok(){0u64}else{51u64},inbound=false);
+            }
             pending.complete(result);
         }
         true
@@ -1026,7 +1035,16 @@ pub(super) struct DialCommand {
 // the single serial CoreBluetooth dispatch queue; the embedded session is Send.
 unsafe impl Send for DialCommand {}
 
+#[cfg(feature="cache-diagnostics")]
+static DIAGNOSTIC_OBJECTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="cache-diagnostics")]
+fn diagnostic_object()->u64 {
+    DIAGNOSTIC_OBJECTS.try_update(Ordering::AcqRel,Ordering::Relaxed,|n|(n<((1u64<<53)-1)).then_some(n+1)).ok().map(|n|n+1).unwrap_or(0)
+}
+
 pub(super) struct CentralDelegateIvars {
+    #[cfg(feature="cache-diagnostics")]
+    diagnostic_object:u64,
     manager_signals: ManagerSignalSender,
     sighting_wake: tokio_mpsc::Sender<()>,
     manager: RefCell<Option<SendCentralManager>>,
@@ -1223,6 +1241,8 @@ define_class!(
 
         #[unsafe(method(centralManager:didConnectPeripheral:))]
         fn did_connect(&self, central: &CBCentralManager, peripheral: &CBPeripheral) {
+            #[cfg(feature="cache-diagnostics")]
+            tracing::info!(target:"cache::diagnostics",objectKindCode=6u64,objectGeneration=self.ivars().diagnostic_object,operationCode=3u64,phaseCode=4u64,outcomeCode=0u64,reasonCode=0u64,inbound=false);
             if !self.ivars().radio_enabled.load(Ordering::Acquire) {
                 // A connect completion can race the queued logical shutdown. Remove the exact
                 // registry owner before cancelling so the later drain cannot cancel it twice; if
@@ -1254,6 +1274,8 @@ define_class!(
             peripheral: &CBPeripheral,
             error: Option<&NSError>,
         ) {
+            #[cfg(feature="cache-diagnostics")]
+            tracing::info!(target:"cache::diagnostics",objectKindCode=6u64,objectGeneration=self.ivars().diagnostic_object,operationCode=3u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=53u64,inbound=false);
             crate::diagnostic_log::warn!("bluetooth: dial connect FAILED: {error:?}");
             self.disconnect_peer(core_bluetooth_peer_id(peripheral));
         }
@@ -1265,6 +1287,8 @@ define_class!(
             peripheral: &CBPeripheral,
             error: Option<&NSError>,
         ) {
+            #[cfg(feature="cache-diagnostics")]
+            tracing::info!(target:"cache::diagnostics",objectKindCode=6u64,objectGeneration=self.ivars().diagnostic_object,operationCode=7u64,phaseCode=6u64,outcomeCode=9u64,reasonCode=53u64,inbound=false);
             let peer_id = core_bluetooth_peer_id(peripheral);
             self.ivars()
                 .discovery_guard
@@ -1744,6 +1768,8 @@ impl CentralDelegate {
         restored_capacity: usize,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(CentralDelegateIvars {
+            #[cfg(feature="cache-diagnostics")]
+            diagnostic_object:diagnostic_object(),
             manager_signals,
             sighting_wake,
             manager: RefCell::new(None),
@@ -1955,7 +1981,10 @@ impl CentralDelegate {
         peripheral: &CBPeripheral,
         peer_id: CoreBluetoothPeerId,
         request: GattWriteRequest,
+        #[cfg(feature="cache-diagnostics")] diagnostic_operation:tracing::Span,
     ) {
+        #[cfg(feature="cache-diagnostics")]
+        let _diagnostic_enter=diagnostic_operation.enter();
         if !self.ivars().radio_enabled.load(Ordering::Acquire) {
             request.complete(Err(MacosBleError::Closed));
             return;
@@ -1983,6 +2012,8 @@ impl CentralDelegate {
                     pending.complete(Err(MacosBleError::QueueFull));
                     return;
                 }
+                #[cfg(feature="cache-diagnostics")]
+                {session.diagnostic_ack_owner=Some(diagnostic_operation.clone());}
                 // SAFETY: the write is issued on the peripheral's CoreBluetooth queue, and the
                 // retained characteristic and NSData remain live for the synchronous message.
                 unsafe {

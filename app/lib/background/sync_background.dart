@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache_search/diagnostics.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
+
 import '../files.dart' show writeStringAtomic;
 import '../platform/app_log.dart';
 import '../platform/battery.dart';
@@ -42,23 +45,39 @@ String syncBackgroundDir(String support) => '$support${Platform.pathSeparator}ba
 File syncConfigFile(String support) => File('${syncBackgroundDir(support)}${Platform.pathSeparator}sync-config.json');
 
 /// Writes the settings the background run opens the engine with.
-Future<void> writeSyncConfig(String support, Map<String, Object?> config) async {
+Future<void> writeSyncConfig(String support, Map<String, Object?> config, {DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundConfigWrite);
   try {
     final f = syncConfigFile(support);
     await f.parent.create(recursive: true);
     await writeStringAtomic(f, jsonEncode(config));
+    _syncEnd(span, DiagnosticOutcome.succeeded);
   } catch (e) {
+    _syncFailure(span, e);
     logError('Background sync: the settings it needs could not be written', error: e);
   }
 }
 
-Map<String, Object?>? readSyncConfig(String support) {
+Map<String, Object?>? readSyncConfig(String support, {DiagnosticRecorderGetter? diagnostics}) {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundConfigRead);
   try {
     final f = syncConfigFile(support);
-    if (!f.existsSync()) return null;
+    if (!f.existsSync()) {
+      _syncEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+      return null;
+    }
     final j = jsonDecode(f.readAsStringSync());
-    return j is Map ? j.cast<String, Object?>() : null;
-  } catch (_) {
+    if (j is! Map) {
+      _syncEnd(span, DiagnosticOutcome.failed, DiagnosticReason.decode);
+      return null;
+    }
+    final value = j.cast<String, Object?>();
+    _syncEnd(span, DiagnosticOutcome.succeeded);
+    return value;
+  } catch (e) {
+    _syncFailure(span, e);
     return null;
   }
 }
@@ -99,17 +118,22 @@ class SyncFacts {
 }
 
 /// Why a run does not go ahead (the words the log gets), or null when it may. The order is the order of the checks.
-String? syncSkipReason(SyncFacts f) {
-  if (!f.configured || !f.enabled) return 'skipped: sharing is not set up';
-  if (!f.linked) return 'skipped: no linked devices';
-  if (!f.readable) return 'skipped: the shared folders cannot be read yet (the phone has not been unlocked since it started)';
-  if (f.appOpen) return 'skipped: Cache is open';
-  if (f.engineRuns) return "skipped: the app's own sync is running";
-  if (f.addRuns) return 'skipped: Add PDF is running';
-  if (f.syncRuns) return 'skipped: another background sync is running';
-  if (f.held != null) return 'held: ${f.held}';
-  if (f.connection == ConnectionKind.none) return 'skipped: no network';
-  if (f.connection == ConnectionKind.mobile && !f.mobileData) return 'skipped: on mobile data, which downloads may not use';
+String? syncSkipReason(SyncFacts f,
+    {void Function(DiagnosticOutcome, DiagnosticReason)? onDiagnosticSkip}) {
+  String skip(String words, DiagnosticOutcome outcome, DiagnosticReason reason) {
+    try { onDiagnosticSkip?.call(outcome, reason); } catch (_) {}
+    return words;
+  }
+  if (!f.configured || !f.enabled) return skip('skipped: sharing is not set up', DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+  if (!f.linked) return skip('skipped: no linked devices', DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+  if (!f.readable) return skip('skipped: the shared folders cannot be read yet (the phone has not been unlocked since it started)', DiagnosticOutcome.skipped, DiagnosticReason.io);
+  if (f.appOpen) return skip('skipped: Cache is open', DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
+  if (f.engineRuns) return skip("skipped: the app's own sync is running", DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+  if (f.addRuns) return skip('skipped: Add PDF is running', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+  if (f.syncRuns) return skip('skipped: another background sync is running', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+  if (f.held != null) return skip('held: ${f.held}', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+  if (f.connection == ConnectionKind.none) return skip('skipped: no network', DiagnosticOutcome.skipped, DiagnosticReason.offline);
+  if (f.connection == ConnectionKind.mobile && !f.mobileData) return skip('skipped: on mobile data, which downloads may not use', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
   return null;
 }
 
@@ -153,67 +177,84 @@ Future<RoundResult> runBoundedRound({
   Duration heldEvery = const Duration(seconds: 10),
   DateTime Function()? clock,
   Future<void> Function(Duration)? sleep,
+  DiagnosticRecorderGetter? diagnostics,
 }) async {
-  final now = clock ?? DateTime.now;
-  final nap = sleep ?? (Duration d) => Future<void>.delayed(d);
-  final start = now();
-  final end = start.add(budget);
-  var nextHeld = start.add(heldEvery);
-  var st = await core.call('status');
-  final before = _sum(st, 'files');
-  RoundResult finish(String why, String words) {
-    final files = _sum(st, 'files');
-    return RoundResult(why, words, arrived: files > before ? files - before : 0, left: _sum(st, 'pending_files'));
-  }
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRound);
+  try {
+    final now = clock ?? DateTime.now;
+    final nap = sleep ?? (Duration d) => Future<void>.delayed(d);
+    final start = now();
+    final end = start.add(budget);
+    var nextHeld = start.add(heldEvery);
+    var st = await core.call('status');
+    final before = _sum(st, 'files');
+    RoundResult finish(String why, String words) {
+      final files = _sum(st, 'files');
+      final result = RoundResult(why, words, arrived: files > before ? files - before : 0, left: _sum(st, 'pending_files'));
+      _syncRoundEnd(span, result);
+      return result;
+    }
 
-  while (true) {
-    final t = now();
-    if (!t.isBefore(end)) {
-      final left = _sum(st, 'pending_files');
-      return finish('time', 'out of time (${budget.inSeconds} s)${left > 0 ? ', $left files still to fetch' : ''}');
+    while (true) {
+      final t = now();
+      if (!t.isBefore(end)) {
+        final left = _sum(st, 'pending_files');
+        return finish('time', 'out of time (${budget.inSeconds} s)${left > 0 ? ', $left files still to fetch' : ''}');
+      }
+      if (stopAsked?.call() ?? false) return finish('asked', 'stopped: Cache needs the engine');
+      if (held != null && !t.isBefore(nextHeld)) {
+        nextHeld = t.add(heldEvery);
+        final why = await held();
+        if (why != null) return finish('held', 'stopped: $why');
+      }
+      await nap(look);
+      st = await core.call('status');
+      alive?.call();
+      final rounds = (st['rounds'] as num?)?.toInt() ?? 0;
+      if (rounds < 1) continue;
+      final pending = _sum(st, 'pending_files');
+      final busy = st['transfer'] != null;
+      if (!busy && pending == 0) {
+        final live = [for (final p in (st['peers'] as List? ?? const [])) if (p is Map && p['live'] == true && p['error'] == null) p].length;
+        if (live == 0) return finish('alone', 'no linked device in reach');
+        final got = _sum(st, 'files') - before;
+        return finish('done', got > 0 ? 'synced with $live of ${(st['peers'] as List).length} devices, $got more files here' : 'synced with $live of ${(st['peers'] as List).length} devices, nothing new');
+      }
+      final paused = st['paused'];
+      if (!busy && paused is String) return finish('paused', 'paused: $paused');
     }
-    if (stopAsked?.call() ?? false) return finish('asked', 'stopped: Cache needs the engine');
-    if (held != null && !t.isBefore(nextHeld)) {
-      nextHeld = t.add(heldEvery);
-      final why = await held();
-      if (why != null) return finish('held', 'stopped: $why');
-    }
-    await nap(look);
-    st = await core.call('status');
-    alive?.call();
-    final rounds = (st['rounds'] as num?)?.toInt() ?? 0;
-    if (rounds < 1) continue;
-    final pending = _sum(st, 'pending_files');
-    final busy = st['transfer'] != null;
-    if (!busy && pending == 0) {
-      final live = [for (final p in (st['peers'] as List? ?? const [])) if (p is Map && p['live'] == true && p['error'] == null) p].length;
-      if (live == 0) return finish('alone', 'no linked device in reach');
-      final got = _sum(st, 'files') - before;
-      return finish('done', got > 0 ? 'synced with $live of ${(st['peers'] as List).length} devices, $got more files here' : 'synced with $live of ${(st['peers'] as List).length} devices, nothing new');
-    }
-    final paused = st['paused'];
-    if (!busy && paused is String) return finish('paused', 'paused: $paused');
+  } catch (e) {
+    _syncFailure(span, e);
+    rethrow;
   }
 }
 
 /// What the files on disk say: whether a device is linked, and whether the links file and the shared folders can be read.
-({bool linked, bool readable}) readSyncFiles(String support) {
+({bool linked, bool readable}) readSyncFiles(String support, {DiagnosticRecorderGetter? diagnostics}) {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundFilesRead);
+  ({bool linked, bool readable}) finish(bool linked, bool readable,
+      DiagnosticOutcome outcome, DiagnosticReason reason) {
+    _syncEnd(span, outcome, reason);
+    return (linked: linked, readable: readable);
+  }
   try {
     final f = File('$support${Platform.pathSeparator}sync${Platform.pathSeparator}sync.json');
-    if (!f.existsSync()) return (linked: false, readable: true);
+    if (!f.existsSync()) return finish(false, true, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
     final String text;
     try {
       text = f.readAsStringSync();
     } catch (_) {
-      return (linked: true, readable: false);
+      return finish(true, false, DiagnosticOutcome.failed, DiagnosticReason.io);
     }
     Object? j;
     try {
       j = jsonDecode(text);
     } catch (_) {
-      return (linked: true, readable: true);
+      return finish(true, true, DiagnosticOutcome.failed, DiagnosticReason.decode);
     }
-    if (j is! Map) return (linked: true, readable: true);
+    if (j is! Map) return finish(true, true, DiagnosticOutcome.failed, DiagnosticReason.decode);
     final peers = j['peers'];
     final linked = peers is! List || peers.isNotEmpty;
     for (final s in (j['shares'] as List? ?? const [])) {
@@ -221,15 +262,15 @@ Future<RoundResult> runBoundedRound({
       if (path is! String) continue;
       try {
         final d = Directory(path);
-        if (!d.existsSync()) return (linked: linked, readable: false);
+        if (!d.existsSync()) return finish(linked, false, DiagnosticOutcome.failed, DiagnosticReason.io);
         d.listSync(followLinks: false).take(1).toList();
       } catch (_) {
-        return (linked: linked, readable: false);
+        return finish(linked, false, DiagnosticOutcome.failed, DiagnosticReason.io);
       }
     }
-    return (linked: linked, readable: true);
+    return finish(linked, true, DiagnosticOutcome.succeeded, DiagnosticReason.none);
   } catch (_) {
-    return (linked: true, readable: false);
+    return finish(true, false, DiagnosticOutcome.failed, DiagnosticReason.io);
   }
 }
 
@@ -267,18 +308,25 @@ Future<String> syncBackgroundJob({
   Duration look = const Duration(seconds: 1),
   DateTime Function()? clock,
   Future<void> Function(Duration)? sleep,
+  DiagnosticRecorderGetter? diagnostics,
 }) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
   final l = lock ?? BackgroundLock(Directory(syncBackgroundDir(support)));
-  final config = readSyncConfig(support);
-  final files = readSyncFiles(support);
+  final config = readSyncConfig(support, diagnostics: () => recorder);
+  final files = readSyncFiles(support, diagnostics: () => recorder);
+  final admission = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
   BatteryReading? b;
   try {
     b = await battery();
-  } catch (_) {}
+  } catch (e) {
+    admission?.event(DiagnosticPhase.ignored, reason: _syncReason(e));
+  }
   ConnectionKind kind;
   try {
     kind = await (connection ?? ConnectivityProbe().current)();
-  } catch (_) {
+  } catch (e) {
+    admission?.event(DiagnosticPhase.ignored, reason: _syncReason(e));
     kind = ConnectionKind.other;
   }
   final facts = SyncFacts(
@@ -294,19 +342,32 @@ Future<String> syncBackgroundJob({
     connection: kind,
     mobileData: mobileData ?? await _mobileDataAllowed(),
   );
-  final skip = syncSkipReason(facts);
+  final skip = syncSkipReason(facts, onDiagnosticSkip: (outcome, reason) {
+    _syncEnd(admission, outcome, reason);
+    _syncEnd(span, outcome, reason);
+  });
   if (skip != null) return skip;
   // No bump of the generation: a sync round changes no state the app keeps; it reads the folders as it opens.
-  if (!l.hold(kSyncWork, bump: false)) return l.appOpen ? 'skipped: Cache is open' : "skipped: the app's own sync or another run holds it";
+  if (!l.hold(kSyncWork, bump: false)) {
+    _syncEnd(admission, DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+    _syncEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+    return l.appOpen ? 'skipped: Cache is open' : "skipped: the app's own sync or another run holds it";
+  }
+  admission?.event(DiagnosticPhase.admitted);
+  _syncEnd(admission, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
   final refresh = Timer.periodic(BackgroundLock.refreshEvery, (_) => l.refresh(kSyncWork));
   SyncCoreLike? core;
   // The engine's own lines about its start are taken every second, while it opens and while it runs, so a start that hangs leaves
   // its last step in the log (the engine never calls into Dart; the lines are asked for).
   final drain = drainLog ?? drainSyncLogToLog;
   final drainTimer = Timer.periodic(const Duration(seconds: 1), (_) => drain());
+  var finalOutcome = DiagnosticOutcome.completedUnknown;
+  var finalReason = DiagnosticReason.unknown;
+  DiagnosticSpan? openingSpan, policySpan;
   try {
     logInfo('Background sync: a round starts (${budget.inSeconds} s at most)');
     try {
+      openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
       final opening = opener({
         ...config!,
         // Iroh only here: the Wi-Fi multicast lock is held by the app, and a round has none, so no multicast runs without it.
@@ -322,15 +383,25 @@ Future<String> syncBackgroundJob({
       });
       try {
         core = await opening.timeout(openLimit);
+        _syncEnd(openingSpan, DiagnosticOutcome.succeeded);
       } on TimeoutException {
+        _syncEnd(openingSpan, DiagnosticOutcome.timedOut, DiagnosticReason.timeout);
+        finalOutcome = DiagnosticOutcome.timedOut;
+        finalReason = DiagnosticReason.timeout;
         // The open is left to finish (it cannot be called back); an engine it opens late is closed at once.
-        unawaited(opening.then((c) => c.close(), onError: (Object _) {}));
+        unawaited(opening.then((c) => _requestLateSyncClose(c, recorder), onError: (Object _) {}));
         drain();
         logInfo('Background sync: the engine did not open within ${openLimit.inSeconds} s; the round is given up');
         return 'skipped: the engine did not open in time';
       }
+      policySpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
       await core.call('set_policy', {'network': true});
+      _syncEnd(policySpan, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
+      _syncFailure(openingSpan, e);
+      _syncFailure(policySpan, e);
+      finalOutcome = _syncFailureOutcome(e);
+      finalReason = _syncReason(e);
       // most likely another engine holds the folder: nothing was started, and the next run tries again
       logInfo('Background sync: the engine could not be opened ($e)');
       return 'skipped: the engine could not be opened';
@@ -341,36 +412,50 @@ Future<String> syncBackgroundJob({
       look: look,
       clock: clock,
       sleep: sleep,
+      diagnostics: () => recorder,
       stopAsked: () => l.stopAsked(kSyncWork) || l.runs(kAddPdfWork),
       held: () async => syncHeld(await battery()),
       alive: () => l.refresh(kSyncWork),
     );
     logInfo('Background sync: ${r.words}');
     return r.words;
+  } catch (e) {
+    finalOutcome = _syncFailureOutcome(e);
+    finalReason = _syncReason(e);
+    rethrow;
   } finally {
     drainTimer.cancel();
     drain();
     refresh.cancel();
+    final closing = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundClose);
     try {
       await core?.close().timeout(const Duration(seconds: 10));
-    } catch (_) {}
+      _syncEnd(closing, core == null ? DiagnosticOutcome.skipped : DiagnosticOutcome.succeeded,
+          core == null ? DiagnosticReason.unavailable : DiagnosticReason.none);
+    } catch (e) {
+      _syncFailure(closing, e);
+    }
     l.release(kSyncWork);
+    _syncEnd(span, finalOutcome, finalReason);
   }
 }
 
 /// Keeps the background sync scheduled while sharing is set up, and cancelled when it is not. Safe to call often. Android: the
 /// periodic job, its network rule following "mobile data for downloads". iPhone: the app-refresh task and the processing task
 /// (iOS decides when, if at all). [android] and [ios] are tests' stand-ins for the platform.
-Future<void> scheduleBackgroundSync({required bool enabled, required bool mobileData, bool? android, bool? ios}) async {
+Future<void> scheduleBackgroundSync({required bool enabled, required bool mobileData, bool? android, bool? ios, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundSchedule);
   final a = android ?? Platform.isAndroid;
   final i = ios ?? Platform.isIOS;
-  if (!a && !i) return;
+  if (!a && !i) { _syncEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unsupported); return; }
   try {
     await backgroundReady;
     if (!enabled) {
       for (final t in [if (a) kSyncTask, if (i) ...[kSyncRefreshTask, kSyncProcessingTask]]) {
         await backgroundScheduler.cancel(t);
       }
+      _syncEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
       return;
     }
     if (a) await backgroundScheduler.periodic(kSyncTask, every: kSyncEvery, constraints: BackgroundPresets.sync(mobileData: mobileData));
@@ -378,7 +463,10 @@ Future<void> scheduleBackgroundSync({required bool enabled, required bool mobile
       await backgroundScheduler.periodic(kSyncRefreshTask, every: kSyncEvery, constraints: BackgroundPresets.network());
       await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(), delay: kSyncEvery);
     }
+    span?.event(DiagnosticPhase.admitted);
+    _syncEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
   } catch (e) {
+    _syncFailure(span, e);
     logError('Background sync could not be scheduled', error: e);
   }
 }
@@ -391,18 +479,75 @@ Future<String> syncRefreshRun({
   required Future<String> Function() sync,
   Future<void> Function()? weather,
   bool? ios,
+  DiagnosticRecorderGetter? diagnostics,
 }) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRefresh);
   String outcome;
   try {
-    outcome = await sync();
+    outcome = await runWithDiagnosticContext(span, sync);
+  } catch (e) {
+    _syncFailure(span, e);
+    rethrow;
   } finally {
     if (ios ?? plat.isIOS) {
+      final weatherSpan = _syncSpan(recorder, DiagnosticSuboperation.weatherBackgroundRun);
       try {
-        await (weather ?? () => runBackgroundUpdate(onlyIfDue: true))();
+        await (weather ?? () => runBackgroundUpdate(onlyIfDue: true, diagnostics: () => recorder))();
+        _syncEnd(weatherSpan, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
       } catch (e, st) {
+        _syncFailure(weatherSpan, e);
         logError('Background weather update (with the sync round) failed', error: e, stack: st);
       }
     }
   }
+  _syncEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
   return outcome;
+}
+
+DiagnosticSpan? _syncSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation suboperation) =>
+    diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun, suboperation: suboperation);
+
+void _syncEnd(DiagnosticSpan? span, DiagnosticOutcome outcome,
+    [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+
+DiagnosticReason _syncReason(Object error) => error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+    : error is TimeoutException ? DiagnosticReason.timeout
+    : error is FormatException ? DiagnosticReason.decode
+    : error is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception;
+
+DiagnosticOutcome _syncFailureOutcome(Object error) => error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code)
+    ? DiagnosticOutcome.cancelled : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed;
+
+void _syncFailure(DiagnosticSpan? span, Object error) => _syncEnd(span, _syncFailureOutcome(error), _syncReason(error));
+
+void _syncRoundEnd(DiagnosticSpan? span, RoundResult result) {
+  if (span == null || !span.isOpen) return;
+  final (outcome, reason) = switch (result.why) {
+    'done' => (DiagnosticOutcome.succeeded, DiagnosticReason.none),
+    'alone' => (DiagnosticOutcome.completedUnknown, DiagnosticReason.unavailable),
+    'time' => (DiagnosticOutcome.timedOut, DiagnosticReason.timeout),
+    'asked' => (DiagnosticOutcome.cancelled, DiagnosticReason.lifecycle),
+    'held' || 'paused' => (DiagnosticOutcome.held, DiagnosticReason.policyHeld),
+    _ => (DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown),
+  };
+  span.end(outcome, reason: reason,
+      measures: {DiagnosticMeasure.completed: result.arrived, DiagnosticMeasure.count: result.left});
+}
+
+// Preserve the exact close Future and its original unawaited error behavior.
+// This is request admission only, never an asynchronous close acknowledgement.
+Future<void> _requestLateSyncClose(SyncCoreLike core, DiagnosticRecorder? recorder) {
+  final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundLateClose);
+  try {
+    final closing = core.close();
+    span?.event(DiagnosticPhase.admitted);
+    _syncEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    return closing;
+  } catch (e) {
+    _syncFailure(span, e);
+    rethrow;
+  }
 }

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 
 import '../actions/setup_status.dart' show setupAge;
@@ -196,6 +197,7 @@ class WeatherState extends ChangeNotifier {
     this.catalogueFiles,
     this.liveFiles,
     this.onPlan,
+    this.diagnostics,
     required this.builtIns,
     this.position,
     this.regions,
@@ -217,6 +219,7 @@ class WeatherState extends ChangeNotifier {
        _ownFetch = ownFetch ?? fetchOwnAddress,
        _now = clock ?? DateTime.now;
 
+  final DiagnosticRecorderGetter? diagnostics;
   final AppSettings settings;
   final DataPolicy policy;
   final LiveCore core;
@@ -581,52 +584,75 @@ class WeatherState extends ChangeNotifier {
   /// Checks [raw] with one real download from the provider and, only if it is accepted, keeps it in secure storage, hands it to the
   /// core (memory only) and, when [switchOn], switches [forSource] on. A key that fails the check is not saved. The key is never
   /// shown again and is in no message.
-  Future<KeyCheck> saveKey(Connector forSource, String raw, {bool switchOn = true}) async {
-    final alias = forSource.keyAlias;
-    if (alias == null) return const KeyCheck.failed('This source needs no key.');
-    final key = raw.trim();
-    if (key.isEmpty) return const KeyCheck.failed('Paste your key first.');
-    final KeyCheck r = await _checkKey(forSource, key);
-    if (!r.ok) return r;
+  Future<KeyCheck> saveKey(Connector forSource, String raw, {bool switchOn = true, DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
     try {
-      await secrets.write(secretName(alias), key);
-    } catch (_) {
-      return const KeyCheck.failed("The key was accepted but couldn't be saved on this device.");
+      final alias = forSource.keyAlias;
+      if (alias == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const KeyCheck.failed('This source needs no key.'); }
+      final key = raw.trim();
+      if (key.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const KeyCheck.failed('Paste your key first.'); }
+      final KeyCheck r = await _checkKey(forSource, key, diagnostics: () => recorder);
+      if (!r.ok) { _weatherEnd(span, DiagnosticOutcome.failed, DiagnosticReason.unknown); return r; }
+      final storage = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
+      try {
+        await secrets.write(secretName(alias), key);
+        _weatherEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _weatherFailure(storage, e);
+        _weatherFailure(span, e);
+        return const KeyCheck.failed("The key was accepted but couldn't be saved on this device.");
+      }
+      _keys.add(alias);
+      for (final u in sourcesUsingKey(alias)) {
+        final h = _health[u.id];
+        if (h != null && (h.failure == SourceFailure.keyRejected || h.failure == SourceFailure.keyMissing)) _health.remove(u.id);
+      }
+      if (switchOn) settings.setLiveSourcesOn({..._same(forSource.id)}, true);
+      notifyListeners();
+      await _applyAll(diagnostics: () => recorder);
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      return r;
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
-    _keys.add(alias);
-    for (final u in sourcesUsingKey(alias)) {
-      final h = _health[u.id];
-      if (h != null && (h.failure == SourceFailure.keyRejected || h.failure == SourceFailure.keyMissing)) _health.remove(u.id);
-    }
-    if (switchOn) settings.setLiveSourcesOn({..._same(forSource.id)}, true);
-    notifyListeners();
-    await _applyAll();
-    return r;
   }
 
   /// One real download with [key] (stores nothing): the key sheet's check and a key row's Test.
-  Future<KeyCheck> checkKey(Connector c, String key) => _checkKey(c, key);
+  Future<KeyCheck> checkKey(Connector c, String key, {DiagnosticRecorderGetter? diagnostics}) => _checkKey(c, key, diagnostics: diagnostics);
 
-  Future<KeyCheck> _checkKey(Connector c, String key) async {
-    final at = _probePlace();
+  Future<KeyCheck> _checkKey(Connector c, String key, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.weatherKeyCheck);
     try {
-      final r = await core.preview({
-        'definition': c.def,
-        'place': {'lat': at.lat, 'lon': at.lon, 'name': 'Key check'},
-        'api_key': key,
-        'now': isoWithOffset(_now()),
-        'max_items': 1,
-        'raw_chars': 400,
-      });
-      // A provider that answers a bad key with a page of its own comes back as a response the mapping cannot read.
-      if (r['mapping_error'] != null) {
-        return KeyCheck.failed("${_providerOf(c)} didn't accept this key, or answered with something Cache couldn't read. Check you copied all of it.", kind: KeyFailure.refused);
+      final at = _probePlace();
+      try {
+        final r = await core.preview({
+          'definition': c.def,
+          'place': {'lat': at.lat, 'lon': at.lon, 'name': 'Key check'},
+          'api_key': key,
+          'now': isoWithOffset(_now()),
+          'max_items': 1,
+          'raw_chars': 400,
+        });
+        // A provider that answers a bad key with a page of its own comes back as a response the mapping cannot read.
+        if (r['mapping_error'] != null) {
+          _weatherEnd(span, DiagnosticOutcome.failed, DiagnosticReason.decode);
+          return KeyCheck.failed("${_providerOf(c)} didn't accept this key, or answered with something Cache couldn't read. Check you copied all of it.", kind: KeyFailure.refused);
+        }
+        _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+        return const KeyCheck.ok();
+      } on CacheSearchException catch (e) {
+        _weatherFailure(span, e);
+        return KeyCheck.failed(_keyFailureWords(c, e), kind: _keyFailureKind(e));
+      } catch (e) {
+        _weatherFailure(span, e);
+        return const KeyCheck.failed("Couldn't check the key. Try again.");
       }
-      return const KeyCheck.ok();
-    } on CacheSearchException catch (e) {
-      return KeyCheck.failed(_keyFailureWords(c, e), kind: _keyFailureKind(e));
-    } catch (_) {
-      return const KeyCheck.failed("Couldn't check the key. Try again.");
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
   }
 
@@ -671,56 +697,76 @@ class WeatherState extends ChangeNotifier {
 
   /// Forgets the key on this device and in the core. No source is switched off: they keep their switches and quietly use what is on the
   /// device.
-  Future<void> removeKey(String alias) async {
+  Future<void> removeKey(String alias, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeyRemove, write: true);
     try {
-      await secrets.delete(secretName(alias));
-    } catch (_) {}
-    _keys.remove(alias);
-    notifyListeners();
-    await _applyAll();
+      final storage = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeyRemove, write: true);
+      try {
+        await secrets.delete(secretName(alias));
+        _weatherEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) { _weatherFailure(storage, e); }
+      _keys.remove(alias);
+      notifyListeners();
+      await _applyAll(diagnostics: () => recorder);
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
+    }
   }
 
   // ---------------------------------------------------------------- start and the core's view
 
   /// Reads what is kept on the phone, tells the core what it may fetch and holds, and (when due) looks for catalogue updates.
   /// Called once the core has opened.
-  Future<void> start() async {
-    if (_started) return;
-    _store = catalogueFiles != null ? CatalogueStore.files(await catalogueFiles!()) : CatalogueStore((await catalogueDir!()));
+  Future<void> start({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherStart);
     try {
-      _builtIn = [for (final t in await builtIns()) Connector.parse(t)];
+      if (_started) { _weatherEnd(span, DiagnosticOutcome.skipped); return; }
+      _store = catalogueFiles != null ? CatalogueStore.files(await catalogueFiles!()) : CatalogueStore((await catalogueDir!()));
+      try {
+        _builtIn = [for (final t in await builtIns()) Connector.parse(t)];
+      } catch (e) {
+        _weatherFailure(span, e);
+        logError('Built-in live sources', error: e);
+      }
+      _catalogues = _store!.loadAll();
+      _moveLinkedLists();
+      try {
+        await roads?.load();
+        await roads?.migrateIdaho(secrets);
+      } catch (e) {
+        _weatherFailure(span, e);
+        logError('Road sources move', error: e);
+      }
+      _readStatus();
+      _readShown();
+      _readHereData();
+      _readSaved();
+      await _readKeys(diagnostics: () => recorder);
+      _kind = await policy.probe.current();
+      if (_kind != ConnectionKind.none) _lastOnlineAt = _now();
+      settings.addListener(_onSettings);
+      try {
+        _sub = policy.probe.changes.listen(_onConnection);
+      } catch (_) {}
+      _started = true;
+      // What is kept on the phone (the sources that are on, the last data shown, the saved places) shows from here, before the core
+      // has answered anything: the rest of start waits for the core.
+      notifyListeners();
+      await _keepDefaultsOn();
+      await _applyAll(diagnostics: () => recorder);
+      notifyListeners();
+      if (_catalogueDue) {
+        _startupRefresh = refreshCatalogues(diagnostics: () => recorder);
+        unawaited(_startupRefresh);
+      }
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
-      logError('Built-in live sources', error: e);
-    }
-    _catalogues = _store!.loadAll();
-    _moveLinkedLists();
-    try {
-      await roads?.load();
-      await roads?.migrateIdaho(secrets);
-    } catch (e) {
-      logError('Road sources move', error: e);
-    }
-    _readStatus();
-    _readShown();
-    _readHereData();
-    _readSaved();
-    await _readKeys();
-    _kind = await policy.probe.current();
-    if (_kind != ConnectionKind.none) _lastOnlineAt = _now();
-    settings.addListener(_onSettings);
-    try {
-      _sub = policy.probe.changes.listen(_onConnection);
-    } catch (_) {}
-    _started = true;
-    // What is kept on the phone (the sources that are on, the last data shown, the saved places) shows from here, before the core
-    // has answered anything: the rest of start waits for the core.
-    notifyListeners();
-    await _keepDefaultsOn();
-    await _applyAll();
-    notifyListeners();
-    if (_catalogueDue) {
-      _startupRefresh = refreshCatalogues();
-      unawaited(_startupRefresh);
+      _weatherFailure(span, e);
+      rethrow;
     }
   }
 
@@ -738,18 +784,36 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// Reads again which keys are saved (a browser's server keystore changed under this tab).
-  Future<void> rescanKeys() async {
-    await _readKeys();
-    notifyListeners();
+  Future<void> rescanKeys({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeyRescan);
+    try {
+      await _readKeys(diagnostics: () => recorder);
+      notifyListeners();
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
+    }
   }
 
-  Future<void> _readKeys() async {
-    _keys.clear();
-    final aliases = <String>{for (final c in [..._builtIn, for (final k in _catalogues) ...k.connectors, ...?roads?.connectors]) ?c.keyAlias, ...?roads?.allKeyAliases};
-    for (final a in aliases) {
-      try {
-        if ((await secrets.read(secretName(a)))?.isNotEmpty == true) _keys.add(a);
-      } catch (_) {}
+  Future<void> _readKeys({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeyRescan);
+    try {
+      _keys.clear();
+      final aliases = <String>{for (final c in [..._builtIn, for (final k in _catalogues) ...k.connectors, ...?roads?.connectors]) ?c.keyAlias, ...?roads?.allKeyAliases};
+      for (final a in aliases) {
+        final storage = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeyRead);
+        try {
+          if ((await secrets.read(secretName(a)))?.isNotEmpty == true) _keys.add(a);
+          _weatherEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+        } catch (e) { _weatherFailure(storage, e); }
+      }
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
   }
 
@@ -791,7 +855,8 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// Syncs everything the core holds from what is on: the definitions folder, the keys and the fetch policy.
-  Future<void> _applyAll() async {
+  Future<void> _applyAll({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     if (!_started && _store == null) return;
     // a US alert source new in the catalogue goes with "Weather alerts" once (FEMA IPAWS for someone who has NWS alerts on)
     final defaults = [for (final c in _usAlertDefaults) if (!settings.liveDefaultsSeen.contains(c.id)) c];
@@ -799,22 +864,24 @@ class WeatherState extends ChangeNotifier {
       settings.noteLiveDefaults([for (final c in defaults) c.id]);
       if (_weatherAlertsOn) settings.setLiveSourcesOn({for (final c in defaults) c.id}, true);
     }
-    await _syncFolder();
-    await pushKeys();
-    await pushPolicy();
+    await _syncFolder(diagnostics: () => recorder);
+    await pushKeys(diagnostics: () => recorder);
+    await pushPolicy(diagnostics: () => recorder);
     notifyListeners();
   }
 
-  Future<void> _syncFolder() async {
+  Future<void> _syncFolder({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherRegisterSources);
     try {
       if (_folder == null) {
         if (liveFiles != null) {
           final files = await liveFiles!();
-          if (files == null) return;
+          if (files == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
           _folder = LiveFolder.files(files);
         } else {
           final dir = await liveDir!();
-          if (dir == null) return;
+          if (dir == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
           _folder = LiveFolder(dir);
         }
       }
@@ -827,7 +894,9 @@ class WeatherState extends ChangeNotifier {
       final listed = await core.sources();
       _registered = {for (final s in (listed['sources'] as List? ?? const [])) (s as Map)['id'] as String};
       unawaited(publishPlan());
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
+      _weatherFailure(span, e);
       logError('Live sources folder', error: e);
     }
   }
@@ -839,22 +908,36 @@ class WeatherState extends ChangeNotifier {
   Set<String> get registeredIds => Set.unmodifiable(_registered);
 
   /// cs_live_set_key for every source that takes a key: the saved key, or nothing.
-  Future<void> pushKeys() async {
-    for (final c in sources) {
-      final alias = c.keyAlias;
-      if (alias == null) continue;
-      String? key;
-      if (_keys.contains(alias)) {
+  Future<void> pushKeys({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.weatherKeyApply, write: true);
+    try {
+      for (final c in sources) {
+        final alias = c.keyAlias;
+        if (alias == null) continue;
+        String? key;
+        if (_keys.contains(alias)) {
+          final storage = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeyRead);
+          try {
+            key = await secrets.read(secretName(alias));
+            _weatherEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+          } catch (e) { _weatherFailure(storage, e); }
+        }
+        final apply = _weatherKeySpan(recorder, DiagnosticSuboperation.weatherKeyApply, write: true);
         try {
-          key = await secrets.read(secretName(alias));
-        } catch (_) {}
+          await core.setKey(c.id, key);
+          _weatherEnd(apply, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+        } catch (e) {
+          _weatherFailure(apply, e);
+          _weatherFailure(span, e);
+          logError('Live key', error: e);
+          return;
+        }
       }
-      try {
-        await core.setKey(c.id, key);
-      } catch (e) {
-        logError('Live key', error: e);
-        return;
-      }
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
   }
 
@@ -903,22 +986,31 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// cs_live_set_fetch_policy: online, metered, mobile data allowed (updates always use any connection), and the sources that are on.
-  Future<void> pushPolicy() async {
-    final k = await policy.probe.current();
-    _kind = k;
-    final body = <String, dynamic>{
-      'online': k != ConnectionKind.none,
-      'allow_metered': true,
-      'metered': k == ConnectionKind.mobile,
-      'enabled_sources': ([for (final c in enabledSources) c.id]..sort()),
-    };
-    final text = jsonEncode(body);
-    if (text == _lastPolicy) return;
+  Future<void> pushPolicy({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherPushPolicy);
     try {
-      await core.setFetchPolicy(body);
-      _lastPolicy = text;
+      final k = await policy.probe.current();
+      _kind = k;
+      final body = <String, dynamic>{
+        'online': k != ConnectionKind.none,
+        'allow_metered': true,
+        'metered': k == ConnectionKind.mobile,
+        'enabled_sources': ([for (final c in enabledSources) c.id]..sort()),
+      };
+      final text = jsonEncode(body);
+      if (text == _lastPolicy) { _weatherEnd(span, DiagnosticOutcome.skipped); return; }
+      try {
+        await core.setFetchPolicy(body);
+        _lastPolicy = text;
+        _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) {
+        _weatherFailure(span, e);
+        logError('Live policy', error: e);
+      }
     } catch (e) {
-      logError('Live policy', error: e);
+      _weatherFailure(span, e);
+      rethrow;
     }
   }
 
@@ -926,40 +1018,64 @@ class WeatherState extends ChangeNotifier {
 
   /// Downloads every catalogue in use again and replaces what is kept; the sources on are re-registered. A catalogue that cannot be
   /// reached keeps what it had, with the reason in [catalogueErrors].
-  Future<void> refreshCatalogues() async {
-    if (_refreshing || _store == null) return;
-    _refreshing = true;
-    _catalogueErrors.clear();
-    notifyListeners();
+  Future<void> refreshCatalogues({DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherCatalogueRefresh);
     try {
-      for (final url in catalogueUrls) {
-        try {
-          if (await policy.probe.current() == ConnectionKind.none) throw const NetworkProblem('No connection.');
-          final loaded = await _loader.load(url);
-          _store!.save(loaded);
-          _catalogues = _store!.loadAll();
-        } on CatalogueException catch (e) {
-          _catalogueErrors[url] = e.message;
-        } catch (e) {
-          _catalogueErrors[url] = "Couldn't load the list of sources.";
+      if (_refreshing || _store == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+      _refreshing = true;
+      _catalogueErrors.clear();
+      notifyListeners();
+      try {
+        for (final url in catalogueUrls) {
+          final entry = _weatherSpan(recorder, DiagnosticSuboperation.weatherCatalogueRefresh);
+          try {
+            if (await policy.probe.current() == ConnectionKind.none) throw const NetworkProblem('No connection.');
+            final loaded = await _loaderFor(recorder).load(url);
+            _store!.save(loaded);
+            _catalogues = _store!.loadAll();
+            _weatherEnd(entry, DiagnosticOutcome.succeeded);
+          } on CatalogueException catch (e) {
+            _weatherEnd(entry, DiagnosticOutcome.failed, e is NetworkProblem ? DiagnosticReason.transport : DiagnosticReason.decode);
+            _catalogueErrors[url] = e.message;
+          } catch (e) {
+            _weatherFailure(entry, e);
+            _catalogueErrors[url] = "Couldn't load the list of sources.";
+          }
         }
+      } finally {
+        _refreshing = false;
       }
-    } finally {
-      _refreshing = false;
+      _moveLinkedLists();
+      await _readKeys(diagnostics: () => recorder);
+      await _keepDefaultsOn();
+      await _applyAll(diagnostics: () => recorder);
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
-    _moveLinkedLists();
-    await _readKeys();
-    await _keepDefaultsOn();
-    await _applyAll();
   }
 
   CatalogueLoader get _loader => CatalogueLoader(fetch: _fetch, check: _checkDefinition, now: _now);
 
-  Future<void> _checkDefinition(String text) async {
+  CatalogueLoader _loaderFor(DiagnosticRecorder? recorder) => CatalogueLoader(fetch: _fetch,
+      check: (text) => _checkDefinition(text, diagnostics: () => recorder), now: _now);
+
+  Future<void> _checkDefinition(String text, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherDefinitionCheck);
     try {
-      await core.check(text);
-    } on CacheSearchException catch (e) {
-      throw CatalogueException(_firstLines(e.message));
+      try {
+        await core.check(text);
+        _weatherEnd(span, DiagnosticOutcome.succeeded);
+      } on CacheSearchException catch (e) {
+        _weatherFailure(span, e);
+        throw CatalogueException(_firstLines(e.message));
+      }
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
   }
 
@@ -1040,12 +1156,24 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// Keeps a key a linked device sent, under [alias], and uses it at once.
-  Future<void> keepKey(String alias, String key) async {
-    await secrets.write(secretName(alias), key);
-    await _readKeys();
-    _keys.add(alias);
-    await _applyAll();
-    notifyListeners();
+  Future<void> keepKey(String alias, String key, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
+    try {
+      final storage = _weatherKeySpan(recorder, DiagnosticSuboperation.apiKeySave, write: true);
+      try {
+        await secrets.write(secretName(alias), key);
+        _weatherEnd(storage, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      } catch (e) { _weatherFailure(storage, e); rethrow; }
+      await _readKeys(diagnostics: () => recorder);
+      _keys.add(alias);
+      await _applyAll(diagnostics: () => recorder);
+      notifyListeners();
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
+    }
   }
 
   /// Replaces the collection with [entries] and their [defs].
@@ -1488,32 +1616,43 @@ class WeatherState extends ChangeNotifier {
   }
 
   Future<void> _fetchHere() async {
-    if (_disposed || _updating || _updateRunning) return;
-    final srcs = [for (final c in enabledSources) if (keyReady(c)) c];
-    final here = [for (final p in await watchedPlaces()) if (p.kind == PlaceKind.here) p];
-    unawaited(_lookUpHereName());
-    if (srcs.isEmpty || here.isEmpty) return;
-    if (await policy.probe.current() == ConnectionKind.none) return;
-    _hereFetchedAt = _now();
-    await _syncFolder();
-    await pushPolicy();
-    await Future.wait([
-      for (final c in srcs)
-        () async {
-          try {
-            await _fetchCore(c, {'source': c.id, 'place': placeRequest(here.first), 'now': isoWithOffset(_now())});
-            _noteHere(c, here.first);
-            _coreOffline = false;
-            await _noteOutcome(c, SourceFailure.none);
-          } catch (e) {
-            logInfo('Live update for where I am, ${c.id}: failed');
-            if (e is CacheSearchException && e.code == 'offline') _coreOffline = true;
-            await _noteOutcome(c, _failureOf(c, e));
-          }
-        }(),
-    ]);
-    notifyListeners();
-    await checkAlerts();
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherFetchHere);
+    try {
+      if (_disposed || _updating || _updateRunning) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.policyHeld); return; }
+      final srcs = [for (final c in enabledSources) if (keyReady(c)) c];
+      final here = [for (final p in await watchedPlaces()) if (p.kind == PlaceKind.here) p];
+      unawaited(_lookUpHereName());
+      if (srcs.isEmpty || here.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+      if (await policy.probe.current() == ConnectionKind.none) { _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.offline); return; }
+      _hereFetchedAt = _now();
+      await _syncFolder(diagnostics: () => recorder);
+      await pushPolicy(diagnostics: () => recorder);
+      await Future.wait([
+        for (final c in srcs)
+          () async {
+            final fetch = _weatherSpan(recorder, DiagnosticSuboperation.weatherFetch);
+            try {
+              final result = await _fetchCore(c, {'source': c.id, 'place': placeRequest(here.first), 'now': isoWithOffset(_now())}, diagnostics: () => recorder);
+              _weatherFetchResult(fetch, result);
+              _noteHere(c, here.first);
+              _coreOffline = false;
+              await _noteOutcome(c, SourceFailure.none);
+            } catch (e) {
+              _weatherFailure(fetch, e);
+              logInfo('Live update for where I am, ${c.id}: failed');
+              if (e is CacheSearchException && e.code == 'offline') _coreOffline = true;
+              await _noteOutcome(c, _failureOf(c, e));
+            }
+          }(),
+      ]);
+      notifyListeners();
+      await checkAlerts(diagnostics: () => recorder);
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
+    }
   }
 
   /// "Where I am" is ticked and its position is not known yet: the place is waiting, not missing.
@@ -1602,14 +1741,21 @@ class WeatherState extends ChangeNotifier {
   /// own refresh intervals and quotas, so a copy that is still fresh is not downloaded again. Updates use any connection, mobile data
   /// too. [force] is a person's refresh: every source is downloaded again even when its copy is younger than its refresh interval (a
   /// forecast is kept for 3 hours), still within the core's quotas.
-  Future<UpdateReport> updateNow({bool force = false}) async {
+  Future<UpdateReport> updateNow({bool force = false, DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherUpdate);
     // One update at a time, from its first step to its alert check. [_updating] alone did not do it: it is set only once the
     // places and the connection are known, so two calls in the same moment (back on the screen and a tap on Update now) both
     // passed, downloaded everything twice and checked for alerts twice.
-    if (_updating || _updateRunning) return const UpdateReport(nothingToDo: 'Already updating');
+    if (_updating || _updateRunning) { _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld); return const UpdateReport(nothingToDo: 'Already updating'); }
     _updateRunning = true;
     try {
-      return await _update(force);
+      final report = await _update(force, recorder, span);
+      _weatherReport(span, report);
+      return report;
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     } finally {
       _updateRunning = false;
     }
@@ -1618,11 +1764,12 @@ class WeatherState extends ChangeNotifier {
   /// An [updateNow] is under way, from before its first wait.
   bool _updateRunning = false;
 
-  Future<UpdateReport> _update(bool force) async {
+  Future<UpdateReport> _update(bool force, DiagnosticRecorder? recorder, DiagnosticSpan? span) async {
     final srcs = [for (final c in enabledSources) if (keyReady(c)) c];
-    if (srcs.isEmpty) return const UpdateReport(nothingToDo: 'Switch on a source to update it.');
+    if (srcs.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const UpdateReport(nothingToDo: 'Switch on a source to update it.'); }
     final places = await watchedPlaces();
     if (places.isEmpty) {
+      _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return UpdateReport(nothingToDo: waitingForPosition ? 'Waiting for your position.' : 'No place is being watched. Choose one under Places.');
     }
     _kind = await policy.probe.current();
@@ -1638,15 +1785,15 @@ class WeatherState extends ChangeNotifier {
     notifyListeners();
     // The core reads its definitions from the folder: write it from what is on now, whichever way a source was switched on (a
     // switch, Turn on weather, a catalogue's default), so no source that is on is missing there ("no live source").
-    await _syncFolder();
+    await _syncFolder(diagnostics: () => recorder);
     // The policy the core fetches under must be the one just checked (it is also what the assistant's fetch uses).
-    await pushPolicy();
+    await pushPolicy(diagnostics: () => recorder);
     var fetched = 0, fresh = 0;
     // Every source for every place at once: each download runs on a thread of the core's own (cs_live_fetch_start), so none waits
     // for another's network and the core's worker stays free for searches and the stored data meanwhile. Failures are listed in
     // the order of the sources and places, as before.
     final all = Stopwatch()..start();
-    Future<(bool, String?)> one(Connector c, WatchPlace p) => _fetchOne(c, p, force, kinds);
+    Future<(bool, String?)> one(Connector c, WatchPlace p) => _fetchOne(c, p, force, kinds, diagnostics: () => recorder);
 
     final List<(bool, String?)> outcomes;
     try {
@@ -1675,36 +1822,55 @@ class WeatherState extends ChangeNotifier {
     notifyListeners();
     // Every update checks, fresh copies included: an alert that arrived through the assistant or before pop-ups existed is still
     // news; what was told before is never repeated.
-    await checkAlerts();
+    await checkAlerts(diagnostics: () => recorder);
     return UpdateReport(fetched: fetched, upToDate: fresh, failures: failures);
   }
 
   /// A download through the core. A road source's download first asks its site's limiter (one budget per site, ten calls every 60
   /// seconds on a 511 site): when the budget is used it waits for room. A download the core answered from its stored copy gives the call back.
-  Future<Map<String, dynamic>> _fetchCore(Connector c, Map<String, dynamic> request) async {
-    final host = c.rateHost, limiter = roads?.limiter;
-    if (host == null || limiter == null) return core.fetch(request);
-    for (var i = 0; i < 6; i++) {
-      final wait = limiter.tryAcquire(host);
-      if (wait == null) break;
-      logInfo('Road sources: ${c.id} waits ${wait.inSeconds + 1} s for room under the site\'s limit');
-      await Future<void>.delayed(wait + const Duration(milliseconds: 50));
+  Future<Map<String, dynamic>> _fetchCore(Connector c, Map<String, dynamic> request, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    DiagnosticSpan? span;
+    try {
+      final host = c.rateHost, limiter = roads?.limiter;
+      if (host == null || limiter == null) {
+        // The caller observes this result/error at its existing await boundary.
+        return core.fetch(request);
+      }
+      span = _weatherSpan(recorder, DiagnosticSuboperation.weatherFetch);
+      for (var i = 0; i < 6; i++) {
+        final wait = limiter.tryAcquire(host);
+        if (wait == null) break;
+        logInfo('Road sources: ${c.id} waits ${wait.inSeconds + 1} s for room under the site\'s limit');
+        final waiting = _weatherSpan(recorder, DiagnosticSuboperation.weatherRateWait);
+        waiting?.event(DiagnosticPhase.waiting, measures: {DiagnosticMeasure.attempt: i + 1});
+        await Future<void>.delayed(wait + const Duration(milliseconds: 50));
+        _weatherEnd(waiting, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      }
+      final r = await core.fetch(request);
+      if (r['fetched'] != true) limiter.release(host);
+      _weatherFetchResult(span, r);
+      return r;
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
-    final r = await core.fetch(request);
-    if (r['fetched'] != true) limiter.release(host);
-    return r;
   }
 
   /// One download of [c] for [p]; the kind of a failure goes into [kinds], its words into [sourceErrors].
-  Future<(bool, String?)> _fetchOne(Connector c, WatchPlace p, bool force, Map<String, SourceFailure> kinds) async {
+  Future<(bool, String?)> _fetchOne(Connector c, WatchPlace p, bool force, Map<String, SourceFailure> kinds, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherFetch);
     final took = Stopwatch()..start();
     try {
-      final r = await _fetchCore(c, {'source': c.id, 'place': placeRequest(p), 'now': isoWithOffset(_now()), if (force) 'force': true});
+      final r = await _fetchCore(c, {'source': c.id, 'place': placeRequest(p), 'now': isoWithOffset(_now()), if (force) 'force': true}, diagnostics: () => recorder);
       final got = r['fetched'] == true;
+      _weatherFetchResult(span, r);
       _noteHere(c, p);
       logInfo('Live update ${c.id}: ${took.elapsedMilliseconds} ms, ${got ? 'downloaded' : 'still fresh'}');
       return (got, null);
     } on CacheSearchException catch (e) {
+      _weatherFailure(span, e);
       // A keyed source with no key is silent: nothing was downloaded and nothing is said about it.
       if (_failureOf(c, e) == SourceFailure.keyMissing && !keyReady(c)) return (false, null);
       logInfo('Live update ${c.id}: ${took.elapsedMilliseconds} ms, failed (${e.code})');
@@ -1715,6 +1881,7 @@ class WeatherState extends ChangeNotifier {
       if (e.code == 'offline') _coreOffline = true;
       return (false, '$who for ${p.name} failed: ${_fetchFailureWords(c, e)}');
     } catch (e) {
+      _weatherFailure(span, e);
       logInfo('Live update ${c.id}: ${took.elapsedMilliseconds} ms, failed');
       logError('Live update failed', error: e, detail: c.id);
       _sourceErrors[c.id] = "Couldn't update.";
@@ -1729,63 +1896,83 @@ class WeatherState extends ChangeNotifier {
 
   /// "Try again" on one source: downloads just [c], for the watched places, whatever its copy's age; the others are left alone. Its
   /// row says Updating while it runs and its state afterwards.
-  Future<UpdateReport> updateSource(Connector c) async {
-    if (_updating || _updateRunning || _updatingIds.contains(c.id)) return const UpdateReport(nothingToDo: 'Already updating');
-    if (!isOn(c.id) || !keyReady(c)) return const UpdateReport(nothingToDo: 'Switch on a source to update it.');
-    final places = await watchedPlaces();
-    if (places.isEmpty) {
-      return UpdateReport(nothingToDo: waitingForPosition ? 'Waiting for your position.' : 'No place is being watched. Choose one under Places.');
-    }
-    _kind = await policy.probe.current();
-    if (_kind == ConnectionKind.none) {
-      notifyListeners();
-      return const UpdateReport(offline: true);
-    }
-    _updatingIds.add(c.id);
-    _sourceErrors.remove(c.id);
-    _coreOffline = false;
-    notifyListeners();
-    final kinds = <String, SourceFailure>{};
-    final List<(bool, String?)> outcomes;
+  Future<UpdateReport> updateSource(Connector c, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherUpdateSource);
     try {
-      await _syncFolder();
-      await pushPolicy();
-      logInfo('Live update of ${c.id} alone for ${places.length} places');
-      outcomes = await Future.wait([for (final p in places) _fetchOne(c, p, true, kinds)]);
-    } finally {
-      _updatingIds.remove(c.id);
-    }
-    await _noteOutcome(c, kinds[c.id] ?? SourceFailure.none);
-    var fetched = 0, fresh = 0;
-    final failures = <String>[];
-    for (final (got, failure) in outcomes) {
-      if (failure != null) {
-        failures.add(failure);
-      } else {
-        got ? fetched++ : fresh++;
+      if (_updating || _updateRunning || _updatingIds.contains(c.id)) { _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld); return const UpdateReport(nothingToDo: 'Already updating'); }
+      if (!isOn(c.id) || !keyReady(c)) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const UpdateReport(nothingToDo: 'Switch on a source to update it.'); }
+      final places = await watchedPlaces();
+      if (places.isEmpty) {
+        _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+        return UpdateReport(nothingToDo: waitingForPosition ? 'Waiting for your position.' : 'No place is being watched. Choose one under Places.');
       }
+      _kind = await policy.probe.current();
+      if (_kind == ConnectionKind.none) {
+        notifyListeners();
+        _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.offline);
+        return const UpdateReport(offline: true);
+      }
+      _updatingIds.add(c.id);
+      _sourceErrors.remove(c.id);
+      _coreOffline = false;
+      notifyListeners();
+      final kinds = <String, SourceFailure>{};
+      final List<(bool, String?)> outcomes;
+      try {
+        await _syncFolder(diagnostics: () => recorder);
+        await pushPolicy(diagnostics: () => recorder);
+        logInfo('Live update of ${c.id} alone for ${places.length} places');
+        outcomes = await Future.wait([for (final p in places) _fetchOne(c, p, true, kinds, diagnostics: () => recorder)]);
+      } finally {
+        _updatingIds.remove(c.id);
+      }
+      await _noteOutcome(c, kinds[c.id] ?? SourceFailure.none);
+      var fetched = 0, fresh = 0;
+      final failures = <String>[];
+      for (final (got, failure) in outcomes) {
+        if (failure != null) {
+          failures.add(failure);
+        } else {
+          got ? fetched++ : fresh++;
+        }
+      }
+      _lastRunAt = _now();
+      if (fetched + fresh > 0) _lastOkAt = _lastRunAt;
+      _saveStatus();
+      notifyListeners();
+      await checkAlerts(diagnostics: () => recorder);
+      final report = UpdateReport(fetched: fetched, upToDate: fresh, failures: failures);
+      _weatherReport(span, report);
+      return report;
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
-    _lastRunAt = _now();
-    if (fetched + fresh > 0) _lastOkAt = _lastRunAt;
-    _saveStatus();
-    notifyListeners();
-    await checkAlerts();
-    return UpdateReport(fetched: fetched, upToDate: fresh, failures: failures);
   }
 
   /// When the app starts or comes back to the screen: the scheduled background run may not have come (iOS decides when, and
   /// may not run it for hours), so an update that is due ([every] since the last run) runs now. What a background run wrote is
   /// read first, so its time shows and it is not repeated. The core's refresh intervals still apply (no forced download).
-  Future<UpdateReport?> updateIfDue(Duration every) async {
-    if (!_started || _updating || _updateRunning || enabledSources.isEmpty) return null;
-    // The server's own timer writes this file too (a browser); a phone has nothing to read again.
-    if (catalogueFiles != null) await _store?.files.reload(_statusFile);
-    _readStatus();
-    notifyListeners();
-    // Only a run that got something counts as recent: a run where every fetch failed must not hold the next one back.
-    final last = _lastOkAt;
-    if (last != null && _now().difference(last) < every) return null;
-    return updateNow();
+  Future<UpdateReport?> updateIfDue(Duration every, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherDueCheck);
+    try {
+      if (!_started || _updating || _updateRunning || enabledSources.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unknown); return null; }
+      // The server's own timer writes this file too (a browser); a phone has nothing to read again.
+      if (catalogueFiles != null) await _store?.files.reload(_statusFile);
+      _readStatus();
+      notifyListeners();
+      // Only a run that got something counts as recent: a run where every fetch failed must not hold the next one back.
+      final last = _lastOkAt;
+      if (last != null && _now().difference(last) < every) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.policyHeld); return null; }
+      span?.event(DiagnosticPhase.admitted);
+      _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+      return updateNow(diagnostics: () => recorder);
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
+    }
   }
 
   /// A failed download as the person reads it (after "… failed:" for an update, after "Not downloaded:" on the Weather screen): from
@@ -1880,15 +2067,17 @@ class WeatherState extends ChangeNotifier {
 
   /// What every switched-on source holds for [p], as stored (expired data is included and flagged). Read from the core, so it
   /// is exactly what the assistant would get.
-  Future<List<SourceView>> viewFor(WatchPlace p) async => [for (final (v, _) in await _answersFor(p)) v];
+  Future<List<SourceView>> viewFor(WatchPlace p, {DiagnosticRecorderGetter? diagnostics}) async => [for (final (v, _) in await _answersFor(p, diagnostics: diagnostics)) v];
 
   /// [viewFor], with each source's answer as the core gave it beside its view (null where the source holds nothing). Home's
   /// card keeps the answers, to be worked out again at a later moment ([homeCardAsOfNow]).
-  Future<List<(SourceView, Map<String, dynamic>?)>> _answersFor(WatchPlace p) async {
+  Future<List<(SourceView, Map<String, dynamic>?)>> _answersFor(WatchPlace p, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     var kept = false;
     Future<(SourceView, Map<String, dynamic>?)> one(Connector c) async {
+      final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherRead);
       try {
-        final g = await _getFor(c, p);
+        final g = await _getFor(c, p, diagnostics: () => recorder);
         // A forecast's answer with no items must not wipe the last good one kept for Home at start. For everything that is
         // happening (warnings, fires and the rest) no items is the answer: the core leaves out what has ended and gives an
         // empty list when nothing is active (the "none active" entry is the assistant's tool's, not this call's), so it
@@ -1899,14 +2088,18 @@ class WeatherState extends ChangeNotifier {
           _shown[key] = g;
           kept = true;
         }
-        return (_viewOf(c, p, g), g);
+        final view = _viewOf(c, p, g);
+        _weatherEnd(span, DiagnosticOutcome.succeeded);
+        return (view, g);
       } on CacheSearchException catch (e) {
+        _weatherFailure(span, e);
         // Nothing downloaded for a source that is on without its key: an update skips it, so "Update now to get it" could
         // never come true. It says why instead, in the words a failed update has for it.
         // Nothing downloaded because the last update failed for it: it says why, in that update's words, not that an update
         // will get it.
         return (SourceView(source: c, place: p, missing: true, error: e.code == 'not_found' ? (keyReady(c) ? _sourceErrors[c.id] : null) : (_sourceErrors[c.id] ?? e.message)), null);
-      } catch (_) {
+      } catch (e) {
+        _weatherFailure(span, e);
         return (SourceView(source: c, place: p, missing: true, error: _sourceErrors[c.id]), null);
       }
     }
@@ -1967,29 +2160,44 @@ class WeatherState extends ChangeNotifier {
   /// [c]'s stored data for [p]; for "Where I am", whose own key has none, the nearest key within [kHereBorrowM] that has some. A
   /// car moves a kilometre in a minute and its key never settles long enough to be fetched, but the weather is the same a few
   /// kilometres on. The answer's own age says how old it is. The answer carries `_at`, the key it is from.
-  Future<Map<String, dynamic>> _getFor(Connector c, WatchPlace p) async {
-    Map<String, dynamic> ask(WatchPlace q) => {'source': c.id, 'place': placeRequest(q), 'now': isoWithOffset(_now())};
-    final key = p.key;
-    if (p.kind != PlaceKind.here || key == null) return core.get(ask(p));
+  Future<Map<String, dynamic>> _getFor(Connector c, WatchPlace p, {DiagnosticRecorderGetter? diagnostics}) async {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherRead);
     try {
-      final g = await core.get(ask(p));
-      _noteHere(c, p);
-      return {...g, '_at': key};
-    } on CacheSearchException catch (e) {
-      if (e.code != 'not_found') rethrow;
-      final near = [
-        for (final k in _hereData[c.id] ?? const <String>{})
-          if (k != key && _metresBetweenKeys(k, key) <= kHereBorrowM) k,
-      ]..sort((a, b) => _metresBetweenKeys(a, key).compareTo(_metresBetweenKeys(b, key)));
-      for (final k in near) {
-        final at = _keyPosition(k)!;
-        try {
-          final g = await core.get(ask(WatchPlace(id: p.id, kind: p.kind, name: p.name, subtitle: p.subtitle, lat: at.lat, lon: at.lon, key: k)));
-          return {...g, '_at': k};
-        } on CacheSearchException catch (e2) {
-          if (e2.code == 'not_found') _hereData[c.id]?.remove(k);
+      Map<String, dynamic> ask(WatchPlace q) => {'source': c.id, 'place': placeRequest(q), 'now': isoWithOffset(_now())};
+      final key = p.key;
+      if (p.kind != PlaceKind.here || key == null) { _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); return core.get(ask(p)); }
+      try {
+        final g = await core.get(ask(p));
+        _noteHere(c, p);
+        _weatherEnd(span, DiagnosticOutcome.succeeded);
+        return {...g, '_at': key};
+      } on CacheSearchException catch (e) {
+        _weatherFailure(span, e);
+        if (e.code != 'not_found') rethrow;
+        final near = [
+          for (final k in _hereData[c.id] ?? const <String>{})
+            if (k != key && _metresBetweenKeys(k, key) <= kHereBorrowM) k,
+        ]..sort((a, b) => _metresBetweenKeys(a, key).compareTo(_metresBetweenKeys(b, key)));
+        for (final k in near) {
+          final at = _keyPosition(k)!;
+          final borrowed = _weatherSpan(recorder, DiagnosticSuboperation.weatherCacheBorrow);
+          try {
+            final g = await core.get(ask(WatchPlace(id: p.id, kind: p.kind, name: p.name, subtitle: p.subtitle, lat: at.lat, lon: at.lon, key: k)));
+            if (borrowed != null && borrowed.isOpen) borrowed.end(DiagnosticOutcome.succeeded, flags: {DiagnosticFlag.cached: true});
+            return {...g, '_at': k};
+          } on CacheSearchException catch (e2) {
+            _weatherFailure(borrowed, e2);
+            if (e2.code == 'not_found') _hereData[c.id]?.remove(k);
+          } catch (e2) {
+            _weatherFailure(borrowed, e2);
+            rethrow;
+          }
         }
+        rethrow;
       }
+    } catch (e) {
+      _weatherFailure(span, e);
       rethrow;
     }
   }
@@ -2072,12 +2280,14 @@ class WeatherState extends ChangeNotifier {
   /// One check at a time: a check reads what was told, shows, then writes, so two at once (the update's and the one after
   /// "Where I am" moved) both saw the same alert as new and it sounded twice. A second check waits for the first, then sees what
   /// the first told.
-  Future<int> checkAlerts() {
+  Future<int> checkAlerts({DiagnosticRecorderGetter? diagnostics}) {
+    final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherAlertsCheck);
     // Only a check that is still running is waited for. A future that is already complete is never chained on: its listeners
     // are told in the zone it was made in, which need not be the caller's (a widget test makes this object in its fake-time
     // zone and updates in real time, and an update waiting on such a future never came back).
     final before = _alertChecksOpen > 0 ? _alertChecks : null;
-    final run = before == null ? _checkAlerts() : before.then((_) => _checkAlerts());
+    final run = before == null ? _checkAlerts(recorder, span) : before.then((_) => _checkAlerts(recorder, span));
     _alertChecksOpen++;
     _alertChecks = run.then<void>((_) {}, onError: (_) {}).whenComplete(() => _alertChecksOpen--);
     return run;
@@ -2087,27 +2297,45 @@ class WeatherState extends ChangeNotifier {
   Future<void>? _alertChecks;
   int _alertChecksOpen = 0;
 
-  Future<int> _checkAlerts() async {
-    final n = notifier, t = told;
-    if (n == null || t == null) return 0;
-    final byPlace = <WatchPlace, List<SourceView>>{};
-    for (final p in await watchedPlaces()) {
-      byPlace[p] = await viewFor(p);
+  Future<int> _checkAlerts(DiagnosticRecorder? recorder, DiagnosticSpan? span) async {
+    try {
+      final n = notifier, t = told;
+      if (n == null || t == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return 0; }
+      final byPlace = <WatchPlace, List<SourceView>>{};
+      for (final p in await watchedPlaces()) {
+        byPlace[p] = await viewFor(p, diagnostics: () => recorder);
+      }
+      await placeAlerts?.load();
+      final before = await t.load();
+      // The told list and the copy beside it are both there and neither can be read (rare, with the copy): nothing is known of
+      // what was told. These are safety alerts, and missing a new warning is worse than repeating one: it is taken as nothing
+      // told, so what is in force pops up once, the log says so, and the list is written again below.
+      if (!before.known) logError('Alerts: the told list and its copy could not be read; what is in force is told again');
+      final fresh = pickNewAlerts(byPlace, before.addresses, rules: placeAlerts?.ruleFor, toldAlerts: before.alerts);
+      if (fresh.isEmpty) { _weatherEnd(span, DiagnosticOutcome.succeeded); return 0; }
+      var shown = 0;
+      for (final a in fresh) {
+        final delivery = _weatherSpan(recorder, DiagnosticSuboperation.weatherAlertDelivery);
+        try {
+          final accepted = await n.show(a, deliveryOf(a, settings, _now()));
+          if (accepted) shown++;
+          _weatherEnd(delivery, accepted ? DiagnosticOutcome.succeeded : DiagnosticOutcome.completedUnknown,
+              accepted ? DiagnosticReason.none : DiagnosticReason.unknown);
+        } catch (e) {
+          _weatherFailure(delivery, e);
+          rethrow;
+        }
+      }
+      await t.add([for (final a in fresh) ...a.allAddresses, for (final a in fresh) ...a.marks], alerts: [for (final a in fresh) ...a.told]);
+      if (span != null && span.isOpen) {
+        span.end(DiagnosticOutcome.succeeded,
+            measures: {DiagnosticMeasure.count: fresh.length, DiagnosticMeasure.completed: shown});
+      }
+      return shown;
+    } catch (e) {
+      _weatherFailure(span, e);
+      rethrow;
     }
-    await placeAlerts?.load();
-    final before = await t.load();
-    // The told list and the copy beside it are both there and neither can be read (rare, with the copy): nothing is known of
-    // what was told. These are safety alerts, and missing a new warning is worse than repeating one: it is taken as nothing
-    // told, so what is in force pops up once, the log says so, and the list is written again below.
-    if (!before.known) logError('Alerts: the told list and its copy could not be read; what is in force is told again');
-    final fresh = pickNewAlerts(byPlace, before.addresses, rules: placeAlerts?.ruleFor, toldAlerts: before.alerts);
-    if (fresh.isEmpty) return 0;
-    var shown = 0;
-    for (final a in fresh) {
-      if (await n.show(a, deliveryOf(a, settings, _now()))) shown++;
-    }
-    await t.add([for (final a in fresh) ...a.allAddresses, for (final a in fresh) ...a.marks], alerts: [for (final a in fresh) ...a.told]);
-    return shown;
   }
 
   /// How [a] is shown. A place's Custom rule overrides "Pop up for": what it picked pops up (silent in quiet hours unless it
@@ -2416,3 +2644,40 @@ class WeatherState extends ChangeNotifier {
     super.dispose();
   }
 }
+
+DiagnosticSpan? _weatherSpan(DiagnosticRecorder? recorder, DiagnosticSuboperation suboperation) =>
+    diagnosticBegin(() => recorder, DiagnosticOperation.sourceFetch, suboperation: suboperation);
+
+void _weatherEnd(DiagnosticSpan? span, DiagnosticOutcome outcome,
+    [DiagnosticReason reason = DiagnosticReason.none]) {
+  if (span != null && span.isOpen) span.end(outcome, reason: reason);
+}
+
+void _weatherFailure(DiagnosticSpan? span, Object error) {
+  final cancelled = error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code);
+  _weatherEnd(span, cancelled ? DiagnosticOutcome.cancelled
+      : error is TimeoutException ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed,
+      error is CacheSearchException ? diagnosticCoreFailureReason(error.code)
+          : error is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.exception);
+}
+
+void _weatherFetchResult(DiagnosticSpan? span, Map<String, dynamic> result) {
+  if (span == null || !span.isOpen) return;
+  final fetched = result['fetched'];
+  span.end(fetched is bool ? DiagnosticOutcome.succeeded : DiagnosticOutcome.completedUnknown,
+      reason: fetched is bool ? DiagnosticReason.none : DiagnosticReason.unknown,
+      flags: {if (fetched is bool) DiagnosticFlag.cached: !fetched});
+}
+
+void _weatherReport(DiagnosticSpan? span, UpdateReport report) {
+  if (span == null || !span.isOpen) return;
+  span.end(report.offline ? DiagnosticOutcome.held : report.nothingToDo != null
+      ? DiagnosticOutcome.skipped : report.failures.isNotEmpty ? DiagnosticOutcome.failed : DiagnosticOutcome.completedUnknown,
+      reason: report.offline ? DiagnosticReason.offline : DiagnosticReason.unknown,
+      measures: {DiagnosticMeasure.count: report.failures.length,
+        DiagnosticMeasure.completed: report.fetched + report.upToDate,
+        DiagnosticMeasure.total: report.fetched + report.upToDate + report.failures.length});
+}
+
+DiagnosticSpan? _weatherKeySpan(DiagnosticRecorder? recorder, DiagnosticSuboperation operation, {bool write = false}) =>
+    diagnosticBegin(() => recorder, write ? DiagnosticOperation.settingsWrite : DiagnosticOperation.settingsRead, suboperation: operation);

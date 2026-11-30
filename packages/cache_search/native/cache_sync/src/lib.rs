@@ -18,6 +18,7 @@
 pub mod blobs;
 pub mod bridge;
 pub mod delta;
+mod diagnostics;
 pub mod entries;
 pub mod identity;
 pub mod index;
@@ -953,6 +954,8 @@ impl GateState {
 type Received = (String, Option<BTreeMap<String, String>>);
 
 struct Inner {
+    #[cfg(feature = "diagnostics")]
+    diagnostic_generation: u64,
     dir: PathBuf,
     me: String,
     /// The network: iroh today, Reticulum beside it in 1.2 ([`transport`]).
@@ -1113,6 +1116,7 @@ pub struct SyncEngine {
     inner: Arc<Inner>,
     /// Held while this engine lives: the folder is not opened a second time in this process.
     _folder: FolderGuard,
+    _diagnostic: diagnostics::EngineGuard,
 }
 
 /// The folders engines of this process run on. A second `open` on one of them (the app's own engine is running and a background
@@ -3022,6 +3026,7 @@ impl Inner {
     }
 
     /// A round over what `scope` covers only (Sync now for one device, one kind or one item); the same steps as [`Inner::round`].
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
     async fn round_with(self: &Arc<Self>, scope: &Scope) {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
@@ -3030,6 +3035,8 @@ impl Inner {
         self.trace_round_phase(test_round_trace::Phase::Acquired, scope.counts());
         if !self.store_ready.load(Ordering::SeqCst) {
             // The file store is being moved to its new format; nothing is scanned or fetched until it is done.
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=94u64);
             return;
         }
         let all = self.saved.lock().unwrap().shares.clone();
@@ -3046,6 +3053,8 @@ impl Inner {
         }
         if !self.network.load(Ordering::Relaxed) {
             self.run.lock().unwrap().paused = Some("Sync is paused: no network it may use".into());
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=95u64);
             return;
         }
         self.drop_unconfirmed();
@@ -3170,6 +3179,8 @@ impl Inner {
                 }
             }
         }
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=9u64,reasonCode=0u64);
         let mut run = self.run.lock().unwrap();
         run.paused = if self.network.load(Ordering::Relaxed) { paused } else { Some("Sync is paused: no network it may use".into()) };
         if scope.counts() {
@@ -3496,6 +3507,7 @@ impl Inner {
 
     /// Fetches one file and writes it in place. False when it was put off (the file here is not what was last indexed), so
     /// the caller knows it has not come yet.
+    #[cfg_attr(feature="diagnostics",tracing::instrument(target="cache::diagnostics",name="file_publish",skip_all,fields(operationCode=16u64,engineGeneration=self.diagnostic_generation)))]
     async fn fetch(self: &Arc<Self>, sh: &Share, path: &str, entry: Entry, conflict: bool, from: &str) -> Result<bool> {
         #[cfg(feature = "test-hooks")]
         if std::fs::read_to_string(self.dir.join("fail-fetch")).map(|v| v.trim() == path).unwrap_or(false) {
@@ -3544,7 +3556,11 @@ impl Inner {
             bail!("test: cut off writing {path}");
         }
         let size_of_entry = entry.size;
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=16u64,phaseCode=1u64,outcomeCode=0u64,reasonCode=0u64,bytes=size_of_entry);
         if let Err(e) = self.store.export_move(hash, full.clone()).await {
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=16u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=76u64);
             // Whatever part got written goes; the content stays in the store and the next round writes it again.
             if std::fs::remove_file(&full).is_err() && full.exists() {
                 // Left for the recovery a start does, before the next scan could take it for an edit.
@@ -3559,6 +3575,8 @@ impl Inner {
         let entry_hash = entry.hash.clone();
         let size = entry.size;
         self.written(sh, path, &full, entry).await?;
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=16u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,publishedBytes=size);
         self.note_file(&sh.id, format!("{}: got {path} ({})", sh.name, human(size)));
         // The content that was here: kept as a conflict copy, or still in use at another path.
         if let Some(c) = conflict_copy {
@@ -4079,6 +4097,7 @@ fn add_peer(inner: &Inner, id: &str, name: &str, unconfirmed: bool) {
 impl SyncEngine {
     /// Opens (or creates) the identity, store and settings in `cfg.dir`, binds the endpoint and starts the sync rounds.
     pub fn open(cfg: Config) -> Result<SyncEngine> {
+        let diagnostic = diagnostics::EngineGuard::new();
         let steps = OpenSteps(Instant::now());
         steps.step("started");
         std::fs::create_dir_all(&cfg.dir)?;
@@ -4090,7 +4109,7 @@ impl SyncEngine {
             }
         };
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?;
-        let inner = match rt.block_on(Self::start(cfg.clone(), &steps)) {
+        let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation())) {
             Ok(v) => v,
             Err(e) => {
                 steps.step("failed");
@@ -4180,10 +4199,10 @@ impl SyncEngine {
             });
         }
         steps.step("done");
-        Ok(SyncEngine { rt, inner, _folder: folder })
+        Ok(SyncEngine { rt, inner, _folder: folder, _diagnostic: diagnostic })
     }
 
-    async fn start(cfg: Config, steps: &OpenSteps) -> Result<Arc<Inner>> {
+    async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64) -> Result<Arc<Inner>> {
         std::fs::create_dir_all(&cfg.dir)?;
         // Read before anything is written: if the links cannot be read now, nothing here may be changed.
         let fresh = !cfg.dir.join("sync.json").exists();
@@ -4272,6 +4291,8 @@ impl SyncEngine {
         steps.step("blob store opened");
 
         let inner = Arc::new(Inner {
+            #[cfg(feature = "diagnostics")]
+            diagnostic_generation: _diagnostic_generation,
             dir: cfg.dir.clone(),
             me: net.id(),
             net,
@@ -4478,6 +4499,13 @@ impl SyncEngine {
 
     /// The whole interface: `method` with JSON `args`, a JSON answer. Errors come back as `{"error": "..."}` from the C ABI.
     pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
+        // Control/drain must not observe itself: especially a stale request must not
+        // create spans or counters in the current recording before its source fence.
+        if method == "diagnostics" { return Ok(diagnostics::control(args)); }
+        #[cfg(feature = "diagnostics")]
+        let diagnostic_span = tracing::info_span!(target: "cache::diagnostics", "sync_call", operationCode=18u64, engineGeneration=self._diagnostic.generation(),objectKindCode=1u64,objectGeneration=self._diagnostic.generation());
+        #[cfg(feature = "diagnostics")]
+        let _diagnostic_enter = diagnostic_span.enter();
         let inner = &self.inner;
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {

@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/services.dart';
 
 import '../platform.dart' as plat;
@@ -16,14 +17,21 @@ const MethodChannel kBuildChannel = MethodChannel('cache/build');
 /// Android: Android Auto, the answer's `androidAuto`.
 ///
 /// False on anything else, and when the channel does not answer. [android] and [ios] are test hooks.
-Future<bool> readCarScreenSupport({MethodChannel channel = kBuildChannel, bool? android, bool? ios}) async {
+Future<bool> readCarScreenSupport({MethodChannel channel = kBuildChannel, bool? android, bool? ios, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = diagnosticBegin(() => recorder, DiagnosticOperation.carCapability, suboperation: DiagnosticSuboperation.carSupportCheck);
   final onAndroid = android ?? plat.isAndroid;
   final onIos = ios ?? plat.isIOS;
-  if (!onAndroid && !onIos) return false;
+  if (!onAndroid && !onIos) { span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported); return false; }
   try {
     final m = await channel.invokeMethod<Object?>('get');
-    return m is Map && m[onIos ? 'carPlay' : 'androidAuto'] == true;
-  } catch (_) {
+    final flag = m is Map ? m[onIos ? 'carPlay' : 'androidAuto'] : null;
+    final supported = flag == true;
+    span?.end(flag is bool ? DiagnosticOutcome.succeeded : DiagnosticOutcome.completedUnknown,
+        reason: flag is bool ? DiagnosticReason.none : DiagnosticReason.unknown, flags: {DiagnosticFlag.available: supported});
+    return supported;
+  } catch (e) {
+    span?.end(DiagnosticOutcome.failed, reason: e is MissingPluginException ? DiagnosticReason.unsupported : DiagnosticReason.exception);
     return false;
   }
 }

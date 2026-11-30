@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/diagnostics.dart';
 import '../app_fs.dart';
 
 import '../background/background_tasks.dart';
@@ -89,8 +90,9 @@ class LastPlace {
 }
 
 /// The weather job of the shared background layer (background/background_dispatcher.dart routes the weather task here).
-Future<String> weatherBackgroundJob(Map<String, dynamic>? input) async {
-  await runBackgroundUpdate();
+Future<String> weatherBackgroundJob(Map<String, dynamic>? input, {DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  await runBackgroundUpdate(diagnostics: () => recorder);
   return 'done';
 }
 
@@ -99,55 +101,72 @@ Future<String> weatherBackgroundJob(Map<String, dynamic>? input) async {
 ///
 /// [onlyIfDue]: the update runs only when the last good one is older than [kBackgroundEvery] (the iPhone's sync round asks it
 /// this way, since it comes at iOS's own times; Android's own weather task has its schedule and always updates).
-Future<void> runBackgroundUpdate({bool onlyIfDue = false}) async {
-  final support = Directory(await appSupportPath());
-  final files = Directory(await appFilesPath());
-  final settings = AppSettings();
-  await settings.init();
-  if (settings.liveSourcesOn.isEmpty) return;
-  final last = await LastPlace.read(LastPlace.fileIn(support));
-  final extras = buildCoreExtras(filesDir: files, supportDir: support);
-  final core = await SearchCore.open(const [], extra: {'user': extras['user'], 'live': extras['live']});
+Future<void> runBackgroundUpdate({bool onlyIfDue = false, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
+      suboperation: DiagnosticSuboperation.weatherBackgroundRun);
   try {
-    await LocalAlertNotifier.instance.init();
-    final weather = WeatherState(
-      settings: settings,
-      policy: DataPolicy(settings: settings),
-      core: SearchLiveCore(() async => core),
-      secrets: const SecureTokenStore(),
-      catalogueDir: () async => Directory('${support.path}/live-catalogues'),
-      liveDir: () async => Directory('${files.path}/live-defs'),
-      builtIns: readLiveSourceAssets,
-      position: () => last.here,
-      regions: () => last.regions,
-      roads: RoadSources(settings: settings, loadShipped: () => rootBundle.loadString(kRoadSourcesAsset)),
-      notifier: LocalAlertNotifier.instance,
-      told: ToldStore(File('${support.path}/alerts_told.json')),
-    )..placeAlerts = PlaceAlerts(() async => File('${support.path}/$kPlaceAlertsFile'));
-    await weather.start();
-    if (onlyIfDue) {
-      await weather.updateIfDue(kBackgroundEvery);
-    } else {
-      await weather.updateNow();
+    final support = Directory(await appSupportPath());
+    final files = Directory(await appFilesPath());
+    final settings = AppSettings();
+    await settings.init();
+    if (settings.liveSourcesOn.isEmpty) { span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable); return; }
+    final last = await LastPlace.read(LastPlace.fileIn(support));
+    final extras = buildCoreExtras(filesDir: files, supportDir: support);
+    final core = await SearchCore.open(const [], extra: {'user': extras['user'], 'live': extras['live']}, diagnostics: () => recorder);
+    try {
+      await LocalAlertNotifier.instance.init();
+      final weather = WeatherState(
+        settings: settings,
+        diagnostics: () => recorder,
+        policy: DataPolicy(settings: settings),
+        core: SearchLiveCore(() async => core),
+        secrets: const SecureTokenStore(),
+        catalogueDir: () async => Directory('${support.path}/live-catalogues'),
+        liveDir: () async => Directory('${files.path}/live-defs'),
+        builtIns: readLiveSourceAssets,
+        position: () => last.here,
+        regions: () => last.regions,
+        roads: RoadSources(settings: settings, loadShipped: () => rootBundle.loadString(kRoadSourcesAsset)),
+        notifier: LocalAlertNotifier.instance,
+        told: ToldStore(File('${support.path}/alerts_told.json')),
+      )..placeAlerts = PlaceAlerts(() async => File('${support.path}/$kPlaceAlertsFile'));
+      await weather.start(diagnostics: () => recorder);
+      if (onlyIfDue) {
+        await weather.updateIfDue(kBackgroundEvery, diagnostics: () => recorder);
+      } else {
+        await weather.updateNow(diagnostics: () => recorder);
+      }
+    } finally {
+      await core.close();
     }
-  } finally {
-    await core.close();
+    if (span != null && span.isOpen) span.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+  } catch (_) {
+    if (span != null && span.isOpen) span.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+    rethrow;
   }
 }
 
 /// Schedules the background run when anything is switched on, and cancels it when nothing is. Safe to call often. [mobile]:
 /// a test's stand-in for "on a phone".
-Future<bool> scheduleBackgroundUpdates({required bool anythingOn, bool? mobile}) async {
-  if (!(mobile ?? (plat.isAndroid || plat.isIOS))) return false;
+Future<bool> scheduleBackgroundUpdates({required bool anythingOn, bool? mobile, DiagnosticRecorderGetter? diagnostics}) async {
+  final recorder = diagnosticRecorder(diagnostics);
+  final span = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
+      suboperation: DiagnosticSuboperation.weatherBackgroundSchedule);
+  if (!(mobile ?? (plat.isAndroid || plat.isIOS))) { span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported); return false; }
   try {
     await backgroundReady;
     if (!anythingOn) {
       await backgroundScheduler.cancel(kBackgroundTask);
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
       return false;
     }
     await backgroundScheduler.periodic(kBackgroundTask, every: kBackgroundEvery, constraints: BackgroundPresets.network());
+    span?.event(DiagnosticPhase.admitted);
+    span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
     return true;
   } catch (e) {
+    span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
     logError('Background updates could not be scheduled', error: e);
     return false;
   }

@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:flutter/widgets.dart';
 import 'package:workmanager/workmanager.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import '../app_fs.dart';
 import '../library/add_pdf/watch_background.dart';
@@ -14,19 +15,40 @@ import 'background_tasks.dart';
 import 'sync_background.dart';
 
 /// The jobs of the shared background layer, by task name.
-Map<String, BackgroundJob> backgroundJobs() => {
-  kWeatherTask: weatherBackgroundJob,
-  kWatchDetectTask: (_) async => watchDetectJob(support: await appSupportPath()),
-  kWatchAddTask: (_) async => watchAddJob(support: await appSupportPath()),
-  kSyncTask: (_) async => syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetAndroid),
-  kSyncRefreshTask: (_) async =>
-      syncRefreshRun(sync: () async => syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetRefresh)),
+Map<String, BackgroundJob> backgroundJobs({DiagnosticRecorderGetter? diagnostics}) => {
+  kWeatherTask: (input) => weatherBackgroundJob(input, diagnostics: diagnostics),
+  kWatchDetectTask: (_) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    return watchDetectJob(support: await appSupportPath(), diagnostics: () => recorder);
+  },
+  kWatchAddTask: (_) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    return watchAddJob(support: await appSupportPath(), diagnostics: () => recorder);
+  },
+  kSyncTask: (_) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    return syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetAndroid, diagnostics: () => recorder);
+  },
+  kSyncRefreshTask: (_) {
+    final recorder = diagnosticRecorder(diagnostics);
+    return syncRefreshRun(diagnostics: () => recorder,
+        sync: () async => syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetRefresh, diagnostics: () => recorder));
+  },
   kSyncProcessingTask: (_) async {
+    final recorder = diagnosticRecorder(diagnostics);
     try {
-      return await syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetProcessing);
+      return await syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetProcessing, diagnostics: () => recorder);
     } finally {
       // a processing task runs once: the next is asked for as this one ends
-      await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(), delay: kSyncEvery);
+      final schedule = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
+          suboperation: DiagnosticSuboperation.syncBackgroundSchedule);
+      try {
+        await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(), delay: kSyncEvery);
+        schedule?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      } catch (_) {
+        schedule?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+        rethrow;
+      }
     }
   },
 };
@@ -34,15 +56,25 @@ Map<String, BackgroundJob> backgroundJobs() => {
 /// The one entry point the system starts for every background run (WorkManager on Android, BGTaskScheduler on iPhone, which
 /// runs the weather and the sync tasks). It opens the app's log, so each run's one line lands where the app's lines do.
 @pragma('vm:entry-point')
-void cacheBackgroundDispatcher() {
+void cacheBackgroundDispatcher({DiagnosticRecorderGetter? diagnostics}) {
   Workmanager().executeTask((task, input) async {
     WidgetsFlutterBinding.ensureInitialized();
     DartPluginRegistrant.ensureInitialized();
+    // Default-null is not OS-isolate recording activation. Root owns that lifecycle.
+    final recorder = diagnosticRecorder(diagnostics);
+    final dispatch = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
+        suboperation: DiagnosticSuboperation.backgroundDispatch);
     try {
       await appLog.open(Directory('${await appSupportPath()}${Platform.pathSeparator}logs'));
     } catch (_) {}
     try {
-      return await BackgroundTasks(jobs: backgroundJobs()).run(task, input);
+      final acknowledged = await BackgroundTasks(jobs: backgroundJobs(diagnostics: () => recorder),
+          diagnostics: () => recorder).run(task, input);
+      dispatch?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      return acknowledged;
+    } catch (_) {
+      dispatch?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
     } finally {
       try {
         await appLog.close();

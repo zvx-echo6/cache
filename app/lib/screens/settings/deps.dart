@@ -1,4 +1,5 @@
 import '../../app_state.dart';
+import '../../platform/app_recording_base.dart';
 import '../../browse/browse_state.dart';
 import '../../car/car_voice_access.dart';
 import '../../chat/chat_controller.dart';
@@ -11,6 +12,7 @@ import '../../video/video_state.dart';
 /// Everything the Settings pages read and change, gathered once so a page takes one argument.
 class SettingsDeps {
   const SettingsDeps({
+    this.recording,
     required this.app,
     required this.chat,
     required this.sources,
@@ -23,6 +25,7 @@ class SettingsDeps {
     this.carVoice,
   });
 
+  final AppRecording? recording;
   final AppState app;
   final ChatController chat;
   final SourcesState sources;

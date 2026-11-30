@@ -99,6 +99,14 @@ pub(super) fn respond_to_write_batch<R>(
     }
 }
 
+// The observer returns the SAME typed error: no admission/rollback/ATT semantics change.
+fn observed_error(error:WriteError, _reason:u64)->WriteError {
+    #[cfg(feature="cache-diagnostics")]
+    tracing::info!(target:"cache::diagnostics",operationCode=5u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=_reason,inbound=true);
+    error
+}
+
+#[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_write_admission", skip_all, fields(operationCode=5u64)))]
 pub(super) fn admit_write_batch<C: Clone, L>(
     radio_enabled: bool,
     requests: impl IntoIterator<Item = Result<WriteRequest<C>, WriteError>>,
@@ -113,7 +121,7 @@ pub(super) fn admit_write_batch<C: Clone, L>(
     ) -> L,
 ) -> Result<(), WriteError> {
     if !radio_enabled {
-        return Err(WriteError::InsufficientResources);
+        return Err(observed_error(WriteError::InsufficientResources,40));
     }
     let mut new_sessions = HashMap::<CoreBluetoothPeerId, WriteSession<C>>::new();
     let mut new_links = Vec::new();
@@ -124,12 +132,12 @@ pub(super) fn admit_write_batch<C: Clone, L>(
         // These are message endpoints, not mutable long-write attributes. Never interpret an
         // offset fragment as a complete control message or transport frame.
         if request.offset != 0 {
-            return Err(WriteError::InvalidOffset);
+            return Err(observed_error(WriteError::InvalidOffset,45));
         }
         let value = request
             .value
             .as_deref()
-            .ok_or(WriteError::InvalidValueLength)?;
+            .ok_or_else(||observed_error(WriteError::InvalidValueLength,46))?;
         let protocol = new_sessions
             .get(&request.peer_id)
             .or_else(|| sessions.get(&request.peer_id))
@@ -138,7 +146,7 @@ pub(super) fn admit_write_batch<C: Clone, L>(
         let mut data = false;
         let new_profile = match (request.target, protocol) {
             (WriteTarget::Control, None | Some(PeerProtocol::Native)) => {
-                control = Some(Control::decode(value).ok_or(WriteError::InvalidValueLength)?);
+                control = Some(Control::decode(value).ok_or_else(||observed_error(WriteError::InvalidValueLength,20))?);
                 protocol.is_none().then_some(InboundProfile::Native)
             }
             (WriteTarget::Data, Some(PeerProtocol::Native))
@@ -150,10 +158,10 @@ pub(super) fn admit_write_batch<C: Clone, L>(
             (WriteTarget::ColumbaRx, None) => {
                 let identity: [u8; 16] = value
                     .try_into()
-                    .map_err(|_| WriteError::InvalidValueLength)?;
+                    .map_err(|_| observed_error(WriteError::InvalidValueLength,46))?;
                 Some(InboundProfile::Columba(BleIdentity::new(identity)))
             }
-            _ => return Err(WriteError::WriteNotPermitted),
+            _ => return Err(observed_error(WriteError::WriteNotPermitted,47)),
         };
 
         if let Some(profile) = new_profile {
@@ -161,12 +169,12 @@ pub(super) fn admit_write_batch<C: Clone, L>(
                 sessions.len().saturating_add(new_sessions.len()),
                 session_capacity,
             ) {
-                return Err(WriteError::InsufficientResources);
+                return Err(observed_error(WriteError::InsufficientResources,41));
             }
             let permit = inbound
                 .clone()
                 .try_reserve_owned()
-                .map_err(|_| WriteError::InsufficientResources)?;
+                .map_err(|_| observed_error(WriteError::InsufficientResources,42))?;
             let (control_tx, control_rx) = mpsc::channel(8);
             let (data_tx, data_rx) = gatt_inbound_channel();
             let link = make_link(&request, profile, control_rx, data_rx);
@@ -191,13 +199,13 @@ pub(super) fn admit_write_batch<C: Clone, L>(
                 .control_tx
                 .clone()
                 .try_reserve_owned()
-                .map_err(|_| WriteError::InsufficientResources)?;
+                .map_err(|_| observed_error(WriteError::InsufficientResources,43))?;
             writes.push(ReservedWrite::Control(permit, control));
         } else if data {
             let reservation = session
                 .data_tx
                 .try_reserve(request.value.take().ok_or(WriteError::InvalidValueLength)?)
-                .map_err(|_| WriteError::InsufficientResources)?;
+                .map_err(|_| observed_error(WriteError::InsufficientResources,44))?;
             writes.push(ReservedWrite::Data(reservation));
         }
     }
@@ -205,6 +213,8 @@ pub(super) fn admit_write_batch<C: Clone, L>(
     // Admission boundary: every operation below is infallible. Owned permits and data byte
     // reservations roll back on every earlier return. A receiver closing after reservation is
     // ordinary teardown of accepted work and must not turn this into a partially rejected batch.
+    #[cfg(feature="cache-diagnostics")]
+    tracing::info!(target:"cache::diagnostics",operationCode=5u64,phaseCode=3u64,outcomeCode=1u64,reasonCode=0u64,inbound=true,queueItems=writes.len() as u64);
     sessions.extend(new_sessions);
     for write in writes {
         write.commit();

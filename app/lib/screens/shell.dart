@@ -1,3 +1,4 @@
+import '../platform/app_recording_base.dart';
 import 'dart:async';
 
 import 'package:cache_search/cache_search.dart' show GeoPoint, MapPlace;
@@ -125,6 +126,7 @@ class _JumpBack {
 
 class Shell extends StatefulWidget {
   const Shell({
+    this.recording,
     super.key,
     required this.app,
     required this.chat,
@@ -146,6 +148,8 @@ class Shell extends StatefulWidget {
     this.discoverFetch,
     this.onAskShown,
   });
+
+  final AppRecording? recording;
 
   /// Ask became the screen shown (true) or stopped being it (false): the app lets the chat model go a while after Ask is left
   /// (AskIdleRelease).
@@ -507,10 +511,10 @@ class _ShellState extends State<Shell> {
   );
 
   late final AppUpdates? _updates = plat.isIOS || plat.isAndroid
-      ? AppUpdates(source: ReleaseFileSource(installedBuild: installedBuild), openUrl: widget.hub.openUrl, android: plat.isAndroid, dismissed: DismissedUpdate())
+      ? AppUpdates(source: ReleaseFileSource(installedBuild: installedBuild, diagnostics: () => widget.recording?.currentRecorder), openUrl: widget.hub.openUrl, android: plat.isAndroid, dismissed: DismissedUpdate())
       // Cache on Linux: a newer release is a new tarball for the server, which the banner on Home explains.
       : linuxUi
-      ? linuxAppUpdates(openUrl: widget.hub.openUrl)
+      ? linuxAppUpdates(openUrl: widget.hub.openUrl, diagnostics: () => widget.recording?.currentRecorder)
       : null;
 
   bool _whatsNewAsked = false;
@@ -963,7 +967,7 @@ class _ShellState extends State<Shell> {
   );
 
   SettingsDeps get _settingsDeps => SettingsDeps(
-    app: widget.app,
+    recording: widget.recording,    app: widget.app,
     chat: widget.chat,
     sources: widget.sources,
     maps: widget.maps,
@@ -1018,7 +1022,7 @@ class _ShellState extends State<Shell> {
     // Places first: a server answers one core call at a time, and a library's meaning search can take seconds, so the place
     // search (milliseconds) goes ahead of it.
     PlacesSearchProvider(
-      backend: widget.nav.backend,
+      diagnostics: () => widget.recording?.currentRecorder,      backend: widget.nav.backend,
       near: () => _here,
       distance: widget.nav.fmt.distance,
       open: (p) {
@@ -1068,7 +1072,7 @@ class _ShellState extends State<Shell> {
         savedByName: true,
       ),
     ],
-  ]);
+  ], diagnostics: () => widget.recording?.currentRecorder);
 
   /// "Ask Cache instead" under a guide search that found nothing: the guide closes and Ask asks what was searched for.
   void _askFromGuide(String text) {
@@ -1339,7 +1343,7 @@ class _ShellState extends State<Shell> {
         ModuleId.weather => WeatherScreen(weather: widget.hub.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
         ModuleId.discover => DiscoverScreen(discover: _discover),
         ModuleId.notebooks => widget.notebooks == null ? const Scaffold(body: Center(child: Text('Notebooks are not available on this device'))) : NotebooksScreen(deps: _notebookDeps!),
-        ModuleId.firstAid => FirstAidScreen(prefs: _cprPrefs),
+        ModuleId.firstAid => FirstAidScreen(prefs: _cprPrefs, diagnostics: () => widget.recording?.currentRecorder),
         ModuleId.settings => SettingsScreen(deps: _settingsDeps),
       };
 

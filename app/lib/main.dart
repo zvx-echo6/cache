@@ -1,3 +1,8 @@
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorder, DiagnosticPlatform;
+import 'platform/app_recording.dart';
+import 'platform/diagnostic_controller.dart' show DiagnosticNativeEndpoint;
+import 'version.dart' show kAppBuild;
+import 'browse/zim_download.dart' show ZimDownloader;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -132,7 +137,7 @@ import 'weather/weather_state.dart';
 import 'maps/layers/starter_defs.dart' show readLiveSourceAssets;
 import 'search/numbering_state.dart';
 import 'search/core_tool_host.dart';
-import 'settings/space.dart' show Space;
+import 'settings/space.dart' show Space, usableBytesOnDisk;
 import 'search/pdf_index_work.dart';
 import 'platform/battery.dart' show kBatteryChannel, readBattery;
 import 'search/index_throttle.dart';
@@ -192,17 +197,32 @@ void main() {
 }
 
 class CacheApp extends StatefulWidget {
-  const CacheApp({super.key});
+  const CacheApp({super.key, this.recording});
+  final AppRecording? recording;
 
   @override
   State<CacheApp> createState() => _CacheAppState();
 }
 
 class _CacheAppState extends State<CacheApp> {
+  bool _recordingOwnerAlive = true;
+  late final AppRecording _recording = widget.recording ?? createAppRecording(
+    policy: AppRecordingPolicy.candidate(), build: kAppBuild,
+    platform: switch (plat.operatingSystem) {
+      'android' => DiagnosticPlatform.android, 'ios' => DiagnosticPlatform.ios,
+      'linux' => DiagnosticPlatform.linux, 'macos' => DiagnosticPlatform.macos,
+      'windows' => DiagnosticPlatform.windows, 'web' => DiagnosticPlatform.browser,
+      _ => DiagnosticPlatform.unknown,
+    }, nativeEndpoint: _existingRecordingEndpoint);
+  DiagnosticRecorder? _diagnostics() => _recordingOwnerAlive ? _recording.currentRecorder : null;
+  DiagnosticNativeEndpoint? _existingRecordingEndpoint() =>
+    !plat.isWeb && sharing.running && !sharing.onServer ? _SharingRecordingEndpoint(sharing) : null;
+  void _onSharingForRecording() => _recording.onSharingSignal(sharing.status);
+
   // The chat model is never loaded at start, by the car or with the phone's screen: it loads when Ask opens (AppState.init).
-  late final AppState app = AppState();
-  late final SourcesState sources = SourcesState();
-  late final BrowseState browse = BrowseState(sources: sources, policy: policy, libraries: libraries, device: device);
+  late final AppState app = AppState(diagnostics: _diagnostics);
+  late final SourcesState sources = SourcesState(diagnostics: _diagnostics);
+  late final BrowseState browse = BrowseState(sources: sources, policy: policy, libraries: libraries, device: device, downloader: ZimDownloader(freeSpace: usableBytesOnDisk, diagnostics: _diagnostics));
   // In a browser the Library lives on the device the browser is signed in to: what is installed, the downloads it runs (they go on
   // with the tab closed) and the uploads from this computer. Null on a phone.
   late final DeviceLibrary? device = _makeDevice();
@@ -243,6 +263,7 @@ class _CacheAppState extends State<CacheApp> {
     },
   );
   late final LocationService location = LocationService(
+    diagnostics: _diagnostics,
     onFix: (f) => chatLocation.update(f),
   );
   late final ChatLocation chatLocation = ChatLocation(
@@ -253,38 +274,41 @@ class _CacheAppState extends State<CacheApp> {
     },
   );
   // The layer engine in the core (cs_layers_*): the catalogue, the tile server the map reads from, area downloads.
-  late final AppSettings settings = AppSettings();
+  late final AppSettings settings = AppSettings(diagnostics: _diagnostics);
 
   /// Voice search from the car: the iPhone's microphone and speech permissions (car/car_voice_access.dart). Only started on an iPhone.
   SiriPlaceNames? _siriNames;
   late final CarVoiceAccess carVoice = CarVoiceAccess(settings: settings, openSettings: () => location.openAppSettings());
   // The rule for mobile data, asked by every download (map areas, ZIMs, videos).
   late final DataPolicy policy = DataPolicy(settings: settings);
-  late final ModelDownloads modelDownloads = ModelDownloads(app: app, policy: policy, searchModel: kSearchModel.file);
+  late final ModelDownloads modelDownloads = ModelDownloads(app: app, policy: policy, searchModel: kSearchModel.file, diagnostics: _diagnostics);
   // The search model (bge-m3): one copy embeds the queries of the map search, the library search and the assistant's search.
   // It comes with the first chat model and sits in the models folder.
   late final SearchModel searchModel = SearchModel(
+    diagnostics: _diagnostics,
     app: app,
     downloads: modelDownloads,
     modelsDir: () async => Directory('${await appFilesPath()}/models'),
   );
-  late final PdfIndexState pdfIndex = appPdfIndex(sources: sources);
+  late final PdfIndexState pdfIndex = appPdfIndex(sources: sources, diagnostics: _diagnostics);
   late final MapsState maps = MapsState(
     engine: CoreLayerEngine(
       openCore: sources.whenCoreReady,
       layersConfig: () => sources.layersSection,
       policy: policy,
       // Size estimates on a core of their own, so they never queue in front of the map, the Library and the reader.
-      openPlanner: (layers) => SearchCore.open(const [], extra: {'layers': layers}),
+      openPlanner: (layers) => SearchCore.open(const [], extra: {'layers': layers}, diagnostics: _diagnostics),
     ),
   );
   late final VideoState video = VideoState(
+    diagnostics: _diagnostics,
     tokens: platformTokenStore(),
     policy: policy,
     captionSearch: CoreCaptionSearch(() => sources.core),
     indexesDir: () async => Directory('${await appSupportPath()}/$kIndexesDirName'),
   );
   late final WebSearchSetup webSearch = WebSearchSetup(
+    diagnostics: _diagnostics,
     settings: settings,
     secrets: platformTokenStore(),
     setWeb: (provider, key, online) async =>
@@ -305,6 +329,7 @@ class _CacheAppState extends State<CacheApp> {
   // Weather, alerts and fires: the sources that are on, their keys, the places watched, and Update now. The search core is told what it
   // may fetch (the policy) and holds the keys in memory only.
   late final WeatherState weather = WeatherState(
+    diagnostics: _diagnostics,
     settings: settings,
     policy: policy,
     core: SearchLiveCore(sources.whenCoreReady),
@@ -680,6 +705,7 @@ class _CacheAppState extends State<CacheApp> {
   Future<void> _toBackAfterPause() async {
     try {
       await backgroundHandOff(
+        diagnostics: _diagnostics,
         closed: closeIndexForHandOff(indexing),
         save: () async {
           await addPdf.save();
@@ -728,7 +754,7 @@ class _CacheAppState extends State<CacheApp> {
       return;
     }
     _watchCount = n;
-    unawaited(scheduleWatchDetect(anyFolders: n > 0));
+    unawaited(scheduleWatchDetect(anyFolders: n > 0, diagnostics: _diagnostics));
   }
 
   /// Watch a folder: new PDFs in a folder the person chose go through Add PDF by themselves. Checked when Cache opens; on Android
@@ -739,7 +765,7 @@ class _CacheAppState extends State<CacheApp> {
     every: !plat.isWeb && Platform.isAndroid ? kWatchEvery : null,
   );
 
-  Future<Map<String, dynamic>> _addPdfEngines() async => addPdfEngines(support: Directory(_supportPath ?? (await appSupportPath())), modelsDir: await _modelsDir());
+  Future<Map<String, dynamic>> _addPdfEngines() async => addPdfEngines(support: Directory(_supportPath ?? (await appSupportPath())), modelsDir: await _modelsDir(), diagnostics: _diagnostics);
 
   late final IndexScheduler indexing = IndexScheduler(
     throttle: indexThrottle,
@@ -787,6 +813,7 @@ class _CacheAppState extends State<CacheApp> {
   // tiles and the map layers' area downloads. When the ready regions change, the routing the search core opens with is built again.
   // When a region's places are merged or removed, the search core reads the places again and an open map search runs again.
   late final RegionsState regions = RegionsState(
+    diagnostics: _diagnostics,
     policy: policy,
     focus: askFocus,
     supportDir: () async => Directory(await appSupportPath()),
@@ -811,6 +838,7 @@ class _CacheAppState extends State<CacheApp> {
     },
   );
   late final SettingsHub hub = SettingsHub(
+    diagnostics: _diagnostics,
     settings: settings,
     policy: policy,
     webSearch: webSearch,
@@ -846,6 +874,7 @@ class _CacheAppState extends State<CacheApp> {
   /// Held while Ask generates an answer: background work (sync, downloads, indexing) starts nothing new meanwhile (chat/ask_focus.dart).
   late final AskFocus askFocus = AskFocus();
   late final ChatController chat = ChatController(
+    diagnostics: _diagnostics,
     focus: askFocus,
     // No Dart tools: the model only ever gets the core's. A question asked while the core starts waits for it.
     tools: const [],
@@ -856,7 +885,7 @@ class _CacheAppState extends State<CacheApp> {
     // Once the core is open every tool it has installed is offered and runs through its dispatch (cs_tool).
     newHost: (numbering) => sources.core == null || numbering is! CoreNumbering
         ? null
-        : CoreToolHost(core: sources.core!, numbering: numbering, queryVector: sources.toolQueryVector, runAction: actionRegistry.run, onWebSearch: webSearch.noteSearch),
+        : CoreToolHost(diagnostics: _diagnostics, core: sources.core!, numbering: numbering, queryVector: sources.toolQueryVector, runAction: actionRegistry.run, onWebSearch: webSearch.noteSearch),
     numberingState: CoreNumberingState(() => sources.core),
     locationKnown: () => chatLocation.turnKnown,
     prepareTurn: chatLocation.prepare,
@@ -1004,11 +1033,12 @@ class _CacheAppState extends State<CacheApp> {
   // The map's search, routes and turn-by-turn guidance: on the core when it has them, on recorded answers for screenshots
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
+    diagnostics: _diagnostics,
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
         : CoreMapBackend(() => sources.core!, embedder: searchModel.embedder.call, isAvailable: () => sources.coreReady && sources.openedExtra.containsKey('routing')),
     location: location,
-    speaker: CarAwareSpeaker(FlutterTtsSpeaker(), car: () => _car),
+    speaker: CarAwareSpeaker(FlutterTtsSpeaker(), car: () => _car, diagnostics: _diagnostics),
     positionSource: carDrive,
     simulatedDrive: () => carDrive.simulating,
     fmt: Fmt(unitsForLocale(WidgetsBinding.instance.platformDispatcher.locale)),
@@ -1345,6 +1375,7 @@ class _CacheAppState extends State<CacheApp> {
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
+      sharing.addListener(_onSharingForRecording);
       settings.addListener(_onSharingForBackground);
       Future.wait([settingsRead, supportRead]).then((_) => sharing.init()).whenComplete(() {
         _sharingReadByBackground = true;
@@ -1366,7 +1397,7 @@ class _CacheAppState extends State<CacheApp> {
     location.init();
     _mapsRead = maps.init();
     if (plat.isAndroid) {
-      unawaited(readCarScreenSupport().then((v) => carScreenSupported.value = v));
+      unawaited(readCarScreenSupport(diagnostics: _diagnostics).then((v) => carScreenSupported.value = v));
       _car = _newCarBridge();
       // While a car screen is attached the position keeps coming, whatever the phone's screen does (location_service.dart).
       _car!.connected.addListener(_onCarScreen);
@@ -1377,7 +1408,7 @@ class _CacheAppState extends State<CacheApp> {
       // CarPlay: only a build made with the car screen has a car side to link to (car/car_support.dart). This runs with no
       // view when CarPlay started the app, so nothing here waits for a frame or for the app to be resumed. Settings' Car
       // group (carScreenSupported) stays Android's: its switches are for what the Android car draws over the map.
-      unawaited(readCarScreenSupport().then((on) {
+      unawaited(readCarScreenSupport(diagnostics: _diagnostics).then((on) {
         if (!on || !mounted) return;
         _car = _newCarBridge();
         // As on Android: the phone's drive screen, the wake lock and the position stream all go by whether a car is attached.
@@ -1398,6 +1429,7 @@ class _CacheAppState extends State<CacheApp> {
 
   /// The car screen's link to the phone's guidance (Android Auto; CarPlay in an iPhone build made with it).
   CarBridge _newCarBridge() => CarBridge(
+        diagnostics: _diagnostics,
         nav: nav,
         maps: maps,
         drive: carDrive,
@@ -1472,12 +1504,14 @@ class _CacheAppState extends State<CacheApp> {
   /// schedule's interval since the last good one, as when Cache opens) and makes it then, not forced, so each source's refresh time
   /// and quota hold. A check that is not due does nothing. Where no scheduled job runs for an app in front.
   late final ForegroundUpdates _foregroundUpdates = ForegroundUpdates(
+    diagnostics: _diagnostics,
     every: kForegroundTick,
     on: () => weather.enabledSources.isNotEmpty,
     update: () => weather.updateIfDue(kBackgroundEvery),
     wanted: foregroundUpdatesWanted(),
   );
   late final BackgroundModelRelease _modelRelease = BackgroundModelRelease(
+    diagnostics: _diagnostics,
     // A load in flight holds the release like an answer does: it never unloads a model the person just asked for, and when the
     // load ends with Cache still in the back, a new grace period starts.
     busy: () => chat.busy || app.loading != null,
@@ -1488,6 +1522,7 @@ class _CacheAppState extends State<CacheApp> {
 
   /// The chat model goes a while after Ask is left ([kAskIdleRelease]); an answer, a load or the prompt read ahead holds it.
   late final AskIdleRelease _askIdleRelease = AskIdleRelease(
+    diagnostics: _diagnostics,
     busy: () => chat.busy || app.loading != null || promptReadAhead.reading,
     loaded: () => app.active != null,
     release: () => app.release().then((_) async => logInfo('Model let go; ${await memorySnapshot()}')),
@@ -1559,6 +1594,9 @@ class _CacheAppState extends State<CacheApp> {
 
   @override
   void dispose() {
+    _recordingOwnerAlive = false;
+    sharing.removeListener(_onSharingForRecording);
+    if (widget.recording == null) _recording.dispose();
     WidgetsBinding.instance.removeObserver(_noRoutePushes);
     _backupSweeper.stop();
     _lifecycle.dispose();
@@ -1707,6 +1745,7 @@ class _CacheAppState extends State<CacheApp> {
           ],
         ),
         home: appLockAsked(appPin) ? PinLockScreen(pin: appPin) : Shell(
+          recording: _recording,
           app: app,
           chat: chat,
           sources: sources,
@@ -1729,4 +1768,12 @@ class _CacheAppState extends State<CacheApp> {
       ),
     );
   }
+}
+
+class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {
+  _SharingRecordingEndpoint(this.sharing);
+  final SharingState sharing;
+  @override
+  Future<Map<String, dynamic>> callDiagnostics(Map<String, Object?> args) =>
+    sharing.callQuiet('diagnostics', args);
 }

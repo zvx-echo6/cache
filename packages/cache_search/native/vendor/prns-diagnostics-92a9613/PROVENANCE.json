@@ -1,0 +1,143 @@
+{
+  "purpose": "App-wide opt-in diagnostic candidate exact2737; Linux selected consumer ON/OFF verification passed; no integration/shipping/phone-repair claim",
+  "revision": "92a9613fd3fa2cdd827f2e222f65d4a305360463",
+  "base_cache": "2737b1c2df2ce0258aa4135a8991704843ab339a",
+  "source_file_inventory": "cache-status/verification/native-apptrace-2737-20261130/pristine-file-manifest.json",
+  "new_package_deltas": [
+    {
+      "path": "prns-core/Cargo.toml",
+      "upstream_sha256": "49491047c4ca26eb715969df168433de092cb99ff18075a8b946b232c63d2721",
+      "current_sha256": "a1083b0056bb2797a27096f05d9a1220ea2d2f9b274f134e58ac4160dd636be7",
+      "upstream_blob": "533f179ee3aaae6e7238fa845fc5af5fc2b2ec10",
+      "bytes": 7921
+    },
+    {
+      "path": "prns-core/src/interfaces/bluetooth_auto/handshake.rs",
+      "upstream_sha256": "1ec94807c3d1c26d05710759733a5b47903cfb4507f00c7ca4bfc77598464461",
+      "current_sha256": "da06aba7713e24fac40be8f206bdd0fac9b0b8f90443976adeaa13e84a75fc00",
+      "upstream_blob": "2ef7d40ccc5eb41ab2ae7e2d431da69c46bbc05a",
+      "bytes": 26081
+    },
+    {
+      "path": "prns-core/src/interfaces/bluetooth_auto/policy.rs",
+      "upstream_sha256": "335f023ab0608a2c8e9babd2b4940d647dbfa0a974e5385a220b4bb909787278",
+      "current_sha256": "34f9af96809e9eb5b768ba3b3e316ece10319c03e4bac7d9cdb731dd5fc38d5d",
+      "upstream_blob": "cb1ae8f01849473c550b745c477c3d8bfdca50aa",
+      "bytes": 39910
+    },
+    {
+      "path": "prns-interfaces-tokio/Cargo.toml",
+      "upstream_sha256": "f7cd20a3d8745c4b853335c509d24cbc1cea8199834ba800ef5699fb7737bbc7",
+      "current_sha256": "01935c36e389c1cb01ee7bba570b8619326a716daac7a4057ae5ea17f1a34eda",
+      "upstream_blob": "49a2f02777ea5a6f136a7fe4fabe1c79bfcdcb39",
+      "bytes": 6184
+    },
+    {
+      "path": "prns-interfaces-tokio/src/bluetooth_auto/runtime.rs",
+      "upstream_sha256": "2a059f646a9ccafffd680f65b92099e4490804d7264e179107d2c5806341e64d",
+      "current_sha256": "d9185df0ffc83a50cbf6dcfdb4c8af0a451db3be05ea37ef9dfe231f1c3eb1c9",
+      "upstream_blob": "3a91d33b778a779e19d7c53bd1e434d2a8733687",
+      "bytes": 78412
+    }
+  ],
+  "existing_shipped_ffi_deltas": [
+    {
+      "path": "Cargo.toml",
+      "base_sha256": "226e13ea39f69e77e82e104443d767bd424d7746ecf29dee52c962cbde3fb62a",
+      "current_sha256": "900c9ccaa69268597c1f1ffa3e59aa0d3c3d8c4fc37e210b15d1edd55c146a2d",
+      "bytes": 4985
+    },
+    {
+      "path": "src/bluetooth_auto/android/bridge.rs",
+      "base_sha256": "b6b7f45dc6657a44952e0d436e9a0cbc2243beeafc4ea95803a60b3a77eebfe8",
+      "current_sha256": "201ed4c1096dd8f6fdc316a165ccdb5635702c93b307cbda9a05412cb5996427",
+      "bytes": 28197
+    },
+    {
+      "path": "src/bluetooth_auto/android/link.rs",
+      "base_sha256": "e9326ee18ee79f4b4e284ac5ad7c0620ff1f294d54a1e6f5f17ee6a2409cf531",
+      "current_sha256": "b9466e472c52620a34909687c86f311669d40046567aeaed2b5e9351ecc0a118",
+      "bytes": 10336
+    },
+    {
+      "path": "src/bluetooth_auto/macos/backend.rs",
+      "base_sha256": "0b35de6ad56b6d74019bf09305f481d28b3bc491bbc20e6c9e84130297268635",
+      "current_sha256": "8d3002f074eeff368d90f0eb747ae2d3143035b7ca41da81cc1e5f67b97bd1a3",
+      "bytes": 46343
+    },
+    {
+      "path": "src/bluetooth_auto/macos/central.rs",
+      "base_sha256": "df39011783426aae235db4f406b241d3928b23e9f473c6256e7f257fc247d141",
+      "current_sha256": "e8319913048969c4e9ae4e67be7f752396da65c4e307d112f53a75321aef5b7c",
+      "bytes": 80191
+    },
+    {
+      "path": "src/bluetooth_auto/macos/gatt_link.rs",
+      "base_sha256": "bc5ec4021f662c65b66f8ec8f457e5a750b3bce5150c78ef60f536e57a798c6c",
+      "current_sha256": "53a77af4797124ffd90fc778b10315cd884b1a0aa0f9c043c6b3ce33dfc966a6",
+      "bytes": 28298
+    },
+    {
+      "path": "src/bluetooth_auto/macos/peripheral.rs",
+      "base_sha256": "f7c2ff78ab59ba6b0da11b027dc60e9dfe05807499f617d6c927891e09513f5b",
+      "current_sha256": "db05771ed593685efede77030d809cbea41e9b86a441f0f5b26d7d7575d9a1d0",
+      "bytes": 41051
+    },
+    {
+      "path": "src/bluetooth_auto/macos/peripheral_write.rs",
+      "base_sha256": "3192061a65281e922b9c85b74acfdb85b93e16ddc90d56e61b3c309bde6a9bd9",
+      "current_sha256": "a786944a3ecc3c903775f12fb7ed4ef1611566aa7724a303ea83fc1a10b9258b",
+      "bytes": 8426
+    }
+  ],
+  "hand_edited_upstream_source_files": 10,
+  "licenses": "MIT OR Apache-2.0; all4copies verified",
+  "runtime_package": "UNCHANGED Git92; no older runtime/frame patch",
+  "activation": "default-OFF diagnostics/cache-diagnostics; generic log/broad tracing OFF; cache_search app activation remains unchanged/PM-owned",
+  "private_ownership": "generated process-local namespaces1engine2RnsNode3CacheBleAdapter4AndroidBridge5AndroidIncarnation6AppleCentralDelegate7ApplePeripheralDelegate8RuntimeSupervisor9RuntimeMember. Tokens never serialize; source-owned bounded aliases do. Persistent objects do NOT retain recording source/spans. Per-operation admitted spans do.",
+  "internal_seams": "existing SyncCore.call diagnostics start/drain/stop only; Apple submit_write pub(super) cfg-only span parameter carries exact pending owner, no public client/C/wire API",
+  "lock_proof": {
+    "packages": 932,
+    "sources_removed": [
+      "prns-core",
+      "prns-interfaces-tokio"
+    ],
+    "added_edges": {
+      "cache_rns": [
+        "tracing"
+      ],
+      "cache_sync": [
+        "arc-swap",
+        "tracing",
+        "tracing-subscriber"
+      ],
+      "prns-core": [
+        "tracing"
+      ],
+      "prns-ffi": [
+        "tracing"
+      ],
+      "prns-interfaces-tokio": [
+        "prns-ffi",
+        "tracing"
+      ]
+    },
+    "all_other_sources_versions_checksums_edges_unchanged": true,
+    "unique_pinned_packages_static": true,
+    "actual_graph": "PASS locked/offline selected CacheSync diagnostics+bluetooth graph and Linux-filtered metadata; actual-graph-proof-fixed.json",
+    "compile_tests": "PASS final22 native ON +4 related BLE ON +1 OFF control +1 OFF virtualGATT; scoped cache_sync/cache_rns library Clippy ON/OFF -Dwarnings; Linux only"
+  },
+  "limits": [
+    "Apple/Android compilation, app activation and physical hardware proof NOTEXECUTED; Linux proof alone does not establish mobile coverage",
+    "Private unmatched PRNS link/resource completion correlation and unknown callback owner remain UNKNOWN; no timing inference",
+    "Resource failure subtype unknown in current catalog",
+    "PerIO operation records are bounded/loss-explicit, not a lossless/function-exhaustive or measured performance claim",
+    "Native maxBytes accounts retained entry payload logically; allocator/registry/map RSS not an exact byte guarantee"
+  ],
+  "source_cache_restore": {
+    "official_locked_archives": 3,
+    "bytes": 54233,
+    "sha256_before_extract": true,
+    "no_new_versions_or_tool_install": true
+  }
+}

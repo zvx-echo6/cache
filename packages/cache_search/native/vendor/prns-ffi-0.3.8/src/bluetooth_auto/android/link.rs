@@ -66,6 +66,7 @@ impl BleLink for AndroidBleLink {
         self.address
     }
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_io",skip_all,fields(operationCode=4u64,objectKindCode=5u64,objectGeneration=self.close_guard.diagnostic_object)))]
     async fn control_send(&mut self, msg: &Control) -> Result<(), AndroidBleError> {
         let mut buf = [0u8; CONTROL_MAX_LEN];
         let len = msg
@@ -76,9 +77,12 @@ impl BleLink for AndroidBleLink {
             .await
             .map_err(queue_error)?;
         self.work.wake();
+        #[cfg(feature="cache-diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,bytes=len as u64,inbound=false);
         Ok(())
     }
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_io",skip_all,fields(operationCode=4u64,objectKindCode=5u64,objectGeneration=self.close_guard.diagnostic_object)))]
     async fn control_recv(&mut self) -> Result<Control, AndroidBleError> {
         loop {
             let bytes = self
@@ -87,8 +91,12 @@ impl BleLink for AndroidBleLink {
                 .await
                 .ok_or(AndroidBleError::Closed)?;
             if let Some(control) = Control::decode(&bytes) {
+                #[cfg(feature="cache-diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=4u64,outcomeCode=0u64,reasonCode=0u64,bytes=bytes.len() as u64,inbound=true);
                 return Ok(control);
             }
+            #[cfg(feature="cache-diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=5u64,outcomeCode=5u64,reasonCode=20u64,inbound=true);
         }
     }
 
@@ -172,6 +180,7 @@ pub struct AndroidBleSource {
 impl BleSource for AndroidBleSource {
     type Error = AndroidBleError;
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_io",skip_all,fields(operationCode=6u64,objectKindCode=5u64,objectGeneration=self._close_guard.diagnostic_object)))]
     async fn recv_frame(&mut self, out: &mut [u8]) -> Result<usize, AndroidBleError> {
         let frame = self.inbound.recv().await.ok_or(AndroidBleError::Closed)?;
         prns_core::interfaces::bluetooth_auto::copy_received_frame(&frame, out)
@@ -190,6 +199,7 @@ pub struct AndroidBleSink {
 impl BleSink for AndroidBleSink {
     type Error = AndroidBleError;
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_io",skip_all,fields(operationCode=6u64,objectKindCode=5u64,objectGeneration=self._close_guard.diagnostic_object)))]
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), AndroidBleError> {
         if self.l2cap_up.is_up.load(Ordering::Acquire) {
             let mut framed = [0u8; L2CAP_SDU_LEN];

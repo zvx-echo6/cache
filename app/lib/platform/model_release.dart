@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:cache_search/diagnostics.dart';
 
 import 'app_log.dart';
 
@@ -21,6 +22,7 @@ class BackgroundModelRelease {
     Listenable? changes,
     this.grace = kBackgroundReleaseGrace,
     this.timer = Timer.new,
+    this.diagnostics,
   }) {
     _changes = changes;
     changes?.addListener(_onChange);
@@ -35,6 +37,7 @@ class BackgroundModelRelease {
   /// A chat model is loaded.
   final bool Function() loaded;
   final Future<void> Function() release;
+  final DiagnosticRecorderGetter? diagnostics;
   final Duration grace;
   Listenable? _changes;
 
@@ -69,14 +72,34 @@ class BackgroundModelRelease {
 
   void _fire() {
     _timer = null;
-    if (!_background || !loaded()) return;
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.modelUnload,
+        suboperation: DiagnosticSuboperation.backgroundModelRelease);
+    if (!_background) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.lifecycle);
+      return;
+    }
+    if (!loaded()) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+      return;
+    }
     if (busy()) {
       _heldByAnswer = true;
       _wasBusy = true;
+      span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
       return;
     }
     logInfo('Chat model: released (background, idle ${grace.inSeconds} s)');
-    unawaited(release());
+    // Record request admission only. The returned Future keeps its original
+    // unawaited error behavior; native acknowledgement belongs to the SDK hook.
+    try {
+      final request = runWithDiagnosticContext(span, release);
+      span?.event(DiagnosticPhase.admitted);
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      unawaited(request);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   /// An answer that ends while Cache is in the back starts a new grace period.
@@ -103,7 +126,7 @@ const Duration kAskIdleRelease = Duration(minutes: 5);
 /// The release is [release] (AppState.release): the model stays the chosen one and loads again when Ask opens; the saved prompt start
 /// on disk is untouched, so the next load restores it instead of reading it again.
 class AskIdleRelease {
-  AskIdleRelease({required this.busy, required this.loaded, required this.release, this.idle = kAskIdleRelease});
+  AskIdleRelease({required this.busy, required this.loaded, required this.release, this.idle = kAskIdleRelease, this.diagnostics});
 
   /// An answer is being written, a model is loading, or the prompt start is being read ahead.
   final bool Function() busy;
@@ -111,6 +134,7 @@ class AskIdleRelease {
   /// A chat model is loaded.
   final bool Function() loaded;
   final Future<void> Function() release;
+  final DiagnosticRecorderGetter? diagnostics;
   final Duration idle;
 
   bool _onAsk = false;
@@ -130,14 +154,34 @@ class AskIdleRelease {
 
   void _fire() {
     _timer = null;
-    if (_onAsk || !loaded()) return;
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.modelUnload,
+        suboperation: DiagnosticSuboperation.askIdleModelRelease);
+    if (_onAsk) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.lifecycle);
+      return;
+    }
+    if (!loaded()) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+      return;
+    }
     if (busy()) {
       // still in use: look again after another idle period
       _timer = Timer(idle, _fire);
+      span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
       return;
     }
     logInfo('Chat model: released (Ask left, idle ${idle.inSeconds} s)');
-    unawaited(release());
+    // Record request admission only. The returned Future keeps its original
+    // unawaited error behavior; native acknowledgement belongs to the SDK hook.
+    try {
+      final request = runWithDiagnosticContext(span, release);
+      span?.event(DiagnosticPhase.admitted);
+      span?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      unawaited(request);
+    } catch (_) {
+      span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+      rethrow;
+    }
   }
 
   void dispose() {

@@ -1,6 +1,7 @@
 // The First aid module: its home (a list of tools, one so far) and the CPR metronome screen.
 
 
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -25,9 +26,10 @@ const String kFirstAidSourceUrl = 'https://medlineplus.gov/cpr.html';
 
 /// The module's home: the tools First aid has.
 class FirstAidScreen extends StatelessWidget {
-  const FirstAidScreen({super.key, required this.prefs, this.feedback, this.canCall, this.openDialer});
+  const FirstAidScreen({super.key, required this.prefs, this.feedback, this.canCall, this.openDialer, this.diagnostics});
 
   final CprPrefs prefs;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// How the metronome makes its tick and buzz (the phone's by default).
   final CprFeedback? feedback;
@@ -55,7 +57,7 @@ class FirstAidScreen extends StatelessWidget {
               title: Text('CPR metronome', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: k.text)),
               subtitle: Text('Keeps the beat for chest compressions', style: TextStyle(fontSize: 15, color: k.secondary)),
               trailing: Icon(Icons.chevron_right, color: k.secondary),
-              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CprScreen(prefs: prefs, feedback: feedback, canCall: canCall, openDialer: openDialer))),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CprScreen(prefs: prefs, feedback: feedback, canCall: canCall, openDialer: openDialer, diagnostics: diagnostics))),
             ),
           ),
           Card(
@@ -67,7 +69,7 @@ class FirstAidScreen extends StatelessWidget {
               title: const Text('TCCC cards', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
               subtitle: const Text('Record casualty details and care given'),
               trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TcccCardsScreen(store: TcccStore(supportOverride: prefs.settingsDirOverride)))),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TcccCardsScreen(store: TcccStore(supportOverride: prefs.settingsDirOverride, diagnostics: diagnostics)))),
             ),
           ),
           Padding(
@@ -120,9 +122,10 @@ class FirstAidScreen extends StatelessWidget {
 /// The CPR metronome: ready, pushing (with the count or hands-only), and the pause for two breaths. "Call emergency services" is on
 /// every one of them (where the device has a dialer).
 class CprScreen extends StatefulWidget {
-  const CprScreen({super.key, required this.prefs, this.feedback, this.canCall, this.openDialer, this.metronome});
+  const CprScreen({super.key, required this.prefs, this.feedback, this.canCall, this.openDialer, this.metronome, this.diagnostics});
 
   final CprPrefs prefs;
+  final DiagnosticRecorderGetter? diagnostics;
   final CprFeedback? feedback;
   final bool? canCall;
   final Future<bool> Function()? openDialer;
@@ -142,7 +145,8 @@ class _CprScreenState extends State<CprScreen> {
     super.initState();
     _m = widget.metronome ??
         CprMetronome(
-          feedback: widget.feedback ?? ChannelCprFeedback(),
+          diagnostics: widget.diagnostics,
+          feedback: widget.feedback ?? ChannelCprFeedback(diagnostics: widget.diagnostics),
           keepAwake: keepScreenOn,
           log: (line) => appLog.add(LogLevel.detailed, 'INFO', line),
           sound: widget.prefs.sound,

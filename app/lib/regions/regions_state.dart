@@ -1,3 +1,4 @@
+import 'package:cache_search/diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -526,6 +527,7 @@ class LocalRegion {
 class RegionsState extends ChangeNotifier {
   RegionsState({
     required this.policy,
+    this.diagnostics,
     required this.supportDir,
     required this.catalogue,
     required this.maps,
@@ -540,11 +542,13 @@ class RegionsState extends ChangeNotifier {
     this.spaceOf,
     this.syncedWithOtherDevice,
     DateTime Function()? clock,
-  }) : _clock = clock ?? DateTime.now,
+  }) : _ownsPackDownloader = packDownloader == null,
+       _clock = clock ?? DateTime.now,
        _opener = opener ?? openRealRegions,
-       _packDownloader = packDownloader ?? ZimDownloader();
+       _packDownloader = packDownloader ?? ZimDownloader(diagnostics: diagnostics);
 
   final DataPolicy policy;
+  final DiagnosticRecorderGetter? diagnostics;
   final DateTime Function() _clock;
 
   /// Whether a region deleted here is deleted on other devices too: the Maps share is on and at least one device is linked. It
@@ -579,6 +583,7 @@ class RegionsState extends ChangeNotifier {
     return b == null ? null : (lat: (b.south + b.north) / 2, lon: (b.west + b.east) / 2);
   }
   final ZimDownloader _packDownloader;
+  final bool _ownsPackDownloader;
 
   /// Off-road packs downloading or stopped, by their path under the off-road folder.
   final Map<String, _PackRun> _packRuns = {};
@@ -629,11 +634,17 @@ class RegionsState extends ChangeNotifier {
 
   /// Every core `add` goes through here, so the parts it asks for wait for the core instead of reading as stopped.
   Future<Map<String, dynamic>> _coreAdd(RegionsCoreLike core, Map<String, dynamic> args) async {
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.regionAdd);
     final id = '${args['id']}';
     _asked.add(id);
     try {
-      return await core.call('add', args);
-    } catch (_) {
+      final result = await runWithDiagnosticContext(span, () => core.call('add', args));
+      span?.event(DiagnosticPhase.admitted);
+      span?.end(DiagnosticOutcome.completedUnknown);
+      return result;
+    } catch (error) {
+      span?.end(error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+          reason: error is CacheSearchException ? diagnosticCoreFailureReason(error.code) : DiagnosticReason.exception);
       _asked.remove(id);
       rethrow;
     }
@@ -790,12 +801,31 @@ class RegionsState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> refresh() async {
+  Future<void> refresh() {
+    final span = diagnosticBegin(diagnostics, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.regionStatus);
+    return runWithDiagnosticContext(span, () async {
+      try {
+        await _refreshObserved(span);
+        if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
+      } catch (_) {
+        span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+        rethrow;
+      }
+    });
+  }
+
+  Future<void> _refreshObserved(DiagnosticSpan? span) async {
     final c = _core;
-    if (c == null) return;
+    if (c == null) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
+      return;
+    }
     try {
       status = await c.call('status');
-    } catch (_) {
+      span?.event(DiagnosticPhase.received);
+    } catch (error) {
+      span?.end(error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+          reason: error is CacheSearchException ? diagnosticCoreFailureReason(error.code) : DiagnosticReason.exception);
       return;
     }
     _asked.removeWhere((id) => _statusOf(id) != null);
@@ -1374,22 +1404,45 @@ class RegionsState extends ChangeNotifier {
 
   /// Downloads one pack into the off-road folder: under a hidden name, checked against its SHA-256 (a file that does not match is
   /// thrown away), then renamed into place, so the router only ever sees whole packs.
-  Future<void> _fetchPack(_KeptPack p) async {
-    if (plat.isWeb) return _fetchPackOnServer(p);
+  Future<void> _fetchPack(_KeptPack p) {
+    final recorder = diagnosticRecorder(diagnostics);
+    DiagnosticRecorder? recording() => recorder;
+    final span = diagnosticBegin(recording, DiagnosticOperation.download, suboperation: DiagnosticSuboperation.regionPackFetch);
+    return runWithDiagnosticContext(span, () async {
+      try {
+        await _fetchPackObserved(p, span, recording);
+        if (span?.isOpen ?? false) span?.end(DiagnosticOutcome.completedUnknown);
+      } catch (_) {
+        span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
+        rethrow;
+      }
+    });
+  }
+
+  Future<void> _fetchPackObserved(_KeptPack p, DiagnosticSpan? span, DiagnosticRecorderGetter? recording) async {
+    if (plat.isWeb) return _fetchPackOnServer(p, recording: recording);
     final dir = (await offroadDir()).path;
     _offroadPath = dir;
     final dest = File('$dir/${p.path}');
-    if (_packRuns[p.path]?.running ?? false) return;
+    if (_packRuns[p.path]?.running ?? false) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unknown);
+      return;
+    }
     if (await dest.exists()) {
+      span?.end(DiagnosticOutcome.skipped, flags: {DiagnosticFlag.cached: true});
       _packRuns.remove(p.path);
       return;
     }
-    if (held) return;
+    if (held) {
+      span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.policyHeld);
+      return;
+    }
     final run = _packRuns[p.path] = _PackRun();
     notifyListeners();
     try {
       await dest.parent.create(recursive: true);
-      await _packDownloader.download(
+      final downloader = _ownsPackDownloader ? _packDownloader.withDiagnostics(recording) : _packDownloader;
+      final downloaded = await downloader.download(
         url: Uri.parse(p.url),
         part: File('${dest.parent.path}/.offroad.sqlite.part'),
         expectedSha256: p.sha256,
@@ -1403,9 +1456,20 @@ class RegionsState extends ChangeNotifier {
           }
         },
       );
-      await File('${dest.parent.path}/.offroad.sqlite.part').rename(dest.path);
+      final publication = diagnosticBegin(recording, DiagnosticOperation.publish, suboperation: DiagnosticSuboperation.regionPackPublish);
+      try {
+        await File('${dest.parent.path}/.offroad.sqlite.part').rename(dest.path);
+        publication?.event(DiagnosticPhase.published, flags: {DiagnosticFlag.verified: downloaded.verified});
+        publication?.end(DiagnosticOutcome.succeeded);
+      } catch (_) {
+        publication?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.io);
+        rethrow;
+      }
+      span?.end(DiagnosticOutcome.succeeded, measures: {DiagnosticMeasure.bytes: downloaded.bytes}, flags: {DiagnosticFlag.verified: downloaded.verified});
       _packRuns.remove(p.path);
     } catch (e) {
+      span?.end(run.cancel.isCancelled ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+          reason: run.cancel.isCancelled ? DiagnosticReason.cancelled : e is DownloadException ? downloadFailureReason(e) : e is FileSystemException ? DiagnosticReason.io : DiagnosticReason.exception);
       if (run.cancel.isCancelled) {
         _packRuns.remove(p.path);
       } else {
@@ -1419,10 +1483,15 @@ class RegionsState extends ChangeNotifier {
 
   /// [_fetchPack] in a browser: Cache Server downloads the pack into its own off-road folder, with no tab needed, and [refresh]
   /// reads how far it is (the phone's pack downloader and the server's are the same steps).
-  Future<void> _fetchPackOnServer(_KeptPack p) async {
+  Future<void> _fetchPackOnServer(_KeptPack p, {required DiagnosticRecorderGetter? recording}) async {
+    final span = diagnosticBegin(recording, DiagnosticOperation.job, suboperation: DiagnosticSuboperation.regionPackRemoteFetch);
     final core = _core;
-    if (_packRuns[p.path]?.running ?? false) return;
+    if (_packRuns[p.path]?.running ?? false) {
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unknown);
+      return;
+    }
     if (core == null || held) {
+      span?.end(core == null ? DiagnosticOutcome.failed : DiagnosticOutcome.held, reason: core == null ? DiagnosticReason.unavailable : DiagnosticReason.policyHeld);
       // Not silent: the pack's row says why it is not coming (paused reads as Paused, a missing engine as a problem).
       if (core == null) {
         logError('Off-road pack ${p.path}: no region engine on the server');
@@ -1437,6 +1506,8 @@ class RegionsState extends ChangeNotifier {
     notifyListeners();
     try {
       final r = await core.call('offroad_fetch', {'path': p.path, 'url': p.url, 'bytes': p.bytes, 'sha256': p.sha256});
+      span?.event(DiagnosticPhase.admitted);
+      span?.end(r['state'] == 'held' ? DiagnosticOutcome.held : DiagnosticOutcome.completedUnknown, reason: r['state'] == 'held' ? DiagnosticReason.policyHeld : DiagnosticReason.unknown);
       if (r['state'] == 'ready') {
         _packRuns.remove(p.path);
         _webOnDisk.add(p.path);
@@ -1444,6 +1515,8 @@ class RegionsState extends ChangeNotifier {
         _packRuns.remove(p.path);
       }
     } catch (e) {
+      span?.end(e is CacheSearchException && diagnosticCoreFailureIsCancellation(e.code) ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
+          reason: e is CacheSearchException ? diagnosticCoreFailureReason(e.code) : DiagnosticReason.exception);
       run
         ..running = false
         ..error = e is CacheSearchException && e.message.isNotEmpty ? e.message : "Off-road data couldn't be downloaded. Try again later.";

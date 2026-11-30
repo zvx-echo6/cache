@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache_llama/cache_llama.dart';
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
+import 'platform/model_diagnostic_observer.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 
@@ -72,6 +74,7 @@ const bool kRepackChatWeightsForMeasurement = false;
 
 class AppState extends ChangeNotifier {
   AppState({
+    DiagnosticRecorderGetter? diagnostics,
     this.settingsDirOverride,
     this.modelsDirOverride,
     Future<MemoryReading?> Function()? memory,
@@ -79,7 +82,7 @@ class AppState extends ChangeNotifier {
     LlamaSession? session,
     ServerModels? server,
   })  : memory = memory ?? readMemory,
-        session = session ?? LlamaSession(),
+        session = session ?? LlamaSession(observe: diagnostics == null ? null : modelDiagnosticObservations(diagnostics)),
         _bench = bench ?? readBenchOptions,
         _server = server ?? (plat.isWeb ? ServerModels() : null);
 

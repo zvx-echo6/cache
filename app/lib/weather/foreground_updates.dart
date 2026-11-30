@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:cache_search/diagnostics.dart';
+
 import '../platform.dart' as plat;
 
 /// Whether the app updates weather and alerts by itself while it is in front. Android's scheduled job (WorkManager, see
@@ -23,9 +25,10 @@ const Duration kForegroundTick = Duration(minutes: 5);
 /// CarPlay or Android Auto the phone's screen stays in the back, so the car counts as showing the app. It runs while either
 /// holds it and stops when neither does; starting again when it runs changes nothing. One update at a time: a tick that finds the last one still running does nothing.
 class ForegroundUpdates {
-  ForegroundUpdates({required this.every, required this.on, required this.update, this.wanted = true});
+  ForegroundUpdates({required this.every, required this.on, required this.update, this.wanted = true, this.diagnostics});
 
   final Duration every;
+  final DiagnosticRecorderGetter? diagnostics;
 
   /// Whether there is anything to update (a source is switched on): what also decides whether the background job is scheduled.
   final bool Function() on;
@@ -74,11 +77,19 @@ class ForegroundUpdates {
   }
 
   Future<void> _tick() async {
-    if (_running || _disposed || !on()) return;
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.sourceFetch,
+        suboperation: DiagnosticSuboperation.weatherForegroundTick);
+    if (_running || _disposed || !on()) {
+      if (span != null && span.isOpen) span.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.policyHeld);
+      return;
+    }
     _running = true;
     try {
-      await update();
+      await runWithDiagnosticContext(span, update);
+      if (span != null && span.isOpen) span.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
     } catch (_) {
+      if (span != null && span.isOpen) span.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       // an update that fails says so itself (the status line, the log); the next one comes with the next tick
     } finally {
       _running = false;

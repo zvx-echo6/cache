@@ -471,7 +471,28 @@ enum Ev {
     },
 }
 
+#[cfg(feature="diagnostics")]
+static DIAGNOSTIC_NODES: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+// Exact protocol constants, never a path/prose heuristic or an exported raw path.
+#[cfg(feature="diagnostics")]
+fn diagnostic_request_kind(path:&str)->u64 {
+    match path {
+        "/cache/index"=>1,
+        "/cache/summary"=>2,
+        "/cache/diff"=>3,
+        "/cache/secrets"=>4,
+        "/cache/entries"=>5,
+        "/cache/notice"=>6,
+        "/cache/blob/window"=>7,
+        "/cache/pair"=>8,
+        _=>0,
+    }
+}
+
 pub struct RnsNode {
+    #[cfg(feature="diagnostics")]
+    diagnostic_generation: u64,
     handle: PrnsNodeHandle,
     me: DestinationHash,
     my_identity: IdentityHash,
@@ -513,6 +534,8 @@ impl RnsNode {
 
     pub async fn start_with_schedule(cfg: Config, handler: Arc<dyn Handler>, schedule: Arc<Mutex<Schedule>>) -> Result<RnsNode> {
         let schedule_generation = schedule.lock().unwrap().new_node();
+        #[cfg(feature="diagnostics")]
+        let diagnostic_generation=DIAGNOSTIC_NODES.try_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Relaxed,|n|(n<((1u64<<53)-1)).then_some(n+1)).ok().map(|n|n+1).unwrap_or(0);
         let identity = Zeroizing::new(identity_secret_for(&cfg.device));
         let destination = PreConfiguredDestination::Single {
             resource_strategy: ResourceStrategy::Accept {
@@ -644,6 +667,16 @@ impl RnsNode {
                         on_event: move |event, _state| {
                             #[cfg(feature = "test-hooks")]
                             diag_push(format!("event {event:?}"));
+                            #[cfg(feature="diagnostics")]
+                            match &event {
+                                PrnsEvent::Diagnostic(Diagnostic::AnnounceHeard{..})=>tracing::info!(target:"cache::diagnostics",nodeGeneration=diagnostic_generation,operationCode=8u64,phaseCode=4u64,outcomeCode=0u64,reasonCode=0u64,pathKnown=true),
+                                PrnsEvent::Diagnostic(Diagnostic::PeerIdentified{..})=>tracing::info!(target:"cache::diagnostics",nodeGeneration=diagnostic_generation,operationCode=10u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64),
+                                PrnsEvent::Diagnostic(Diagnostic::LinkEstablished(e))=>tracing::info!(target:"cache::diagnostics",nodeGeneration=diagnostic_generation,operationCode=9u64,phaseCode=3u64,outcomeCode=1u64,reasonCode=0u64,rttMs=e.rtt_millis),
+                                PrnsEvent::Diagnostic(Diagnostic::LinkClosed{reason,..})=>tracing::info!(target:"cache::diagnostics",nodeGeneration=diagnostic_generation,operationCode=9u64,phaseCode=6u64,outcomeCode=if matches!(reason,LinkClosedReason::Timeout){3u64}else{9u64},reasonCode=if matches!(reason,LinkClosedReason::LocallyClosed){35u64}else{1u64}),
+                                PrnsEvent::Diagnostic(Diagnostic::ResourceFailed{..})=>tracing::info!(target:"cache::diagnostics",nodeGeneration=diagnostic_generation,operationCode=13u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=1u64),
+                                PrnsEvent::Diagnostic(Diagnostic::ResourceAssembled{total_size_bytes,..})=>tracing::info!(target:"cache::diagnostics",nodeGeneration=diagnostic_generation,operationCode=13u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=*total_size_bytes),
+                                _=>{}
+                            }
                             let ev = match event {
                                 PrnsEvent::Diagnostic(Diagnostic::AnnounceHeard {
                                     destination,
@@ -1176,6 +1209,8 @@ impl RnsNode {
         }
 
         Ok(RnsNode {
+            #[cfg(feature="diagnostics")]
+            diagnostic_generation,
             handle,
             me,
             my_identity,
@@ -1363,10 +1398,13 @@ impl RnsNode {
         self.make_link(peer, timeout).await
     }
 
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="rns_link", skip_all, fields(operationCode=9u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
     async fn make_link(&self, peer: &PublicKey, timeout: Duration) -> Result<LinkId> {
         let (existing, destination) = {
             let s = self.state.lock().unwrap();
             if !s.peers.contains(peer.as_bytes()) {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=63u64);
                 bail!("not a linked device");
             }
             (
@@ -1375,10 +1413,16 @@ impl RnsNode {
             )
         };
         if let Some(l) = existing {
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
             return Ok(l);
         }
         let destination = destination
-            .ok_or_else(|| anyhow!("no Reticulum destination stored for this device"))?;
+            .ok_or_else(|| {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=62u64,runtimeBindingPresent=false);
+                anyhow!("no Reticulum destination stored for this device")
+            })?;
         if !self.reachable(peer) {
             find_path(&self.handle, &self.state, *peer.as_bytes(), destination).await;
         }
@@ -1386,11 +1430,21 @@ impl RnsNode {
             .handle
             .establish_link(destination)
             .await
-            .map_err(|e| anyhow!("not reachable: {e:?}"))?;
+            .map_err(|e| {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=65u64);
+                anyhow!("not reachable: {e:?}")
+            })?;
         self.handle
             .identify(link, self.my_identity)
             .await
-            .map_err(|e| anyhow!("could not identify on the link: {e:?}"))?;
+            .map_err(|e| {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=66u64);
+                anyhow!("could not identify on the link: {e:?}")
+            })?;
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
         let rtt = match self.hello(link, timeout).await {
             Ok(rtt) => rtt,
             Err(e) => {
@@ -1409,6 +1463,8 @@ impl RnsNode {
             // The other end of a link is told its round trip time when it is up; this end only knows when it opened.
             s.link_info.entry(link).or_insert((std::time::Instant::now(), None));
         }
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
         Ok(link)
     }
 
@@ -1420,6 +1476,7 @@ impl RnsNode {
 
     /// The first message on a link: who we are (device key), signed over the identity the link proved. Its answer carries the
     /// link's round trip time (ms) as Reticulum measured it.
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="cache_hello", skip_all, fields(operationCode=11u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
     async fn hello(&self, link: LinkId, timeout: Duration) -> Result<u64> {
         let body = hello_body(&self.device, &self.my_identity);
         let r = tokio::time::timeout(
@@ -1433,11 +1490,31 @@ impl RnsNode {
         )
         .await;
         match r {
-            Ok(Ok((reply, rtt))) if unpack_bin(reply.clone()).is_ok_and(|b| b == b"ok") => Ok(rtt.millis()),
-            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => bail!(NOT_LINKED_ERROR),
-            Ok(Ok(_)) => bail!("the other device did not accept the hello"),
-            Ok(Err(e)) => bail!("no answer to the hello: {e:?}"),
-            Err(_) => bail!("the hello timed out"),
+            Ok(Ok((reply, rtt))) if unpack_bin(reply.clone()).is_ok_and(|b| b == b"ok") => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
+                Ok(rtt.millis())
+            },
+            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64);
+                bail!(NOT_LINKED_ERROR)
+            },
+            Ok(Ok(_)) => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=67u64);
+                bail!("the other device did not accept the hello")
+            },
+            Ok(Err(e)) => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=69u64);
+                bail!("no answer to the hello: {e:?}")
+            },
+            Err(_) => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64);
+                bail!("the hello timed out")
+            },
         }
     }
 
@@ -1550,6 +1627,7 @@ impl RnsNode {
         self.request_diagnosed(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown).await
     }
 
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
     pub(crate) async fn request_diagnosed(
         &self,
         peer: &PublicKey,
@@ -1576,22 +1654,34 @@ impl RnsNode {
         .await;
         match r {
             Ok(Ok((reply, _rtt))) => {
-                let body = unpack_bin(reply).inspect_err(|_| { *phase = blobs::RequestPhase::Decode; })?;
+                let body = unpack_bin(reply).inspect_err(|_| {
+                    #[cfg(feature="diagnostics")]
+                    tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=90u64,requestKindCode=diagnostic_request_kind(path));
+                    *phase = blobs::RequestPhase::Decode;
+                })?;
                 if body == NOT_LINKED {
+                    #[cfg(feature="diagnostics")]
+                    tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64);
                     *phase = blobs::RequestPhase::NotLinked;
                     bail!(NOT_LINKED_ERROR);
                 }
                 if let Some(observed) = observed_down {
                     let _ = self.recovery_tx.send(Ev::RecoveredRequest { peer: *peer, observed });
                 }
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=body.len() as u64,requestKindCode=diagnostic_request_kind(path));
                 Ok(body)
             }
             Ok(Err(e)) => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=69u64,requestKindCode=diagnostic_request_kind(path));
                 *phase = blobs::RequestPhase::NativeRequest;
                 self.forget_link(peer);
                 Err(anyhow!("the request failed: {e:?}"))
             }
             Err(_) => {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,requestKindCode=diagnostic_request_kind(path));
                 *phase = blobs::RequestPhase::ResponseDeadline;
                 self.forget_link(peer);
                 Err(anyhow!("timed out"))
@@ -1776,6 +1866,7 @@ fn note_route(s: &mut State, peer: [u8; 32], via: &Via) -> Option<(String, Strin
 /// A standard Reticulum path request for a stored destination; a returned path makes it reachable (over whatever
 /// transport nodes carry it: nothing here needs a direct neighbour). The interface it came in on is learned from the
 /// announce that answers, or else from the routing table ([`route_via`]).
+#[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="rns_path", skip_all, fields(operationCode=8u64)))]
 async fn find_path(
     handle: &PrnsNodeHandle,
     state: &Arc<Mutex<State>>,
@@ -1835,6 +1926,8 @@ async fn find_path(
         _ => false,
     };
     flight.sender.send_replace(Some(result));
+    #[cfg(feature="diagnostics")]
+    tracing::info!(target:"cache::diagnostics",operationCode=8u64,phaseCode=6u64,outcomeCode=if result{1u64}else{2u64},reasonCode=if result{0u64}else{64u64},pathKnown=result);
     result
 }
 

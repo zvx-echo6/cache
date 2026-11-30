@@ -246,6 +246,7 @@ impl GattWriter {
     }
 }
 
+#[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_write",skip_all,fields(operationCode=6u64)))]
 async fn central_write(
     peer_id: CoreBluetoothPeerId,
     peripheral: &SendPeripheral,
@@ -264,10 +265,13 @@ async fn central_write(
     );
     let peripheral = SendPeripheral(peripheral.0.clone());
     let delegate = SendCentralDelegate(central_delegate.0.clone());
+    #[cfg(feature="cache-diagnostics")]
+    let diagnostic_operation=tracing::Span::current();
     queue.exec_async(move || {
         let peripheral = peripheral;
         let delegate = delegate;
-        delegate.0.submit_write(&peripheral.0, peer_id, request);
+        delegate.0.submit_write(&peripheral.0, peer_id, request,
+            #[cfg(feature="cache-diagnostics")] diagnostic_operation);
     });
     match tokio::time::timeout(GATT_WRITE_TIMEOUT, completion_rx).await {
         Ok(Ok(result)) => result,
@@ -334,6 +338,7 @@ impl BleLink for GattLink {
         .await
     }
 
+    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_send", skip_all, fields(operationCode=4u64)))]
     async fn control_send(&mut self, msg: &Control) -> Result<(), MacosBleError> {
         let mut buf = [0u8; CONTROL_MAX_LEN];
         let len = msg.encode(&mut buf).ok_or(MacosBleError::ControlTooLarge)?;
@@ -345,6 +350,8 @@ impl BleLink for GattLink {
                     delegate
                         .0
                         .notify(*peer_id, ListenerCharacteristic::Control, &buf[..len]);
+                #[cfg(feature="cache-diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=if sent{0u64}else{2u64},reasonCode=if sent{0u64}else{51u64},bytes=len as u64,inbound=false);
                 if sent {
                     crate::diagnostic_log::debug!(
                         "bluetooth: {:02x?} -> {msg:?}",
@@ -386,6 +393,7 @@ impl BleLink for GattLink {
         }
     }
 
+    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_recv", skip_all, fields(operationCode=4u64)))]
     async fn control_recv(&mut self) -> Result<Control, MacosBleError> {
         let control = self.control_rx.recv().await.ok_or(MacosBleError::Closed)?;
         crate::diagnostic_log::debug!("bluetooth: {:02x?} <- {control:?}", self.address.octets());
@@ -507,6 +515,7 @@ pub struct GattSource {
 impl BleSource for GattSource {
     type Error = MacosBleError;
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_io",skip_all,fields(operationCode=6u64)))]
     async fn recv_frame(&mut self, out: &mut [u8]) -> Result<usize, MacosBleError> {
         let frame = loop {
             let Some(l2cap_end) = self.l2cap_end.as_mut() else {
@@ -539,6 +548,7 @@ pub struct GattSink {
 impl BleSink for GattSink {
     type Error = MacosBleError;
 
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_io",skip_all,fields(operationCode=6u64)))]
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), MacosBleError> {
         if self.l2cap.is_none() {
             if let Some(pending) = self.l2cap_pending.as_mut() {

@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 use crate::entries::EntryPoint;
 use crate::transport::{is_too_slow, Ask, BoxFut, BoxStream, Delta, EntryStatus, FetchEvent, IrohTransport, PairTarget, Serve, Speed, TooSlow, Transport, NO_REACH};
 use crate::MAX_INDEX;
+#[cfg(feature="diagnostics")]
+use tracing::Instrument;
 
 /// How long iroh waits before it starts when Reticulum has a path to the device: Reticulum answers first when it can, and
 /// iroh covers it when it cannot.
@@ -252,6 +254,15 @@ impl MultiTransport {
         self.probe_ms.store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
+    #[cfg(feature="diagnostics")]
+    fn diagnostic_request(&self,peer:&str,kind:u64)->tracing::Span {
+        let span=tracing::info_span!(target:"cache::diagnostics","transport_request",operationCode=12u64,requestKindCode=kind,
+            policyIpAllowed=self.iroh.ip_allowed(),eligibleNode=tracing::field::Empty,runtimeBindingPresent=tracing::field::Empty);
+        if let Ok(rns)=self.rns.try_read() {span.record("eligibleNode",rns.as_ref().is_some_and(|r|!r.ip_at_launch||self.iroh.ip_allowed()));}
+        if let Ok(peers)=self.peers.try_lock() {span.record("runtimeBindingPresent",peers.get(peer).is_some_and(Option::is_some));}
+        span
+    }
+
     fn node(&self) -> Option<Arc<RnsNode>> {
         // Immediately stop new requests using a node that still owns IP interfaces, including while its replacement waits
         // for the serialized restart. A local-only replacement becomes usable before permission is restored.
@@ -316,7 +327,9 @@ impl Transport for MultiTransport {
     }
 
     fn ask<'a>(&'a self, peer: &'a str, ask: Ask, closed: &'a AtomicU32) -> BoxFut<'a, Result<(Vec<u8>, String)>> {
-        Box::pin(async move {
+        #[cfg(feature="diagnostics")]
+        let diagnostic=self.diagnostic_request(peer,match ask {Ask::Index=>1,Ask::Secrets=>4,Ask::Entries=>5});
+        let work=async move {
             let key: Option<PublicKey> = peer.parse().ok();
             // A newly linked or restarted device may have its destination saved before a path is cached. Let request()
             // discover that path now instead of making the first round iroh-only and waiting for the periodic path finder.
@@ -326,6 +339,8 @@ impl Transport for MultiTransport {
                 if r.is_ok() {
                     self.note(peer, Net::Iroh);
                 }
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=if r.is_ok(){1u64}else{2u64},reasonCode=if r.is_ok(){96u64}else{1u64},transportKindCode=2u64);
                 return r;
             };
             let (path, wait) = match ask {
@@ -333,6 +348,10 @@ impl Transport for MultiTransport {
                 Ask::Secrets => (PATH_SECRETS, Duration::from_secs(30)),
                 Ask::Entries => (PATH_ENTRIES, Duration::from_secs(30)),
             };
+            #[cfg(feature="diagnostics")]
+            let rns_span=tracing::info_span!(target:"cache::diagnostics","reticulum_attempt",operationCode=12u64,transportKindCode=1u64);
+            #[cfg(feature="diagnostics")]
+            let iroh_span=tracing::info_span!(target:"cache::diagnostics","iroh_attempt",operationCode=12u64,transportKindCode=2u64);
             let over_rns = async {
                 let body = node.request(&key, path, b"ask", wait).await?;
                 // The other end's class for this link does not allow what was asked: the slower judgment wins from now on.
@@ -347,6 +366,10 @@ impl Transport for MultiTransport {
                 tokio::time::sleep(IROH_HEAD_START).await;
                 self.iroh.ask(peer, ask, closed).await
             };
+            #[cfg(feature="diagnostics")]
+            let over_rns=over_rns.instrument(rns_span.clone());
+            #[cfg(feature="diagnostics")]
+            let over_iroh=over_iroh.instrument(iroh_span.clone());
             tokio::pin!(over_rns, over_iroh);
             let (mut rns_done, mut iroh_done) = (false, false);
             let mut failure = None;
@@ -363,10 +386,17 @@ impl Transport for MultiTransport {
                         rns_done = true;
                         match r {
                             Ok(v) => {
+                                #[cfg(feature="diagnostics")]
+                                {
+                                    tracing::info!(target:"cache::diagnostics",parent:&rns_span,operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=96u64,transportKindCode=1u64,resultApplied=true);
+                                    if !iroh_done {tracing::info!(target:"cache::diagnostics",parent:&iroh_span,operationCode=12u64,phaseCode=6u64,outcomeCode=4u64,reasonCode=96u64,transportKindCode=2u64);}
+                                }
                                 self.note(peer, Net::Reticulum);
                                 return Ok(v);
                             }
                             Err(e) => {
+                                #[cfg(feature="diagnostics")]
+                                tracing::info!(target:"cache::diagnostics",parent:&rns_span,operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=1u64,transportKindCode=1u64);
                                 if cache_rns::is_not_linked(&e) {
                                     rns_not_linked = true;
                                     closed.store(403, Ordering::Relaxed);
@@ -380,11 +410,20 @@ impl Transport for MultiTransport {
                         iroh_done = true;
                         match r {
                             Ok(v) => {
+                                #[cfg(feature="diagnostics")]
+                                {
+                                    tracing::info!(target:"cache::diagnostics",parent:&iroh_span,operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=96u64,transportKindCode=2u64,resultApplied=true);
+                                    if !rns_done {tracing::info!(target:"cache::diagnostics",parent:&rns_span,operationCode=12u64,phaseCode=6u64,outcomeCode=4u64,reasonCode=96u64,transportKindCode=1u64);}
+                                }
                                 self.note(peer, Net::Iroh);
                                 return Ok(v);
                             }
                             // iroh's failure is the one the engine knows how to read.
-                            Err(e) => failure = Some(e),
+                            Err(e) => {
+                                #[cfg(feature="diagnostics")]
+                                tracing::info!(target:"cache::diagnostics",parent:&iroh_span,operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=1u64,transportKindCode=2u64);
+                                failure = Some(e)
+                            },
                         }
                     }
                 }
@@ -398,13 +437,21 @@ impl Transport for MultiTransport {
                     return Err(failure.unwrap_or_else(|| anyhow!("not reachable")));
                 }
             }
-        })
+        };
+        #[cfg(feature="diagnostics")]
+        { Box::pin(work.instrument(diagnostic)) }
+        #[cfg(not(feature="diagnostics"))]
+        { Box::pin(work) }
     }
 
     fn ask_delta<'a>(&'a self, peer: &'a str, what: Delta, body: Vec<u8>, closed: &'a AtomicU32) -> BoxFut<'a, Result<(Vec<u8>, String)>> {
-        Box::pin(async move {
+        #[cfg(feature="diagnostics")]
+        let diagnostic=self.diagnostic_request(peer,match what{Delta::Summary=>2,Delta::Diff=>3});
+        let work=async move {
             let key: Option<PublicKey> = peer.parse().ok();
             let Some((node, key)) = self.node().zip(key).filter(|(n, k)| n.reachable(k)) else {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=64u64,transportKindCode=1u64);
                 bail!("no Reticulum path to the device");
             };
             let (path, wait) = match what {
@@ -421,13 +468,19 @@ impl Transport for MultiTransport {
                     Ok((reply, via_name(&node, &key)))
                 }
                 Err(e) => {
+                    #[cfg(feature="diagnostics")]
+                    tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=1u64,transportKindCode=1u64);
                     if cache_rns::is_not_linked(&e) {
                         closed.store(403, Ordering::Relaxed);
                     }
                     Err(e)
                 }
             }
-        })
+        };
+        #[cfg(feature="diagnostics")]
+        {Box::pin(work.instrument(diagnostic))}
+        #[cfg(not(feature="diagnostics"))]
+        {Box::pin(work)}
     }
 
     fn send_notice<'a>(&'a self, peer: &'a str, body: Vec<u8>) -> BoxFut<'a, Result<()>> {

@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:workmanager/workmanager.dart';
+import 'package:cache_search/diagnostics.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 import '../platform/app_log.dart';
 import '../platform/battery.dart';
@@ -125,9 +127,10 @@ typedef BackgroundJob = Future<String> Function(Map<String, dynamic>? input);
 /// it ended, the battery, charging and heat at the start). A job that throws is logged as failed; the run always reports done,
 /// so a failed run waits for its next turn rather than being retried at once (as the weather run always did).
 class BackgroundTasks {
-  BackgroundTasks({required this.jobs, this.battery = readBattery, DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
+  BackgroundTasks({required this.jobs, this.battery = readBattery, DateTime Function()? clock, this.diagnostics}) : _clock = clock ?? DateTime.now;
 
   final Map<String, BackgroundJob> jobs;
+  final DiagnosticRecorderGetter? diagnostics;
   final BatteryReader battery;
   final DateTime Function() _clock;
 
@@ -135,21 +138,36 @@ class BackgroundTasks {
   String? lastLine;
 
   Future<bool> run(String task, Map<String, dynamic>? input) async {
+    final recorder = diagnosticRecorder(diagnostics);
+    final span = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
+        suboperation: DiagnosticSuboperation.backgroundTaskRun);
     final start = _clock();
     unawaited(logProcessDiag('background run start: ${kBackgroundTaskNames[task] ?? task}'));
     final runClock = StepClock();
     BatteryReading? b;
     try {
       b = await battery();
-    } catch (_) {}
+    } catch (_) {
+      span?.event(DiagnosticPhase.ignored, reason: DiagnosticReason.exception);
+    }
     final job = jobs[task];
     String outcome;
+    final invocation = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
+        suboperation: _backgroundSuboperation(task), parent: span?.context);
     if (job == null) {
+      invocation?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
+      span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unsupported);
       outcome = 'no such task';
     } else {
       try {
-        outcome = await job(input);
+        outcome = await runWithDiagnosticContext(invocation, () => job(input));
+        invocation?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
       } catch (e, st) {
+        final failureOutcome = e is CacheSearchException && diagnosticCoreFailureIsCancellation(e.code)
+            ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed;
+        final reason = e is CacheSearchException ? diagnosticCoreFailureReason(e.code) : DiagnosticReason.exception;
+        invocation?.end(failureOutcome, reason: reason);
+        span?.end(failureOutcome, reason: reason);
         logError('Background ${kBackgroundTaskNames[task] ?? task} failed', error: e, stack: st);
         outcome = 'failed: $e';
       }
@@ -160,6 +178,18 @@ class BackgroundTasks {
         'thermal ${b?.thermal.name ?? 'unknown'}, ${runClock.took()}';
     lastLine = line;
     logInfo(line);
+    if (span != null && span.isOpen) span.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
     return true;
   }
 }
+
+// Only the six source-defined machine task constants are classified. Unknown
+// registered jobs still run; neither their task name nor String result is copied.
+DiagnosticSuboperation _backgroundSuboperation(String task) => switch (task) {
+  kWeatherTask => DiagnosticSuboperation.weatherBackgroundRun,
+  kWatchDetectTask => DiagnosticSuboperation.watchDetect,
+  kWatchAddTask => DiagnosticSuboperation.watchAdd,
+  kSyncTask || kSyncProcessingTask => DiagnosticSuboperation.syncBackgroundRun,
+  kSyncRefreshTask => DiagnosticSuboperation.syncBackgroundRefresh,
+  _ => DiagnosticSuboperation.unknown,
+};

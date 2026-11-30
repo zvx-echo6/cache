@@ -1,3 +1,4 @@
+import 'package:cache_search/diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -82,6 +83,7 @@ class _Failed implements Exception {
 class PdfIndexRun extends ChangeNotifier {
   PdfIndexRun({
     required this.core,
+    this.diagnostics,
     required this.paths,
     required this.zimName,
     this.previousZimUuid,
@@ -101,6 +103,7 @@ class PdfIndexRun extends ChangeNotifier {
   }) : clock = clock ?? DateTime.now;
 
   final PdfIndexCore core;
+  final DiagnosticRecorderGetter? diagnostics;
   /// Where the ZIM's index is built and published (its uuid's folder in the device's indexes folder).
   final PdfIndexPaths paths;
 
@@ -287,6 +290,7 @@ class PdfIndexRun extends ChangeNotifier {
         _step('Opening PDF search index');
         final s = await tracePdfOperation('Opening PDF search index',
           () => core.open(indexesDir: paths.indexesDir, zimUuid: paths.zimUuid, zimName: zimName, previousZimUuid: previousZimUuid, language: language),
+          diagnostics: diagnostics, suboperation: DiagnosticSuboperation.pdfOpenIndex,
           job: 'zim-pdf/${list.zimUuid}', timers: _diagnosticTimers);
         for (final r in s.reusable) {
           reusable[r.path] = r.size;
@@ -474,7 +478,7 @@ class PdfIndexRun extends ChangeNotifier {
     final Uint8List data;
     try {
       if (bytes == null) _step('Reading from the library · ${_which(pdf)}');
-      data = bytes ?? await tracePdfOperation('Reading PDF entry', () => core.readEntry('zim:${list.zimUuid}/${pdf.path}'), job: 'zim-pdf/${list.zimUuid}', timers: _diagnosticTimers);
+      data = bytes ?? await tracePdfOperation('Reading PDF entry', () => core.readEntry('zim:${list.zimUuid}/${pdf.path}'), diagnostics: diagnostics, suboperation: DiagnosticSuboperation.pdfReadEntry, job: 'zim-pdf/${list.zimUuid}', timers: _diagnosticTimers);
     } catch (e, stack) {
       logError('PDF entry read failed', error: e, stack: stack, detail: pdf.path, job: 'zim-pdf/${list.zimUuid}');
       if (_isFull(e)) rethrow;
