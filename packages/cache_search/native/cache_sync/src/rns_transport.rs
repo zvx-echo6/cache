@@ -788,6 +788,40 @@ struct RnsFetch {
     task: tokio::task::JoinHandle<()>,
 }
 
+// A process-wide bound shared by engines: two terminal failure records per minute,
+// no per-frame logs, identifiers, error text, peer maps, callbacks or extra drain.
+#[derive(Default)]
+struct FailureLimit { since: Option<std::time::Instant>, used: u8 }
+impl FailureLimit {
+    fn admit(&mut self, now: std::time::Instant) -> bool {
+        if self.since.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+            self.since = Some(now);
+            self.used = 0;
+        }
+        if self.used >= 2 { return false; }
+        self.used += 1;
+        true
+    }
+}
+static FAILURE_LIMIT: Mutex<FailureLimit> = Mutex::new(FailureLimit { since: None, used: 0 });
+static FAILURE_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+fn failure_line(f: blobs::WindowFailure, suppressed: u64) -> String {
+    let ask = match f.ask_class { None => 0, Some(cache_rns::Speed::Slow) => 1, Some(cache_rns::Speed::Medium) => 2, Some(cache_rns::Speed::Fast) => 3 };
+    // Remote serve class is absent from the wire: unknown, never inferred from local ask class.
+    format!("rns_file_failure reason={} phase={} ask_class={ask} serve_class=0 start_chunk={} end_chunk={} verified_bytes={} elapsed_ms={} suppressed={suppressed}",
+        f.kind as u8, f.phase as u8, f.start_chunk, f.end_chunk, f.verified_bytes, f.elapsed_ms)
+}
+
+fn say_fetch_failure(f: blobs::WindowFailure) {
+    let admitted = FAILURE_LIMIT.try_lock().ok().is_some_and(|mut l| l.admit(std::time::Instant::now()));
+    if admitted {
+        crate::say(&failure_line(f, FAILURE_SUPPRESSED.swap(0, Ordering::Relaxed)));
+    } else {
+        FAILURE_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl RnsFetch {
     fn start(node: Arc<RnsNode>, store: Store, hash: Hash, providers: Vec<PublicKey>) -> RnsFetch {
         let (tx, rx) = mpsc::channel(32);
@@ -798,17 +832,20 @@ impl RnsFetch {
             let mut over = false;
             for peer in providers {
                 let (h, t2) = (have.clone(), tx.clone());
-                let fetch = blobs::fetch(&node, &peer, &store, hash, WINDOW_TIMEOUT, move |f| {
-                    h.store(f.have, Ordering::Relaxed);
-                    let _ = t2.try_send(FetchEvent::Progress(f.have));
-                });
-                tokio::pin!(fetch);
-                let mut beat = tokio::time::interval(HEARTBEAT);
-                let res = loop {
-                    tokio::select! {
-                        r = &mut fetch => break r,
-                        _ = beat.tick() => {
-                            let _ = tx.try_send(FetchEvent::Progress(have.load(Ordering::Relaxed)));
+                let mut failure = None;
+                let res = {
+                    let fetch = blobs::fetch_diagnosed(&node, &peer, &store, hash, WINDOW_TIMEOUT, move |f| {
+                        h.store(f.have, Ordering::Relaxed);
+                        let _ = t2.try_send(FetchEvent::Progress(f.have));
+                    }, &mut failure);
+                    tokio::pin!(fetch);
+                    let mut beat = tokio::time::interval(HEARTBEAT);
+                    loop {
+                        tokio::select! {
+                            r = &mut fetch => break r,
+                            _ = beat.tick() => {
+                                let _ = tx.try_send(FetchEvent::Progress(have.load(Ordering::Relaxed)));
+                            }
                         }
                     }
                 };
@@ -818,6 +855,7 @@ impl RnsFetch {
                         return;
                     }
                     Err(e) => {
+                        say_fetch_failure(failure.unwrap_or(blobs::WindowFailure { verified_bytes: have.load(Ordering::Relaxed), ..Default::default() }));
                         slow |= blobs::is_too_slow(&e);
                         over |= blobs::is_over_cap(&e);
                         last = format!("{e:#}");
@@ -980,6 +1018,31 @@ impl Handler for Serving {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_failure_log_has_only_fixed_codes_and_counts() {
+        let f = blobs::WindowFailure { kind: blobs::WindowFailureKind::ProviderRefusal,
+            phase: blobs::RequestPhase::Unknown, ask_class: Some(cache_rns::Speed::Medium),
+            start_chunk: 0, end_chunk: 1024, verified_bytes: 0, elapsed_ms: 45 };
+        assert_eq!(failure_line(f, 3), "rns_file_failure reason=5 phase=0 ask_class=2 serve_class=0 start_chunk=0 end_chunk=1024 verified_bytes=0 elapsed_ms=45 suppressed=3");
+        let largest = blobs::WindowFailure { start_chunk: u64::MAX, end_chunk: u64::MAX,
+            verified_bytes: u64::MAX, elapsed_ms: u64::MAX, ..f };
+        assert!(failure_line(largest, u64::MAX).len() <= 384);
+        assert!(failure_line(Default::default(), 0).contains("reason=0 phase=0 ask_class=0 serve_class=0"));
+    }
+
+    #[test]
+    fn file_failure_log_allows_two_records_per_minute_without_waiting() {
+        let mut limit = FailureLimit::default();
+        let now = std::time::Instant::now();
+        assert!(limit.admit(now));
+        assert!(limit.admit(now));
+        assert!(!limit.admit(now));
+        assert!(!limit.admit(now + Duration::from_secs(59)));
+        assert!(limit.admit(now + Duration::from_secs(60)));
+        assert!(limit.admit(now + Duration::from_secs(61)));
+        assert!(!limit.admit(now + Duration::from_secs(61)));
+    }
 
     #[cfg(feature = "bluetooth")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

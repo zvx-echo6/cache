@@ -428,4 +428,191 @@ mod tests {
         assert_eq!(blake3::hash(&reply), blake3::hash(&bytes));
         assert_eq!(reply, bytes);
     }
+    /// Synthetic size/class control, not a reproduction of a physical Apple adapter.
+    /// Observe requests in a test Handler (no built-in blob store on the node), then
+    /// use the real blob server and verifier. No production observation hook is added.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_medium_virtual_gatt_file_distinguishes_delivery_refusal_and_budget() {
+        use crate::{blobs, speed::{Speeds, WINDOW_BUDGET}, Speed};
+        use cache_store::{Options, Store};
+        use std::sync::{atomic::{AtomicU8, Ordering}, Mutex};
+
+        #[derive(Debug, Clone)]
+        struct Window {
+            ask: Speed,
+            serve: Speed,
+            start: u64,
+            end: u64,
+            control: u8,
+        }
+        struct Server {
+            store: Store,
+            ask_speeds: Mutex<Option<Arc<Speeds>>>,
+            provider: iroh::PublicKey,
+            mode: AtomicU8, // 0 normal, 1 provider refusal, 2 withhold, 3 corrupt proof
+            windows: Mutex<Vec<Window>>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Handler for Server {
+            fn request(&self, _: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+                Box::pin(async move { Ok(body) })
+            }
+            fn request_at(&self, _: Asker, serve: Speed, path: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+                if path != blobs::BLOB_PATH { return Box::pin(async move { Ok(body) }); }
+                let (_, start, end) = blobs::decode_want(&body).expect("synthetic window request");
+                let mode = self.mode.load(Ordering::SeqCst);
+                let ask = self.ask_speeds.lock().unwrap().as_ref().unwrap().ask_speed(&self.provider);
+                let event = Window { ask, serve, start, end, control: mode };
+                println!("fixture=medium_gatt window={event:?}");
+                self.windows.lock().unwrap().push(event);
+                let store = self.store.clone();
+                if mode == 2 {
+                    // Keep a valid resource response pending beyond the unchanged budget.
+                    let release = self.release.clone();
+                    return Box::pin(async move {
+                        release.notified().await;
+                        Ok(blobs::serve_window(&store, &body, serve, None).await)
+                    });
+                }
+                Box::pin(async move {
+                    // Exercise the real provider's class refusal branch, not an error string.
+                    let admitted = if mode == 1 { Speed::Slow } else { serve };
+                    let mut reply = blobs::serve_window(&store, &body, admitted, None).await;
+                    if mode == 3 { reply[9] ^= 1; }
+                    Ok(reply)
+                })
+            }
+            fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {}
+        }
+
+        let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = Store::open(&source_dir.path().join("store"), Options::default()).unwrap();
+        let mut x = 43u64;
+        let bytes: Vec<u8> = (0..1_289_645).map(|_| {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8
+        }).collect();
+        let hash = source.add_bytes(&bytes).unwrap().hash;
+        let server = Arc::new(Server {
+            store: source, ask_speeds: Mutex::new(None), provider: ka.public(),
+            mode: AtomicU8::new(0), windows: Mutex::new(Vec::new()), release: Arc::new(tokio::sync::Notify::new()),
+        });
+        let config = |key: &SecretKey, other: &SecretKey| Config {
+            device: key.clone(), interfaces: vec![],
+            peers: vec![(other.public(), Some(crate::destination_for(other).unwrap()))], wifi_group: None,
+            paths: vec!["/proof".into(), blobs::BLOB_PATH.into()], open_paths: vec![],
+            max_bytes: 2 * 1024 * 1024, blobs: None, pair_local_tcp: false,
+        };
+        let a = RnsNode::start(config(&ka, &kb), server.clone()).await.unwrap();
+        let b = RnsNode::start(config(&kb, &ka), Arc::new(Echo)).await.unwrap();
+        *server.ask_speeds.lock().unwrap() = Some(b.speeds());
+        let sa = AndroidSession::attach(&a, &ka).unwrap();
+        let sb = AndroidSession::attach(&b, &kb).unwrap();
+        let ab = android_bridge(sa.handle()).unwrap();
+        let bb = android_bridge(sb.handle()).unwrap();
+        let start = Instant::now();
+        while ab.radio_state() == 0 || bb.radio_state() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "virtual radio enabled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ab.set_psm(0); bb.set_psm(0);
+        assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+        assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
+        let pump = tokio::spawn(async move {
+            let mut bytes = vec![0; 4096];
+            loop {
+                for (from, to) in [(&ab, &bb), (&bb, &ab)] {
+                    let n = from.control_out(1, &mut bytes);
+                    if n > 0 && to.control_in(1, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
+                        assert!(from.commit_control_out(1));
+                    }
+                    let n = from.data_out(1, &mut bytes);
+                    if n > 0 && to.data_in(1, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
+                        assert!(from.commit_data_out(1));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let start = Instant::now();
+        while !a.reachable(&kb.public()) || !b.reachable(&ka.public()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "virtual GATT discovery");
+            a.announce().await.unwrap(); b.announce().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // Control the measured class, not the transport timeout or window budget.
+        // The carrier remains the ordinary unthrottled virtual GATT fixture.
+        for mode in [0, 1, 3, 2] {
+            b.request(&ka.public(), "/proof", b"ok", Duration::from_secs(20)).await.unwrap();
+            b.speeds().note_probe(&ka.public(), 400);
+            a.speeds().note_probe(&kb.public(), 400);
+            server.mode.store(mode, Ordering::SeqCst);
+            server.windows.lock().unwrap().clear();
+            assert_eq!(b.speeds().ask_speed(&ka.public()), Speed::Medium);
+            assert_eq!(a.speeds().serve_speed(&kb.public()), Speed::Medium);
+            assert_eq!(b.speeds().window_budget(), WINDOW_BUDGET);
+            let dir = tempfile::tempdir().unwrap();
+            let received = Store::open(&dir.path().join("store"), Options::default()).unwrap();
+            let start = Instant::now();
+            let mut verified = 0;
+            let mut failure = None;
+            let result = blobs::fetch_diagnosed(&b, &ka.public(), &received, hash, Duration::from_secs(120), |f| {
+                verified = f.have;
+                println!("fixture=medium_gatt control={mode} verified_bytes={} windows={}", f.have, f.windows);
+            }, &mut failure).await;
+            let windows = server.windows.lock().unwrap().clone();
+            assert!(!windows.is_empty());
+            assert!(windows.iter().all(|w| w.control == mode && w.end > w.start));
+            if mode == 0 {
+                let fetched = result.expect("normal Medium file delivered");
+                assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, 2));
+                assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
+                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), [(0, 1024), (1024, 2048)]);
+                assert!(windows.iter().all(|w| w.ask == Speed::Medium && w.serve == Speed::Medium));
+                println!("fixture=medium_gatt control=0 terminal=verified elapsed_ms={} verified_bytes={verified}", start.elapsed().as_millis());
+            } else {
+                let error = result.expect_err("controlled refusal/budget stops fetch");
+                assert_eq!(blobs::is_too_slow(&error), mode != 3);
+                let failure = failure.expect("the original failure must retain its typed origin");
+                assert_eq!(failure.kind, match mode {
+                    1 => blobs::WindowFailureKind::ProviderRefusal,
+                    2 => blobs::WindowFailureKind::ElapsedBudget,
+                    3 => blobs::WindowFailureKind::Verification,
+                    _ => unreachable!(),
+                });
+                assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (0, 1024, 0));
+                if mode == 2 {
+                    assert!(matches!(failure.phase, blobs::RequestPhase::NativeRequest | blobs::RequestPhase::ResponseDeadline));
+                }
+                println!("fixture=medium_gatt diagnostic={failure:?}");
+                assert_eq!(verified, 0);
+                assert!(!received.has(&hash).unwrap());
+                if mode == 1 { assert_eq!(windows.len(), 2, "one relink then typed refusal"); }
+                if mode == 2 {
+                    assert_eq!(windows.len(), 1);
+                    assert!(start.elapsed() >= WINDOW_BUDGET);
+                }
+                println!("fixture=medium_gatt control={mode} terminal={} elapsed_ms={} verified_bytes={verified}", if mode == 3 { "verification_failure" } else { "typed_too_slow" }, start.elapsed().as_millis());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let received = Store::open(&dir.path().join("store"), Options::default()).unwrap();
+        b.speeds().note_refused(&ka.public());
+        let mut failure = None;
+        let error = blobs::fetch_diagnosed(&b, &ka.public(), &received, hash, Duration::from_secs(120), |_| {}, &mut failure).await.unwrap_err();
+        assert!(blobs::is_too_slow(&error));
+        assert_eq!(failure.unwrap().kind, blobs::WindowFailureKind::LocalClass);
+        assert_eq!(error.to_string(), "the connection is too slow to carry files");
+        let unknown = SecretKey::generate().public();
+        let ordinary = b.request(&unknown, "/proof", b"", Duration::from_secs(20)).await.unwrap_err();
+        let mut phase = blobs::RequestPhase::Unknown;
+        let observed = b.request_diagnosed(&unknown, "/proof", b"", Duration::from_secs(20), &mut phase).await.unwrap_err();
+        assert_eq!(phase, blobs::RequestPhase::LinkSetup);
+        assert_eq!(ordinary.chain().map(ToString::to_string).collect::<Vec<_>>(), observed.chain().map(ToString::to_string).collect::<Vec<_>>());
+        println!("fixture=medium_gatt local_class=typed setup_phase=typed original_error_chain=unchanged");
+        server.release.notify_one();
+        pump.abort(); let _ = pump.await;
+        drop((sa, sb)); a.stop(); b.stop();
+    }
+
 }

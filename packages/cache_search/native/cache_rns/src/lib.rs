@@ -1547,9 +1547,21 @@ impl RnsNode {
         body: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let mut link = self.link_to(peer, timeout).await?;
+        self.request_diagnosed(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown).await
+    }
+
+    pub(crate) async fn request_diagnosed(
+        &self,
+        peer: &PublicKey,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+        phase: &mut blobs::RequestPhase,
+    ) -> Result<Vec<u8>> {
+        *phase = blobs::RequestPhase::Unknown;
+        let mut link = self.link_to(peer, timeout).await.inspect_err(|_| { *phase = blobs::RequestPhase::LinkSetup; })?;
         if self.speeds.probe_due(peer) {
-            link = self.probe(peer, link, timeout).await?;
+            link = self.probe(peer, link, timeout).await.inspect_err(|_| { *phase = blobs::RequestPhase::Probe; })?;
         }
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
         let r = tokio::time::timeout(
@@ -1564,8 +1576,9 @@ impl RnsNode {
         .await;
         match r {
             Ok(Ok((reply, _rtt))) => {
-                let body = unpack_bin(reply)?;
+                let body = unpack_bin(reply).inspect_err(|_| { *phase = blobs::RequestPhase::Decode; })?;
                 if body == NOT_LINKED {
+                    *phase = blobs::RequestPhase::NotLinked;
                     bail!(NOT_LINKED_ERROR);
                 }
                 if let Some(observed) = observed_down {
@@ -1574,10 +1587,12 @@ impl RnsNode {
                 Ok(body)
             }
             Ok(Err(e)) => {
+                *phase = blobs::RequestPhase::NativeRequest;
                 self.forget_link(peer);
                 Err(anyhow!("the request failed: {e:?}"))
             }
             Err(_) => {
+                *phase = blobs::RequestPhase::ResponseDeadline;
                 self.forget_link(peer);
                 Err(anyhow!("timed out"))
             }

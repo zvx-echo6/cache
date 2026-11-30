@@ -37,6 +37,40 @@ pub const TOO_SLOW: u8 = 4;
 /// not know as "refused", as it does [`NOT_READY`] and, before it, [`TOO_SLOW`].
 pub const OVER_CAP: u8 = 5;
 
+/// Fixed local failure origins for the internal Cache log. Never contains error text or identity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RequestPhase {
+    #[default] Unknown = 0,
+    LinkSetup = 1, Probe = 2, NativeRequest = 3, ResponseDeadline = 4, Decode = 5, NotLinked = 6,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WindowFailureKind {
+    #[default] Unknown = 0,
+    LocalClass = 1, LocalSize = 2, RateBudget = 3, ElapsedBudget = 4,
+    ProviderRefusal = 5, Request = 6, Verification = 7, RateFloor = 8, MalformedReply = 9, StoreTask = 10,
+}
+
+/// Side metadata only: the original Result, error display and error chain are untouched.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFailure {
+    pub kind: WindowFailureKind,
+    pub phase: RequestPhase,
+    pub ask_class: Option<Speed>,
+    pub start_chunk: u64,
+    pub end_chunk: u64,
+    pub verified_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+fn record_failure(slot: &mut Option<WindowFailure>, mut current: WindowFailure, kind: WindowFailureKind, since: std::time::Instant) {
+    current.kind = kind;
+    current.elapsed_ms = since.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    *slot = Some(current);
+}
+
 /// A fetch that did not go, or stopped, because the link is too slow for it (either end's judgment). Not a failure: the file
 /// stays wanted and is fetched when a faster link is up.
 #[derive(Debug)]
@@ -165,8 +199,23 @@ pub async fn fetch(
     store: &Store,
     hash: Hash,
     window_timeout: Duration,
-    mut progress: impl FnMut(&Fetched),
+    progress: impl FnMut(&Fetched),
 ) -> Result<Fetched> {
+    fetch_diagnosed(node, peer, store, hash, window_timeout, progress, &mut None).await
+}
+
+/// The same fetch, with optional fixed failure metadata for Cache's existing log sink.
+/// This is an internal Rust seam; it adds no application, status or wire method.
+pub async fn fetch_diagnosed(
+    node: &RnsNode,
+    peer: &PublicKey,
+    store: &Store,
+    hash: Hash,
+    window_timeout: Duration,
+    mut progress: impl FnMut(&Fetched),
+    failure: &mut Option<WindowFailure>,
+) -> Result<Fetched> {
+    *failure = None;
     let speeds = node.speeds();
     let mut held = held(store, hash).await?;
     let mut f = Fetched { size: held.0, ..Default::default() };
@@ -183,11 +232,16 @@ pub async fn fetch(
         if f.size > 0 && at * CHUNK >= f.size {
             break;
         }
+        let since = std::time::Instant::now();
         let class = speeds.ask_speed(peer);
+        let mut current = WindowFailure { ask_class: Some(class), start_chunk: at, verified_bytes: f.have, ..Default::default() };
         let Some(len) = class.window_chunks() else {
+            record_failure(failure, current, WindowFailureKind::LocalClass, since);
             return Err(too_slow("the connection is too slow to carry files"));
         };
+        current.end_chunk = at + len;
         if f.size > 0 && !class.carries_file(f.size) {
+            record_failure(failure, current, WindowFailureKind::LocalSize, since);
             return Err(too_slow("this file is too big for the connection"));
         }
         // Resume: skip a window the store already holds whole (only once the size is known).
@@ -208,17 +262,22 @@ pub async fn fetch(
         // link, and the windows already verified stay in the store.
         let budget = speeds.window_budget();
         if speeds.rate(peer).is_some_and(|r| takes_too_long(len.min(f.size.div_ceil(CHUNK).saturating_sub(at).max(1)) * CHUNK, r, budget)) {
+            record_failure(failure, current, WindowFailureKind::RateBudget, since);
             return Err(too_slow("finishing the next window would take over a minute at this speed"));
         }
         let asked = std::time::Instant::now();
-        let reply = match node.request(peer, BLOB_PATH, &encode_want(&hash, at, at + len), window_timeout.min(budget)).await {
+        let reply = match node.request_diagnosed(peer, BLOB_PATH, &encode_want(&hash, at, at + len), window_timeout.min(budget), &mut current.phase).await {
             Ok(r) => r,
             Err(_) if asked.elapsed() >= budget => {
                 // Not done in the budget: at best the window's size over the budget, which the rate now says (and a probe cannot).
+                record_failure(failure, current, WindowFailureKind::ElapsedBudget, since);
                 speeds.note_transfer(peer, len * CHUNK, budget);
                 return Err(too_slow("the window was not done within a minute, the connection is too slow"));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                record_failure(failure, current, WindowFailureKind::Request, since);
+                return Err(e);
+            },
         };
         match reply.first() {
             Some(&OK) => {}
@@ -233,6 +292,7 @@ pub async fn fetch(
             }
             Some(&TOO_SLOW) => {
                 // The other end's judgment is Slow (or this file or window is more than its class carries): the slower wins.
+                record_failure(failure, current, WindowFailureKind::ProviderRefusal, since);
                 speeds.note_refused(peer);
                 return Err(too_slow("the other device says the connection is too slow for this file"));
             }
@@ -244,6 +304,7 @@ pub async fn fetch(
         let slow_for_class = watch.done(class, reply.len() as u64, asked.elapsed());
         let bao = &reply[1..];
         if bao.len() < 8 {
+            record_failure(failure, current, WindowFailureKind::MalformedReply, since);
             bail!("the answer is too short");
         }
         let size = u64::from_le_bytes(bao[..8].try_into().expect("8 bytes"));
@@ -256,8 +317,8 @@ pub async fn fetch(
         let (st, bytes) = (store.clone(), reply);
         tokio::task::spawn_blocking(move || st.import_ranges(&hash, &window(at, len), &bytes[1..]))
             .await
-            .map_err(|e| anyhow!("{e}"))?
-            .map_err(|e| anyhow!("the data did not verify against the hash: {e}"))?;
+            .map_err(|e| { record_failure(failure, current, WindowFailureKind::StoreTask, since); anyhow!("{e}") })?
+            .map_err(|e| { record_failure(failure, current, WindowFailureKind::Verification, since); anyhow!("the data did not verify against the hash: {e}") })?;
         if changed {
             held = self::held(store, hash).await?;
             if held.1 {
@@ -269,6 +330,8 @@ pub async fn fetch(
         f.have = (at * CHUNK).min(f.size);
         progress(&f);
         if slow_for_class && f.have < f.size {
+            current.verified_bytes = f.have;
+            record_failure(failure, current, WindowFailureKind::RateFloor, since);
             return Err(too_slow("the connection stayed under this class's speed for two windows"));
         }
     }
