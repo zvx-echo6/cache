@@ -3,7 +3,7 @@
   "revision": "92a9613fd3fa2cdd827f2e222f65d4a305360463",
   "tag": "v0.3.8-hotfix.1",
   "package": "prns-ffi0.3.8",
-  "purpose": "Private Android connection close ownership repair for Cache",
+  "purpose": "Private Android connection close ownership and Apple listener notification backpressure repairs for Cache",
   "copied_from": "committed Git objects, not workingtree or held vendor",
   "original_files": [
     {
@@ -384,7 +384,11 @@
     "production": [
       "src/bluetooth_auto/android/bridge.rs",
       "src/bluetooth_auto/android/link.rs",
-      "src/bluetooth_auto/android/backend.rs"
+      "src/bluetooth_auto/android/backend.rs",
+      "src/bluetooth_auto/mod.rs",
+      "src/bluetooth_auto/listener_notify.rs",
+      "src/bluetooth_auto/macos/gatt_link.rs",
+      "src/bluetooth_auto/macos/peripheral.rs"
     ],
     "focused_tests": [
       "src/bluetooth_auto/android/tests.rs",
@@ -392,6 +396,12 @@
     ],
     "manifest": "prns-core siblingpath to existing exact Cache git/tag source; standalone workspace marker retained in final package",
     "public_contract": "No core/wire/publicAPI/pairpolicy change; explicitclose_by_address stillclosesall intentionally; runtimecleanup nowprivateconn/incarnation ownership",
-    "temporary_proof_graph": "Separate evidence records transient unit workspace membership and optional log lock edge; not partofshippingpackage"
+    "temporary_proof_graph": "Separate evidence records transient unit workspace membership and optional log lock edge; not partofshippingpackage",
+    "apple_listener_repair": {
+      "base_cache_commit": "47abba06e10d242d97792d69f43608a13e158542",
+      "description": "Retain refused DATA fragments until CoreBluetooth readiness; fence notification submission and retirement to the exact listener session; no packet queue, dependency, wire or authentication change.",
+      "new_cache_authored_file": "src/bluetooth_auto/listener_notify.rs",
+      "verification_limit": "Portable production-helper regressions passed; Apple platform wiring requires the iOS build."
+    }
   }
 }

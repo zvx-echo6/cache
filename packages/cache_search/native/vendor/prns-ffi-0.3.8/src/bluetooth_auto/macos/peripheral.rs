@@ -1,6 +1,6 @@
 use core::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use dispatch2::{DispatchQueue, DispatchRetained};
@@ -25,6 +25,7 @@ use prns_core::interfaces::bluetooth_auto::{
 };
 
 use super::backend::central_peripheral_capacity;
+use super::super::listener_notify::{NotificationSession, Submission};
 use super::data_plane::{close_l2cap, l2cap_peer_id, wire_l2cap, DataPlane, PendingL2cap};
 use super::gatt_link::{ControlPlane, GattInboundReceiver, GattLink, GATT_INBOUND_BUDGET_BYTES};
 use super::peripheral_write::{
@@ -275,6 +276,10 @@ define_class!(
                     unsafe { peripheral.publishL2CAPChannelWithEncryption(false) };
                     *self.ivars().l2cap_publication_requested.borrow_mut() = true;
                 }
+            } else {
+                // No readiness callback is promised after radio loss. Wake refused writers and
+                // prevent their fragments from entering a later session for the same central.
+                self.retire_sessions_on_queue();
             }
         }
 
@@ -598,6 +603,9 @@ define_class!(
             crate::diagnostic_log::debug!(
                 "bluetooth: notify queue drained — ready to update subscribers"
             );
+            for session in self.ivars().sessions.borrow().values() {
+                session.data_tx.notifications.ready();
+            }
         }
     }
 );
@@ -725,6 +733,7 @@ impl PeripheralDelegate {
                 peer_id,
                 delegate: SendPeripheralDelegate(self.retain()),
                 gatt_mtu,
+                notifications: data_rx.notifications.clone(),
             },
             control_rx,
             address: peer_id.address(),
@@ -736,13 +745,15 @@ impl PeripheralDelegate {
     pub(super) fn notify(
         &self,
         peer_id: CoreBluetoothPeerId,
+        expected: &Arc<NotificationSession>,
         target: ListenerCharacteristic,
         bytes: &[u8],
-    ) -> bool {
+    ) -> Submission {
         let queue = self.ivars().queue.clone();
         let this = SendPeripheralDelegate(self.retain());
         let bytes = Box::<[u8]>::from(bytes);
-        let sent = Arc::new(AtomicBool::new(false));
+        let expected = expected.clone();
+        let sent = Arc::new(AtomicU8::new(0));
         let result = sent.clone();
         queue.exec_sync(move || {
             let this = this;
@@ -766,6 +777,7 @@ impl PeripheralDelegate {
                 .sessions
                 .borrow()
                 .get(&peer_id)
+                .filter(|session| Arc::ptr_eq(&session.data_tx.notifications, &expected) && !expected.is_closed())
                 .map(|session| (session.central.clone(), session.protocol))
             else {
                 return;
@@ -790,9 +802,13 @@ impl PeripheralDelegate {
                     Some(&centrals),
                 )
             };
-            result.store(accepted, Ordering::Release);
+            result.store(if accepted { 1 } else { 2 }, Ordering::Release);
         });
-        sent.load(Ordering::Acquire)
+        match sent.load(Ordering::Acquire) {
+            1 => Submission::Accepted,
+            2 => Submission::Backpressure,
+            _ => Submission::Closed,
+        }
     }
 
     pub(super) fn arm_pending_channel(
@@ -891,6 +907,14 @@ impl PeripheralDelegate {
             // SAFETY: this method is called only on the peripheral manager's serial queue.
             unsafe { manager.stopAdvertising() };
         }
+        self.retire_sessions_on_queue();
+    }
+
+    /// Queue-confined: retire listener session incarnations without changing desired radio policy.
+    fn retire_sessions_on_queue(&self) {
+        for session in self.ivars().sessions.borrow().values() {
+            session.data_tx.notifications.close();
+        }
         self.ivars().sessions.borrow_mut().clear();
         self.ivars().pending_l2cap.borrow_mut().clear();
     }
@@ -926,7 +950,9 @@ impl PeripheralDelegate {
 
     /// Queue-confined: remove only the state owned by this exact CoreBluetooth peer.
     fn clear_peer_on_queue(&self, peer_id: CoreBluetoothPeerId) {
-        self.ivars().sessions.borrow_mut().remove(&peer_id);
+        if let Some(session) = self.ivars().sessions.borrow_mut().remove(&peer_id) {
+            session.data_tx.notifications.close();
+        }
         self.ivars().pending_l2cap.borrow_mut().remove(&peer_id);
     }
 

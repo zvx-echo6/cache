@@ -420,6 +420,27 @@ struct State {
     handler: Option<Arc<dyn Handler>>,
 }
 
+impl State {
+    fn forget_failed_link(&mut self, peer: &[u8; 32], failed: LinkId) {
+        if self.link_to.get(peer) == Some(&failed) {
+            self.link_to.remove(peer);
+            self.down.insert(*peer, Arc::new(()));
+        }
+    }
+    fn forget_closed_link(&mut self, link: LinkId) {
+        self.identity_on_link.remove(&link);
+        if let Some((peer, _)) = self.verified.remove(&link) {
+            // This inbound link may close after a newer outbound link was installed.
+            if self.link_to.get(&peer).is_none_or(|current| *current == link) {
+                self.down.insert(peer, Arc::new(()));
+            }
+        }
+        let gone: Vec<_> = self.link_to.iter().filter(|(_, current)| **current == link).map(|(peer, _)| *peer).collect();
+        self.down.extend(gone.into_iter().map(|peer| (peer, Arc::new(()))));
+        self.link_to.retain(|_, current| *current != link);
+    }
+}
+
 /// A retained Arc makes failure versions immune to reuse while an older request is still in flight.
 fn clear_observed_down(down: &mut HashMap<[u8; 32], Arc<()>>, peer: &[u8; 32], observed: Option<&Arc<()>>) -> bool {
     let Some(observed) = observed else { return false };
@@ -984,13 +1005,7 @@ impl RnsNode {
                                 .map(|(k, _)| *k)
                                 .or_else(|| s.verified.get(&link).map(|(k, _)| *k));
                             let info = s.link_info.remove(&link);
-                            s.identity_on_link.remove(&link);
-                            if let Some((d, _)) = s.verified.remove(&link) {
-                                s.down.insert(d, Arc::new(()));
-                            }
-                            let gone: Vec<[u8; 32]> = s.link_to.iter().filter(|(_, l)| **l == link).map(|(k, _)| *k).collect();
-                            s.down.extend(gone.into_iter().map(|peer| (peer, Arc::new(()))));
-                            s.link_to.retain(|_, l| *l != link);
+                            s.forget_closed_link(link);
                             drop(s);
                             if let Some(k) = who.and_then(|k| PublicKey::from_bytes(&k).ok()) {
                                 handler.link_closed(k, reason, info.map(|(t, _)| t.elapsed().as_secs()), info.and_then(|(_, r)| r));
@@ -1535,7 +1550,7 @@ impl RnsNode {
     async fn probe(&self, peer: &PublicKey, link: LinkId, timeout: Duration) -> Result<LinkId> {
         let sent = std::time::Instant::now();
         if let Err(e) = self.hello(link, timeout.min(Duration::from_secs(30))).await {
-            self.forget_link(peer);
+            self.forget_link(peer, link);
             let _ = self.handle.close_link(link);
             return Err(e);
         }
@@ -1610,10 +1625,8 @@ impl RnsNode {
         self.state.lock().unwrap().link_to.get(peer.as_bytes()).copied()
     }
 
-    fn forget_link(&self, peer: &PublicKey) {
-        let mut s = self.state.lock().unwrap();
-        s.link_to.remove(peer.as_bytes());
-        s.down.insert(*peer.as_bytes(), Arc::new(()));
+    fn forget_link(&self, peer: &PublicKey, failed: LinkId) {
+        self.state.lock().unwrap().forget_failed_link(peer.as_bytes(), failed);
     }
 
     /// Asks a linked device on `path`.
@@ -1676,14 +1689,14 @@ impl RnsNode {
                 #[cfg(feature="diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=69u64,requestKindCode=diagnostic_request_kind(path));
                 *phase = blobs::RequestPhase::NativeRequest;
-                self.forget_link(peer);
+                self.forget_link(peer, link);
                 Err(anyhow!("the request failed: {e:?}"))
             }
             Err(_) => {
                 #[cfg(feature="diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,requestKindCode=diagnostic_request_kind(path));
                 *phase = blobs::RequestPhase::ResponseDeadline;
-                self.forget_link(peer);
+                self.forget_link(peer, link);
                 Err(anyhow!("timed out"))
             }
         }
@@ -1745,7 +1758,7 @@ impl RnsNode {
         {
             Ok(_) => Ok(()),
             Err(e) => {
-                self.forget_link(peer);
+                self.forget_link(peer, link);
                 Err(anyhow!("not delivered: {e:?}"))
             }
         }
@@ -2353,5 +2366,137 @@ mod failure_hint_tests {
         let mut down = HashMap::from([(peer, newer.clone())]);
         assert!(!clear_observed_down(&mut down, &peer, None));
         assert!(Arc::ptr_eq(down.get(&peer).unwrap(), &newer));
+    }
+}
+
+#[cfg(test)]
+#[path = "../../vendor/prns-ffi-0.3.8/src/bluetooth_auto/listener_notify.rs"]
+mod listener_notify_tests;
+
+#[cfg(test)]
+mod link_incarnation_tests {
+    use super::*;
+    #[test]
+    fn late_failure_preserves_replacement_and_failure_version() {
+        let peer=[7;32]; let old=LinkId::new([1;16]); let new=LinkId::new([2;16]);
+        let version=Arc::new(()); let mut s=State::default();
+        s.link_to.insert(peer,new); s.down.insert(peer,version.clone());
+        s.forget_failed_link(&peer,old);
+        assert_eq!(s.link_to.get(&peer),Some(&new));
+        assert!(Arc::ptr_eq(s.down.get(&peer).unwrap(),&version));
+    }
+    #[test]
+    fn current_failure_removes_only_its_link_and_marks_down() {
+        let peer=[7;32]; let link=LinkId::new([1;16]); let mut s=State::default();
+        s.link_to.insert(peer,link); s.forget_failed_link(&peer,link);
+        assert!(!s.link_to.contains_key(&peer)); assert!(s.down.contains_key(&peer));
+    }
+    #[test]
+    fn stale_verified_close_does_not_mark_replacement_down() {
+        let peer=[7;32]; let old=LinkId::new([1;16]); let new=LinkId::new([2;16]);
+        let mut s=State::default(); s.link_to.insert(peer,new);
+        s.verified.insert(old,(peer,IdentityHash::new([3;16])));
+        s.identity_on_link.insert(old,IdentityHash::new([3;16]));
+        s.forget_closed_link(old);
+        assert_eq!(s.link_to.get(&peer),Some(&new)); assert!(!s.down.contains_key(&peer));
+        assert!(!s.verified.contains_key(&old)); assert!(!s.identity_on_link.contains_key(&old));
+    }
+    #[test]
+    fn current_close_marks_down_without_touching_another_peer() {
+        let peer=[7;32]; let other=[8;32]; let link=LinkId::new([1;16]); let new=LinkId::new([2;16]);
+        let mut s=State::default(); s.link_to.insert(peer,link); s.link_to.insert(other,new);
+        s.forget_closed_link(link);
+        assert!(!s.link_to.contains_key(&peer)); assert!(s.down.contains_key(&peer));
+        assert_eq!(s.link_to.get(&other),Some(&new)); assert!(!s.down.contains_key(&other));
+    }
+}
+
+#[cfg(test)]
+mod repair_integration_tests {
+    use super::*;
+    use super::listener_notify_tests::{send_ordered, NotificationSession, Submission};
+    use personal_rns::interfaces::bluetooth_auto::{fragments_of, Fragment, Reassembler};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn apple_listener_backpressure_preserves_complete_reticulum_packet() {
+        let frame: Vec<u8> = (0..180).map(|n| (n % 251) as u8).collect();
+        let session=NotificationSession::new();
+        let accepted=Mutex::new(Vec::new()); let attempts=Mutex::new(Vec::new());
+        let mut refused=false; let mut scratch=[0;64];
+        let send=send_ordered(&session,fragments_of(&frame,50),&mut scratch,
+            |f,out| f.encode(out), |bytes| {
+                let f=Fragment::decode(bytes).unwrap(); attempts.lock().unwrap().push(f.seq);
+                if f.seq==1 && !refused { refused=true; Submission::Backpressure }
+                else { accepted.lock().unwrap().push(bytes.to_vec()); Submission::Accepted }
+            });
+        tokio::pin!(send);
+        assert!(matches!(std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await,Poll::Pending));
+        assert_eq!(*attempts.lock().unwrap(),vec![0,1]);
+        assert_eq!(accepted.lock().unwrap().len(),1);
+        session.ready(); assert_eq!(send.await,Ok(()));
+        assert_eq!(*attempts.lock().unwrap(),vec![0,1,1,2,3]);
+        let mut reassembler=Reassembler::<512>::new(); let mut reconstructed=None;
+        for bytes in accepted.lock().unwrap().iter() {
+            if let Some(frame)=reassembler.absorb(&Fragment::decode(bytes).unwrap()) { reconstructed=Some(frame.to_vec()); }
+        }
+        assert_eq!(reconstructed,Some(frame.clone()));
+    }
+
+    struct RequestGate { started: tokio::sync::Notify, release: Arc<tokio::sync::Notify> }
+    impl Handler for RequestGate {
+        fn request(&self, asker: Asker, _path: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+            assert!(matches!(asker,Asker::Linked(_)),"the test must use authenticated links");
+            if body==b"hold" {
+                self.started.notify_one();
+                // The provider must not answer the old request. Its task is released at cleanup.
+                let release=self.release.clone();
+                return Box::pin(async move { release.notified().await; Ok(Vec::new()) });
+            }
+            Box::pin(async move { Ok(body) })
+        }
+        fn notify(&self,_from:PublicKey,_body:Vec<u8>) {}
+    }
+    fn config(key:&SecretKey,other:&SecretKey,iface:Iface)->Config {
+        Config { device:key.clone(), interfaces:vec![iface],
+            peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
+            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],
+            max_bytes:1024*1024,blobs:None,pair_local_tcp:false }
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    async fn failed_old_request_does_not_forget_authenticated_replacement() {
+        let ka=SecretKey::generate(); let kb=SecretKey::generate();
+        let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let gate=Arc::new(RequestGate{started:tokio::sync::Notify::new(),release:Arc::new(tokio::sync::Notify::new())});
+        let a=RnsNode::start(config(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}"))),gate.clone()).await.unwrap();
+        let b=RnsNode::start(config(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}"))),gate.clone()).await.unwrap();
+        let result=async {
+            tokio::time::timeout(Duration::from_secs(10),async {
+                while !(a.reachable(&kb.public()) && b.reachable(&ka.public())) {
+                    a.announce().await.unwrap(); b.announce().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.unwrap();
+            let peer=ka.public();
+            let old=b.request(&peer,"/cache/index",b"hold",Duration::from_secs(10));
+            tokio::pin!(old);
+            tokio::select! {
+                _=gate.started.notified()=>{},
+                result=&mut old=>panic!("old request ended before barrier: {result:?}"),
+                _=tokio::time::sleep(Duration::from_secs(12))=>panic!("provider barrier not reached"),
+            }
+            let l1=b.state.lock().unwrap().link_to[peer.as_bytes()];
+            // Stop polling the old request before its error cleanup. Retire L1, then fully
+            // authenticate L2 using the unchanged explicit relink and request paths.
+            b.relink(&peer);
+            assert_eq!(b.request(&peer,"/cache/index",b"new",Duration::from_secs(10)).await.unwrap(),b"new");
+            let l2=b.state.lock().unwrap().link_to[peer.as_bytes()]; assert_ne!(l1,l2);
+            assert!(old.await.is_err());
+            assert_eq!(b.state.lock().unwrap().link_to.get(peer.as_bytes()),Some(&l2));
+            assert!(!b.state.lock().unwrap().down.contains_key(peer.as_bytes()));
+            assert_eq!(b.request(&peer,"/cache/index",b"still-new",Duration::from_secs(10)).await.unwrap(),b"still-new");
+        };
+        let finished=tokio::time::timeout(Duration::from_secs(40),result).await;
+        gate.release.notify_one(); a.stop(); b.stop(); finished.unwrap();
     }
 }

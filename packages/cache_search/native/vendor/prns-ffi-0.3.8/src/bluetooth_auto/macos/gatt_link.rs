@@ -12,6 +12,7 @@ use prns_core::interfaces::bluetooth_auto::{
 use prns_core::interfaces::bluetooth_auto::{BleLink, BleSink, BleSource};
 
 use super::data_plane::DataPlane;
+use super::super::listener_notify::{self, NotificationSession, Submission};
 use super::gatt_write::{GattWriteMode, GattWriteRequest, GattWriteTarget};
 use super::l2cap_lifecycle::{self, DataPlaneEnd, FailurePolicy, WriteHalf};
 use super::peripheral::ListenerCharacteristic;
@@ -28,9 +29,11 @@ pub(super) struct GattInboundSender {
     sender: tokio_mpsc::UnboundedSender<Box<[u8]>>,
     queued_bytes: Arc<AtomicUsize>,
     budget_bytes: usize,
+    pub(super) notifications: Arc<NotificationSession>,
 }
 
 pub(super) struct GattInboundReceiver {
+    pub(super) notifications: Arc<NotificationSession>,
     receiver: tokio_mpsc::UnboundedReceiver<Box<[u8]>>,
     queued_bytes: Arc<AtomicUsize>,
 }
@@ -56,13 +59,16 @@ pub(super) fn gatt_inbound_channel_with_budget(
 ) -> (GattInboundSender, GattInboundReceiver) {
     let (sender, receiver) = tokio_mpsc::unbounded_channel();
     let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let notifications = Arc::new(NotificationSession::new());
     (
         GattInboundSender {
             sender,
             queued_bytes: queued_bytes.clone(),
             budget_bytes,
+            notifications: notifications.clone(),
         },
         GattInboundReceiver {
+            notifications,
             receiver,
             queued_bytes,
         },
@@ -153,11 +159,16 @@ impl GattInboundReceiver {
     }
 }
 
+impl Drop for GattInboundReceiver {
+    fn drop(&mut self) { self.notifications.close(); }
+}
+
 pub(super) enum ControlPlane {
     Listener {
         peer_id: CoreBluetoothPeerId,
         delegate: SendPeripheralDelegate,
         gatt_mtu: usize,
+        notifications: Arc<NotificationSession>,
     },
     Central {
         peer_id: CoreBluetoothPeerId,
@@ -192,57 +203,33 @@ enum GattWriter {
         peer_id: CoreBluetoothPeerId,
         delegate: SendPeripheralDelegate,
         fragment_mtu: usize,
+        notifications: Arc<NotificationSession>,
     },
 }
 
 impl GattWriter {
     async fn send(&self, frame: &[u8]) -> Result<(), MacosBleError> {
-        let fragment_mtu = match self {
-            Self::Central { plan, .. } => plan.fragment_mtu(),
-            Self::Listener { fragment_mtu, .. } => *fragment_mtu,
-        };
         let mut buf = [0u8; FRAGMENT_HEADER_LEN + BLE_HW_MTU];
-        for fragment in fragments_of(frame, fragment_mtu) {
-            let len = fragment
-                .encode(&mut buf)
-                .ok_or(MacosBleError::FrameTooLarge)?;
-            match self {
-                GattWriter::Central {
-                    peer_id,
-                    peripheral,
-                    characteristic,
-                    central_delegate,
-                    queue,
-                    plan,
-                    ..
-                } => {
-                    central_write(
-                        *peer_id,
-                        peripheral,
-                        characteristic,
-                        central_delegate,
-                        queue,
-                        plan.mode(),
-                        &buf[..len],
-                    )
-                    .await?;
+        match self {
+            Self::Listener { peer_id, delegate, fragment_mtu, notifications } => {
+                listener_notify::send_ordered(
+                    notifications, fragments_of(frame, *fragment_mtu), &mut buf,
+                    |fragment, out| fragment.encode(out),
+                    |bytes| delegate.0.notify(*peer_id, notifications, ListenerCharacteristic::Data, bytes),
+                ).await.map_err(|error| match error {
+                    listener_notify::SendError::Closed => MacosBleError::Closed,
+                    listener_notify::SendError::FrameTooLarge => MacosBleError::FrameTooLarge,
+                })
+            }
+            Self::Central { peer_id, peripheral, characteristic, central_delegate, queue, plan } => {
+                for fragment in fragments_of(frame, plan.fragment_mtu()) {
+                    let len = fragment.encode(&mut buf).ok_or(MacosBleError::FrameTooLarge)?;
+                    central_write(*peer_id, peripheral, characteristic, central_delegate, queue,
+                        plan.mode(), &buf[..len]).await?;
                 }
-                GattWriter::Listener {
-                    peer_id, delegate, ..
-                } => {
-                    let sent =
-                        delegate
-                            .0
-                            .notify(*peer_id, ListenerCharacteristic::Data, &buf[..len]);
-                    if !sent {
-                        crate::diagnostic_log::warn!(
-                            "bluetooth: GATT-data notify queue full — fragment dropped, peer will retransmit"
-                        );
-                    }
-                }
+                Ok(())
             }
         }
-        Ok(())
     }
 }
 
@@ -344,12 +331,12 @@ impl BleLink for GattLink {
         let len = msg.encode(&mut buf).ok_or(MacosBleError::ControlTooLarge)?;
         match &self.control {
             ControlPlane::Listener {
-                peer_id, delegate, ..
+                peer_id, delegate, notifications, ..
             } => {
                 let sent =
                     delegate
                         .0
-                        .notify(*peer_id, ListenerCharacteristic::Control, &buf[..len]);
+                        .notify(*peer_id, notifications, ListenerCharacteristic::Control, &buf[..len]) == Submission::Accepted;
                 #[cfg(feature="cache-diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=if sent{0u64}else{2u64},reasonCode=if sent{0u64}else{51u64},bytes=len as u64,inbound=false);
                 if sent {
@@ -498,11 +485,13 @@ fn gatt_writer(control: &ControlPlane) -> Option<GattWriter> {
             peer_id,
             delegate,
             gatt_mtu,
+            notifications,
             ..
         } => Some(GattWriter::Listener {
             peer_id: *peer_id,
             delegate: SendPeripheralDelegate(delegate.0.clone()),
             fragment_mtu: *gatt_mtu,
+            notifications: notifications.clone(),
         }),
     }
 }
