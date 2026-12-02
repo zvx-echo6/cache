@@ -37,7 +37,7 @@ fn the_thresholds_are_the_designs() {
     assert!(!Speed::Medium.carries_file(10 * 1024 * 1024 + 1));
     assert!(!Speed::Slow.carries_file(0) && !Speed::Slow.carries_file(8 * 1024));
     assert_eq!(Speed::Fast.window_chunks(), Some(16 * 1024));
-    assert_eq!(Speed::Medium.window_chunks(), Some(1024));
+    assert_eq!(Speed::Medium.window_chunks(), Some(256));
     assert_eq!(Speed::Slow.window_chunks(), None);
 }
 

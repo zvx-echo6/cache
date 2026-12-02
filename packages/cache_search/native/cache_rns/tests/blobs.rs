@@ -1,6 +1,6 @@
 //! B2: verified, resumable blob fetch over Reticulum between two real nodes, each with a real cache_store file store on disk.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -9,12 +9,14 @@ use cache_rns::{destination_for, Asker, BoxFut, Config, Handler, Iface, RnsNode}
 use cache_store::{ChunkNum, ChunkRanges, Hash, Options, Store};
 use iroh::{PublicKey, SecretKey};
 
-struct Nothing;
+#[derive(Default)]
+struct Nothing { served_ends: Mutex<Vec<u64>> }
 impl Handler for Nothing {
     fn request(&self, _: Asker, _: &str, _: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    fn served(&self, _: PublicKey, _: Hash, end: u64) { self.served_ends.lock().unwrap().push(end); }
 }
 
 fn random(n: usize, seed: u64) -> Vec<u8> {
@@ -36,6 +38,7 @@ struct Pair {
     b_store: Store,
     b: RnsNode,
     a_key: PublicKey,
+    a_handler: Arc<Nothing>,
     _a: RnsNode,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
@@ -57,10 +60,11 @@ async fn pair() -> Pair {
         blobs: Some(store.clone()),
         pair_local_tcp: false,
     };
-    let a = RnsNode::start(cfg(&ka, Iface::TcpListen(format!("127.0.0.1:{port}")), &kb, &a_store), Arc::new(Nothing))
+    let a_handler = Arc::new(Nothing::default());
+    let a = RnsNode::start(cfg(&ka, Iface::TcpListen(format!("127.0.0.1:{port}")), &kb, &a_store), a_handler.clone())
         .await
         .unwrap();
-    let b = RnsNode::start(cfg(&kb, Iface::TcpConnect(format!("127.0.0.1:{port}")), &ka, &b_store), Arc::new(Nothing))
+    let b = RnsNode::start(cfg(&kb, Iface::TcpConnect(format!("127.0.0.1:{port}")), &ka, &b_store), Arc::new(Nothing::default()))
         .await
         .unwrap();
     let end = Instant::now() + Duration::from_secs(20);
@@ -70,7 +74,7 @@ async fn pair() -> Pair {
         let _ = b.announce().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Pair { a_store, b_store, b, a_key: ka.public(), _a: a, _dirs: (da, db) }
+    Pair { a_store, b_store, b, a_key: ka.public(), a_handler, _a: a, _dirs: (da, db) }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -89,7 +93,7 @@ async fn fetch_verified_and_resume() {
     let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(60), |f| seen.push(f.have)).await.unwrap();
     assert_eq!(f.size, data.len() as u64);
     assert_eq!(f.skipped, 1, "the window already held is not fetched again");
-    assert_eq!(f.windows, 2);
+    assert_eq!(f.windows, 3, "one recovery bootstrap, the rest of its aligned window, and the tail");
     assert_eq!(seen.last().copied(), Some(data.len() as u64));
     let got = p.b_store.get_bytes(&hash).unwrap();
     assert!(got == data, "the fetched file is byte for byte the original");
@@ -114,4 +118,25 @@ async fn fetch_speed_256_mib() {
     let secs = t.elapsed().as_secs_f64();
     assert_eq!(f.have, 256 * 1024 * 1024);
     println!("RESULT b2_fetch bytes={} windows={} secs={secs:.2} MBps={:.1}", f.size, f.windows, f.size as f64 / 1e6 / secs);
+}
+
+// The middle window is verified already, while the prefix and tail are missing.
+// Record real authenticated provider request ends, twice per request (arrival/answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_resume_keeps_verified_window_out_of_requested_ranges() {
+    let p = pair().await;
+    let data = random(2 * 16 * 1024 * 1024 + 123_457, 71);
+    let hash = p.a_store.add_bytes(&data).unwrap().hash;
+    let middle = ChunkRanges::from(ChunkNum(WINDOW_CHUNKS)..ChunkNum(2 * WINDOW_CHUNKS));
+    let encoded = p.a_store.encode_ranges_to_vec(&hash, &middle).unwrap();
+    p.b_store.import_ranges(&hash, &middle, &encoded).unwrap();
+    let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(60), |_| {}).await.unwrap();
+    let ends = p.a_handler.served_ends.lock().unwrap().clone();
+    let expected: Vec<u64> = [16 * 1024, WINDOW_CHUNKS * 1024, 3 * WINDOW_CHUNKS * 1024]
+        .into_iter().flat_map(|end| [end, end]).collect();
+    assert_eq!(ends, expected, "bootstrap, remainder to the original boundary, skip the verified middle, then tail");
+    assert_eq!((f.skipped, f.windows), (1, 3));
+    let got = p.b_store.get_bytes(&hash).unwrap();
+    assert_eq!(Hash::new(&got), hash);
+    assert!(got == data, "all requested Bao ranges reconstruct the exact original bytes");
 }

@@ -279,27 +279,24 @@ pub async fn fetch_diagnosed(
             record_failure(failure, current, WindowFailureKind::LocalClass, since);
             return Err(too_slow("the connection is too slow to carry files"));
         };
-        // Every new fetch/resume verifies a small first window before ordinary throughput windows.
-        let len=if f.windows==0{len.min(16)}else{len};
+        // Skip verified ranges independently of the recovery bootstrap. Missing ranges first
+        // verify a small window, then stop at the original class-window/verified-range boundary.
+        let (len, already_held) = planned_window(&held.2, at, len, f.windows == 0);
         current.end_chunk = at + len;
         if f.size > 0 && !class.carries_file(f.size) {
             record_failure(failure, current, WindowFailureKind::LocalSize, since);
             return Err(too_slow("this file is too big for the connection"));
         }
         // Resume: skip a window the store already holds whole (only once the size is known).
-        if f.size > 0 {
-            let last = f.size.div_ceil(CHUNK);
-            let wanted = window(at, len.min(last.saturating_sub(at)));
-            if held.2.is_superset(&wanted) {
-                f.skipped += 1;
-                // A resumed fetch says at once how much it already holds.
-                at += len;
-                f.have = (at * CHUNK).min(f.size);
-                #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=5u64,outcomeCode=5u64,reasonCode=0u64,skippedWindowCount=f.skipped,verifiedBytes=f.have);
-                progress(&f);
-                continue;
-            }
+        if f.size > 0 && already_held {
+            f.skipped += 1;
+            // A resumed fetch says at once how much it already holds.
+            at += len;
+            f.have = (at * CHUNK).min(f.size);
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=5u64,outcomeCode=5u64,reasonCode=0u64,skippedWindowCount=f.skipped,verifiedBytes=f.have);
+            progress(&f);
+            continue;
         }
         // Design 2b, "when a link's speed changes mid-transfer": a window that would take over the budget (a minute) at the rate
         // measured so far is not started, and one that is not done by then is given up. Either way the file waits for a faster
@@ -407,6 +404,22 @@ pub async fn fetch_diagnosed(
     Ok(f)
 }
 
+/// Plan within the original class grid and the next verified-range boundary. A
+/// resumed prefix is skipped at its actual extent, not in bootstrap-sized steps.
+fn planned_window(have: &ChunkRanges, at: u64, class_len: u64, bootstrap: bool) -> (u64, bool) {
+    let boundaries = have.boundaries();
+    let next = boundaries.partition_point(|chunk| chunk.0 <= at);
+    let already_held = next % 2 == 1;
+    let mut len = class_len - at % class_len;
+    if let Some(boundary) = boundaries.get(next) {
+        len = len.min(boundary.0 - at);
+    }
+    if bootstrap && !already_held {
+        len = len.min(16);
+    }
+    (len, already_held)
+}
+
 /// What the store holds of `hash`: its size (0 if unknown), whether it is complete, and the chunks held.
 async fn held(store: &Store, hash: Hash) -> Result<(u64, bool, ChunkRanges)> {
     let st = store.clone();
@@ -419,4 +432,30 @@ async fn held(store: &Store, hash: Hash) -> Result<(u64, bool, ChunkRanges)> {
         Status::Partial { size, have } => (size, false, have),
         Status::Absent => (0, false, ChunkRanges::empty()),
     })
+}
+
+#[cfg(test)]
+mod resume_planning_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_and_sparse_ranges_preserve_original_boundaries() {
+        let have = ChunkRanges::from(ChunkNum(WINDOW_CHUNKS)..ChunkNum(2 * WINDOW_CHUNKS));
+        assert_eq!(planned_window(&have, 0, WINDOW_CHUNKS, true), (16, false));
+        assert_eq!(planned_window(&have, 16, WINDOW_CHUNKS, false), (WINDOW_CHUNKS - 16, false));
+        assert_eq!(planned_window(&have, WINDOW_CHUNKS, WINDOW_CHUNKS, false), (WINDOW_CHUNKS, true));
+        assert_eq!(planned_window(&have, 2 * WINDOW_CHUNKS, WINDOW_CHUNKS, false), (WINDOW_CHUNKS, false));
+    }
+
+    #[test]
+    fn held_prefix_and_partial_windows_do_not_consume_bootstrap() {
+        let have = ChunkRanges::from(ChunkNum(0)..ChunkNum(WINDOW_CHUNKS));
+        assert_eq!(planned_window(&have, 0, WINDOW_CHUNKS, true), (WINDOW_CHUNKS, true));
+        assert_eq!(planned_window(&have, WINDOW_CHUNKS, WINDOW_CHUNKS, true), (16, false));
+        let partial = ChunkRanges::from(ChunkNum(16)..ChunkNum(48));
+        assert_eq!(planned_window(&partial, 0, WINDOW_CHUNKS, false), (16, false));
+        assert_eq!(planned_window(&partial, 16, WINDOW_CHUNKS, true), (32, true));
+        assert_eq!(planned_window(&partial, 48, WINDOW_CHUNKS, true), (16, false));
+        assert_eq!(planned_window(&ChunkRanges::all(), 0, WINDOW_CHUNKS, true), (WINDOW_CHUNKS, true));
+    }
 }

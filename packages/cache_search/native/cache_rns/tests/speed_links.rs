@@ -176,7 +176,7 @@ async fn a_slow_link_is_classed_slow_on_both_ends_and_carries_no_file() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_medium_link_carries_small_files_in_one_mib_windows_and_nothing_big() {
+async fn a_medium_link_carries_small_files_in_256_kib_windows_and_nothing_big() {
     let l = link(200).await;
     touch(&l).await;
     assert_eq!(l.b.speeds().ask_speed(&l.ka), Speed::Medium);
@@ -185,11 +185,11 @@ async fn a_medium_link_carries_small_files_in_one_mib_windows_and_nothing_big() 
         assert!(Instant::now() < end, "A classes B's link as medium");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // 5 MiB: five windows of 1 MiB.
+    // 5 MiB: a 16 KiB recovery bootstrap, 240 KiB to its boundary, then nineteen 256 KiB windows.
     let small = random(5 * 1024 * 1024, 5);
     let hs = l.a_store.add_bytes(&small).unwrap().hash;
     let f = fetch(&l.b, &l.ka, &l.b_store, hs, Duration::from_secs(120), |_| {}).await.unwrap();
-    assert_eq!((f.size, f.windows), (5 * 1024 * 1024, 5), "1 MiB windows");
+    assert_eq!((f.size, f.windows), (5 * 1024 * 1024, 21), "recovery bootstrap then aligned 256 KiB windows");
     assert!(l.b_store.get_bytes(&hs).unwrap() == small);
     // 20 MiB is more than a medium link carries: not fetched.
     let big = random(20 * 1024 * 1024, 6);
@@ -213,7 +213,7 @@ async fn a_fast_link_is_as_it_was() {
     let data = random(20 * 1024 * 1024 + 77, 8);
     let hash = l.a_store.add_bytes(&data).unwrap().hash;
     let f = fetch(&l.b, &l.ka, &l.b_store, hash, Duration::from_secs(120), |_| {}).await.unwrap();
-    assert_eq!(f.windows, 2, "16 MiB windows");
+    assert_eq!(f.windows, 3, "recovery bootstrap then aligned 16 MiB windows");
     assert!(l.b_store.get_bytes(&hash).unwrap() == data);
     let _ = Hash::new(b"");
 }
@@ -308,7 +308,7 @@ async fn a_file_that_slows_mid_way_is_cancelled_to_waiting_and_resumes_from_its_
     l.rate.store(0, Ordering::Relaxed);
     speeds.set_window_budget(Duration::from_secs(120));
     let f = fetch(&l.b, &l.ka, &l.b_store, hash, Duration::from_secs(120), |_| {}).await.unwrap();
-    assert_eq!((f.skipped, f.windows), (1, 2), "the verified window was skipped, the other two fetched");
+    assert_eq!((f.skipped, f.windows), (1, 3), "verified window skipped; recovery bootstrap, aligned remainder and tail fetched");
     assert!(l.b_store.get_bytes(&hash).unwrap() == data);
 }
 

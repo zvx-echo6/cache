@@ -861,6 +861,8 @@ struct PeerState {
     via: Option<String>,
     error: Option<String>,
     index: Option<RemoteIndex>,
+    /// Metadata freshness is not renewed by lightweight authenticated liveness.
+    index_received_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1566,7 +1568,14 @@ impl Inner {
             let st=run.peers.entry(peer.into()).or_default();
             let same_proof=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
             let promoted=matches!(result,transport::RouteProbe::Authenticated{file_changed:true,..})&&self.net.accept_probe(peer,&result);
-            if promoted{st.file_epoch=Arc::new(());st.metadata_epoch=Arc::new(());changed=true;}
+            if promoted {
+                st.file_epoch=Arc::new(());changed=true;
+                // Initial/same-carrier affinity does not supersede an index already in flight.
+                // A genuine carrier replacement still fences its older metadata completion.
+                if let transport::RouteProbe::Authenticated{via,..}=&result {
+                    if st.via.is_some() && st.via!=*via {st.metadata_epoch=Arc::new(());}
+                }
+            }
             let proof=match result.clone() {
                 transport::RouteProbe::Connected(via)=>Some((via,now,now_ms())),
                 transport::RouteProbe::Authenticated{via,at,unix_ms,..}=>Some((via,at,unix_ms)),
@@ -1575,11 +1584,12 @@ impl Inner {
             if let Some((via,at,unix_ms))=proof {
                 if st.contact_observed.is_none_or(|old|at>=old){
                 let via=via.filter(|v|!v.is_empty());
+                let superseded=st.via.is_some() && st.via!=via;
                 changed|=st.via!=via;recovered=st.recovery_origin.is_some();
                 if let Some(origin)=st.recovery_origin.take(){let elapsed=at.saturating_duration_since(origin);st.recovery_elapsed_ms=Some(elapsed.as_millis() as u64);st.recovery_late=elapsed>Duration::from_secs(28);}
                 st.contact_observed=Some(at);st.last_seen=Some(unix_ms);st.via=via;
                 st.connection_state=ConnectionState::Connected;st.contact=Some(Arc::new(()));
-                if changed{st.metadata_epoch=Arc::new(());}
+                if superseded{st.metadata_epoch=Arc::new(());}
                 }else if !promoted{return;}
             } else {
                 if !same_proof{return;}
@@ -1627,7 +1637,7 @@ impl Inner {
     }
     fn launch_route_check(self:&Arc<Self>,epoch:Arc<()>,deadline:tokio::time::Instant,connector_change:bool) {
         if !self.network.load(Ordering::Relaxed) || tokio::time::Instant::now()>=deadline{return;}
-        let peers:Vec<String>=self.saved.lock().unwrap().peers.iter().map(|p|p.id.clone()).collect();
+        let peers:Vec<String>=self.saved.lock().unwrap().peers.iter().filter(|p|!p.unconfirmed || p.rns.is_none()).map(|p|p.id.clone()).collect();
         let run=self.run.lock().unwrap();
         if !Arc::ptr_eq(&run.connector,&epoch) || tokio::time::Instant::now()>=deadline{return;}
         let mut task=self.route_task.lock().unwrap();
@@ -2706,7 +2716,7 @@ impl Inner {
         }
     }
 
-    fn fetching_by(&self, peer: &str, summary: Option<&RemoteIndex>, last_seen: Option<u64>) -> Option<Value> {
+    fn fetching_by(&self, peer: &str, summary: Option<&RemoteIndex>, received_at: Option<u64>) -> Option<Value> {
         let served = {
             let mut sv = self.serving.lock().unwrap();
             sv.retain(|_, s| s.at.elapsed() < SERVING_FOR * 6);
@@ -2714,7 +2724,7 @@ impl Inner {
         };
         served.or_else(|| {
             let bound = (2 * self.every).min(SUMMARY_FETCHING_FOR).as_millis() as u64;
-            let fresh = last_seen.is_some_and(|t| now_ms().saturating_sub(t) < bound);
+            let fresh = received_at.is_some_and(|t| now_ms().saturating_sub(t) < bound);
             summary.filter(|_| fresh).and_then(|i| i.fetching.as_ref()).map(|f| json!({"share": f.share, "size": f.size, "done": f.done}))
         })
     }
@@ -3378,6 +3388,7 @@ impl Inner {
                         st.error = None;
                         asks = Some((idx.link.clone(), idx.secrets.clone(), idx.entries_v.clone()));
                         st.index = Some(idx);
+                        st.index_received_at = Some(now_ms());
                     }
                     Err(e) => {
                         // Work failure does not undo transport-authenticated contact.
@@ -5558,7 +5569,7 @@ impl SyncEngine {
                     "link": p.link.as_ref().map(|l| l.v.clone()), "link_t": p.link.as_ref().map(|l| l.t),
                     "link_known": st.index.as_ref().map(|i| i.links).unwrap_or(false),
                     "unconfirmed": p.unconfirmed,
-                    "fetching": inner.fetching_by(&p.id, st.index.as_ref(), st.last_seen),
+                    "fetching": inner.fetching_by(&p.id, st.index.as_ref(), st.index_received_at),
                     // How the link to it is judged now (fast, medium or slow); iroh paths are fast.
                     "speed": inner.net.speed(&p.id).as_str(),
                 })
