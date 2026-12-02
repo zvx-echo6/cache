@@ -42,4 +42,29 @@ class GattStateTest {
         state.close()
         assertFalse(state.complete(GattOperationKind.ClientWrite, data))
     }
+    @Test fun nativeReadinessRequiresBothSerialSubscriptions() {
+        val state = GattState()
+        assertTrue(state.expectNativeSubscriptions(control, data))
+        assertFalse(state.markReady())
+        assertFalse(state.completeNativeSubscription(data))
+        val write = PendingGattOperation(GattOperationKind.DescriptorWrite, control)
+        assertTrue(state.begin(write))
+        assertFalse(state.completeNativeSubscription(control))
+        assertTrue(state.complete(GattOperationKind.DescriptorWrite, control))
+        assertTrue(state.completeNativeSubscription(control))
+        assertFalse(state.markReady())
+        assertFalse(state.completeNativeSubscription(control))
+        assertTrue(state.completeNativeSubscription(data))
+        assertTrue(state.markReady())
+        assertFalse(state.markReady())
+    }
+
+    @Test fun terminalNativeStateCannotBeReadiedByLateSubscription() {
+        val state = GattState()
+        assertTrue(state.expectNativeSubscriptions(control, data))
+        assertTrue(state.completeNativeSubscription(control))
+        state.close()
+        assertFalse(state.completeNativeSubscription(data))
+        assertFalse(state.markReady())
+    }
 }

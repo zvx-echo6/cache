@@ -24,6 +24,10 @@ internal class GattState {
     private var startupAtMillis: Long? = null
     private var ready = false
     private var closed = false
+    private var nativeControl: UUID? = null
+    private var nativeData: UUID? = null
+    private var nativeControlComplete = false
+    private var nativeDataComplete = false
 
     @Synchronized
     fun begin(operation: PendingGattOperation): Boolean {
@@ -66,9 +70,34 @@ internal class GattState {
         return true
     }
 
+    // Native CONTROL and DATA subscribe serially. Columba keeps its distinct identity/TX path.
+    @Synchronized
+    fun expectNativeSubscriptions(control: UUID, data: UUID): Boolean {
+        if (closed || ready || pending != null || nativeControl != null) return false
+        nativeControl = control
+        nativeData = data
+        return true
+    }
+
+    @Synchronized
+    fun completeNativeSubscription(characteristic: UUID): Boolean {
+        if (closed || ready || pending != null) return false
+        if (characteristic == nativeControl && !nativeControlComplete) {
+            nativeControlComplete = true
+            return true
+        }
+        if (characteristic == nativeData && nativeControlComplete && !nativeDataComplete) {
+            nativeDataComplete = true
+            return true
+        }
+        return false
+    }
+
     @Synchronized
     fun markReady(): Boolean {
-        if (closed || ready) return false
+        if (closed || ready || nativeControl != null &&
+            (!nativeControlComplete || !nativeDataComplete)
+        ) return false
         ready = true
         return true
     }

@@ -1070,29 +1070,42 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 }
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     Log.w(TAG, "dialer[$connId] service discovery failed status=$status")
-                    runCatching { gatt.disconnect() }
+                    closeLink(connId)
                     return
                 }
                 val service = gatt.getService(PRNS_SERVICE)
                 if (service == null) {
                     Log.w(TAG, "dialer[$connId] no Prns service")
-                    runCatching { gatt.disconnect() }
+                    closeLink(connId)
                     return
                 }
                 val nativeControl = service.getCharacteristic(NATIVE_CONTROL)
                 if (nativeControl != null) {
                     val nativeData = service.getCharacteristic(NATIVE_DATA)
-                    links[connId]?.clientControl = nativeControl
-                    links[connId]?.clientData = nativeData
-                    if (nativeData != null) {
-                        gatt.setCharacteristicNotification(nativeData, true)
+                    val controlCccd = nativeControl.getDescriptor(CCCD)
+                    val dataCccd = nativeData?.getDescriptor(CCCD)
+                    if (nativeData == null || controlCccd == null || dataCccd == null) {
+                        Log.w(TAG, "dialer[$connId] incomplete native notification profile")
+                        closeLink(connId)
+                        return
                     }
-                    gatt.setCharacteristicNotification(nativeControl, true)
-                    val cccd = nativeControl.getDescriptor(CCCD)
-                    if (cccd != null) {
-                        if (!startDescriptorWrite(connId, gatt, cccd)) {
-                            runCatching { gatt.disconnect() }
-                        }
+                    link.clientControl = nativeControl
+                    link.clientData = nativeData
+                    val registered = runCatching {
+                        gatt.setCharacteristicNotification(nativeData, true) &&
+                            gatt.setCharacteristicNotification(nativeControl, true)
+                    }.getOrDefault(false)
+                    if (!registered || !link.gattState.expectNativeSubscriptions(
+                            nativeControl.uuid,
+                            nativeData.uuid,
+                        )
+                    ) {
+                        Log.w(TAG, "dialer[$connId] native notification registration failed")
+                        closeLink(connId)
+                        return
+                    }
+                    if (!startDescriptorWrite(connId, gatt, controlCccd)) {
+                        closeLink(connId)
                     }
                     return
                 }
@@ -1102,7 +1115,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 val columbaIdentity = service.getCharacteristic(COLUMBA_IDENTITY)
                 if (columbaRx == null || columbaTx == null || columbaIdentity == null) {
                     Log.w(TAG, "dialer[$connId] no native or Columba characteristic set")
-                    runCatching { gatt.disconnect() }
+                    closeLink(connId)
                     return
                 }
                 links[connId]?.apply {
@@ -1200,6 +1213,9 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                     return
                 }
                 val link = links[connId] ?: return
+                if (link.clientGatt !== gatt || descriptor.uuid != CCCD) {
+                    return
+                }
                 if (!link.completeGattOperation(
                         GattOperationKind.DescriptorWrite,
                         descriptor.characteristic.uuid,
@@ -1213,7 +1229,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 )
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     Log.w(TAG, "dialer[$connId] subscription failed status=$status")
-                    runCatching { gatt.disconnect() }
+                    closeLink(connId)
                     return
                 }
                 if (descriptor.characteristic.uuid == COLUMBA_TX) {
@@ -1243,17 +1259,19 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                     }
                     return
                 }
-                if (descriptor.characteristic.uuid == NATIVE_CONTROL) {
-                    val dataCccd = links[connId]?.clientData?.getDescriptor(CCCD)
-                    if (dataCccd != null) {
-                        if (!startDescriptorWrite(connId, gatt, dataCccd)) {
-                            runCatching { gatt.disconnect() }
-                        }
-                        return
-                    }
-                    Log.w(TAG, "dialer[$connId] data CCCD null — DATA notifications NOT enabled")
+                if (link.peerProtocol != BlePeerProtocol.Native ||
+                    !link.gattState.completeNativeSubscription(descriptor.characteristic.uuid)
+                ) {
+                    return
                 }
-                if (!link.gattState.markReady()) {
+                if (descriptor.characteristic.uuid == NATIVE_CONTROL) {
+                    val dataCccd = link.clientData?.getDescriptor(CCCD)
+                    if (dataCccd == null || !startDescriptorWrite(connId, gatt, dataCccd)) {
+                        closeLink(connId)
+                    }
+                    return
+                }
+                if (descriptor.characteristic.uuid != NATIVE_DATA || !link.gattState.markReady()) {
                     return
                 }
                 Log.i(TAG, "dialer[$connId] $address subscribed (control + data ready)")
