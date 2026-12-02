@@ -305,7 +305,7 @@ pub async fn fetch_diagnosed(
         #[cfg(feature="diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,requestedStartChunk=at,requestedEndChunk=at+len,localSpeedClassCode=diagnostic_speed(class));
         let asked = std::time::Instant::now();
-        let reply = match node.request_diagnosed(peer, BLOB_PATH, &encode_want(&hash, at, at + len), window_timeout.min(budget), &mut current.phase).await {
+        let response = match node.request_diagnosed(peer, BLOB_PATH, &encode_want(&hash, at, at + len), window_timeout.min(budget), &mut current.phase).await {
             Ok(r) => r,
             Err(_) if asked.elapsed() >= budget => {
                 // Not done in the budget: at best the window's size over the budget, which the rate now says (and a probe cannot).
@@ -318,6 +318,8 @@ pub async fn fetch_diagnosed(
                 return Err(e);
             },
         };
+        let used_link = response.link;
+        let reply = response.body;
         #[cfg(feature="diagnostics")]
         if reply.first()!=Some(&OK) {
             let reason=match reply.first() {Some(&MISSING)=>91u64,Some(&NOT_READY)=>92,Some(&TOO_SLOW)=>70,Some(&OVER_CAP)=>71,_=>93};
@@ -331,7 +333,7 @@ pub async fn fetch_diagnosed(
                 // This end judged the link good enough for what it asked and the other end did not: the other end's judgment may
                 // be the round trip time the link came up with (it measures nothing newer). A new link tells it the current one.
                 relinked = true;
-                node.relink_own(peer);
+                node.relink_own_if_current(peer, used_link);
                 continue;
             }
             Some(&TOO_SLOW) => {

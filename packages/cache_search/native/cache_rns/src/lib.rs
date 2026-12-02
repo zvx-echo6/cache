@@ -33,10 +33,14 @@ use personal_rns::routing::links::channel::MessageType;
 use personal_rns::routing::links::LinkId;
 use personal_rns::routing::request_handlers::{RequestPathHash, RequestPolicy};
 use tokio::sync::mpsc;
+#[cfg(feature="diagnostics")]
+use tracing::Instrument as _;
 
 pub use personal_rns::prelude::DestinationHash;
 
 pub mod blobs;
+#[cfg(feature="diagnostics")]
+mod request_diagnostics;
 #[cfg(feature = "bluetooth")]
 pub mod bluetooth;
 #[cfg(feature = "rnode")]
@@ -386,6 +390,8 @@ pub struct Config {
 #[derive(Default)]
 struct State {
     peers: HashSet<[u8; 32]>,
+    #[cfg(feature="diagnostics")]
+    diagnostic_links: HashMap<LinkId,u64>,
     /// Devices that used to be linked and are not now: their signed hello is answered "not linked".
     former: HashSet<[u8; 32]>,
     /// Linked device -> its stored destination.
@@ -420,6 +426,18 @@ struct State {
     handler: Option<Arc<dyn Handler>>,
 }
 
+#[cfg(feature="diagnostics")]
+static DIAGNOSTIC_LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature="diagnostics")]
+fn diagnostic_link(state: &Mutex<State>, link: LinkId) -> Option<u64> {
+    let mut state=state.lock().unwrap();
+    if let Some(token)=state.diagnostic_links.get(&link) { return Some(*token); }
+    if state.diagnostic_links.len()>=1024 { return None; }
+    let token=DIAGNOSTIC_LINKS.try_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Relaxed,
+        |n| (n<((1u64<<53)-1)).then_some(n+1)).ok()?.checked_add(1)?;
+    state.diagnostic_links.insert(link,token); Some(token)
+}
+
 impl State {
     fn forget_failed_link(&mut self, peer: &[u8; 32], failed: LinkId) {
         if self.link_to.get(peer) == Some(&failed) {
@@ -428,6 +446,8 @@ impl State {
         }
     }
     fn forget_closed_link(&mut self, link: LinkId) {
+        #[cfg(feature="diagnostics")]
+        self.diagnostic_links.remove(&link);
         self.identity_on_link.remove(&link);
         if let Some((peer, _)) = self.verified.remove(&link) {
             // This inbound link may close after a newer outbound link was installed.
@@ -439,6 +459,20 @@ impl State {
         self.down.extend(gone.into_iter().map(|peer| (peer, Arc::new(()))));
         self.link_to.retain(|_, current| *current != link);
     }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum ProviderVerdict {
+    MissingIdentity=1, MalformedHello=2, InvalidSignature=3, CurrentPeerAccepted=4,
+    FormerPeerNotLinked=5, UnknownPeerSilentDrop=6, UnlinkedRequestSilentDrop=7, FormerRequestNotLinked=8,
+}
+
+/// The exact link used by a successful request, kept inside Rust for result-owned cleanup.
+#[derive(Debug)]
+struct RequestReply {
+    body: Vec<u8>,
+    link: LinkId,
 }
 
 /// A retained Arc makes failure versions immune to reuse while an older request is still in flight.
@@ -515,6 +549,8 @@ pub struct RnsNode {
     #[cfg(feature="diagnostics")]
     diagnostic_generation: u64,
     handle: PrnsNodeHandle,
+    #[cfg(test)]
+    automatic_close_submissions: std::sync::atomic::AtomicUsize,
     me: DestinationHash,
     my_identity: IdentityHash,
     device: SecretKey,
@@ -1033,18 +1069,29 @@ impl RnsNode {
                                 let s = state.lock().unwrap();
                                 requester.or_else(|| s.identity_on_link.get(&token.link_id).copied())
                             };
+                            #[cfg(feature="diagnostics")]
+                            let diagnostic_link_token=diagnostic_link(&state,token.link_id);
+                            #[cfg(feature="diagnostics")]
+                            let provider_span=request_diagnostics::provider_span(diagnostic_generation,if name==HELLO_PATH{11}else{12},diagnostic_request_kind(&name),diagnostic_link_token);
+                            #[cfg(feature="diagnostics")]
+                            let observe_provider=!provider_span.is_disabled();
+                            #[cfg(feature="diagnostics")]
+                            let _provider_scope=provider_span.enter();
                             if name == HELLO_PATH {
                                 // The first message on a link: the device key and its signature over the identity the
                                 // link proved. Anything that does not check out gets no answer at all.
                                 // The one exception: a device that used to be linked and whose hello is signed correctly
                                 // is told "not linked" (so it can learn it was unlinked).
+                                let mut _verdict=ProviderVerdict::MissingIdentity;
                                 let reply = identity.and_then(|id| {
-                                    let (device, sig) = parse_hello(&data)?;
+                                    let Some((device,sig))=parse_hello(&data) else { _verdict=ProviderVerdict::MalformedHello; return None; };
                                     let mut s = state.lock().unwrap();
                                     if !check_vouch(&device, &id, &sig) {
+                                        _verdict=ProviderVerdict::InvalidSignature;
                                         return None;
                                     }
                                     if s.peers.contains(device.as_bytes()) {
+                                        _verdict=ProviderVerdict::CurrentPeerAccepted;
                                         s.verified.insert(token.link_id, (*device.as_bytes(), id));
                                         // The round trip time this link came up with is this end's measure of the device's link.
                                         if let Some((up, Some(ms))) = s.link_info.get(&token.link_id).copied() {
@@ -1052,14 +1099,22 @@ impl RnsNode {
                                         }
                                         Some(&b"ok"[..])
                                     } else if s.former.contains(device.as_bytes()) {
+                                        _verdict=ProviderVerdict::FormerPeerNotLinked;
                                         Some(NOT_LINKED)
                                     } else {
+                                        _verdict=ProviderVerdict::UnknownPeerSilentDrop;
                                         None
                                     }
                                 });
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::provider(11,_verdict,diagnostic_link_token); }
                                 if let Some(reply) = reply {
-                                    let _ = handle.respond_bytes(token, reply);
+                                    let _submitted = handle.respond_bytes(token, reply).is_some();
+                                    #[cfg(feature="diagnostics")]
+                                    if observe_provider { request_diagnostics::submission(11,_submitted,diagnostic_link_token); }
                                 }
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::provider_done(11,diagnostic_link_token); }
                                 continue;
                             }
                             let asker = {
@@ -1075,9 +1130,16 @@ impl RnsNode {
                                     let s = state.lock().unwrap();
                                     verified_former_device(&s, &token.link_id, identity)
                                 };
+                                let _verdict=if former{ProviderVerdict::FormerRequestNotLinked}else{ProviderVerdict::UnlinkedRequestSilentDrop};
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::provider(12,_verdict,diagnostic_link_token); }
                                 if former {
-                                    let _ = handle.respond_bytes(token, NOT_LINKED);
+                                    let _submitted=handle.respond_bytes(token, NOT_LINKED).is_some();
+                                    #[cfg(feature="diagnostics")]
+                                    if observe_provider { request_diagnostics::submission(12,_submitted,diagnostic_link_token); }
                                 }
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
                                 // Otherwise no hello from a linked device, and not an open path: no answer at all, as the
                                 // iroh gate refuses the connection.
                                 continue;
@@ -1095,9 +1157,13 @@ impl RnsNode {
                                 });
                                 let speed = speeds.serve_speed(&from);
                                 let state = state.clone();
-                                tokio::spawn(async move {
+                                let response=async move {
                                     if !handler.blobs_ready() {
-                                        let _ = handle.respond_owned_bytes(token, blobs::not_ready());
+                                        let _submitted=handle.respond_owned_bytes(token, blobs::not_ready()).is_some();
+                                        #[cfg(feature="diagnostics")]
+                                        if observe_provider { request_diagnostics::submission(12,_submitted,diagnostic_link_token); }
+                                        #[cfg(feature="diagnostics")]
+                                        if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
                                         return;
                                     }
                                     let want = blobs::decode_want(&data);
@@ -1110,7 +1176,11 @@ impl RnsNode {
                                         let slow_for_this = speed != Speed::Fast
                                             && (speed.window_chunks().is_none_or(|w| end.saturating_sub(start) > w) || !handler.blob_allowed(from, hash, speed));
                                         if refused || slow_for_this {
-                                            let _ = handle.respond_owned_bytes(token, vec![blobs::TOO_SLOW]);
+                                            let _submitted=handle.respond_owned_bytes(token, vec![blobs::TOO_SLOW]).is_some();
+                                            #[cfg(feature="diagnostics")]
+                                            if observe_provider { request_diagnostics::submission(12,_submitted,diagnostic_link_token); }
+                                            #[cfg(feature="diagnostics")]
+                                            if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
                                             return;
                                         }
                                         handler.served(from, hash, end.saturating_mul(blobs::CHUNK));
@@ -1125,8 +1195,15 @@ impl RnsNode {
                                     if let Some((hash, _, end)) = want {
                                         handler.served(from, hash, end.saturating_mul(blobs::CHUNK));
                                     }
-                                    let _ = handle.respond_owned_bytes(token, reply);
-                                });
+                                    let _submitted=handle.respond_owned_bytes(token, reply).is_some();
+                                    #[cfg(feature="diagnostics")]
+                                    if observe_provider { request_diagnostics::submission(12,_submitted,diagnostic_link_token); }
+                                    #[cfg(feature="diagnostics")]
+                                    if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
+                                };
+                                #[cfg(feature="diagnostics")]
+                                let response=response.instrument(provider_span.clone());
+                                tokio::spawn(response);
                                 continue;
                             }
                             let handler = handler.clone();
@@ -1135,13 +1212,20 @@ impl RnsNode {
                                 Asker::Linked(p) => speeds.serve_speed(&p),
                                 Asker::Unlinked => Speed::Fast,
                             };
-                            tokio::spawn(async move {
+                            let response=async move {
                                 let reply = match handler.request_at(asker, speed, &name, data).await {
                                     Ok(r) => r,
                                     Err(e) => format!("error: {e}").into_bytes(),
                                 };
-                                let _ = handle.respond_bytes(token, &reply);
-                            });
+                                let _submitted=handle.respond_bytes(token, &reply).is_some();
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::submission(12,_submitted,diagnostic_link_token); }
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
+                            };
+                            #[cfg(feature="diagnostics")]
+                            let response=response.instrument(provider_span.clone());
+                            tokio::spawn(response);
                         }
                         Ev::Notify { link, data } => {
                             let from = {
@@ -1227,6 +1311,8 @@ impl RnsNode {
             #[cfg(feature="diagnostics")]
             diagnostic_generation,
             handle,
+            #[cfg(test)]
+            automatic_close_submissions: std::sync::atomic::AtomicUsize::new(0),
             me,
             my_identity,
             device: cfg.device.clone(),
@@ -1493,6 +1579,12 @@ impl RnsNode {
     /// link's round trip time (ms) as Reticulum measured it.
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="cache_hello", skip_all, fields(operationCode=11u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
     async fn hello(&self, link: LinkId, timeout: Duration) -> Result<u64> {
+        #[cfg(feature="diagnostics")]
+        let observe_request=!tracing::Span::current().is_disabled();
+        #[cfg(feature="diagnostics")]
+        let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
+        #[cfg(feature="diagnostics")]
+        if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
         let body = hello_body(&self.device, &self.my_identity);
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
@@ -1507,31 +1599,32 @@ impl RnsNode {
         match r {
             Ok(Ok((reply, rtt))) if unpack_bin(reply.clone()).is_ok_and(|b| b == b"ok") => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 Ok(rtt.millis())
             },
             Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64);
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 bail!(NOT_LINKED_ERROR)
             },
             Ok(Ok(_)) => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=67u64);
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=67u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 bail!("the other device did not accept the hello")
             },
             Ok(Err(e)) => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=69u64);
+                if observe_request { request_diagnostics::failure(11,&e,diagnostic_link_token); }
                 bail!("no answer to the hello: {e:?}")
             },
             Err(_) => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64);
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 bail!("the hello timed out")
             },
         }
     }
+
 
     /// A link that has gone without a measurement is measured before it is used: the time of a small request (the hello again,
     /// which every build answers) is its round trip time now. If that puts it in another class than before, the class changes on
@@ -1572,6 +1665,22 @@ impl RnsNode {
     pub fn relink_own(&self, peer: &PublicKey) {
         self.speeds.note_own_relink(peer);
         self.relink(peer);
+    }
+
+    /// Automatic speed refresh belongs to the link that produced the refusal.
+    fn relink_own_if_current(&self, peer: &PublicKey, used_link: LinkId) -> bool {
+        {
+            let mut state=self.state.lock().unwrap();
+            if state.link_to.get(peer.as_bytes())!=Some(&used_link) { return false; }
+            state.link_to.remove(peer.as_bytes());
+            // Keep bookkeeping inside the same ownership boundary: a replacement cannot be
+            // installed before the matched retirement's own-relink marker is applied.
+            self.speeds.note_own_relink(peer);
+        }
+        #[cfg(test)]
+        self.automatic_close_submissions.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        let _=self.handle.close_link(used_link);
+        true
     }
 
     /// A number that changes when an interface of this node comes up, goes down or is added or removed since the last call that
@@ -1637,7 +1746,7 @@ impl RnsNode {
         body: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        self.request_diagnosed(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown).await
+        self.request_diagnosed(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown).await.map(|reply| reply.body)
     }
 
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
@@ -1648,12 +1757,18 @@ impl RnsNode {
         body: &[u8],
         timeout: Duration,
         phase: &mut blobs::RequestPhase,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<RequestReply> {
+        #[cfg(feature="diagnostics")]
+        let observe_request=!tracing::Span::current().is_disabled();
         *phase = blobs::RequestPhase::Unknown;
         let mut link = self.link_to(peer, timeout).await.inspect_err(|_| { *phase = blobs::RequestPhase::LinkSetup; })?;
         if self.speeds.probe_due(peer) {
             link = self.probe(peer, link, timeout).await.inspect_err(|_| { *phase = blobs::RequestPhase::Probe; })?;
         }
+        #[cfg(feature="diagnostics")]
+        let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
+        #[cfg(feature="diagnostics")]
+        if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
@@ -1669,12 +1784,12 @@ impl RnsNode {
             Ok(Ok((reply, _rtt))) => {
                 let body = unpack_bin(reply).inspect_err(|_| {
                     #[cfg(feature="diagnostics")]
-                    tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=90u64,requestKindCode=diagnostic_request_kind(path));
+                    if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=90u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                     *phase = blobs::RequestPhase::Decode;
                 })?;
                 if body == NOT_LINKED {
                     #[cfg(feature="diagnostics")]
-                    tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64);
+                    if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64); }
                     *phase = blobs::RequestPhase::NotLinked;
                     bail!(NOT_LINKED_ERROR);
                 }
@@ -1682,25 +1797,26 @@ impl RnsNode {
                     let _ = self.recovery_tx.send(Ev::RecoveredRequest { peer: *peer, observed });
                 }
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=body.len() as u64,requestKindCode=diagnostic_request_kind(path));
-                Ok(body)
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=body.len() as u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+                Ok(RequestReply { body, link })
             }
             Ok(Err(e)) => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=69u64,requestKindCode=diagnostic_request_kind(path));
+                if observe_request { request_diagnostics::failure(12,&e,diagnostic_link_token); }
                 *phase = blobs::RequestPhase::NativeRequest;
                 self.forget_link(peer, link);
                 Err(anyhow!("the request failed: {e:?}"))
             }
             Err(_) => {
                 #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,requestKindCode=diagnostic_request_kind(path));
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 *phase = blobs::RequestPhase::ResponseDeadline;
                 self.forget_link(peer, link);
                 Err(anyhow!("timed out"))
             }
         }
     }
+
 
     /// Asks a device that is not linked yet (pairing), at a destination it gave out of band (the link code).
     pub async fn request_unlinked(
@@ -2499,4 +2615,159 @@ mod repair_integration_tests {
         let finished=tokio::time::timeout(Duration::from_secs(40),result).await;
         gate.release.notify_one(); a.stop(); b.stop(); finished.unwrap();
     }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod blob_link_ownership_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Condvar;
+    struct Provider {
+        entered: tokio::sync::Notify,
+        gate: (Mutex<bool>, Condvar),
+        blob_calls: AtomicUsize,
+        hold_first: bool,
+    }
+    impl Provider {
+        fn release(&self) { *self.gate.0.lock().unwrap() = true; self.gate.1.notify_all(); }
+    }
+    impl Handler for Provider {
+        fn request(&self, asker: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+            assert!(matches!(asker, Asker::Linked(_)));
+            if body == b"timeout" { return Box::pin(std::future::pending()); }
+            Box::pin(async move { Ok(body) })
+        }
+        fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+        fn refuse_blobs(&self) -> bool {
+            if self.blob_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                if self.hold_first {
+                    let guard = self.gate.0.lock().unwrap();
+                    drop(self.gate.1.wait_while(guard, |released| !*released).unwrap());
+                }
+                true
+            } else { false }
+        }
+    }
+    struct Fixture {
+        a: RnsNode, b: RnsNode, peer: PublicKey, provider: Arc<Provider>,
+        source: cache_store::Store, sink: cache_store::Store,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { self.provider.release(); self.a.stop(); self.b.stop(); }
+    }
+    async fn fixture(hold_first: bool) -> Fixture {
+        let ka=SecretKey::generate(); let kb=SecretKey::generate();
+        let dirs=(tempfile::tempdir().unwrap(),tempfile::tempdir().unwrap());
+        let source=cache_store::Store::open(&dirs.0.path().join("store"),cache_store::Options::default()).unwrap();
+        let sink=cache_store::Store::open(&dirs.1.path().join("store"),cache_store::Options::default()).unwrap();
+        let provider=Arc::new(Provider { entered:tokio::sync::Notify::new(),gate:(Mutex::new(false),Condvar::new()),blob_calls:AtomicUsize::new(0),hold_first });
+        let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config=|key:&SecretKey,other:&SecretKey,iface:Iface,store:cache_store::Store| Config {
+            device:key.clone(),interfaces:vec![iface],peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
+            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp:false,
+        };
+        let a=RnsNode::start(config(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),source.clone()),provider.clone()).await.unwrap();
+        let b=RnsNode::start(config(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}")),sink.clone()),provider.clone()).await.unwrap();
+        let f=Fixture { a,b,peer:ka.public(),provider,source,sink,_dirs:dirs };
+        tokio::time::timeout(Duration::from_secs(10),async {
+            while !(f.a.reachable(&kb.public()) && f.b.reachable(&f.peer)) {
+                f.a.announce().await.unwrap(); f.b.announce().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap(); f
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=6)]
+    async fn stale_blob_refusal_preserves_authenticated_replacement_and_bookkeeping() {
+        let f=fixture(true).await;
+        let data=vec![42;8192]; let hash=f.source.add_bytes(&data).unwrap().hash;
+        let fetch=blobs::fetch(&f.b,&f.peer,&f.sink,hash,Duration::from_secs(15),|_|{});
+        tokio::pin!(fetch);
+        tokio::select! {
+            _=f.provider.entered.notified()=>{},
+            result=&mut fetch=>panic!("blob path ended before provider barrier: {result:?}"),
+            _=tokio::time::sleep(Duration::from_secs(20))=>panic!("blob provider not reached"),
+        }
+        let l1=f.b.state.lock().unwrap().link_to[f.peer.as_bytes()];
+        // A distinct request fails and forgets L1 without closing it. Keep the blob reply pending.
+        assert!(f.b.request(&f.peer,"/cache/index",b"timeout",Duration::from_millis(30)).await.is_err());
+        assert!(!f.b.state.lock().unwrap().link_to.contains_key(f.peer.as_bytes()));
+        assert_eq!(f.b.request(&f.peer,"/cache/index",b"replacement",Duration::from_secs(5)).await.unwrap(),b"replacement");
+        let l2=f.b.state.lock().unwrap().link_to[f.peer.as_bytes()]; assert_ne!(l1,l2);
+        f.b.speeds.take_fresh(&f.peer);
+        f.provider.release();
+        let got=tokio::time::timeout(Duration::from_secs(20),fetch).await.unwrap().unwrap();
+        assert_eq!(got.have,data.len() as u64); assert_eq!(f.sink.get_bytes(&hash).unwrap(),data);
+        assert_eq!(f.b.state.lock().unwrap().link_to.get(f.peer.as_bytes()),Some(&l2),"old refusal must not remove L2 or create L3");
+        assert_eq!(f.b.automatic_close_submissions.load(Ordering::SeqCst),0,"no automatic close command may be submitted for L2");
+        assert_eq!(f.b.request(&f.peer,"/cache/index",b"still-L2",Duration::from_secs(5)).await.unwrap(),b"still-L2");
+        // Use the existing speed API to prove stale refusal did not arm suppression for a future opening.
+        f.b.speeds.set_opened_rtt(&f.peer,5);
+        assert!(f.b.speeds.take_fresh(&f.peer),"stale result must not apply own-relink bookkeeping");
+        assert_eq!(f.provider.blob_calls.load(Ordering::SeqCst),2);
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=6)]
+    async fn current_blob_refusal_performs_one_refresh_and_delivers_verified_bytes() {
+        let f=fixture(false).await;
+        assert_eq!(f.b.request(&f.peer,"/cache/index",b"L1",Duration::from_secs(5)).await.unwrap(),b"L1");
+        let l1=f.b.state.lock().unwrap().link_to[f.peer.as_bytes()];
+        f.b.speeds.take_fresh(&f.peer);
+        let data=vec![13;8192];let hash=f.source.add_bytes(&data).unwrap().hash;
+        let got=blobs::fetch(&f.b,&f.peer,&f.sink,hash,Duration::from_secs(15),|_|{}).await.unwrap();
+        let l2=f.b.state.lock().unwrap().link_to[f.peer.as_bytes()];assert_ne!(l1,l2);
+        assert_eq!(f.b.automatic_close_submissions.load(Ordering::SeqCst),1,"current refusal submits exactly one automatic close");
+        assert_eq!(got.have,data.len() as u64);assert_eq!(f.sink.get_bytes(&hash).unwrap(),data);
+        assert!(!f.b.speeds.take_fresh(&f.peer),"current refusal should apply own-relink bookkeeping");
+        assert_eq!(f.provider.blob_calls.load(Ordering::SeqCst),2);
+        assert_eq!(f.b.request(&f.peer,"/cache/index",b"L2",Duration::from_secs(5)).await.unwrap(),b"L2");
+    }
+}
+
+/// Fixed typed fixture used only by the native collector/export regression process.
+#[cfg(all(feature="diagnostics",feature="test-hooks"))]
+pub fn test_emit_typed_request_diagnostics() {
+    use personal_rns::engine::{SendRequestFailure as F,SendRequestRejection as R};
+    let state=Mutex::new(State::default());
+    let link=diagnostic_link(&state,LinkId::new([73;16]));
+    let span=request_diagnostics::provider_span(1,11,1,link);
+    let _entered=span.enter();
+    for error in [SendError::NodeStopped,SendError::Failed(F::Rejected(R::NoSuchLink)),SendError::Failed(F::Rejected(R::LinkNotActive)),SendError::Failed(F::WriteFailed),SendError::Failed(F::Timeout),SendError::Failed(F::LinkClosed)] {
+        request_diagnostics::failure(11,&error,link);
+    }
+    for verdict in [ProviderVerdict::MissingIdentity,ProviderVerdict::MalformedHello,ProviderVerdict::InvalidSignature,ProviderVerdict::CurrentPeerAccepted,ProviderVerdict::FormerPeerNotLinked,ProviderVerdict::UnknownPeerSilentDrop,ProviderVerdict::UnlinkedRequestSilentDrop,ProviderVerdict::FormerRequestNotLinked] { request_diagnostics::provider(11,verdict,link); }
+    request_diagnostics::submission(11,true,link);request_diagnostics::submission(11,false,link);
+    tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,rnsLinkToken=link.unwrap_or(0),raw_error="PRIVATE_TYPED_CANARY",raw_key="PRIVATE_KEY_CANARY");
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+mod diagnostic_link_tests {
+    use super::*;
+    #[test]
+    fn actual_link_tokens_are_stable_bounded_and_not_reused_after_retirement() {
+        let state=Mutex::new(State::default());let link=LinkId::new([71;16]);
+        let captured=diagnostic_link(&state,link).unwrap();
+        assert_eq!(diagnostic_link(&state,link),Some(captured));
+        state.lock().unwrap().forget_closed_link(link);
+        let replacement=diagnostic_link(&state,link).unwrap();assert_ne!(replacement,captured);
+        let mut guard=state.lock().unwrap();
+        for n in 0u64..1024 {let mut bytes=[0;16];bytes[..8].copy_from_slice(&n.to_le_bytes());guard.diagnostic_links.insert(LinkId::new(bytes),n+1);}
+        drop(guard);
+        assert_eq!(diagnostic_link(&state,LinkId::new([72;16])),None);
+    }
+}
+
+/// A deferred provider observation using the production ingress scope, only for lifecycle tests.
+#[cfg(all(feature="diagnostics",feature="test-hooks"))]
+pub fn test_capture_provider_diagnostics() -> impl FnOnce() {
+    let state=Mutex::new(State::default());
+    let link=diagnostic_link(&state,LinkId::new([74;16]));
+    let span=request_diagnostics::provider_span(1,12,1,link);
+    let observed=!span.is_disabled();
+    move || span.in_scope(|| {
+        if !observed { return; }
+        request_diagnostics::provider(12,ProviderVerdict::CurrentPeerAccepted,link);
+        request_diagnostics::submission(12,true,link);
+        request_diagnostics::provider_done(12,link);
+    })
 }

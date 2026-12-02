@@ -168,6 +168,132 @@ Future<void> settle() async {
 }
 
 void main() {
+  test('version 2 typed drain survives real pump stop and export', () async {
+    final endpoint = Endpoint();
+    var sequence = 0;
+    endpoint.handler = (args) async {
+      if (args['action'] == 'start') return ack(args, 'recording');
+      if (args['action'] == 'stop') {
+        endpoint.frozen = true;
+        return ack(args, 'stopped');
+      }
+      final reply = frame(args, stopped: endpoint.frozen, sequence: ++sequence)
+        ..['schemaVersion'] = 2;
+      final row = (reply['records'] as List).single as Map<String, dynamic>;
+      row['operationCode'] = 11;
+      row['outcomeCode'] = 2;
+      row['reasonCode'] = 69;
+      row['parent'] = 8;
+      row['measures'] = {'requestFailureCode': 14, 'rnsLinkAlias': 17};
+      return reply;
+    };
+    final c = make(endpoint: endpoint);
+    begin(c, 1);
+    final recorder = c.currentRecorder!;
+    final pumping = await c.pumpNative(budget: budget, maxBatches: 1);
+    expect(pumping.state, DiagnosticNativeState.recording);
+    expect(external(recorder), hasLength(1));
+    final stopped = await c.stop(budget: budget, maxNativeBatches: 2);
+    expect(stopped.fullyStopped, isTrue);
+    final rows = stopped.bundle!.recordsJsonl
+        .split('\n')
+        .where((line) => line.isNotEmpty)
+        .map((line) => jsonDecode(line) as Map<String, dynamic>)
+        .map((wrapper) => wrapper['record'] as Map<String, dynamic>)
+        .where((record) => record['kind'] == 'external')
+        .toList();
+    expect(rows, hasLength(2));
+    for (var i = 0; i < rows.length; i++) {
+      final origin = rows[i]['external'] as Map<String, dynamic>;
+      expect(origin['schemaVersion'], 2);
+      expect(
+        (origin['source'] as Map)['streamId'],
+        endpoint.calls.first['streamId'],
+      );
+      expect(
+        (origin['source'] as Map)['generation'],
+        endpoint.calls.first['generation'],
+      );
+      final native = origin['record'] as Map<String, dynamic>;
+      expect(native['sequence'], i + 1);
+      expect(native['span'], i + 1);
+      expect(native['parent'], 8);
+      expect(native['reasonCode'], 69);
+      expect(native['measures'], {
+        'requestFailureCode': 14,
+        'rnsLinkAlias': 17,
+      });
+      expect(rows[i]['reason'], 'nativeNativeRequestFailed');
+      expect(rows[i]['outcome'], 'failed');
+    }
+    expect(endpoint.calls.map((call) => call['action']), [
+      'start',
+      'drain',
+      'stop',
+      'drain',
+    ]);
+  });
+
+  test('start acknowledgements retain version 1 contract', () async {
+    for (final version in [2, 3]) {
+      final endpoint = Endpoint();
+      endpoint.handler = (args) async =>
+          ack(args, 'recording')..['schemaVersion'] = version;
+      final c = make(endpoint: endpoint);
+      begin(c, 1);
+      final recorder = c.currentRecorder!;
+      final report = await c.pumpNative(budget: budget, maxBatches: 1);
+      expect(report.state, DiagnosticNativeState.invalidReply);
+      expect(external(recorder), isEmpty);
+      endpoint.handler = null;
+      await c.pumpNative(budget: budget, maxBatches: 1);
+      expect(
+        (await c.stop(budget: budget, maxNativeBatches: 2)).fullyStopped,
+        isTrue,
+      );
+    }
+  });
+
+  test(
+    'stop acknowledgements retain version 1 contract without false freeze',
+    () async {
+      for (final version in [2, 3]) {
+        final endpoint = Endpoint();
+        final c = make(endpoint: endpoint);
+        begin(c, 1);
+        await c.pumpNative(budget: budget, maxBatches: 1);
+        endpoint.handler = (args) async =>
+            ack(args, 'stopped')..['schemaVersion'] = version;
+        final result = await c.stop(budget: budget, maxNativeBatches: 1);
+        expect(result.native.state, DiagnosticNativeState.invalidReply);
+        expect(result.native.nativeFrozen, isFalse);
+        expect(result.fullyStopped, isFalse);
+        endpoint.handler = null;
+        await c.pumpNative(budget: budget, maxBatches: 2);
+        expect((await c.export(budget: budget)).fullyStopped, isTrue);
+      }
+    },
+  );
+
+  test('version 3 drain remains rejected before collection', () async {
+    final endpoint = Endpoint();
+    endpoint.handler = (args) async {
+      if (args['action'] == 'start') return ack(args, 'recording');
+      return frame(args, sequence: 1)..['schemaVersion'] = 3;
+    };
+    final c = make(endpoint: endpoint);
+    begin(c, 1);
+    final recorder = c.currentRecorder!;
+    final report = await c.pumpNative(budget: budget, maxBatches: 1);
+    expect(report.state, DiagnosticNativeState.invalidReply);
+    expect(external(recorder), isEmpty);
+    endpoint.handler = null;
+    expect(
+      (await c.stop(budget: budget, maxNativeBatches: 2)).fullyStopped,
+      isTrue,
+    );
+  });
+
   test(
     'flush deadline explicit later joined pump waits for its own authorized flush',
     () async {

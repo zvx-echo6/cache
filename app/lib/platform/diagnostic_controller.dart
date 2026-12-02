@@ -453,7 +453,9 @@ class DiagnosticController {
     if (utf8.encode(jsonEncode(reply)).length > nativeLimits.maxBatchBytes) {
       throw const FormatException('Native reply exceeds cap');
     }
-    if (reply['schemaVersion'] != 1 ||
+    // Only drained records use the extended native schema; control ACKs remain v1.
+    final version = reply['schemaVersion'];
+    if ((version != 1 && (action != 'drain' || version != 2)) ||
         reply['streamId'] != owner.source.streamId ||
         reply['generation'] != owner.source.generation) {
       throw const FormatException('Native source mismatch');

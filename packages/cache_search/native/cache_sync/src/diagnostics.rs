@@ -58,7 +58,7 @@ mod enabled {
     // Reserve the complete empty envelope, largest safe53 values, all loss/coverage fields.
     // The real serialized size is checked before ANY record is removed by drain.
     const ENVELOPE_RESERVE: usize = 2048;
-    const MEASURES: [&str; 27] = [
+    const MEASURES: [&str; 31] = [
         "elapsedNs",
         "queuedNs",
         "runNs",
@@ -86,6 +86,10 @@ mod enabled {
         "coalescedEvents",
         "requestKindCode",
         "transportKindCode",
+        "requestFailureCode",
+        "providerVerdictCode",
+        "responseSubmissionCode",
+        "rnsLinkAlias",
     ];
     const FLAGS: [&str; 13] = [
         "eligibleNode",
@@ -145,7 +149,9 @@ mod enabled {
         // Producer-only generated lifetime namespace/token. Never serialized.
         object_kind: Option<u64>,
         object_generation: Option<u64>,
-        measures: [Option<u64>; 27],
+        rns_link_token: Option<u64>,
+        rns_link_supplied: bool,
+        measures: [Option<u64>; 31],
         flags: [Option<bool>; 13],
     }
     impl Visit for Fields {
@@ -165,6 +171,11 @@ mod enabled {
                 "adapterGeneration" if n > 0 => self.adapter = Some(n),
                 "objectKindCode" if (1..=9).contains(&n) => self.object_kind = Some(n),
                 "objectGeneration" if n > 0 => self.object_generation = Some(n),
+                "rnsLinkToken" => {
+                    self.rns_link_supplied=true;
+                    self.rns_link_token=(n>0).then_some(n);
+                },
+                "rnsLinkAlias" => {}, // Only the source-local mapper may populate this measure.
                 name => {
                     if let Some(i) = MEASURES.iter().position(|s| *s == name) {
                         self.measures[i] = Some(n);
@@ -191,11 +202,19 @@ mod enabled {
                 && valid_reason(self.reason)
                 && self.measures[25].is_none_or(|n| n <= 8)
                 && self.measures[26].is_none_or(|n| n <= 2)
+                && self.measures[27].is_none_or(|n| matches!(n,0..=3|10..=17|20..=30|40..=45|50..=55))
+                && self.measures[28].is_none_or(|n| n <= 8)
+                && self.measures[29].is_none_or(|n| n <= 2)
+                && self.measures[30].is_none_or(|n| (1..=SAFE).contains(&n))
         }
         fn inherit(&mut self, p: &Self) {
             self.engine = self.engine.or(p.engine);
             self.node = self.node.or(p.node);
             self.adapter = self.adapter.or(p.adapter);
+            if !self.rns_link_supplied {
+                self.rns_link_token=p.rns_link_token;
+                self.rns_link_supplied=p.rns_link_supplied;
+            }
             if self.object_kind.is_none() && self.object_generation.is_none() {
                 self.object_kind = p.object_kind;
                 self.object_generation = p.object_generation;
@@ -380,7 +399,7 @@ mod enabled {
         }
         fn push_link(
             &self,
-            fields: Fields,
+            mut fields: Fields,
             span: Option<u64>,
             parent: Option<u64>,
             link: Option<(u64, u64, u64)>,
@@ -441,6 +460,15 @@ mod enabled {
                 count(&self.loss.full);
                 return;
             }
+            // The producer token is generated from the actual RNS LinkId and never serialized.
+            // Namespace 10 is private to this per-source bounded map; it is not a global link ID.
+            if let Some(token)=fields.rns_link_token {
+                let key=(10,token);
+                let alias=ring.objects.get(&key).copied().or_else(|| {
+                    let alias=self.alias()?; ring.objects.insert(key,alias); Some(alias)
+                });
+                fields.measures[30]=alias;
+            }
             // Assign sequence under the admission lock: concurrent drains cannot expose reordered records.
             ring.records.push_back(Entry {
                 sequence,
@@ -497,6 +525,9 @@ mod enabled {
         }
         fn envelope(&self) -> Value {
             let mut v = self.reply();
+            // v2 adds closed typed request/provider measures and recording-local RNS link aliases.
+            // ACK/control negotiation stays at v1; legacy consumers must reject v2 explicitly.
+            v["schemaVersion"] = json!(2);
             v["firstSequence"] = Value::Null;
             v["lastSequence"] = Value::Null;
             v["producedThrough"] = json!(self.attempts.load(Ordering::Acquire));
@@ -620,7 +651,10 @@ mod enabled {
                 }
                 // A pre-recording object's known local fields may be retained, but its missing
                 // begin/parent are never fabricated. A stopped source is never rebound.
-                let source = owner.source.or_else(|| self.current.load_full());
+                // Request/hello spans capture source ownership at ingress, including recording OFF.
+                // Persistent platform object callbacks retain their existing observational fallback.
+                let source = if matches!(owner.fields.operation,11|12) {owner.source}
+                    else {owner.source.or_else(|| self.current.load_full())};
                 if let Some(s) = source {
                     s.push(fields, owner.alias, owner.parent);
                 }
@@ -1122,6 +1156,91 @@ mod enabled {
             );
         }
         #[test]
+        fn request_catalog_and_recording_local_link_alias_are_closed_and_bounded() {
+            for n in [0,1,2,3,10,17,20,30,40,45,50,55] {
+                let mut f=fields();f.measures[27]=Some(n);assert!(f.valid());
+            }
+            for n in [4,9,18,31,39,46,49,56] {
+                let mut f=fields();f.measures[27]=Some(n);assert!(!f.valid());
+            }
+            for (index,limit) in [(28,8),(29,2)] {
+                let mut f=fields();f.measures[index]=Some(limit);assert!(f.valid());
+                f.measures[index]=Some(limit+1);assert!(!f.valid());
+            }
+            let mut parent=fields();parent.rns_link_token=Some(99);parent.rns_link_supplied=true;
+            let mut unknown=fields();unknown.rns_link_supplied=true;unknown.inherit(&parent);
+            assert_eq!(unknown.rns_link_token,None,"explicit unknown must not borrow a parent link");
+            let a=source();let b=source();
+            for source in [&a,&b] {
+                let mut f=fields();f.rns_link_token=Some(987654321);
+                source.push(f.clone(),None,None);source.push(f,None,None);
+                let r=source.ring.lock().unwrap();let first=r.records[0].json();let second=r.records[1].json();
+                assert_eq!(first["measures"]["rnsLinkAlias"],second["measures"]["rnsLinkAlias"]);
+                assert!(first["measures"]["rnsLinkAlias"].as_u64().unwrap()>0);
+                let text=serde_json::to_string(&first).unwrap();assert!(!text.contains("987654321"));assert!(!text.contains("rnsLinkToken"));
+            }
+            let bounded=source();
+            for n in 1..=(bounded.max_mappings+2) {
+                let mut f=fields();f.rns_link_token=Some(n);bounded.push(f,None,None);
+                let mut ring=bounded.ring.lock().unwrap();
+                if n>bounded.max_mappings {assert!(ring.records.back().unwrap().json()["measures"].get("rnsLinkAlias").is_none());}
+                ring.records.clear();
+            }
+            assert!(bounded.loss.mappings.load(Ordering::Relaxed)>0);
+            assert!(bounded.ring.lock().unwrap().objects.len() as u64<=bounded.max_mappings);
+        }
+
+        #[cfg(feature="test-hooks")]
+        #[test]
+        fn deferred_provider_keeps_ingress_source_across_stop_and_off_to_start() {
+            let current=Arc::new(ArcSwapOption::empty());let lock=Mutex::new(());
+            let subscriber=tracing_subscriber::registry().with(NativeLayer{current:current.clone()});
+            tracing::subscriber::with_default(subscriber,|| {
+                assert_eq!(call(&current,&lock,&start(71,1))["status"],"recording");
+                let old=current.load_full().unwrap();
+                let response=cache_rns::test_capture_provider_diagnostics();
+                call(&current,&lock,&stop(71,1));
+                // Explicitly drain the old stopped source before replacing it (normal contract).
+                let mut args=drain(71,1);args["maxRecords"]=json!(8);call(&current,&lock,&args);
+                assert_eq!(call(&current,&lock,&start(72,1))["status"],"recording");
+                let new=current.load_full().unwrap();let before=new.attempts.load(Ordering::Relaxed);
+                response();assert_eq!(new.attempts.load(Ordering::Relaxed),before);
+                assert!(!old.active.load(Ordering::Acquire));
+                call(&current,&lock,&stop(72,1));call(&current,&lock,&drain(72,1));
+                current.store(None);
+                let off_response=cache_rns::test_capture_provider_diagnostics();
+                assert_eq!(call(&current,&lock,&start(73,1))["status"],"recording");
+                let live=current.load_full().unwrap();let before=live.attempts.load(Ordering::Relaxed);
+                off_response();assert_eq!(live.attempts.load(Ordering::Relaxed),before);
+                let absent=tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(),cache_rns::test_capture_provider_diagnostics);
+                absent();assert_eq!(live.attempts.load(Ordering::Relaxed),before);
+            });
+        }
+
+        #[cfg(feature="test-hooks")]
+        #[test]
+        fn typed_request_fixture_production_emitters_to_real_drain() {
+            let id=std::env::var("CACHE_DIAG_SOURCE_ID").ok().map(|s|s.parse::<u64>().unwrap()).unwrap_or(901);
+            let generation=std::env::var("CACHE_DIAG_GENERATION").ok().map(|s|s.parse::<u64>().unwrap()).unwrap_or(7);
+            let current=Arc::new(ArcSwapOption::empty());let lock=Mutex::new(());
+            let mut args=start(id,generation);args["maxRecords"]=json!(128);args["maxMappings"]=json!(128);args["maxBytes"]=json!(262144);args["maxBatchBytes"]=json!(65536);
+            let ack=call(&current,&lock,&args);assert_eq!(ack["status"],"recording");assert_eq!(ack["schemaVersion"],1);
+            let subscriber=tracing_subscriber::registry().with(NativeLayer{current:current.clone()});
+            tracing::subscriber::with_default(subscriber,cache_rns::test_emit_typed_request_diagnostics);
+            assert_eq!(call(&current,&lock,&stop(id,generation))["status"],"stopped");
+            let mut args=drain(id,generation);args["maxRecords"]=json!(128);args["maxBatchBytes"]=json!(65536);
+            let batch=call(&current,&lock,&args);assert_eq!(batch["more"],false);assert_eq!(batch["schemaVersion"],2);
+            let records=batch["records"].as_array().unwrap();
+            for code in [2,10,11,12,14,15] {assert!(records.iter().any(|r|r["measures"]["requestFailureCode"]==code));}
+            for verdict in 1..=8 {assert!(records.iter().any(|r|r["measures"]["providerVerdictCode"]==verdict));}
+            assert!(records.iter().any(|r|r["reasonCode"]==68 && r["measures"].get("requestFailureCode").is_none()));
+            assert!(records.iter().any(|r|r.get("span").is_some() && r["measures"].get("rnsLinkAlias").is_some()));
+            let text=serde_json::to_string_pretty(&batch).unwrap();
+            for private in ["PRIVATE_TYPED_CANARY","PRIVATE_KEY_CANARY","rnsLinkToken","raw_error","raw_key"] {assert!(!text.contains(private));}
+            if let Ok(path)=std::env::var("CACHE_DIAG_FIXTURE_PATH") {std::fs::write(path,text).unwrap();}
+        }
+
+        #[test]
         fn no_debug_or_private_string_is_formatted_or_retained() {
             struct Private;
             impl std::fmt::Debug for Private {
@@ -1612,10 +1731,10 @@ mod enabled {
                     "same real runtime member observed with fresh recording alias"
                 );
                 assert!(ring.records.iter().any(|e| e.fields.operation == 6));
-                assert!(ring
-                    .records
-                    .iter()
-                    .any(|e| e.fields.operation == 12 && e.fields.outcome == 1));
+                assert!(ring.records.iter().any(|e| e.fields.operation == 12 && e.fields.outcome == 1),
+                    "request success observation absent: contention={},full={},op12={:?}",
+                    b_source.loss.contended.load(Ordering::Acquire),b_source.loss.full.load(Ordering::Acquire),
+                    ring.records.iter().filter(|e|e.fields.operation==12).map(|e|(e.fields.phase,e.fields.outcome,e.fields.reason,e.span,e.parent)).collect::<Vec<_>>());
                 assert!(ring.records.iter().all(|e| e
                     .link
                     .is_none_or(|(id, generation, _)| id == 3 && generation == 4)));

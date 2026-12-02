@@ -597,6 +597,10 @@ enum DiagnosticMeasure {
   navigationProgressErrorCount,
   navigationRerouteFailureCount,
   navigationRerouteHeldCount,
+  nativeRequestFailureCode,
+  nativeProviderVerdictCode,
+  nativeResponseSubmissionCode,
+  nativeRnsLinkAlias,
 }
 
 enum DiagnosticFlag {

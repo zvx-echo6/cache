@@ -193,6 +193,53 @@ final _nativeMeasures = <String, DiagnosticMeasure>{
   'droppedRecords': DiagnosticMeasure.nativeDroppedRecords,
   'suppressedRecords': DiagnosticMeasure.nativeSuppressedRecords,
   'coalescedEvents': DiagnosticMeasure.nativeCoalescedEvents,
+  'requestFailureCode': DiagnosticMeasure.nativeRequestFailureCode,
+  'providerVerdictCode': DiagnosticMeasure.nativeProviderVerdictCode,
+  'responseSubmissionCode': DiagnosticMeasure.nativeResponseSubmissionCode,
+  'rnsLinkAlias': DiagnosticMeasure.nativeRnsLinkAlias,
+};
+// Native diagnostic schema 2 catalogs. Existing reason codes retain their meaning.
+// An alias is recording-local; it is never a peer identity or an address.
+const _nativeClosedRequestMeasures = <String, Set<int>>{
+  'requestFailureCode': {
+    0,
+    1,
+    2,
+    3,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+  },
+  'providerVerdictCode': {0, 1, 2, 3, 4, 5, 6, 7, 8},
+  'responseSubmissionCode': {0, 1, 2},
 };
 final _nativeFlags = <String, DiagnosticFlag>{
   'eligibleNode': DiagnosticFlag.nativeEligibleNode,
@@ -249,6 +296,7 @@ class DiagnosticExternalLink {
 
 class DiagnosticExternalRecord {
   DiagnosticExternalRecord._(
+    this.schemaVersion,
     this.sequence,
     this.monotonicNanos,
     this.operationCode,
@@ -268,6 +316,7 @@ class DiagnosticExternalRecord {
     this.measures,
     this.flags,
   );
+  final int schemaVersion;
   final int sequence,
       monotonicNanos,
       operationCode,
@@ -282,7 +331,13 @@ class DiagnosticExternalRecord {
   final List<DiagnosticExternalLink> links;
   final Map<DiagnosticMeasure, num> measures;
   final Map<DiagnosticFlag, bool> flags;
-  factory DiagnosticExternalRecord.fromNativeJson(Map<String, dynamic> m) {
+  factory DiagnosticExternalRecord.fromNativeJson(
+    Map<String, dynamic> m, {
+    int schemaVersion = 1,
+  }) {
+    if (schemaVersion != 1 && schemaVersion != 2) {
+      throw const FormatException('Unknown native schema');
+    }
     _keys(m, {
       'sequence',
       'monotonicNanos',
@@ -308,7 +363,17 @@ class DiagnosticExternalRecord {
       throw const FormatException('Too many native diagnostic links');
     }
     final measures = _map(m['measures']), flags = _map(m['flags']);
-    _keys(measures, _nativeMeasures.keys.toSet());
+    _keys(
+      measures,
+      _nativeMeasures.keys
+          .where(
+            (key) =>
+                schemaVersion == 2 ||
+                (!_nativeClosedRequestMeasures.containsKey(key) &&
+                    key != 'rnsLinkAlias'),
+          )
+          .toSet(),
+    );
     _keys(flags, _nativeFlags.keys.toSet());
     if (measures.values.any(
       (v) => v is! num || !v.isFinite || v.abs() > _safeNativeMax,
@@ -332,6 +397,21 @@ class DiagnosticExternalRecord {
       if (requestKind < 0 || requestKind > 8) {
         throw const _UnknownNativeCode();
       }
+    }
+    for (final entry in _nativeClosedRequestMeasures.entries) {
+      final code = measures[entry.key];
+      if (code == null) {
+        continue;
+      }
+      if (code is! int) {
+        throw const FormatException('Invalid native request diagnostic code');
+      }
+      if (!entry.value.contains(code)) {
+        throw const _UnknownNativeCode();
+      }
+    }
+    if (measures['rnsLinkAlias'] != null) {
+      _nativeInt(measures['rnsLinkAlias'], positive: true);
     }
     if (flags.values.any((v) => v is! bool)) {
       throw const FormatException('Invalid native flag');
@@ -365,6 +445,7 @@ class DiagnosticExternalRecord {
     int? optional(String key) =>
         m[key] == null ? null : _nativeInt(m[key], positive: true);
     return DiagnosticExternalRecord._(
+      schemaVersion,
       _nativeInt(m['sequence'], positive: true),
       _nativeInt(m['monotonicNanos']),
       op,
@@ -517,7 +598,8 @@ class DiagnosticExternalBatch {
       'more',
       'status',
     });
-    if (m['schemaVersion'] != 1) {
+    final schemaVersion = m['schemaVersion'];
+    if (schemaVersion != 1 && schemaVersion != 2) {
       throw const FormatException('Unknown native schema');
     }
     final status = _enum(DiagnosticExternalStatus.values, m['status']);
@@ -588,7 +670,12 @@ class DiagnosticExternalBatch {
       previous = sequence;
       sequences.add(sequence);
       try {
-        records.add(DiagnosticExternalRecord.fromNativeJson(row));
+        records.add(
+          DiagnosticExternalRecord.fromNativeJson(
+            row,
+            schemaVersion: schemaVersion as int,
+          ),
+        );
       } on _UnknownNativeCode {
         unmapped++;
       }
@@ -683,13 +770,24 @@ class DiagnosticExternalOrigin {
   final int wallAnchorMillis, monotonicAnchorNanos;
   final DiagnosticExternalRecord record;
   Map<String, Object?> toJson() => {
+    if (record.schemaVersion != 1) 'schemaVersion': record.schemaVersion,
     'source': source.toJson(),
     'wallAnchorMillis': wallAnchorMillis,
     'monotonicAnchorNanos': monotonicAnchorNanos,
     'record': record.toJson(),
   };
   factory DiagnosticExternalOrigin.fromJson(Map<String, dynamic> m) {
-    _keys(m, {'source', 'wallAnchorMillis', 'monotonicAnchorNanos', 'record'});
+    _keys(m, {
+      'schemaVersion',
+      'source',
+      'wallAnchorMillis',
+      'monotonicAnchorNanos',
+      'record',
+    });
+    final schemaVersion = m['schemaVersion'] ?? 1;
+    if (schemaVersion != 1 && schemaVersion != 2) {
+      throw const FormatException('Unknown native schema');
+    }
     final s = _map(m['source']);
     _keys(s, {'streamId', 'generation', 'clockDomain'});
     final source = DiagnosticExternalSource._(
@@ -703,7 +801,10 @@ class DiagnosticExternalOrigin {
       source,
       _nativeInt(m['wallAnchorMillis']),
       _nativeInt(m['monotonicAnchorNanos']),
-      DiagnosticExternalRecord.fromNativeJson(_map(m['record'])),
+      DiagnosticExternalRecord.fromNativeJson(
+        _map(m['record']),
+        schemaVersion: schemaVersion as int,
+      ),
     );
   }
 }
