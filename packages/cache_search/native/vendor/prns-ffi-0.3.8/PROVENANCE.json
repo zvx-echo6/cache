@@ -402,6 +402,12 @@
       "description": "Retain refused DATA fragments until CoreBluetooth readiness; fence notification submission and retirement to the exact listener session; no packet queue, dependency, wire or authentication change.",
       "new_cache_authored_file": "src/bluetooth_auto/listener_notify.rs",
       "verification_limit": "Portable production-helper regressions passed; Apple platform wiring requires the iOS build."
+    },
+    "apple_control_followup": {
+      "base_cache_commit": "613f0b83ae736ab49a3a2ad63faa02550a0406c7",
+      "description": "CONTROL uses the same exact-session readiness loop as DATA; retains one borrowed encoded PDU across native backpressure, observes readiness before submission, and is cancelled by the unchanged handshake deadline. No new queue, timer, wire, dependency or authentication change.",
+      "focused_tests": "Inline production-helper tests plus test-only production drive_handshake deadline regression in the vendored interfaces runtime.",
+      "verification_limit": "Portable tests do not establish Objective-C integration compilation or physical delivery."
     }
   }
 }

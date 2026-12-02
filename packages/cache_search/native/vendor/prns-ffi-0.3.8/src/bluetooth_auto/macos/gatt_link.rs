@@ -12,7 +12,7 @@ use prns_core::interfaces::bluetooth_auto::{
 use prns_core::interfaces::bluetooth_auto::{BleLink, BleSink, BleSource};
 
 use super::data_plane::DataPlane;
-use super::super::listener_notify::{self, NotificationSession, Submission};
+use super::super::listener_notify::{self, NotificationSession};
 use super::gatt_write::{GattWriteMode, GattWriteRequest, GattWriteTarget};
 use super::l2cap_lifecycle::{self, DataPlaneEnd, FailurePolicy, WriteHalf};
 use super::peripheral::ListenerCharacteristic;
@@ -333,10 +333,16 @@ impl BleLink for GattLink {
             ControlPlane::Listener {
                 peer_id, delegate, notifications, ..
             } => {
-                let sent =
-                    delegate
-                        .0
-                        .notify(*peer_id, notifications, ListenerCharacteristic::Control, &buf[..len]) == Submission::Accepted;
+                let sent = listener_notify::send_control(notifications, &buf[..len], |bytes| {
+                    delegate.0.notify(
+                        *peer_id,
+                        notifications,
+                        ListenerCharacteristic::Control,
+                        bytes,
+                    )
+                })
+                .await
+                .is_ok();
                 #[cfg(feature="cache-diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=if sent{0u64}else{2u64},reasonCode=if sent{0u64}else{51u64},bytes=len as u64,inbound=false);
                 if sent {

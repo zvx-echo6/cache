@@ -1181,6 +1181,11 @@ async fn arm_fast_lane<L: BleLink>(link: &mut L, lane: &L2capPlan) {
     let _ = link.upgrade(lane).await;
 }
 
+// Exercise the exact Apple submission helper inside the production handshake deadline.
+#[cfg(test)]
+#[path = "../../../../prns-ffi-0.3.8/src/bluetooth_auto/listener_notify.rs"]
+mod cache_listener_notify_control_tests;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1319,6 +1324,95 @@ mod tests {
         address: BleAddress,
         peer_identity: Option<BleIdentity>,
         sent_identity: Option<BleIdentity>,
+    }
+
+    struct BackpressuredControlLink {
+        session: std::sync::Arc<super::cache_listener_notify_control_tests::NotificationSession>,
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BleLink for BackpressuredControlLink {
+        type Error = Closed;
+        type Source = LoopbackSource;
+        type Sink = LoopbackSink;
+
+        fn peer_protocol(&self) -> PeerProtocol {
+            PeerProtocol::Native
+        }
+        fn address(&self) -> BleAddress {
+            BleAddress::new([9; 6])
+        }
+        async fn control_send(&mut self, msg: &Control) -> Result<(), Closed> {
+            let mut encoded = [0; contract::CONTROL_MAX_LEN];
+            let len = msg.encode(&mut encoded).ok_or(Closed)?;
+            super::cache_listener_notify_control_tests::send_control(
+                &self.session,
+                &encoded[..len],
+                |_| {
+                    self.attempts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    super::cache_listener_notify_control_tests::Submission::Backpressure
+                },
+            )
+            .await
+            .map_err(|_| Closed)
+        }
+        async fn control_recv(&mut self) -> Result<Control, Closed> {
+            std::future::pending().await
+        }
+        async fn upgrade(&mut self, _plan: &L2capPlan) -> Result<(), Closed> {
+            Ok(())
+        }
+        fn into_data(self) -> (LoopbackSource, LoopbackSink) {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn apple_control_backpressure_obeys_original_handshake_deadline() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::{future::Future, task::Poll};
+        let session =
+            Arc::new(super::cache_listener_notify_control_tests::NotificationSession::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut link = BackpressuredControlLink {
+            session: session.clone(),
+            attempts: attempts.clone(),
+        };
+        let local = LocalPeer {
+            identity: BleIdentity::new([1; 16]),
+            endpoint: mac(),
+            capabilities: caps(0),
+            discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+        };
+        {
+            let handshake = drive_handshake(&mut link, HandshakeRole::Dialer, local, None);
+            tokio::pin!(handshake);
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(handshake.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            tokio::time::advance(HANDSHAKE_TIMEOUT - Duration::from_millis(1)).await;
+            session.ready();
+            assert!(matches!(
+                std::future::poll_fn(|cx| Poll::Ready(handshake.as_mut().poll(cx))).await,
+                Poll::Pending
+            ));
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(matches!(handshake.await, Err(HandshakeFailure::Timeout)));
+        }
+        session.ready();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            2,
+            "expired control must never replay"
+        );
     }
 
     impl BleLink for ColumbaLink {
