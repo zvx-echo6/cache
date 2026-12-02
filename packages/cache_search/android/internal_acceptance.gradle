@@ -1,0 +1,151 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.FileVisitResult
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+// The same Flutter -Pdart-defines input that compiles bool.fromEnvironment.
+// This is the only mode switch; a separate Gradle/environment override is forbidden.
+ext.cacheInternalAcceptanceMode = { Object encoded ->
+    if (encoded == null || encoded.toString().isEmpty()) return false
+    def values = []
+    try {
+        encoded.toString().split(',', -1).each { token ->
+            if (token.isEmpty()) throw new IllegalArgumentException()
+            def value = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(Base64.decoder.decode(token))).toString()
+            if (value.startsWith('CACHE_INTERNAL_ACCEPTANCE=')) {
+                values.add(value.substring('CACHE_INTERNAL_ACCEPTANCE='.length()))
+            }
+        }
+    } catch (Exception ignored) {
+        throw new GradleException('Malformed Flutter dart-defines; native mode unknown')
+    }
+    if (values.size() > 1 || (values && !(values[0] in ['true', 'false']))) {
+        throw new GradleException('Conflicting or invalid CACHE_INTERNAL_ACCEPTANCE')
+    }
+    return values && values[0] == 'true'
+}
+
+ext.cacheNativeCommand = { List base, boolean mode ->
+    def command = new ArrayList(base)
+    if (mode) command.addAll(['--features', 'internal-acceptance'])
+    command.asImmutable()
+}
+
+ext.cacheNativeFileHash = { File file ->
+    if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        throw new GradleException('Required native build input/output missing')
+    }
+    def digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { input ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+    }
+    digest.digest().encodeHex().toString()
+}
+
+// Content identity, not Git revision or filesystem modification time. All package
+// source files are immutable during Cargo. Cargo.lock gets its own exact receipt
+// after Cargo, since Cargo may normalize dependency ordering. Release validation
+// separately checks the full lock graph and restores signed source bytes.
+ext.cacheNativeSourceIdentity = { File packagesRoot ->
+    def paths = []
+    def root = packagesRoot.toPath()
+    def workspaceLock = new File(packagesRoot, 'cache_search/native/Cargo.lock').toPath()
+    def generated = { Path path ->
+        def parts = root.relativize(path).collect { it.toString() }
+        def generatedBuild = (parts.size() > 1 && parts[1] == 'build') ||
+            (parts.size() > 2 && parts[1] == 'android' && parts[2] == 'build') ||
+            (parts.size() > 3 && parts[1] == 'android' && parts[2] == 'test' && parts[3] == 'build')
+        generatedBuild || parts.any {
+            it in ['.git', '.dart_tool', '.gradle', 'target', '.cxx', '.externalNativeBuild']
+        }
+    }
+    // Prune generated trees before traversing them: a concurrent CMake cleanup
+    // must not race a visit to output children that never were source inputs.
+    Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+        @Override
+        FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attributes) {
+            generated(path) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE
+        }
+        @Override
+        FileVisitResult visitFile(Path path, BasicFileAttributes attributes) {
+            if (!generated(path) && path != workspaceLock && attributes.isRegularFile()) {
+                paths.add(path)
+            }
+            FileVisitResult.CONTINUE
+        }
+        @Override
+        FileVisitResult visitFileFailed(Path path, IOException error) {
+            if (!generated(path)) throw error
+            FileVisitResult.CONTINUE
+        }
+    })
+    if (paths.isEmpty()) throw new GradleException('Native source identity is empty')
+    def digest = MessageDigest.getInstance('SHA-256')
+    paths.sort { a, b -> a.toString() <=> b.toString() }.each { path ->
+        def relative = packagesRoot.toPath().relativize(path).toString().replace('\\', '/')
+        digest.update(relative.getBytes('UTF-8'))
+        digest.update((byte) 0)
+        digest.update(cacheNativeFileHash(path.toFile()).getBytes('US-ASCII'))
+        digest.update((byte) 0)
+    }
+    digest.digest().encodeHex().toString()
+}
+
+ext.cacheNativeReceiptWrite = { File receipt, File packagesRoot, File lockFile,
+                               File jniRoot, List abis, boolean mode, List command,
+                               String admittedSourceHash, Map toolchain ->
+    def sourceHash = cacheNativeSourceIdentity(packagesRoot)
+    if (sourceHash != admittedSourceHash) {
+        throw new GradleException('Native source changed during compilation')
+    }
+    def binaries = [:]
+    abis.each { abi -> binaries[abi] = cacheNativeFileHash(new File(jniRoot, "$abi/libcache_search.so")) }
+    def data = [schemaVersion: 1, internalAcceptance: mode,
+                sourceContentSha256: sourceHash,
+                lockAfterCargoSha256: cacheNativeFileHash(lockFile),
+                cargoCommand: command, toolchain: toolchain, binaries: binaries]
+    receipt.parentFile.mkdirs()
+    def temporary = new File(receipt.parentFile, receipt.name + '.tmp')
+    try {
+        temporary.setText(JsonOutput.toJson(data), 'UTF-8')
+        Files.move(temporary.toPath(), receipt.toPath(),
+                   StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally { Files.deleteIfExists(temporary.toPath()) }
+}
+
+ext.cacheNativeReceiptVerify = { File receipt, File packagesRoot, File lockFile,
+                                File jniRoot, List abis, boolean mode, List command, Map toolchain ->
+    try {
+        def data = new JsonSlurper().parseText(receipt.getText('UTF-8'))
+        if (data.schemaVersion != 1 || data.internalAcceptance != mode ||
+                data.cargoCommand != command || data.toolchain != toolchain ||
+                data.sourceContentSha256 != cacheNativeSourceIdentity(packagesRoot) ||
+                data.lockAfterCargoSha256 != cacheNativeFileHash(lockFile) ||
+                data.binaries.keySet() != abis.toSet()) {
+            throw new GradleException('Native mode/source receipt mismatch')
+        }
+        abis.each { abi ->
+            if (data.binaries[abi] != cacheNativeFileHash(new File(jniRoot, "$abi/libcache_search.so"))) {
+                throw new GradleException('Native binary receipt mismatch')
+            }
+        }
+    } catch (GradleException error) {
+        throw error
+    } catch (Exception ignored) {
+        throw new GradleException('Native build receipt unavailable or invalid')
+    }
+}

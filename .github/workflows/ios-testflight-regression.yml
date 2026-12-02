@@ -36,6 +36,7 @@ env:
   IPHONEOS_DEPLOYMENT_TARGET: '16.3'
   # The Rust toolchain, pinned like tests.yml and native-libs.yml (not the runner image's own).
   RUST_VERSION: 1.99.1
+  CACHE_INTERNAL_ACCEPTANCE: 'false'
 
 jobs:
   plan:
@@ -148,7 +149,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/cache_search/ios/native
-          key: core-routing-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/cache_search/native/**/*.rs', 'packages/cache_search/native/**/Cargo.toml', 'packages/cache_search/native/Cargo.lock', 'packages/cache_search/native/zimx/**', 'packages/cache_search/ios/build-core.sh', 'packages/valhalla/**', '.github/workflows/ios-testflight.yml') }}
+          key: core-routing-mode-v2-normal-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/cache_search/native/**/*.rs', 'packages/cache_search/native/**/Cargo.toml', 'packages/cache_search/native/Cargo.lock', 'packages/cache_search/native/zimx/**', 'packages/cache_search/ios/build-core.sh', 'packages/cache_search/ios/core_build_receipt.py', 'packages/cache_search/ios/cache_search.podspec', 'packages/valhalla/**', '.github/workflows/ios-testflight.yml', '.github/workflows/ios-testflight-regression.yml', '.github/workflows/ios-usb-diagnostic.yml') }}
       - name: Cargo registry cache
         id: cache-1
         if: steps.out.outputs.cache-hit != 'true'
@@ -191,8 +192,12 @@ jobs:
           test -f "$slice/merged.a"
           export LIBZIM_DIR="$slice"
           cd packages/cache_search/native
+          rm -f ../ios/native/core-build-receipt.json
           cargo rustc --release --lib --crate-type staticlib --target aarch64-apple-ios -p cache_search
           cp target/aarch64-apple-ios/release/libcache_search.a ../ios/native/libcache_search.a
+          python3 ../ios/core_build_receipt.py write --mode normal
+      - name: Verify normal core receipt (cache hit or fresh build)
+        run: python3 packages/cache_search/ios/core_build_receipt.py verify --mode normal
       - name: Verify crash-safe core marker
         run: |
           test -s packages/cache_search/ios/native/libcache_search.a
@@ -268,7 +273,8 @@ jobs:
           flutter pub get
           flutter test --no-pub
           cmp ../packages/cache_search/ios/tests/offline-reader-rules.json "$RUNNER_TEMP/reader-rules.json"
-          flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.build_number }}
+          flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.build_number }} --dart-define=CACHE_INTERNAL_ACCEPTANCE=false
+          python3 ../packages/cache_search/ios/core_build_receipt.py verify --mode normal --xcconfig ios/Flutter/Generated.xcconfig
           cd ios && pod install
       - name: Signing certificate and profile
         env:

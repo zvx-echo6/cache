@@ -23,6 +23,10 @@ name: iOS TestFlight
 on:
   workflow_dispatch:
     inputs:
+      internal_acceptance:
+        description: Enable bounded internal acceptance controls (Family only; normal builds remain off)
+        type: boolean
+        default: false
       upload:
         description: Upload the .ipa to TestFlight
         type: boolean
@@ -61,6 +65,7 @@ env:
   IPHONEOS_DEPLOYMENT_TARGET: '16.3'
   # The Rust toolchain, pinned like tests.yml and native-libs.yml (not the runner image's own).
   RUST_VERSION: 1.99.1
+  CACHE_INTERNAL_ACCEPTANCE: ${{ inputs.internal_acceptance && 'true' || 'false' }}
 
 jobs:
   plan:
@@ -86,6 +91,14 @@ jobs:
         run: |
           if [[ "$SOURCE_REF" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
             echo "::error::Use a full 40-character commit SHA or a branch/tag name; shortened commit IDs cannot be checked out by this workflow."
+            exit 1
+          fi
+      - name: Validate internal acceptance scope
+        env:
+          GROUP: ${{ inputs.group }}
+        run: |
+          if [[ "$CACHE_INTERNAL_ACCEPTANCE" == true && "$GROUP" != Family ]]; then
+            echo "::error::Internal acceptance controls are restricted to Family builds."
             exit 1
           fi
       - name: Check signing and upload configuration
@@ -224,7 +237,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/cache_search/ios/native
-          key: core-routing-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/cache_search/native/**/*.rs', 'packages/cache_search/native/**/Cargo.toml', 'packages/cache_search/native/Cargo.lock', 'packages/cache_search/native/zimx/**', 'packages/cache_search/ios/build-core.sh', 'packages/valhalla/**', '.github/workflows/ios-testflight.yml') }}
+          key: core-routing-mode-v2-${{ env.CACHE_INTERNAL_ACCEPTANCE }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/cache_search/native/**/*.rs', 'packages/cache_search/native/**/Cargo.toml', 'packages/cache_search/native/Cargo.lock', 'packages/cache_search/native/zimx/**', 'packages/cache_search/ios/build-core.sh', 'packages/cache_search/ios/core_build_receipt.py', 'packages/cache_search/ios/cache_search.podspec', 'packages/valhalla/**', '.github/workflows/ios-testflight.yml', '.github/workflows/ios-testflight-regression.yml', '.github/workflows/ios-usb-diagnostic.yml') }}
       - name: Cargo registry cache
         id: cache-1
         if: steps.out.outputs.cache-hit != 'true'
@@ -270,6 +283,8 @@ jobs:
           rustc --version
           xcodebuild -version
           packages/cache_search/ios/build-core.sh "$RUNNER_TEMP/libzim"
+      - name: Verify native core receipt (cache hit or fresh build)
+        run: python3 packages/cache_search/ios/core_build_receipt.py verify
       - name: Save resumable Valhalla dependencies
         if: (always() && steps.out.outputs.cache-hit != 'true' && steps.routing-cache.outputs.cache-primary-key != '' && steps.routing-cache.outputs.cache-hit != 'true') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rel-1.1')
         uses: actions/cache/save@v4
@@ -373,7 +388,8 @@ jobs:
           flutter pub get
           flutter test --no-pub test/core_config_test.dart test/nav_speaker_test.dart test/browse/zim_download_test.dart test/browse/storage_test.dart test/browse/reader_resources_test.dart test/video_player_screen_test.dart
           cmp ../packages/cache_search/ios/tests/offline-reader-rules.json "$RUNNER_TEMP/reader-rules.json"
-          flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.ios_build_number }}
+          flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.ios_build_number }} --dart-define=CACHE_INTERNAL_ACCEPTANCE="$CACHE_INTERNAL_ACCEPTANCE"
+          python3 ../packages/cache_search/ios/core_build_receipt.py verify --xcconfig ios/Flutter/Generated.xcconfig --mode "$(python3 ../packages/cache_search/ios/core_build_receipt.py mode)"
           cd ios && pod install
       - name: Signing certificate and profile
         env:
@@ -405,6 +421,7 @@ jobs:
         working-directory: app/ios
         run: |
           set -o pipefail
+          python3 ../../packages/cache_search/ios/core_build_receipt.py verify --xcconfig Flutter/Generated.xcconfig --mode "$(python3 ../../packages/cache_search/ios/core_build_receipt.py mode)"
           # The car screen: CACHE_CARPLAY (YES in the project) writes Info.plist's CacheCarPlay and picks the entitlements file.
           xcodebuild archive \
             -workspace Runner.xcworkspace -scheme Runner -configuration Release \

@@ -1,3 +1,5 @@
+import java.nio.file.Files
+
 // Builds the Rust search core (../native) with cargo-ndk and packages the .so files into the app.
 
 group = "co.cache.cache_search"
@@ -27,6 +29,13 @@ apply plugin: "com.android.library"
 // -PcacheSearchAbis=arm64-v8a,x86_64 (an ABI without the core still runs, Search just says it is not available).
 def coreAbis = (project.findProperty("cacheSearchAbis") ?: "arm64-v8a").toString().split(",").collect { it.trim() }
 def nativeDir = file("../native")
+apply from: file("internal_acceptance.gradle")
+def internalAcceptance = cacheInternalAcceptanceMode(project.findProperty("dart-defines"))
+def packagesRoot = projectDir.parentFile.parentFile
+def coreReceipt = layout.buildDirectory.file("cargo-ndk/native-build-receipt.json").get().asFile
+def coreCommand = []
+def admittedSourceHash = null
+def admittedToolchain = null
 def jniOut = layout.buildDirectory.dir("cargo-ndk/jniLibs").get().asFile
 // libzim and its companions are copied to a folder of their own (a Gradle Copy task would clear files in a folder it shares with cargo-ndk).
 def jniExtra = layout.buildDirectory.dir("core-extra/jniLibs").get().asFile
@@ -99,6 +108,17 @@ tasks.register("fetchLibzim", Exec) {
 def cargoHome = System.getenv("CARGO_HOME") ?: (System.getProperty("user.home") + File.separator + ".cargo")
 def cargoBin = new File(cargoHome, "bin")
 
+def nativeToolchainIdentity = {
+    def sep = File.pathSeparator
+    def version = providers.exec {
+        commandLine new File(cargoBin, System.getProperty("os.name").toLowerCase().contains("windows") ? "rustc.exe" : "rustc").absolutePath, "-vV"
+        environment("PATH", cargoBin.absolutePath + sep + System.getenv("PATH"))
+    }
+    version.result.get().assertNormalExitValue()
+    [rustc: version.standardOutput.asText.get().trim(),
+     ndkSourceSha256: cacheNativeFileHash(new File(android.ndkDirectory, "source.properties"))]
+}
+
 tasks.register("cargoNdkBuild", Exec) {
     group = "build"
     description = "Builds libcache_search.so with cargo-ndk"
@@ -109,8 +129,15 @@ tasks.register("cargoNdkBuild", Exec) {
     coreAbis.each { cmd += ["-t", it] }
     cmd += ["build", "--release", "-p", "cache_search"]
     if (!useXapian) cmd += ["--no-default-features"]
-    commandLine cmd
+    coreCommand = cacheNativeCommand(cmd, internalAcceptance)
+    commandLine coreCommand
     doFirst {
+        if (commandLine != coreCommand) {
+            throw new GradleException("Native command changed after mode selection")
+        }
+        Files.deleteIfExists(coreReceipt.toPath())
+        admittedSourceHash = cacheNativeSourceIdentity(packagesRoot)
+        admittedToolchain = nativeToolchainIdentity()
         def sep = File.pathSeparator
         environment("PATH", cargoBin.absolutePath + sep + System.getenv("PATH"))
         def ndk = android.ndkDirectory
@@ -119,6 +146,14 @@ tasks.register("cargoNdkBuild", Exec) {
             if (coreAbis != ["arm64-v8a"]) throw new GradleException("The xapian core is built for arm64-v8a only (the libzim prebuilt is arm64); use -PcacheSearchXapian=false for other ABIs")
             environment("LIBZIM_DIR", libzimDir.absolutePath)
         }
+    }
+}
+
+tasks.named("cargoNdkBuild") {
+    doLast {
+        cacheNativeReceiptWrite(coreReceipt, packagesRoot, new File(nativeDir, "Cargo.lock"),
+                                jniOut, coreAbis, internalAcceptance, coreCommand,
+                                admittedSourceHash, admittedToolchain)
     }
 }
 
@@ -142,6 +177,23 @@ tasks.register("copyCoreLibs", Copy) {
 // -PcacheSearchSkipCore=true builds the app without the core (an emulator run on recorded answers, or a UI-only change): the core then
 // says it is not available.
 def skipCore = (project.findProperty("cacheSearchSkipCore") ?: "false").toString() == "true"
+if (internalAcceptance && skipCore) {
+    throw new GradleException("Internal acceptance requires a source-built native core")
+}
+tasks.register("verifyCoreBuildReceipt") {
+    if (!skipCore) dependsOn "copyCoreLibs"
+    doLast {
+        // A genuine UI-only build with no native output remains supported.
+        def hasCore = coreAbis.any { new File(jniOut, "$it/libcache_search.so").exists() }
+        if (skipCore && hasCore) {
+            throw new GradleException("UI-only skipCore cannot package prebuilt native output")
+        }
+        if (!skipCore) {
+            cacheNativeReceiptVerify(coreReceipt, packagesRoot, new File(nativeDir, "Cargo.lock"),
+                                     jniOut, coreAbis, internalAcceptance, coreCommand, nativeToolchainIdentity())
+        }
+    }
+}
 tasks.configureEach { t ->
-    if (t.name == "preBuild" && !skipCore) t.dependsOn("copyCoreLibs")
+    if (t.name == "preBuild") t.dependsOn("verifyCoreBuildReceipt")
 }

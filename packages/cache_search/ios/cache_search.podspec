@@ -4,6 +4,13 @@
 # the app and the C ABI is found with DynamicLibrary.process() (lib/src/native.dart). ICU data is inside libCoreKiwix.a, so no
 # ICU_DATA is needed on iPhone.
 #
+ios_dir = File.realpath(__dir__)
+receipt_guard = File.join(ios_dir, 'core_build_receipt.py')
+generated_config = File.expand_path('../../../app/ios/Flutter/Generated.xcconfig', ios_dir)
+unless system('python3', receipt_guard, 'verify', '--xcconfig', generated_config)
+  raise Pod::Informative, 'The prebuilt Cache core does not match the generated Dart mode/source. Rebuild it explicitly with ios/build-core.sh; no automatic download/build was attempted.'
+end
+
 Pod::Spec.new do |s|
   s.name             = 'cache_search'
   s.version          = '0.0.1'

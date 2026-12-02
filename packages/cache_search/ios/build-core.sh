@@ -8,6 +8,9 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/native
 mkdir -p "$out"
+# Never leave a valid-looking receipt beside an archive after a failed build.
+mode=$(python3 "$here/core_build_receipt.py" mode)
+rm -f "$out/core-build-receipt.json"
 # Capture separately so a failed download exits here rather than being hidden
 # by the successful sed at the end of a pipeline.
 fetched=$("$here/../native/zimx/fetch-libzim-ios.sh" "$1")
@@ -20,6 +23,11 @@ export LIBZIM_DIR=$slice
 export IPHONEOS_DEPLOYMENT_TARGET=16.3
 cd "$here/../native"
 # --crate-type staticlib: only the static library (the crate also declares a cdylib, which cannot be linked for iOS without libzim).
-cargo rustc --release --lib --crate-type staticlib --target aarch64-apple-ios -p cache_search
+set --
+if [ "$mode" = internal-acceptance ]; then
+  set -- --features internal-acceptance
+fi
+cargo rustc --release --lib --crate-type staticlib --target aarch64-apple-ios -p cache_search "$@"
 cp target/aarch64-apple-ios/release/libcache_search.a "$out/libcache_search.a"
+python3 "$here/core_build_receipt.py" write --mode "$mode"
 ls -l "$out"

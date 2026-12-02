@@ -1,0 +1,100 @@
+// Run with the pinned cached Gradle distribution; no Android/Cargo compilation.
+apply from: file('../internal_acceptance.gradle')
+
+tasks.register('verifyInternalAcceptance') {
+    doLast {
+        int checks = 0
+        def check = { boolean value -> assert value; checks++ }
+        def rejects = { Closure action ->
+            boolean rejected = false
+            try { action() } catch (GradleException expected) { rejected = true }
+            check(rejected)
+        }
+        def encoded = { String value -> value.getBytes('UTF-8').encodeBase64().toString() }
+        check(!cacheInternalAcceptanceMode(null))
+        check(!cacheInternalAcceptanceMode(''))
+        check(!cacheInternalAcceptanceMode(encoded('OTHER=value')))
+        check(!cacheInternalAcceptanceMode(encoded('CACHE_INTERNAL_ACCEPTANCE=false')))
+        check(cacheInternalAcceptanceMode(encoded('CACHE_INTERNAL_ACCEPTANCE=true')))
+        check(cacheInternalAcceptanceMode(encoded('OTHER=x') + ',' + encoded('CACHE_INTERNAL_ACCEPTANCE=true')))
+        rejects { cacheInternalAcceptanceMode(encoded('CACHE_INTERNAL_ACCEPTANCE=True')) }
+        rejects { cacheInternalAcceptanceMode(encoded('CACHE_INTERNAL_ACCEPTANCE=1')) }
+        rejects { cacheInternalAcceptanceMode(encoded('CACHE_INTERNAL_ACCEPTANCE=true') + ',' + encoded('CACHE_INTERNAL_ACCEPTANCE=false')) }
+        rejects { cacheInternalAcceptanceMode('%%%') }
+        rejects { cacheInternalAcceptanceMode('/w==') } // Invalid UTF-8 is not an OFF fallback.
+        rejects { cacheInternalAcceptanceMode(encoded('OTHER=x') + ',') }
+        def base = ['cargo', 'ndk', '--platform', '28', '-t', 'arm64-v8a', 'build', '--release', '-p', 'cache_search']
+        def off = cacheNativeCommand(base, false)
+        def on = cacheNativeCommand(base, true)
+        check(off == base)
+        check(on == base + ['--features', 'internal-acceptance'])
+        check(cacheNativeCommand(base + ['--no-default-features'], true) == base + ['--no-default-features', '--features', 'internal-acceptance'])
+        def dir = new File(layout.buildDirectory.get().asFile, 'receipt-fixture')
+        delete(dir)
+        dir.mkdirs()
+        try {
+            def source = new File(dir, 'packages')
+            def rust = new File(source, 'cache_search/native/src/lib.rs')
+            rust.parentFile.mkdirs(); rust.text = 'pub fn fixture() {}'
+            def lock = new File(source, 'cache_search/native/Cargo.lock')
+            lock.text = 'version = 4\n'
+            def binaries = new File(dir, 'jni')
+            def binary = new File(binaries, 'arm64-v8a/libcache_search.so')
+            binary.parentFile.mkdirs(); binary.bytes = [127,69,76,70,1,2,3] as byte[]
+            def receipt = new File(dir, 'receipt.json')
+            def toolchain = [rustc: 'fixture rustc', ndkSourceSha256: 'fixture NDK']
+            def hash = cacheNativeSourceIdentity(source)
+            cacheNativeReceiptWrite(receipt, source, lock, binaries, ['arm64-v8a'], false, off, hash, toolchain)
+            cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain); checks++
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], true, on, toolchain) }
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, [rustc: 'different compiler']) }
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off + ['changed-command'], toolchain) }
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['x86_64'], false, off, toolchain) }
+            binary.append('mutated')
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain) }
+            binary.bytes = [127,69,76,70,1,2,3] as byte[]
+            rust.append('\npub fn changed() {}')
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain) }
+            rejects { cacheNativeReceiptWrite(receipt, source, lock, binaries, ['arm64-v8a'], true, on, hash, toolchain) }
+            hash = cacheNativeSourceIdentity(source)
+            cacheNativeReceiptWrite(receipt, source, lock, binaries, ['arm64-v8a'], true, on, hash, toolchain)
+            cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], true, on, toolchain); checks++
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain) }
+            lock.append('# after receipt change\n')
+            check(cacheNativeSourceIdentity(source) == hash) // Lock is separately exact-hashed.
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], true, on, toolchain) }
+            cacheNativeReceiptWrite(receipt, source, lock, binaries, ['arm64-v8a'], false, off, hash, toolchain)
+            cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain); checks++
+            def generated = new File(source, 'cache_search/native/target/generated.rs')
+            generated.parentFile.mkdirs(); generated.text = 'generated'
+            check(cacheNativeSourceIdentity(source) == hash)
+            def nestedLock = new File(source, 'another_crate/Cargo.lock')
+            nestedLock.parentFile.mkdirs(); nestedLock.text = 'version = 4\n'
+            check(cacheNativeSourceIdentity(source) != hash)
+            nestedLock.delete()
+            def buildSource = new File(source, 'cache_search/native/src/build/real.rs')
+            buildSource.parentFile.mkdirs(); buildSource.text = 'pub fn real_source() {}'
+            check(cacheNativeSourceIdentity(source) != hash)
+            buildSource.delete()
+            for (final output in ['.cxx', '.externalNativeBuild']) {
+                def cmakeOutput = new File(source, "cache_llama/android/$output/debug/arm64/cache.bin")
+                cmakeOutput.parentFile.mkdirs(); cmakeOutput.text = 'generated CMake output'
+                assert cacheNativeSourceIdentity(source) == hash : "Generated AGP $output must not change native source identity"
+                checks++
+                cmakeOutput.append(' concurrent mutation')
+                check(cacheNativeSourceIdentity(source) == hash)
+                cmakeOutput.delete()
+            }
+            def llamaSource = new File(source, 'cache_llama/src/cache_llama.cpp')
+            llamaSource.parentFile.mkdirs(); llamaSource.text = 'void real_llama_source() {}'
+            check(cacheNativeSourceIdentity(source) != hash)
+            llamaSource.delete()
+            receipt.text = '{broken'
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain) }
+            receipt.delete()
+            rejects { cacheNativeReceiptVerify(receipt, source, lock, binaries, ['arm64-v8a'], false, off, toolchain) }
+            check(!new File(dir, 'receipt.json.tmp').exists())
+        } finally { delete(dir) }
+        println("INTERNAL_ACCEPTANCE_FIXTURE_PASS checks=$checks; no native/runtime claim")
+    }
+}
