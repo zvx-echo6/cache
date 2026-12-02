@@ -9,6 +9,7 @@ thread_local! {
 }
 
 pub(super) fn inject(net: Arc<dyn Transport>) -> Arc<dyn Transport> {
+    if let Some(test)=super::route_health_tests::inject(net.clone()){return test;}
     if ASYNC_BLUETOOTH.get() {
         Arc::new(AsyncBluetooth { net, session: Mutex::new(None), next: AtomicU64::new(1) })
     } else {

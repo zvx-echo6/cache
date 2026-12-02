@@ -1291,6 +1291,7 @@ fn deferred_link_proof_sign_and_verify_resume_the_handshake() {
             CommandId(7),
             Settlement::EstablishLink(Ok(LinkEstablished {
                 link_id: dispatch.link_id,
+                attached_interface: arrival(),
                 rtt_millis: 250,
             })),
         )],
@@ -1406,6 +1407,7 @@ fn the_full_handshake_activates_both_ends() {
             CommandId(7),
             Settlement::EstablishLink(Ok(LinkEstablished {
                 link_id,
+                attached_interface: arrival(),
                 rtt_millis: 250,
             })),
         )],
@@ -1436,6 +1438,7 @@ fn the_full_handshake_activates_both_ends() {
             CommandId(u64::MAX),
             Settlement::EstablishLink(Ok(LinkEstablished {
                 link_id,
+                attached_interface: arrival(),
                 rtt_millis: 500,
             })),
         )],
@@ -1696,6 +1699,7 @@ fn assert_numeric_lrrtt_activates(case: &AuthenticatedNumericLrrttCase) {
             CommandId(u64::MAX),
             Settlement::EstablishLink(Ok(LinkEstablished {
                 link_id: dispatch.link_id,
+                attached_interface: arrival(),
                 rtt_millis: case.expected_rtt_millis,
             })),
         )],

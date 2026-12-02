@@ -1,4 +1,5 @@
 pub mod android;
+pub mod connector;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;

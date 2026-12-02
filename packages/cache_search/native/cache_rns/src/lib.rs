@@ -39,6 +39,8 @@ use tracing::Instrument as _;
 pub use personal_rns::prelude::DestinationHash;
 
 pub mod blobs;
+#[cfg(feature="internal-acceptance")]
+pub mod internal_fault;
 #[cfg(feature="diagnostics")]
 mod request_diagnostics;
 #[cfg(feature = "bluetooth")]
@@ -322,6 +324,8 @@ pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// The caller's side: answers requests and takes notifications.
 pub trait Handler: Send + Sync + 'static {
+    fn connector_changed(&self,_observed:std::time::Instant) {}
+    fn authenticated_contact(&self,_peer:PublicKey,_via:Option<Via>,_observed:std::time::Instant) {}
     fn request(&self, asker: Asker, path: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>>;
     /// [`Handler::request`] with the class this end judges the asker's link to be ([`speed`]): what a request on a path may be
     /// answered with depends on it. The node calls this one; the default ignores the class.
@@ -404,6 +408,8 @@ struct State {
     verified: HashMap<LinkId, ([u8; 32], IdentityHash)>,
     /// Our open link to each device.
     link_to: HashMap<[u8; 32], LinkId>,
+    /// Attachment provenance captured for the exact established link; never refreshed from an announce.
+    link_via: HashMap<LinkId,Via>,
     /// When each linked device's announce was last heard.
     last_announce: HashMap<[u8; 32], std::time::Instant>,
     path_flights: HashMap<[u8; 16], tokio::sync::watch::Receiver<Option<bool>>>,
@@ -446,6 +452,7 @@ impl State {
         }
     }
     fn forget_closed_link(&mut self, link: LinkId) {
+        self.link_via.remove(&link);
         #[cfg(feature="diagnostics")]
         self.diagnostic_links.remove(&link);
         self.identity_on_link.remove(&link);
@@ -469,9 +476,31 @@ enum ProviderVerdict {
 }
 
 /// The exact link used by a successful request, kept inside Rust for result-owned cleanup.
+/// Only completed transport attempts carry this marker; outer deadlines and local admission never do.
 #[derive(Debug)]
-struct RequestReply {
-    body: Vec<u8>,
+struct ContactFailure(String);
+impl std::fmt::Display for ContactFailure {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}}
+impl std::error::Error for ContactFailure {}
+#[derive(Debug)]
+struct ContactDeadline(String);
+impl std::fmt::Display for ContactDeadline {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}}
+impl std::error::Error for ContactDeadline {}
+pub fn is_contact_failure(e:&anyhow::Error)->bool{e.chain().any(|e|e.is::<ContactFailure>())}
+#[derive(Debug)]
+struct StaleContact(String);
+impl std::fmt::Display for StaleContact {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}}
+impl std::error::Error for StaleContact {}
+fn retryable_contact(e:&anyhow::Error)->bool {is_contact_failure(e)||e.chain().any(|e|e.is::<StaleContact>()||e.is::<ContactDeadline>())}
+async fn contact_with_one_refresh<F,Fut>(mut attempt:F)->Result<Option<Via>>
+where F:FnMut()->Fut,Fut:Future<Output=Result<Option<Via>>> {
+    match attempt().await {Err(e) if retryable_contact(&e)=>attempt().await,answer=>answer}
+}
+
+
+#[derive(Debug)]
+pub struct RequestReceipt {
+    pub body: Vec<u8>,
+    pub via: Option<Via>,
     link: LinkId,
 }
 
@@ -503,8 +532,10 @@ enum Ev {
     Established {
         link: LinkId,
         rtt_ms: u64,
+        attached_interface: InterfaceId,
     },
     Request {
+        observed:std::time::Instant,
         token: RespondToken,
         destination: DestinationHash,
         requester: Option<IdentityHash>,
@@ -512,6 +543,7 @@ enum Ev {
         data: Vec<u8>,
     },
     Notify {
+        observed:std::time::Instant,
         link: LinkId,
         data: Vec<u8>,
     },
@@ -549,6 +581,7 @@ pub struct RnsNode {
     #[cfg(feature="diagnostics")]
     diagnostic_generation: u64,
     handle: PrnsNodeHandle,
+    connector_active:Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     automatic_close_submissions: std::sync::atomic::AtomicUsize,
     me: DestinationHash,
@@ -767,6 +800,7 @@ impl RnsNode {
                                 PrnsEvent::Diagnostic(Diagnostic::LinkEstablished(e)) => Ev::Established {
                                     link: e.link_id,
                                     rtt_ms: e.rtt_millis,
+                                    attached_interface: e.attached_interface,
                                 },
                                 PrnsEvent::Message(Message::Request {
                                     destination: request_destination,
@@ -778,6 +812,7 @@ impl RnsNode {
                                     data,
                                     ..
                                 }) => Ev::Request {
+                                    observed:std::time::Instant::now(),
                                     destination: request_destination,
                                     token: RespondToken {
                                         link_id,
@@ -793,6 +828,7 @@ impl RnsNode {
                                     message_type,
                                     data,
                                 }) if message_type == NOTIFY_TYPE => Ev::Notify {
+                                    observed:std::time::Instant::now(),
                                     link: link_id,
                                     data: data.to_vec(),
                                 },
@@ -1016,8 +1052,10 @@ impl RnsNode {
                         }
                         Ev::PairAnnounce { destination, via, hops } => nearby.on_announce(destination, via, hops),
                         Ev::Pair { link, data } => nearby.on_message(link, &data),
-                        Ev::Established { link, rtt_ms } => {
+                        Ev::Established { link, rtt_ms, attached_interface } => {
                             let mut s = state.lock().unwrap();
+                            let via=via_interface(&s,attached_interface);
+                            s.link_via.entry(link).or_insert(via);
                             s.link_info
                                 .entry(link)
                                 .and_modify(|i| i.1 = Some(rtt_ms))
@@ -1048,6 +1086,7 @@ impl RnsNode {
                             }
                         }
                         Ev::Request {
+                            observed,
                             token,
                             destination,
                             requester,
@@ -1108,6 +1147,10 @@ impl RnsNode {
                                 });
                                 #[cfg(feature="diagnostics")]
                                 if observe_provider { request_diagnostics::provider(11,_verdict,diagnostic_link_token); }
+                                if matches!(_verdict,ProviderVerdict::CurrentPeerAccepted) {
+                                    let proof={let st=state.lock().unwrap();st.verified.get(&token.link_id).and_then(|(device,_)|PublicKey::from_bytes(device).ok()).map(|peer|(peer,st.link_via.get(&token.link_id).cloned()))};
+                                    if let Some((peer,via))=proof {handler.authenticated_contact(peer,via,observed);}
+                                }
                                 if let Some(reply) = reply {
                                     let _submitted = handle.respond_bytes(token, reply).is_some();
                                     #[cfg(feature="diagnostics")]
@@ -1143,6 +1186,10 @@ impl RnsNode {
                                 // Otherwise no hello from a linked device, and not an open path: no answer at all, as the
                                 // iroh gate refuses the connection.
                                 continue;
+                            }
+                            if let Asker::Linked(peer)=asker {
+                                let via=state.lock().unwrap().link_via.get(&token.link_id).cloned();
+                                handler.authenticated_contact(peer,via,observed);
                             }
                             if name == blobs::BLOB_PATH && store.is_some() {
                                 // Built in: only for linked devices (the path is never open). With no store given the path
@@ -1227,13 +1274,15 @@ impl RnsNode {
                             let response=response.instrument(provider_span.clone());
                             tokio::spawn(response);
                         }
-                        Ev::Notify { link, data } => {
+                        Ev::Notify { link, data, observed } => {
                             let from = {
                                 let s = state.lock().unwrap();
                                 let id = s.identity_on_link.get(&link).copied();
                                 verified_device(&s, &link, id)
                             };
                             if let Some(from) = from {
+                                let via=state.lock().unwrap().link_via.get(&link).cloned();
+                                handler.authenticated_contact(from,via,observed);
                                 handler.notify(from, data);
                             }
                         }
@@ -1333,6 +1382,7 @@ impl RnsNode {
             link_gates: Mutex::new(HashMap::new()),
             iface_gen: std::sync::atomic::AtomicU64::new(0),
             tasks,
+            connector_active:Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stop: Mutex::new(Some(stop_tx)),
         })
     }
@@ -1527,15 +1577,22 @@ impl RnsNode {
         if !self.reachable(peer) {
             find_path(&self.handle, &self.state, *peer.as_bytes(), destination).await;
         }
-        let link = self
+        let established = self
             .handle
-            .establish_link(destination)
+            .establish_link_with_rtt(destination)
             .await
             .map_err(|e| {
                 #[cfg(feature="diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=65u64);
-                anyhow!("not reachable: {e:?}")
+                let text=format!("not reachable: {e:?}");
+                if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::EstablishLinkFailure::Timeout)) {anyhow::Error::new(ContactDeadline(text))} else {anyhow!(text)}
             })?;
+        let link=established.link_id;
+        {
+            let mut state=self.state.lock().unwrap();
+            let via=via_interface(&state,established.attached_interface);
+            state.link_via.insert(link,via);
+        }
         self.handle
             .identify(link, self.my_identity)
             .await
@@ -1615,7 +1672,11 @@ impl RnsNode {
             Ok(Err(e)) => {
                 #[cfg(feature="diagnostics")]
                 if observe_request { request_diagnostics::failure(11,&e,diagnostic_link_token); }
-                bail!("no answer to the hello: {e:?}")
+                let text=format!("no answer to the hello: {e:?}");
+                if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::LinkClosed)) {Err(anyhow::Error::new(ContactFailure(text)))}
+                else if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {Err(anyhow::Error::new(ContactDeadline(text)))}
+                else if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::Rejected(personal_rns::engine::SendRequestRejection::NoSuchLink|personal_rns::engine::SendRequestRejection::LinkNotActive))) {Err(anyhow::Error::new(StaleContact(text)))}
+                else {Err(anyhow!(text))}
             },
             Err(_) => {
                 #[cfg(feature="diagnostics")]
@@ -1649,6 +1710,22 @@ impl RnsNode {
         }
         self.speeds.note_probe(peer, sent.elapsed().as_millis() as u64);
         Ok(link)
+    }
+
+    /// Authenticated fixed-size hello, returning the attachment captured on the used link.
+    pub async fn contact_receipt(&self,peer:&PublicKey,timeout:Duration)->Result<Option<Via>> {
+        contact_with_one_refresh(||self.contact_once(peer,timeout)).await
+    }
+    async fn contact_once(&self,peer:&PublicKey,timeout:Duration)->Result<Option<Via>> {
+        let link=self.link_to(peer,timeout).await?;
+        let via=self.state.lock().unwrap().link_via.get(&link).cloned();
+        if let Err(error)=self.hello(link,timeout).await {
+            // Retire only this cached ownership. Existing file windows keep their actual LinkId;
+            // a failed health probe must never close their transport underneath them.
+            if retryable_contact(&error){self.forget_link(peer,link);}
+            return Err(error);
+        }
+        Ok(via)
     }
 
     /// Measures the link to `peer` now with a small request (making the link first if there is none), whatever the time since the
@@ -1749,6 +1826,10 @@ impl RnsNode {
         self.request_diagnosed(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown).await.map(|reply| reply.body)
     }
 
+    pub async fn request_with_receipt(&self,peer:&PublicKey,path:&str,body:&[u8],timeout:Duration)->Result<RequestReceipt> {
+        self.request_diagnosed(peer,path,body,timeout,&mut blobs::RequestPhase::Unknown).await
+    }
+
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
     pub(crate) async fn request_diagnosed(
         &self,
@@ -1757,7 +1838,7 @@ impl RnsNode {
         body: &[u8],
         timeout: Duration,
         phase: &mut blobs::RequestPhase,
-    ) -> Result<RequestReply> {
+    ) -> Result<RequestReceipt> {
         #[cfg(feature="diagnostics")]
         let observe_request=!tracing::Span::current().is_disabled();
         *phase = blobs::RequestPhase::Unknown;
@@ -1769,6 +1850,7 @@ impl RnsNode {
         let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
         #[cfg(feature="diagnostics")]
         if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+        let receipt_via=self.state.lock().unwrap().link_via.get(&link).cloned();
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
@@ -1798,7 +1880,7 @@ impl RnsNode {
                 }
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=body.len() as u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                Ok(RequestReply { body, link })
+                Ok(RequestReceipt { body, link, via: receipt_via })
             }
             Ok(Err(e)) => {
                 #[cfg(feature="diagnostics")]
@@ -1916,7 +1998,12 @@ impl RnsNode {
     }
 
     /// Stops the node and its thread.
+    pub fn connector_observer(&self)->Arc<dyn Fn(std::time::Instant)+Send+Sync>{
+        let handler=self.state.lock().unwrap().handler.as_ref().map(Arc::downgrade);let active=self.connector_active.clone();
+        Arc::new(move|observed|{if active.load(std::sync::atomic::Ordering::Acquire){if let Some(handler)=handler.as_ref().and_then(|h|h.upgrade()){handler.connector_changed(observed);}}})
+    }
     pub fn stop(&self) {
+        self.connector_active.store(false,std::sync::atomic::Ordering::Release);
         for t in &self.tasks {
             t.abort();
         }
@@ -1943,6 +2030,18 @@ pub fn test_take_diag() -> Vec<String> {
 }
 
 /// What `destination`'s route in the node's routing table comes in on (its next-hop interface: Prns `NodeIntrospection::route`).
+fn via_interface(state:&State,interface:InterfaceId)->Via {
+    match state.iface_entry.get(&interface) {
+        Some(id)=>Via::Entry(id.clone()),
+        None=>match interface.kind() {
+            Some(InterfaceKind::AutoWifi|InterfaceKind::WifiPeer)=>Via::Wifi,
+            Some(InterfaceKind::BluetoothAuto|InterfaceKind::BluetoothPeer)=>Via::Bluetooth,
+            _=>Via::Other,
+        }
+    }
+}
+
+
 async fn route_via(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, destination: DestinationHash) -> Option<Via> {
     let route = handle.route(destination).await?;
     let s = state.lock().unwrap();
@@ -2770,4 +2869,93 @@ pub fn test_capture_provider_diagnostics() -> impl FnOnce() {
         request_diagnostics::submission(12,true,link);
         request_diagnostics::provider_done(12,link);
     })
+}
+
+#[cfg(test)]
+mod route_receipt_tests {
+    use super::*;
+    struct Echo { admitted: tokio::sync::Notify, release: Arc<tokio::sync::Notify>, contacts:std::sync::atomic::AtomicU64 }
+    impl Handler for Echo {
+        fn authenticated_contact(&self,_:PublicKey,_:Option<Via>,_:std::time::Instant){self.contacts.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+        fn request(&self, asker:Asker,_:&str,body:Vec<u8>)->BoxFut<Result<Vec<u8>>> {
+            assert!(matches!(asker,Asker::Linked(_)));
+            let release=self.release.clone();
+            if body==b"held" {self.admitted.notify_one();return Box::pin(async move{release.notified().await;Ok(body)});}
+            Box::pin(async move{Ok(body)})
+        }
+        fn notify(&self,_:PublicKey,_:Vec<u8>){}
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    async fn successful_request_keeps_actual_link_attachment_across_route_change_and_retirement() {
+        let akey=SecretKey::generate();let bkey=SecretKey::generate();
+        let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let handler=Arc::new(Echo{admitted:tokio::sync::Notify::new(),release:Arc::new(tokio::sync::Notify::new()),contacts:std::sync::atomic::AtomicU64::new(0)});
+        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp:false};
+        let a=RnsNode::start(cfg(&akey,&bkey,Iface::TcpListen(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
+        let b=RnsNode::start(cfg(&bkey,&akey,Iface::TcpConnect(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
+        let result=async {
+            tokio::time::timeout(Duration::from_secs(10),async{
+                while !(a.reachable(&bkey.public())&&b.reachable(&akey.public())){
+                    a.announce().await.unwrap();b.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.unwrap();
+            // Name the exact attached test interface as a configured entry. No route-table snapshot.
+            let interface=b.handle.interfaces().first().unwrap().id;
+            b.state.lock().unwrap().iface_entry.insert(interface,"entry-A".into());
+            let peer=akey.public();
+            let warm=b.request_with_receipt(&peer,"/route-proof",b"warm",Duration::from_secs(5)).await.unwrap();
+            assert!(matches!(b.state.lock().unwrap().link_via.get(&warm.link),Some(Via::Entry(id)) if id=="entry-A"));
+            assert!(handler.contacts.load(std::sync::atomic::Ordering::Relaxed)>=2,"signed hello and authenticated request report contact");
+            let measured=b.contact_receipt(&peer,Duration::from_secs(5)).await.unwrap();
+            assert_eq!(measured,Some(Via::Entry("entry-A".into())));
+            b.state.lock().unwrap().heard.insert(*peer.as_bytes(),Via::Wifi);
+            let pending=b.request_with_receipt(&peer,"/route-proof",b"held",Duration::from_secs(5));tokio::pin!(pending);
+            tokio::select!{_ =handler.admitted.notified()=>{},r=&mut pending=>panic!("ended before route change: {r:?}"),_=tokio::time::sleep(Duration::from_secs(8))=>panic!("provider not reached")}
+            {
+                let mut state=b.state.lock().unwrap();
+                state.heard.insert(*peer.as_bytes(),Via::Bluetooth);
+                state.iface_entry.insert(interface,"entry-B".into());
+                state.link_via.remove(&warm.link); // Pending receipt must outlive retirement of retained bookkeeping.
+            }
+            handler.release.notify_one();let receipt=pending.await.unwrap();assert_eq!(receipt.body,b"held");assert_eq!(receipt.link,warm.link);
+            assert!(matches!(receipt.via,Some(Via::Entry(id)) if id=="entry-A"),"receipt must name actual admitted attachment, never historical/current route");
+            let unknown=b.request_with_receipt(&peer,"/route-proof",b"unknown",Duration::from_secs(5)).await.unwrap();
+            assert!(unknown.via.is_none(),"missing attachment must stay unknown despite cached Bluetooth label");
+        };
+        let completed=tokio::time::timeout(Duration::from_secs(30),result).await;
+        handler.release.notify_one();a.stop();b.stop();completed.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod contact_refresh_tests {
+    use super::*;
+    #[tokio::test]
+    async fn actual_probe_retry_helper_refreshes_once_after_definitive_or_stale_link_failure() {
+        for stale in [false,true] {
+            let calls=std::sync::atomic::AtomicU64::new(0);
+            let answer=contact_with_one_refresh(|| {
+                let n=calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                async move {if n==0 {if stale {Err(anyhow::Error::new(StaleContact("stale".into())))}else{Err(anyhow::Error::new(ContactFailure("closed".into())))}}else{Ok(Some(Via::Bluetooth))}}
+            }).await.unwrap();
+            assert_eq!(answer,Some(Via::Bluetooth));assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),2);
+        }
+    }
+    #[test]
+    fn a_probe_deadline_is_retryable_but_not_definitive_peer_failure() {
+        let deadline=anyhow::Error::new(ContactDeadline("probe deadline".into()));
+        assert!(retryable_contact(&deadline));assert!(!is_contact_failure(&deadline));
+        assert!(is_contact_failure(&anyhow::Error::new(ContactFailure("closed".into()))));
+    }
+    #[tokio::test]
+    async fn actual_probe_retry_helper_does_not_retry_local_admission_or_create_third_attempt() {
+        for definite in [false,true] {
+            let calls=std::sync::atomic::AtomicU64::new(0);
+            let answer=contact_with_one_refresh(|| {
+                calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                async move {if definite {Err(anyhow::Error::new(ContactFailure("closed".into())))}else{Err(anyhow!("local admission unavailable"))}}
+            }).await;
+            assert!(answer.is_err());assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),if definite{2}else{1});
+        }
+    }
 }

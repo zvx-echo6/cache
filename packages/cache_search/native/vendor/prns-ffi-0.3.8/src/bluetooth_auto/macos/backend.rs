@@ -35,7 +35,7 @@ use super::{
     CoreBluetoothRestorationIdentifiers,
 };
 use super::{
-    manager_signal_channel, start_scan, CoreBluetoothPeerId, L2capPublicationState, MacosBleError,
+    start_scan, CoreBluetoothPeerId, L2capPublicationState, MacosBleError,
     ManagerSignals, PublicationState, SendCentralDelegate, SendCentralManager, SendPeripheral,
     SendPeripheralDelegate, Sighting,
 };
@@ -539,11 +539,14 @@ impl MacosBleBackend {
         identity: BleIdentity,
         manager_preparation: ManagerPreparation,
     ) -> Result<PreparedMacosBleBackend, MacosBleError> {
+        Self::prepare_with_hooks(identity,manager_preparation,std::sync::Arc::default()).await
+    }
+    async fn prepare_with_hooks(identity:BleIdentity,manager_preparation:ManagerPreparation,hooks:std::sync::Arc<crate::bluetooth_auto::connector::NativeHooks>)->Result<PreparedMacosBleBackend,MacosBleError>{
         #[cfg(target_os = "ios")]
         let restoration_identifiers = manager_preparation.restoration_identifiers().cloned();
         #[cfg(not(target_os = "ios"))]
         let _ = manager_preparation;
-        let (manager_signals_tx, manager_signals_rx) = manager_signal_channel();
+        let (manager_signals_tx, manager_signals_rx) = super::manager_signal_channel_with_hooks(hooks);
         let (inbound_tx, inbound_rx) = tokio_mpsc::channel::<GattLink>(Self::MAX_PEERS);
         let peripheral_capacity = central_peripheral_capacity(Self::MAX_PEERS);
         let (sighting_wake, sighting_events) = tokio_mpsc::channel::<()>(1);
@@ -652,6 +655,15 @@ impl MacosBleBackend {
     #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_backend_prepare", skip_all, fields(operationCode=1u64)))]
     pub async fn new(identity: BleIdentity) -> Result<Self, MacosBleError> {
         Self::prepare(identity).await?.ready().await
+    }
+
+    pub async fn new_with_observer(identity:BleIdentity,observer:crate::bluetooth_auto::connector::Observer)->Result<Self,MacosBleError>{
+        let hooks=std::sync::Arc::new(crate::bluetooth_auto::connector::NativeHooks::default());hooks.set_observer(observer);
+        #[cfg(target_os="ios")]
+        let preparation=ManagerPreparation::RestorationAware(legacy_restoration_identifiers());
+        #[cfg(not(target_os="ios"))]
+        let preparation=ManagerPreparation::PlatformDefault;
+        Self::prepare_with_hooks(identity,preparation,hooks).await?.ready().await
     }
 
     pub fn psm(&self) -> Psm {

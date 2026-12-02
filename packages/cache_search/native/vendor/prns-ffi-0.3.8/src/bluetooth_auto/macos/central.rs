@@ -1065,6 +1065,7 @@ define_class!(
     unsafe impl CBCentralManagerDelegate for CentralDelegate {
         #[unsafe(method(centralManagerDidUpdateState:))]
         fn did_update_state(&self, central: &CBCentralManager) {
+            self.ivars().manager_signals.observe_power(true,unsafe {central.state()}==CBManagerState::PoweredOn,std::time::Instant::now());
             *self.ivars().manager.borrow_mut() = Some(SendCentralManager(central.retain()));
             // SAFETY: CoreBluetooth supplied this live manager to its delegate on the configured
             // serial dispatch queue.
@@ -1289,6 +1290,7 @@ define_class!(
         ) {
             #[cfg(feature="cache-diagnostics")]
             tracing::info!(target:"cache::diagnostics",objectKindCode=6u64,objectGeneration=self.ivars().diagnostic_object,operationCode=7u64,phaseCode=6u64,outcomeCode=9u64,reasonCode=53u64,inbound=false);
+            self.ivars().manager_signals.connector_changed(std::time::Instant::now());
             let peer_id = core_bluetooth_peer_id(peripheral);
             self.ivars()
                 .discovery_guard

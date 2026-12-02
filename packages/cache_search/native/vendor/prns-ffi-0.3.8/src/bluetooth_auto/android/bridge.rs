@@ -272,6 +272,7 @@ impl RadioState {
 pub(super) struct Shared {
     #[cfg(feature="cache-diagnostics")]
     diagnostic_object: u64,
+    hooks:Arc<crate::bluetooth_auto::connector::NativeHooks>,
     radio: Mutex<RadioState>,
     local_identity: Mutex<Option<[u8; 16]>>,
     pub(super) psm: Mutex<Option<u16>>,
@@ -330,6 +331,7 @@ impl AndroidBleBridge {
             shared: Arc::new(Shared {
                 #[cfg(feature="cache-diagnostics")]
                 diagnostic_object: diagnostic_object(),
+                hooks:Arc::default(),
                 radio: Mutex::new(RadioState::default()),
                 local_identity: Mutex::new(None),
                 psm: Mutex::new(None),
@@ -346,6 +348,7 @@ impl AndroidBleBridge {
         }
     }
 
+    pub fn set_connector_observer(&self,observer:crate::bluetooth_auto::connector::Observer){self.shared.hooks.set_observer(observer);}
     pub fn set_local_identity(&self, identity: BleIdentity) {
         if let Ok(mut slot) = self.shared.local_identity.lock() {
             *slot = Some(*identity.as_bytes());
@@ -372,8 +375,11 @@ impl AndroidBleBridge {
     pub fn set_radio_mode(&self, mode: RadioMode) {
         #[cfg(feature="cache-diagnostics")]
         tracing::info!(target:"cache::diagnostics",objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object,operationCode=1u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=if mode.is_on(){0u64}else{11u64},radioEnabled=mode.is_on());
+        let observed=std::time::Instant::now();
         let enabled = mode.is_on();
+        let mut changed=false;
         if let Ok(mut radio) = self.shared.radio.lock() {
+            changed=radio.enabled!=enabled;
             radio.enabled = enabled;
             if !enabled {
                 radio.advertising = false;
@@ -384,6 +390,7 @@ impl AndroidBleBridge {
             self.clear_radio_state();
         }
         self.shared.work.wake();
+        if changed{self.shared.hooks.changed(observed);}
     }
 
     pub fn set_advertising(&self, mode: AdvertisingMode) {
@@ -531,6 +538,7 @@ impl AndroidBleBridge {
         peer_protocol: PeerProtocol,
         peer_identity: Option<[u8; 16]>,
     ) -> bool {
+        let observed=std::time::Instant::now();
         let (control_tx, control_rx) = channel::<Vec<u8>>(CONTROL_IN_DEPTH);
         let (l2cap_tx, l2cap_rx) = channel::<Vec<u8>>(DATA_IN_DEPTH);
         let (data_tx, data_rx) = channel::<Vec<u8>>(DATA_IN_DEPTH);
@@ -603,6 +611,7 @@ impl AndroidBleBridge {
             return false;
         }
         self.shared.events_ready.notify_one();
+        self.shared.hooks.changed(observed);
         #[cfg(feature="cache-diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=3u64,phaseCode=2u64,outcomeCode=1u64,reasonCode=0u64,dialed=dialed);
         true
@@ -693,6 +702,7 @@ impl AndroidBleBridge {
 
     #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_disconnect",skip_all,fields(operationCode=7u64,objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object)))]
     pub fn disconnected(&self, conn_id: u32) {
+        let observed=std::time::Instant::now();
         #[cfg(feature="cache-diagnostics")]
         tracing::info!(target:"cache::diagnostics",objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object,operationCode=7u64,phaseCode=6u64,outcomeCode=9u64,reasonCode=53u64);
         let removed = if let Ok(mut links) = self.shared.links.lock() {
@@ -706,6 +716,7 @@ impl AndroidBleBridge {
         };
         if let Some(link) = removed {
             link.close();
+            self.shared.hooks.changed(observed);
         }
         self.shared.work.wake();
     }

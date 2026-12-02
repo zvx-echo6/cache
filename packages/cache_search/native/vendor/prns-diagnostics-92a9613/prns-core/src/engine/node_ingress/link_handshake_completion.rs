@@ -33,6 +33,7 @@ impl<S: StorageLayout> EngineState<S> {
             command_id,
             Settlement::EstablishLink(Ok(LinkEstablished {
                 link_id,
+                attached_interface: target,
                 rtt_millis: rtt.millis(),
             })),
         );

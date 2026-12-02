@@ -804,6 +804,7 @@ impl<S: StorageLayout> EngineState<S> {
                 sink(EngineReaction::Journaled(Journaled::LinkEstablished(
                     LinkEstablished {
                         link_id,
+                        attached_interface: source,
                         rtt_millis,
                     },
                 )));

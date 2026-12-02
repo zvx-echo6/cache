@@ -23,8 +23,12 @@ pub mod entries;
 pub mod identity;
 pub mod index;
 pub mod transport;
+#[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+mod internal_fault;
 #[cfg(test)]
 mod runtime_tests;
+#[cfg(test)]
+mod route_health_tests;
 mod ip_policy;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod test_round_trace;
@@ -54,6 +58,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
+#[cfg(feature="diagnostics")]
+use tracing::Instrument as _;
 use transport::{Ask, Delta, FetchEvent, IrohTransport, PairTarget, Serve, Speed, Transport};
 
 /// Linking: open to any key, but only with the one-time code a device is showing.
@@ -63,6 +69,8 @@ pub const SYNC_ALPN: &[u8] = b"cache/sync/1";
 
 /// A transfer with no new data for this long is dropped and retried in the next round (from its verified chunks).
 const STALL: Duration = Duration::from_secs(20);
+// 26s proof age + at most2s detector cadence +2s UI poll fits the30s display envelope.
+const CONTACT_FRESH:Duration=Duration::from_secs(26);
 /// A file changed less than this long ago is still being written and waits for a later round.
 const SETTLE: Duration = Duration::from_secs(5);
 /// How long a shown link code stays valid.
@@ -670,6 +678,9 @@ struct RemoteShare {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RemoteIndex {
+    /// Additive bounded contact RPC capability; old peers omit it.
+    #[serde(default)]
+    contact:bool,
     name: String,
     shares: Vec<RemoteShare>,
     /// The free space on the device that sent it (older versions do not say).
@@ -824,8 +835,28 @@ impl Scope {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all="snake_case")]
+enum ConnectionState { #[default] Idle, Checking, Connected, Unreachable }
+
+tokio::task_local! { static CONTACT_EPOCH: Arc<()>; static CONTACT_PEER_EPOCH:Arc<()>; }
+
+#[derive(Debug, Clone)]
+struct ContactTicket { epoch:Arc<()>, proof:Option<Arc<()>>,peer:String,peer_epoch:Arc<()> }
+
 #[derive(Debug, Clone, Default)]
 struct PeerState {
+    connection_state:ConnectionState,
+    contact:Option<Arc<()>>,
+    contact_observed:Option<tokio::time::Instant>,
+    inbound_at:Option<tokio::time::Instant>,
+    inbound_seen:Option<u64>,
+    inbound_via:Option<String>,
+    metadata_epoch:Arc<()>,
+    file_epoch:Arc<()>,
+    recovery_origin:Option<tokio::time::Instant>,
+    recovery_late:bool,
+    recovery_elapsed_ms:Option<u64>,
     last_seen: Option<u64>,
     via: Option<String>,
     error: Option<String>,
@@ -841,10 +872,18 @@ struct Transfer {
     size: u64,
     done: u64,
     from: Vec<String>,
+    #[serde(skip)]
+    provider_ids:Vec<String>,
+    #[serde(skip)]
+    progress_observed:tokio::time::Instant,
+    verified_at_ms:Option<u64>,
+    via:Option<String>,
 }
 
 #[derive(Default)]
 struct Run {
+    connector:Arc<()>,
+    connector_started:Option<tokio::time::Instant>,
     peers: HashMap<String, PeerState>,
     transfer: Option<Transfer>,
     paused: Option<String>,
@@ -976,6 +1015,13 @@ struct Inner {
     /// Tests only: how far the short code's clock is moved on.
     code_skew_ms: AtomicU64,
     run: Mutex<Run>,
+    #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+    internal_fault:internal_fault::Control,
+    connector_changed:Notify,
+    connector_pending:Mutex<Option<Instant>>,
+    connector_wake:Notify,
+    route_task:Mutex<Option<tokio::task::JoinHandle<()>>>,
+    runtime:tokio::runtime::Handle,
     /// Hashes being fetched or about to be: kept from garbage collection so an interrupted transfer resumes.
     wanted: Arc<Mutex<HashSet<Hash>>>,
     wake: Notify,
@@ -1457,6 +1503,180 @@ fn human(n: u64) -> String {
 }
 
 impl Inner {
+    async fn liveness_loop(self:Arc<Self>){
+        let mut tick=tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select!{_=tick.tick()=>{},_=self.connector_wake.notified()=>{}}
+            if self.stop.load(Ordering::Relaxed){break;}
+            if !self.network.load(Ordering::Relaxed){continue;}
+            {
+                let mut run=self.run.lock().unwrap();
+                for peer in run.peers.values_mut(){
+                    if peer.connection_state==ConnectionState::Connected && peer.contact_observed.is_some_and(|at|at.elapsed()>=CONTACT_FRESH){
+                        peer.recovery_origin.get_or_insert(peer.contact_observed.unwrap());peer.connection_state=ConnectionState::Checking;peer.via=None;
+                    }
+                }
+            }
+            let observed=self.connector_pending.lock().unwrap().take();
+            if let Some(observed)=observed {
+                // Native callback time, not callback consumption, is the admission anchor.
+                let at=tokio::time::Instant::from_std(observed);
+                let mut run=self.run.lock().unwrap();
+                for state in run.peers.values_mut(){state.recovery_origin.get_or_insert(at);}
+            }
+            if self.route_task.lock().unwrap().as_ref().is_none_or(|t|t.is_finished()) {
+                let epoch=self.run.lock().unwrap().connector.clone();
+                // A single attempt is <=12s. Retries retain each peer's original outage anchor.
+                self.launch_route_check(epoch,tokio::time::Instant::now()+Duration::from_secs(12),false);
+            }
+        }
+    }
+    fn contact_ticket(&self,peer:&str)->ContactTicket {
+        let mut run=self.run.lock().unwrap();let epoch=run.connector.clone();let state=run.peers.entry(peer.into()).or_default();
+        ContactTicket{epoch,proof:state.contact.clone(),peer:peer.into(),peer_epoch:state.metadata_epoch.clone()}
+    }
+    fn ticket_current(run:&Run,ticket:&ContactTicket)->bool {Arc::ptr_eq(&run.connector,&ticket.epoch)&&run.peers.get(&ticket.peer).is_some_and(|p|Arc::ptr_eq(&p.metadata_epoch,&ticket.peer_epoch))}
+    fn contact(&self,peer:&str,via:Option<String>) {self.contact_at(peer,via,tokio::time::Instant::now().into_std());}
+    fn contact_at(&self,peer:&str,via:Option<String>,observed:Instant) {
+        let observed=tokio::time::Instant::from_std(observed);
+        let mut run=self.run.lock().unwrap();
+        if run.connector_started.is_some_and(|start|observed<start){return;}
+        if CONTACT_EPOCH.try_with(|epoch|!Arc::ptr_eq(epoch,&run.connector)).unwrap_or(false){return;}
+        let st=run.peers.entry(peer.into()).or_default();
+        if CONTACT_PEER_EPOCH.try_with(|epoch|!Arc::ptr_eq(epoch,&st.metadata_epoch)).unwrap_or(false){return;}
+        if st.contact_observed.is_some_and(|newer|observed<newer){return;}
+        st.contact_observed=Some(observed);
+        if let Some(origin)=st.recovery_origin.take(){st.recovery_elapsed_ms=Some(observed.saturating_duration_since(origin).as_millis() as u64);st.recovery_late=observed.saturating_duration_since(origin)>Duration::from_secs(28);}
+        st.last_seen=Some(now_ms());st.via=via.filter(|v|!v.is_empty());
+        st.connection_state=ConnectionState::Connected;st.contact=Some(Arc::new(()));
+    }
+    fn inbound_contact(&self,peer:&str,via:Option<String>,observed:Instant){
+        let at=tokio::time::Instant::from_std(observed);let mut run=self.run.lock().unwrap();
+        if run.connector_started.is_some_and(|started|at<started){return;}
+        let st=run.peers.entry(peer.into()).or_default();if st.inbound_at.is_some_and(|old|at<old){return;}
+        st.inbound_at=Some(at);st.inbound_seen=Some(now_ms());st.inbound_via=via.filter(|v|!v.is_empty());
+        // Receipt/local response submission is NOT a completed outgoing authenticated roundtrip.
+    }
+    fn apply_probe(&self,peer:&str,ticket:&ContactTicket,result:transport::RouteProbe) {
+        let now=tokio::time::Instant::now();let mut changed=false;let mut recovered=false;
+        {
+            let mut run=self.run.lock().unwrap();
+            if !Self::ticket_current(&run,ticket){return;}
+            let active_file=run.transfer.as_ref().is_some_and(|t|t.provider_ids.iter().any(|p|p==peer));
+            let st=run.peers.entry(peer.into()).or_default();
+            let same_proof=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+            let promoted=matches!(result,transport::RouteProbe::Authenticated{file_changed:true,..})&&self.net.accept_probe(peer,&result);
+            if promoted{st.file_epoch=Arc::new(());st.metadata_epoch=Arc::new(());changed=true;}
+            let proof=match result.clone() {
+                transport::RouteProbe::Connected(via)=>Some((via,now,now_ms())),
+                transport::RouteProbe::Authenticated{via,at,unix_ms,..}=>Some((via,at,unix_ms)),
+                _=>None,
+            };
+            if let Some((via,at,unix_ms))=proof {
+                if st.contact_observed.is_none_or(|old|at>=old){
+                let via=via.filter(|v|!v.is_empty());
+                changed|=st.via!=via;recovered=st.recovery_origin.is_some();
+                if let Some(origin)=st.recovery_origin.take(){let elapsed=at.saturating_duration_since(origin);st.recovery_elapsed_ms=Some(elapsed.as_millis() as u64);st.recovery_late=elapsed>Duration::from_secs(28);}
+                st.contact_observed=Some(at);st.last_seen=Some(unix_ms);st.via=via;
+                st.connection_state=ConnectionState::Connected;st.contact=Some(Arc::new(()));
+                if changed{st.metadata_epoch=Arc::new(());}
+                }else if !promoted{return;}
+            } else {
+                if !same_proof{return;}
+                // A failed candidate must not hide a still-fresh authenticated working carrier.
+                let origin=*st.recovery_origin.get_or_insert(st.contact_observed.unwrap_or(now));
+                let fresh=st.contact_observed.is_some_and(|at|now.saturating_duration_since(at)<CONTACT_FRESH);
+                if !fresh {
+                    st.connection_state=match result {transport::RouteProbe::Failed if active_file=>ConnectionState::Checking,transport::RouteProbe::Failed=>ConnectionState::Unreachable,transport::RouteProbe::Idle=>ConnectionState::Idle,_=>ConnectionState::Checking};
+                    st.via=None;
+                    if now.saturating_duration_since(origin)>=Duration::from_secs(28){st.recovery_late=true;}
+                }
+            }
+        }
+        if changed {self.connector_changed.notify_waiters();}
+        if changed||recovered {self.make_due(peer);}
+    }
+    fn prepare_route_check(&self,connector_change:bool)->Arc<()> {
+        let peers:Vec<String>=self.saved.lock().unwrap().peers.iter().map(|p|p.id.clone()).collect();
+        let mut run=self.run.lock().unwrap();
+        if connector_change {run.connector=Arc::new(());run.connector_started=Some(tokio::time::Instant::now());}
+        for peer in &peers {let st=run.peers.entry(peer.clone()).or_default();if st.connection_state!=ConnectionState::Connected {st.connection_state=if self.network.load(Ordering::Relaxed){ConnectionState::Checking}else{ConnectionState::Idle};st.via=None;}}
+        if connector_change {self.connector_changed.notify_waiters();}
+        if let Some(old)=self.route_task.lock().unwrap().take(){old.abort();}
+        run.connector.clone()
+    }
+    fn recheck_failed_peer(self:&Arc<Self>,peer:&str,ticket:&ContactTicket) {
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(12);
+        let epoch={let mut run=self.run.lock().unwrap();
+            if !Self::ticket_current(&run,ticket){return;}
+            let st=run.peers.entry(peer.into()).or_default();
+            let same=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+            if !same{return;}
+            st.recovery_origin.get_or_insert(st.contact_observed.unwrap_or_else(tokio::time::Instant::now));
+            if st.contact_observed.is_none_or(|at|at.elapsed()>=CONTACT_FRESH){st.connection_state=ConnectionState::Checking;st.via=None;}
+            if self.route_task.lock().unwrap().as_ref().is_some_and(|t|!t.is_finished()){return;}
+            run.connector.clone()
+        };
+        self.launch_route_check(epoch,deadline,false);
+    }
+    /// Independent of serialized file work. Deadline includes policy/network-change admission.
+    fn recheck_routes(self:&Arc<Self>,connector_change:bool) {
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(28);
+        let epoch=self.prepare_route_check(connector_change);
+        self.launch_route_check(epoch,deadline,connector_change);
+    }
+    fn launch_route_check(self:&Arc<Self>,epoch:Arc<()>,deadline:tokio::time::Instant,connector_change:bool) {
+        if !self.network.load(Ordering::Relaxed) || tokio::time::Instant::now()>=deadline{return;}
+        let peers:Vec<String>=self.saved.lock().unwrap().peers.iter().map(|p|p.id.clone()).collect();
+        let run=self.run.lock().unwrap();
+        if !Arc::ptr_eq(&run.connector,&epoch) || tokio::time::Instant::now()>=deadline{return;}
+        let mut task=self.route_task.lock().unwrap();
+        // Admission is atomic with the current owner check: a periodic tick that observed
+        // idle earlier must not cancel/replace a check admitted in the meantime.
+        if task.as_ref().is_some_and(|old|!old.is_finished()){return;}
+        task.take();
+        let this=self.clone();
+        let work=async move {
+            // Endpoint refresh/announce must not serialize authentication behind a stalled
+            // reconfiguration future. Both are bounded by the same ingress deadline.
+            let change=async {if connector_change{let _=tokio::time::timeout_at(deadline,this.net.network_change()).await;}else{std::future::pending::<()>().await;}};
+            let checks=async {
+            let mut pending=peers.into_iter();let mut jobs=tokio::task::JoinSet::new();
+            loop {
+                if tokio::time::Instant::now()>=deadline {break;}
+                while jobs.len()<4 {let Some(peer)=pending.next() else {break;};
+                    let this=this.clone();let ticket=this.contact_ticket(&peer);
+                    if !Arc::ptr_eq(&ticket.epoch,&epoch){return;}
+                    let check=async move {
+                        if tokio::time::Instant::now()>=deadline{return;}
+                        let owner=Arc::downgrade(&this);let provider=peer.clone();
+                        // Sample the current verified-byte clock AFTER candidate auth, not a stale
+                        // boolean captured before up to10s of network work.
+                        let stalled=Box::new(move||{
+                            let Some(inner)=owner.upgrade() else{return false;};
+                            let run=inner.run.lock().unwrap();
+                            run.transfer.as_ref().is_some_and(|t|t.provider_ids.contains(&provider)&&t.progress_observed.elapsed()>=STALL)
+                        });
+                        let mut result=tokio::time::timeout_at(deadline,this.net.probe_route_with(&peer,stalled)).await.unwrap_or(transport::RouteProbe::Unknown);
+                        if tokio::time::Instant::now()>deadline && !result.succeeded(){result=transport::RouteProbe::Unknown;}
+                        this.apply_probe(&peer,&ticket,result);
+                    };
+                    #[cfg(feature="diagnostics")]
+                    let check=check.instrument(tracing::Span::current());
+                    jobs.spawn(check);
+                }
+                if jobs.is_empty(){break;}
+                if tokio::time::timeout_at(deadline,jobs.join_next()).await.is_err(){break;}
+            }
+            };
+            tokio::pin!(change,checks);
+            tokio::select!{_=&mut checks=>{},_=&mut change=>checks.await}
+        };
+        #[cfg(feature="diagnostics")]
+        let work=work.instrument(tracing::Span::current());
+        *task=Some(self.runtime.spawn(work));
+    }
+
     fn saved_path(&self) -> PathBuf {
         self.dir.join("sync.json")
     }
@@ -2044,6 +2264,7 @@ impl Inner {
         let link = s.peers.iter().find(|p| p.id == peer).and_then(|p| p.link.clone());
         let secrets = self.secrets.lock().unwrap().get(peer).filter(|m| !m.is_empty()).map(secrets_digest);
         let mut out = RemoteIndex {
+            contact:true,
             free_bytes: Self::free_bytes(&self.dir),
             name: s.name.clone(),
             shares: s
@@ -2501,6 +2722,23 @@ impl Inner {
     /// What `peer` last offered, as a file list: its summary, and for each shared folder the mirror brought up to what the summary
     /// says (nothing asked when all is equal; the differences when only the counter moved; the folder's whole list otherwise).
     /// Any failure ends in [`Inner::fetch_index`], today's request, which also replaces the mirrors.
+    /// Only metadata is superseded. Active file windows retain their existing lifetime and budgets.
+    async fn current_metadata_step<T>(&self,ticket:&ContactTicket,work:impl std::future::Future<Output=T>)->Option<T> {
+        let work=CONTACT_EPOCH.scope(ticket.epoch.clone(),CONTACT_PEER_EPOCH.scope(ticket.peer_epoch.clone(),work));tokio::pin!(work);
+        loop {
+            let changed=self.connector_changed.notified();tokio::pin!(changed);changed.as_mut().enable();
+            if !Self::ticket_current(&self.run.lock().unwrap(),ticket){return None;}
+            tokio::select!{biased;
+                _=&mut changed=>continue,
+                result=&mut work=>return Self::ticket_current(&self.run.lock().unwrap(),ticket).then_some(result),
+            }
+        }
+    }
+    async fn fetch_current_metadata(&self,peer:&str,closed:&AtomicU32)->Option<(ContactTicket,Result<(RemoteIndex,String)>)> {
+        let ticket=self.contact_ticket(peer);
+        self.current_metadata_step(&ticket,self.fetch_remote(peer,closed)).await.map(|result|(ticket,result))
+    }
+
     async fn fetch_remote(&self, peer: &str, closed: &AtomicU32) -> Result<(RemoteIndex, String)> {
         if self.peer_has_summary(peer) {
             match self.fetch_by_summary(peer, closed).await {
@@ -2508,17 +2746,36 @@ impl Inner {
                 #[cfg(feature = "test-hooks")]
                 Err(e) if format!("{e:#}").starts_with("test: killed") => return Err(e),
                 // Not the whole list over a slow link, which is what a failed summary would fall back to.
-                Err(e) if self.class_of(peer) == Speed::Slow => return Err(e),
+                Err(e) if self.class_of(peer) == Speed::Slow => {
+                    if self.net.ip_allowed() {
+                        if let Ok(answer)=self.fetch_fast_index(peer,closed).await {return Ok(answer);}
+                    }
+                    return Err(e);
+                },
                 Err(_) => {}
             }
         }
         if self.class_of(peer) == Speed::Slow {
             // A device that cannot give a summary, over a slow link: its whole list waits for a faster one.
+            if self.net.ip_allowed() {
+                if let Ok(answer)=self.fetch_fast_index(peer,closed).await {return Ok(answer);}
+            }
             return Err(anyhow::Error::new(Waiting));
         }
         let (idx, via) = self.fetch_index(peer, closed).await?;
         self.take_full(peer, &idx);
         Ok((idx, via))
+    }
+
+    /// Full metadata over an explicitly fast alternative only; never bypass RNS Slow limits.
+    async fn fetch_fast_index(&self,peer:&str,closed:&AtomicU32)->Result<(RemoteIndex,String)> {
+        let (bytes,via)=self.net.ask_fast(peer,Ask::Index,closed).await?;
+        self.contact(peer,Some(via.clone()));
+        self.asked_full.fetch_add(1,Ordering::Relaxed);
+        let index:RemoteIndex=serde_json::from_slice(&bytes).context("the file list from the device is not valid")?;
+        self.net.learn_contact(peer,index.contact);
+        self.take_full(peer,&index);
+        Ok((index,via))
     }
 
     /// A whole file list was taken from `peer`: what it says of summaries is noted, and each folder's list becomes its mirror.
@@ -2547,8 +2804,10 @@ impl Inner {
 
     async fn fetch_by_summary(&self, peer: &str, closed: &AtomicU32) -> Result<(RemoteIndex, String)> {
         let (bytes, via) = self.net.ask_delta(peer, Delta::Summary, Vec::new(), closed).await?;
+        self.contact(peer,Some(via.clone()));
         self.asked_summary.fetch_add(1, Ordering::Relaxed);
         let mut sum: RemoteIndex = serde_json::from_slice(&bytes).context("the summary from the device is not valid")?;
+        self.net.learn_contact(peer,sum.contact);
         if !sum.summary {
             bail!("the device did not send a summary");
         }
@@ -2623,7 +2882,8 @@ impl Inner {
                 return Ok(Some(m.index()));
             }
             let ask = delta::DiffAsk { share: rs.id.clone(), epoch: epoch.clone(), fp: fp.clone(), c: m.ctr, p: m.after.clone(), max: self.page_ask(class), inl: class == Speed::Slow };
-            let (bytes, _) = self.net.ask_delta(peer, Delta::Diff, serde_json::to_vec(&ask)?, closed).await?;
+            let (bytes, via) = self.net.ask_delta(peer, Delta::Diff, serde_json::to_vec(&ask)?, closed).await?;
+            self.contact(peer,Some(via));
             self.asked_diff.fetch_add(1, Ordering::Relaxed);
             let page: delta::Page = serde_json::from_slice(&bytes).context("the differences from the device are not valid")?;
             if page.full {
@@ -2900,7 +3160,8 @@ impl Inner {
 
     /// Asks `peer` for the secrets it holds for this device.
     async fn fetch_secrets(&self, peer: &str) -> Result<BTreeMap<String, String>> {
-        let (bytes, _) = self.net.ask(peer, Ask::Secrets, &AtomicU32::new(0)).await?;
+        let (bytes, via) = self.net.ask(peer, Ask::Secrets, &AtomicU32::new(0)).await?;
+        self.contact(peer,Some(via));
         serde_json::from_slice(&bytes).context("the keys from the device are not valid")
     }
 
@@ -2945,7 +3206,8 @@ impl Inner {
 
     /// Asks `peer` for its entry points.
     async fn fetch_entries(&self, peer: &str) -> Result<Vec<entries::Record>> {
-        let (bytes, _) = self.net.ask(peer, Ask::Entries, &AtomicU32::new(0)).await?;
+        let (bytes, via) = self.net.ask(peer, Ask::Entries, &AtomicU32::new(0)).await?;
+        self.contact(peer,Some(via));
         self.asked_entries.fetch_add(1, Ordering::Relaxed);
         let list: Vec<entries::Record> = serde_json::from_slice(&bytes).context("the entry points from the device are not valid")?;
         Ok(list.into_iter().filter(|r| entries::id_ok(&r.id)).collect())
@@ -3080,7 +3342,7 @@ impl Inner {
                 continue;
             }
             let closed = AtomicU32::new(0);
-            let res = self.fetch_remote(&p.id, &closed).await;
+            let Some((ticket,res))=self.fetch_current_metadata(&p.id,&closed).await else {continue;};
             // Whether the other device has unlinked this one (see check_in_ended): then there is nothing more to do with it.
             let code = Some(closed.load(Ordering::Relaxed)).filter(|c| *c != 0);
             if self.check_in_ended(&p.id, code, res.is_ok()) {
@@ -3088,6 +3350,7 @@ impl Inner {
             }
             let mut asks = None;
             let mut learned = None;
+            let mut needs_check=false;
             // The device unlinked others and says so (signed): this one unlinks them too.
             if let Some(list) = res.as_ref().ok().map(|(idx, _)| idx.removed.clone()).filter(|l| !l.is_empty()) {
                 self.apply_removals(&list);
@@ -3105,22 +3368,25 @@ impl Inner {
             }
             {
                 let mut run = self.run.lock().unwrap();
+                if !Self::ticket_current(&run,&ticket){continue;}
                 let st = run.peers.entry(p.id.clone()).or_default();
                 match res {
                     Ok((idx, via)) => {
-                        st.last_seen = Some(now_ms());
+                        // Health was stamped at authenticated receipt, before parsing/storage. Do not
+                        // replace a newer inbound contact with this older metadata completion.
                         learned = Some((idx.name.clone(), via.clone()));
-                        st.via = Some(via);
                         st.error = None;
                         asks = Some((idx.link.clone(), idx.secrets.clone(), idx.entries_v.clone()));
                         st.index = Some(idx);
                     }
                     Err(e) => {
-                        st.via = None;
+                        // Work failure does not undo transport-authenticated contact.
                         st.error = Some(format!("{e:#}"));
+                        needs_check=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
                     }
                 }
             }
+            if needs_check {self.recheck_failed_peer(&p.id,&ticket);}
             if let Some((name, via)) = learned {
                 // Saved with the time and the name the device gave itself, so "last seen" survives a restart and a rename shows.
                 let changed = {
@@ -3138,20 +3404,22 @@ impl Inner {
             if let Some(d) = secrets {
                 let have = self.received.lock().unwrap().get(&p.id).map(|(x, _)| x.clone());
                 if have.as_deref() != Some(d.as_str()) {
-                    match self.fetch_secrets(&p.id).await {
-                        Ok(m) => {
+                    match self.current_metadata_step(&ticket,self.fetch_secrets(&p.id)).await {
+                        None=>continue,
+                        Some(Ok(m)) => {
                             self.received.lock().unwrap().insert(p.id.clone(), (secrets_digest(&m), Some(m)));
                         }
-                        Err(e) => self.note(format!("Keys from {}: {e:#}", p.name)),
+                        Some(Err(e)) => self.note(format!("Keys from {}: {e:#}", p.name)),
                     }
                 }
             }
             // A device that says its entry points are not the same as these (an older one says nothing and is not asked).
             if let Some(v) = entries_v {
                 if v != self.entries_version() && self.entries_seen.lock().unwrap().get(&p.id) != Some(&v) {
-                    match self.fetch_entries(&p.id).await {
-                        Ok(list) => self.take_entries(&p.id, &p.name, list, v),
-                        Err(e) => self.note(format!("Entry points from {}: {e:#}", p.name)),
+                    match self.current_metadata_step(&ticket,self.fetch_entries(&p.id)).await {
+                        None=>continue,
+                        Some(Ok(list)) => self.take_entries(&p.id, &p.name, list, v),
+                        Some(Err(e)) => self.note(format!("Entry points from {}: {e:#}", p.name)),
                     }
                 }
             }
@@ -3197,8 +3465,11 @@ impl Inner {
 
     async fn fetch_index(&self, peer: &str, closed: &AtomicU32) -> Result<(RemoteIndex, String)> {
         let (bytes, via) = self.net.ask(peer, Ask::Index, closed).await?;
+        self.contact(peer,Some(via.clone()));
         self.asked_full.fetch_add(1, Ordering::Relaxed);
-        Ok((serde_json::from_slice(&bytes).context("the file list from the device is not valid")?, via))
+        let index:RemoteIndex=serde_json::from_slice(&bytes).context("the file list from the device is not valid")?;
+        self.net.learn_contact(peer,index.contact);
+        Ok((index,via))
     }
 
     /// Who has `hash` (by their last index), us excluded, among the devices `share` is kept with.
@@ -3423,21 +3694,37 @@ impl Inner {
                 size: entry.size,
                 done: 0,
                 from: providers.iter().map(|p| self.peer_name(p)).collect(),
+                provider_ids:providers.clone(),progress_observed:tokio::time::Instant::now(),verified_at_ms:None,via:None,
             });
+            let epochs=|run:&Run|run.transfer.as_ref().map(|t|t.provider_ids.as_slice()).unwrap_or(&providers).iter().map(|id|run.peers.get(id).map(|p|p.file_epoch.clone())).collect::<Vec<_>>();
+            let mut transfer_epochs=epochs(&self.run.lock().unwrap());
             let mut stream = self.net.fetch(self.store.raw(), hash, providers.clone()).await?;
             let mut failed = None;
             let mut too_slow = false;
             let mut over_cap = false;
-            let mut last_progress = Instant::now();
+            let mut last_progress = tokio::time::Instant::now();
+            let mut last_verified=0;
             loop {
                 // Woken every second even when nothing arrives, so a pause or a stalled path is noticed.
                 match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
                     Ok(None) => break,
-                    Ok(Some(item)) => match item {
-                        FetchEvent::Progress(n) => {
-                            last_progress = Instant::now();
+                    Ok(Some(item)) => {
+                        if let FetchEvent::Verified{peer,bytes,via,at,at_ms,verified_at,verified_at_ms}=&item {
+                            // Proof-verified file responses are authenticated roundtrips too. Only the
+                            // still-owned file epoch may renew health; retired carrier completions
+                            // retain their chunks without relabelling a promoted successor.
+                            let owned=providers.iter().position(|id|id==peer).is_some_and(|i|{
+                                let run=self.run.lock().unwrap();run.peers.get(peer).zip(transfer_epochs[i].as_ref()).is_some_and(|(p,epoch)|Arc::ptr_eq(&p.file_epoch,epoch))
+                            });
+                            if owned {let ticket=self.contact_ticket(peer);self.apply_probe(peer,&ticket,transport::RouteProbe::Authenticated{via:via.clone(),at:*at,unix_ms:*at_ms,file_changed:false,promotion:None});}
+                            if let Some(t)=self.run.lock().unwrap().transfer.as_mut(){if *bytes>t.done {t.verified_at_ms=Some(*verified_at_ms);t.via=via.clone();t.progress_observed= *verified_at;}}
+                        }
+                        let verified=matches!(item,FetchEvent::Verified{..});
+                        match item {
+                        FetchEvent::Progress(n)|FetchEvent::Verified{bytes:n,..} => {
+                            if n>last_verified {last_verified=n;last_progress=tokio::time::Instant::now();}
                             if let Some(t) = self.run.lock().unwrap().transfer.as_mut() {
-                                t.done = n;
+                                if n>t.done {t.done=n;if !verified{t.progress_observed=tokio::time::Instant::now();}}
                             }
                             #[cfg(feature = "test-hooks")]
                             if n > 0 && self.dir.join("drop-fetch-mid").exists() {
@@ -3456,7 +3743,7 @@ impl Inner {
                                         tokio::time::sleep(Duration::from_millis(50)).await;
                                     }
                                     let _ = std::fs::remove_file(self.dir.join("hold-fetch.held"));
-                                    last_progress = Instant::now();
+                                    last_progress = tokio::time::Instant::now();
                                 }
                             }
                         }
@@ -3469,7 +3756,7 @@ impl Inner {
                             failed = Some(m);
                             over_cap = true;
                         }
-                    },
+                    }},
                     Err(_) => {}
                 }
                 if !self.may_use_network() {
@@ -3477,9 +3764,22 @@ impl Inner {
                     failed = Some("paused, no network it may use".into());
                     break;
                 }
-                if last_progress.elapsed() > STALL {
-                    failed = Some("no data for 20 seconds".into());
-                    break;
+                let next_epochs=epochs(&self.run.lock().unwrap());
+                let changed=next_epochs.iter().zip(&transfer_epochs).any(|(a,b)|match(a,b){(Some(a),Some(b))=>!Arc::ptr_eq(a,b),(None,None)=>false,_=>true});
+                if changed {
+                    // Cancel only this stale fetch future. Store-verified chunks survive and the next
+                    // fetch chooses the authenticated replacement affinity, with a small first window.
+                    drop(stream);
+                    let eligible=providers.iter().filter(|p|!self.over_cap(p,entry.size)&&self.class_allows(self.class_of(p),&sh.id,entry.size)).cloned().collect::<Vec<_>>();
+                    if eligible.is_empty(){failed=Some("waiting for an eligible file route".into());too_slow=true;break;}
+                    stream=self.net.fetch(self.store.raw(),hash,eligible).await?;
+                    transfer_epochs=next_epochs;
+                }
+                // Heartbeats never renew verified progress. A healthy authenticated carrier can
+                // carry a legitimate large window longer than 20s without losing that window.
+                let authenticated_provider=self.run.lock().unwrap().peers.iter().any(|(id,p)|providers.contains(id)&&p.contact_observed.is_some_and(|at|at.elapsed()<Duration::from_secs(28)));
+                if last_progress.elapsed()>STALL && !authenticated_provider {
+                    for peer in &providers{let ticket=self.contact_ticket(peer);self.recheck_failed_peer(peer,&ticket);}
                 }
             }
             let done = self.run.lock().unwrap().transfer.as_ref().map(|t| t.done).unwrap_or(0);
@@ -3784,6 +4084,10 @@ fn rns_ifaces(cfg: &Config, entries: &[entries::EntryPoint]) -> Vec<cache_rns::I
 
 /// What the network asks of the engine: answers linking requests that carry the code being shown, and the questions of linked devices.
 impl Serve for Inner {
+    fn connector_changed(self:Arc<Self>,observed:Instant){let mut pending=self.connector_pending.lock().unwrap();*pending=Some(pending.map_or(observed,|old|old.min(observed)));drop(pending);self.connector_wake.notify_one();}
+    fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
+    fn authenticated_contact(&self,peer:&str,via:Option<String>){self.inbound_contact(peer,via,Instant::now());}
+    fn authenticated_contact_at(&self,peer:&str,via:Option<String>,observed:Instant){self.inbound_contact(peer,via,observed);}
     fn pair_hello(&self, peer: &str, bytes: &[u8]) -> Vec<u8> {
         let hello: Option<PairHello> = serde_json::from_slice(bytes).ok();
         let ok = {
@@ -4097,6 +4401,9 @@ fn add_peer(inner: &Inner, id: &str, name: &str, unconfirmed: bool) {
 impl SyncEngine {
     /// Opens (or creates) the identity, store and settings in `cfg.dir`, binds the endpoint and starts the sync rounds.
     pub fn open(cfg: Config) -> Result<SyncEngine> {
+        Self::open_using(cfg,||Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?))
+    }
+    fn open_using(cfg:Config,runtime:impl FnOnce()->Result<tokio::runtime::Runtime>)->Result<SyncEngine>{
         let diagnostic = diagnostics::EngineGuard::new();
         let steps = OpenSteps(Instant::now());
         steps.step("started");
@@ -4108,7 +4415,7 @@ impl SyncEngine {
                 return Err(e);
             }
         };
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?;
+        let rt=runtime()?;
         let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation())) {
             Ok(v) => v,
             Err(e) => {
@@ -4183,6 +4490,7 @@ impl SyncEngine {
         rt.spawn(async move { inner5.notice_loop().await });
         let inner6 = inner.clone();
         rt.spawn(async move { inner6.resume_loop().await });
+        let recovery=inner.clone();rt.spawn(async move{recovery.liveness_loop().await;});
         if let Some(secs) = cfg.lifetime_secs {
             let inner4 = inner.clone();
             let net4 = inner.net.clone();
@@ -4305,6 +4613,13 @@ impl SyncEngine {
             short: Mutex::new(None),
             code_skew_ms: AtomicU64::new(0),
             run: Mutex::new(Run::default()),
+            #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+            internal_fault:internal_fault::Control::default(),
+            connector_changed:Notify::new(),
+            connector_pending:Mutex::new(None),
+            connector_wake:Notify::new(),
+            route_task:Mutex::new(None),
+            runtime:tokio::runtime::Handle::current(),
             wanted,
             wake: Notify::new(),
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
@@ -4510,6 +4825,12 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            "internal_fault"=>{
+                #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+                {Ok(inner.internal_fault.call(args,inner.net.internal_fault_targets()))}
+                #[cfg(not(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios"))))]
+                {Ok(json!({"schemaVersion":1,"enabled":false,"ok":false,"code":"not_compiled"}))}
+            },
             "bluetooth_start" => {
                 // FFI callers have no Tokio context. CoreBluetooth prepares asynchronously, and that task must belong to
                 // this engine's long-lived runtime rather than an absent or unrelated caller runtime.
@@ -5180,10 +5501,15 @@ impl SyncEngine {
             }
             "set_policy" => {
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
-                    inner.network.store(n, Ordering::Relaxed);
+                    if inner.network.swap(n,Ordering::Relaxed)!=n {inner.recheck_routes(true);}
                 }
                 if let Some(ip) = args.get("ip_network").and_then(|v| v.as_bool()) {
-                    self.rt.block_on(inner.net.set_ip_allowed(ip))?;
+                    if inner.net.ip_allowed()!=ip {
+                        let deadline=tokio::time::Instant::now()+Duration::from_secs(28);
+                        let epoch=inner.prepare_route_check(true);
+                        self.rt.block_on(inner.net.set_ip_allowed(ip))?;
+                        inner.launch_route_check(epoch,deadline,true);
+                    }
                 }
                 if let Some(r) = args.get("reserve_bytes").and_then(|v| v.as_u64()) {
                     inner.reserve.store(r, Ordering::Relaxed);
@@ -5193,8 +5519,7 @@ impl SyncEngine {
             }
             "network_changed" => {
                 // The phone moved between Wi-Fi and mobile data: find new paths at once.
-                let net = inner.net.clone();
-                self.rt.block_on(async move { net.network_change().await });
+                inner.recheck_routes(true);
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
             }
@@ -5225,7 +5550,10 @@ impl SyncEngine {
                 }
                 let free = st.index.as_ref().and_then(|i| i.free_bytes);
                 json!({
-                    "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": st.via.clone().or(p.via.clone()), "live": st.last_seen.is_some(), "error": st.error,
+                    "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": if st.connection_state==ConnectionState::Idle {st.via.clone().or(p.via.clone())} else {st.via.clone()}, "live": st.connection_state==ConnectionState::Connected && st.last_seen.is_some(), "error": st.error,
+                    "connection_state":st.connection_state,
+                    "last_inbound_ms":st.inbound_seen,"inbound_via":st.inbound_via,
+                    "recovery_late":st.recovery_late,"recovery_elapsed_ms":st.recovery_elapsed_ms,
                     "free_bytes": free,
                     "link": p.link.as_ref().map(|l| l.v.clone()), "link_t": p.link.as_ref().map(|l| l.t),
                     "link_known": st.index.as_ref().map(|i| i.links).unwrap_or(false),
@@ -5322,6 +5650,9 @@ impl SyncEngine {
     /// Stops the rounds, closes connections and flushes the store.
     pub fn close(self) {
         self.inner.stop.store(true, Ordering::Relaxed);
+        if let Some(task)=self.inner.route_task.lock().unwrap().take(){task.abort();}
+        self.inner.connector_changed.notify_waiters();
+        self.inner.connector_wake.notify_one();
         self.inner.wake.notify_one();
         self.inner.notice_wake.notify_one();
         let net = self.inner.net.clone();

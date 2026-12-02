@@ -48,9 +48,13 @@ use prns_runtime::runtime::{AttachedInterface, Fleet, InterfaceSupervisor};
 
 use contract::{send_frame_duplex, BleDuplexOutcome, BleFrameForwarder};
 
+#[cfg(feature="internal-acceptance")]
+type AcceptanceFilter=Arc<dyn Fn(bool,usize,bool)->bool+Send+Sync>;
 struct PeerInbound<'a, Seam> {
     seam: &'a mut Seam,
     status: &'a TokioInterfaceStatus,
+    #[cfg(feature="internal-acceptance")]
+    filter:Option<AcceptanceFilter>,
 }
 
 impl<Seam: InterfaceSeam> BleFrameForwarder for PeerInbound<'_, Seam> {
@@ -58,6 +62,8 @@ impl<Seam: InterfaceSeam> BleFrameForwarder for PeerInbound<'_, Seam> {
 
     async fn forward(&mut self, frame: &[u8]) -> Result<(), Self::Error> {
         self.status.add_rx(frame.len() as u64);
+        #[cfg(feature="internal-acceptance")]
+        if let Some(filter)=&self.filter {if filter(true,frame.len(),false){return Ok(());}filter(true,frame.len(),true);}
         self.seam.next_inbound(frame).await;
         Ok(())
     }
@@ -94,6 +100,8 @@ pub struct BluetoothPeer<Src, Snk> {
     policy: EffectiveInterfacePolicy,
     status: TokioInterfaceStatus,
     closed: Option<ClosedSignal>,
+    #[cfg(feature="internal-acceptance")]
+    filter:Option<AcceptanceFilter>,
 }
 
 impl<Src: BleSource, Snk: BleSink> BluetoothPeer<Src, Snk> {
@@ -126,9 +134,13 @@ impl<Src: BleSource, Snk: BleSink> BluetoothPeer<Src, Snk> {
             policy,
             status: TokioInterfaceStatus::new_unaccounted(id, ConnectionState::Connected),
             closed: None,
+            #[cfg(feature="internal-acceptance")]
+            filter:None,
         }
     }
 
+    #[cfg(feature="internal-acceptance")]
+    fn with_filter(mut self,filter:Option<AcceptanceFilter>)->Self{self.filter=filter;self}
     fn report_close_to(
         mut self,
         address: BleAddress,
@@ -203,6 +215,8 @@ impl<Src: BleSource, Snk: BleSink> Interface for BluetoothPeer<Src, Snk> {
                     #[cfg(feature="cache-diagnostics")]
                     tracing::info!(target:"cache::diagnostics",parent:&diagnostic_receive,operationCode=6u64,phaseCode=4u64,outcomeCode=0u64,reasonCode=0u64,bytes=frame.len() as u64,inbound=true);
                     self.status.add_rx(frame.len() as u64);
+                    #[cfg(feature="internal-acceptance")]
+                    if let Some(filter)=&self.filter {if filter(true,frame.len(),false){continue;}filter(true,frame.len(),true);}
                     seam.next_inbound(frame).await;
                 }
                 outbound = seam.next_outbound() => {
@@ -218,12 +232,17 @@ impl<Src: BleSource, Snk: BleSink> Interface for BluetoothPeer<Src, Snk> {
                     }
                     pending_outbound[..outbound_len].copy_from_slice(outbound);
                     seam.accept_outbound_custody();
+                    #[cfg(feature="internal-acceptance")]
+                    if self.filter.as_ref().is_some_and(|f|f(false,outbound_len,false)){seam.complete_outbound(OutboundDisposition::Sent);continue;}
                     #[cfg(feature="cache-diagnostics")]
                     let diagnostic_send=tracing::info_span!(target:"cache::diagnostics","ble_send",operationCode=6u64,objectKindCode=9u64,objectGeneration=self.diagnostic_object,inbound=false);
                     let send=send_frame_duplex(
                         &mut self.source, &mut self.sink,
                         &pending_outbound[..outbound_len], &mut buf,
-                        PeerInbound { seam: &mut seam, status: &self.status },
+                        PeerInbound { seam: &mut seam, status: &self.status,
+                            #[cfg(feature="internal-acceptance")]
+                            filter:self.filter.clone(),
+                        },
                     );
                     #[cfg(feature="cache-diagnostics")]
                     let send=send.instrument(diagnostic_send.clone());
@@ -266,6 +285,8 @@ impl<Src: BleSource, Snk: BleSink> Interface for BluetoothPeer<Src, Snk> {
                     #[cfg(feature="cache-diagnostics")]
                     tracing::info!(target:"cache::diagnostics",parent:&diagnostic_send,operationCode=6u64,phaseCode=4u64,outcomeCode=0u64,reasonCode=0u64,bytes=outbound_len as u64,inbound=false);
                     self.status.add_tx(outbound_len as u64);
+                    #[cfg(feature="internal-acceptance")]
+                    if let Some(filter)=&self.filter{filter(false,outbound_len,true);}
                     seam.complete_outbound(OutboundDisposition::Sent);
                 }
             }
@@ -458,6 +479,9 @@ struct BluetoothAutoShared {
     discovery_groups: watch::Sender<DiscoveryGroupSet>,
     applied_discovery_groups: watch::Sender<DiscoveryGroupSet>,
     discovery_group_replacement: AsyncMutex<()>,
+    connector_observer:Mutex<Option<Arc<dyn Fn(std::time::Instant)+Send+Sync>>>,
+    #[cfg(feature="internal-acceptance")]
+    data_filter:Mutex<Option<AcceptanceFilter>>,
     up: AtomicBool,
     failed: AtomicBool,
     failure_reason: Mutex<Option<&'static str>>,
@@ -481,6 +505,9 @@ impl BluetoothAutoStatus {
                 discovery_groups: groups,
                 applied_discovery_groups: applied_groups,
                 discovery_group_replacement: AsyncMutex::new(()),
+                connector_observer:Mutex::new(None),
+                #[cfg(feature="internal-acceptance")]
+                data_filter:Mutex::new(None),
                 up: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 failure_reason: Mutex::new(None),
@@ -490,15 +517,22 @@ impl BluetoothAutoStatus {
         }
     }
 
+    #[cfg(feature="internal-acceptance")]
+    pub fn set_data_filter(&self,filter:AcceptanceFilter){*self.shared.data_filter.lock().unwrap()=Some(filter);}
+    #[cfg(feature="internal-acceptance")]
+    fn data_filter(&self)->Option<AcceptanceFilter>{self.shared.data_filter.lock().unwrap().clone()}
+    pub fn set_connector_observer(&self,observer:Arc<dyn Fn(std::time::Instant)+Send+Sync>){*self.shared.connector_observer.lock().unwrap()=Some(observer);}
+    fn connector_changed(&self,observed:std::time::Instant){let observer=self.shared.connector_observer.lock().unwrap().clone();if let Some(observer)=observer{observer(observed);}}
     fn mark_up(&self) {
-        self.shared.up.store(true, Ordering::Relaxed);
+        if !self.shared.up.swap(true, Ordering::Relaxed){self.connector_changed(std::time::Instant::now());}
     }
 
     pub(crate) fn mark_failed(&self, reason: Option<&'static str>) {
-        self.shared.failed.store(true, Ordering::Relaxed);
+        let changed=!self.shared.failed.swap(true, Ordering::Relaxed);
         if let Ok(mut slot) = self.shared.failure_reason.lock() {
             *slot = reason;
         }
+        if changed{self.connector_changed(std::time::Instant::now());}
     }
 
     #[cfg(any(
@@ -611,9 +645,12 @@ impl BluetoothAutoStatus {
                 *last_member_at = Some(Instant::now());
             }
         }
-        if let Ok(mut slot) = self.shared.members.lock() {
-            *slot = members;
-        }
+        let observed=std::time::Instant::now();
+        let changed=if let Ok(mut slot) = self.shared.members.lock() {
+            let changed=slot.len()!=members.len() || members.iter().any(|new|!slot.iter().any(|old|old.same_instance(new)));
+            *slot = members;changed
+        }else{false};
+        if changed{self.connector_changed(observed);}
     }
 }
 
@@ -891,6 +928,8 @@ where
                                 &mut members,
                                 &mut backend,
                                 policy,
+                                #[cfg(feature="internal-acceptance")]
+                                status.data_filter(),
                             );
                             #[cfg(feature="cache-diagnostics")]
                             apply.instrument(diagnostic_operation.clone()).await;
@@ -1046,6 +1085,8 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
     members: &mut HashMap<BleIdentity, TokioMember>,
     backend: &mut B,
     policy: EffectiveInterfacePolicy,
+    #[cfg(feature="internal-acceptance")]
+    data_filter:Option<AcceptanceFilter>,
 ) where
     B: BleBackend<MAX_PEERS>,
     B::Link: 'static,
@@ -1067,6 +1108,8 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
                     let (source, sink) = held.into_data();
                     let member = BluetoothPeer::with_policy(identity, source, sink, policy)
                         .report_close_to(address, closed.clone());
+                    #[cfg(feature="internal-acceptance")]
+                    let member=member.with_filter(data_filter.clone());
                     let status = member.status();
                     let attached = fleet.add(member);
                     members.insert(

@@ -312,9 +312,11 @@ struct ManagerSignals {
 }
 
 #[derive(Clone)]
-struct ManagerSignalSender(watch::Sender<ManagerSignals>);
+struct ManagerSignalSender(watch::Sender<ManagerSignals>, std::sync::Arc<super::connector::NativeHooks>);
 
 impl ManagerSignalSender {
+    fn observe_power(&self,central:bool,powered:bool,observed:std::time::Instant){self.1.power(central,powered,observed);}
+    fn connector_changed(&self,observed:std::time::Instant){self.1.changed(observed);}
     fn central_powered(&self) {
         self.0.send_modify(|signals| {
             signals.central_powered_generation = signals.central_powered_generation.wrapping_add(1);
@@ -350,8 +352,9 @@ impl ManagerSignalSender {
 
 fn manager_signal_channel() -> (ManagerSignalSender, watch::Receiver<ManagerSignals>) {
     let (sender, receiver) = watch::channel(ManagerSignals::default());
-    (ManagerSignalSender(sender), receiver)
+    (ManagerSignalSender(sender,std::sync::Arc::default()), receiver)
 }
+fn manager_signal_channel_with_hooks(hooks:std::sync::Arc<super::connector::NativeHooks>)->(ManagerSignalSender,watch::Receiver<ManagerSignals>){let(mut sender,receiver)=manager_signal_channel();sender.1=hooks;(sender,receiver)}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sighting {

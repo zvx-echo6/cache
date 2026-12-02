@@ -1,0 +1,465 @@
+//! Deterministic transport controls around the production engine, never a second engine implementation.
+use super::*;
+use crate::transport::{Ask,BoxFut,BoxStream,FetchEvent,PairTarget};
+use std::cell::RefCell;
+thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
+#[derive(Default)]
+struct Control {fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64}
+pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
+    CONTROL.with(|slot|slot.borrow().clone().map(|control|Arc::new(Network{base,control}) as Arc<dyn Transport>))
+}
+struct Network {base:Arc<dyn Transport>,control:Arc<Control>}
+impl Transport for Network {
+    fn probe_route<'a>(&'a self,_:&'a str)->BoxFut<'a,transport::RouteProbe> {
+        self.control.probe_calls.fetch_add(1,Ordering::Relaxed);
+        Box::pin(async move {match self.control.probe_result.load(Ordering::Relaxed) {
+            1=>transport::RouteProbe::observed(Some("entry:test".into())).file_change(self.control.successful_probes.fetch_add(1,Ordering::Relaxed)==0),
+            2=>transport::RouteProbe::Failed,
+            3=>std::future::pending().await,
+            _=>transport::RouteProbe::Unknown,
+        }})
+    }
+
+    fn id(&self)->String{self.base.id()}
+    fn ask<'a>(&'a self,_:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
+        self.control.whole_calls.fetch_add(1,Ordering::Relaxed);Box::pin(async move {if self.control.hold.load(Ordering::Relaxed){std::future::pending::<()>().await;}bail!("whole request on slow route must not be used")})
+    }
+    fn ask_fast<'a>(&'a self,_:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
+        self.control.fast_calls.fetch_add(1,Ordering::Relaxed);
+        Box::pin(async move {if self.control.fast.load(Ordering::Relaxed){Ok((if self.control.malformed.load(Ordering::Relaxed){b"not json".to_vec()}else{br#"{"name":"peer","shares":[]}"#.to_vec()},"direct".into()))}else{bail!("fast route failed")}})
+    }
+    fn ask_delta<'a>(&'a self,_:&'a str,_:transport::Delta,_:Vec<u8>,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>>{Box::pin(async{Err(anyhow::Error::new(transport::TooSlow))})}
+    fn speed(&self,_:&str)->transport::Speed{if self.control.window_source.lock().unwrap().is_some(){return transport::Speed::Medium;}if self.control.hold.load(Ordering::Relaxed){transport::Speed::Fast}else{transport::Speed::Slow}}
+    fn ip_allowed(&self)->bool{self.control.ip.load(Ordering::Relaxed)}
+    fn pair(&self,to:PairTarget,hello:Vec<u8>)->BoxFut<'_,Result<Vec<u8>>>{self.base.pair(to,hello)}
+    fn link_addr(&self)->BoxFut<'_,(EndpointAddr,Option<String>)>{self.base.link_addr()}
+    fn allow(&self,p:&str){self.base.allow(p)}
+    fn disallow(&self,p:&str){self.base.disallow(p)}
+    fn fetch<'a>(&'a self,store:&'a Store,hash:Hash,providers:Vec<String>)->BoxFut<'a,Result<BoxStream<FetchEvent>>>{
+        let source=self.control.window_source.lock().unwrap().clone();
+        if let Some(source)=source {
+            self.control.fetch_calls.fetch_add(1,Ordering::Relaxed);let store=store.clone();let peer=providers[0].clone();
+            let size=match source.status(&hash).unwrap(){cache_store::Status::Complete{size}=>size,_=>panic!("complete fixture source")};
+            return Box::pin(async move{Ok(Box::pin(n0_future::stream::unfold(0u64,move|at|{
+                let source=source.clone();let store=store.clone();let peer=peer.clone();
+                async move{
+                    if at>=size.div_ceil(1024){return None;}
+                    tokio::time::sleep(Duration::from_secs(13)).await;
+                    let end=(at+256).min(size.div_ceil(1024));let ranges=cache_store::ChunkRanges::from(cache_store::ChunkNum(at)..cache_store::ChunkNum(end));
+                    let encoded=source.encode_ranges_to_vec(&hash,&ranges).unwrap();store.import_ranges(&hash,&ranges,&encoded).unwrap();
+                    Some((FetchEvent::Verified{verified_at:tokio::time::Instant::now(),verified_at_ms:now_ms(),peer,bytes:(end*1024).min(size),via:Some("bluetooth".into()),at:tokio::time::Instant::now(),at_ms:now_ms()},end))
+                }
+            })) as BoxStream<FetchEvent>)})
+        }
+        let payload=self.control.fetch_payload.lock().unwrap().clone();
+        if let Some(payload)=payload {
+            let call=self.control.fetch_calls.fetch_add(1,Ordering::Relaxed);let control=self.control.clone();let store=store.clone();
+            return Box::pin(async move {
+                if call==0{return Ok(Box::pin(HeartbeatFetch{control,beat:tokio::time::interval(Duration::from_secs(5))}) as BoxStream<FetchEvent>);}
+                Ok(Box::pin(n0_future::stream::once_future(async move{
+                    let first=cache_store::ChunkRanges::from(cache_store::ChunkNum(0)..cache_store::ChunkNum(16));
+                    assert!(matches!(store.status(&hash).unwrap(),cache_store::Status::Partial{have,..} if have.is_superset(&first)),"verified first16KiB must survive stale-stream cancellation");
+                    let added=store.add_bytes(&payload).unwrap();assert_eq!(added.hash,hash);
+                    FetchEvent::Verified{verified_at:tokio::time::Instant::now(),verified_at_ms:now_ms(),peer:"peer".into(),at:tokio::time::Instant::now(),bytes:payload.len() as u64,via:Some("wifi".into()),at_ms:now_ms()}
+                })) as BoxStream<FetchEvent>)
+            });
+        }
+        self.base.fetch(store,hash,providers)
+    }
+    fn network_change(&self)->BoxFut<'_,()>{Box::pin(async{})}
+    fn addresses(&self)->(Option<String>,Vec<String>){self.base.addresses()}
+    fn port(&self)->Option<u16>{self.base.port()}
+    fn shutdown(&self)->BoxFut<'_,()>{self.base.shutdown()}
+}
+fn engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine) {
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(control));
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600})).unwrap());
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);(dir,e)
+}
+#[test]
+fn slow_summary_failure_uses_healthy_fast_alternative_without_full_slow_index() {
+    let c=Arc::new(Control::default());c.ip.store(true,Ordering::Relaxed);c.fast.store(true,Ordering::Relaxed);
+    let (_dir,e)=engine(c.clone());e.inner.summary_peers.lock().unwrap().insert("peer".into());
+    let result=e.rt.block_on(e.inner.fetch_remote("peer",&AtomicU32::new(0)));
+    assert!(result.is_ok(),"a failed slow summary must not hide a healthy fast alternative: {result:?}");
+    assert_eq!(result.unwrap().1,"direct");assert_eq!(c.fast_calls.load(Ordering::Relaxed),1);assert_eq!(c.whole_calls.load(Ordering::Relaxed),0);e.close();
+}
+#[test]
+fn denied_fast_alternative_preserves_slow_policy_without_full_index() {
+    let c=Arc::new(Control::default());let (_dir,e)=engine(c.clone());e.inner.summary_peers.lock().unwrap().insert("peer".into());
+    assert!(e.rt.block_on(e.inner.fetch_remote("peer",&AtomicU32::new(0))).is_err());
+    assert_eq!(c.fast_calls.load(Ordering::Relaxed),0);assert_eq!(c.whole_calls.load(Ordering::Relaxed),0);e.close();
+}
+
+#[test]
+fn authenticated_inbound_contact_fences_old_probe_failure_and_unknown_route_stays_unknown() {
+    let (_dir,e)=engine(Arc::new(Control::default()));
+    let old=e.inner.contact_ticket("peer");
+    e.inner.contact("peer",Some("bluetooth".into()));
+    e.inner.apply_probe("peer",&old,transport::RouteProbe::Failed);
+    {let run=e.inner.run.lock().unwrap();let st=&run.peers["peer"];
+        assert_eq!(st.connection_state,ConnectionState::Connected);assert_eq!(st.via.as_deref(),Some("bluetooth"));}
+    let current=e.inner.contact_ticket("peer");
+    e.inner.apply_probe("peer",&current,transport::RouteProbe::Connected(None));
+    {let run=e.inner.run.lock().unwrap();let st=&run.peers["peer"];
+        assert_eq!(st.connection_state,ConnectionState::Connected);assert_eq!(st.via,None);assert!(st.last_seen.is_some());}
+    e.close();
+}
+#[test]
+fn connector_change_fences_old_contact_and_old_probe_completions() {
+    let (_dir,e)=engine(Arc::new(Control::default()));
+    let old=e.inner.contact_ticket("peer");
+    e.inner.run.lock().unwrap().connector=Arc::new(());
+    e.rt.block_on(CONTACT_EPOCH.scope(old.epoch.clone(),async {e.inner.contact("peer",Some("wifi".into()));}));
+    e.inner.apply_probe("peer",&old,transport::RouteProbe::Connected(Some("wifi".into())));
+    assert!(e.inner.run.lock().unwrap().peers["peer"].last_seen.is_none());
+    let current=e.inner.contact_ticket("peer");
+    e.inner.apply_probe("peer",&current,transport::RouteProbe::Failed);
+    assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Unreachable);
+    e.inner.apply_probe("peer",&current,transport::RouteProbe::Unknown);
+    assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Checking);
+    e.close();
+}
+
+#[test]
+fn connector_check_does_not_wait_for_long_metadata_or_file_round_lock() {
+    let c=Arc::new(Control::default());c.probe_result.store(1,Ordering::Relaxed);
+    let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        // An existing file round owns this lock. Connector checks must not acquire or abort it.
+        let held=e.inner.round.lock().await;
+        e.inner.network.store(true,Ordering::Relaxed);
+        let began=tokio::time::Instant::now();e.inner.recheck_routes(true);
+        tokio::time::timeout(Duration::from_secs(2),async {
+            loop {if e.inner.run.lock().unwrap().peers.get("peer").is_some_and(|s|s.connection_state==ConnectionState::Connected){break;}tokio::task::yield_now().await;}
+        }).await.unwrap();
+        assert!(began.elapsed()<Duration::from_secs(28));
+        assert!(e.inner.round.try_lock().is_err(),"the transfer round remains owned");
+        assert_eq!(e.inner.run.lock().unwrap().peers["peer"].via.as_deref(),Some("entry:test"));
+        drop(held);
+    });e.close();
+}
+
+#[test]
+fn connector_change_cancels_superseded_metadata_without_waiting_its_transfer_budget() {
+    let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);c.probe_result.store(1,Ordering::Relaxed);
+    let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        let inner=e.inner.clone();let mut round=tokio::spawn(async move{inner.fetch_current_metadata("peer",&AtomicU32::new(0)).await});
+        tokio::time::timeout(Duration::from_secs(2),async {while c.whole_calls.load(Ordering::Relaxed)==0 {tokio::task::yield_now().await;}}).await.unwrap();
+        e.inner.network.store(true,Ordering::Relaxed);
+        e.inner.recheck_routes(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2),&mut round).await.unwrap().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(2),async {loop {if e.inner.run.lock().unwrap().peers["peer"].connection_state==ConnectionState::Connected {break;}tokio::task::yield_now().await;}}).await.unwrap();
+        let run=e.inner.run.lock().unwrap();assert_eq!(run.peers["peer"].error,None);assert_eq!(run.peers["peer"].via.as_deref(),Some("entry:test"));
+        assert!(c.hold.load(Ordering::Relaxed));
+    });e.close();
+}
+#[test]
+fn actual_check_deadline_keeps_unknown_instead_of_fabricating_unreachable() {
+    let c=Arc::new(Control::default());c.probe_result.store(3,Ordering::Relaxed);
+    let (_dir,e)=engine(c);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        e.inner.network.store(true,Ordering::Relaxed);
+        let start=tokio::time::Instant::now();e.inner.recheck_routes(true);
+        tokio::time::timeout(Duration::from_secs(30),async {
+            loop {if e.inner.route_task.lock().unwrap().as_ref().is_some_and(|t|t.is_finished()){break;}tokio::time::sleep(Duration::from_millis(10)).await;}
+        }).await.unwrap();
+        assert!(start.elapsed()>=Duration::from_secs(12));assert!(start.elapsed()<Duration::from_secs(30));
+        let run=e.inner.run.lock().unwrap();assert_eq!(run.peers["peer"].connection_state,ConnectionState::Checking);assert_eq!(run.peers["peer"].last_seen,None);
+    });e.close();
+}
+
+#[test]
+fn all_attempts_must_definitively_fail_before_unreachable() {
+    use transport::RouteProbe::*;
+    assert_eq!(transport::RouteProbe::completed(Failed,Failed),Failed);
+    assert_eq!(transport::RouteProbe::completed(Failed,Idle),Failed);
+    assert_eq!(transport::RouteProbe::completed(Failed,Unknown),Unknown);
+    assert_eq!(transport::RouteProbe::completed(Unknown,Failed),Unknown);
+    assert_eq!(transport::RouteProbe::completed(Idle,Idle),Idle);
+    assert_eq!(transport::RouteProbe::completed(Failed,Connected(Some("bluetooth".into()))),Connected(Some("bluetooth".into())));
+    assert_eq!(transport::RouteProbe::completed(Connected(None),Unknown),Connected(None));
+}
+
+#[test]
+fn no_permitted_network_does_not_run_health_probes() {
+    let c=Arc::new(Control::default());c.probe_result.store(1,Ordering::Relaxed);
+    let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    e.inner.recheck_routes(true);
+    assert_eq!(c.probe_calls.load(Ordering::Relaxed),0);
+    assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Idle);e.close();
+}
+
+#[test]
+fn real_iroh_probe_uses_existing_authenticated_service_without_index_or_secret_application() {
+    fn open()->(tempfile::TempDir,SyncEngine){
+        let dir=tempfile::tempdir().unwrap();
+        let e=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600})).unwrap()).unwrap();
+        e.inner.network.store(false,Ordering::Relaxed);(dir,e)
+    }
+    let (_ad,a)=open();let (_bd,b)=open();
+    let aid=a.inner.me.clone();let bid=b.inner.me.clone();
+    add_peer(&a.inner,&bid,"B",false);
+    let address=b.rt.block_on(b.inner.net.link_addr()).0;
+    a.inner.net.learn_iroh(address);
+    let denied=a.rt.block_on(async{tokio::time::timeout(Duration::from_secs(10),a.inner.net.probe_route(&bid)).await});
+    assert!(!denied.as_ref().is_ok_and(|r|r.succeeded()),"unknown caller cannot get authenticated contact: {denied:?}");
+    add_peer(&b.inner,&aid,"A",false);
+    let result=a.rt.block_on(async{tokio::time::timeout(Duration::from_secs(10),a.inner.net.probe_route(&bid)).await});
+    assert!(result.as_ref().is_ok_and(|r|r.succeeded()),"{result:?}");
+    let run=b.inner.run.lock().unwrap();let st=&run.peers[&aid];assert_eq!(st.connection_state,ConnectionState::Idle);assert!(st.last_seen.is_none());assert!(st.inbound_seen.is_some());drop(run);
+    assert_eq!(a.inner.asked_full.load(Ordering::Relaxed),0);assert_eq!(b.inner.asked_full.load(Ordering::Relaxed),0);
+    b.inner.remove_peer(&aid).unwrap();
+    let former=a.rt.block_on(async{tokio::time::timeout(Duration::from_secs(10),a.inner.net.probe_route(&bid)).await});
+    assert!(!former.as_ref().is_ok_and(|r|r.succeeded()),"a former caller must fail current saved-peer auth: {former:?}");
+    a.close();b.close();
+}
+
+#[test]
+fn queued_old_authenticated_packet_cannot_relabel_new_connector_or_newer_contact() {
+    let (_dir,e)=engine(Arc::new(Control::default()));add_peer(&e.inner,"peer","peer",false);
+    let queued=Instant::now();e.inner.prepare_route_check(true);
+    e.inner.contact_at("peer",Some("wifi".into()),queued);
+    assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Idle);
+    let older=Instant::now();e.inner.contact("peer",Some("bluetooth".into()));
+    e.inner.contact_at("peer",Some("wifi".into()),older);
+    assert_eq!(e.inner.run.lock().unwrap().peers["peer"].via.as_deref(),Some("bluetooth"));e.close();
+}
+#[test]
+fn malformed_index_is_work_failure_after_authenticated_receipt() {
+    let c=Arc::new(Control::default());c.fast.store(true,Ordering::Relaxed);c.ip.store(true,Ordering::Relaxed);c.malformed.store(true,Ordering::Relaxed);
+    let (_dir,e)=engine(c);let ticket=e.inner.contact_ticket("peer");
+    let result=e.rt.block_on(e.inner.fetch_current_metadata("peer",&AtomicU32::new(0))).unwrap().1;
+    assert!(result.is_err());
+    // The production late-error health path must not undo the authenticated response.
+    e.inner.recheck_failed_peer("peer",&ticket);
+    let run=e.inner.run.lock().unwrap();let st=&run.peers["peer"];
+    assert_eq!(st.connection_state,ConnectionState::Connected);assert_eq!(st.via.as_deref(),Some("direct"));assert!(st.last_seen.is_some());drop(run);e.close();
+}
+
+#[test]
+fn probe_failures_cannot_rule_out_an_existing_file_transfer_route() {
+    let (_dir,e)=engine(Arc::new(Control::default()));
+    e.inner.run.lock().unwrap().transfer=Some(Transfer{share_id:"s".into(),share:"s".into(),path:"p".into(),size:100,done:50,from:vec!["Peer display name".into()],provider_ids:vec!["peer".into()],progress_observed:tokio::time::Instant::now(),verified_at_ms:None,via:None});
+    let ticket=e.inner.contact_ticket("peer");e.inner.apply_probe("peer",&ticket,transport::RouteProbe::Failed);
+    let run=e.inner.run.lock().unwrap();assert_eq!(run.peers["peer"].connection_state,ConnectionState::Checking);assert_eq!(run.transfer.as_ref().unwrap().done,50);drop(run);e.close();
+}
+
+#[test]
+fn admission_after_expired_change_deadline_cannot_start_a_probe() {
+    let c=Arc::new(Control::default());c.probe_result.store(1,Ordering::Relaxed);
+    let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    e.inner.network.store(true,Ordering::Relaxed);let epoch=e.inner.prepare_route_check(true);
+    e.inner.launch_route_check(epoch,tokio::time::Instant::now()-Duration::from_secs(1),true);
+    assert_eq!(c.probe_calls.load(Ordering::Relaxed),0);
+    assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Checking);e.close();
+}
+
+#[test]
+fn connector_change_cancels_followup_metadata_and_rejects_old_admission() {
+    let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);
+    let (_dir,e)=engine(c.clone());let ticket=e.inner.contact_ticket("peer");
+    e.rt.block_on(async {
+        let inner=e.inner.clone();let old=ticket.clone();
+        let mut pending=tokio::spawn(async move{inner.current_metadata_step(&old,inner.fetch_secrets("peer")).await});
+        tokio::time::timeout(Duration::from_secs(2),async{while c.whole_calls.load(Ordering::Relaxed)==0{tokio::task::yield_now().await;}}).await.unwrap();
+        e.inner.prepare_route_check(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2),&mut pending).await.unwrap().unwrap().is_none());
+        let calls=c.whole_calls.load(Ordering::Relaxed);
+        assert!(e.inner.current_metadata_step(&ticket,e.inner.fetch_entries("peer")).await.is_none());
+        // The transport method returns a lazy future; no old request is polled/admitted.
+        assert_eq!(c.whole_calls.load(Ordering::Relaxed),calls);
+    });e.close();
+}
+
+fn paused_engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine){
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(control));
+    let cfg=serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600})).unwrap();
+    let opened=SyncEngine::open_using(cfg,||Ok(tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?));
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);(dir,e)
+}
+#[test]
+fn production_watchdog_escapes_silent_stall_and_serialized_round_under_one_clock(){
+    let c=Arc::new(Control::default());c.probe_result.store(3,Ordering::Relaxed);
+    let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async{
+        let _long_round=e.inner.round.lock().await;
+        e.inner.contact("peer",Some("bluetooth".into()));let loss=tokio::time::Instant::now();
+        e.inner.network.store(true,Ordering::Relaxed);
+        // No native status/network callback: first attempt is a genuinely pending future.
+        for _ in 0..14 {tokio::time::advance(Duration::from_secs(1)).await;for _ in 0..8{tokio::task::yield_now().await;}}
+        assert!(c.probe_calls.load(Ordering::Relaxed)>=1);
+        c.probe_result.store(1,Ordering::Relaxed);
+        for _ in 0..12 {tokio::time::advance(Duration::from_secs(1)).await;for _ in 0..8{tokio::task::yield_now().await;}}
+        let run=e.inner.run.lock().unwrap();let peer=&run.peers["peer"];
+        assert_eq!(peer.connection_state,ConnectionState::Connected);
+        assert_eq!(peer.via.as_deref(),Some("entry:test"));
+        assert!(peer.contact_observed.unwrap().duration_since(loss)<Duration::from_secs(28));
+        assert!(c.probe_calls.load(Ordering::Relaxed)>=2);
+    });e.close();
+}
+#[test]
+fn inbound_only_traffic_and_late_hint_do_not_renew_roundtrip_outage_origin(){
+    let (_dir,e)=paused_engine(Arc::new(Control::default()));add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async{
+        e.inner.contact("peer",Some("bluetooth".into()));let origin=tokio::time::Instant::now();
+        e.inner.run.lock().unwrap().peers.get_mut("peer").unwrap().recovery_origin=Some(origin);
+        for _ in 0..6{
+            tokio::time::advance(Duration::from_secs(5)).await;
+            e.inner.inbound_contact("peer",Some("wifi".into()),tokio::time::Instant::now().into_std());
+        }
+        let ticket=e.inner.contact_ticket("peer");e.inner.apply_probe("peer",&ticket,transport::RouteProbe::Unknown);
+        let run=e.inner.run.lock().unwrap();let peer=&run.peers["peer"];
+        assert_eq!(peer.recovery_origin,Some(origin));assert_eq!(peer.contact_observed,Some(origin));
+        assert!(peer.inbound_at.unwrap()>origin);assert_eq!(peer.connection_state,ConnectionState::Checking);assert!(peer.recovery_late);
+    });e.close();
+}
+#[test]
+fn candidate_failure_preserves_fresh_working_route_but_all_definitive_failures_expire(){
+    let (_dir,e)=paused_engine(Arc::new(Control::default()));add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async{
+        e.inner.contact("peer",Some("bluetooth".into()));
+        e.inner.prepare_route_check(true);
+        let ticket=e.inner.contact_ticket("peer");e.inner.apply_probe("peer",&ticket,transport::RouteProbe::Failed);
+        {let run=e.inner.run.lock().unwrap();assert_eq!(run.peers["peer"].via.as_deref(),Some("bluetooth"));assert_eq!(run.peers["peer"].connection_state,ConnectionState::Connected);}
+        tokio::time::advance(Duration::from_secs(29)).await;
+        e.inner.apply_probe("peer",&ticket,transport::RouteProbe::Failed);
+        assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Unreachable);
+    });e.close();
+}
+
+struct HeartbeatFetch {control:Arc<Control>,beat:tokio::time::Interval}
+impl n0_future::Stream for HeartbeatFetch {
+    type Item=FetchEvent;
+    fn poll_next(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Option<FetchEvent>>{
+        match self.beat.poll_tick(cx){std::task::Poll::Ready(_)=>std::task::Poll::Ready(Some(FetchEvent::Progress(0))),std::task::Poll::Pending=>std::task::Poll::Pending}
+    }
+}
+impl Drop for HeartbeatFetch {fn drop(&mut self){self.control.fetch_drops.fetch_add(1,Ordering::Relaxed);}}
+#[test]
+fn actual_ensure_blob_requeues_stalled_stream_after_authenticated_upgrade_and_keeps_hash(){
+    let c=Arc::new(Control::default());c.fast.store(true,Ordering::Relaxed);c.hold.store(true,Ordering::Relaxed);c.probe_result.store(3,Ordering::Relaxed);let data=vec![0x5a;64*1024];*c.fetch_payload.lock().unwrap()=Some(data.clone());
+    let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","Friendly display name",false);
+    let hash=blake3::hash(&data).to_hex().to_string();let entry:Entry=serde_json::from_value(json!({"hash":hash,"size":data.len(),"ver":{"at":1,"by":"peer"}})).unwrap();
+    let remote:RemoteIndex=serde_json::from_value(json!({"name":"peer","shares":[{"id":"s","name":"s","index":{"files":{"p":entry.clone()}}}]})).unwrap();
+    e.inner.run.lock().unwrap().peers.entry("peer".into()).or_default().index=Some(remote);
+    let source_dir=tempfile::tempdir().unwrap();let source=Store::open(source_dir.path(),Default::default()).unwrap();let added=source.add_bytes(&data).unwrap();
+    let first=cache_store::ChunkRanges::from(cache_store::ChunkNum(0)..cache_store::ChunkNum(16));let encoded=source.encode_ranges_to_vec(&added.hash,&first).unwrap();
+    e.inner.store.raw().import_ranges(&added.hash,&first,&encoded).unwrap();
+    let share=Share{id:"s".into(),name:"s".into(),path:e.inner.dir.clone()};let full=e.inner.dir.join("p");
+    e.rt.block_on(async{
+        let _long_round=e.inner.round.lock().await;
+        e.inner.network.store(true,Ordering::Relaxed);e.inner.contact("peer",Some("bluetooth".into()));let loss=tokio::time::Instant::now();
+        let inner=e.inner.clone();let path=full.clone();let entry=entry.clone();
+        let work=tokio::spawn(async move{inner.ensure_blob(&share,"p",&path,&entry).await});
+        for _ in 0..100_000{if c.fetch_calls.load(Ordering::Relaxed)>0{break;}if work.is_finished(){panic!("fetch did not admit: {:?}",work.await);}tokio::task::yield_now().await;}
+        assert!(c.fetch_calls.load(Ordering::Relaxed)>0,"bounded fetch admission");
+        for _ in 0..10{tokio::time::advance(Duration::from_secs(1)).await;tokio::task::yield_now().await;}
+        // The alternate transport becomes able to return its authenticated receipt. The
+        // production watchdog, not this fixture, must apply it and resume pending work.
+        c.probe_result.store(1,Ordering::Relaxed);
+        for _ in 0..10{tokio::time::advance(Duration::from_secs(1)).await;for _ in 0..8{tokio::task::yield_now().await;}}
+        let result=tokio::time::timeout(Duration::from_secs(10),work).await.unwrap().unwrap().unwrap();assert_eq!(result.to_hex().to_string(),hash);assert!(loss.elapsed()<Duration::from_secs(28));
+        assert_eq!(c.fetch_calls.load(Ordering::Relaxed),2);assert_eq!(c.fetch_drops.load(Ordering::Relaxed),1);
+        assert!(e.inner.store.is_complete(result).await);
+    });e.close();
+}
+
+#[test]
+fn periodic_admission_cannot_replace_active_recovery_or_reset_its_deadline(){
+    let c=Arc::new(Control::default());c.probe_result.store(3,Ordering::Relaxed);let (_dir,e)=paused_engine(c);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async{
+        e.inner.network.store(true,Ordering::Relaxed);let epoch=e.inner.run.lock().unwrap().connector.clone();
+        e.inner.launch_route_check(epoch.clone(),tokio::time::Instant::now()+Duration::from_secs(12),false);
+        let owner=e.inner.route_task.lock().unwrap().as_ref().unwrap().id();
+        e.inner.launch_route_check(epoch,tokio::time::Instant::now()+Duration::from_secs(28),false);
+        assert_eq!(e.inner.route_task.lock().unwrap().as_ref().unwrap().id(),owner,"later admission must not restart original action clock");
+    });e.close();
+}
+
+#[cfg(feature="bluetooth")]
+#[test]
+fn actual_bridge_lifecycle_wakes_recovery_while_round_is_owned_without_duplicate_callbacks(){
+    let c=Arc::new(Control::default());c.probe_result.store(1,Ordering::Relaxed);let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    let bridge=cache_rns::bluetooth::AndroidBleBridge::new();let calls=Arc::new(AtomicU64::new(0));let count=calls.clone();let weak=Arc::downgrade(&e.inner);
+    bridge.set_connector_observer(Arc::new(move|at|{count.fetch_add(1,Ordering::Relaxed);if let Some(inner)=weak.upgrade(){inner.connector_changed(at);}}));
+    e.rt.block_on(async{
+        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
+        assert!(bridge.link_up(7,[2,0,0,0,0,7],None,true));bridge.disconnected(7);
+        for _ in 0..100{bridge.disconnected(7);}
+        assert_eq!(calls.load(Ordering::Relaxed),2,"only real admission/removal reaches engine ingress");
+        tokio::time::timeout(Duration::from_secs(2),async{loop{if e.inner.run.lock().unwrap().peers["peer"].connection_state==ConnectionState::Connected{break;}tokio::task::yield_now().await;}}).await.unwrap();
+        assert!(c.probe_calls.load(Ordering::Relaxed)>0);assert!(e.inner.round.try_lock().is_err());
+    });e.close();
+}
+
+#[test]
+fn healthy_medium_verified_windows_continue_beyond_120_seconds_without_false_stall(){
+    let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);
+    let source_dir=tempfile::tempdir().unwrap();let source=Store::open(source_dir.path(),Default::default()).unwrap();let data=vec![0x6b;3*1024*1024];let added=source.add_bytes(&data).unwrap();*c.window_source.lock().unwrap()=Some(source);
+    let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","Display name",false);let hash=added.hash.to_hex().to_string();
+    let entry:Entry=serde_json::from_value(json!({"hash":hash,"size":data.len(),"ver":{"at":1,"by":"peer"}})).unwrap();let remote:RemoteIndex=serde_json::from_value(json!({"name":"peer","shares":[{"id":"s","name":"s","index":{"files":{"p":entry.clone()}}}]})).unwrap();e.inner.run.lock().unwrap().peers.entry("peer".into()).or_default().index=Some(remote);
+    let share=Share{id:"s".into(),name:"s".into(),path:e.inner.dir.clone()};let full=e.inner.dir.join("p");
+    e.rt.block_on(async{
+        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);e.inner.contact("peer",Some("bluetooth".into()));let began=tokio::time::Instant::now();
+        let inner=e.inner.clone();let work=tokio::spawn(async move{inner.ensure_blob(&share,"p",&full,&entry).await});
+        for _ in 0..100_000{if c.fetch_calls.load(Ordering::Relaxed)>0{break;}if work.is_finished(){panic!("early fetch result: {:?}",work.await);}tokio::task::yield_now().await;}
+        assert!(c.fetch_calls.load(Ordering::Relaxed)>0);
+        // 256KiB/13s is above20KB/s. Each event imports a real Bao proof before it advances.
+        for _ in 0..160{tokio::time::advance(Duration::from_secs(1)).await;for _ in 0..8{tokio::task::yield_now().await;}}
+        let complete=tokio::time::timeout(Duration::from_secs(10),work).await.unwrap().unwrap().unwrap();assert_eq!(complete,added.hash);assert!(began.elapsed()>Duration::from_secs(120));assert_eq!(c.fetch_calls.load(Ordering::Relaxed),1);assert!(e.inner.store.is_complete(complete).await);assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Connected);
+    });e.close();
+}
+
+#[test]
+fn newer_old_carrier_progress_does_not_starve_authenticated_superior_file_promotion(){
+    let (_dir,e)=paused_engine(Arc::new(Control::default()));add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async{
+        e.inner.contact("peer",Some("bluetooth".into()));
+        e.inner.run.lock().unwrap().transfer=Some(Transfer{share_id:"s".into(),share:"s".into(),path:"p".into(),size:100,done:50,from:vec!["Display name".into()],provider_ids:vec!["peer".into()],progress_observed:tokio::time::Instant::now(),verified_at_ms:Some(now_ms()),via:Some("bluetooth".into())});
+        let ticket=e.inner.contact_ticket("peer");
+        let candidate=transport::RouteProbe::observed(Some("direct".into())).file_change(true);
+        let prior=e.inner.run.lock().unwrap().peers["peer"].file_epoch.clone();
+        tokio::time::advance(Duration::from_secs(1)).await;e.inner.contact("peer",Some("bluetooth".into()));
+        let newest=e.inner.run.lock().unwrap().peers["peer"].contact_observed;
+        e.inner.apply_probe("peer",&ticket,candidate);
+        let run=e.inner.run.lock().unwrap();let peer=&run.peers["peer"];
+        assert!(!Arc::ptr_eq(&prior,&peer.file_epoch),"valid superior candidate must release pending file despite newer old-carrier progress");
+        assert_eq!(peer.contact_observed,newest);assert_eq!(peer.via.as_deref(),Some("bluetooth"),"older candidate receipt cannot masquerade as newer health timestamp");
+    });e.close();
+}
+
+#[test]
+fn proof_expiry_is_not_serialized_behind_a_pending_auth_attempt(){
+    let c=Arc::new(Control::default());c.probe_result.store(3,Ordering::Relaxed);let (_dir,e)=paused_engine(c);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async{
+        let _round=e.inner.round.lock().await;e.inner.contact("peer",Some("bluetooth".into()));e.inner.network.store(true,Ordering::Relaxed);
+        for _ in 0..29{tokio::time::advance(Duration::from_secs(1)).await;for _ in 0..8{tokio::task::yield_now().await;}}
+        assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Checking,"no fresh proof within display envelope; pendingattempt cannot keep Connected");
+    });e.close();
+}
+
+#[cfg(feature="bluetooth")]
+#[test]
+fn actual_app_policy_enable_keeps_bluetooth_and_hot_entries_disable_revokes_old_node(){
+    let dir=tempfile::tempdir().unwrap();
+    let e=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":true,"rns_interfaces":{},"interval_secs":600})).unwrap()).unwrap();
+    e.call("set_policy",&json!({"ip_network":false})).unwrap();
+    let first=e.call("bluetooth_start",&json!({})).unwrap()["handle"].as_u64().unwrap();
+    assert!(cache_rns::bluetooth::android_bridge(first).is_some());
+    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    e.call("entry_point_set",&json!({"host":"127.0.0.1","port":listener.local_addr().unwrap().port(),"on":true})).unwrap();
+    assert_eq!(e.call("entry_points",&json!({})).unwrap()["entries"][0]["status"],"not_running");
+    // Exact app order: connector notification, then current policy computation.
+    e.call("network_changed",&json!({})).unwrap();
+    e.call("set_policy",&json!({"ip_network":true})).unwrap();
+    assert_eq!(e.call("bluetooth_status",&json!({})).unwrap()["handle"].as_u64(),Some(first),"IP availability must not drop existing BT before auth");
+    assert!(cache_rns::bluetooth::android_bridge(first).is_some());
+    assert_ne!(e.call("entry_points",&json!({})).unwrap()["entries"][0]["status"],"not_running","existing entry API attaches without node restart");
+    e.call("set_policy",&json!({"ip_network":false})).unwrap();
+    let next=e.call("bluetooth_status",&json!({})).unwrap()["handle"].as_u64().unwrap();
+    assert_ne!(first,next);assert!(cache_rns::bluetooth::android_bridge(first).is_none());
+    assert_eq!(e.call("entry_points",&json!({})).unwrap()["entries"][0]["status"],"not_running");
+    e.close();
+}

@@ -41,8 +41,8 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(10);
 pub const MEDIUM_MAX_FILE: u64 = 10 * 1024 * 1024;
 /// The window of a file on a Fast link: 16 MiB of 1 KiB chunks.
 pub const FAST_WINDOW_CHUNKS: u64 = 16 * 1024;
-/// The window of a file on a Medium link: 1 MiB.
-pub const MEDIUM_WINDOW_CHUNKS: u64 = 1024;
+/// A 256 KiB window stays below 20s at the Medium 20KB/s floor.
+pub const MEDIUM_WINDOW_CHUNKS: u64 = 256;
 
 /// How many windows in a row under the class floor cancel a transfer to waiting.
 pub const SLOW_WINDOWS: u32 = 2;

@@ -74,6 +74,8 @@ pub enum CloseLinkRejection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkEstablished {
     pub link_id: LinkId,
+    /// Immutable interface selected by the actual link establishment, not a later route lookup.
+    pub attached_interface: crate::interfaces::InterfaceId,
     pub rtt_millis: u64,
 }
 
@@ -281,10 +283,12 @@ mod tests {
         assert_eq!(
             EstablishLink::from_settlement(Settlement::EstablishLink(Ok(LinkEstablished {
                 link_id: LinkId::new([0x22; 16]),
+                attached_interface: crate::interfaces::InterfaceId::new([0;8]),
                 rtt_millis: 250,
             }))),
             Some(Ok(LinkEstablished {
                 link_id: LinkId::new([0x22; 16]),
+                attached_interface: crate::interfaces::InterfaceId::new([0;8]),
                 rtt_millis: 250,
             })),
         );

@@ -59,6 +59,8 @@ pub struct AndroidSession {
     interface: InterfaceId,
     bridge: AndroidBleBridge,
     status: BluetoothAutoStatus,
+    #[cfg(feature="internal-acceptance")]
+    fault:Option<std::sync::Arc<crate::internal_fault::FaultGate>>,
 }
 
 impl AndroidSession {
@@ -70,6 +72,7 @@ impl AndroidSession {
         #[cfg(feature="diagnostics")]
         let _diagnostic_enter=diagnostic.enter();
         let bridge = AndroidBleBridge::new();
+        bridge.set_connector_observer(node.connector_observer());
         let identity = identity(device);
         bridge.set_local_identity(identity);
         let supervisor = BluetoothAuto::<_, { AndroidBleBackend::MAX_PEERS }>::new(
@@ -77,11 +80,21 @@ impl AndroidSession {
             LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
         );
         let status = supervisor.status();
+        status.set_connector_observer(node.connector_observer());
+        #[cfg(feature="internal-acceptance")]
+        let fault=crate::internal_fault::FaultGate::new(crate::internal_fault::Kind::Bluetooth);
+        #[cfg(feature="internal-acceptance")]
+        if let Some(gate)=&fault{let gate=gate.clone();status.set_data_filter(std::sync::Arc::new(move|rx,n,accepted|{if accepted{gate.observe_accepted(n);false}else{gate.drop_bytes(rx,n)}}));}
         let attached = node.handle.supervise(supervisor);
         bridges().lock().unwrap().insert(handle, bridge.clone());
-        Ok(Self { handle, node: node.handle.clone(), interface: attached.id(), bridge, status })
+        Ok(Self { handle, node: node.handle.clone(), interface: attached.id(), bridge, status,
+            #[cfg(feature="internal-acceptance")]
+            fault,
+        })
     }
 
+    #[cfg(feature="internal-acceptance")]
+    pub fn internal_target(&self)->Option<std::sync::Arc<crate::internal_fault::FaultGate>>{self.fault.clone()}
     pub fn handle(&self) -> u64 {
         self.handle
     }
@@ -113,6 +126,8 @@ pub struct AppleSession {
     node: PrnsNodeHandle,
     state: std::sync::Arc<Mutex<AppleState>>,
     preparation: tokio::task::JoinHandle<()>,
+    #[cfg(feature="internal-acceptance")]
+    fault:Option<std::sync::Arc<crate::internal_fault::FaultGate>>,
 }
 
 #[cfg(target_os = "ios")]
@@ -134,10 +149,15 @@ impl AppleSession {
         let preparing = state.clone();
         let host = node.handle.clone();
         let identity = identity(device);
+        let observer=node.connector_observer();
+        #[cfg(feature="internal-acceptance")]
+        let fault=crate::internal_fault::FaultGate::new(crate::internal_fault::Kind::Bluetooth);
+        #[cfg(feature="internal-acceptance")]
+        let preparing_fault=fault.clone();
         let work=async move {
             use prns_ffi::bluetooth_auto::macos::MacosBleBackend;
             use personal_rns::interfaces::bluetooth_auto::{AppleHost, Endpoint};
-            match MacosBleBackend::new(identity).await {
+            match MacosBleBackend::new_with_observer(identity,observer.clone()).await {
                 Ok(backend) => {
                     let supervisor = BluetoothAuto::<_, { MacosBleBackend::MAX_PEERS }>::new(
                         backend, identity, Endpoint::CoreBluetooth(AppleHost::Ios),
@@ -145,7 +165,10 @@ impl AppleSession {
                     );
                     let mut state = preparing.lock().unwrap();
                     if !state.closed {
-                        state.status = Some(supervisor.status());
+                        let status=supervisor.status();status.set_connector_observer(observer);
+                        #[cfg(feature="internal-acceptance")]
+                        if let Some(gate)=preparing_fault{status.set_data_filter(std::sync::Arc::new(move|rx,n,accepted|{if accepted{gate.observe_accepted(n);false}else{gate.drop_bytes(rx,n)}}));}
+                        state.status = Some(status);
                         state.interface = Some(host.supervise(supervisor).id());
                     }
                 }
@@ -156,8 +179,13 @@ impl AppleSession {
         let preparation=tokio::spawn(work.instrument(diagnostic));
         #[cfg(not(feature="diagnostics"))]
         let preparation=tokio::spawn(work);
-        Ok(Self { handle, node: node.handle.clone(), state, preparation })
+        Ok(Self { handle, node: node.handle.clone(), state, preparation,
+            #[cfg(feature="internal-acceptance")]
+            fault,
+        })
     }
+    #[cfg(feature="internal-acceptance")]
+    pub fn internal_target(&self)->Option<std::sync::Arc<crate::internal_fault::FaultGate>>{self.fault.clone()}
     pub fn handle(&self) -> u64 { self.handle }
     pub fn peers(&self) -> usize {
         use personal_rns::interfaces::{ConnectionState, InterfaceKind};
@@ -179,6 +207,8 @@ impl AppleSession {
 #[cfg(target_os = "ios")]
 impl Drop for AppleSession {
     fn drop(&mut self) {
+        #[cfg(feature="internal-acceptance")]
+        if let Some(gate)=&self.fault{gate.retire();}
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         self.preparation.abort();
@@ -188,6 +218,8 @@ impl Drop for AppleSession {
 
 impl Drop for AndroidSession {
     fn drop(&mut self) {
+        #[cfg(feature="internal-acceptance")]
+        if let Some(gate)=&self.fault{gate.retire();}
         self.node.forget_interface(self.interface);
         bridges().lock().unwrap().remove(&self.handle);
         self.bridge.set_radio_mode(RadioMode::Off);
@@ -577,9 +609,9 @@ mod tests {
             assert!(windows.iter().all(|w| w.control == mode && w.end > w.start));
             if mode == 0 {
                 let fetched = result.expect("normal Medium file delivered");
-                assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, 2));
+                assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, 6));
                 assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
-                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), [(0, 1024), (1024, 2048)]);
+                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), [(0,16),(16,272),(272,528),(528,784),(784,1040),(1040,1296)]);
                 assert!(windows.iter().all(|w| w.ask == Speed::Medium && w.serve == Speed::Medium));
                 println!("fixture=medium_gatt control=0 terminal=verified elapsed_ms={} verified_bytes={verified}", start.elapsed().as_millis());
             } else {
@@ -592,7 +624,7 @@ mod tests {
                     3 => blobs::WindowFailureKind::Verification,
                     _ => unreachable!(),
                 });
-                assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (0, 1024, 0));
+                assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (0, 16, 0));
                 if mode == 2 {
                     assert!(matches!(failure.phase, blobs::RequestPhase::NativeRequest | blobs::RequestPhase::ResponseDeadline));
                 }

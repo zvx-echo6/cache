@@ -1,5 +1,5 @@
 use core::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -29,8 +29,9 @@ use super::super::listener_notify::{NotificationSession, Submission};
 use super::data_plane::{close_l2cap, l2cap_peer_id, wire_l2cap, DataPlane, PendingL2cap};
 use super::gatt_link::{ControlPlane, GattInboundReceiver, GattLink, GATT_INBOUND_BUDGET_BYTES};
 use super::peripheral_write::{
-    admit_write_batch, respond_to_write_batch, InboundProfile, WriteError, WriteRequest,
-    WriteSession, WriteTarget,
+    admit_write_batch, may_retire_subscription, reap_native_subscriptions,
+    register_native_subscription, respond_to_write_batch, InboundProfile, NativeSubscription,
+    WriteError, WriteRequest, WriteSession, WriteTarget,
 };
 use super::{
     advertisement_data, cbuuid_eq, columba_identity_uuid, columba_rx_uuid, columba_tx_uuid,
@@ -61,7 +62,10 @@ pub(super) const fn advertising_op(enabled: bool, is_advertising: bool) -> Adver
 
 type PeripheralPeerSession = WriteSession<Retained<CBCentral>>;
 
-fn write_request(request: &CBATTRequest) -> Result<WriteRequest<Retained<CBCentral>>, WriteError> {
+fn write_request(
+    request: &CBATTRequest,
+    subscriptions: &HashMap<CoreBluetoothPeerId, NativeSubscription>,
+) -> Result<WriteRequest<Retained<CBCentral>>, WriteError> {
     // SAFETY: CoreBluetooth supplies this live request on the delegate's serial queue. The
     // generated accessors return retained characteristic/central/value objects and a plain
     // offset; the characteristic remains live throughout its immutable UUID query.
@@ -91,6 +95,9 @@ fn write_request(request: &CBATTRequest) -> Result<WriteRequest<Retained<CBCentr
         return Err(WriteError::InsufficientResources);
     }
     Ok(WriteRequest {
+        subscription: subscriptions
+            .get(&core_bluetooth_peer_id(&central))
+            .cloned(),
         peer_id: core_bluetooth_peer_id(&central),
         central,
         target,
@@ -215,6 +222,7 @@ pub(super) struct PeripheralDelegateIvars {
     session_capacity: usize,
     pending_l2cap_capacity: usize,
     sessions: RefCell<HashMap<CoreBluetoothPeerId, PeripheralPeerSession>>,
+    native_subscriptions: RefCell<HashMap<CoreBluetoothPeerId, NativeSubscription>>,
     pending_l2cap: RefCell<HashMap<CoreBluetoothPeerId, PendingL2cap>>,
 }
 
@@ -228,6 +236,11 @@ define_class!(
     unsafe impl CBPeripheralManagerDelegate for PeripheralDelegate {
         #[unsafe(method(peripheralManagerDidUpdateState:))]
         fn did_update_state(&self, peripheral: &CBPeripheralManager) {
+            self.ivars().manager_signals.observe_power(
+                false,
+                unsafe { peripheral.state() } == CBManagerState::PoweredOn,
+                std::time::Instant::now(),
+            );
             // SAFETY: CoreBluetooth supplied this live manager to its delegate on the configured
             // serial dispatch queue.
             if unsafe { peripheral.state() } == CBManagerState::PoweredOn {
@@ -511,7 +524,9 @@ define_class!(
                     }
                     admit_write_batch(
                         enabled,
-                        requests.iter().map(|request| write_request(&request)),
+                        requests.iter().map(|request| {
+                            write_request(&request, &self.ivars().native_subscriptions.borrow())
+                        }),
                         &mut self.ivars().sessions.borrow_mut(),
                         self.ivars().session_capacity,
                         &self.ivars().inbound,
@@ -556,6 +571,13 @@ define_class!(
             self.reap_closed_state_on_queue();
             // SAFETY: the supplied characteristic is live and its UUID is immutable.
             let uuid = unsafe { characteristic.UUID() };
+            if cbuuid_eq(&uuid, &control_uuid()) {
+                register_native_subscription(
+                    &mut self.ivars().native_subscriptions.borrow_mut(),
+                    peer_id,
+                    self.ivars().session_capacity,
+                );
+            }
             let protocol = if cbuuid_eq(&uuid, &columba_tx_uuid()) {
                 PeerProtocol::Columba
             } else {
@@ -581,6 +603,27 @@ define_class!(
             #[cfg(feature="cache-diagnostics")]
             tracing::info!(target:"cache::diagnostics",objectKindCode=7u64,objectGeneration=self.ivars().diagnostic_object,operationCode=7u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=53u64,inbound=true);
             let unsubscribed_protocol = if cbuuid_eq(&uuid, &control_uuid()) {
+                // CoreBluetooth does not attach a subscription incarnation to this callback.
+                // A late old unsubscribe must not remove a currently subscribed replacement.
+                let expected = self.ivars().native_subscriptions.borrow().get(&peer_id).cloned();
+                // SAFETY: query the published characteristic on its owning serial queue.
+                let still_subscribed = unsafe {
+                    self.ivars().characteristic.borrow().subscribedCentrals()
+                }
+                .is_some_and(|centrals| {
+                    centrals.iter().any(|central| core_bluetooth_peer_id(&central) == peer_id)
+                });
+                if let Some(expected) = expected {
+                    let mut subscriptions = self.ivars().native_subscriptions.borrow_mut();
+                    if !subscriptions.get(&peer_id).is_some_and(|current| {
+                        may_retire_subscription(current, &expected, still_subscribed)
+                    }) {
+                        return;
+                    }
+                    subscriptions.remove(&peer_id);
+                } else if still_subscribed {
+                    return;
+                }
                 Some(PeerProtocol::Native)
             } else if cbuuid_eq(&uuid, &columba_tx_uuid()) {
                 Some(PeerProtocol::Columba)
@@ -706,6 +749,7 @@ impl PeripheralDelegate {
             session_capacity: peripheral_session_capacity(max_peers),
             pending_l2cap_capacity: pending_l2cap_capacity(max_peers),
             sessions: RefCell::new(HashMap::new()),
+            native_subscriptions: RefCell::new(HashMap::new()),
             pending_l2cap: RefCell::new(HashMap::new()),
         });
         // SAFETY: `this` is a freshly allocated PeripheralDelegate with fully initialized ivars;
@@ -916,11 +960,13 @@ impl PeripheralDelegate {
             session.data_tx.notifications.close();
         }
         self.ivars().sessions.borrow_mut().clear();
+        self.ivars().native_subscriptions.borrow_mut().clear();
         self.ivars().pending_l2cap.borrow_mut().clear();
     }
 
     /// Queue-confined: call only from the CoreBluetooth serial dispatch queue.
     fn clear_closed_peer_on_queue(&self, address: BleAddress) {
+        self.reap_native_subscriptions_on_queue();
         let mut sessions = self.ivars().sessions.borrow_mut();
         let mut pending = self.ivars().pending_l2cap.borrow_mut();
         reap_closed_sessions(
@@ -937,6 +983,7 @@ impl PeripheralDelegate {
 
     /// Queue-confined: call only from the CoreBluetooth serial dispatch queue.
     fn reap_closed_state_on_queue(&self) {
+        self.reap_native_subscriptions_on_queue();
         let mut sessions = self.ivars().sessions.borrow_mut();
         let mut pending = self.ivars().pending_l2cap.borrow_mut();
         reap_closed_sessions(
@@ -946,6 +993,21 @@ impl PeripheralDelegate {
             PeripheralPeerSession::data_receiver_closed,
         );
         reap_stale_pending_l2cap(&mut pending);
+    }
+
+    /// Queue-confined: a missing unsubscribe callback must not permanently consume the
+    /// bounded subscription quota. This snapshot does not prove a physical link incarnation.
+    fn reap_native_subscriptions_on_queue(&self) {
+        // SAFETY: the published CONTROL characteristic is queried on its owning serial queue.
+        let subscribed = unsafe { self.ivars().characteristic.borrow().subscribedCentrals() }
+            .map(|centrals| {
+                centrals.iter().map(|central| core_bluetooth_peer_id(&central)).collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        reap_native_subscriptions(
+            &mut self.ivars().native_subscriptions.borrow_mut(),
+            |peer| subscribed.contains(&peer),
+        );
     }
 
     /// Queue-confined: remove only the state owned by this exact CoreBluetooth peer.

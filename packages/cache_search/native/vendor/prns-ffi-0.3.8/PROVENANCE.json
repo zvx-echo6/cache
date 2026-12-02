@@ -409,5 +409,62 @@
       "focused_tests": "Inline production-helper tests plus test-only production drive_handshake deadline regression in the vendored interfaces runtime.",
       "verification_limit": "Portable tests do not establish Objective-C integration compilation or physical delivery."
     }
+  },
+  "route_recovery_followup": {
+    "base_cache": "0874e9848d30b35ee2ff47efd275d1f4bb74b7a9",
+    "scope": "Physical lifecycle callback forwarding and default-off internal acceptance DATA gates. Apple session-specific subscription reconnect repair included once in FFI. No PRNS wire/authentication/dependency revision change. Cache contact RPC is a separately documented additive application protocol change.",
+    "files": [
+      {
+        "path": "Cargo.toml",
+        "base_cache_sha256": "900c9ccaa69268597c1f1ffa3e59aa0d3c3d8c4fc37e210b15d1edd55c146a2d",
+        "current_sha256": "13de916da94e7b949fea37b5271ee171334d652fc3198dd1dfba734ebdddfdcd"
+      },
+      {
+        "path": "src/bluetooth_auto/android/bridge.rs",
+        "base_cache_sha256": "201ed4c1096dd8f6fdc316a165ccdb5635702c93b307cbda9a05412cb5996427",
+        "current_sha256": "0fc6417e13f78f287a044c1339b05ea86e1e4e09c672cd095ee45c28cde62c29"
+      },
+      {
+        "path": "src/bluetooth_auto/connector.rs",
+        "base_cache_sha256": null,
+        "current_sha256": "ef1ba3b1ab74090bd1fdc719f2b880ff91c7eaca7c14b4ff014b23d6c7ae2068"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/backend.rs",
+        "base_cache_sha256": "8d3002f074eeff368d90f0eb747ae2d3143035b7ca41da81cc1e5f67b97bd1a3",
+        "current_sha256": "584f24c34dcc20a919a48bf8e12e415b2a1faf514869f37d0a00b3ac58a5f819"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/central.rs",
+        "base_cache_sha256": "e8319913048969c4e9ae4e67be7f752396da65c4e307d112f53a75321aef5b7c",
+        "current_sha256": "2888eb3d862575ff6d7e1cba795acb0678d22b9980c51de293f53dd99b701881"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/mod.rs",
+        "base_cache_sha256": "e45d12340f22f1d46f276efec17c9c6cca4fa57793d6b7e9ab8c5249b54b931e",
+        "current_sha256": "8f605f1c8bf876c16e1632b6c22e5e309d7c50f754bfd92c7bc868f17552b2a1"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/peripheral.rs",
+        "base_cache_sha256": "55def941e7c7d873fb11dce40431fdf8fdd901b091567ff568fc1b5fbeb4c6a0",
+        "current_sha256": "0ff3720e0c7196844082dd4ee56e1857bd2c3238cd68775a621f5f0b7b8387f2"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/peripheral_write.rs",
+        "base_cache_sha256": "a786944a3ecc3c903775f12fb7ed4ef1611566aa7724a303ea83fc1a10b9258b",
+        "current_sha256": "be14ee0f9d116ff1c09d73b6cc045ad50479835dd86d149827d81628b3da27cb"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/peripheral_write_tests.rs",
+        "base_cache_sha256": "5d614c68ae2b1cf68c3d4931dc38c2a83022fa893f1503ba71feee1662009e73",
+        "current_sha256": "3e181408c6b5b78902a8f416ead9cacce07fa5b4d9dc0ed4bf8025212ee9ae7c"
+      },
+      {
+        "path": "src/bluetooth_auto/mod.rs",
+        "base_cache_sha256": "2ba6510253e3e5adddf018ea20b586dd02ebc26d542a00c0c48660c409b6b075",
+        "current_sha256": "a68369862b55b472722bf940b9ad36b9e2761d3cb946288000b88e9b3db4abfa"
+      }
+    ],
+    "validation": "Portable targeted tests/Clippy tracked in cache-status verification/route-health-20261203; Apple ObjC compilation and physical acceptance remain separate required gates."
   }
 }

@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use std::task::Poll;
 
 use anyhow::{anyhow, Result};
 use iroh::{
@@ -122,6 +123,8 @@ pub fn is_too_slow(e: &anyhow::Error) -> bool {
 pub enum FetchEvent {
     /// Verified bytes held so far.
     Progress(u64),
+    /// A completed proof-verified RNS window, with the reply-bound carrier and completion clock.
+    Verified {peer:String,bytes:u64,via:Option<String>,at:tokio::time::Instant,at_ms:u64,verified_at:tokio::time::Instant,verified_at_ms:u64},
     /// The fetch failed; [`NO_SPACE`] for a full disk.
     Failed(String),
     /// The link is too slow for this file (either end's judgment): not a failure, the file waits for a faster link.
@@ -149,13 +152,51 @@ pub struct EntryStatus {
     pub checked: u64,
 }
 
+/// Internal proposal only; no protocol/status serialization. Commit belongs to engine admission.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ProbePromotion {pub(crate) ip:bool,pub(crate) epoch:Arc<()>}
+
+/// A bounded authenticated check. Unknown includes deadlines and local admission failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteProbe { Connected(Option<String>), Authenticated {via:Option<String>,at:tokio::time::Instant,unix_ms:u64,file_changed:bool,promotion:Option<ProbePromotion>}, Failed, Unknown, Idle }
+impl RouteProbe {
+    pub(crate) fn succeeded(&self)->bool {matches!(self,Self::Connected(_)|Self::Authenticated{..})}
+    pub(crate) fn observed(via:Option<String>)->Self {Self::Authenticated{via,at:tokio::time::Instant::now(),unix_ms:crate::now_ms(),file_changed:false,promotion:None}}
+    pub(crate) fn file_change(mut self,changed:bool)->Self {if let Self::Authenticated{file_changed,..}=&mut self{*file_changed=changed;}self}
+    pub(crate) fn propose(mut self,ip:bool,epoch:Arc<()>)->Self {if let Self::Authenticated{promotion,..}=&mut self{*promotion=Some(ProbePromotion{ip,epoch});}self}
+    /// Called only after every eligible attempt finished; any uncertainty prevents unreachable.
+    #[cfg(any(test,target_os="linux",target_os="android",target_os="ios"))]
+    pub(crate) fn completed(a:Self,b:Self)->Self {
+        match (a,b) {
+            (a @ Self::Authenticated{..},_)|(_,a @ Self::Authenticated{..})=>a,
+            (Self::Connected(v),_)|(_,Self::Connected(v))=>Self::Connected(v),
+            (Self::Idle,Self::Idle)=>Self::Idle,
+            (Self::Failed,Self::Failed|Self::Idle)|(Self::Idle,Self::Failed)=>Self::Failed,
+            _=>Self::Unknown,
+        }
+    }
+}
+
+
 /// What the engine asks of the network.
 pub trait Transport: Send + Sync + 'static {
+    #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+    fn internal_fault_targets(&self)->Vec<Arc<cache_rns::internal_fault::FaultGate>>{Vec::new()}
     /// This device's id (its iroh key), as the engine names devices.
     fn id(&self) -> String;
     /// Asks a linked device; the answer, and how it was reached ("direct", "relay"). If the other device's Gate closed the
     /// connection, `closed` is set to its close code (403 "not linked", 409, 503), whichever step met it.
     fn ask<'a>(&'a self, peer: &'a str, ask: Ask, closed: &'a AtomicU32) -> BoxFut<'a, Result<(Vec<u8>, String)>>;
+    fn ask_fast<'a>(&'a self,peer:&'a str,ask:Ask,closed:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
+        if self.speed(peer)==Speed::Slow {return Box::pin(async{Err(anyhow::Error::new(TooSlow))});}
+        self.ask(peer,ask,closed)
+    }
+    fn probe_route<'a>(&'a self, _peer:&'a str)->BoxFut<'a,RouteProbe> {
+        Box::pin(async { RouteProbe::Unknown })
+    }
+    fn probe_route_with<'a>(&'a self,peer:&'a str,_file_stalled:Box<dyn Fn()->bool+Send+Sync+'a>)->BoxFut<'a,RouteProbe>{self.probe_route(peer)}
+    fn accept_probe(&self,_peer:&str,_result:&RouteProbe)->bool{true}
+    fn learn_contact(&self,_peer:&str,_supported:bool) {}
     /// Sends a pairing hello to the device at `to` (from its link code); its answer.
     fn pair(&self, to: PairTarget, hello: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>>;
     /// The addresses that go in this device's link code: the iroh address and, when Reticulum runs, its destination (hex).
@@ -303,6 +344,11 @@ pub const NO_REACH: &str = "Could not reach the other device. Check both are on 
 
 /// What the network asks of the engine.
 pub trait Serve: Send + Sync + 'static {
+    fn connector_changed(self:Arc<Self>,_observed:std::time::Instant) {}
+    /// Already authenticated by the transport, never an announcement.
+    fn contact_allowed(&self,_peer:&str)->bool{false}
+    fn authenticated_contact(&self,_peer:&str,_via:Option<String>) {}
+    fn authenticated_contact_at(&self,peer:&str,via:Option<String>,_observed:std::time::Instant){self.authenticated_contact(peer,via);}
     /// A pairing hello from `peer` (any device, not linked yet): the answer to send back.
     fn pair_hello(&self, peer: &str, hello: &[u8]) -> Vec<u8>;
     /// A pairing request over Reticulum with a short link code's secret (`{secret, hello}`): the answer to send back.
@@ -358,9 +404,15 @@ pub trait Serve: Send + Sync + 'static {
 struct Gate {
     allowed: Arc<RwLock<HashSet<EndpointId>>>,
     state: Arc<GateState>,
+    #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+    fault:Option<Arc<cache_rns::internal_fault::FaultGate>>,
 }
 
 impl EndpointHooks for Gate {
+    #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+    fn internal_datagram(&self,receive:bool,bytes:usize,accepted:bool)->bool{
+        if let Some(gate)=&self.fault {if accepted{gate.observe_accepted(bytes);false}else{gate.drop_bytes(receive,bytes)}}else{false}
+    }
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         if conn.alpn() == PAIR_ALPN || self.allowed.read().map(|a| a.contains(&conn.remote_id())).unwrap_or(false) {
             AfterHandshakeOutcome::accept()
@@ -368,6 +420,37 @@ impl EndpointHooks for Gate {
             let r = self.state.refusal(now_ms());
             AfterHandshakeOutcome::Reject { error_code: VarInt::from_u32(r.code()), reason: r.reason().to_vec() }
         }
+    }
+}
+
+fn unambiguous_path(conn:&Connection)->Option<String> {
+    let mut class=None;
+    for path in conn.paths().iter() {
+        let next=if path.is_relay(){"relay"}else{"direct"};
+        if class.is_some_and(|old|old!=next){return None;}class=Some(next);
+    }
+    class.map(str::to_string)
+}
+async fn reply_path<T>(conn:&Connection,work:impl Future<Output=T>)->(T,Option<String>) {
+    let mut changes=conn.path_events();
+    let before=unambiguous_path(conn);
+    tokio::pin!(work);
+    let (answer,changed)=tokio::select! {biased;
+        _=changes.next()=> (work.await,true),
+        answer=&mut work=>(answer,false),
+    };
+    let after=unambiguous_path(conn);
+    let queued=std::future::poll_fn(|cx|Poll::Ready(!matches!(Pin::new(&mut changes).poll_next(cx),Poll::Pending))).await;
+    (answer,if !changed && !queued && before==after {after}else{None})
+}
+
+fn valid_contact_reply(body:&[u8])->bool {body==b"ok"}
+
+fn failed_iroh_connection(error:&iroh::endpoint::ConnectionError)->RouteProbe {
+    use iroh::endpoint::ConnectionError as E;
+    match error {
+        E::LocallyClosed|E::CidsExhausted=>RouteProbe::Unknown,
+        E::VersionMismatch|E::TransportError(_)|E::ConnectionClosed(_)|E::ApplicationClosed(_)|E::Reset|E::TimedOut=>RouteProbe::Failed,
     }
 }
 
@@ -379,6 +462,9 @@ pub struct IrohTransport {
     known: iroh::address_lookup::MemoryLookup,
     allowed: Arc<RwLock<HashSet<EndpointId>>>,
     router: Mutex<Option<Router>>,
+    contact_unsupported:Mutex<HashSet<String>>,
+    #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+    fault:Option<Arc<cache_rns::internal_fault::FaultGate>>,
     /// The iroh-blobs view that files are served from and downloaded into (see [`crate::bridge`]).
     bridge: Arc<Bridge>,
 }
@@ -393,12 +479,20 @@ impl IrohTransport {
     ) -> Result<Arc<IrohTransport>> {
         let allowed: Arc<RwLock<HashSet<EndpointId>>> =
             Arc::new(RwLock::new(allowed.into_iter().filter_map(|p| p.parse().ok()).collect()));
-        let endpoint = builder.hooks(Gate { allowed: allowed.clone(), state: gate }).bind().await.map_err(|e| anyhow!("could not start networking: {e}"))?;
+        #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+        let fault=cache_rns::internal_fault::FaultGate::new(cache_rns::internal_fault::Kind::IrohIp);
+        let endpoint = builder.hooks(Gate { allowed: allowed.clone(), state: gate,
+            #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+            fault:fault.clone(),
+        }).bind().await.map_err(|e| anyhow!("could not start networking: {e}"))?;
         let known = iroh::address_lookup::MemoryLookup::new();
         if let Ok(l) = endpoint.address_lookup() {
             l.add(known.clone());
         }
-        Ok(Arc::new(IrohTransport { ip_policy: Default::default(), endpoint, known, allowed, router: Mutex::new(None), bridge }))
+        Ok(Arc::new(IrohTransport { ip_policy: Default::default(), endpoint, known, allowed, router: Mutex::new(None), contact_unsupported:Mutex::new(HashSet::new()),
+            #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+            fault,
+            bridge }))
     }
 
     /// The iroh address for a link code (waits a few seconds for the endpoint to be online).
@@ -422,6 +516,40 @@ impl IrohTransport {
 }
 
 impl Transport for IrohTransport {
+    #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
+    fn internal_fault_targets(&self)->Vec<Arc<cache_rns::internal_fault::FaultGate>>{self.fault.iter().cloned().collect()}
+    fn learn_contact(&self,peer:&str,supported:bool) {
+        let mut unsupported=self.contact_unsupported.lock().unwrap();
+        if supported {unsupported.remove(peer);}else{unsupported.insert(peer.into());}
+    }
+    fn probe_route<'a>(&'a self,peer:&'a str)->BoxFut<'a,RouteProbe> {
+        Box::pin(async move {
+            if !self.ip_policy.allowed(){return RouteProbe::Idle;}
+            if self.contact_unsupported.lock().unwrap().contains(peer){return RouteProbe::Unknown;}
+            self.ip_policy.run(async move {
+                let Ok(id)=peer.parse::<EndpointId>() else{return Ok(RouteProbe::Unknown);};
+                let conn=match self.endpoint.connect(id,SYNC_ALPN).await {
+                    Ok(conn)=>conn,
+                    Err(iroh::endpoint::ConnectError::Connecting{source:iroh::endpoint::ConnectingError::ConnectionError{source,..},..})|Err(iroh::endpoint::ConnectError::Connection{source,..})=>return Ok(failed_iroh_connection(&source)),
+                    Err(_)=>return Ok(RouteProbe::Unknown),
+                };
+                let (answer,via)=reply_path(&conn,async {
+                    let (mut send,mut recv)=conn.open_bi().await.map_err(|_|())?;
+                    send.write_all(b"contact").await.map_err(|_|())?;
+                    send.finish().map_err(|_|())?;
+                    // Exact bounded application-auth reply. Legacy unknown-verb Index is never accepted.
+                    recv.read_to_end(2).await.map_err(|e|{if matches!(e,iroh::endpoint::ReadToEndError::TooLong){self.learn_contact(peer,false);}})
+                }).await;
+                let result=match answer {
+                    Ok(body) if valid_contact_reply(&body)=>RouteProbe::observed(via),
+                    Ok(_)=>{self.learn_contact(peer,false);RouteProbe::Unknown},
+                    Err(_)=>conn.close_reason().as_ref().map(failed_iroh_connection).unwrap_or(RouteProbe::Unknown),
+                };
+                // Do not close a possibly pooled connection belonging to another metadata operation.
+                Ok(result)
+            }).await.unwrap_or(RouteProbe::Unknown)
+        })
+    }
     fn id(&self) -> String {
         self.endpoint.id().to_string()
     }
@@ -445,7 +573,7 @@ impl Transport for IrohTransport {
                     seen(&e);
                     anyhow!("not reachable: {e}")
                 })?;
-            let via = conn.paths().iter().find(|p| p.is_selected()).map(|p| if p.is_relay() { "relay" } else { "direct" }).unwrap_or("direct").to_string();
+            let (answer,via)=reply_path(&conn,async {
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| {
                 seen(&e);
                 anyhow!("{e}")
@@ -467,8 +595,10 @@ impl Transport for IrohTransport {
                     seen(&e);
                     anyhow!("{e}")
                 })?;
+            Ok::<_,anyhow::Error>(bytes)
+            }).await;
             conn.close(0u32.into(), b"done");
-            Ok((bytes, via))
+            Ok((answer?,via.unwrap_or_default()))
         }))
     }
 
@@ -619,11 +749,22 @@ impl ProtocolHandler for SyncProto {
         let (mut send, mut recv) = conn.accept_bi().await?;
         let ask = recv.read_to_end(64).await.map_err(AcceptError::from_err)?;
         let peer = conn.remote_id().to_string();
+        if ask==b"contact" {
+            if !self.0.contact_allowed(&peer) {conn.close(403u32.into(),b"not linked");return Ok(());}
+            self.0.authenticated_contact(&peer,None);
+            send.write_all(b"ok").await.map_err(AcceptError::from_err)?;
+            send.finish()?;
+            // Keep the responder alive until this exact reply is acknowledged or stopped.
+            let _=send.stopped().await;
+            return Ok(());
+        }
         let what = match ask.as_slice() {
             b"secrets" => Ask::Secrets,
             b"entries" => Ask::Entries,
             _ => Ask::Index,
         };
+        // Iroh does not expose a reply/stream RX PathId here; never relabel from an outbound selected path.
+        self.0.authenticated_contact(&peer,None);
         let body = self.0.clone().answer(peer.clone(), what).await;
         send.write_all(&body).await.map_err(AcceptError::from_err)?;
         send.finish()?;
@@ -633,5 +774,23 @@ impl ProtocolHandler for SyncProto {
             self.0.asked(&peer);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod route_probe_tests {
+    use super::*;
+    #[test]
+    fn exact_contact_reply_never_accepts_legacy_index_or_malformed_body(){
+        assert!(valid_contact_reply(b"ok"));
+        for body in [&b""[..],b"o",b"OK",b"ok\n",br#"{"shares":[]}"#,b"not linked"]{assert!(!valid_contact_reply(body));}
+    }
+    #[test]
+    fn local_endpoint_shutdown_and_capacity_are_unknown_not_peer_failure() {
+        use iroh::endpoint::ConnectionError as E;
+        assert_eq!(failed_iroh_connection(&E::LocallyClosed),RouteProbe::Unknown);
+        assert_eq!(failed_iroh_connection(&E::CidsExhausted),RouteProbe::Unknown);
+        assert_eq!(failed_iroh_connection(&E::Reset),RouteProbe::Failed);
+        assert_eq!(failed_iroh_connection(&E::TimedOut),RouteProbe::Failed);
     }
 }

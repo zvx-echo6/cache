@@ -7,6 +7,8 @@ publish = false
 description = "Reticulum for Cache (1.2 spike): a device's Reticulum node on Prns, with its identity derived from and vouched for by its iroh key"
 
 [features]
+# Default-off internal acceptance instrumentation, independent of diagnostics.
+internal-acceptance = ["prns-ffi?/internal-acceptance", "prns-interfaces-tokio?/internal-acceptance"]
 diagnostics = ["dep:tracing", "prns-interfaces-tokio?/cache-diagnostics", "prns-ffi?/cache-diagnostics"]
 default = []
 # RNode stays opt-in while its software/hardware proofs are outstanding; Prns's rnode feature pulls in bluer/dbus.

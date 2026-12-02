@@ -139,5 +139,68 @@
     "bytes": 54233,
     "sha256_before_extract": true,
     "no_new_versions_or_tool_install": true
+  },
+  "route_health_attachment_receipt": {
+    "base_cache": "0874e9848d30b35ee2ff47efd275d1f4bb74b7a9",
+    "scope": "LinkEstablished exposes immutable actual interface from outgoing/inbound establishment; existing Rust test literals updated. No wire/authentication/dependency change.",
+    "files": [
+      {
+        "path": "prns-core/src/engine/commands/link.rs",
+        "base_cache_sha256": "6373c125f364f6f32b2ea6cc3eeffd0f5176dc8696e1de610c58647a52abcaad",
+        "current_sha256": "a0d571f02c53a81c3b13c0dcb300432dee6d23b023bc1651b8a35f3637788129"
+      },
+      {
+        "path": "prns-core/src/engine/node_ingress/link_handshake_completion.rs",
+        "base_cache_sha256": "50167a0e83832e8a8603ff48187fad2942157079239a180093e4b2ec2f3f6554",
+        "current_sha256": "54e9950f1df9a0ef708f1b7088fda3334ff2eda3606e7b9ad9bd359a776dec5a"
+      },
+      {
+        "path": "prns-core/src/engine/node_ingress/packet_dispatch.rs",
+        "base_cache_sha256": "ef486521187117b55345a314ccb1cf8bc8739ad63237cc81122f7edfaff176f7",
+        "current_sha256": "91243f78f440b462a6e5fb6cbf620bce3322537875443a9219b318e2a4db085a"
+      },
+      {
+        "path": "prns-core/src/routing/links/establish/tests.rs",
+        "base_cache_sha256": "eca6d4e11b855afd49615747cfcd6d3c8d4d46be7c9d36ff4e5269d9f9d0d72f",
+        "current_sha256": "17e8d8103737a4c133f7dff458911e1ffc6c51cedefc0cf43a5885ccab138c10"
+      }
+    ]
+  },
+  "route_recovery_followup": {
+    "base_cache": "0874e9848d30b35ee2ff47efd275d1f4bb74b7a9",
+    "scope": "Physical lifecycle callback forwarding and default-off internal acceptance DATA gates. Apple session-specific subscription reconnect repair included once in FFI. No PRNS wire/authentication/dependency revision change. Cache contact RPC is a separately documented additive application protocol change.",
+    "files": [
+      {
+        "path": "prns-core/src/engine/commands/link.rs",
+        "base_cache_sha256": "6373c125f364f6f32b2ea6cc3eeffd0f5176dc8696e1de610c58647a52abcaad",
+        "current_sha256": "a0d571f02c53a81c3b13c0dcb300432dee6d23b023bc1651b8a35f3637788129"
+      },
+      {
+        "path": "prns-core/src/engine/node_ingress/link_handshake_completion.rs",
+        "base_cache_sha256": "50167a0e83832e8a8603ff48187fad2942157079239a180093e4b2ec2f3f6554",
+        "current_sha256": "54e9950f1df9a0ef708f1b7088fda3334ff2eda3606e7b9ad9bd359a776dec5a"
+      },
+      {
+        "path": "prns-core/src/engine/node_ingress/packet_dispatch.rs",
+        "base_cache_sha256": "ef486521187117b55345a314ccb1cf8bc8739ad63237cc81122f7edfaff176f7",
+        "current_sha256": "91243f78f440b462a6e5fb6cbf620bce3322537875443a9219b318e2a4db085a"
+      },
+      {
+        "path": "prns-core/src/routing/links/establish/tests.rs",
+        "base_cache_sha256": "eca6d4e11b855afd49615747cfcd6d3c8d4d46be7c9d36ff4e5269d9f9d0d72f",
+        "current_sha256": "17e8d8103737a4c133f7dff458911e1ffc6c51cedefc0cf43a5885ccab138c10"
+      },
+      {
+        "path": "prns-interfaces-tokio/Cargo.toml",
+        "base_cache_sha256": "01935c36e389c1cb01ee7bba570b8619326a716daac7a4057ae5ea17f1a34eda",
+        "current_sha256": "f0fcfc860e1b17be7f9e4cfe11cd9d3b37c0561b89a3c1882f55c538f4ed25ba"
+      },
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/runtime.rs",
+        "base_cache_sha256": "821f4cdbaa82aa3b9b3f4d2102b810055e011c00fb2a15c3ed1c4e376207b232",
+        "current_sha256": "d1ecc1fd3aa56177768218a795f252c8b5f7ce491553a61762e05f3d9ea5ff25"
+      }
+    ],
+    "validation": "Portable targeted tests/Clippy tracked in cache-status verification/route-health-20261203; Apple ObjC compilation and physical acceptance remain separate required gates."
   }
 }

@@ -5,7 +5,7 @@
 //! [`Store::import_ranges`]. So verification, the store, and resume after a break are the store's own: a fetch asks only for
 //! the windows the store does not hold yet. The windows a device serves are whatever ranges the asker names.
 //!
-//! A window is 16 MiB (16,384 BLAKE3 chunks of 1 KiB) on a Fast link and 1 MiB on a Medium one; a Slow link carries no file
+//! A window is 16 MiB (16,384 BLAKE3 chunks of 1 KiB) on a Fast link and 256 KiB on a Medium one; a Slow link carries no file
 //! (design 2b, [`crate::speed`]). One window is one request and its answer on the link, so only one window is held in memory
 //! at a time, and a dropped link loses at most the window in flight. Both ends check the link's class: the asking end does not
 //! ask for what its class forbids, and the answering end refuses it with [`TOO_SLOW`] even when the asker does ask.
@@ -205,7 +205,7 @@ pub(crate) async fn serve_window(store: &Store, body: &[u8], speed: Speed, cap: 
 }
 
 /// Progress of one fetch.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Fetched {
     /// The blob's size, once known.
     pub size: u64,
@@ -215,6 +215,10 @@ pub struct Fetched {
     pub windows: u64,
     /// Windows skipped because the store already held them (resume).
     pub skipped: u64,
+    /// Immutable attachment of the request whose window actually verified.
+    pub via:Option<crate::Via>,
+    pub reply_at:Option<tokio::time::Instant>,
+    pub reply_wall_ms:Option<u64>,
 }
 
 fn window(start: u64, len: u64) -> ChunkRanges {
@@ -224,7 +228,7 @@ fn window(start: u64, len: u64) -> ChunkRanges {
 /// Fetches `hash` from a linked device into `store`, skipping what the store already holds.
 /// `progress` is called after each window. A failure leaves every verified window in the store, so calling again resumes.
 ///
-/// The window follows the link's class ([`crate::speed`]), read before each window: 16 MiB on Fast, 1 MiB on Medium. On Slow, or
+/// The window follows the link's class ([`crate::speed`]), read before each window: 16 MiB on Fast, 256 KiB on Medium. On Slow, or
 /// when the file is more than the class carries, nothing is asked and the failure is a [`TooSlow`] ([`is_too_slow`]): the file
 /// stays wanted. Each window's time feeds the link's measured rate.
 pub async fn fetch(
@@ -261,6 +265,7 @@ pub async fn fetch_diagnosed(
     // The next chunk wanted.
     let mut at = 0u64;
     let mut watch = WindowWatch::default();
+    let mut rate_bytes=0u64;let mut rate_elapsed=Duration::ZERO;
     // The answering end may hold an old round trip time for this link: one refusal is taken for that and the link is made again.
     let mut relinked = false;
     loop {
@@ -274,6 +279,8 @@ pub async fn fetch_diagnosed(
             record_failure(failure, current, WindowFailureKind::LocalClass, since);
             return Err(too_slow("the connection is too slow to carry files"));
         };
+        // Every new fetch/resume verifies a small first window before ordinary throughput windows.
+        let len=if f.windows==0{len.min(16)}else{len};
         current.end_chunk = at + len;
         if f.size > 0 && !class.carries_file(f.size) {
             record_failure(failure, current, WindowFailureKind::LocalSize, since);
@@ -318,7 +325,10 @@ pub async fn fetch_diagnosed(
                 return Err(e);
             },
         };
+        let reply_at=tokio::time::Instant::now();
+        let reply_wall_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let used_link = response.link;
+        let used_via=response.via;
         let reply = response.body;
         #[cfg(feature="diagnostics")]
         if reply.first()!=Some(&OK) {
@@ -345,7 +355,10 @@ pub async fn fetch_diagnosed(
             Some(&OVER_CAP) => return Err(anyhow::Error::new(OverCap("this file is bigger than the other device takes through this connection".into()))),
             _ => bail!("the other device refused the request"),
         }
-        speeds.note_transfer(peer, reply.len() as u64, asked.elapsed());
+        // Preserve the existing minimum rate sample even though recovery/Medium windows
+        // are smaller; measuring only individual windows would disable Medium rate learning.
+        rate_bytes=rate_bytes.saturating_add(reply.len() as u64);rate_elapsed+=asked.elapsed();
+        if rate_bytes>=crate::speed::MIN_RATE_BYTES {speeds.note_transfer(peer,rate_bytes,rate_elapsed);rate_bytes=0;rate_elapsed=Duration::ZERO;}
         // Two windows in a row under the floor of the class they were asked in: cancel to waiting (after this one is stored).
         let slow_for_class = watch.done(class, reply.len() as u64, asked.elapsed());
         let bao = &reply[1..];
@@ -371,6 +384,7 @@ pub async fn fetch_diagnosed(
                 break;
             }
         }
+        f.via=used_via;f.reply_at=Some(reply_at);f.reply_wall_ms=Some(reply_wall_ms);
         f.windows += 1;
         at += len;
         f.have = (at * CHUNK).min(f.size);

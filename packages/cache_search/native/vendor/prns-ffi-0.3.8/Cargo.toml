@@ -23,6 +23,8 @@ include = ["src/**", "tests/**", "!tests/**/__pycache__/**", "!tests/**/*.pyc", 
 path = "src/lib.rs"
 
 [features]
+# Default-off internal acceptance instrumentation, independent of diagnostics.
+internal-acceptance = []
 cache-diagnostics = ["dep:tracing", "tracing?/attributes", "prns-core/cache-diagnostics"]
 default = []
 log = ["dep:log"]

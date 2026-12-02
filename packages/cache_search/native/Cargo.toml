@@ -27,6 +27,8 @@ debug = "line-tables-only"
 # so the iOS build failed. vendor/netdev-0.46.3 is the crates.io release (MIT) with that one function made macOS-only
 # (src/os/darwin/ipv6_addr_flags.rs); drop this when a netdev release builds for iOS.
 [patch.crates-io]
+# Exact cached 1.3.0, optional internal-only datagram-loss hooks.
+iroh = { path = "vendor/iroh-internal-1.3.0" }
 netdev = { path = "vendor/netdev-0.46.3" }
 # iOS cannot reserve the address space for whole large ZIMs. Map bounded ranges instead.
 zim = { path = "vendor/zim-0.5.0" }

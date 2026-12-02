@@ -75,6 +75,8 @@ tempfile = "3"
 serial2-tokio = { version = "0.1.24", features = ["unix"] }
 
 [features]
+# Default-off internal acceptance instrumentation, independent of diagnostics.
+internal-acceptance = ["prns-ffi?/internal-acceptance"]
 cache-diagnostics = ["dep:tracing", "tracing?/attributes", "prns-core/cache-diagnostics", "prns-ffi?/cache-diagnostics"]
 default = []
 log = ["dep:log", "prns-ffi?/log"]

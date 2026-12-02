@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use prns_core::interfaces::bluetooth_auto::{
-    AppleHost, BleIdentity, Control, Endpoint, LinkCapabilities, PeerDiscoveryGroups, PeerProtocol,
+    AppleHost, BleIdentity, Control, DiscoveryGroupSet, Endpoint, Handshake, HandshakeOutcome,
+    HandshakeRole, LinkCapabilities, LocalPeer, PeerDiscoveryGroups, PeerProtocol,
     CONTROL_MAX_LEN,
 };
 use tokio::sync::mpsc;
 
 use super::gatt_link::{gatt_inbound_channel_with_budget, GattInboundReceiver};
 use super::peripheral_write::{
-    admit_write_batch, respond_to_write_batch, InboundProfile, WriteError, WriteRequest,
+    admit_write_batch, may_retire_subscription, reap_native_subscriptions,
+    register_native_subscription, respond_to_write_batch, InboundProfile, NativeSubscription,
+    WriteError, WriteRequest,
     WriteSession, WriteTarget,
 };
 use super::CoreBluetoothPeerId;
@@ -71,6 +75,7 @@ impl Harness {
             WriteSession {
                 central: peer.0[15],
                 protocol: profile.protocol(),
+                subscription: None,
                 control_tx,
                 data_tx,
             },
@@ -146,6 +151,7 @@ fn request(peer_id: CoreBluetoothPeerId, target: WriteTarget, value: &[u8]) -> W
         central: peer_id.0[15],
         peer_id,
         target,
+        subscription: None,
         offset: 0,
         value: Some(Box::from(value)),
     }
@@ -621,4 +627,219 @@ async fn peers_with_colliding_synthetic_addresses_keep_exact_session_and_input_o
     assert_no_data(&mut first.data).await;
     assert_no_data(&mut second.data).await;
     harness.assert_no_new_link();
+}
+
+
+fn subscribed_control(
+    peer: CoreBluetoothPeerId,
+    control: Control,
+    subscription: &NativeSubscription,
+) -> WriteRequest<u8> {
+    let mut request = control_request(peer, control);
+    request.subscription = Some(subscription.clone());
+    request
+}
+
+// The production listener handshake uses these exact Handshake::begin/absorb functions;
+// GattLink::into_data consumes the handshake receiver while retaining its DATA receiver.
+// No Objective-C object is fabricated here: this fixture exercises that pure admission /
+// handoff ownership boundary using the actual queued channels.
+async fn settled_listener_data(mut link: TestLink) -> GattInboundReceiver {
+    let local = LocalPeer {
+        identity: BleIdentity::new([0x22; 16]),
+        endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
+        capabilities: LinkCapabilities {
+            l2cap: None,
+            link_mtu: 512,
+        },
+        discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+    };
+    let (mut handshake, opening) = Handshake::begin(HandshakeRole::Listener, local, None);
+    assert!(opening.is_none());
+    let reaction = handshake.absorb(local, link.control.recv().await.unwrap());
+    assert!(matches!(reaction.reply, Some(Control::Welcome { .. })));
+    assert!(matches!(reaction.outcome, HandshakeOutcome::Settled(_)));
+    drop(link.control);
+    link.data
+}
+
+async fn established_native(harness: &mut Harness) -> (NativeSubscription, GattInboundReceiver) {
+    let subscription = NativeSubscription::new();
+    harness.admit([Ok(subscribed_control(peer(1), hello(), &subscription))]).unwrap();
+    let link = harness.links.try_recv().unwrap();
+    let data = settled_listener_data(link).await;
+    assert!(harness.sessions[&peer(1)].control_tx.is_closed());
+    assert!(!harness.sessions[&peer(1)].data_tx.is_closed());
+    (subscription, data)
+}
+
+#[tokio::test]
+async fn new_subscription_hello_restarts_settled_control_without_waiting_for_old_data() {
+    let mut harness = Harness::new(1, 1);
+    let (old_subscription, mut old_data) = established_native(&mut harness).await;
+    let old_notifications = old_data.notifications.clone();
+    let new_subscription = NativeSubscription::new();
+    assert!(!old_subscription.same(&new_subscription));
+    assert_eq!(harness.admit([Ok(subscribed_control(peer(1), hello(), &new_subscription))]), Ok(()));
+    assert!(old_notifications.is_closed());
+    assert!(old_data.recv().await.is_none());
+    let link = harness.links.try_recv().unwrap();
+    let mut new_data = settled_listener_data(link).await;
+    let new_notifications = harness.sessions[&peer(1)].data_tx.notifications.clone();
+    assert!(!new_notifications.is_closed());
+    assert!(!Arc::ptr_eq(&old_notifications, &new_notifications));
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&new_subscription));
+    harness.admit([Ok(request(peer(1), WriteTarget::Data, &[7, 8]))]).unwrap();
+    assert_eq!(new_data.recv().await.unwrap().as_ref(), &[7, 8]);
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn no_new_subscription_or_non_hello_control_cannot_retire_healthy_data() {
+    let mut harness = Harness::new(1, 1);
+    let (old_subscription, mut old_data) = established_native(&mut harness).await;
+    let notifications = old_data.notifications.clone();
+    assert_eq!(harness.admit([Ok(subscribed_control(peer(1), hello(), &old_subscription))]), Err(WriteError::InsufficientResources));
+    let new_subscription = NativeSubscription::new();
+    assert_eq!(harness.admit([Ok(subscribed_control(peer(1), welcome(), &new_subscription))]), Err(WriteError::InsufficientResources));
+    let mut malformed = request(peer(1), WriteTarget::Control, &[0xff]);
+    malformed.subscription = Some(new_subscription);
+    assert_eq!(harness.admit([Ok(malformed)]), Err(WriteError::InvalidValueLength));
+    assert!(!notifications.is_closed());
+    harness.admit([Ok(request(peer(1), WriteTarget::Data, &[3]))]).unwrap();
+    assert_eq!(old_data.recv().await.unwrap().as_ref(), &[3]);
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn replacement_reservation_failure_preserves_old_session_and_notifications() {
+    let mut harness = Harness::new(1, 1);
+    let (old_subscription, mut old_data) = established_native(&mut harness).await;
+    let notifications = old_data.notifications.clone();
+    let new_subscription = NativeSubscription::new();
+    assert_eq!(harness.admit([
+        Ok(subscribed_control(peer(1), hello(), &new_subscription)),
+        Ok(request(peer(2), WriteTarget::Unsupported, &[1])),
+    ]), Err(WriteError::WriteNotPermitted));
+    assert!(!notifications.is_closed());
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&old_subscription));
+    harness.admit([Ok(request(peer(1), WriteTarget::Data, &[4]))]).unwrap();
+    assert_eq!(old_data.recv().await.unwrap().as_ref(), &[4]);
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn old_retained_control_pdu_cannot_be_replayed_after_subscription_replacement() {
+    use super::super::listener_notify::{send_control, SendError, Submission};
+    let mut harness = Harness::new(1, 1);
+    let (_, _old_data) = established_native(&mut harness).await;
+    let old = harness.sessions[&peer(1)].data_tx.notifications.clone();
+    let mut submissions = 0;
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = welcome().encode(&mut encoded).unwrap();
+    {
+        let send = send_control(&old, &encoded[..len], |_| {
+            submissions += 1;
+            Submission::Backpressure
+        });
+        tokio::pin!(send);
+        assert!(matches!(poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await, Poll::Pending));
+        let new_subscription = NativeSubscription::new();
+        harness.admit([Ok(subscribed_control(peer(1), hello(), &new_subscription))]).unwrap();
+        old.ready();
+        assert_eq!(send.await, Err(SendError::Closed));
+    }
+    // The old PDU was never retried against the replacement after its first refused submission.
+    assert_eq!(submissions, 1);
+    assert!(!harness.sessions[&peer(1)].data_tx.notifications.is_closed());
+}
+
+#[test]
+fn retirement_helper_requires_matching_token_and_no_current_platform_subscription() {
+    let old = NativeSubscription::new();
+    let new = NativeSubscription::new();
+    assert!(!may_retire_subscription(&new, &old, false));
+    assert!(!may_retire_subscription(&new, &new, true));
+    assert!(may_retire_subscription(&old, &old, false));
+}
+
+#[tokio::test]
+async fn fresh_subscription_does_not_replace_an_unsettled_handshake() {
+    let mut harness = Harness::new(1, 1);
+    let first = NativeSubscription::new();
+    harness.admit([Ok(subscribed_control(peer(1), hello(), &first))]).unwrap();
+    let mut link = harness.links.try_recv().unwrap();
+    let second = NativeSubscription::new();
+    harness.admit([Ok(subscribed_control(peer(1), hello(), &second))]).unwrap();
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&first));
+    assert_eq!(link.control.recv().await, Some(hello()));
+    assert_eq!(link.control.recv().await, Some(hello()));
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn full_inbound_queue_does_not_retire_a_reconnect_candidate() {
+    let mut harness = Harness::new(2, 1);
+    let (old, mut data) = established_native(&mut harness).await;
+    harness.admit([Ok(control_request(peer(2), hello()))]).unwrap();
+    let replacement = NativeSubscription::new();
+    assert_eq!(harness.admit([Ok(subscribed_control(peer(1), hello(), &replacement))]), Err(WriteError::InsufficientResources));
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&old));
+    assert!(!data.notifications.is_closed());
+    harness.admit([Ok(request(peer(1), WriteTarget::Data, &[6]))]).unwrap();
+    assert_eq!(data.recv().await.unwrap().as_ref(), &[6]);
+}
+
+
+#[tokio::test]
+async fn a_request_tagged_with_retired_subscription_cannot_deliver_data_into_replacement() {
+    let mut harness = Harness::new(1, 1);
+    let (old, _old_data) = established_native(&mut harness).await;
+    let new = NativeSubscription::new();
+    harness.admit([Ok(subscribed_control(peer(1), hello(), &new))]).unwrap();
+    let link = harness.links.try_recv().unwrap();
+    let mut data = settled_listener_data(link).await;
+    let mut stale = request(peer(1), WriteTarget::Data, &[1]);
+    stale.subscription = Some(old);
+    assert_eq!(harness.admit([Ok(stale)]), Err(WriteError::WriteNotPermitted));
+    assert_no_data(&mut data).await;
+    let mut current = request(peer(1), WriteTarget::Data, &[2]);
+    current.subscription = Some(new);
+    harness.admit([Ok(current)]).unwrap();
+    assert_eq!(data.recv().await.unwrap().as_ref(), &[2]);
+}
+
+
+#[test]
+fn missed_unsubscribe_reclaims_only_dead_tokens_without_increasing_quota() {
+    let mut subscriptions = HashMap::new();
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+    let old = subscriptions[&peer(1)].clone();
+    assert!(!register_native_subscription(&mut subscriptions, peer(2), 1));
+    // A session-close/ordinary reap observes the current native subscriber set even when
+    // no unsubscribe callback arrived. The source of that set remains a platform boundary.
+    assert_eq!(reap_native_subscriptions(&mut subscriptions, |_| false), 1);
+    assert!(register_native_subscription(&mut subscriptions, peer(2), 1));
+    let current = subscriptions[&peer(2)].clone();
+    assert!(!current.same(&old));
+    assert_eq!(reap_native_subscriptions(&mut subscriptions, |p| p == peer(2)), 0);
+    assert!(subscriptions[&peer(2)].same(&current));
+    assert!(!register_native_subscription(&mut subscriptions, peer(3), 1));
+    assert_eq!(subscriptions.len(), 1);
+}
+
+#[tokio::test]
+async fn missing_unsubscribe_cleanup_does_not_retire_healthy_data() {
+    let mut harness = Harness::new(1, 1);
+    let (old, mut data) = established_native(&mut harness).await;
+    let mut subscriptions = HashMap::from([(peer(1), old)]);
+    assert_eq!(reap_native_subscriptions(&mut subscriptions, |_| false), 1);
+    assert!(!data.notifications.is_closed());
+    harness.admit([Ok(request(peer(1), WriteTarget::Data, &[5]))]).unwrap();
+    assert_eq!(data.recv().await.unwrap().as_ref(), &[5]);
+    // A later genuine subscription can still supply a fresh token for the retained session.
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+    harness.admit([Ok(subscribed_control(peer(1), hello(), &subscriptions[&peer(1)]))]).unwrap();
+    assert!(data.notifications.is_closed());
+    assert!(harness.links.try_recv().is_ok());
 }
