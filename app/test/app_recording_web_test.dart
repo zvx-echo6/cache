@@ -46,6 +46,7 @@ void main() {
       await recording.stop();
       expect(await recording.export(), isNull);
       await recording.share(context);
+      await recording.save();
       recording.onSharingSignal(<String, dynamic>{});
       expect(recording.currentRecorder, isNull);
       expect(recording.status.phase, AppRecordingPhase.unsupported);

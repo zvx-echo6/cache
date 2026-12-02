@@ -67,6 +67,7 @@ enum AppRecordingFailure {
   invalidData,
   unavailable,
   shareFailed,
+  saveFailed,
 }
 
 class AppRecordingStatus {
@@ -96,6 +97,7 @@ abstract class AppRecording extends ChangeNotifier {
   Future<void> stop();
   Future<DiagnosticExportBundle?> export();
   Future<void> share(BuildContext context);
+  Future<void> save();
 
   /// Called by the existing Sharing notification, never by a new timer.
   void onSharingSignal(Object? status);

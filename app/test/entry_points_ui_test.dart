@@ -343,16 +343,16 @@ void main() {
       expect(find.text('Wi-Fi and local network'), findsOneWidget);
     });
 
-    testWidgets('a device through an entry point says Through <host>', (tester) async {
+    testWidgets('a device through an entry point identifies its relay and host', (tester) async {
       final sync = FakeSync()
         ..addEntry('a', 'rt.example.net', 4242)
         ..peers.add({'id': 'p1', 'name': 'Home PC', 'linked': 1, 'last_seen': now, 'via': null, 'error': null});
       sync.reachThrough('p1', 'a');
       await open(tester, sync, (s) => SharingPage(sharing: s));
-      expect(find.text('Through rt.example.net · Last seen just now'), findsOneWidget);
+      expect(find.text('Relay through rt.example.net · Last seen just now'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('peer-p1')));
       await tester.pumpAndSettle();
-      expect(find.text('Through rt.example.net'), findsOneWidget);
+      expect(find.text('Relay through rt.example.net'), findsOneWidget);
       expect(find.text('Last seen just now'), findsNothing, reason: 'connected: no last seen on the page');
     });
 

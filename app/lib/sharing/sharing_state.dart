@@ -545,10 +545,11 @@ class SharingState extends ChangeNotifier {
     await _call('sync_now', {'peer': peer});
   }
 
-  /// What to tell the person right after a Sync now, from the last status read: nothing reaches any device (no linked device, or no
+  /// What to tell the person after Sync now is admitted, from the last status read: nothing reaches any device (no linked device, or no
   /// folder in [shareIds] kept with one: every folder when null, and only [peer] when given); something still to fetch, a
   /// transfer running here, or a linked device fetching from this one (then [working], the line the page already showed); or
-  /// nothing new ("Up to date"). Only what the person
+  /// otherwise the request was accepted ("Sync requested"). A cached clean status is not proof that this round completed.
+  /// Only what the person
   /// would call shared counts: a folder of a kind switched on, and the settings log (which the engine keeps from a device whose
   /// settings sync is Off); never the folders the app always shares (the search indexes, the Bookshelves log). A folder with no
   /// `with` goes to every linked device; otherwise `with` lists link kinds (a device's `link.mode`, "match" when it has none), and
@@ -571,7 +572,7 @@ class SharingState extends ChangeNotifier {
     // `fetching` on a linked device, as of the last time this one asked it).
     final scopedIds = {for (final sh in scoped) sh['id']};
     final sending = devices.any((p) => scopedIds.contains((p['fetching'] as Map?)?['share']));
-    return pending || sending || transfer != null ? working : 'Up to date';
+    return pending || sending || transfer != null ? working : 'Sync requested';
   }
 
   /// Switches one kind on or off: every folder of it. Switching it on shares every item (a private one stays as it is); off

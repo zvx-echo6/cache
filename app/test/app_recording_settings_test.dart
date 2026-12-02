@@ -15,7 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class UiRecording extends AppRecording {
-  int starts = 0, stops = 0, shares = 0, prepares = 0;
+  int starts = 0, stops = 0, shares = 0, saves = 0, prepares = 0;
   AppRecordingPhase phase = AppRecordingPhase.off;
   bool loss = false;
   @override
@@ -60,6 +60,9 @@ class UiRecording extends AppRecording {
     expect(context.mounted, isTrue);
     shares++;
   }
+
+  @override
+  Future<void> save() async { saves++; }
 
   @override
   void onSharingSignal(Object? status) {}
@@ -162,6 +165,9 @@ void main() {
         find.textContaining('Some events omitted or not saved'),
         findsOneWidget,
       );
+      await tester.tap(find.byKey(const ValueKey('technical-recording-save')));
+      await tester.pump();
+      expect(recording.saves, 1);
       await tester.tap(find.byKey(const ValueKey('technical-recording-share')));
       await tester.pump();
       expect(recording.shares, 1);

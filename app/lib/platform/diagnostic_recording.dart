@@ -1,7 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/widgets.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../files.dart' as files;
@@ -42,7 +45,9 @@ Future<void> sharePreparedDiagnosticExport(
       throw StateError('Share anchor unavailable');
     }
     final origin = render.localToGlobal(Offset.zero) & render.size;
-    if (!origin.isFinite || origin.isEmpty) throw StateError('Share anchor unavailable');
+    if (!origin.isFinite || origin.isEmpty) {
+      throw StateError('Share anchor unavailable');
+    }
     await SharePlus.instance.share(
       ShareParams(
         files: [
@@ -78,4 +83,77 @@ Future<List<File>> prepareDiagnosticExportFiles(
   await files.writeStringAtomic(manifest, bundle.manifestJson);
   await files.writeStringAtomic(summary, bundle.summaryText);
   return [records, manifest, summary];
+}
+
+/// A versioned transport envelope for the existing three schema-only files.
+/// File contents stay verbatim UTF-8 strings; no app logs or filesystem walk.
+class DiagnosticSaveCapacityException implements Exception {
+  const DiagnosticSaveCapacityException();
+}
+
+Uint8List encodeDiagnosticSaveBundle(
+  DiagnosticExportBundle bundle, {
+  required int maxContentBytes,
+}) {
+  if (maxContentBytes <= 0) throw const DiagnosticSaveCapacityException();
+  final contents = [
+    bundle.recordsJsonl,
+    bundle.manifestJson,
+    bundle.summaryText,
+  ];
+  var contentBytes = 0;
+  for (final content in contents) {
+    contentBytes += utf8.encode(content).length;
+    if (contentBytes > maxContentBytes) {
+      throw const DiagnosticSaveCapacityException();
+    }
+  }
+  // Escaping overhead is explicitly capped; never truncate an export to fit.
+  final output = _DiagnosticSaveSink(maxContentBytes + 65536);
+  final encoder = JsonUtf8Encoder().startChunkedConversion(output);
+  encoder.add({
+    'format': 'cache-technical-recording',
+    'version': 1,
+    'files': [
+      {'name': 'diagnostic-records.jsonl', 'content': contents[0]},
+      {'name': 'diagnostic-manifest.json', 'content': contents[1]},
+      {'name': 'diagnostic-summary.txt', 'content': contents[2]},
+    ],
+  });
+  encoder.close();
+  return output.bytes.takeBytes();
+}
+
+class _DiagnosticSaveSink implements Sink<List<int>> {
+  _DiagnosticSaveSink(this.limit);
+  final int limit;
+  final bytes = BytesBuilder(copy: false);
+  @override
+  void add(List<int> data) {
+    if (bytes.length + data.length > limit) {
+      throw const DiagnosticSaveCapacityException();
+    }
+    bytes.add(data);
+  }
+
+  @override
+  void close() {}
+}
+
+/// One system Save dialog; cancellation is a normal false result. No scratch
+/// file, temporary provider, or destination-path assumption is required.
+Future<bool> saveDiagnosticExport(
+  DiagnosticExportBundle bundle, {
+  required int maxContentBytes,
+}) async {
+  final bytes = encodeDiagnosticSaveBundle(
+    bundle,
+    maxContentBytes: maxContentBytes,
+  );
+  return await FilePicker.saveFile(
+        fileName: 'cache-technical-recording.json',
+        bytes: bytes,
+        mimeType: 'application/json',
+      ) !=
+      null;
 }

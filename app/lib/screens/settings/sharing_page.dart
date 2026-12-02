@@ -17,6 +17,7 @@ import 'ways_to_connect_page.dart';
 import 'link_scan_screen.dart';
 import 'settings_link_pages.dart';
 import 'widgets.dart';
+import 'internal_acceptance_page.dart';
 import '../../update/update_ui.dart' show updateCacheSnackAction;
 import '../../platform/device_lock.dart';
 
@@ -300,6 +301,40 @@ class _SharingPageState extends State<SharingPage> {
 
   Future<void> _toggle(DataKind k, bool on) => toggleKind(context, s, k, on, _run);
 
+  ({int done, int? size})? _internalProgress() {
+    final transfer = s.transfer;
+    if (transfer == null) return null;
+    final done = transfer['done'], size = transfer['size'];
+    if (done is! int || done < 0 || done > 9007199254740991) return null;
+    return (done: done, size: size is int && size >= done && size <= 9007199254740991 ? size : null);
+  }
+
+  List<InternalAppRoute> _internalRoutes() {
+    final routes = <InternalAppRoute>{};
+    for (final p in s.peers) {
+      final state = p['connection_state'];
+      if (state == 'unreachable' || state == null && p['error'] != null) {
+        routes.add(InternalAppRoute.unreachable);
+      } else if (state == 'connected' && (p['last_seen'] == null || p['live'] == false)) {
+        routes.add(InternalAppRoute.checking);
+      } else if (state == 'idle' || p['live'] == false) {
+        routes.add(InternalAppRoute.idle);
+      } else if (state != null && state != 'connected' || p['last_seen'] == null) {
+        routes.add(InternalAppRoute.checking);
+      } else {
+        routes.add(switch (p['via']) {
+          'bluetooth' => InternalAppRoute.bluetooth,
+          'wifi' => InternalAppRoute.wifi,
+          'direct' => InternalAppRoute.ip,
+          'relay' => InternalAppRoute.relay,
+          final String via when SharingState.entryIdOfVia(via)?.isNotEmpty == true => InternalAppRoute.relay,
+          _ => InternalAppRoute.attachmentUnknown,
+        });
+      }
+    }
+    return routes.toList();
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -414,13 +449,25 @@ class _SharingPageState extends State<SharingPage> {
                   onPressed: _busy
                       ? null
                       : () => _run(() async {
-                          final result = s.syncResult(working: 'Syncing with your devices');
                           await s.syncNow();
-                          if (context.mounted) say(context, result);
+                          if (context.mounted) say(context, s.syncResult(working: 'Sync requested'));
                         }),
                 ),
               ],
             ),
+            if (internalAcceptanceEnabled && !s.onServer && !plat.isWeb)
+              SettingsGroup(
+                label: 'Internal acceptance',
+                rows: [SettingsRow(
+                  key: const ValueKey('internal-connection-acceptance'),
+                  title: 'Connection acceptance',
+                  status: const [Part('Internal build · bounded connector fault')],
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => InternalAcceptancePage(
+                    call: (args) => s.callQuiet('internal_fault', args),
+                    sharingChanges: s, reportedRoutes: _internalRoutes, reportedProgress: _internalProgress,
+                  ))),
+                )],
+              ),
             if (t != null)
               SettingsGroup(
                 label: 'Transfer',
@@ -465,8 +512,9 @@ enum RouteKind { wifi, bluetooth, entry, slow, relay, direct }
   if (entryId != null) return (kind: RouteKind.entry, host: entryHost?.call(entryId));
   if (via == 'wifi') return (kind: RouteKind.wifi, host: null);
   if (via == 'bluetooth') return (kind: RouteKind.bluetooth, host: null);
+  if (via == 'relay') return (kind: RouteKind.relay, host: null);
   if (p['speed'] == 'slow' && p['live'] != false) return (kind: RouteKind.slow, host: null);
-  return (kind: via == 'relay' ? RouteKind.relay : RouteKind.direct, host: null);
+  return (kind: RouteKind.direct, host: null);
 }
 
 /// "Same Wi-Fi · Last seen just now", "Through rt.example.net · Last seen just now", "Connected, slow link: small items only · Last seen
@@ -479,23 +527,40 @@ List<Part> peerStatus(Map<String, dynamic> p, {String? Function(String id)? entr
   final r = peerRoute(p, entryHost: entryHost);
   final through = r.host ?? 'the internet';
   final lastSeen = seen == null ? 'Never connected since linking' : 'Last seen ${_ago(seen)}';
-  if (err != null) return [const Part('Not reachable', Tone.warn), Part(' · $lastSeen')];
+  // New cores report aggregate authenticated reachability separately from sync-work errors.
+  // Older cores retain their existing error/live contract.
+  final connection = p['connection_state'];
+  if (connection != null &&
+      connection != 'connected' &&
+      connection != 'unreachable' &&
+      connection != 'idle') {
+    return [const Part('Reconnecting…'), Part(' · $lastSeen')];
+  }
+  if (connection == 'connected' && (seen == null || p['live'] == false)) {
+    return [const Part('Checking connection…'), Part(' · $lastSeen')];
+  }
+  if (connection == 'unreachable' || (connection == null && err != null)) {
+    return [const Part('Not reachable', Tone.warn), Part(' · $lastSeen')];
+  }
   if (seen == null) return const [Part('Checking…')];
-  if (p['live'] == false) {
+  final knownVia = p['via'] == 'wifi' || p['via'] == 'bluetooth' ||
+      p['via'] == 'relay' || p['via'] == 'direct' || SharingState.entryIdOfVia(p['via'])?.isNotEmpty == true;
+  if (connection == 'idle' || p['live'] == false) {
+    if (connection != null && !knownVia) return [Part(lastSeen)];
     final how = switch (r.kind) {
       RouteKind.relay => 'a relay',
       RouteKind.wifi => 'Wi-Fi',
       RouteKind.bluetooth => 'Bluetooth',
-      RouteKind.entry => through,
+      RouteKind.entry => 'relay $through',
       RouteKind.slow || RouteKind.direct => 'direct',
     };
     return [Part('$lastSeen via $how')];
   }
-  final now = switch (r.kind) {
+  final now = connection == 'connected' && !knownVia ? 'Connected' : switch (r.kind) {
     RouteKind.relay => 'Connected through a relay',
     RouteKind.wifi => 'Same Wi-Fi',
     RouteKind.bluetooth => 'Bluetooth',
-    RouteKind.entry => 'Through $through',
+    RouteKind.entry => 'Relay through $through',
     RouteKind.slow => 'Connected, slow link: small items only',
     RouteKind.direct => 'Connected directly',
   };
@@ -619,9 +684,9 @@ class _SharingKindPageState extends State<SharingKindPage> {
     }
   }
 
-  Future<void> _sync(Future<void> Function() f, String done) => _run(() async {
+  Future<void> _sync(Future<void> Function() f, String Function() done) => _run(() async {
     await f();
-    if (mounted) say(context, done);
+    if (mounted) say(context, done());
   });
 
   @override
@@ -655,7 +720,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                       key: const ValueKey('kind-sync'),
                       icon: const Icon(Icons.sync, size: 20),
                       label: const Text('Sync all'),
-                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), s.syncResult(shareIds: k.shared().keys, working: 'Syncing ${k.sharingLabel}')),
+                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), () => s.syncResult(shareIds: k.shared().keys, working: 'Sync requested')),
                     ),
                   ],
                 ),
@@ -671,7 +736,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                           on: s.itemOn(k, i.item),
                           busy: _busy,
                           onChanged: (v) => _run(() => s.setItem(k, i.item, v)),
-                          onSync: () => _sync(() => s.syncItem(i.item), s.syncResult(shareIds: [i.item.share], working: 'Syncing ${i.item.name}')),
+                          onSync: () => _sync(() => s.syncItem(i.item), () => s.syncResult(shareIds: [i.item.share], working: 'Sync requested')),
                           onOpen: widget.onOpenItem?.call(context, k, i.item),
                         ),
                     ],
@@ -868,9 +933,8 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
               onPressed: _busy
                   ? null
                   : () => _run(() async {
-                      final result = s.syncResult(peer: widget.peer, working: 'Syncing with $name');
                       await s.syncPeer(widget.peer);
-                      if (context.mounted) say(context, result);
+                      if (context.mounted) say(context, s.syncResult(peer: widget.peer, working: 'Sync requested'));
                     }),
               child: const Text('Sync now', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             ),

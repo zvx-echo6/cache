@@ -417,6 +417,34 @@ class _IoRecording extends AppRecording {
   }
 
   @override
+  Future<void> save() async {
+    await _action<void>(() async {
+      await _load();
+      for (final session in _sessions) {
+        session.sharing = true;
+      }
+      try {
+        final bundle = await _bundle();
+        if (bundle == null || _disposed) return;
+        try {
+          await saveDiagnosticExport(
+            bundle,
+            maxContentBytes: policy.maxExportBytes,
+          );
+        } on DiagnosticSaveCapacityException {
+          throw const _Capacity();
+        } catch (_) {
+          _failure = AppRecordingFailure.saveFailed;
+        }
+      } finally {
+        for (final session in _sessions) {
+          session.sharing = false;
+        }
+      }
+    });
+  }
+
+  @override
   void onSharingSignal(Object? status) {
     if (_disposed ||
         _busy ||

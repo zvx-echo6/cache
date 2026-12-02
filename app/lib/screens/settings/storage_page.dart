@@ -275,6 +275,7 @@ String _technicalRecordingStatus(AppRecordingStatus status) {
     AppRecordingFailure.invalidData => 'Saved recording unavailable',
     AppRecordingFailure.unavailable => 'Recording unavailable',
     AppRecordingFailure.shareFailed => 'Could not share recording',
+    AppRecordingFailure.saveFailed => 'Could not save recording',
   };
   return [phase, ?failure,
     if (status.phase == AppRecordingPhase.recording && !status.nativeAvailable) 'Native details unavailable',
@@ -366,6 +367,13 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
                     chevron: false,
                     onTap: recording.canStop ? recording.stop : null,
                   ),
+                  SettingsRow(
+                    key: const ValueKey('technical-recording-save'),
+                    icon: Icons.save_alt,
+                    title: 'Save recording',
+                    chevron: false,
+                    onTap: recording.canShare ? recording.save : null,
+                  ),
                   Builder(builder: (shareContext) => SettingsRow(
                     key: const ValueKey('technical-recording-share'),
                     icon: Icons.ios_share,
@@ -375,7 +383,7 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
                   )),
                 ],
               ),
-              const NoteText('Records supported technical events. Sharing uses a snapshot of the available data.'),
+              const NoteText('Records supported technical events. Sharing and saving use a snapshot of the available data.'),
             ],
             SettingsGroup(
               label: 'Log level',

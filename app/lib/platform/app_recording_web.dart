@@ -42,5 +42,7 @@ class _UnsupportedRecording extends AppRecording {
   @override
   Future<void> share(BuildContext context) async {}
   @override
+  Future<void> save() async {}
+  @override
   void onSharingSignal(Object? status) {}
 }
