@@ -19,7 +19,13 @@ import org.robolectric.util.ReflectionHelpers
 @Implements(BluetoothGatt::class)
 class DelayedGattShadow : ShadowBluetoothGatt() {
     val writes = mutableListOf<BluetoothGattDescriptor>()
+    val characteristicWrites = mutableListOf<UUID>()
     var rejectWrite = false
+    @Implementation
+    public override fun writeCharacteristic(characteristic: BluetoothGattCharacteristic, value: ByteArray, writeType: Int): Int {
+        characteristicWrites.add(characteristic.uuid)
+        return BluetoothGatt.GATT_SUCCESS
+    }
     @Implementation
     public override fun readCharacteristic(characteristic: BluetoothGattCharacteristic): Boolean = true
     @Implementation
@@ -170,5 +176,48 @@ class BleLinkReadinessTest {
         replacement.complete(replacement.control); replacement.complete(replacement.data!!)
         assertEquals(listOf(2), admitted)
         assertFalse(disconnected.contains(2))
+    }
+    @Test fun currentServiceChangeRetiresReadyNativeHandles() {
+        val c = connect()
+        c.complete(c.control); c.complete(c.data!!)
+        assertEquals(listOf(1), admitted)
+        c.callback.onServiceChanged(c.gatt)
+        assertTrue("changed service database must close the current GATT", c.shadow.isClosed)
+        assertEquals(listOf(1), disconnected)
+        assertFalse("retired handles cannot start another write", c.state.begin(
+            PendingGattOperation(GattOperationKind.ClientWrite, controlId),
+        ))
+        c.callback.onServiceChanged(c.gatt)
+        c.complete(c.control); c.complete(c.data)
+        assertEquals("late callbacks must not readmit", listOf(1), admitted)
+        assertEquals("teardown is once only", listOf(1), disconnected)
+    }
+    @Test fun nativeControlAndDataDispatchUseDiscoveredCharacteristics() {
+        val c = connect()
+        c.complete(c.control); c.complete(c.data!!)
+        val link = ReflectionHelpers.getField<MutableMap<Int, Any>>(owner, "links")[c.id]!!
+        fun send(method: String) {
+            val dispatch = BleLink::class.java.getDeclaredMethod(method, link.javaClass, ByteArray::class.java)
+            dispatch.isAccessible = true
+            assertEquals("Accepted", dispatch.invoke(owner, link, byteArrayOf(1, 2, 3))?.toString())
+        }
+        send("deliverControl")
+        c.callback.onCharacteristicWrite(c.gatt, c.control, BluetoothGatt.GATT_SUCCESS)
+        send("deliverData")
+        assertEquals(listOf(controlId, dataId), c.shadow.characteristicWrites)
+        assertEquals(listOf(1), admitted)
+    }
+    @Test fun oldGattServiceChangePreservesReplacement() {
+        val old = connect()
+        old.complete(old.control); old.complete(old.data!!)
+        val replacement = connect(id = 1)
+        old.callback.onServiceChanged(old.gatt)
+        assertFalse("old GATT callback must not close replacement", replacement.shadow.isClosed)
+        assertTrue(disconnected.isEmpty())
+        replacement.complete(replacement.control); replacement.complete(replacement.data!!)
+        assertEquals(listOf(1, 1), admitted)
+        replacement.callback.onServiceChanged(replacement.gatt)
+        assertTrue(replacement.shadow.isClosed)
+        assertEquals(listOf(1), disconnected)
     }
 }

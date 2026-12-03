@@ -999,6 +999,17 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
 
     private fun clientCallback(connId: Int, address: String): BluetoothGattCallback =
         object : BleNotificationCallback() {
+            override fun onServiceChanged(gatt: BluetoothGatt) {
+                val link = links[connId] ?: return
+                if (link.clientGatt !== gatt) {
+                    return
+                }
+                // Discovered characteristics and subscriptions belong to this database incarnation.
+                // Retire it through the normal close path; a new connection discovers afresh.
+                Log.w(TAG, "dialer[$connId] service database changed; retiring connection")
+                closeLink(connId)
+            }
+
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (!running || !radioActive) {
                     runCatching { gatt.disconnect() }
