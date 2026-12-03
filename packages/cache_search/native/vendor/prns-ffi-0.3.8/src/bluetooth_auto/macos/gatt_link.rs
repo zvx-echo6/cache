@@ -296,6 +296,17 @@ impl BleLink for GattLink {
         self.address
     }
 
+    fn retirement_witness(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        // The listener session is closed synchronously when that exact logical session
+        // retires, independently of the detached GATT/L2CAP merge and Fleet polling.
+        // A central or an active listener (including L2CAP) is never inferred dead.
+        let notifications = match &self.control {
+            ControlPlane::Listener { notifications, .. } => Some(notifications.clone()),
+            ControlPlane::Central { .. } => None,
+        };
+        move || notifications.as_ref().is_some_and(|session| session.is_closed())
+    }
+
     async fn receive_columba_peer_identity(&mut self) -> Result<BleIdentity, MacosBleError> {
         self.peer_identity
             .ok_or(MacosBleError::MissingColumbaIdentity)

@@ -334,10 +334,17 @@ impl<Src: BleSource, Snk: BleSink> prns_core::interfaces::ReportsStatus
     }
 }
 
+struct MemberPolicy {
+    policy: EffectiveInterfacePolicy,
+    #[cfg(feature="internal-acceptance")]
+    data_filter: Option<AcceptanceFilter>,
+}
+
 struct TokioMember {
     attached: AttachedInterface,
     status: TokioInterfaceStatus,
     address: BleAddress,
+    retirement_witness: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 struct HandshakeDone<L: BleLink> {
@@ -473,13 +480,15 @@ pub struct BluetoothAutoStatus {
     shared: Arc<BluetoothAutoShared>,
 }
 
+type ConnectorObserver = Arc<dyn Fn(std::time::Instant) + Send + Sync>;
+
 struct BluetoothAutoShared {
     id: InterfaceId,
     enabled: watch::Sender<bool>,
     discovery_groups: watch::Sender<DiscoveryGroupSet>,
     applied_discovery_groups: watch::Sender<DiscoveryGroupSet>,
     discovery_group_replacement: AsyncMutex<()>,
-    connector_observer:Mutex<Option<Arc<dyn Fn(std::time::Instant)+Send+Sync>>>,
+    connector_observer:Mutex<Option<ConnectorObserver>>,
     #[cfg(feature="internal-acceptance")]
     data_filter:Mutex<Option<AcceptanceFilter>>,
     up: AtomicBool,
@@ -904,9 +913,39 @@ where
                     origin,
                     outcome,
                 }) => {
+                    if outcome.is_ok() {
+                        // A replacement may finish its handshake while the old member's actual
+                        // close is already queued. Retire those exact dead instances before the
+                        // duplicate policy chooses its incumbent; stale closes cannot retire B.
+                        // Snapshot the queue length so concurrent closes cannot starve settlement.
+                        let queued_closes = closed_rx.len();
+                        for _ in 0..queued_closes {
+                            let Ok(closed) = closed_rx.try_recv() else { break };
+                            apply_peer_closed::<B, MAX_PEERS>(
+                                closed, &mut manager, &mut pending, &mut members, &mut backend,
+                            ).await;
+                        }
+                    }
                     let now_ms = started.elapsed().as_millis() as u64;
                     match outcome {
                         Ok((established, link)) => {
+                            // Only the negotiated BLE identity's exact incumbent can supply
+                            // affirmative retirement. This does not wait for a detached merge
+                            // or member poll to produce PeerClosed, and never prefers newest.
+                            if let Some(member) = members.get(&established.identity)
+                                .filter(|member| (member.retirement_witness)())
+                            {
+                                let closed = PeerClosed {
+                                    identity: established.identity,
+                                    address: member.address,
+                                    status: member.status.clone(),
+                                    #[cfg(feature="cache-diagnostics")]
+                                    diagnostic_operation: None,
+                                };
+                                apply_peer_closed::<B, MAX_PEERS>(
+                                    closed, &mut manager, &mut pending, &mut members, &mut backend,
+                                ).await;
+                            }
                             let settle=||manager.handle(
                                 PolicyInput::Settled {
                                     address,
@@ -927,9 +966,11 @@ where
                                 &closed_tx,
                                 &mut members,
                                 &mut backend,
-                                policy,
-                                #[cfg(feature="internal-acceptance")]
-                                status.data_filter(),
+                                MemberPolicy {
+                                    policy,
+                                    #[cfg(feature="internal-acceptance")]
+                                    data_filter: status.data_filter(),
+                                },
                             );
                             #[cfg(feature="cache-diagnostics")]
                             apply.instrument(diagnostic_operation.clone()).await;
@@ -972,30 +1013,9 @@ where
                     }
                 }
                 Step::Closed(closed) => {
-                    #[cfg(feature="cache-diagnostics")]
-                    let diagnostic_operation=closed.diagnostic_operation.clone().unwrap_or_else(tracing::Span::none);
-                    #[cfg(feature="cache-diagnostics")]
-                    tracing::info!(target:"cache::diagnostics",parent:&diagnostic_operation,operationCode=7u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=50u64);
-                    let Some(member) = members.get(&closed.identity) else {
-                        continue;
-                    };
-                    if !closed.matches(member.address, &member.status) {
-                        continue;
-                    }
-                    let PeerClosed {
-                        identity, address, ..
-                    } = closed;
-                    if let Some(member) = members.remove(&identity) {
-                        member.attached.teardown();
-                    }
-                    manager.handle(PolicyInput::Closed { identity, address }, &mut |action| {
-                        pending.push(action)
-                    });
-                    let apply=apply_radio::<B, MAX_PEERS>(&mut pending,&mut members,&mut backend);
-                    #[cfg(feature="cache-diagnostics")]
-                    apply.instrument(diagnostic_operation).await;
-                    #[cfg(not(feature="cache-diagnostics"))]
-                    apply.await;
+                    apply_peer_closed::<B, MAX_PEERS>(
+                        closed, &mut manager, &mut pending, &mut members, &mut backend,
+                    ).await;
                 }
             }
             status.set_members(
@@ -1035,6 +1055,41 @@ async fn prepare_radio<B, const MAX_PEERS: usize>(
     if let Ok(capabilities) = backend.local_capabilities(configured_capabilities).await {
         local.capabilities = capabilities;
     }
+}
+
+// Apply only a close owned by the current exact member instance. Both the ordinary close
+// branch and settlement's queued-close reconciliation use this same ownership fence.
+async fn apply_peer_closed<B, const MAX_PEERS: usize>(
+    closed: PeerClosed,
+    manager: &mut ConnectionPolicy<MAX_PEERS, DIAL_TRACK>,
+    pending: &mut std::vec::Vec<PolicyAction>,
+    members: &mut HashMap<BleIdentity, TokioMember>,
+    backend: &mut B,
+) where B: BleBackend<MAX_PEERS> {
+    #[cfg(feature="cache-diagnostics")]
+    let diagnostic_operation=closed.diagnostic_operation.clone().unwrap_or_else(tracing::Span::none);
+    #[cfg(feature="cache-diagnostics")]
+    tracing::info!(target:"cache::diagnostics",parent:&diagnostic_operation,operationCode=7u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=50u64);
+    let Some(member) = members.get(&closed.identity) else {
+        return;
+    };
+    if !closed.matches(member.address, &member.status) {
+        return;
+    }
+    let PeerClosed {
+        identity, address, ..
+    } = closed;
+    if let Some(member) = members.remove(&identity) {
+        member.attached.teardown();
+    }
+    manager.handle(PolicyInput::Closed { identity, address }, &mut |action| {
+        pending.push(action)
+    });
+    let apply=apply_radio::<B, MAX_PEERS>(pending,members,backend);
+    #[cfg(feature="cache-diagnostics")]
+    apply.instrument(diagnostic_operation).await;
+    #[cfg(not(feature="cache-diagnostics"))]
+    apply.await;
 }
 
 async fn apply_one<B, const MAX_PEERS: usize>(
@@ -1084,9 +1139,7 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
     closed: &mpsc::UnboundedSender<PeerClosed>,
     members: &mut HashMap<BleIdentity, TokioMember>,
     backend: &mut B,
-    policy: EffectiveInterfacePolicy,
-    #[cfg(feature="internal-acceptance")]
-    data_filter:Option<AcceptanceFilter>,
+    member_policy: MemberPolicy,
 ) where
     B: BleBackend<MAX_PEERS>,
     B::Link: 'static,
@@ -1105,11 +1158,12 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
             } => {
                 if let Some(mut held) = link.take() {
                     arm_fast_lane(&mut held, &lane).await;
+                    let retirement_witness = Box::new(held.retirement_witness());
                     let (source, sink) = held.into_data();
-                    let member = BluetoothPeer::with_policy(identity, source, sink, policy)
+                    let member = BluetoothPeer::with_policy(identity, source, sink, member_policy.policy)
                         .report_close_to(address, closed.clone());
                     #[cfg(feature="internal-acceptance")]
-                    let member=member.with_filter(data_filter.clone());
+                    let member=member.with_filter(member_policy.data_filter.clone());
                     let status = member.status();
                     let attached = fleet.add(member);
                     members.insert(
@@ -1118,6 +1172,7 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
                             attached,
                             status,
                             address,
+                            retirement_witness,
                         },
                     );
                 }
@@ -2256,4 +2311,190 @@ mod tests {
 
         assert!(closed_rx.try_recv().is_err());
     }
+    struct ReplacementGate {
+        inbound: std::sync::atomic::AtomicUsize,
+        old_dropped: AtomicBool,
+        old_drop: tokio::sync::Notify,
+        picked: AtomicBool,
+        handled: tokio::sync::Notify,
+        wait_for_old_drop: AtomicBool,
+    }
+    struct ObservedLoopback {
+        link: LoopbackLink,
+        gate: Option<Arc<ReplacementGate>>,
+        received: mpsc::UnboundedSender<Vec<u8>>,
+        retirement: Option<Arc<super::cache_listener_notify_control_tests::NotificationSession>>,
+    }
+    struct ObservedSource {
+        inner: LoopbackSource,
+        gate: Option<Arc<ReplacementGate>>,
+        received: mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl Drop for ObservedSource {
+        fn drop(&mut self) {
+            if let Some(gate)=&self.gate {
+                gate.old_dropped.store(true,Ordering::SeqCst);
+                gate.old_drop.notify_one();
+            }
+        }
+    }
+    impl BleSource for ObservedSource {
+        type Error=Closed;
+        async fn recv_frame(&mut self,out:&mut[u8])->Result<usize,Closed>{
+            let len=self.inner.recv_frame(out).await?;
+            self.received.send(out[..len].to_vec()).unwrap();Ok(len)
+        }
+    }
+    impl BleLink for ObservedLoopback {
+        type Error=Closed;type Source=ObservedSource;type Sink=LoopbackSink;
+        fn peer_protocol(&self)->PeerProtocol{self.link.peer_protocol()}
+        fn address(&self)->BleAddress{self.link.address()}
+        fn retirement_witness(&self)->impl Fn()->bool+Send+Sync+'static{
+            let retirement=self.retirement.clone();
+            move || retirement.as_ref().is_some_and(|session|session.is_closed())
+        }
+        async fn control_send(&mut self,msg:&Control)->Result<(),Closed>{self.link.control_send(msg).await}
+        async fn control_recv(&mut self)->Result<Control,Closed>{self.link.control_recv().await}
+        async fn upgrade(&mut self,plan:&L2capPlan)->Result<(),Closed>{self.link.upgrade(plan).await}
+        fn into_data(self)->(ObservedSource,LoopbackSink){
+            let (inner,sink)=self.link.into_data();
+            (ObservedSource{inner,gate:self.gate,received:self.received},sink)
+        }
+    }
+    struct ReplacementBackend {
+        incoming:mpsc::UnboundedReceiver<ObservedLoopback>,
+        gate:Arc<ReplacementGate>,
+        closes:Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl BleBackend<7> for ReplacementBackend {
+        type Error=Closed;type Link=ObservedLoopback;
+        async fn set_radio_mode(&mut self,_:RadioMode)->Result<(),Closed>{Ok(())}
+        async fn local_capabilities(&mut self,c:LinkCapabilities)->Result<LinkCapabilities,Closed>{Ok(c)}
+        async fn set_advertising(&mut self,_:AdvertisingMode)->Result<(),Closed>{Ok(())}
+        async fn set_scanning(&mut self,_:ScanningMode)->Result<(),Closed>{Ok(())}
+        async fn next_event(&mut self)->BleEvent<ObservedLoopback>{
+            let link=self.incoming.recv().await.unwrap();
+            self.gate.inbound.fetch_add(1,Ordering::SeqCst);BleEvent::Inbound(link)
+        }
+        async fn dial(&mut self,_:BleAddress)->contract::DialOutcome{contract::DialOutcome::UnknownPeer}
+        async fn on_link_closed(&mut self,_:BleAddress){self.closes.fetch_add(1,Ordering::SeqCst);}
+    }
+    struct SettleBeforeOldClose(Arc<ReplacementGate>);
+    impl super::super::BleEventSelector for SettleBeforeOldClose {
+        async fn select<T>(&mut self,s:super::super::BleEventSources<impl Future<Output=T>,impl Future<Output=T>,impl Future<Output=T>,impl Future<Output=T>,impl Future<Output=T>>)->T{
+            if self.0.inbound.load(Ordering::SeqCst)>=2 {
+                if !self.0.picked.swap(true,Ordering::SeqCst) {
+                    if self.0.wait_for_old_drop.load(Ordering::SeqCst) && !self.0.old_dropped.load(Ordering::SeqCst){self.0.old_drop.notified().await;}
+                    return s.handshake.await;
+                }
+                self.0.handled.notify_one();
+            }
+            tokio::select!{biased;
+                x=s.backend=>x,x=s.handshake=>x,x=s.closed=>x,x=s.disabled=>x,x=s.groups=>x,
+            }
+        }
+    }
+    fn replacement_gate()->Arc<ReplacementGate>{
+        Arc::new(ReplacementGate{inbound:std::sync::atomic::AtomicUsize::new(0),old_dropped:AtomicBool::new(false),old_drop:tokio::sync::Notify::new(),picked:AtomicBool::new(false),handled:tokio::sync::Notify::new(),wait_for_old_drop:AtomicBool::new(true)})
+    }
+    fn replacement_local()->LocalPeer{
+        LocalPeer{identity:BleIdentity::new([1;16]),endpoint:Endpoint::CoreBluetooth(AppleHost::Ios),capabilities:LinkCapabilities{l2cap:None,link_mtu:512},discovery_groups:DiscoveryGroupSet::reticulum().hashes()}
+    }
+    fn replacement_link(gate:Option<Arc<ReplacementGate>>,received:mpsc::UnboundedSender<Vec<u8>>)->(ObservedLoopback,mpsc::Receiver<Control>,mpsc::Sender<Vec<u8>>){
+        let (incoming,control_rx)=mpsc::channel(8);let (control_tx,welcomes)=mpsc::channel(8);
+        let (data,data_rx)=mpsc::channel(8);let(data_tx,_outbound)=mpsc::channel(8);
+        incoming.try_send(Control::Hello{identity:BleIdentity::new([2;16]),endpoint:android(),capabilities:LinkCapabilities{l2cap:None,link_mtu:512},peer_rssi:None,discovery_groups:contract::PeerDiscoveryGroups::LegacyReticulum}).unwrap();
+        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx},gate,received,retirement:None},welcomes,data)
+    }
+
+    #[tokio::test]
+    async fn queued_old_member_close_is_applied_before_replacement_settlement() {
+        use prns_runtime::runtime::{PrnsNode,PrnsNodeRecipe,ManuallyAttached,NoPersistence,NoRemoteControlHostControls};
+        use prns_core::{storage::GrowableHeap,remote_control::RemoteControlService};
+        let gate=replacement_gate();let(incoming,receiver)=mpsc::unbounded_channel();let(received,mut frames)=mpsc::unbounded_channel();
+        let backend=ReplacementBackend{incoming:receiver,gate:gate.clone(),closes:Arc::new(std::sync::atomic::AtomicUsize::new(0))};
+        let local=replacement_local();
+        let supervisor=BluetoothAuto::<_,7>::new(backend,local.identity,local.endpoint,local.capabilities).with_event_selector(SettleBeforeOldClose(gate.clone()));
+        let status=supervisor.status();
+        let node=PrnsNode::new(PrnsNodeRecipe{remote_control:RemoteControlService::Unavailable.into(),transport_identity:None,pre_configured_destinations:[],app_state:NoRemoteControlHostControls,storage:GrowableHeap,request_endpoints:(),on_event:|_,_|{},interfaces:ManuallyAttached,persistence:NoPersistence});
+        let _supervised=node.handle().supervise(supervisor);
+        let exercise=async{
+            let(a,mut welcome_a,data_a)=replacement_link(Some(gate.clone()),received.clone());incoming.send(a).unwrap_or_else(|_|panic!("fixture ingress"));
+            assert!(matches!(welcome_a.recv().await,Some(Control::Welcome{..})));
+            while status.shared.members.lock().unwrap().is_empty(){tokio::task::yield_now().await;}
+            data_a.send(vec![1,2]).await.unwrap();assert_eq!(frames.recv().await,Some(vec![1,2]));
+            drop(data_a); // Actual Apple subscription replacement closes this old DATA sender.
+            let(b,mut welcome_b,data_b)=replacement_link(None,received);incoming.send(b).unwrap_or_else(|_|panic!("fixture ingress"));
+            assert!(matches!(welcome_b.recv().await,Some(Control::Welcome{..})));
+            gate.handled.notified().await;
+            assert!(gate.old_dropped.load(Ordering::SeqCst));
+            assert!(data_b.send(vec![7,8]).await.is_ok(),"new member must survive queued old close");
+            assert_eq!(frames.recv().await,Some(vec![7,8]));
+            assert_eq!(status.shared.members.lock().unwrap().len(),1);
+        };
+        tokio::select!{biased;result=tokio::time::timeout(Duration::from_secs(2),exercise)=>result.unwrap(),_=node.run()=>panic!("node stopped")}
+    }
+
+    #[tokio::test]
+    async fn exact_retirement_witness_precedes_old_member_close_production() {
+        use prns_runtime::runtime::{PrnsNode,PrnsNodeRecipe,ManuallyAttached,NoPersistence,NoRemoteControlHostControls};
+        use prns_core::{storage::GrowableHeap,remote_control::RemoteControlService};
+        let gate=replacement_gate();gate.wait_for_old_drop.store(false,Ordering::SeqCst);let(incoming,receiver)=mpsc::unbounded_channel();let(received,mut frames)=mpsc::unbounded_channel();
+        let backend=ReplacementBackend{incoming:receiver,gate:gate.clone(),closes:Arc::new(std::sync::atomic::AtomicUsize::new(0))};
+        let local=replacement_local();
+        let supervisor=BluetoothAuto::<_,7>::new(backend,local.identity,local.endpoint,local.capabilities).with_event_selector(SettleBeforeOldClose(gate.clone()));
+        let status=supervisor.status();
+        let node=PrnsNode::new(PrnsNodeRecipe{remote_control:RemoteControlService::Unavailable.into(),transport_identity:None,pre_configured_destinations:[],app_state:NoRemoteControlHostControls,storage:GrowableHeap,request_endpoints:(),on_event:|_,_|{},interfaces:ManuallyAttached,persistence:NoPersistence});
+        let _supervised=node.handle().supervise(supervisor);
+        let exercise=async{
+            let(mut a,mut welcome_a,data_a)=replacement_link(Some(gate.clone()),received.clone());
+            let retirement=Arc::new(super::cache_listener_notify_control_tests::NotificationSession::new());
+            a.retirement=Some(retirement.clone());
+            incoming.send(a).unwrap_or_else(|_|panic!("fixture ingress"));
+            assert!(matches!(welcome_a.recv().await,Some(Control::Welcome{..})));
+            while status.shared.members.lock().unwrap().is_empty(){tokio::task::yield_now().await;}
+            data_a.send(vec![1,2]).await.unwrap();assert_eq!(frames.recv().await,Some(vec![1,2]));
+            // Keep A's source/data alive: no member-close can be produced yet. The exact
+            // Apple lifetime signal is irreversibly closed by subscription replacement.
+            retirement.close();
+            assert!(!gate.old_dropped.load(Ordering::SeqCst));
+            let(b,mut welcome_b,data_b)=replacement_link(None,received);incoming.send(b).unwrap_or_else(|_|panic!("fixture ingress"));
+            assert!(matches!(welcome_b.recv().await,Some(Control::Welcome{..})));
+            gate.handled.notified().await;
+
+            assert!(data_b.send(vec![7,8]).await.is_ok(),"new member must survive queued old close");
+            assert_eq!(frames.recv().await,Some(vec![7,8]));
+            assert_eq!(status.shared.members.lock().unwrap().len(),1);
+            drop(data_a);
+            while !gate.old_dropped.load(Ordering::SeqCst){tokio::task::yield_now().await;}
+            tokio::task::yield_now().await;
+            data_b.send(vec![9,10]).await.unwrap();
+            assert_eq!(frames.recv().await,Some(vec![9,10]));
+            assert_eq!(status.shared.members.lock().unwrap().len(),1);
+        };
+        tokio::select!{biased;result=tokio::time::timeout(Duration::from_secs(2),exercise)=>result.unwrap(),_=node.run()=>panic!("node stopped")}
+    }
+
+    #[tokio::test]
+    async fn stale_close_cannot_retire_a_new_status_instance_at_the_same_address() {
+        let local=replacement_local();let identity=BleIdentity::new([2;16]);let address=BleAddress::new([0x42;6]);
+        let mut manager=ConnectionPolicy::<7,DIAL_TRACK>::new(local);let mut pending=Vec::new();let gate=replacement_gate();
+        let (_events,receiver)=mpsc::unbounded_channel();let closes=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backend=ReplacementBackend{incoming:receiver,gate,closes:closes.clone()};
+        let (fleet,_tail)=Fleet::detached(InterfaceId::new([0;8]));
+        let (_data,data_rx)=mpsc::channel(8);let(data_tx,_out)=mpsc::channel(8);
+        let peer=BluetoothPeer::with_policy(identity,LoopbackSource{data_rx},LoopbackSink{data_tx},contract::defaults_for_bitrate(contract::BLE_BITRATE_GUESS_BPS).configured(ConfiguredInterfacePolicy::default()));
+        let current=peer.status();let old=TokioInterfaceStatus::new_unaccounted(current.id(),ConnectionState::Connected);
+        let attached=fleet.add(peer);let mut members=HashMap::from([(identity,TokioMember{attached,status:current.clone(),address,retirement_witness:Box::new(||false)})]);
+        let closed=PeerClosed{#[cfg(feature="cache-diagnostics")]diagnostic_operation:None,identity,address,status:old};
+        apply_peer_closed::<_,7>(closed,&mut manager,&mut pending,&mut members,&mut backend).await;
+        assert!(members[&identity].status.same_instance(&current));assert_eq!(closes.load(Ordering::SeqCst),0);
+        let wrong_address=PeerClosed{#[cfg(feature="cache-diagnostics")]diagnostic_operation:None,identity,address:BleAddress::new([0x43;6]),status:current.clone()};
+        apply_peer_closed::<_,7>(wrong_address,&mut manager,&mut pending,&mut members,&mut backend).await;
+        assert_eq!(members.len(),1);assert_eq!(closes.load(Ordering::SeqCst),0);
+        let owned=PeerClosed{#[cfg(feature="cache-diagnostics")]diagnostic_operation:None,identity,address,status:current};
+        apply_peer_closed::<_,7>(owned,&mut manager,&mut pending,&mut members,&mut backend).await;
+        assert!(members.is_empty());assert_eq!(closes.load(Ordering::SeqCst),1);
+    }
+
 }

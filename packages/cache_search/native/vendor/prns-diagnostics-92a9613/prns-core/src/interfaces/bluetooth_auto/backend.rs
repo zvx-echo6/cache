@@ -106,6 +106,14 @@ pub trait BleLink {
     fn peer_protocol(&self) -> PeerProtocol;
     fn address(&self) -> BleAddress;
 
+    /// Returns a cheap, synchronous witness of this exact link's irreversible retirement.
+    /// The witness must own only its lifetime signal, remain valid after `into_data`, and
+    /// must not infer retirement from an address or capture a link/runtime ownership cycle.
+    /// `false` includes unknown liveness; backends without an exact signal preserve policy.
+    fn retirement_witness(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        || false
+    }
+
     async fn receive_columba_peer_identity(&mut self) -> Result<BleIdentity, Self::Error> {
         core::future::pending().await
     }

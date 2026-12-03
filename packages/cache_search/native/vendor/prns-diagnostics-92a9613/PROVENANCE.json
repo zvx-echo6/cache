@@ -220,5 +220,22 @@
     ],
     "validation": "Deterministic signed ACK and receipt regressions each reproduce4985ms late cache on unchanged production deltas and pass with two missing returned fields; invalid and duplicate proof controls pass. Actual phone incident cause unproved.",
     "test_stack": "The two inline core unit wrappers spawn32MiB threads for fixed-layout engine storage. Only cfg(test) wrappers changed after combined gate; actual production and public test-support regression helpers byte-identical."
+  },
+  "apple_session_retirement_followup": {
+    "base_cache": "ad550b1db582fbc1f165ca3d99496bf39acf9aa9",
+    "scope": "Retire only a negotiated BLE identity incumbent whose exact per-link irreversible retirement witness is true before duplicate settlement. Apple listener witness owns only its NotificationSession; central/other backends default unknown false. Preserve bounded queued-close reconciliation and exact status-instance/address fences. No wire, authentication, dependency, feature, timer, SDK or C ABI change.",
+    "files": [
+      {
+        "path": "prns-core/src/interfaces/bluetooth_auto/backend.rs",
+        "base_cache_sha256": "49d727a810fe38efbbe7ca902ace719f6f5bdb7ecaf64e1aff4799bbcda70b0f",
+        "current_sha256": "3c70e25cdd69110e74f7db16148ddcd7e666806e32fa4f8532b0452c61d02fdc"
+      },
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/runtime.rs",
+        "base_cache_sha256": "d1ecc1fd3aa56177768218a795f252c8b5f7ce491553a61762e05f3d9ea5ff25",
+        "current_sha256": "e85076fa8b295fc4955e541f45fafd8933fe5d64692722e906e89a5f689e54d2"
+      }
+    ],
+    "validation": "Actual registerNativeSubscription/NativeHello/Welcome/DATA production admission plus exact GattSource/spawn_gatt_merge reproduces queued and not-yet-produced member-close races. Before repair B DATA is WriteNotPermitted; after repair B DATA and late-close continuity pass. Healthy opposite-role and same-address/different-full-peer controls retained. Portable runtime/policy/control/DATA and strict ON/OFF evidence in cache-status/verification/apple-replacement-policy-race-20261203. Actual Objective-C/Apple platform compilation remains required in normal Family build. Physical Build72 incident association/cause remains unproved."
   }
 }

@@ -511,5 +511,17 @@
       }
     ],
     "validation": "Genuine missing-field RED then49diagnosticsON/47OFF, strictboth; unchanged actualcollector schema2 roundtrip7statuses/0loss/privacyPASS. ActualApple compilation pending."
+  },
+  "apple_session_retirement_followup": {
+    "base_cache": "ad550b1db582fbc1f165ca3d99496bf39acf9aa9",
+    "scope": "Retire only a negotiated BLE identity incumbent whose exact per-link irreversible retirement witness is true before duplicate settlement. Apple listener witness owns only its NotificationSession; central/other backends default unknown false. Preserve bounded queued-close reconciliation and exact status-instance/address fences. No wire, authentication, dependency, feature, timer, SDK or C ABI change.",
+    "files": [
+      {
+        "path": "src/bluetooth_auto/macos/gatt_link.rs",
+        "base_cache_sha256": "61f68dc07c46a1dfaff0cd526c3b6e8503af01e9cd5f748d49e453ec7632d05e",
+        "current_sha256": "d68c0e01714f3989570c2e35f1c8283b0db94cf7e2d5320372e632d9d1418f56"
+      }
+    ],
+    "validation": "Actual registerNativeSubscription/NativeHello/Welcome/DATA production admission plus exact GattSource/spawn_gatt_merge reproduces queued and not-yet-produced member-close races. Before repair B DATA is WriteNotPermitted; after repair B DATA and late-close continuity pass. Healthy opposite-role and same-address/different-full-peer controls retained. Portable runtime/policy/control/DATA and strict ON/OFF evidence in cache-status/verification/apple-replacement-policy-race-20261203. Actual Objective-C/Apple platform compilation remains required in normal Family build. Physical Build72 incident association/cause remains unproved."
   }
 }
