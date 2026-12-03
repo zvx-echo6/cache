@@ -227,6 +227,7 @@ impl<S: StorageLayout> EngineState<S> {
         }));
         WakeSchedules {
             receipt_timeouts: self.receipt_timeouts_wake(),
+            link_deadlines: self.link_deadlines_wake(),
             ..WakeSchedules::UNCHANGED
         }
     }

@@ -4,7 +4,10 @@ use crate::transport::{Ask,BoxFut,BoxStream,FetchEvent,PairTarget};
 use std::cell::RefCell;
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
-struct Control {fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64}
+struct Control {fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
+    #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
+    #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
+}
 pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
     CONTROL.with(|slot|slot.borrow().clone().map(|control|Arc::new(Network{base,control}) as Arc<dyn Transport>))
 }
@@ -38,6 +41,33 @@ impl Transport for Network {
     fn disallow(&self,p:&str){self.base.disallow(p)}
     fn fetch<'a>(&'a self,store:&'a Store,hash:Hash,providers:Vec<String>)->BoxFut<'a,Result<BoxStream<FetchEvent>>>{
         let source=self.control.window_source.lock().unwrap().clone();
+        #[cfg(feature="diagnostics")]
+        if self.control.diagnostic_verified.load(Ordering::Relaxed) {
+            let source=source.expect("real verified fixture store");let store=store.clone();let peer=providers[0].clone();
+            let owner=self.control.diagnostic_owner.lock().unwrap().clone();
+            let start=if self.control.fetch_calls.fetch_add(1,Ordering::Relaxed)==0 {0u8}else{7};
+            return Box::pin(async move {Ok(Box::pin(n0_future::stream::unfold(start,move|step| {
+                let source=source.clone();let store=store.clone();let peer=peer.clone();let owner=owner.clone();
+                async move {
+                    if step>=9 {return None;}
+                    let end=match step {1=>Some(256),5=>Some(512),6=>Some(768),_=>None};
+                    if let Some(end)=end {
+                        let ranges=cache_store::ChunkRanges::from(cache_store::ChunkNum(end-256)..cache_store::ChunkNum(end));
+                        let proof=source.encode_ranges_to_vec(&hash,&ranges).unwrap();store.import_ranges(&hash,&ranges,&proof).unwrap();
+                    }
+                    if step==6 {
+                        owner.upgrade().unwrap().run.lock().unwrap().peers.get_mut(&peer).unwrap().file_epoch=Arc::new(());
+                    }
+                    let event=match step {
+                        0=>FetchEvent::Progress(0),
+                        1|4=>FetchEvent::Progress(256*1024),
+                        7=>FetchEvent::Progress(768*1024),
+                        _=>FetchEvent::Verified{peer,bytes:match step {2|3=>256*1024,5=>512*1024,_=>768*1024},via:match step {2|3=>Some("bluetooth".into()),5=>None,_=>Some("direct".into())},at:tokio::time::Instant::now(),at_ms:now_ms(),verified_at:tokio::time::Instant::now(),verified_at_ms:now_ms()},
+                    };
+                    Some((event,step+1))
+                }
+            })) as BoxStream<FetchEvent>)})
+        }
         if let Some(source)=source {
             self.control.fetch_calls.fetch_add(1,Ordering::Relaxed);let store=store.clone();let peer=providers[0].clone();
             let size=match source.status(&hash).unwrap(){cache_store::Status::Complete{size}=>size,_=>panic!("complete fixture source")};
@@ -507,5 +537,28 @@ fn unconfirmed_reticulum_pairing_is_not_probed_before_confirmation() {
         let task=e.inner.route_task.lock().unwrap().take().unwrap();e.rt.block_on(task).unwrap();
         assert_eq!(c.probe_calls.load(Ordering::Relaxed),expected);
     }
+    e.close();
+}
+
+/// Uses the actual publication/consumer path and real Bao imports; the fixed stream
+/// contains heartbeats, a duplicate proof notice, an unknown carrier and a retired epoch.
+#[cfg(feature="diagnostics")]
+pub(super) fn verified_progress_consumer_fixture() {
+    let control=Arc::new(Control::default());control.diagnostic_verified.store(true,Ordering::Relaxed);
+    let source_dir=tempfile::tempdir().unwrap();let source=Store::open(source_dir.path(),Default::default()).unwrap();
+    let data=vec![0x45;768*1024];let added=source.add_bytes(&data).unwrap();*control.window_source.lock().unwrap()=Some(source);
+    let (_dir,e)=paused_engine(control.clone());*control.diagnostic_owner.lock().unwrap()=Arc::downgrade(&e.inner);
+    add_peer(&e.inner,"PRIVATE_PROVIDER","PRIVATE_DISPLAY",false);
+    let entry:Entry=serde_json::from_value(json!({"hash":added.hash.to_hex().to_string(),"size":data.len(),"ver":{"at":1,"by":"PRIVATE_PROVIDER"}})).unwrap();
+    let remote:RemoteIndex=serde_json::from_value(json!({"name":"PRIVATE_PROVIDER","shares":[{"id":"PRIVATE_SHARE","name":"PRIVATE_NAME","index":{"files":{"PRIVATE_FILE":entry.clone()}}}]})).unwrap();
+    e.inner.run.lock().unwrap().peers.entry("PRIVATE_PROVIDER".into()).or_default().index=Some(remote);
+    let share=Share{id:"PRIVATE_SHARE".into(),name:"PRIVATE_NAME".into(),path:e.inner.dir.join("PRIVATE_FOLDER")};std::fs::create_dir(&share.path).unwrap();
+    e.rt.block_on(async {
+        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
+        assert!(e.inner.fetch(&share,"PRIVATE_FILE",entry,false,"PRIVATE_PROVIDER").await.unwrap());
+        assert!(e.inner.store.is_complete(added.hash).await);
+    });
+    assert_eq!(std::fs::read(share.path.join("PRIVATE_FILE")).unwrap(),data);
+    assert_eq!(control.fetch_calls.load(Ordering::Relaxed),2,"retired epoch requeues without discarding verified chunks");
     e.close();
 }

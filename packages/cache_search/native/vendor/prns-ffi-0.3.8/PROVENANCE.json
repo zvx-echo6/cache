@@ -466,5 +466,27 @@
       }
     ],
     "validation": "Portable targeted tests/Clippy tracked in cache-status verification/route-health-20261203; Apple ObjC compilation and physical acceptance remain separate required gates."
+  },
+  "bluetooth_baseline_followup": {
+    "base_cache": "df0af717f3f9912272fdc1411bdbff3b46084576",
+    "scope": "Permanent exact Android bridge retirement prevents late supervisor re-enable after session Drop; reversible ordinary Off retained. Valid fresh Apple logical CONTROL subscription replaces an unsettled old handshake transactionally; DATA mismatch retains ATT refusal with existing stale-generation diagnostic. Wire/authentication/pins unchanged.",
+    "files": [
+      {
+        "path": "src/bluetooth_auto/android/bridge.rs",
+        "base_cache_sha256": "0fc6417e13f78f287a044c1339b05ea86e1e4e09c672cd095ee45c28cde62c29",
+        "current_sha256": "9d0115431e5192049e2c40d33d3e993e42832705caa3c8700fd4ba9cc32b1ea1"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/peripheral_write.rs",
+        "base_cache_sha256": "be14ee0f9d116ff1c09d73b6cc045ad50479835dd86d149827d81628b3da27cb",
+        "current_sha256": "24bac1554951fea91e328897d318819cbf06327911d828806af1755b30ff6e66"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/peripheral_write_tests.rs",
+        "base_cache_sha256": "3e181408c6b5b78902a8f416ead9cacce07fa5b4d9dc0ed4bf8025212ee9ae7c",
+        "current_sha256": "a1d836323ec88a76c64c8092eecbe43cd140fe1afaa56ea5c419d556f7eb56ab"
+      }
+    ],
+    "validation": "Android real session Drop plus late backend On/scan/advertise RED7vs0 then GREEN, replacement and ordinary Off/On controls pass; Apple45unique portable checks ON/OFF pass. Combined and actual mobile platform compilation pending."
   }
 }

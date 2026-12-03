@@ -249,6 +249,7 @@ pub(super) enum Event {
 
 #[derive(Clone, Copy, Default)]
 struct RadioState {
+    retired: bool,
     enabled: bool,
     advertising: bool,
     scanning: bool,
@@ -373,28 +374,42 @@ impl AndroidBleBridge {
     }
 
     pub fn set_radio_mode(&self, mode: RadioMode) {
-        #[cfg(feature="cache-diagnostics")]
-        tracing::info!(target:"cache::diagnostics",objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object,operationCode=1u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=if mode.is_on(){0u64}else{11u64},radioEnabled=mode.is_on());
-        let observed=std::time::Instant::now();
+        self.update_radio_mode(mode, false);
+    }
+
+    /// Permanently close this exact bridge incarnation. A queued supervisor
+    /// startup must never turn it back on after its session has been dropped.
+    pub fn retire(&self) {
+        self.update_radio_mode(RadioMode::Off, true);
+    }
+
+    fn update_radio_mode(&self, mode: RadioMode, retiring: bool) {
+        let observed = std::time::Instant::now();
         let enabled = mode.is_on();
-        let mut changed=false;
-        if let Ok(mut radio) = self.shared.radio.lock() {
-            changed=radio.enabled!=enabled;
+        let changed = {
+            let Ok(mut radio) = self.shared.radio.lock() else { return; };
+            if radio.retired { return; }
+            radio.retired = retiring;
+            let changed = radio.enabled != enabled;
             radio.enabled = enabled;
             if !enabled {
                 radio.advertising = false;
                 radio.scanning = false;
             }
-        }
+            changed
+        };
+        #[cfg(feature="cache-diagnostics")]
+        tracing::info!(target:"cache::diagnostics",objectKindCode=4u64,objectGeneration=self.shared.diagnostic_object,operationCode=1u64,phaseCode=5u64,outcomeCode=0u64,reasonCode=if mode.is_on(){0u64}else{11u64},radioEnabled=enabled);
         if !enabled {
             self.clear_radio_state();
         }
         self.shared.work.wake();
-        if changed{self.shared.hooks.changed(observed);}
+        if changed { self.shared.hooks.changed(observed); }
     }
 
     pub fn set_advertising(&self, mode: AdvertisingMode) {
         if let Ok(mut radio) = self.shared.radio.lock() {
+            if radio.retired { return; }
             radio.advertising = mode.is_on();
         }
         self.shared.work.wake();
@@ -402,6 +417,7 @@ impl AndroidBleBridge {
 
     pub fn set_scanning(&self, mode: ScanningMode) {
         if let Ok(mut radio) = self.shared.radio.lock() {
+            if radio.retired { return; }
             radio.scanning = mode.is_on();
         }
         self.shared.work.wake();

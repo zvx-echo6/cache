@@ -644,7 +644,7 @@ fn subscribed_control(
 // GattLink::into_data consumes the handshake receiver while retaining its DATA receiver.
 // No Objective-C object is fabricated here: this fixture exercises that pure admission /
 // handoff ownership boundary using the actual queued channels.
-async fn settled_listener_data(mut link: TestLink) -> GattInboundReceiver {
+fn listener_welcome(control: Control) -> Control {
     let local = LocalPeer {
         identity: BleIdentity::new([0x22; 16]),
         endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
@@ -656,9 +656,14 @@ async fn settled_listener_data(mut link: TestLink) -> GattInboundReceiver {
     };
     let (mut handshake, opening) = Handshake::begin(HandshakeRole::Listener, local, None);
     assert!(opening.is_none());
-    let reaction = handshake.absorb(local, link.control.recv().await.unwrap());
+    let reaction = handshake.absorb(local, control);
     assert!(matches!(reaction.reply, Some(Control::Welcome { .. })));
     assert!(matches!(reaction.outcome, HandshakeOutcome::Settled(_)));
+    reaction.reply.unwrap()
+}
+
+async fn settled_listener_data(mut link: TestLink) -> GattInboundReceiver {
+    listener_welcome(link.control.recv().await.unwrap());
     drop(link.control);
     link.data
 }
@@ -763,17 +768,154 @@ fn retirement_helper_requires_matching_token_and_no_current_platform_subscriptio
     assert!(may_retire_subscription(&old, &old, false));
 }
 
+// Mirror the production callback: the request gets the CURRENT queue-owned subscription
+// map entry, not a fabricated physical-connection generation.
+fn callback_request(
+    subscriptions: &HashMap<CoreBluetoothPeerId, NativeSubscription>,
+    target: WriteTarget,
+    bytes: &[u8],
+) -> WriteRequest<u8> {
+    let mut request = request(peer(1), target, bytes);
+    request.subscription = subscriptions.get(&peer(1)).cloned();
+    request
+}
+
+fn callback_hello(
+    subscriptions: &HashMap<CoreBluetoothPeerId, NativeSubscription>,
+) -> WriteRequest<u8> {
+    let mut bytes = [0; CONTROL_MAX_LEN];
+    let len = hello().encode(&mut bytes).unwrap();
+    callback_request(subscriptions, WriteTarget::Control, &bytes[..len])
+}
+
 #[tokio::test]
-async fn fresh_subscription_does_not_replace_an_unsettled_handshake() {
+async fn fresh_subscription_replaces_blocked_welcome_and_current_callback_data_is_admitted() {
+    use super::super::listener_notify::{send_control, SendError, Submission};
+    use super::peripheral::reap_closed_sessions;
+
     let mut harness = Harness::new(1, 1);
-    let first = NativeSubscription::new();
-    harness.admit([Ok(subscribed_control(peer(1), hello(), &first))]).unwrap();
-    let mut link = harness.links.try_recv().unwrap();
-    let second = NativeSubscription::new();
-    harness.admit([Ok(subscribed_control(peer(1), hello(), &second))]).unwrap();
-    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&first));
-    assert_eq!(link.control.recv().await, Some(hello()));
-    assert_eq!(link.control.recv().await, Some(hello()));
+    let mut subscriptions = HashMap::new();
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+    let first = subscriptions[&peer(1)].clone();
+    harness.admit([Ok(callback_hello(&subscriptions))]).unwrap();
+    let mut old_link = harness.links.try_recv().unwrap();
+    let old_notifications = old_link.data.notifications.clone();
+    let reply = listener_welcome(old_link.control.recv().await.unwrap());
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = reply.encode(&mut encoded).unwrap();
+    let mut submissions = 0;
+    {
+        // Production keeps control_rx open while the Welcome notification is backpressured.
+        let send = send_control(&old_notifications, &encoded[..len], |bytes| {
+            assert_eq!(bytes, &encoded[..len]);
+            submissions += 1;
+            Submission::Backpressure
+        });
+        tokio::pin!(send);
+        assert!(poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await.is_pending());
+        assert!(!harness.sessions[&peer(1)].control_tx.is_closed());
+
+        assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+        assert!(!first.same(&subscriptions[&peer(1)]));
+        harness.admit([Ok(callback_hello(&subscriptions))]).unwrap();
+        // The old implementation accepts HelloB into A, then rejects the real DATA callback
+        // carrying current map token B. Assert this production-path defect before other checks.
+        assert_eq!(harness.admit([Ok(callback_request(
+            &subscriptions, WriteTarget::Data, &[7, 8],
+        ))]), Ok(()));
+        assert!(old_notifications.is_closed());
+        assert_eq!(send.await, Err(SendError::Closed));
+    }
+    assert_eq!(submissions, 1); // No old Welcome replay after replacement/readiness.
+    old_notifications.ready();
+    let link = harness.links.try_recv().unwrap();
+    let mut new_data = settled_listener_data(link).await;
+    assert_eq!(receive_data(&mut new_data).await.as_ref(), &[7, 8]);
+    assert_no_data(&mut new_data).await;
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap()
+        .same(&subscriptions[&peer(1)]));
+
+    // A's delayed handshake failure drops A, then on_link_closed reaps only the CURRENT
+    // session's closed DATA receiver. Exercise that exact helper with B's receiver still alive.
+    drop(old_link);
+    let mut pending = HashMap::from([(peer(1), ())]);
+    assert_eq!(reap_closed_sessions(
+        &mut harness.sessions, &mut pending, Some(peer(1).address()),
+        |session| session.data_tx.is_closed(),
+    ), 0);
+    assert!(pending.contains_key(&peer(1)));
+    assert!(!new_data.notifications.is_closed());
+    harness.admit([Ok(callback_request(&subscriptions, WriteTarget::Data, &[9]))]).unwrap();
+    assert_eq!(receive_data(&mut new_data).await.as_ref(), &[9]);
+    assert_no_data(&mut new_data).await;
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn unsettled_same_token_non_hello_and_malformed_do_not_replace_session() {
+    let mut harness = Harness::new(1, 1);
+    let mut subscriptions = HashMap::new();
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+    harness.admit([Ok(callback_hello(&subscriptions))]).unwrap();
+    let mut original = harness.links.try_recv().unwrap();
+    let notifications = original.data.notifications.clone();
+    harness.admit([Ok(callback_hello(&subscriptions))]).unwrap(); // repeated same-token Hello
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+    harness.admit([Ok(subscribed_control(peer(1), welcome(), &subscriptions[&peer(1)]))]).unwrap();
+    assert_eq!(harness.admit([Ok(callback_request(
+        &subscriptions, WriteTarget::Control, &[0xff],
+    ))]), Err(WriteError::InvalidValueLength));
+    assert!(Arc::ptr_eq(&notifications, &harness.sessions[&peer(1)].data_tx.notifications));
+    assert!(!notifications.is_closed());
+    assert_eq!(original.control.recv().await, Some(hello()));
+    assert_eq!(original.control.recv().await, Some(hello()));
+    assert_eq!(original.control.recv().await, Some(welcome()));
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn unsettled_replacement_resource_failure_rolls_back_entire_batch() {
+    let mut harness = Harness::new(2, 1);
+    let mut subscriptions = HashMap::new();
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 2));
+    harness.admit([Ok(callback_hello(&subscriptions))]).unwrap();
+    let mut original = harness.links.try_recv().unwrap();
+    let old_subscription = subscriptions[&peer(1)].clone();
+    let notifications = original.data.notifications.clone();
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 2));
+    // Occupy the delivery slot: failed replacement must not retire A or consume its Hello.
+    harness.admit([Ok(control_request(peer(2), hello()))]).unwrap();
+    assert_eq!(harness.admit([Ok(callback_hello(&subscriptions))]),
+        Err(WriteError::InsufficientResources));
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&old_subscription));
+    assert!(!notifications.is_closed());
+    let _occupied = harness.links.try_recv().unwrap();
+    // Even after reserving replacement B and its DATA, a later invalid request rolls all back.
+    assert_eq!(harness.admit([
+        Ok(callback_hello(&subscriptions)),
+        Ok(callback_request(&subscriptions, WriteTarget::Data, &[5])),
+        Ok(request(peer(2), WriteTarget::Unsupported, &[1])),
+    ]), Err(WriteError::WriteNotPermitted));
+    assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&old_subscription));
+    assert!(!notifications.is_closed());
+    assert_eq!(original.control.recv().await, Some(hello()));
+    assert_no_data(&mut original.data).await;
+    harness.assert_no_new_link();
+}
+
+#[tokio::test]
+async fn fresh_native_subscription_cannot_replace_columba_session() {
+    let mut harness = Harness::new(1, 1);
+    let mut original = harness.add_session(
+        peer(1), InboundProfile::Columba(BleIdentity::new([3; 16])), 8, 32,
+    );
+    let mut subscriptions = HashMap::new();
+    assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+    assert_eq!(harness.admit([Ok(callback_hello(&subscriptions))]),
+        Err(WriteError::WriteNotPermitted));
+    harness.admit([Ok(request(peer(1), WriteTarget::ColumbaRx, &[6]))]).unwrap();
+    assert_eq!(receive_data(&mut original.data).await.as_ref(), &[6]);
+    assert!(!original.data.notifications.is_closed());
     harness.assert_no_new_link();
 }
 

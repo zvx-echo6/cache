@@ -10,7 +10,7 @@ use anyhow::{anyhow, Result};
 #[cfg(all(feature="diagnostics",target_os="ios"))]
 use tracing::Instrument;
 use iroh::SecretKey;
-use personal_rns::interfaces::bluetooth_auto::{AndroidHost, BleIdentity, Endpoint, LinkCapabilities, RadioMode, BLE_HW_MTU};
+use personal_rns::interfaces::bluetooth_auto::{AndroidHost, BleIdentity, Endpoint, LinkCapabilities, BLE_HW_MTU};
 use personal_rns::interfaces::InterfaceId;
 use personal_rns::prelude::PrnsNodeHandle;
 use prns_interfaces_tokio::bluetooth_auto::{BluetoothAuto, BluetoothAutoStatus};
@@ -222,14 +222,14 @@ impl Drop for AndroidSession {
         if let Some(gate)=&self.fault{gate.retire();}
         self.node.forget_interface(self.interface);
         bridges().lock().unwrap().remove(&self.handle);
-        self.bridge.set_radio_mode(RadioMode::Off);
-        self.bridge.wake_work();
+        self.bridge.retire();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use personal_rns::interfaces::bluetooth_auto::RadioMode;
     use std::sync::Arc;
     use crate::{Asker, BoxFut, Config, Handler, RnsNode};
     use std::time::{Duration, Instant};
@@ -242,6 +242,42 @@ mod tests {
         fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {
             panic!("no physical adapter is present")
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_session_rejects_late_backend_radio_scan_and_advertising() {
+        use personal_rns::interfaces::bluetooth_auto::{BleBackend, AdvertisingMode, ScanningMode};
+        let key = SecretKey::generate();
+        let node = RnsNode::start(Config {
+            device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false,
+        }, Arc::new(NoRequests)).await.unwrap();
+        let session = AndroidSession::attach(&node, &key).unwrap();
+        let handle = session.handle();
+        let old = android_bridge(handle).unwrap();
+        let mut late_backend = AndroidBleBackend::new(old.clone());
+        drop(session);
+        assert!(android_bridge(handle).is_none());
+        // This is the same backend callback a queued supervisor startup runs.
+        late_backend.set_radio_mode(RadioMode::On).await.unwrap();
+        late_backend.set_advertising(AdvertisingMode::On).await.unwrap();
+        late_backend.set_scanning(ScanningMode::On).await.unwrap();
+        assert_eq!(old.radio_state(), 0, "retirement is permanent for this bridge");
+
+        let next = AndroidSession::attach(&node, &key).unwrap();
+        let replacement = android_bridge(next.handle()).unwrap();
+        let mut next_backend = AndroidBleBackend::new(replacement.clone());
+        next_backend.set_radio_mode(RadioMode::On).await.unwrap();
+        assert_ne!(replacement.radio_state(), 0, "retirement does not poison replacement");
+        drop(next);
+        node.stop();
+
+        let reversible = AndroidBleBridge::new();
+        reversible.set_radio_mode(RadioMode::On);
+        reversible.set_radio_mode(RadioMode::Off);
+        assert_eq!(reversible.radio_state(), 0);
+        reversible.set_radio_mode(RadioMode::On);
+        assert_ne!(reversible.radio_state(), 0, "ordinary Off is still reversible");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -611,7 +647,7 @@ mod tests {
                 let fetched = result.expect("normal Medium file delivered");
                 assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, 6));
                 assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
-                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), [(0,16),(16,272),(272,528),(528,784),(784,1040),(1040,1296)]);
+                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), [(0,16),(16,256),(256,512),(512,768),(768,1024),(1024,1280)]);
                 assert!(windows.iter().all(|w| w.ask == Speed::Medium && w.serve == Speed::Medium));
                 println!("fixture=medium_gatt control=0 terminal=verified elapsed_ms={} verified_bytes={verified}", start.elapsed().as_millis());
             } else {

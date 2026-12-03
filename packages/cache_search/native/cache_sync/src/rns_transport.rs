@@ -96,6 +96,24 @@ fn choose_probe(current:Option<Net>,rns_speed:Option<Speed>,file_stalled:bool,a:
     (RouteProbe::completed(a,b),None)
 }
 
+/// A candidate decision is not an ordinary request winner or proof of file delivery.
+/// Keep the typed legacy Connected state distinct from authenticated contact success.
+#[cfg(feature="diagnostics")]
+pub(crate) fn diagnostic_probe_candidate(parent:&tracing::Span,transport:u64,result:&crate::transport::RouteProbe) {
+    use crate::transport::RouteProbe;
+    // A probe admitted before the collector was installed has no owning span.
+    if parent.is_disabled() {return;}
+    let (outcome,reason)=match result {
+        RouteProbe::Authenticated{..}=>(1u64,0u64),
+        RouteProbe::Failed=>(2,1),
+        RouteProbe::Idle=>(5,0),
+        RouteProbe::Unknown=>(9,1),
+        RouteProbe::Connected(_)=>(9,0),
+    };
+    tracing::info!(target:"cache::diagnostics",parent:parent,operationCode=12u64,phaseCode=5u64,
+        outcomeCode=outcome,reasonCode=reason,transportKindCode=transport);
+}
+
 /// iroh with Reticulum beside it.
 pub struct MultiTransport {
     iroh: Arc<IrohTransport>,
@@ -347,7 +365,12 @@ impl Transport for MultiTransport {
     fn probe_route<'a>(&'a self,peer:&'a str)->BoxFut<'a,crate::transport::RouteProbe>{self.probe_route_with(peer,Box::new(||false))}
     fn probe_route_with<'a>(&'a self,peer:&'a str,file_stalled:Box<dyn Fn()->bool+Send+Sync+'a>)->BoxFut<'a,crate::transport::RouteProbe> {
         use crate::transport::RouteProbe;
-        Box::pin(async move {
+        // Capture the owning source before the first await, including recording OFF.
+        #[cfg(feature="diagnostics")]
+        let diagnostic=self.diagnostic_request(peer,0);
+        #[cfg(feature="diagnostics")]
+        let decision_parent=diagnostic.clone();
+        let work=async move {
             let epoch=self.last_via.lock().unwrap().0.clone();
             let rns=async {
                 if !self.peers.lock().unwrap().get(peer).is_some_and(Option::is_some){return RouteProbe::Idle;}
@@ -363,13 +386,21 @@ impl Transport for MultiTransport {
             let bound=tokio::time::Instant::now()+Duration::from_secs(10);
             let (a,b)=tokio::join!(tokio::time::timeout_at(bound,rns),tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
             let a=a.unwrap_or(RouteProbe::Unknown);let b=b.unwrap_or(RouteProbe::Unknown);
+            #[cfg(feature="diagnostics")]
+            {
+                diagnostic_probe_candidate(&decision_parent,1,&a);
+                diagnostic_probe_candidate(&decision_parent,2,&b);
+            }
             let current=self.last_via.lock().unwrap().1.get(peer).copied();
             let rns_speed=peer.parse::<PublicKey>().ok().zip(self.node()).map(|(key,node)|speed_of(node.speeds().ask_speed(&key)));
             let file_stalled=file_stalled();
             let (result,promote)=choose_probe(current,rns_speed,file_stalled,a,b);
             match promote {Some(net)=>result.propose(net==Net::Iroh,epoch),None=>result}
-
-        })
+        };
+        #[cfg(feature="diagnostics")]
+        {Box::pin(work.instrument(diagnostic))}
+        #[cfg(not(feature="diagnostics"))]
+        {Box::pin(work)}
     }
 
     fn accept_probe(&self,peer:&str,result:&crate::transport::RouteProbe)->bool{
@@ -954,6 +985,21 @@ fn say_fetch_failure(f: blobs::WindowFailure) {
     }
 }
 
+/// Store skips may advance `have` without any transport response. Only a new
+/// imported window with its carried reply clocks is fresh authenticated progress.
+fn rns_window_progress(peer:&str,completed:&mut u64,f:&blobs::Fetched)->FetchEvent {
+    let new_window=f.windows>*completed;
+    *completed=(*completed).max(f.windows);
+    match (new_window,f.reply_at,f.reply_wall_ms) {
+        (true,Some(at),Some(at_ms))=>FetchEvent::Verified {
+            peer:peer.into(),bytes:f.have,at,at_ms,
+            verified_at:tokio::time::Instant::now(),verified_at_ms:crate::now_ms(),
+            via:f.via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty()),
+        },
+        _=>FetchEvent::Progress(f.have),
+    }
+}
+
 impl RnsFetch {
     fn start(node: Arc<RnsNode>, store: Store, hash: Hash, providers: Vec<PublicKey>) -> RnsFetch {
         let (tx, rx) = mpsc::channel(32);
@@ -965,11 +1011,12 @@ impl RnsFetch {
             for peer in providers {
                 let (h, t2) = (have.clone(), tx.clone());
                 let source_peer=peer.to_string();
+                let mut completed_windows=0;
                 let mut failure = None;
                 let res = {
                     let fetch = blobs::fetch_diagnosed(&node, &peer, &store, hash, WINDOW_TIMEOUT, move |f| {
                         h.store(f.have, Ordering::Relaxed);
-                        let _ = t2.try_send(FetchEvent::Verified{peer:source_peer.clone(),at:f.reply_at.unwrap_or_else(tokio::time::Instant::now),verified_at:tokio::time::Instant::now(),verified_at_ms:crate::now_ms(),bytes:f.have,via:f.via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty()),at_ms:f.reply_wall_ms.unwrap_or_else(crate::now_ms)});
+                        let _ = t2.try_send(rns_window_progress(&source_peer,&mut completed_windows,f));
                     }, &mut failure);
                     tokio::pin!(fetch);
                     let mut beat = tokio::time::interval(HEARTBEAT);
@@ -1359,6 +1406,82 @@ mod tests {
         let (body, via) = result.expect("the first request discovers a path without a timer or Sync now").unwrap();
         assert_eq!(body, b"the list");
         assert_eq!(via, "reticulum");
+    }
+}
+
+#[cfg(test)]
+mod rns_fetch_progress_tests {
+    use super::*;
+    use n0_future::StreamExt;
+    use std::sync::Condvar;
+    struct HeldProvider {entered:tokio::sync::Notify,gate:(Mutex<bool>,Condvar)}
+    impl HeldProvider {
+        fn release(&self){*self.gate.0.lock().unwrap()=true;self.gate.1.notify_all();}
+    }
+    impl Handler for HeldProvider {
+        fn request(&self,_:Asker,_:&str,_:Vec<u8>)->RnsFut<Result<Vec<u8>>>{Box::pin(async{bail!("unexpected fixture path")})}
+        fn notify(&self,_:PublicKey,_:Vec<u8>){}
+        fn blobs_ready(&self)->bool {
+            self.entered.notify_one();
+            let open=self.gate.0.lock().unwrap();drop(self.gate.1.wait_while(open,|open|!*open).unwrap());true
+        }
+    }
+    struct Pair {server:Arc<RnsNode>,client:Arc<RnsNode>,provider:Arc<HeldProvider>}
+    impl Drop for Pair {fn drop(&mut self){self.provider.release();self.server.stop();self.client.stop();}}
+
+    #[test]
+    fn repeated_windows_and_missing_reply_clocks_never_fabricate_verified_progress() {
+        let mut completed=0;let mut f=blobs::Fetched{have:16384,..Default::default()};
+        assert!(matches!(rns_window_progress("peer",&mut completed,&f),FetchEvent::Progress(16384)));
+        f.windows=1;f.have=32768;f.reply_wall_ms=Some(7);
+        assert!(matches!(rns_window_progress("peer",&mut completed,&f),FetchEvent::Progress(32768)));
+        f.reply_at=Some(tokio::time::Instant::now());
+        assert!(matches!(rns_window_progress("peer",&mut completed,&f),FetchEvent::Progress(32768)),"late clock on a repeated callback is not a new window");
+        f.windows=2;f.have=49152;
+        assert!(matches!(rns_window_progress("peer",&mut completed,&f),FetchEvent::Verified{bytes:49152,at_ms:7,..}));
+        f.skipped+=1;f.have=65536;
+        for _ in 0..2 {assert!(matches!(rns_window_progress("peer",&mut completed,&f),FetchEvent::Progress(65536)),"cached skip retains old reply metadata");}
+        f.windows=3;f.reply_wall_ms=None;
+        assert!(matches!(rns_window_progress("peer",&mut completed,&f),FetchEvent::Progress(65536)),"missing wall clock is never replaced with now");
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    async fn cached_verified_ranges_are_progress_until_a_real_authenticated_window_reply() {
+        let dirs=(tempfile::tempdir().unwrap(),tempfile::tempdir().unwrap());
+        let source=Store::open(dirs.0.path(),Default::default()).unwrap();let target=Store::open(dirs.1.path(),Default::default()).unwrap();
+        let data:Vec<u8>=(0..48*1024).map(|n|(n%251) as u8).collect();let hash=source.add_bytes(&data).unwrap().hash;
+        for (start,end) in [(0,16),(32,48)] {
+            let ranges=cache_store::ChunkRanges::from(cache_store::ChunkNum(start)..cache_store::ChunkNum(end));
+            let proof=source.encode_ranges_to_vec(&hash,&ranges).unwrap();target.import_ranges(&hash,&ranges,&proof).unwrap();
+        }
+        let (ka,kb)=(SecretKey::generate(),SecretKey::generate());
+        let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let cfg=|key:&SecretKey,other:&SecretKey,interface:Iface,store:&Store|RnsConfig {
+            device:key.clone(),interfaces:vec![interface],peers:vec![(other.public(),Some(cache_rns::destination_for(other).unwrap()))],
+            wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:4*1024*1024,blobs:Some(store.clone()),pair_local_tcp:false,
+        };
+        let provider=Arc::new(HeldProvider{entered:tokio::sync::Notify::new(),gate:(Mutex::new(false),Condvar::new())});
+        let server=Arc::new(RnsNode::start(cfg(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),&source),provider.clone()).await.unwrap());
+        let client=Arc::new(RnsNode::start(cfg(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}")),&target),provider.clone()).await.unwrap());
+        let pair=Pair{server,client,provider};
+        tokio::time::timeout(Duration::from_secs(20),async {
+            while !pair.client.reachable(&ka.public()) {pair.server.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(50)).await;}
+        }).await.unwrap();
+        let mut stream=RnsFetch::start(pair.client.clone(),target.clone(),hash,vec![ka.public()]);
+        let first=tokio::time::timeout(Duration::from_secs(5),async {
+            loop {let event=stream.next().await.unwrap();if matches!(&event,FetchEvent::Progress(n)|FetchEvent::Verified{bytes:n,..} if *n>0){break event;}}
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20),pair.provider.entered.notified()).await.unwrap();
+        let mut while_held=vec![first];while let Ok(event)=stream.rx.try_recv(){while_held.push(event);}
+        let released=tokio::time::Instant::now();pair.provider.release();
+        let mut after=Vec::new();tokio::time::timeout(Duration::from_secs(10),async {while let Some(event)=stream.next().await {after.push(event);}}).await.unwrap();
+        assert_eq!(target.get_bytes(&hash).unwrap(),data);assert!(matches!(target.status(&hash).unwrap(),cache_store::Status::Complete{..}));
+        assert!(matches!(while_held.first(),Some(FetchEvent::Progress(16384))),"local prefix must not claim an authenticated reply: {while_held:?}");
+        assert!(!while_held.iter().any(|e|matches!(e,FetchEvent::Verified{..})));
+        let verified:Vec<_>=after.iter().filter_map(|e|if let FetchEvent::Verified{bytes,at,verified_at,..}=e {Some((*bytes,*at,*verified_at))}else{None}).collect();
+        assert_eq!(verified.len(),1,"only the newly imported middle window is a fresh reply: {after:?}");
+        assert_eq!(verified[0].0,32768);assert!(verified[0].1>=released);assert!(verified[0].2>=verified[0].1);
+        assert!(after.iter().any(|e|matches!(e,FetchEvent::Progress(49152))),"cached tail retains old reply metadata but must stay plain progress");
     }
 }
 

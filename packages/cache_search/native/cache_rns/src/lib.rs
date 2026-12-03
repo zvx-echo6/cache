@@ -393,6 +393,8 @@ pub struct Config {
 
 #[derive(Default)]
 struct State {
+    #[cfg(test)]
+    setup_test: Option<Arc<SetupTest>>,
     peers: HashSet<[u8; 32]>,
     #[cfg(feature="diagnostics")]
     diagnostic_links: HashMap<LinkId,u64>,
@@ -577,6 +579,233 @@ fn diagnostic_request_kind(path:&str)->u64 {
     }
 }
 
+type SetupRegistry=Mutex<HashMap<[u8;32],Arc<SharedSetup>>>;
+type SetupResult=std::result::Result<LinkId,Arc<anyhow::Error>>;
+type SetupFuture=Pin<Box<dyn Future<Output=Result<LinkId>>+Send>>;
+struct SharedSetup {
+    token:Arc<()>,
+    state:Mutex<(Option<SetupFuture>,Option<SetupResult>)>,
+    waiters:Mutex<Vec<std::task::Waker>>,
+    users:std::sync::atomic::AtomicUsize,
+}
+struct SetupWaiter {registry:std::sync::Weak<SetupRegistry>,peer:[u8;32],flight:Arc<SharedSetup>}
+impl Drop for SetupWaiter {
+    fn drop(&mut self){
+        if self.flight.users.fetch_sub(1,std::sync::atomic::Ordering::AcqRel)!=1{return;}
+        let Some(registry)=self.registry.upgrade() else{return;};
+        let retired={let mut registry=registry.lock().unwrap();
+            if self.flight.users.load(std::sync::atomic::Ordering::Acquire)==0
+                && registry.get(&self.peer).is_some_and(|f|Arc::ptr_eq(f,&self.flight)){registry.remove(&self.peer)}else{None}};
+        if let Some(flight)=retired{flight.retire();}
+    }
+}
+// Futures may retain their waker. A weak target prevents a future→waker→flight cycle.
+struct SetupWake(std::sync::Weak<SharedSetup>);
+impl std::task::Wake for SetupWake {
+    fn wake(self:Arc<Self>){self.wake_by_ref();}
+    fn wake_by_ref(self:&Arc<Self>){if let Some(flight)=self.0.upgrade(){flight.wake_waiters();}}
+}
+#[derive(Debug)]
+struct SharedSetupError(Arc<anyhow::Error>);
+impl std::fmt::Display for SharedSetupError {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{std::fmt::Display::fmt(&self.0,f)}}
+impl std::error::Error for SharedSetupError {fn source(&self)->Option<&(dyn std::error::Error+'static)>{Some(self.0.as_ref().as_ref())}}
+impl SharedSetup {
+    fn new(token:Arc<()>,future:SetupFuture)->Arc<Self>{Arc::new(Self{token,state:Mutex::new((Some(future),None)),waiters:Mutex::default(),users:0.into()})}
+    fn poll(self:&Arc<Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Result<LinkId>>{
+        {let mut waiters=self.waiters.lock().unwrap();if !waiters.iter().any(|w|w.will_wake(cx.waker())){waiters.push(cx.waker().clone());}}
+        let mut state=self.state.lock().unwrap();let mut completed=false;
+        if state.1.is_none(){
+            let waker=std::task::Waker::from(Arc::new(SetupWake(Arc::downgrade(self))));let mut context=std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(result)=state.0.as_mut().expect("live setup").as_mut().poll(&mut context){
+                state.0=None;state.1=Some(result.map_err(Arc::new));
+                completed=true;
+            }
+        }
+        let result=state.1.clone();drop(state);if completed{self.wake_waiters();}
+        match result {Some(Ok(link))=>std::task::Poll::Ready(Ok(link)),Some(Err(e))=>std::task::Poll::Ready(Err(anyhow::Error::new(SharedSetupError(e)))),None=>std::task::Poll::Pending}
+    }
+    fn wake_waiters(&self){let waiters=std::mem::take(&mut *self.waiters.lock().unwrap());for w in waiters{w.wake();}}
+    fn retire(self:&Arc<Self>){let mut state=self.state.lock().unwrap();state.0=None;state.1=Some(Err(Arc::new(anyhow!("link setup retired"))));drop(state);self.wake_waiters();}
+}
+
+struct NewSetupLink {handle:PrnsNodeHandle,state:Arc<Mutex<State>>,link:LinkId,committed:bool,
+    #[cfg(test)] closes:Arc<std::sync::atomic::AtomicUsize>,}
+impl Drop for NewSetupLink {
+    fn drop(&mut self){if !self.committed{
+        #[cfg(test)] self.closes.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        let _=self.handle.close_link(self.link);
+        self.state.lock().unwrap().forget_closed_link(self.link);
+    }}
+}
+#[cfg(any(feature="diagnostics",test))]
+fn establish_failure_code(error:&personal_rns::SendError<personal_rns::engine::EstablishLinkFailure>)->u64{
+    use personal_rns::{SendError as E,engine::EstablishLinkFailure as F};
+    match error {E::NodeStopped=>2,E::Busy=>3,E::Failed(F::WriteFailed(_))=>12,E::Failed(F::Timeout)=>14,_=>0}
+}
+struct SetupContext {
+    handle:PrnsNodeHandle,state:Arc<Mutex<State>>,speeds:Arc<Speeds>,device:SecretKey,my_identity:IdentityHash,
+    registry:std::sync::Weak<SetupRegistry>,token:Arc<()>,active:Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature="diagnostics")] diagnostic_generation:u64,
+    #[cfg(test)] closes:Arc<std::sync::atomic::AtomicUsize>,
+}
+impl SetupContext {
+    fn reachable(&self,peer:&PublicKey)->bool{self.state.lock().unwrap().heard.contains_key(peer.as_bytes())}
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="rns_link", skip_all, fields(operationCode=9u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
+    async fn make_link(&self, peer: &PublicKey, timeout: Duration, deadline:tokio::time::Instant) -> Result<LinkId> {
+        let (existing, destination) = {
+            let s = self.state.lock().unwrap();
+            if !s.peers.contains(peer.as_bytes()) {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=63u64);
+                bail!("not a linked device");
+            }
+            (
+                s.link_to.get(peer.as_bytes()).copied(),
+                s.destination_of.get(peer.as_bytes()).copied(),
+            )
+        };
+        if let Some(l) = existing {
+            #[cfg(feature="diagnostics")]
+            tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
+            return Ok(l);
+        }
+        let destination = destination
+            .ok_or_else(|| {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=62u64,runtimeBindingPresent=false);
+                anyhow!("no Reticulum destination stored for this device")
+            })?;
+        if !self.reachable(peer) {
+            find_path(&self.handle, &self.state, *peer.as_bytes(), destination).await;
+        }
+        let established = self
+            .handle
+            .establish_link_with_rtt(destination)
+            .await
+            .map_err(|e| {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=65u64,requestFailureCode=establish_failure_code(&e));
+                let text=format!("not reachable: {e:?}");
+                if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::EstablishLinkFailure::Timeout)) {anyhow::Error::new(ContactDeadline(text))} else {anyhow!(text)}
+            })?;
+        let link=established.link_id;
+        let mut owned=NewSetupLink {handle:self.handle.clone(),state:self.state.clone(),link,committed:false,
+            #[cfg(test)] closes:self.closes.clone(),};
+        {
+            let mut state=self.state.lock().unwrap();
+            let via=via_interface(&state,established.attached_interface);
+            state.link_via.insert(link,via);
+        }
+        #[cfg(test)]
+        let setup_test={self.state.lock().unwrap().setup_test.clone()};
+        #[cfg(test)]
+        if let Some(hook)=&setup_test {if hook.before_identify {
+            hook.links.lock().unwrap().push(link);hook.entered.notify_one();hook.release.acquire().await.unwrap().forget();
+        }}
+        #[cfg(test)]
+        let identify_as=if setup_test.as_ref().is_some_and(|h|h.fail_identify.load(std::sync::atomic::Ordering::SeqCst)){IdentityHash::new([0;16])}else{self.my_identity};
+        #[cfg(not(test))]
+        let identify_as=self.my_identity;
+        self.handle
+            .identify(link, identify_as)
+            .await
+            .map_err(|e| {
+                #[cfg(feature="diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=66u64);
+                anyhow!("could not identify on the link: {e:?}")
+            })?;
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
+        let rtt = self.hello(link, timeout).await?;
+        let first_hop=self.first_hop(destination).await;
+        // A delayed poll must not publish a ready result after the immutable setup deadline.
+        if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link setup deadline".into())));}
+        let registry=self.registry.upgrade().ok_or_else(||anyhow!("link setup retired"))?;
+        let registry=registry.lock().unwrap();
+        if !self.active.load(std::sync::atomic::Ordering::Acquire)
+            || !registry.get(peer.as_bytes()).is_some_and(|flight|Arc::ptr_eq(&flight.token,&self.token)) {
+            bail!("link setup retired");
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if !s.peers.contains(peer.as_bytes()) {bail!("not a linked device");}
+            if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link setup deadline".into())));}
+            if let Some(current)=s.link_to.get(peer.as_bytes()).copied() {return Ok(current);}
+            // Bookkeeping belongs to this publication, never a retired setup racing L2.
+            if let Some(hop)=first_hop {self.speeds.set_first_hop(peer,Some(hop));}
+            self.speeds.set_opened_rtt(peer,rtt);
+            s.link_to.insert(*peer.as_bytes(), link);
+            s.link_info.entry(link).or_insert((std::time::Instant::now(), None));
+            owned.committed=true;
+        }
+        drop(registry);
+        #[cfg(feature="diagnostics")]
+        tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
+        Ok(link)
+    }
+
+    /// The nominal bitrate (bits a second) of the interface the route to `destination` leaves by, when Prns knows it.
+    async fn first_hop(&self, destination: DestinationHash) -> Option<u64> {
+        let route = self.handle.route(destination).await?;
+        self.handle.interface_timing_inventory().into_iter().find(|i| i.id == route.interface).map(|i| i.bitrate.get())
+    }
+
+    /// The first message on a link: who we are (device key), signed over the identity the link proved. Its answer carries the
+    /// link's round trip time (ms) as Reticulum measured it.
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="cache_hello", skip_all, fields(operationCode=11u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
+    async fn hello(&self, link: LinkId, timeout: Duration) -> Result<u64> {
+        #[cfg(feature="diagnostics")]
+        let observe_request=!tracing::Span::current().is_disabled();
+        #[cfg(feature="diagnostics")]
+        let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
+        #[cfg(feature="diagnostics")]
+        if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+        let body = hello_body(&self.device, &self.my_identity);
+        let r = tokio::time::timeout(
+            timeout + Duration::from_secs(1),
+            self.handle.request_with_response_timeout(
+                link,
+                RequestPathHash::of(HELLO_PATH),
+                &body,
+                exact(timeout),
+            ),
+        )
+        .await;
+        match r {
+            Ok(Ok((reply, rtt))) if unpack_bin(reply.clone()).is_ok_and(|b| b == b"ok") => {
+                #[cfg(feature="diagnostics")]
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+                Ok(rtt.millis())
+            },
+            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => {
+                #[cfg(feature="diagnostics")]
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+                bail!(NOT_LINKED_ERROR)
+            },
+            Ok(Ok(_)) => {
+                #[cfg(feature="diagnostics")]
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=67u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+                bail!("the other device did not accept the hello")
+            },
+            Ok(Err(e)) => {
+                #[cfg(feature="diagnostics")]
+                if observe_request { request_diagnostics::failure(11,&e,diagnostic_link_token); }
+                let text=format!("no answer to the hello: {e:?}");
+                if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::LinkClosed)) {Err(anyhow::Error::new(ContactFailure(text)))}
+                else if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {Err(anyhow::Error::new(ContactDeadline(text)))}
+                else if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::Rejected(personal_rns::engine::SendRequestRejection::NoSuchLink|personal_rns::engine::SendRequestRejection::LinkNotActive))) {Err(anyhow::Error::new(StaleContact(text)))}
+                else {Err(anyhow!(text))}
+            },
+            Err(_) => {
+                #[cfg(feature="diagnostics")]
+                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
+                bail!("the hello timed out")
+            },
+        }
+    }
+
+}
+
 pub struct RnsNode {
     #[cfg(feature="diagnostics")]
     diagnostic_generation: u64,
@@ -609,8 +838,9 @@ pub struct RnsNode {
     path_every_ms: Arc<std::sync::atomic::AtomicU64>,
     /// What the node's interfaces looked like when [`RnsNode::interface_gen`] last looked, and how many changes it has seen.
     iface_sig: Mutex<Option<u64>>,
-    /// Per linked device: held while a link to it is being made ([`RnsNode::link_to`]).
-    link_gates: Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
+    /// Node-owned construction futures; their contexts hold only a Weak reference back.
+    link_setups: Arc<Mutex<HashMap<[u8;32],Arc<SharedSetup>>>>,
+    #[cfg(test)] setup_closes:Arc<std::sync::atomic::AtomicUsize>,
     iface_gen: std::sync::atomic::AtomicU64,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -1117,6 +1347,17 @@ impl RnsNode {
                             #[cfg(feature="diagnostics")]
                             let _provider_scope=provider_span.enter();
                             if name == HELLO_PATH {
+                                #[cfg(test)]
+                                let setup_test={state.lock().unwrap().setup_test.clone()};
+                                #[cfg(test)]
+                                if let Some(hook) = setup_test {
+                                    hook.links.lock().unwrap().push(token.link_id);
+                                    if hook.calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {
+                                        hook.entered.notify_one();
+                                        if hook.hold {hook.release.acquire().await.unwrap().forget();}
+                                    }
+                                    if hook.reject.load(std::sync::atomic::Ordering::SeqCst) {handle.respond_bytes(token,NOT_LINKED);continue;}
+                                }
                                 // The first message on a link: the device key and its signature over the identity the
                                 // link proved. Anything that does not check out gets no answer at all.
                                 // The one exception: a device that used to be linked and whose hello is signed correctly
@@ -1379,7 +1620,8 @@ impl RnsNode {
             reach_gap_ms,
             path_every_ms,
             iface_sig: Mutex::new(None),
-            link_gates: Mutex::new(HashMap::new()),
+            link_setups: Arc::default(),
+            #[cfg(test)] setup_closes:Arc::default(),
             iface_gen: std::sync::atomic::AtomicU64::new(0),
             tasks,
             connector_active:Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1404,6 +1646,9 @@ impl RnsNode {
 
     /// Replaces the list of linked devices (each with its stored destination, when known).
     pub fn set_peers(&self, peers: &[(PublicKey, Option<DestinationHash>)]) {
+        let mut registry=self.link_setups.lock().unwrap();
+        let gone:Vec<_>=registry.keys().filter(|key|!peers.iter().any(|(peer,_)|peer.as_bytes()==*key)).copied().collect();
+        let retired:Vec<_>=gone.into_iter().filter_map(|key|registry.remove(&key)).collect();
         let mut s = self.state.lock().unwrap();
         s.peers = peers.iter().map(|(p, _)| *p.as_bytes()).collect();
         let keep = s.peers.clone();
@@ -1423,6 +1668,8 @@ impl RnsNode {
         // `verified` is kept: `verified_device` checks the peer list, and an unlinked device's open link must still be
         // recognised (to answer it "not linked") until `set_former` says whether it is remembered.
         s.link_to.retain(|k, _| keep.contains(k));
+        drop(s);drop(registry);
+        for flight in retired{flight.retire();}
     }
 
     /// Tests only: how long without an announce makes a linked device reachable again.
@@ -1541,149 +1788,42 @@ impl RnsNode {
         }
     }
 
-    /// The link this device has to `peer`, made if there is none. One at a time per device: two requests (a transfer and a
-    /// measurement) that both find no link would each make one, and the second would look like a new link.
-    async fn link_to(&self, peer: &PublicKey, timeout: Duration) -> Result<LinkId> {
-        let gate = self.link_gates.lock().unwrap().entry(*peer.as_bytes()).or_default().clone();
-        let _one_at_a_time = gate.lock().await;
-        self.make_link(peer, timeout).await
+    fn setup_context(&self,token:Arc<()>)->SetupContext {
+        SetupContext {handle:self.handle.clone(),state:self.state.clone(),speeds:self.speeds.clone(),device:self.device.clone(),my_identity:self.my_identity,
+            registry:Arc::downgrade(&self.link_setups),token,active:self.connector_active.clone(),
+            #[cfg(feature="diagnostics")] diagnostic_generation:self.diagnostic_generation,
+            #[cfg(test)] closes:self.setup_closes.clone(),}
     }
 
-    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="rns_link", skip_all, fields(operationCode=9u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
-    async fn make_link(&self, peer: &PublicKey, timeout: Duration) -> Result<LinkId> {
-        let (existing, destination) = {
-            let s = self.state.lock().unwrap();
-            if !s.peers.contains(peer.as_bytes()) {
-                #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=63u64);
-                bail!("not a linked device");
+    /// Every waiter polls one node-owned construction future. Dropping a short probe drops
+    /// only its wait; another caller can finish the same authentication and fixed deadline.
+    async fn link_to(&self,peer:&PublicKey,timeout:Duration)->Result<LinkId>{
+        let flight={
+            let mut registry=self.link_setups.lock().unwrap();
+            if !self.connector_active.load(std::sync::atomic::Ordering::Acquire){bail!("Reticulum stopped");}
+            {let state=self.state.lock().unwrap();
+                if !state.peers.contains(peer.as_bytes()){bail!("not a linked device");}
+                if let Some(link)=state.link_to.get(peer.as_bytes()){return Ok(*link);}
             }
-            (
-                s.link_to.get(peer.as_bytes()).copied(),
-                s.destination_of.get(peer.as_bytes()).copied(),
-            )
+            let flight=registry.entry(*peer.as_bytes()).or_insert_with(||{
+                let token=Arc::new(());let context=self.setup_context(token.clone());let peer=*peer;
+                let deadline=tokio::time::Instant::now()+timeout;
+                SharedSetup::new(token,Box::pin(async move {
+                    tokio::time::timeout_at(deadline,context.make_link(&peer,timeout,deadline)).await
+                        .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("link setup deadline".into()))))
+                }))
+            }).clone();
+            flight.users.fetch_add(1,std::sync::atomic::Ordering::AcqRel);flight
         };
-        if let Some(l) = existing {
-            #[cfg(feature="diagnostics")]
-            tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
-            return Ok(l);
-        }
-        let destination = destination
-            .ok_or_else(|| {
-                #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=5u64,reasonCode=62u64,runtimeBindingPresent=false);
-                anyhow!("no Reticulum destination stored for this device")
-            })?;
-        if !self.reachable(peer) {
-            find_path(&self.handle, &self.state, *peer.as_bytes(), destination).await;
-        }
-        let established = self
-            .handle
-            .establish_link_with_rtt(destination)
-            .await
-            .map_err(|e| {
-                #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=65u64);
-                let text=format!("not reachable: {e:?}");
-                if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::EstablishLinkFailure::Timeout)) {anyhow::Error::new(ContactDeadline(text))} else {anyhow!(text)}
-            })?;
-        let link=established.link_id;
-        {
-            let mut state=self.state.lock().unwrap();
-            let via=via_interface(&state,established.attached_interface);
-            state.link_via.insert(link,via);
-        }
-        self.handle
-            .identify(link, self.my_identity)
-            .await
-            .map_err(|e| {
-                #[cfg(feature="diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=66u64);
-                anyhow!("could not identify on the link: {e:?}")
-            })?;
-        #[cfg(feature="diagnostics")]
-        tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
-        let rtt = match self.hello(link, timeout).await {
-            Ok(rtt) => rtt,
-            Err(e) => {
-                let _ = self.handle.close_link(link);
-                return Err(e);
-            }
-        };
-        // The new link's round trip time and the route's first hop set its class before anything has been measured.
-        if let Some(hop) = self.first_hop(destination).await {
-            self.speeds.set_first_hop(peer, Some(hop));
-        }
-        self.speeds.set_opened_rtt(peer, rtt);
-        {
-            let mut s = self.state.lock().unwrap();
-            s.link_to.insert(*peer.as_bytes(), link);
-            // The other end of a link is told its round trip time when it is up; this end only knows when it opened.
-            s.link_info.entry(link).or_insert((std::time::Instant::now(), None));
-        }
-        #[cfg(feature="diagnostics")]
-        tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
-        Ok(link)
+        let _waiter=SetupWaiter {registry:Arc::downgrade(&self.link_setups),peer:*peer.as_bytes(),flight:flight.clone()};
+        let result=std::future::poll_fn(|cx|flight.poll(cx)).await;
+        let mut registry=self.link_setups.lock().unwrap();
+        if registry.get(peer.as_bytes()).is_some_and(|current|Arc::ptr_eq(current,&flight)){registry.remove(peer.as_bytes());}
+        result
     }
 
-    /// The nominal bitrate (bits a second) of the interface the route to `destination` leaves by, when Prns knows it.
-    async fn first_hop(&self, destination: DestinationHash) -> Option<u64> {
-        let route = self.handle.route(destination).await?;
-        self.handle.interface_timing_inventory().into_iter().find(|i| i.id == route.interface).map(|i| i.bitrate.get())
-    }
-
-    /// The first message on a link: who we are (device key), signed over the identity the link proved. Its answer carries the
-    /// link's round trip time (ms) as Reticulum measured it.
-    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="cache_hello", skip_all, fields(operationCode=11u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation)))]
-    async fn hello(&self, link: LinkId, timeout: Duration) -> Result<u64> {
-        #[cfg(feature="diagnostics")]
-        let observe_request=!tracing::Span::current().is_disabled();
-        #[cfg(feature="diagnostics")]
-        let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
-        #[cfg(feature="diagnostics")]
-        if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-        let body = hello_body(&self.device, &self.my_identity);
-        let r = tokio::time::timeout(
-            timeout + Duration::from_secs(1),
-            self.handle.request_with_response_timeout(
-                link,
-                RequestPathHash::of(HELLO_PATH),
-                &body,
-                exact(timeout),
-            ),
-        )
-        .await;
-        match r {
-            Ok(Ok((reply, rtt))) if unpack_bin(reply.clone()).is_ok_and(|b| b == b"ok") => {
-                #[cfg(feature="diagnostics")]
-                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                Ok(rtt.millis())
-            },
-            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => {
-                #[cfg(feature="diagnostics")]
-                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                bail!(NOT_LINKED_ERROR)
-            },
-            Ok(Ok(_)) => {
-                #[cfg(feature="diagnostics")]
-                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=67u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                bail!("the other device did not accept the hello")
-            },
-            Ok(Err(e)) => {
-                #[cfg(feature="diagnostics")]
-                if observe_request { request_diagnostics::failure(11,&e,diagnostic_link_token); }
-                let text=format!("no answer to the hello: {e:?}");
-                if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::LinkClosed)) {Err(anyhow::Error::new(ContactFailure(text)))}
-                else if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {Err(anyhow::Error::new(ContactDeadline(text)))}
-                else if matches!(e,personal_rns::SendError::Failed(personal_rns::engine::SendRequestFailure::Rejected(personal_rns::engine::SendRequestRejection::NoSuchLink|personal_rns::engine::SendRequestRejection::LinkNotActive))) {Err(anyhow::Error::new(StaleContact(text)))}
-                else {Err(anyhow!(text))}
-            },
-            Err(_) => {
-                #[cfg(feature="diagnostics")]
-                if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                bail!("the hello timed out")
-            },
-        }
+    async fn hello(&self,link:LinkId,timeout:Duration)->Result<u64>{
+        self.setup_context(Arc::new(())).hello(link,timeout).await
     }
 
 
@@ -1780,7 +1920,10 @@ impl RnsNode {
     /// Closes the link this device has to `peer` and lets the next request make a new one: the other end learns the round trip
     /// time of the new link when it comes up (the only way an answering end that asks nothing itself can).
     pub fn relink(&self, peer: &PublicKey) {
-        let link = self.state.lock().unwrap().link_to.remove(peer.as_bytes());
+        let (flight,link)={let mut registry=self.link_setups.lock().unwrap();
+            let flight=registry.remove(peer.as_bytes());
+            let link=self.state.lock().unwrap().link_to.remove(peer.as_bytes());(flight,link)};
+        if let Some(flight)=flight{flight.retire();}
         if let Some(l) = link {
             let _ = self.handle.close_link(l);
         }
@@ -2004,6 +2147,8 @@ impl RnsNode {
     }
     pub fn stop(&self) {
         self.connector_active.store(false,std::sync::atomic::Ordering::Release);
+        let flights:Vec<_>=self.link_setups.lock().unwrap().drain().map(|(_,flight)|flight).collect();
+        for flight in flights {flight.retire();}
         for t in &self.tasks {
             t.abort();
         }
@@ -2959,3 +3104,17 @@ mod contact_refresh_tests {
         }
     }
 }
+
+#[cfg(test)]
+struct SetupTest {
+    entered:tokio::sync::Notify,release:tokio::sync::Semaphore,hold:bool,
+    calls:std::sync::atomic::AtomicUsize,reject:std::sync::atomic::AtomicBool,links:Mutex<Vec<LinkId>>,
+    before_identify:bool,fail_identify:std::sync::atomic::AtomicBool,
+}
+#[cfg(test)]
+impl SetupTest {
+    fn new(hold:bool)->Arc<Self>{Arc::new(Self{entered:tokio::sync::Notify::new(),release:tokio::sync::Semaphore::new(0),hold,calls:0.into(),reject:false.into(),links:Mutex::new(Vec::new()),before_identify:false,fail_identify:false.into()})}
+}
+#[cfg(test)]
+#[path="../tests/support/setup_ownership.rs"]
+mod setup_ownership_tests;

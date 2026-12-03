@@ -1504,6 +1504,23 @@ fn human(n: u64) -> String {
     }
 }
 
+/// Diagnostics observe verified consumer progress, never transport heartbeats or payloads.
+#[cfg(feature="diagnostics")]
+fn diagnostic_verified_progress(parent:&tracing::Span,high:&mut u64,bytes:u64,via:Option<&str>,owned:bool) {
+    if bytes<=*high {return;}
+    *high=bytes;
+    if parent.is_disabled() || parent.metadata().is_none_or(|metadata|metadata.name()!="file_publish") {return;}
+    let transport=match via {
+        Some("bluetooth"|"wifi"|"reticulum")=>1u64,
+        Some(value) if value.starts_with("entry:")=>1,
+        Some("direct"|"relay")=>2,
+        _=>0,
+    };
+    tracing::info!(target:"cache::diagnostics",parent:parent,operationCode=15u64,phaseCode=4u64,
+        outcomeCode=1u64,reasonCode=0u64,verifiedBytes=bytes,requestKindCode=7u64,
+        transportKindCode=transport,resultApplied=owned);
+}
+
 impl Inner {
     async fn liveness_loop(self:Arc<Self>){
         let mut tick=tokio::time::interval(Duration::from_secs(2));
@@ -3659,6 +3676,8 @@ impl Inner {
     /// Makes sure the store holds `entry`'s content (fetched from the devices that have it), to be written at `full` (`path` in
     /// `sh`): the room needed is checked where the store is and where `full` is.
     async fn ensure_blob(self: &Arc<Self>, sh: &Share, path: &str, full: &Path, entry: &Entry) -> Result<Hash> {
+        #[cfg(feature="diagnostics")]
+        let diagnostic_parent=tracing::Span::current();
         let hash: Hash = entry.hash.parse().map_err(|_| anyhow!("bad hash for {path}"))?;
         let have = self.store.is_complete(hash).await;
         if !have {
@@ -3715,6 +3734,8 @@ impl Inner {
             let mut over_cap = false;
             let mut last_progress = tokio::time::Instant::now();
             let mut last_verified=0;
+            #[cfg(feature="diagnostics")]
+            let mut diagnostic_verified=0;
             loop {
                 // Woken every second even when nothing arrives, so a pause or a stalled path is noticed.
                 match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
@@ -3727,6 +3748,8 @@ impl Inner {
                             let owned=providers.iter().position(|id|id==peer).is_some_and(|i|{
                                 let run=self.run.lock().unwrap();run.peers.get(peer).zip(transfer_epochs[i].as_ref()).is_some_and(|(p,epoch)|Arc::ptr_eq(&p.file_epoch,epoch))
                             });
+                            #[cfg(feature="diagnostics")]
+                            diagnostic_verified_progress(&diagnostic_parent,&mut diagnostic_verified,*bytes,via.as_deref(),owned);
                             if owned {let ticket=self.contact_ticket(peer);self.apply_probe(peer,&ticket,transport::RouteProbe::Authenticated{via:via.clone(),at:*at,unix_ms:*at_ms,file_changed:false,promotion:None});}
                             if let Some(t)=self.run.lock().unwrap().transfer.as_mut(){if *bytes>t.done {t.verified_at_ms=Some(*verified_at_ms);t.via=via.clone();t.progress_observed= *verified_at;}}
                         }

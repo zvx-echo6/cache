@@ -653,7 +653,7 @@ mod enabled {
                 // begin/parent are never fabricated. A stopped source is never rebound.
                 // Request/hello spans capture source ownership at ingress, including recording OFF.
                 // Persistent platform object callbacks retain their existing observational fallback.
-                let source = if matches!(owner.fields.operation,11|12) {owner.source}
+                let source = if matches!(owner.fields.operation,11|12|16) {owner.source}
                     else {owner.source.or_else(|| self.current.load_full())};
                 if let Some(s) = source {
                     s.push(fields, owner.alias, owner.parent);
@@ -1238,6 +1238,108 @@ mod enabled {
             let text=serde_json::to_string_pretty(&batch).unwrap();
             for private in ["PRIVATE_TYPED_CANARY","PRIVATE_KEY_CANARY","rnsLinkToken","raw_error","raw_key"] {assert!(!text.contains(private));}
             if let Ok(path)=std::env::var("CACHE_DIAG_FIXTURE_PATH") {std::fs::write(path,text).unwrap();}
+        }
+
+        #[cfg(any(target_os="linux",target_os="android",target_os="ios"))]
+        #[test]
+        fn candidate_decisions_preserve_typed_verdicts_parent_and_source_fences() {
+            use crate::transport::RouteProbe;
+            let current=Arc::new(ArcSwapOption::empty());let lock=Mutex::new(());
+            let subscriber=tracing_subscriber::registry().with(NativeLayer{current:current.clone()});
+            tracing::subscriber::with_default(subscriber,|| {
+                let mut begin=start(81,1);begin["maxRecords"]=json!(128);begin["maxBatchBytes"]=json!(65536);
+                assert_eq!(call(&current,&lock,&begin)["status"],"recording");
+                let engine=tracing::info_span!(target:"cache::diagnostics","engine",operationCode=17u64,engineGeneration=7u64);
+                let probe=tracing::info_span!(target:"cache::diagnostics",parent:&engine,"transport_request",operationCode=12u64,requestKindCode=0u64,raw_peer="PRIVATE_PROBE_PEER");
+                let results=[RouteProbe::observed(Some("PRIVATE_ROUTE".into())),RouteProbe::Failed,RouteProbe::Idle,RouteProbe::Unknown,RouteProbe::Connected(Some("PRIVATE_LEGACY_ROUTE".into()))];
+                for transport in [1,2] {
+                    for result in &results {crate::rns_transport::diagnostic_probe_candidate(&probe,transport,result);}
+                }
+                call(&current,&lock,&stop(81,1));
+                let mut args=drain(81,1);args["maxRecords"]=json!(128);args["maxBatchBytes"]=json!(65536);
+                let batch=call(&current,&lock,&args);assert_eq!(batch["more"],false);assert_eq!(batch["streamId"],81);assert_eq!(batch["generation"],1);
+                let records=batch["records"].as_array().unwrap();
+                let parent=records.iter().find(|r|r["operationCode"]==17 && r["phaseCode"]==1).unwrap()["span"].clone();
+                let owner=records.iter().find(|r|r["operationCode"]==12 && r["phaseCode"]==1).unwrap()["span"].clone();
+                let decisions:Vec<_>=records.iter().filter(|r|r["operationCode"]==12 && r["phaseCode"]==5).collect();assert_eq!(decisions.len(),10);
+                for transport in [1,2] {
+                    let values:Vec<_>=decisions.iter().filter(|r|r["measures"]["transportKindCode"]==transport).map(|r| {
+                        assert_eq!(r["span"],owner);assert_eq!(r["parent"],parent);assert_eq!(r["engineGeneration"],7);
+                        assert_eq!(r["measures"]["requestKindCode"],0);assert_eq!(r["flags"]["localAssociationKnown"],true);
+                        assert!(r["flags"].get("resultApplied").is_none());
+                        (r["outcomeCode"].as_u64().unwrap(),r["reasonCode"].as_u64().unwrap())
+                    }).collect();
+                    assert_eq!(values,[(1,0),(2,1),(5,0),(9,1),(9,0)]);
+                }
+                let text=serde_json::to_string(&batch).unwrap();
+                for private in ["PRIVATE_PROBE_PEER","PRIVATE_ROUTE","PRIVATE_LEGACY_ROUTE","raw_peer"] {assert!(!text.contains(private));}
+                let off=tracing::info_span!(target:"cache::diagnostics",parent:None,"transport_request",operationCode=12u64,requestKindCode=0u64);
+                assert_eq!(call(&current,&lock,&start(82,2))["status"],"recording");
+                let unrelated=tracing::info_span!(target:"cache::diagnostics",parent:None,"unrelated",operationCode=17u64);
+                let before=current.load_full().unwrap().attempts.load(Ordering::Relaxed);
+                {
+                    let _entered=unrelated.enter();
+                    crate::rns_transport::diagnostic_probe_candidate(&probe,2,&results[0]);
+                    crate::rns_transport::diagnostic_probe_candidate(&off,1,&RouteProbe::Failed);
+                    crate::rns_transport::diagnostic_probe_candidate(&tracing::Span::none(),2,&results[0]);
+                }
+                drop(probe);drop(engine);drop(off);
+                assert_eq!(current.load_full().unwrap().attempts.load(Ordering::Relaxed),before,"old/OFF probes must not enter the successor recording");
+            });
+        }
+
+        #[cfg(any(target_os="linux",target_os="android",target_os="ios"))]
+        #[test]
+        fn verified_progress_consumer_preserves_publication_owner_and_source() {
+            let current=Arc::new(ArcSwapOption::empty());let lock=Mutex::new(());
+            let subscriber=tracing_subscriber::registry().with(NativeLayer{current:current.clone()});
+            tracing::subscriber::with_default(subscriber,|| {
+                let mut begin=start(91,1);begin["maxRecords"]=json!(128);begin["maxBatchBytes"]=json!(65536);begin["maxMappings"]=json!(32);
+                assert_eq!(call(&current,&lock,&begin)["status"],"recording");
+                {
+                    let ingress=tracing::info_span!(target:"cache::diagnostics","consumer_test",operationCode=17u64);
+                    let _entered=ingress.enter();
+                    crate::route_health_tests::verified_progress_consumer_fixture();
+                }
+                let mapping=tracing::info_span!(target:"cache::diagnostics",parent:None,"file_publish",operationCode=16u64);
+                let mut high=0;
+                for (i,via) in [Some("wifi"),Some("reticulum"),Some("entry:PRIVATE_ENTRY"),Some("relay"),Some("direct"),Some("bluetooth"),Some("Bluetooth"),Some("PRIVATE_UNKNOWN"),None].into_iter().enumerate() {
+                    crate::diagnostic_verified_progress(&mapping,&mut high,i as u64+1,via,true);
+                }
+                drop(mapping);
+                let retired=tracing::info_span!(target:"cache::diagnostics",parent:None,"file_publish",operationCode=16u64);
+                call(&current,&lock,&stop(91,1));
+                let mut args=drain(91,1);args["maxRecords"]=json!(128);args["maxBatchBytes"]=json!(65536);
+                let batch=call(&current,&lock,&args);assert_eq!(batch["more"],false);assert_eq!(batch["streamId"],91);assert_eq!(batch["generation"],1);
+                let records=batch["records"].as_array().unwrap();
+                let publication=records.iter().find(|r|r["operationCode"]==16 && r["phaseCode"]==6 && r["measures"]["publishedBytes"]==768*1024).unwrap();
+                let progress:Vec<_>=records.iter().filter(|r|r["operationCode"]==15 && r["span"]==publication["span"]).collect();
+                assert_eq!(progress.len(),3,"heartbeats and duplicate verified bytes must not emit progress");
+                for (record,(bytes,carrier,owned)) in progress.iter().zip([(256*1024,1,true),(512*1024,0,true),(768*1024,2,false)]) {
+                    assert_eq!(record["phaseCode"],4);assert_eq!(record["outcomeCode"],1);
+                    assert_eq!(record["parent"],publication["parent"]);assert!(record["parent"].as_u64().is_some());
+                    assert_eq!(record["engineGeneration"],publication["engineGeneration"]);assert!(record["engineGeneration"].as_u64().is_some_and(|n|n>0));
+                    assert_eq!(record["measures"]["verifiedBytes"],bytes);assert_eq!(record["measures"]["requestKindCode"],7);
+                    assert_eq!(record["measures"]["transportKindCode"],carrier);assert_eq!(record["flags"]["resultApplied"],owned);
+                }
+                let families:Vec<_>=records.iter().filter(|r|r["operationCode"]==15 && r["span"]!=publication["span"]).map(|r|r["measures"]["transportKindCode"].as_u64().unwrap()).collect();
+                assert_eq!(families,[1,1,1,2,2,1,0,0,0]);
+                let text=serde_json::to_string(&batch).unwrap();
+                for private in ["PRIVATE_PROVIDER","PRIVATE_DISPLAY","PRIVATE_SHARE","PRIVATE_FILE","PRIVATE_NAME","PRIVATE_FOLDER","PRIVATE_ENTRY","PRIVATE_UNKNOWN"] {assert!(!text.contains(private));}
+                let off=tracing::info_span!(target:"cache::diagnostics",parent:None,"file_publish",operationCode=16u64);
+                assert_eq!(call(&current,&lock,&start(92,2))["status"],"recording");
+                let unrelated=tracing::info_span!(target:"cache::diagnostics",parent:None,"unrelated",operationCode=17u64);
+                let before=current.load_full().unwrap().attempts.load(Ordering::Relaxed);
+                {
+                    let _entered=unrelated.enter();let mut high=0;
+                    crate::diagnostic_verified_progress(&retired,&mut high,1,Some("direct"),true);
+                    crate::diagnostic_verified_progress(&off,&mut high,2,Some("direct"),true);
+                    crate::diagnostic_verified_progress(&tracing::Span::none(),&mut high,3,Some("direct"),true);
+                    crate::diagnostic_verified_progress(&unrelated,&mut high,4,Some("direct"),true);
+                }
+                drop(retired);drop(off);
+                assert_eq!(current.load_full().unwrap().attempts.load(Ordering::Relaxed),before,"OFF, disabled and unrelated publication parents must not rebind");
+            });
         }
 
         #[test]

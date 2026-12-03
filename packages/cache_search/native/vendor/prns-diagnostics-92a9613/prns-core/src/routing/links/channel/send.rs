@@ -290,6 +290,7 @@ impl<S: StorageLayout> EngineState<S> {
         }));
         WakeSchedules {
             channel_timeouts: self.channel_timeouts_wake(),
+            link_deadlines: self.link_deadlines_wake(),
             ..WakeSchedules::UNCHANGED
         }
     }
@@ -1106,5 +1107,187 @@ mod tests {
             "the second send re-times the first at the fuller ring",
         );
         assert!(stretched.0 > solo_deadline.0);
+    }
+}
+
+/// Deterministic production-callback regressions, excluded from ordinary builds.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub mod wake_regression {
+
+    use super::*;
+    use crate::crypto::{x25519_diffie_hellman, Ed25519PublicKey, Ed25519SecretKey, X25519PublicKey, X25519SecretKey, X25519SharedSecret};
+    use crate::engine::test_support::{fixed_secret_key, transporting_interfaces, filled_frame, TestStorageLayout};
+    use crate::engine::{ChannelAckVerification, IssuedCommand, PrnsCommand, SendToChannel};
+    use crate::identity::{in_memory::InMemoryNodeIdentity, IdentitySigner};
+    use crate::interfaces::InterfaceId;
+    use crate::routing::links::channel::MessageType;
+    use crate::routing::links::table::{InitiatedLink, LinkActivation};
+    use crate::routing::links::{LinkId, LinkKey, LinkMode};
+    use crate::wire::{BROADCAST_MTU, DestinationHash};
+    const LANE: [u8;8] = [0xEE;8];
+    const LINK: [u8;16] = [0x5C;16];
+    fn shared() -> X25519SharedSecret {
+        x25519_diffie_hellman(&X25519SecretKey::new([0x33;32]), &X25519PublicKey([0x44;32]))
+    }
+    fn session_key(link: &LinkId) -> LinkKey { LinkKey::derive(link, &shared()) }
+    fn zero_rtt_initiator(peer: Ed25519PublicKey) -> (EngineState<TestStorageLayout>, LinkId) {
+        let link_id = LinkId::new(LINK);
+        let mut state = EngineState::<TestStorageLayout>::default();
+        state
+            .links
+            .track_initiated(InitiatedLink {
+                link_id,
+                destination: DestinationHash::new([0x77; 16]),
+                route_evidence: crate::routing::routes::RouteEvidenceHandle::new(
+                    crate::routing::routes::RouteEvidenceId::FIRST,
+                    0,
+                ),
+                expected_hops: 1,
+                mode: LinkMode::Aes256Cbc,
+                initiator_secret: X25519SecretKey::new([0x33; 32]),
+                link_signing: Ed25519SecretKey::new([0x11; 32]),
+                requested_at: InstantMillis(1_000),
+                timeout_at: InstantMillis(60_000),
+                command_id: CommandId(1),
+            })
+            .unwrap();
+        state
+            .links
+            .activate_initiated(
+                &link_id,
+                session_key(&link_id),
+                &LinkActivation {
+                    received_hops: 1,
+                    rtt: RttMillis::new(0),
+                    mtu: BROADCAST_MTU,
+                    attached_interface: InterfaceId::new(LANE),
+                    peer_signing: peer,
+                },
+                InstantMillis(1_000),
+            )
+            .unwrap();
+        (state, link_id)
+    }
+
+    pub fn signed_channel_ack_rearms_an_earlier_link_deadline() {
+        let signing = *InMemoryNodeIdentity::from_secret_key_bytes(&fixed_secret_key()).signing_public_key().as_ed25519();
+        let link_id = LinkId::new(LINK);
+        let (mut engine, _) = zero_rtt_initiator(signing);
+        let mut frame = None;
+        let mut body = crate::engine::SendToChannelBody::new();
+        body.extend_from_slice(b"wake").unwrap();
+        engine.ingest_command_into(
+            IssuedCommand { id: CommandId(42), command: PrnsCommand::SendToChannel(SendToChannel {link_id,message_type:MessageType(7),body}) },
+            AttachedInterfaces::new(&transporting_interfaces()), InstantMillis(5_990),
+            &mut |bytes: &mut [u8]| bytes.fill(0xAB), &mut |reaction| {
+                if let EngineReaction::Directive(Directive::EmitFrame {fill,..}) = reaction { frame=filled_frame(fill); }
+            },
+        );
+        let hash = PacketHash::of_wire_packet(&frame.unwrap()).unwrap();
+        let identity = InMemoryNodeIdentity::from_secret_key_bytes(&fixed_secret_key());
+        let signature = identity.sign(hash.as_bytes());
+        let mut payload = hash.as_bytes().to_vec();
+        payload.extend_from_slice(&signature.0);
+        let interfaces = transporting_interfaces();
+        // A zero-millisecond measured RTT is valid. Fire the 5000ms floor
+        // keepalive 15ms late, then verify the ACK before its 37ms timeout.
+        // Fresh inbound revives the earlier outbound arm without changing policy.
+        let mut cached = engine.wake_schedules(AttachedInterfaces::new(&interfaces));
+        cached.merge(engine.fire_due_link_deadlines(
+            InstantMillis(6_015), AttachedInterfaces::new(&interfaces),
+            &mut |bytes: &mut [u8]| bytes.fill(0), &mut |_| {},
+        ));
+        assert_eq!(cached.link_deadlines, crate::engine::WakeSchedule::At(InstantMillis(16_000)));
+        let owed = engine.prepare_channel_ack_verify(
+            &link_id, &payload, DeliveryProof::Explicit(hash), InstantMillis(6_020),
+        ).unwrap();
+        assert!(crate::crypto::ed25519_verify(&owed.signing_key, owed.packet_hash.as_bytes(), &owed.signature).is_ok());
+        let before = engine.link_deadlines_wake();
+        let mut invalid_owed = owed;
+        invalid_owed.signature.0[0] ^= 1;
+        assert!(crate::crypto::ed25519_verify(&invalid_owed.signing_key, invalid_owed.packet_hash.as_bytes(), &invalid_owed.signature).is_err());
+        let invalid = engine.resume_channel_ack_verify(invalid_owed, ChannelAckVerification::Invalid, &mut |_| panic!("invalid proof settled"));
+        assert_eq!(invalid.link_deadlines, crate::engine::WakeSchedule::Unchanged);
+        assert_eq!(engine.link_deadlines_wake(), before);
+        let delta = engine.resume_channel_ack_verify(owed, ChannelAckVerification::Valid, &mut |_| {});
+        assert_eq!(engine.link_deadlines_wake(), crate::engine::WakeSchedule::At(InstantMillis(11_015)));
+        cached.merge(delta);
+        assert_eq!(cached.link_deadlines, engine.link_deadlines_wake(), "signed ACK must publish the 4985ms-earlier wake");
+        let after = engine.link_deadlines_wake();
+        let duplicate = engine.resume_channel_ack_verify(owed, ChannelAckVerification::Valid, &mut |_| panic!("duplicate proof settled"));
+        assert_eq!(duplicate.link_deadlines, crate::engine::WakeSchedule::Unchanged);
+        assert_eq!(engine.link_deadlines_wake(), after);
+
+    }
+
+    pub fn signed_link_receipt_rearms_an_earlier_link_deadline() {
+        let signing = *InMemoryNodeIdentity::from_secret_key_bytes(&fixed_secret_key()).signing_public_key().as_ed25519();
+        let link_id = LinkId::new(LINK);
+        let (mut engine, _) = zero_rtt_initiator(signing);
+        let mut frame = None;
+        let mut body = crate::engine::SendToLinkPayload::new();
+        body.extend_from_slice(b"wake").unwrap();
+        engine.ingest_command_into(
+            IssuedCommand { id: CommandId(42), command: PrnsCommand::SendToLink(crate::engine::SendToLink {link_id,payload:body}) },
+            AttachedInterfaces::new(&transporting_interfaces()), InstantMillis(5_990),
+            &mut |bytes: &mut [u8]| bytes.fill(0xAB), &mut |reaction| {
+                if let EngineReaction::Directive(Directive::EmitFrame {fill,..}) = reaction { frame=filled_frame(fill); }
+            },
+        );
+        let hash = PacketHash::of_wire_packet(&frame.unwrap()).unwrap();
+        let identity = InMemoryNodeIdentity::from_secret_key_bytes(&fixed_secret_key());
+        let signature = identity.sign(hash.as_bytes());
+        let mut payload = hash.as_bytes().to_vec();
+        payload.extend_from_slice(&signature.0);
+        let interfaces = transporting_interfaces();
+        // A zero-millisecond measured RTT is valid. Fire the 5000ms floor
+        // keepalive 15ms late, then verify the ACK before its 37ms timeout.
+        // Fresh inbound revives the earlier outbound arm without changing policy.
+        let mut cached = engine.wake_schedules(AttachedInterfaces::new(&interfaces));
+        cached.merge(engine.fire_due_link_deadlines(
+            InstantMillis(6_015), AttachedInterfaces::new(&interfaces),
+            &mut |bytes: &mut [u8]| bytes.fill(0), &mut |_| {},
+        ));
+        assert_eq!(cached.link_deadlines, crate::engine::WakeSchedule::At(InstantMillis(16_000)));
+        let owed = engine.prepare_receipt_proof_verify(
+            &payload, &DestinationHash::new(LINK), hash, InstantMillis(6_020),
+        ).unwrap();
+        assert!(crate::crypto::ed25519_verify(owed.signing_key.as_ed25519(), owed.packet_hash.as_bytes(), &owed.signature).is_ok());
+        let before = engine.link_deadlines_wake();
+        let mut invalid_owed = owed;
+        invalid_owed.signature.0[0] ^= 1;
+        assert!(crate::crypto::ed25519_verify(invalid_owed.signing_key.as_ed25519(), invalid_owed.packet_hash.as_bytes(), &invalid_owed.signature).is_err());
+        let invalid = engine.resume_receipt_proof(invalid_owed, crate::engine::ReceiptProofVerification::Invalid, &mut |_| panic!("invalid proof settled"));
+        assert_eq!(invalid.link_deadlines, crate::engine::WakeSchedule::Unchanged);
+        assert_eq!(engine.link_deadlines_wake(), before);
+        let delta = engine.resume_receipt_proof(owed, crate::engine::ReceiptProofVerification::Valid, &mut |_| {});
+        assert_eq!(engine.link_deadlines_wake(), crate::engine::WakeSchedule::At(InstantMillis(11_015)));
+        cached.merge(delta);
+        assert_eq!(cached.link_deadlines, engine.link_deadlines_wake(), "signed SendToLink receipt must publish the 4985ms-earlier wake");
+        let after = engine.link_deadlines_wake();
+        let duplicate = engine.resume_receipt_proof(owed, crate::engine::ReceiptProofVerification::Valid, &mut |_| panic!("duplicate proof settled"));
+        assert_eq!(duplicate.link_deadlines, crate::engine::WakeSchedule::Unchanged);
+        assert_eq!(engine.link_deadlines_wake(), after);
+
+    }
+
+    #[test]
+    fn signed_ack_publishes_earlier_wake() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(signed_channel_ack_rearms_an_earlier_link_deadline)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
+    fn signed_receipt_publishes_earlier_wake() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(signed_link_receipt_rearms_an_earlier_link_deadline)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

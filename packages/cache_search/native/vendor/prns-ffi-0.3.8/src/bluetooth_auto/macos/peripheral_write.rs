@@ -195,8 +195,9 @@ pub(super) fn admit_write_batch<C: Clone, L>(
             .map(|session| session.protocol);
         let mut control = None;
         let mut data = false;
-        // Only a newly subscribed CONTROL lane may start another handshake after the old
-        // handshake receiver settled. A repeated/malformed CONTROL cannot evict healthy DATA.
+        // A valid Hello on a different logical CONTROL subscription may replace even a
+        // handshake still waiting to send its Welcome. Repeated/malformed CONTROL cannot
+        // evict healthy DATA; all replacement reservations must succeed before retirement.
         let replace_native = !new_sessions.contains_key(&request.peer_id)
             && control_reconnect(&request, sessions.get(&request.peer_id));
         let new_profile = match (request.target, protocol) {
@@ -266,7 +267,7 @@ pub(super) fn admit_write_batch<C: Clone, L>(
         } else if data {
             if let (Some(expected), Some(actual)) = (&session.subscription, &request.subscription) {
                 if !expected.same(actual) {
-                    return Err(observed_error(WriteError::WriteNotPermitted,47));
+                    return Err(observed_error(WriteError::WriteNotPermitted,6));
                 }
             }
             let reservation = session
@@ -310,7 +311,6 @@ fn control_reconnect<C>(request: &WriteRequest<C>, session: Option<&WriteSession
     };
     matches!(request.target, WriteTarget::Control)
         && session.protocol == PeerProtocol::Native
-        && session.control_tx.is_closed()
         && !old.same(new)
         && matches!(
             request.value.as_deref().and_then(Control::decode),

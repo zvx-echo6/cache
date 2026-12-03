@@ -202,5 +202,23 @@
       }
     ],
     "validation": "Portable targeted tests/Clippy tracked in cache-status verification/route-health-20261203; Apple ObjC compilation and physical acceptance remain separate required gates."
+  },
+  "bluetooth_baseline_followup": {
+    "base_cache": "df0af717f3f9912272fdc1411bdbff3b46084576",
+    "scope": "Return changed link deadlines after valid signed channel ACK and SendToLink receipt verification; existing timers, signatures and protocol unchanged. Regressions use actual callbacks and unchanged wake merge; test-support helper excluded from ordinary builds.",
+    "files": [
+      {
+        "path": "prns-core/src/engine/proof/mod.rs",
+        "base_cache_sha256": "8d936429da84f224fcdd028a6784f451e6e05f0f08fd46815a0c3b17063b3a7d",
+        "current_sha256": "509b38e36b4888031ab3bbc004ee15802bcacee1ca00216813b139e5e5eb7128"
+      },
+      {
+        "path": "prns-core/src/routing/links/channel/send.rs",
+        "base_cache_sha256": "900effaaf47ad7c75e0887dc25636be6fa68bdd58d9ddf6bdc6cb918f5fb33b7",
+        "current_sha256": "e1213964a3723f0d4d82f023eacc7827beedbf4d10bfbcbd1754feb4dcaec0c1"
+      }
+    ],
+    "validation": "Deterministic signed ACK and receipt regressions each reproduce4985ms late cache on unchanged production deltas and pass with two missing returned fields; invalid and duplicate proof controls pass. Actual phone incident cause unproved.",
+    "test_stack": "The two inline core unit wrappers spawn32MiB threads for fixed-layout engine storage. Only cfg(test) wrappers changed after combined gate; actual production and public test-support regression helpers byte-identical."
   }
 }
