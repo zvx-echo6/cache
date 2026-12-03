@@ -488,5 +488,28 @@
       }
     ],
     "validation": "Android real session Drop plus late backend On/scan/advertise RED7vs0 then GREEN, replacement and ordinary Off/On controls pass; Apple45unique portable checks ON/OFF pass. Combined and actual mobile platform compilation pending."
+  },
+  "profile_admission_status_followup": {
+    "base_cache": "36eaaf3f1efd88654cc491ae44f78d6cd95717fd",
+    "scope": "Distinguish typed rejected target/profile combinations through existing nativeStatusCode; operation5/reason47 and ATT WriteNotPermitted unchanged. No admission, wire, authentication or SDK/export schema change.",
+    "codes": {
+      "1001": "CONTROL with Columba session",
+      "1002": "DATA without session",
+      "1003": "DATA with Columba session",
+      "1004": "Columba RX with Native session",
+      "1005": "Unsupported target with any or no session"
+    },
+    "code_semantics": "Native profile-admission status, not OS ATT status. These classifications do not identify a phone/peer or prove incident causation.",
+    "files": [
+      {
+        "path": "src/bluetooth_auto/macos/peripheral_write.rs",
+        "current_sha256": "9c65aa5cd9429e32f0d3006e14bff775aea7a6afbb0eec6c5b0b5d8b2ef483ba"
+      },
+      {
+        "path": "src/bluetooth_auto/macos/peripheral_write_tests.rs",
+        "current_sha256": "4c1588ac66277b0bc3f8d85e136e809288c00d71816ee72a2e5b1cf7e6b6f88a"
+      }
+    ],
+    "validation": "Genuine missing-field RED then49diagnosticsON/47OFF, strictboth; unchanged actualcollector schema2 roundtrip7statuses/0loss/privacyPASS. ActualApple compilation pending."
   }
 }

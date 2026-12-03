@@ -985,3 +985,163 @@ async fn missing_unsubscribe_cleanup_does_not_retire_healthy_data() {
     assert!(data.notifications.is_closed());
     assert!(harness.links.try_recv().is_ok());
 }
+
+// A closed profile-admission vocabulary; these are not CoreBluetooth/ATT status values.
+pub(super) fn profile_mismatch_cases() -> [(WriteTarget, Option<PeerProtocol>, u64); 7] {
+    [
+        (WriteTarget::Control, Some(PeerProtocol::Columba), 1001),
+        (WriteTarget::Data, None, 1002),
+        (WriteTarget::Data, Some(PeerProtocol::Columba), 1003),
+        (WriteTarget::ColumbaRx, Some(PeerProtocol::Native), 1004),
+        (WriteTarget::Unsupported, None, 1005),
+        (WriteTarget::Unsupported, Some(PeerProtocol::Native), 1005),
+        (WriteTarget::Unsupported, Some(PeerProtocol::Columba), 1005),
+    ]
+}
+
+pub(super) fn profile_admission_attempt(
+    target: WriteTarget,
+    protocol: Option<PeerProtocol>,
+) -> Result<(), WriteError> {
+    let mut harness = Harness::new(2, 2);
+    let _existing = protocol.map(|protocol| harness.add_session(
+        peer(1),
+        match protocol {
+            PeerProtocol::Native => InboundProfile::Native,
+            PeerProtocol::Columba => InboundProfile::Columba(BleIdentity::new([9; 16])),
+        },
+        8, 128,
+    ));
+    let request = if matches!(target, WriteTarget::Control) {
+        control_request(peer(1), hello())
+    } else {
+        request(peer(1), target, &[7; 16])
+    };
+    let result = harness.admit([Ok(request)]);
+    if result.is_err() {
+        harness.assert_no_new_link();
+        assert_eq!(harness.sessions.len(), usize::from(protocol.is_some()));
+        if let Some(existing) = &_existing {
+            assert!(!existing.data.notifications.is_closed());
+        }
+    }
+    result
+}
+
+#[test]
+fn every_profile_mismatch_keeps_att_write_not_permitted_and_existing_session() {
+    for (target, protocol, _) in profile_mismatch_cases() {
+        assert_eq!(profile_admission_attempt(target, protocol), Err(WriteError::WriteNotPermitted));
+    }
+}
+
+#[test]
+fn valid_profile_combinations_keep_existing_admission_result() {
+    for (target, protocol) in [
+        (WriteTarget::Control, None),
+        (WriteTarget::Control, Some(PeerProtocol::Native)),
+        (WriteTarget::Data, Some(PeerProtocol::Native)),
+        (WriteTarget::ColumbaRx, None),
+        (WriteTarget::ColumbaRx, Some(PeerProtocol::Columba)),
+    ] {
+        assert_eq!(profile_admission_attempt(target, protocol), Ok(()));
+    }
+}
+
+#[cfg(feature = "cache-diagnostics")]
+mod profile_diagnostics {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tracing::{field::{Field, Visit}, span::{Attributes, Id, Record}, Event, Metadata, Subscriber};
+
+    #[derive(Default, Debug)]
+    struct Captured {
+        numbers: BTreeMap<String, u64>,
+        flags: BTreeMap<String, bool>,
+        other: Vec<String>,
+    }
+    impl Visit for Captured {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.numbers.insert(field.name().to_owned(), value);
+        }
+        fn record_bool(&mut self, field: &Field, value: bool) {
+            self.flags.insert(field.name().to_owned(), value);
+        }
+        fn record_debug(&mut self, field: &Field, _: &dyn std::fmt::Debug) {
+            self.other.push(field.name().to_owned());
+        }
+    }
+    struct Capture(Arc<Mutex<Vec<Captured>>>);
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "cache::diagnostics"
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut captured = Captured::default();
+            event.record(&mut captured);
+            self.0.lock().unwrap().push(captured);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+    fn capture(action: impl FnOnce()) -> Vec<Captured> {
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Capture(rows.clone()), action);
+        Arc::try_unwrap(rows).ok().unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn actual_profile_mismatch_events_distinguish_all_typed_cases_without_private_fields() {
+        for (target, protocol, code) in profile_mismatch_cases() {
+            let rows = capture(|| {
+                assert_eq!(profile_admission_attempt(target, protocol), Err(WriteError::WriteNotPermitted));
+            });
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.numbers, BTreeMap::from([
+                ("operationCode".into(), 5), ("phaseCode".into(), 6),
+                ("outcomeCode".into(), 2), ("reasonCode".into(), 47),
+                ("nativeStatusCode".into(), code),
+            ]));
+            assert_eq!(row.flags, BTreeMap::from([("inbound".into(), true)]));
+            assert!(row.other.is_empty()); // No string/debug payload, peer, UUID or address.
+        }
+    }
+
+    #[test]
+    fn valid_profiles_and_nonprofile_errors_never_emit_profile_status() {
+        let rows = capture(|| {
+            for (target, protocol) in [
+                (WriteTarget::Control, None), (WriteTarget::Control, Some(PeerProtocol::Native)),
+                (WriteTarget::Data, Some(PeerProtocol::Native)), (WriteTarget::ColumbaRx, None),
+                (WriteTarget::ColumbaRx, Some(PeerProtocol::Columba)),
+            ] {
+                assert_eq!(profile_admission_attempt(target, protocol), Ok(()));
+            }
+            let mut harness = Harness::new(1, 1);
+            let mut offset = request(peer(1), WriteTarget::Data, &[1]);
+            offset.offset = 1;
+            assert_eq!(harness.admit([Ok(offset)]), Err(WriteError::InvalidOffset));
+            let mut absent = request(peer(1), WriteTarget::Data, &[1]);
+            absent.value = None;
+            assert_eq!(harness.admit([Ok(absent)]), Err(WriteError::InvalidValueLength));
+            assert_eq!(harness.admit([Ok(request(peer(1), WriteTarget::Control, &[0xff]))]),
+                Err(WriteError::InvalidValueLength));
+            let old = NativeSubscription::new();
+            let new = NativeSubscription::new();
+            let _link = harness.add_session(peer(1), InboundProfile::Native, 8, 128);
+            harness.sessions.get_mut(&peer(1)).unwrap().subscription = Some(old);
+            let mut stale = request(peer(1), WriteTarget::Data, &[1]);
+            stale.subscription = Some(new);
+            assert_eq!(harness.admit([Ok(stale)]), Err(WriteError::WriteNotPermitted));
+        });
+        assert!(rows.iter().all(|row| !row.numbers.contains_key("nativeStatusCode")));
+        for reason in [45, 46, 20, 6] {
+            assert!(rows.iter().any(|row| row.numbers.get("reasonCode") == Some(&reason)));
+        }
+    }
+}

@@ -156,6 +156,25 @@ fn observed_error(error:WriteError, _reason:u64)->WriteError {
     error
 }
 
+/// Closed native profile-admission statuses for operation5/reason47. These values describe
+/// the typed admission state, NOT OS/CoreBluetooth ATT error codes. The ATT reply remains
+/// WriteNotPermitted for every case; no peer identity, characteristic UUID or bytes are emitted.
+#[repr(u64)]
+enum ProfileAdmissionStatus {
+    ControlOnColumba = 1001,
+    DataWithoutSession = 1002,
+    DataOnColumba = 1003,
+    ColumbaRxOnNative = 1004,
+    UnsupportedTarget = 1005,
+}
+
+fn observed_profile_mismatch(_status: ProfileAdmissionStatus) -> WriteError {
+    #[cfg(feature = "cache-diagnostics")]
+    tracing::info!(target:"cache::diagnostics",operationCode=5u64,phaseCode=6u64,
+        outcomeCode=2u64,reasonCode=47u64,nativeStatusCode=_status as u64,inbound=true);
+    WriteError::WriteNotPermitted
+}
+
 #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_write_admission", skip_all, fields(operationCode=5u64)))]
 pub(super) fn admit_write_batch<C: Clone, L>(
     radio_enabled: bool,
@@ -217,7 +236,21 @@ pub(super) fn admit_write_batch<C: Clone, L>(
                     .map_err(|_| observed_error(WriteError::InvalidValueLength,46))?;
                 Some(InboundProfile::Columba(BleIdentity::new(identity)))
             }
-            _ => return Err(observed_error(WriteError::WriteNotPermitted,47)),
+            (WriteTarget::Control, Some(PeerProtocol::Columba)) => {
+                return Err(observed_profile_mismatch(ProfileAdmissionStatus::ControlOnColumba));
+            }
+            (WriteTarget::Data, None) => {
+                return Err(observed_profile_mismatch(ProfileAdmissionStatus::DataWithoutSession));
+            }
+            (WriteTarget::Data, Some(PeerProtocol::Columba)) => {
+                return Err(observed_profile_mismatch(ProfileAdmissionStatus::DataOnColumba));
+            }
+            (WriteTarget::ColumbaRx, Some(PeerProtocol::Native)) => {
+                return Err(observed_profile_mismatch(ProfileAdmissionStatus::ColumbaRxOnNative));
+            }
+            (WriteTarget::Unsupported, _) => {
+                return Err(observed_profile_mismatch(ProfileAdmissionStatus::UnsupportedTarget));
+            }
         };
 
         if let Some(profile) = new_profile {
