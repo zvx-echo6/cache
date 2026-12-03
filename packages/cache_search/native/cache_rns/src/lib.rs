@@ -585,7 +585,7 @@ type SetupFuture=Pin<Box<dyn Future<Output=Result<LinkId>>+Send>>;
 struct SharedSetup {
     token:Arc<()>,
     state:Mutex<(Option<SetupFuture>,Option<SetupResult>)>,
-    waiters:Mutex<Vec<std::task::Waker>>,
+    waiters:Arc<Mutex<Vec<std::task::Waker>>>,
     users:std::sync::atomic::AtomicUsize,
 }
 struct SetupWaiter {registry:std::sync::Weak<SetupRegistry>,peer:[u8;32],flight:Arc<SharedSetup>}
@@ -599,23 +599,29 @@ impl Drop for SetupWaiter {
         if let Some(flight)=retired{flight.retire();}
     }
 }
-// Futures may retain their waker. A weak target prevents a future→waker→flight cycle.
-struct SetupWake(std::sync::Weak<SharedSetup>);
+// Futures may retain their waker. Wake callbacks own only the notification queue,
+// never the construction flight, including while an arbitrary waiter is waking.
+struct SetupWake(std::sync::Weak<Mutex<Vec<std::task::Waker>>>);
 impl std::task::Wake for SetupWake {
     fn wake(self:Arc<Self>){self.wake_by_ref();}
-    fn wake_by_ref(self:&Arc<Self>){if let Some(flight)=self.0.upgrade(){flight.wake_waiters();}}
+    fn wake_by_ref(self:&Arc<Self>){
+        if let Some(waiters)=self.0.upgrade(){
+            let ready=std::mem::take(&mut *waiters.lock().unwrap());
+            for waker in ready{waker.wake();}
+        }
+    }
 }
 #[derive(Debug)]
 struct SharedSetupError(Arc<anyhow::Error>);
 impl std::fmt::Display for SharedSetupError {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{std::fmt::Display::fmt(&self.0,f)}}
 impl std::error::Error for SharedSetupError {fn source(&self)->Option<&(dyn std::error::Error+'static)>{Some(self.0.as_ref().as_ref())}}
 impl SharedSetup {
-    fn new(token:Arc<()>,future:SetupFuture)->Arc<Self>{Arc::new(Self{token,state:Mutex::new((Some(future),None)),waiters:Mutex::default(),users:0.into()})}
+    fn new(token:Arc<()>,future:SetupFuture)->Arc<Self>{Arc::new(Self{token,state:Mutex::new((Some(future),None)),waiters:Arc::default(),users:0.into()})}
     fn poll(self:&Arc<Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Result<LinkId>>{
         {let mut waiters=self.waiters.lock().unwrap();if !waiters.iter().any(|w|w.will_wake(cx.waker())){waiters.push(cx.waker().clone());}}
         let mut state=self.state.lock().unwrap();let mut completed=false;
         if state.1.is_none(){
-            let waker=std::task::Waker::from(Arc::new(SetupWake(Arc::downgrade(self))));let mut context=std::task::Context::from_waker(&waker);
+            let waker=std::task::Waker::from(Arc::new(SetupWake(Arc::downgrade(&self.waiters))));let mut context=std::task::Context::from_waker(&waker);
             if let std::task::Poll::Ready(result)=state.0.as_mut().expect("live setup").as_mut().poll(&mut context){
                 state.0=None;state.1=Some(result.map_err(Arc::new));
                 completed=true;
@@ -816,6 +822,7 @@ pub struct RnsNode {
     me: DestinationHash,
     my_identity: IdentityHash,
     device: SecretKey,
+    tcp_listeners: Vec<std::net::SocketAddr>,
     /// Wi-Fi auto discovery's handle, when attached.
     wifi: Option<AutoWifiStatus>,
     /// Nearby linking.
@@ -957,7 +964,7 @@ impl RnsNode {
             .collect();
         // Prns's run loop is not Send, so the node lives on its own thread with a single-threaded runtime; its handle is
         // thread-safe and is all the rest of this crate uses. The listeners are bound there too, on the node's own reactor.
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<PrnsNodeHandle>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(PrnsNodeHandle, Vec<std::net::SocketAddr>)>>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         std::thread::Builder::new()
             .name("cache-rns".into())
@@ -1109,9 +1116,19 @@ impl RnsNode {
                     });
                     let handle = node.handle();
                     let mut guards = Vec::new();
+                    let mut tcp_listeners = Vec::new();
                     for a in &listens {
                         match TcpServer::bind(a.as_str()).await {
-                            Ok(s) => guards.push(handle.supervise(s)),
+                            Ok(s) => {
+                                match s.local_addr() {
+                                    Ok(addr) => tcp_listeners.push(addr),
+                                    Err(e) => {
+                                        let _ = ready_tx.send(Err(anyhow!("cannot inspect listener {a}: {e}")));
+                                        return;
+                                    }
+                                }
+                                guards.push(handle.supervise(s));
+                            },
                             Err(e) => {
                                 let _ = ready_tx.send(Err(anyhow!("cannot listen on {a}: {e}")));
                                 return;
@@ -1133,7 +1150,7 @@ impl RnsNode {
                             .await,
                         );
                     }
-                    let _ = ready_tx.send(Ok(handle));
+                    let _ = ready_tx.send(Ok((handle, tcp_listeners)));
                     tokio::select! {
                         r = node.run() => {
                             if let Err(e) = r {
@@ -1148,7 +1165,7 @@ impl RnsNode {
                 });
             })
             .context("cannot start the Reticulum thread")?;
-        let handle = ready_rx
+        let (handle, tcp_listeners) = ready_rx
             .await
             .map_err(|_| anyhow!("the Reticulum thread ended at start"))??;
         let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -1607,6 +1624,7 @@ impl RnsNode {
             my_identity,
             device: cfg.device.clone(),
             wifi: wifi_status,
+            tcp_listeners,
             #[cfg(feature = "rnode")]
             rnode_ifaces: rnode_ids,
             nearby,
@@ -1627,6 +1645,12 @@ impl RnsNode {
             connector_active:Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stop: Mutex::new(Some(stop_tx)),
         })
+    }
+
+    /// Actual bound addresses of explicit TCP listeners, including the port
+    /// assigned by the OS when configuration requests port zero.
+    pub fn tcp_listen_addresses(&self) -> &[std::net::SocketAddr] {
+        &self.tcp_listeners
     }
 
     /// How many RNode interfaces came up.

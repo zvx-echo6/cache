@@ -18,10 +18,6 @@ impl Handler for Quiet {
     fn notify(&self, _from: PublicKey, _body: Vec<u8>) {}
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 async fn node(iface: Iface, local_tcp: bool) -> Arc<RnsNode> {
     let cfg = Config {
         device: SecretKey::generate(),
@@ -35,6 +31,16 @@ async fn node(iface: Iface, local_tcp: bool) -> Arc<RnsNode> {
         pair_local_tcp: local_tcp,
     };
     Arc::new(RnsNode::start(cfg, Arc::new(Quiet)).await.unwrap())
+}
+
+async fn listening_node(local_tcp: bool) -> (Arc<RnsNode>, u16) {
+    let node = node(Iface::TcpListen("127.0.0.1:0".into()), local_tcp).await;
+    let addresses = node.tcp_listen_addresses();
+    assert_eq!(addresses.len(), 1);
+    assert!(addresses[0].ip().is_loopback());
+    let port = addresses[0].port();
+    assert_ne!(port, 0);
+    (node, port)
 }
 
 async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
@@ -53,8 +59,7 @@ fn me(name: &str, kind: &str) -> PairSelf {
 /// announces stop, its name path is silent again, and it drops out of the other's list. A used address is not used again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn name_privacy_and_page_close() {
-    let port = free_port();
-    let a = node(Iface::TcpListen(format!("127.0.0.1:{port}")), true).await;
+    let (a, port) = listening_node(true).await;
     let b = node(Iface::TcpConnect(format!("127.0.0.1:{port}")), true).await;
     a.pair_open(me("Desk", "computer")).await.unwrap();
 
@@ -97,8 +102,7 @@ async fn name_privacy_and_page_close() {
 /// In production TCP is not local: a pairing address is not announced on it, and an announce heard on it is not listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_pairing_announce_on_tcp_by_default() {
-    let port = free_port();
-    let a = node(Iface::TcpListen(format!("127.0.0.1:{port}")), false).await;
+    let (a, port) = listening_node(false).await;
     let b = node(Iface::TcpConnect(format!("127.0.0.1:{port}")), false).await;
     a.pair_open(me("Desk", "computer")).await.unwrap();
     b.pair_open(me("Phone", "phone")).await.unwrap();
@@ -115,8 +119,7 @@ async fn no_pairing_announce_on_tcp_by_default() {
 /// A page that is left open closes itself after 15 minutes (the test clock): its paths go and it stops being announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_page_left_open_closes_after_fifteen_minutes() {
-    let port = free_port();
-    let a = node(Iface::TcpListen(format!("127.0.0.1:{port}")), true).await;
+    let (a, _) = listening_node(true).await;
     a.pair_open(me("Desk", "computer")).await.unwrap();
     let dest = a.nearby().active().expect("open");
     a.nearby().skew_clock(14 * 60 * 1000);
@@ -132,8 +135,7 @@ async fn a_page_left_open_closes_after_fifteen_minutes() {
 /// not a pairing announce, so it is never counted, listed or contacted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordinary_announce_is_not_a_pairing_announce() {
-    let port = free_port();
-    let a = node(Iface::TcpListen(format!("127.0.0.1:{port}")), true).await;
+    let (a, port) = listening_node(true).await;
     let b = node(Iface::TcpConnect(format!("127.0.0.1:{port}")), true).await;
     a.pair_open(me("Desk", "computer")).await.unwrap();
     let main = b.destination();
@@ -148,4 +150,17 @@ async fn an_ordinary_announce_is_not_a_pairing_announce() {
     until("the pairing announce to be heard", 20, || n.announces_heard(&pair) > 0).await;
     a.stop();
     b.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ephemeral_listener_receipts_stay_owned_until_node_stop() {
+    let ((a, first), (b, second)) = tokio::join!(listening_node(true), listening_node(true));
+    assert_ne!(first, second, "two live listeners cannot share a loopback endpoint");
+    for n in [&a, &b] {
+        let addr = n.tcp_listen_addresses()[0];
+        let error = std::net::TcpListener::bind(addr).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse,
+            "reported endpoint is still owned by the actual node listener");
+    }
+    a.stop(); b.stop();
 }

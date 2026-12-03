@@ -527,16 +527,31 @@ fn authenticated_liveness_does_not_renew_cached_fetching_metadata() {
 #[test]
 fn unconfirmed_reticulum_pairing_is_not_probed_before_confirmation() {
     let c=Arc::new(Control::default());c.probe_result.store(1,Ordering::Relaxed);
-    let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",true);
+    let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","peer",true);
     e.inner.saved.lock().unwrap().peers[0].rns=Some(RnsPeer{dest:"00".repeat(16)});
+    // Let background tasks consume their initial offline tick. This fixture
+    // owns explicit admissions; no virtual time advances during either check.
+    e.rt.block_on(async {for _ in 0..8 {tokio::task::yield_now().await;}});
     e.inner.network.store(true,Ordering::Relaxed);
-    for expected in [0,1] {
-        if expected==1 {e.inner.confirm_peer("peer");}
-        let epoch=e.inner.run.lock().unwrap().connector.clone();
-        e.inner.launch_route_check(epoch,tokio::time::Instant::now()+Duration::from_secs(2),false);
-        let task=e.inner.route_task.lock().unwrap().take().unwrap();e.rt.block_on(task).unwrap();
-        assert_eq!(c.probe_calls.load(Ordering::Relaxed),expected);
-    }
+    e.rt.block_on(async {
+        // Successful route checks wake ordinary sync work. Keep that unrelated
+        // rejecting fixture transport behind the real round mutex; route checks
+        // must still run independently of it.
+        let _round=e.inner.round.lock().await;
+        for expected in [0,1] {
+            if expected==1 {e.inner.confirm_peer("peer");}
+            let epoch=e.inner.run.lock().unwrap().connector.clone();
+            e.inner.launch_route_check(epoch,tokio::time::Instant::now()+Duration::from_secs(2),false);
+            // Keep the in-flight handle installed until completion, preserving
+            // the production single-check admission guard.
+            while !e.inner.route_task.lock().unwrap().as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let task=e.inner.route_task.lock().unwrap().take().unwrap();
+            task.await.unwrap();
+            assert_eq!(c.probe_calls.load(Ordering::Relaxed),expected);
+        }
+    });
     e.close();
 }
 

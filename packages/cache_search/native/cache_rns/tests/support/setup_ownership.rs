@@ -115,3 +115,45 @@ async fn last_waiter_cancelled_during_hello_closes_without_publishing(){
  assert_eq!(b.setup_closes.load(Ordering::SeqCst),1);assert!(!b.state.lock().unwrap().link_to.contains_key(peer.as_bytes()));
  server.release.add_permits(1);a.stop();b.stop();
 }
+
+#[test]
+fn in_flight_setup_wake_cannot_keep_retired_setup_owned() {
+ struct BlockedWake {
+  entered:std::sync::mpsc::SyncSender<()>,
+  release:Arc<(Mutex<bool>,std::sync::Condvar)>,
+ }
+ impl std::task::Wake for BlockedWake {
+  fn wake(self:Arc<Self>){self.wake_by_ref();}
+  fn wake_by_ref(self:&Arc<Self>){
+   self.entered.send(()).unwrap();
+   let open=self.release.0.lock().unwrap();
+   drop(self.release.1.wait_while(open,|open|!*open).unwrap());
+  }
+ }
+ struct Owned(Arc<std::sync::atomic::AtomicBool>);
+ impl Drop for Owned {fn drop(&mut self){self.0.store(true,Ordering::SeqCst);}}
+ let closed=Arc::new(std::sync::atomic::AtomicBool::new(false));
+ let owned=Owned(closed.clone());
+ let captured=Arc::new(Mutex::new(None));let saved=captured.clone();
+ let flight=SharedSetup::new(Arc::new(()),Box::pin(async move {
+  let _owned=owned;
+  std::future::poll_fn(move|cx|{*saved.lock().unwrap()=Some(cx.waker().clone());std::task::Poll::<Result<LinkId>>::Pending}).await
+ }));
+ let registry=Arc::new(Mutex::new(HashMap::new()));let peer=[7;32];
+ registry.lock().unwrap().insert(peer,flight.clone());flight.users.store(1,Ordering::SeqCst);
+ let waiter=SetupWaiter{registry:Arc::downgrade(&registry),peer,flight:flight.clone()};
+ let (entered,ready)=std::sync::mpsc::sync_channel(1);
+ let release=Arc::new((Mutex::new(false),std::sync::Condvar::new()));
+ let waker=std::task::Waker::from(Arc::new(BlockedWake{entered,release:release.clone()}));
+ let mut cx=std::task::Context::from_waker(&waker);assert!(flight.poll(&mut cx).is_pending());
+ let weak=Arc::downgrade(&flight);let pending=captured.lock().unwrap().take().unwrap();
+ let worker=std::thread::spawn(move||pending.wake());
+ let observed=ready.recv_timeout(Duration::from_secs(5));
+ drop(waiter);drop(flight);
+ let no_owner=weak.upgrade().is_none();let future_closed=closed.load(Ordering::SeqCst);
+ *release.0.lock().unwrap()=true;release.1.notify_all();worker.join().unwrap();
+ observed.unwrap();
+ assert!(registry.lock().unwrap().is_empty());
+ assert!(future_closed,"last waiter still retires the actual construction future");
+ assert!(no_owner,"an in-flight callback owns only waiter notifications, never the retired setup");
+}
