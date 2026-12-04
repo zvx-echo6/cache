@@ -25,7 +25,7 @@ for symbol in _cs_open _cs_version _cs_tool _cs_map_route _cs_map_progress _cs_c
 done
 codesign --verify --deep --strict "$app"
 codesign -d --entitlements :- "$app" > "$work/entitlements.plist" 2>/dev/null
-for entitlement in com.apple.developer.kernel.increased-memory-limit com.apple.developer.kernel.extended-virtual-addressing com.apple.developer.usernotifications.time-sensitive; do
+for entitlement in com.apple.developer.kernel.increased-memory-limit com.apple.developer.kernel.extended-virtual-addressing com.apple.developer.usernotifications.time-sensitive com.apple.developer.networking.multicast; do
   [[ $(/usr/libexec/PlistBuddy -c "Print :$entitlement" "$work/entitlements.plist") == true ]] || fail "missing entitlement: $entitlement"
 done
 [[ $(/usr/libexec/PlistBuddy -c 'Print :application-identifier' "$work/entitlements.plist") == "$TEAM_ID.$BUNDLE_ID" ]] || fail 'signed application identity mismatch'

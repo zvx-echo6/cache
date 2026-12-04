@@ -661,7 +661,7 @@
 				CODE_SIGN_ENTITLEMENTS = "$(CACHE_ENTITLEMENTS_$(CACHE_CARPLAY))";
 				CODE_SIGN_STYLE = Manual;
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Distribution";
-				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "Cache App Store";
+				"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "Cache App Store Multicast 2026-12-03";
 				DEVELOPMENT_TEAM = 7G87LQAK4J;
 				PRODUCT_BUNDLE_IDENTIFIER = com.happylittle.cache;
 				PRODUCT_NAME = "$(TARGET_NAME)";

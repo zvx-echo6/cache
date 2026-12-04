@@ -172,7 +172,7 @@ jobs:
         run: |
           set -o pipefail
           # Keep the normal release signing settings in the repository; only this runner uses the USB profile.
-          sed -i '' 's/Cache App Store/Cache USB Diagnostics/g' Runner.xcodeproj/project.pbxproj
+          sed -i '' 's/Cache App Store Multicast 2026-12-03/Cache USB Diagnostics/g' Runner.xcodeproj/project.pbxproj
           xcodebuild archive \
             -workspace Runner.xcworkspace -scheme Runner -configuration Release \
             -destination 'generic/platform=iOS' \
