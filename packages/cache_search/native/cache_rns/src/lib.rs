@@ -493,11 +493,6 @@ struct StaleContact(String);
 impl std::fmt::Display for StaleContact {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}}
 impl std::error::Error for StaleContact {}
 fn retryable_contact(e:&anyhow::Error)->bool {is_contact_failure(e)||e.chain().any(|e|e.is::<StaleContact>()||e.is::<ContactDeadline>())}
-async fn contact_with_one_refresh<F,Fut>(mut attempt:F)->Result<Option<Via>>
-where F:FnMut()->Fut,Fut:Future<Output=Result<Option<Via>>> {
-    match attempt().await {Err(e) if retryable_contact(&e)=>attempt().await,answer=>answer}
-}
-
 
 #[derive(Debug)]
 pub struct RequestReceipt {
@@ -805,7 +800,7 @@ impl SetupContext {
             Err(_) => {
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                bail!("the hello timed out")
+                Err(anyhow::Error::new(ContactDeadline("the hello timed out".into())))
             },
         }
     }
@@ -823,8 +818,9 @@ pub struct RnsNode {
     my_identity: IdentityHash,
     device: SecretKey,
     tcp_listeners: Vec<std::net::SocketAddr>,
-    /// Wi-Fi auto discovery's handle, when attached.
-    wifi: Option<AutoWifiStatus>,
+    /// Shared with Nearby so live attachment also restores local pairing announces.
+    wifi: Arc<Mutex<Option<AutoWifiStatus>>>,
+    wifi_group: Option<Vec<u8>>,
     /// Nearby linking.
     nearby: Arc<nearby::Nearby>,
     /// The linked devices' stored destinations, as Nearby needs them (their announces are not pairing announces).
@@ -951,6 +947,7 @@ impl RnsNode {
                 bail!("the Wi-Fi discovery group is not valid");
             }
         }
+        let wifi_status = Arc::new(Mutex::new(wifi_status));
         let listens: Vec<String> = cfg
             .interfaces
             .iter()
@@ -1624,6 +1621,7 @@ impl RnsNode {
             my_identity,
             device: cfg.device.clone(),
             wifi: wifi_status,
+            wifi_group: cfg.wifi_group.clone(),
             tcp_listeners,
             #[cfg(feature = "rnode")]
             rnode_ifaces: rnode_ids,
@@ -1793,17 +1791,40 @@ impl RnsNode {
 
     /// Wi-Fi auto discovery's current members (interfaces to other devices found on the local network).
     pub fn wifi_members(&self) -> usize {
-        self.wifi.as_ref().map_or(0, |w| w.members().len())
+        self.wifi.lock().unwrap().as_ref().map_or(0, |w| w.members().len())
     }
 
     /// The local addresses Wi-Fi auto discovery is using.
     pub fn wifi_local_addresses(&self) -> Vec<(std::net::IpAddr, u32)> {
-        self.wifi.as_ref().map(|w| w.local_addresses()).unwrap_or_default()
+        self.wifi.lock().unwrap().as_ref().map(|w| w.local_addresses()).unwrap_or_default()
+    }
+
+    /// Attach configured Wi-Fi discovery after IP permission returns, without replacing this
+    /// node or its Bluetooth links. The shared slot serializes attach with stop and with other
+    /// enable requests; Nearby reads the same live status. No lock is held across an await.
+    pub fn ensure_wifi_auto(&self) -> Result<()> {
+        let mut wifi = self.wifi.lock().unwrap();
+        if !self.connector_active.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("Reticulum stopped");
+        }
+        if wifi.is_some() {
+            return Ok(());
+        }
+        let interface = AutoWifi::new();
+        let status = interface.status();
+        if let Some(group) = &self.wifi_group {
+            if !status.set_group_id(group) {
+                bail!("the Wi-Fi discovery group is not valid");
+            }
+        }
+        self.handle.attach(interface);
+        *wifi = Some(status);
+        Ok(())
     }
 
     /// Turns Wi-Fi auto discovery on or off (when attached).
     pub fn set_wifi_enabled(&self, on: bool) {
-        if let Some(w) = &self.wifi {
+        if let Some(w) = self.wifi.lock().unwrap().as_ref() {
             if on {
                 w.enable()
             } else {
@@ -1877,13 +1898,45 @@ impl RnsNode {
     }
 
     /// Authenticated fixed-size hello, returning the attachment captured on the used link.
+    /// `timeout` bounds the entire check, including at most one refreshed link.
     pub async fn contact_receipt(&self,peer:&PublicKey,timeout:Duration)->Result<Option<Via>> {
-        contact_with_one_refresh(||self.contact_once(peer,timeout)).await
+        self.contact_receipt_until(peer,tokio::time::Instant::now()+timeout).await
     }
-    async fn contact_once(&self,peer:&PublicKey,timeout:Duration)->Result<Option<Via>> {
-        let link=self.link_to(peer,timeout).await?;
+
+    /// Own the caller's absolute health deadline and complete failed-hello cleanup before
+    /// returning, without an outer timeout. A cached link gets half the time, reserving one refresh; a
+    /// first connection gets the full budget for path discovery and authentication.
+    pub async fn contact_receipt_until(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<Option<Via>> {
+        let now=tokio::time::Instant::now();
+        if now>=deadline {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
+        let cached=self.state.lock().unwrap().link_to.contains_key(peer.as_bytes());
+        let first_deadline=if cached {now+(deadline-now)/2}else{deadline};
+        match self.contact_once(peer,first_deadline).await {
+            Err(error) if retryable_contact(&error) && tokio::time::Instant::now()<deadline => {
+                self.contact_once(peer,deadline).await
+            }
+            result=>result,
+        }
+    }
+
+    async fn contact_once(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<Option<Via>> {
+        let remaining=deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
+        let link=tokio::time::timeout_at(deadline,self.link_to(peer,remaining)).await
+            .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("contact setup deadline".into()))))?;
+        let remaining=deadline.saturating_duration_since(tokio::time::Instant::now());
+        // No hello was submitted when setup exhausted the budget. Leave a shared, successfully
+        // published link alone; cancellation of unpublished setup is owned by SetupWaiter.
+        if remaining.is_zero() {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
         let via=self.state.lock().unwrap().link_via.get(&link).cloned();
-        if let Err(error)=self.hello(link,timeout).await {
+        let mut answer=tokio::time::timeout_at(deadline,self.hello(link,remaining)).await
+            .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("contact hello deadline".into()))));
+        // Tokio polls a ready inner future before its timer. A delayed poll must not turn a
+        // response observed after this attempt's immutable deadline into a timely receipt.
+        if answer.is_ok() && tokio::time::Instant::now()>=deadline {
+            answer=Err(anyhow::Error::new(ContactDeadline("contact hello deadline".into())));
+        }
+        if let Err(error)=answer {
             // Retire only this cached ownership. Existing file windows keep their actual LinkId;
             // a failed health probe must never close their transport underneath them.
             if retryable_contact(&error){self.forget_link(peer,link);}
@@ -1970,6 +2023,12 @@ impl RnsNode {
     #[cfg(feature = "test-hooks")]
     pub fn test_interfaces(&self) -> Vec<String> {
         self.handle.interfaces().iter().map(|x| format!("{x:?}")).collect()
+    }
+
+    /// Tests only: the actual attached Wi-Fi supervisors, independent of local NIC availability.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_wifi_auto_ids(&self) -> Vec<InterfaceId> {
+        self.handle.interfaces().iter().filter(|i| i.id.kind()==Some(InterfaceKind::AutoWifi)).map(|i|i.id).collect()
     }
 
     /// The link this device has open to `peer` (one it opened), as Prns numbers it: for telling whether a link was kept or made
@@ -2170,7 +2229,11 @@ impl RnsNode {
         Arc::new(move|observed|{if active.load(std::sync::atomic::Ordering::Acquire){if let Some(handler)=handler.as_ref().and_then(|h|h.upgrade()){handler.connector_changed(observed);}}})
     }
     pub fn stop(&self) {
-        self.connector_active.store(false,std::sync::atomic::Ordering::Release);
+        {
+            let mut wifi=self.wifi.lock().unwrap();
+            self.connector_active.store(false,std::sync::atomic::Ordering::Release);
+            if let Some(status)=wifi.take() {status.disable();}
+        }
         let flights:Vec<_>=self.link_setups.lock().unwrap().drain().map(|(_,flight)|flight).collect();
         for flight in flights {flight.retire();}
         for t in &self.tasks {
@@ -3097,37 +3160,8 @@ mod route_receipt_tests {
 }
 
 #[cfg(test)]
-mod contact_refresh_tests {
-    use super::*;
-    #[tokio::test]
-    async fn actual_probe_retry_helper_refreshes_once_after_definitive_or_stale_link_failure() {
-        for stale in [false,true] {
-            let calls=std::sync::atomic::AtomicU64::new(0);
-            let answer=contact_with_one_refresh(|| {
-                let n=calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                async move {if n==0 {if stale {Err(anyhow::Error::new(StaleContact("stale".into())))}else{Err(anyhow::Error::new(ContactFailure("closed".into())))}}else{Ok(Some(Via::Bluetooth))}}
-            }).await.unwrap();
-            assert_eq!(answer,Some(Via::Bluetooth));assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),2);
-        }
-    }
-    #[test]
-    fn a_probe_deadline_is_retryable_but_not_definitive_peer_failure() {
-        let deadline=anyhow::Error::new(ContactDeadline("probe deadline".into()));
-        assert!(retryable_contact(&deadline));assert!(!is_contact_failure(&deadline));
-        assert!(is_contact_failure(&anyhow::Error::new(ContactFailure("closed".into()))));
-    }
-    #[tokio::test]
-    async fn actual_probe_retry_helper_does_not_retry_local_admission_or_create_third_attempt() {
-        for definite in [false,true] {
-            let calls=std::sync::atomic::AtomicU64::new(0);
-            let answer=contact_with_one_refresh(|| {
-                calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                async move {if definite {Err(anyhow::Error::new(ContactFailure("closed".into())))}else{Err(anyhow!("local admission unavailable"))}}
-            }).await;
-            assert!(answer.is_err());assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),if definite{2}else{1});
-        }
-    }
-}
+#[path="../tests/support/contact_refresh.rs"]
+mod contact_refresh_tests;
 
 #[cfg(test)]
 struct SetupTest {

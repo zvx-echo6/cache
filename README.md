@@ -96,6 +96,14 @@ Android 9 (API 28) or later on a 64-bit (arm64) phone, or iOS 16.3 or later. Lin
 
 The full user guide is in [docs/guide](docs/guide/ch1.md).
 
+## Current Reticulum development
+
+The 1.2 development code runs PRNS Reticulum alongside iroh, including native Bluetooth peering on Android and iOS.
+Recovery work is based on build 74; the older feature list above and original plan do not describe all of this development.
+See the [Reticulum and Bluetooth review](docs/RETICULUM_REVIEW.md) for the current architecture, confirmed gaps and evidence,
+and the [local validation handoff](docs/RETICULUM_LOCAL_VALIDATION.md) for the regression and device tests. Passing software
+tests is separate from proving automatic failover and content delivery on physical phones.
+
 ## Build from source
 
 The release builds run in GitHub Actions: [android-play.yml](.github/workflows/android-play.yml) and

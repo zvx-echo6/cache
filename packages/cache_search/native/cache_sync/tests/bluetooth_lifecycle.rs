@@ -49,12 +49,16 @@ fn ip_permission_is_independent_of_the_local_sync_session() {
     assert_eq!(status["ip_network"], false);
     e.call("set_policy", &json!({"network": true, "ip_network": false})).unwrap();
     assert_eq!(e.call("bluetooth_status", &json!({})).unwrap()["handle"], first, "reapplying policy does not restart the carrier");
+    e.call("network_changed", &json!({})).unwrap();
     e.call("set_policy", &json!({"network": true, "ip_network": true})).unwrap();
-    let second = e.call("bluetooth_status", &json!({})).unwrap()["handle"].as_u64().unwrap();
-    assert_ne!(first, second, "new carrier configuration has a new callback epoch");
-    assert!(cache_rns::bluetooth::android_bridge(first).is_none());
+    let restored = e.call("bluetooth_status", &json!({})).unwrap()["handle"].as_u64().unwrap();
+    assert_eq!(first, restored, "restoring IP preserves the existing Bluetooth carrier");
+    assert!(cache_rns::bluetooth::android_bridge(first).is_some(), "the original platform callbacks remain usable");
+    let status = e.call("status", &json!({})).unwrap();
+    assert_eq!(status["network"], true);
+    assert_eq!(status["ip_network"], true);
     e.close();
-    assert!(cache_rns::bluetooth::android_bridge(second).is_none());
+    assert!(cache_rns::bluetooth::android_bridge(first).is_none());
 }
 
 #[test]

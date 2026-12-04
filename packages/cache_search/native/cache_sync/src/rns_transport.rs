@@ -39,6 +39,8 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(120);
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(8);
 /// While a window is on its way, the fetch says so this often.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// One shared health deadline, including Reticulum's owned cleanup and optional refresh.
+const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PATH_INDEX: &str = "/cache/index";
 const PATH_SECRETS: &str = "/cache/secrets";
@@ -119,6 +121,7 @@ pub struct MultiTransport {
     iroh: Arc<IrohTransport>,
     rns: RwLock<Option<Rns>>,
     restart_gate: tokio::sync::Mutex<()>,
+    ip_policy_gate: tokio::sync::Mutex<()>,
     schedule: Arc<Mutex<cache_rns::announce_policy::Schedule>>,
     /// What the node was started with, to start it again (a used-up Nearby pairing pool).
     start_args: Mutex<Option<StartArgs>>,
@@ -195,7 +198,7 @@ impl MultiTransport {
     /// `peers`: the linked devices with the Reticulum destination saved for each.
     pub fn new(iroh: Arc<IrohTransport>, peers: impl IntoIterator<Item = (String, Option<String>)>) -> Arc<MultiTransport> {
         Arc::new(MultiTransport {
-            iroh, rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()),
+            iroh, rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
             last_via: Mutex::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
@@ -208,6 +211,7 @@ impl MultiTransport {
     /// Starts the Reticulum node (after the store has opened): the linked devices and their saved destinations, then the
     /// requests answered by `serve`. `interfaces` are the test block's; none means Wi-Fi auto.
     pub async fn start_rns(&self, device: SecretKey, store: &Store, serve: Arc<dyn Serve>, interfaces: Vec<Iface>, pair_local_tcp: bool) -> Result<()> {
+        let _one = self.restart_gate.lock().await;
         // The entry points among the interfaces are kept apart: a start again (a used-up Nearby pool) uses the list as it is then.
         let (entries, interfaces): (Vec<Iface>, Vec<Iface>) = interfaces.into_iter().partition(|i| matches!(i, Iface::Entry(_)));
         *self.entries.lock().unwrap() = entries.into_iter().filter_map(|i| if let Iface::Entry(e) = i { Some(e) } else { None }).collect();
@@ -249,6 +253,14 @@ impl MultiTransport {
     /// iroh carries them meanwhile. The old node's listeners may take a moment to let go, so the start is retried.
     async fn restart(&self) -> Result<()> {
         let _one = self.restart_gate.lock().await;
+        if self.rns.read().unwrap().is_none() {
+            bail!("Reticulum is not running");
+        }
+        self.restart_locked().await
+    }
+
+    /// The caller holds restart_gate and has checked the current node under that gate.
+    async fn restart_locked(&self) -> Result<()> {
         // Revoke old callbacks without changing the person's requested state. Stop during the await below must win.
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
         self.bluetooth.lock().unwrap().session.take();
@@ -372,20 +384,21 @@ impl Transport for MultiTransport {
         let decision_parent=diagnostic.clone();
         let work=async move {
             let epoch=self.last_via.lock().unwrap().0.clone();
+            let bound=tokio::time::Instant::now()+ROUTE_PROBE_TIMEOUT;
             let rns=async {
                 if !self.peers.lock().unwrap().get(peer).is_some_and(Option::is_some){return RouteProbe::Idle;}
                 let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else {return RouteProbe::Unknown;};
-                match node.contact_receipt(&key,Duration::from_secs(12)).await {
+                match node.contact_receipt_until(&key,bound).await {
                     Ok(via)=>RouteProbe::observed(via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty())),
                     Err(e) if cache_rns::is_contact_failure(&e)=>RouteProbe::Failed,
                     Err(_)=>RouteProbe::Unknown,
                 }
             };
             // Do not drop a slower candidate merely because the current carrier answered first.
-            // Both attempts fit one bounded check; each receipt keeps its actual response clock.
-            let bound=tokio::time::Instant::now()+Duration::from_secs(10);
-            let (a,b)=tokio::join!(tokio::time::timeout_at(bound,rns),tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
-            let a=a.unwrap_or(RouteProbe::Unknown);let b=b.unwrap_or(RouteProbe::Unknown);
+            // Reticulum owns its deadline so expired hellos retire only their cached LinkId
+            // before returning. An outer timeout here used to cancel that cleanup at 10 s.
+            let (a,b)=tokio::join!(rns,tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
+            let b=b.unwrap_or(RouteProbe::Unknown);
             #[cfg(feature="diagnostics")]
             {
                 diagnostic_probe_candidate(&decision_parent,1,&a);
@@ -762,17 +775,28 @@ impl Transport for MultiTransport {
 
     fn set_ip_allowed(&self, on: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {
-            let changed = self.iroh.ip_allowed() != on;
+            // Serialize policy requests, but apply a denial before waiting for an unrelated
+            // node restart. node() must fence a retained IP-capable node immediately.
+            let _policy = self.ip_policy_gate.lock().await;
             self.iroh.set_ip_allowed(on).await?;
-            if changed && on {
+            let _one = self.restart_gate.lock().await;
+            if on {
                 // Enabling IP must not break a healthy Bluetooth carrier before candidate auth.
-                // Existing entry interfaces can attach live. WiFiAuto remains startup-only.
+                // Restore configured discovery and entries on the same node, including a node
+                // initially launched while IP was denied. Repeated enables are idempotent.
+                let wifi=self.start_args.lock().unwrap().as_ref()
+                    .is_some_and(|a|a.interfaces.iter().any(|i|matches!(i,Iface::WifiAuto)));
                 let node={let mut rns=self.rns.write().unwrap();rns.as_mut().map(|r|{r.may_have_ip=true;r.node.clone()})};
-                if let Some(node)=node{node.set_entry_points(&self.entries.lock().unwrap());}
-            } else if changed && self.rns.read().unwrap().is_some() {
+                if let Some(node)=node {
+                    if wifi {node.ensure_wifi_auto()?;}
+                    node.set_entry_points(&self.entries.lock().unwrap());
+                }
+            } else {
                 // Permission loss still revokes IP links/routes and old callbacks immediately.
-                // may_have_ip fences the retained node while this original restart settles.
-                self.restart().await?;
+                // Recheck after the gate: a launch may have published since denial, or shutdown
+                // may have taken the node. Retained start_args alone must never resurrect it.
+                let needs_restart=self.rns.read().unwrap().as_ref().is_some_and(|r|r.may_have_ip);
+                if needs_restart {self.restart_locked().await?;}
             }
             Ok(())
         })
@@ -935,6 +959,7 @@ impl Transport for MultiTransport {
 
     fn shutdown(&self) -> BoxFut<'_, ()> {
         Box::pin(async move {
+            let _one = self.restart_gate.lock().await;
             self.bluetooth_stop();
             if let Some(rns) = self.rns.write().unwrap().take() {
                 rns.node.stop();
@@ -1198,6 +1223,10 @@ impl Handler for Serving {
         self.serve.nearby_linked(&peer.to_string(), &name, &cache_rns::dest_hex(&destination), &hex(&sig));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/transport_route_health.rs"]
+mod route_health_tests;
 
 #[cfg(test)]
 mod tests {

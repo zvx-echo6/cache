@@ -87,9 +87,9 @@ class BleLinkReadinessTest {
         val device = RuntimeEnvironment.getApplication().getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(address)
         val gatt = ShadowBluetoothGatt.newInstance(device)
         val shadow = Shadow.extract<DelayedGattShadow>(gatt)
-        val callbackMethod = BleLink::class.java.getDeclaredMethod("clientCallback", Int::class.javaPrimitiveType, String::class.java)
+        val callbackMethod = BleLink::class.java.getDeclaredMethod("clientCallback", Int::class.javaPrimitiveType, String::class.java, stateClass)
         callbackMethod.isAccessible = true
-        val callback = callbackMethod.invoke(owner, id, address) as BluetoothGattCallback
+        val callback = callbackMethod.invoke(owner, id, address, link) as BluetoothGattCallback
         ReflectionHelpers.setField(link, "clientGatt", gatt)
         ReflectionHelpers.getField<MutableMap<Int, Any>>(owner, "links")[id] = link
         val service = BluetoothGattService(serviceId, BluetoothGattService.SERVICE_TYPE_PRIMARY)

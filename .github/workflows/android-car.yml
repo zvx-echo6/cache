@@ -1,8 +1,9 @@
-# Android Auto: the car screen's JVM tests and the release dependency check, on main (rel-1.1 is frozen), tags and by hand when the Android app or the
-# car's Dart side changes (branches are checked on the Cache build boxes) (the Dart side's own tests, test/car_test.dart, run in tests.yml with the other app tests).
+# Android JVM tests and the release dependency check, on main (rel-1.1 is frozen), tags, pull requests and by hand when the Android app or the
+# car's Dart side changes (the Dart side's own tests, test/car_test.dart, run in tests.yml with the other app tests).
 #
 #   unit     the car screen's Robolectric tests (app/android/app/src/test): the templates the screens make against the Car App
-#            Library's test host (androidx.car.app:app-testing), the trip and intent parsing, the maneuver and distance mapping
+#            Library's test host (androidx.car.app:app-testing), the trip and intent parsing, the maneuver and distance mapping;
+#            also the Bluetooth GATT readiness, callback and session-lifecycle tests in the same source set (no physical radio)
 #   manifest Android Auto is always on: the release manifest declares the CarAppService and the navigation category
 #   release  the release runtime classpath has the Car App Library (androidx.car.app:app and app-projected 1.7.0) and none of the
 #            test-only libraries (junit, Robolectric, app-testing): they are testImplementation and never reach the APK
@@ -14,6 +15,13 @@ on:
   push:
     branches: [rel-1.1, main]
     tags: ['**']
+    paths:
+      - 'app/android/**'
+      - 'app/lib/car/**'
+      - 'app/test_shots/car_aa/**'
+      - 'app/pubspec.yaml'
+      - '.github/workflows/android-car.yml'
+  pull_request:
     paths:
       - 'app/android/**'
       - 'app/lib/car/**'
@@ -56,7 +64,7 @@ jobs:
           flutter pub get
           # Writes local.properties and the Gradle wrapper without building anything.
           flutter build apk --config-only
-      - name: Car screen tests (Robolectric)
+      - name: Android unit tests (car and Bluetooth)
         working-directory: app/android
         run: ./gradlew :app:testDebugUnitTest -PcacheSearchSkipCore=true --stacktrace
       - name: Test report
