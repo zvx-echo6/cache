@@ -551,6 +551,58 @@ pub struct GattSink {
     l2cap_pending: Option<oneshot::Receiver<WriteHalf>>,
 }
 
+#[cfg(test)]
+mod f5_data_readiness_tests {
+    use super::*;
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn a_native_sink_without_any_data_path_does_not_acknowledge_a_frame() {
+        let mut sink = GattSink {
+            gatt: None,
+            l2cap: None,
+            l2cap_pending: None,
+        };
+
+        let result = sink.send_frame(&[0x51, 0x7a]).await;
+
+        assert!(
+            result.is_err(),
+            "a frame cannot be acknowledged when neither GATT nor L2CAP can carry it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_l2cap_lane_does_not_acknowledge_a_frame() {
+        let (delivery, pending) = oneshot::channel::<WriteHalf>();
+        let mut sink = GattSink {
+            gatt: None,
+            l2cap: None,
+            l2cap_pending: Some(pending),
+        };
+        let mut sending = Box::pin(sink.send_frame(&[0x62, 0x8b]));
+
+        // Poll the actual send once while the genuine delivery channel is open but empty.
+        // Refusal or waiting is valid; reporting success before a writer exists is not.
+        let first = poll_fn(|context| Poll::Ready(sending.as_mut().poll(context))).await;
+        match first {
+            Poll::Ready(result) => assert!(
+                result.is_err(),
+                "an armed but undelivered L2CAP lane has not accepted this frame"
+            ),
+            Poll::Pending => {
+                drop(delivery);
+                let result = tokio::time::timeout(Duration::from_secs(1), sending).await;
+                assert!(
+                    matches!(result, Ok(Err(_))),
+                    "abandoning the only possible writer must fail, not acknowledge the frame"
+                );
+            }
+        }
+    }
+}
+
 impl BleSink for GattSink {
     type Error = MacosBleError;
 
