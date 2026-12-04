@@ -432,7 +432,7 @@ fn actual_bridge_lifecycle_wakes_recovery_while_round_is_owned_without_duplicate
         assert!(bridge.link_up(7,[2,0,0,0,0,7],None,true));bridge.disconnected(7);
         for _ in 0..100{bridge.disconnected(7);}
         assert_eq!(calls.load(Ordering::Relaxed),2,"only real admission/removal reaches engine ingress");
-        tokio::time::timeout(Duration::from_secs(2),async{loop{if e.inner.run.lock().unwrap().peers["peer"].connection_state==ConnectionState::Connected{break;}tokio::task::yield_now().await;}}).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2),async{loop{if e.inner.run.lock().unwrap().peers.get("peer").is_some_and(|peer|peer.connection_state==ConnectionState::Connected){break;}tokio::task::yield_now().await;}}).await.unwrap();
         assert!(c.probe_calls.load(Ordering::Relaxed)>0);assert!(e.inner.round.try_lock().is_err());
     });e.close();
 }
