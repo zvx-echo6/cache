@@ -219,6 +219,8 @@ pub struct Fetched {
     pub via:Option<crate::Via>,
     pub reply_at:Option<tokio::time::Instant>,
     pub reply_wall_ms:Option<u64>,
+    /// The exact authenticated link whose newly imported window verified (Rust only).
+    pub reply_owner:Option<std::sync::Arc<()>>,
 }
 
 fn window(start: u64, len: u64) -> ChunkRanges {
@@ -326,6 +328,7 @@ pub async fn fetch_diagnosed(
         let reply_wall_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let used_link = response.link;
         let used_via=response.via;
+        let used_owner=response.owner;
         let reply = response.body;
         #[cfg(feature="diagnostics")]
         if reply.first()!=Some(&OK) {
@@ -381,7 +384,7 @@ pub async fn fetch_diagnosed(
                 break;
             }
         }
-        f.via=used_via;f.reply_at=Some(reply_at);f.reply_wall_ms=Some(reply_wall_ms);
+        f.via=used_via;f.reply_at=Some(reply_at);f.reply_wall_ms=Some(reply_wall_ms);f.reply_owner=Some(used_owner);
         f.windows += 1;
         at += len;
         f.have = (at * CHUNK).min(f.size);

@@ -153,8 +153,12 @@ pub struct EntryStatus {
 }
 
 /// Internal proposal only; no protocol/status serialization. Commit belongs to engine admission.
-#[derive(Debug,Clone,PartialEq,Eq)]
-pub struct ProbePromotion {pub(crate) ip:bool,pub(crate) epoch:Arc<()>}
+#[derive(Debug,Clone)]
+pub struct ProbePromotion {pub(crate) ip:bool,pub(crate) epoch:Arc<()>,pub(crate) rns_owner:Option<Arc<()>>}
+impl PartialEq for ProbePromotion {fn eq(&self,other:&Self)->bool {
+    self.ip==other.ip && Arc::ptr_eq(&self.epoch,&other.epoch) && match (&self.rns_owner,&other.rns_owner){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false}
+}}
+impl Eq for ProbePromotion {}
 
 /// A bounded authenticated check. Unknown includes deadlines and local admission failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +167,8 @@ impl RouteProbe {
     pub(crate) fn succeeded(&self)->bool {matches!(self,Self::Connected(_)|Self::Authenticated{..})}
     pub(crate) fn observed(via:Option<String>)->Self {Self::Authenticated{via,at:tokio::time::Instant::now(),unix_ms:crate::now_ms(),file_changed:false,promotion:None}}
     pub(crate) fn file_change(mut self,changed:bool)->Self {if let Self::Authenticated{file_changed,..}=&mut self{*file_changed=changed;}self}
-    pub(crate) fn propose(mut self,ip:bool,epoch:Arc<()>)->Self {if let Self::Authenticated{promotion,..}=&mut self{*promotion=Some(ProbePromotion{ip,epoch});}self}
+    pub(crate) fn propose(mut self,ip:bool,epoch:Arc<()>)->Self {if let Self::Authenticated{promotion,..}=&mut self{*promotion=Some(ProbePromotion{ip,epoch,rns_owner:None});}self}
+    pub(crate) fn propose_rns(mut self,owner:Arc<()>,epoch:Arc<()>)->Self {if let Self::Authenticated{file_changed,promotion,..}=&mut self{*file_changed=true;*promotion=Some(ProbePromotion{ip:false,epoch,rns_owner:Some(owner)});}self}
     /// Called only after every eligible attempt finished; any uncertainty prevents unreachable.
     #[cfg(any(test,target_os="linux",target_os="android",target_os="ios"))]
     pub(crate) fn completed(a:Self,b:Self)->Self {

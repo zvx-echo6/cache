@@ -4,12 +4,12 @@ use crate::transport::{Ask,BoxFut,BoxStream,FetchEvent,PairTarget};
 use std::cell::RefCell;
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
-struct Control {fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
+struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
 }
 pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
-    CONTROL.with(|slot|slot.borrow().clone().map(|control|Arc::new(Network{base,control}) as Arc<dyn Transport>))
+    CONTROL.with(|slot|slot.borrow().clone().map(|control|{let override_net=control.override_net.lock().unwrap().clone();override_net.unwrap_or_else(||Arc::new(Network{base,control}) as Arc<dyn Transport>)}))
 }
 struct Network {base:Arc<dyn Transport>,control:Arc<Control>}
 impl Transport for Network {
@@ -576,4 +576,9 @@ pub(super) fn verified_progress_consumer_fixture() {
     assert_eq!(std::fs::read(share.path.join("PRIVATE_FILE")).unwrap(),data);
     assert_eq!(control.fetch_calls.load(Ordering::Relaxed),2,"retired epoch requeues without discarding verified chunks");
     e.close();
+}
+
+// F6 fixture uses the existing Transport injection boundary, with the real MultiTransport.
+pub(super) fn reproduction_engine_with_transport(net:Arc<dyn Transport>)->(tempfile::TempDir,SyncEngine){
+    let c=Arc::new(Control::default());*c.override_net.lock().unwrap()=Some(net);engine(c)
 }

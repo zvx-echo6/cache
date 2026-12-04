@@ -412,6 +412,8 @@ struct State {
     link_to: HashMap<[u8; 32], LinkId>,
     /// Attachment provenance captured for the exact established link; never refreshed from an announce.
     link_via: HashMap<LinkId,Via>,
+    /// Opaque per-link incarnation, retained while an admitted window still uses the link.
+    contact_owners: HashMap<LinkId,Arc<()>>,
     /// When each linked device's announce was last heard.
     last_announce: HashMap<[u8; 32], std::time::Instant>,
     path_flights: HashMap<[u8; 16], tokio::sync::watch::Receiver<Option<bool>>>,
@@ -447,6 +449,7 @@ fn diagnostic_link(state: &Mutex<State>, link: LinkId) -> Option<u64> {
 }
 
 impl State {
+    fn contact_owner(&mut self,link:LinkId)->Arc<()> {self.contact_owners.entry(link).or_insert_with(||Arc::new(())).clone()}
     fn forget_failed_link(&mut self, peer: &[u8; 32], failed: LinkId) {
         if self.link_to.get(peer) == Some(&failed) {
             self.link_to.remove(peer);
@@ -455,6 +458,7 @@ impl State {
     }
     fn forget_closed_link(&mut self, link: LinkId) {
         self.link_via.remove(&link);
+        self.contact_owners.remove(&link);
         #[cfg(feature="diagnostics")]
         self.diagnostic_links.remove(&link);
         self.identity_on_link.remove(&link);
@@ -498,8 +502,14 @@ fn retryable_contact(e:&anyhow::Error)->bool {is_contact_failure(e)||e.chain().a
 pub struct RequestReceipt {
     pub body: Vec<u8>,
     pub via: Option<Via>,
+    /// Internal immutable owner of the actual admitted authenticated link, never a wire field.
+    pub owner: Arc<()>,
     link: LinkId,
 }
+
+/// Authenticated contact and the exact link incarnation that answered it (Rust only).
+#[derive(Debug,Clone)]
+pub struct ContactReceipt {pub via:Option<Via>,pub owner:Arc<()>}
 
 /// A retained Arc makes failure versions immune to reuse while an older request is still in flight.
 fn clear_observed_down(down: &mut HashMap<[u8; 32], Arc<()>>, peer: &[u8; 32], observed: Option<&Arc<()>>) -> bool {
@@ -1907,6 +1917,11 @@ impl RnsNode {
     /// returning, without an outer timeout. A cached link gets half the time, reserving one refresh; a
     /// first connection gets the full budget for path discovery and authentication.
     pub async fn contact_receipt_until(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<Option<Via>> {
+        self.contact_with_owner_until(peer,deadline).await.map(|receipt|receipt.via)
+    }
+
+    /// The original deadline and result-owned cleanup also apply to this opaque owner receipt.
+    pub async fn contact_with_owner_until(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<ContactReceipt> {
         let now=tokio::time::Instant::now();
         if now>=deadline {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
         let cached=self.state.lock().unwrap().link_to.contains_key(peer.as_bytes());
@@ -1919,7 +1934,7 @@ impl RnsNode {
         }
     }
 
-    async fn contact_once(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<Option<Via>> {
+    async fn contact_once(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<ContactReceipt> {
         let remaining=deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
         let link=tokio::time::timeout_at(deadline,self.link_to(peer,remaining)).await
@@ -1928,7 +1943,7 @@ impl RnsNode {
         // No hello was submitted when setup exhausted the budget. Leave a shared, successfully
         // published link alone; cancellation of unpublished setup is owned by SetupWaiter.
         if remaining.is_zero() {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
-        let via=self.state.lock().unwrap().link_via.get(&link).cloned();
+        let (via,owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
         let mut answer=tokio::time::timeout_at(deadline,self.hello(link,remaining)).await
             .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("contact hello deadline".into()))));
         // Tokio polls a ready inner future before its timer. A delayed poll must not turn a
@@ -1942,7 +1957,19 @@ impl RnsNode {
             if retryable_contact(&error){self.forget_link(peer,link);}
             return Err(error);
         }
-        Ok(via)
+        Ok(ContactReceipt{via,owner})
+    }
+
+    /// The cached link was published only after its signed hello succeeded.
+    pub fn cached_contact_owner(&self,peer:&PublicKey)->Option<Arc<()>> {
+        if !self.connector_active.load(std::sync::atomic::Ordering::Acquire){return None;}
+        let mut state=self.state.lock().unwrap();let link=*state.link_to.get(peer.as_bytes())?;Some(state.contact_owner(link))
+    }
+
+    /// An older contact cannot promote a link superseded during the other candidate's wait.
+    pub fn contact_owner_is_current(&self,peer:&PublicKey,owner:&Arc<()>)->bool {
+        if !self.connector_active.load(std::sync::atomic::Ordering::Acquire){return false;}
+        let state=self.state.lock().unwrap();state.link_to.get(peer.as_bytes()).and_then(|link|state.contact_owners.get(link)).is_some_and(|current|Arc::ptr_eq(current,owner))
     }
 
     /// Measures the link to `peer` now with a small request (making the link first if there is none), whatever the time since the
@@ -2076,7 +2103,7 @@ impl RnsNode {
         let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
         #[cfg(feature="diagnostics")]
         if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-        let receipt_via=self.state.lock().unwrap().link_via.get(&link).cloned();
+        let (receipt_via,receipt_owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
@@ -2106,7 +2133,7 @@ impl RnsNode {
                 }
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=body.len() as u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                Ok(RequestReceipt { body, link, via: receipt_via })
+                Ok(RequestReceipt { body, link, via: receipt_via, owner: receipt_owner })
             }
             Ok(Err(e)) => {
                 #[cfg(feature="diagnostics")]

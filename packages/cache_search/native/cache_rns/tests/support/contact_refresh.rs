@@ -257,3 +257,18 @@ async fn early_cancellation_and_expired_admission_preserve_a_healthy_cached_link
     hook.release.add_permits(1);
     assert_eq!(pair.client.request(&pair.peer, "/contact-test", b"still works", Duration::from_secs(5)).await.unwrap(), b"still works");
 }
+
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn authenticated_contact_owner_is_stable_until_the_exact_link_retires(){
+    let pair=pair().await;
+    let first=pair.client.contact_with_owner_until(&pair.peer,tokio::time::Instant::now()+Duration::from_secs(5)).await.unwrap();
+    let same=pair.client.contact_with_owner_until(&pair.peer,tokio::time::Instant::now()+Duration::from_secs(5)).await.unwrap();
+    assert!(Arc::ptr_eq(&first.owner,&same.owner));assert!(pair.client.contact_owner_is_current(&pair.peer,&first.owner));
+    let reply=pair.client.request_with_receipt(&pair.peer,"/contact-test",b"owned",Duration::from_secs(5)).await.unwrap();assert!(Arc::ptr_eq(&reply.owner,&first.owner));
+    pair.client.relink(&pair.peer);
+    let replacement=pair.client.contact_with_owner_until(&pair.peer,tokio::time::Instant::now()+Duration::from_secs(5)).await.unwrap();
+    assert!(!Arc::ptr_eq(&first.owner,&replacement.owner));assert!(!pair.client.contact_owner_is_current(&pair.peer,&first.owner));assert!(pair.client.contact_owner_is_current(&pair.peer,&replacement.owner));
+    let mut retired=State::default();let before=retired.contact_owner(reply.link);retired.forget_closed_link(reply.link);let after=retired.contact_owner(reply.link);
+    assert!(!Arc::ptr_eq(&before,&after),"even a reused native LinkId cannot alias a physically retired incarnation");
+}

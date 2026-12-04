@@ -117,6 +117,10 @@ pub(crate) fn diagnostic_probe_candidate(parent:&tracing::Span,transport:u64,res
 }
 
 /// iroh with Reticulum beside it.
+/// The active fetch binding fences replies from an older, cancelled RNS stream.
+struct RnsFileOwner {owner:Option<Arc<()>>,binding:Arc<()>}
+type RnsFileOwners=Arc<Mutex<HashMap<String,RnsFileOwner>>>;
+
 pub struct MultiTransport {
     iroh: Arc<IrohTransport>,
     rns: RwLock<Option<Rns>>,
@@ -128,6 +132,7 @@ pub struct MultiTransport {
     /// Linked devices (iroh ids) and the Reticulum destination of each, when known (hex).
     peers: Mutex<HashMap<String, Option<String>>>,
     last_via: Mutex<(Arc<()>,HashMap<String, Net>)>,
+    rns_files:RnsFileOwners,
     /// Devices that used to be linked (iroh ids), for the node to answer "not linked" to.
     former: Mutex<Vec<String>>,
     /// Tests only: how long without an announce makes a device reachable again, in ms (0: the node's own).
@@ -201,7 +206,7 @@ impl MultiTransport {
             iroh, rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
-            last_via: Mutex::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
+            last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
             entry_caps: Mutex::default(), probe_ms: AtomicU64::new(u64::MAX),
             #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
             bluetooth: Mutex::default(),
@@ -386,18 +391,18 @@ impl Transport for MultiTransport {
             let epoch=self.last_via.lock().unwrap().0.clone();
             let bound=tokio::time::Instant::now()+ROUTE_PROBE_TIMEOUT;
             let rns=async {
-                if !self.peers.lock().unwrap().get(peer).is_some_and(Option::is_some){return RouteProbe::Idle;}
-                let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else {return RouteProbe::Unknown;};
-                match node.contact_receipt_until(&key,bound).await {
-                    Ok(via)=>RouteProbe::observed(via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty())),
-                    Err(e) if cache_rns::is_contact_failure(&e)=>RouteProbe::Failed,
-                    Err(_)=>RouteProbe::Unknown,
+                if !self.peers.lock().unwrap().get(peer).is_some_and(Option::is_some){return (RouteProbe::Idle,None);}
+                let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else {return (RouteProbe::Unknown,None);};
+                match node.contact_with_owner_until(&key,bound).await {
+                    Ok(receipt)=>(RouteProbe::observed(receipt.via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty())),Some(receipt.owner)),
+                    Err(e) if cache_rns::is_contact_failure(&e)=>(RouteProbe::Failed,None),
+                    Err(_)=>(RouteProbe::Unknown,None),
                 }
             };
             // Do not drop a slower candidate merely because the current carrier answered first.
             // Reticulum owns its deadline so expired hellos retire only their cached LinkId
             // before returning. An outer timeout here used to cancel that cleanup at 10 s.
-            let (a,b)=tokio::join!(rns,tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
+            let ((a,rns_owner),b)=tokio::join!(rns,tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
             let b=b.unwrap_or(RouteProbe::Unknown);
             #[cfg(feature="diagnostics")]
             {
@@ -408,7 +413,15 @@ impl Transport for MultiTransport {
             let rns_speed=peer.parse::<PublicKey>().ok().zip(self.node()).map(|(key,node)|speed_of(node.speeds().ask_speed(&key)));
             let file_stalled=file_stalled();
             let (result,promote)=choose_probe(current,rns_speed,file_stalled,a,b);
-            match promote {Some(net)=>result.propose(net==Net::Iroh,epoch),None=>result}
+            match (promote,rns_owner) {
+                (Some(Net::Iroh),_)=>result.propose(true,epoch),
+                (Some(Net::Reticulum),Some(owner))=>result.propose_rns(owner,epoch),
+                (None,Some(owner)) if current==Some(Net::Reticulum)=>{
+                    let changed=self.rns_files.lock().unwrap().get(peer).is_none_or(|binding|binding.owner.as_ref().is_some_and(|old|!Arc::ptr_eq(old,&owner)));
+                    if changed {result.propose_rns(owner,epoch)} else {result}
+                },
+                _=>result,
+            }
         };
         #[cfg(feature="diagnostics")]
         {Box::pin(work.instrument(diagnostic))}
@@ -418,8 +431,19 @@ impl Transport for MultiTransport {
 
     fn accept_probe(&self,peer:&str,result:&crate::transport::RouteProbe)->bool{
         let crate::transport::RouteProbe::Authenticated{promotion:Some(proposal),..}=result else{return false;};
+        if let Some(owner)=&proposal.rns_owner {
+            let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else{return false;};
+            if !node.contact_owner_is_current(&key,owner){return false;}
+        }
         let mut routes=self.last_via.lock().unwrap();
         if !Arc::ptr_eq(&routes.0,&proposal.epoch){return false;}
+        let mut files=self.rns_files.lock().unwrap();
+        if let Some(owner)=&proposal.rns_owner {
+            // A first verified reply may have caught up while the other candidate was pending.
+            // Do not cancel a healthy window already using the proposed exact link.
+            if routes.1.get(peer)==Some(&Net::Reticulum) && files.get(peer).is_some_and(|binding|binding.owner.as_ref().is_none_or(|old|Arc::ptr_eq(old,owner))) {return false;}
+            files.insert(peer.into(),RnsFileOwner{owner:Some(owner.clone()),binding:Arc::new(())});
+        } else {files.remove(peer);}
         routes.1.insert(peer.into(),if proposal.ip{Net::Iroh}else{Net::Reticulum});
         // Fence outstanding ordinary metadata winners too, before cancelling their futures.
         routes.0=Arc::new(());true
@@ -853,6 +877,7 @@ impl Transport for MultiTransport {
         self.iroh.disallow(peer);
         self.peers.lock().unwrap().remove(peer);
         self.last_via.lock().unwrap().1.remove(peer);
+        self.rns_files.lock().unwrap().remove(peer);
         self.push_peers();
     }
 
@@ -874,9 +899,12 @@ impl Transport for MultiTransport {
             match node {
                 Some(node) if iroh_providers.is_empty() && !rns_providers.is_empty() => {
                     let keys: Vec<PublicKey> = rns_providers.iter().filter_map(|p| p.parse().ok()).collect();
-                    Ok(Box::pin(RnsFetch::start(node, store.clone(), hash, keys)) as BoxStream<FetchEvent>)
+                    Ok(Box::pin(RnsFetch::start(node, store.clone(), hash, keys,self.rns_files.clone())) as BoxStream<FetchEvent>)
                 }
-                _ => self.iroh.fetch(store, hash, if iroh_providers.is_empty() { providers } else { iroh_providers }).await,
+                _ => {
+                    for peer in &providers {self.rns_files.lock().unwrap().remove(peer);}
+                    self.iroh.fetch(store, hash, if iroh_providers.is_empty() { providers } else { iroh_providers }).await
+                },
             }
         })
     }
@@ -943,6 +971,7 @@ impl Transport for MultiTransport {
 
     fn network_change(&self) -> BoxFut<'_, ()> {
         {let mut routes=self.last_via.lock().unwrap();routes.0=Arc::new(());}
+        self.rns_files.lock().unwrap().clear();
         Box::pin(async move {
             self.iroh.network_change().await;
             if let Some(n) = self.node() {let _=n.announce().await;}
@@ -1026,7 +1055,7 @@ fn rns_window_progress(peer:&str,completed:&mut u64,f:&blobs::Fetched)->FetchEve
 }
 
 impl RnsFetch {
-    fn start(node: Arc<RnsNode>, store: Store, hash: Hash, providers: Vec<PublicKey>) -> RnsFetch {
+    fn start(node: Arc<RnsNode>, store: Store, hash: Hash, providers: Vec<PublicKey>,owners:RnsFileOwners) -> RnsFetch {
         let (tx, rx) = mpsc::channel(32);
         let task = tokio::spawn(async move {
             let have = Arc::new(AtomicU64::new(0));
@@ -1036,10 +1065,19 @@ impl RnsFetch {
             for peer in providers {
                 let (h, t2) = (have.clone(), tx.clone());
                 let source_peer=peer.to_string();
+                let binding=Arc::new(());
+                {let mut owners=owners.lock().unwrap();owners.insert(source_peer.clone(),RnsFileOwner{owner:node.cached_contact_owner(&peer),binding:binding.clone()});}
+                let reply_owners=owners.clone();
                 let mut completed_windows=0;
                 let mut failure = None;
                 let res = {
                     let fetch = blobs::fetch_diagnosed(&node, &peer, &store, hash, WINDOW_TIMEOUT, move |f| {
+                        if f.windows>completed_windows {
+                            if let Some(owner)=&f.reply_owner {
+                                let mut owners=reply_owners.lock().unwrap();
+                                if let Some(current)=owners.get_mut(&source_peer).filter(|current|Arc::ptr_eq(&current.binding,&binding)) {current.owner=Some(owner.clone());}
+                            }
+                        }
                         h.store(f.have, Ordering::Relaxed);
                         let _ = t2.try_send(rns_window_progress(&source_peer,&mut completed_windows,f));
                     }, &mut failure);
@@ -1496,7 +1534,7 @@ mod rns_fetch_progress_tests {
         tokio::time::timeout(Duration::from_secs(20),async {
             while !pair.client.reachable(&ka.public()) {pair.server.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(50)).await;}
         }).await.unwrap();
-        let mut stream=RnsFetch::start(pair.client.clone(),target.clone(),hash,vec![ka.public()]);
+        let mut stream=RnsFetch::start(pair.client.clone(),target.clone(),hash,vec![ka.public()],Arc::default());
         let first=tokio::time::timeout(Duration::from_secs(5),async {
             loop {let event=stream.next().await.unwrap();if matches!(&event,FetchEvent::Progress(n)|FetchEvent::Verified{bytes:n,..} if *n>0){break event;}}
         }).await.unwrap();

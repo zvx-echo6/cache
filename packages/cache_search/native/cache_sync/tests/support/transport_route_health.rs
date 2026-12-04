@@ -152,7 +152,6 @@ async fn denial_rechecks_an_ip_node_published_while_it_waited_for_launch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_denial_cannot_resurrect_a_node_removed_by_shutdown() {
-    use std::future::Future;
     let dir = tempfile::tempdir().unwrap();
     let key = SecretKey::generate();
     let client = transport(dir.path(), &key).await;
@@ -281,3 +280,110 @@ async fn production_health_wrapper_retires_a_silent_cached_link_before_its_total
     assert_ne!(node.link_id_to(&peer).unwrap(), old, "later work authenticates a fresh link");
     client.shutdown().await;
 }
+
+
+struct F6BlobGate {calls:std::sync::atomic::AtomicU64,entered:tokio::sync::Notify,released:(Mutex<bool>,std::sync::Condvar)}
+impl F6BlobGate {fn release(&self){*self.released.0.lock().unwrap()=true;self.released.1.notify_all();}}
+impl Handler for F6BlobGate {
+    fn request(&self,asker:Asker,_:&str,_:Vec<u8>)->RnsFut<Result<Vec<u8>>>{assert!(matches!(asker,Asker::Linked(_)));Box::pin(async{Ok(b"answer".to_vec())})}
+    fn notify(&self,_:PublicKey,_:Vec<u8>){}
+    fn blobs_ready(&self)->bool{
+        let call=self.calls.fetch_add(1,Ordering::SeqCst)+1;
+        println!("F6 provider native blob admission {call}");
+        if call==2 {self.entered.notify_one();let gate=self.released.0.lock().unwrap();drop(self.released.1.wait_while(gate,|released|!*released).unwrap());}
+        true
+    }
+}
+struct F6Peer {node:RnsNode,gate:Arc<F6BlobGate>}
+impl Drop for F6Peer {fn drop(&mut self){self.gate.release();self.node.stop();}}
+fn f6_real_same_reticulum_case(force_test_epoch:bool,replace_link:bool)->bool{
+    let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    let source_dir=tempfile::tempdir().unwrap();let client_dir=tempfile::tempdir().unwrap();
+    let data=vec![0x6f;1024*1024];let source=Store::open(source_dir.path(),Default::default()).unwrap();let hash=source.add_bytes(&data).unwrap().hash;
+    let ka=SecretKey::generate();let kb=SecretKey::generate();let peer=kb.public();let peer_text=peer.to_string();
+    let gate=Arc::new(F6BlobGate{calls:0.into(),entered:tokio::sync::Notify::new(),released:(Mutex::new(false),std::sync::Condvar::new())});
+    let (server,relay,client)=rt.block_on(async{
+        let server=F6Peer{node:RnsNode::start(RnsConfig{device:kb.clone(),interfaces:vec![Iface::TcpListen("127.0.0.1:0".into())],peers:vec![(ka.public(),Some(cache_rns::destination_for(&ka).unwrap()))],wifi_group:None,paths:vec![PATH_ENTRIES.into()],open_paths:vec![],max_bytes:MAX_INDEX as u64,blobs:Some(source.clone()),pair_local_tcp:false},gate.clone()).await.unwrap(),gate:gate.clone()};
+        let relay=relay(server.node.tcp_listen_addresses()[0]).await;let client=transport(client_dir.path(),&ka).await;(server,relay,client)
+    });
+    let (_engine_dir,e)=crate::route_health_tests::reproduction_engine_with_transport(client.clone());
+    rt.block_on(async{
+        client.start_rns(ka.clone(),e.inner.store.raw(),Arc::new(Answer),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
+        client.allow(&peer_text);let dest=server.node.destination();assert!(client.learn_rns(&peer_text,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(&kb,&dest))));client.learn_contact(&peer_text,false);
+        client.set_probe_every(Duration::from_secs(3600));
+        let node=client.node().unwrap();tokio::time::timeout(Duration::from_secs(10),async{while !node.reachable(&peer){server.node.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
+        let reply=client.ask(&peer_text,Ask::Entries,&AtomicU32::new(0)).await.unwrap();assert_eq!(reply.0,b"answer");assert_eq!(client.last_via.lock().unwrap().1.get(&peer_text),Some(&Net::Reticulum));
+        node.speeds().note_probe(&peer,400);server.node.speeds().note_probe(&ka.public(),400);
+    });
+    crate::add_peer(&e.inner,&peer_text,"F6 fixture",false);
+    let entry:crate::Entry=serde_json::from_value(json!({"hash":hash.to_hex().to_string(),"size":data.len(),"ver":{"at":1,"by":peer_text}})).unwrap();
+    let remote:crate::RemoteIndex=serde_json::from_value(json!({"name":"F6 fixture","shares":[{"id":"f6","name":"f6","index":{"files":{"payload":entry.clone()}}}]})).unwrap();
+    e.inner.run.lock().unwrap().peers.entry(peer_text.clone()).or_default().index=Some(remote);
+    let node=client.node().unwrap();let old=node.link_id_to(&peer).unwrap();
+    // Keep an actual authenticated L1 proposal in flight across L2's later acceptance.
+    let delayed_l1=e.rt.block_on(client.probe_route(&peer_text));assert!(matches!(delayed_l1,crate::transport::RouteProbe::Authenticated{file_changed:true,..}));
+    let delayed_ticket=e.inner.contact_ticket(&peer_text);
+    let share=crate::Share{id:"f6".into(),name:"f6".into(),path:e.inner.dir.clone()};let destination=e.inner.dir.join("payload");
+    let completed_by_original_deadline=e.rt.block_on(async{
+        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
+        // Isolate handoff from unrelated periodic probing; the explicit probe below is production MultiTransport code.
+        *e.inner.route_task.lock().unwrap()=Some(e.rt.spawn(std::future::pending()));
+        let inner=e.inner.clone();let source_peer=peer_text.clone();let entry=entry.clone();let mut work=tokio::spawn(async move{inner.fetch(&share,"payload",entry,false,&source_peer).await});
+        tokio::time::timeout(Duration::from_secs(10),gate.entered.notified()).await.expect("second real blob window admitted");
+        for _ in 0..100 {if e.inner.run.lock().unwrap().transfer.as_ref().is_some_and(|t|t.done>=16*1024){break;}tokio::time::sleep(Duration::from_millis(5)).await;}
+        assert_eq!(e.inner.run.lock().unwrap().transfer.as_ref().unwrap().done,16*1024);
+        let retained=cache_store::ChunkRanges::from(cache_store::ChunkNum(0)..cache_store::ChunkNum(16));assert!(matches!(e.inner.store.raw().status(&hash).unwrap(),cache_store::Status::Partial{have,..} if have.is_superset(&retained)));
+        if !replace_link {
+            let ticket=e.inner.contact_ticket(&peer_text);let epoch=e.inner.run.lock().unwrap().peers[&peer_text].file_epoch.clone();
+            let probe=client.probe_route(&peer_text).await;
+            assert!(matches!(probe,crate::transport::RouteProbe::Authenticated{file_changed:false,..}),"a healthy probe on L1 must not replace its pending window: {probe:?}");
+            e.inner.apply_probe(&peer_text,&ticket,probe);
+            assert!(Arc::ptr_eq(&epoch,&e.inner.run.lock().unwrap().peers[&peer_text].file_epoch));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(gate.calls.load(Ordering::SeqCst),2,"no replacement request while the same healthy L1 window is pending");
+            assert_eq!(e.inner.run.lock().unwrap().transfer.as_ref().unwrap().done,16*1024);
+            gate.release();assert!(tokio::time::timeout(Duration::from_secs(10),&mut work).await.unwrap().unwrap().unwrap());
+            assert_eq!(std::fs::read(&destination).unwrap(),data);
+            assert_eq!(node.link_id_to(&peer),Some(old));
+            e.inner.network.store(false,Ordering::Relaxed);if let Some(task)=e.inner.route_task.lock().unwrap().take(){task.abort();}
+            return true;
+        }
+        let fault=tokio::time::Instant::now();relay.silent.store(true,Ordering::SeqCst);
+        assert!(node.contact_receipt(&peer,Duration::from_secs(1)).await.is_err());assert!(node.link_id_to(&peer).is_none());
+        relay.silent.store(false,Ordering::SeqCst);
+        assert_eq!(node.request(&peer,PATH_ENTRIES,b"",Duration::from_secs(5)).await.unwrap(),b"answer");let new=node.link_id_to(&peer).unwrap();assert_ne!(old,new);
+        let ticket=e.inner.contact_ticket(&peer_text);let epoch=e.inner.run.lock().unwrap().peers[&peer_text].file_epoch.clone();
+        let probe=client.probe_route(&peer_text).await;assert!(matches!(probe,crate::transport::RouteProbe::Authenticated{..}));
+        println!("F6 newly authenticated L2 old={old:?} new={new:?} probe={probe:?} elapsed_ms={}",fault.elapsed().as_millis());
+        e.inner.apply_probe(&peer_text,&ticket,probe);
+        let changed=!Arc::ptr_eq(&epoch,&e.inner.run.lock().unwrap().peers[&peer_text].file_epoch);
+        println!("F6 production file_epoch_changed={changed} forced_positive={force_test_epoch}");
+        assert!(changed,"new authenticated L2 must replace the old file owner");
+        let accepted=e.inner.run.lock().unwrap().peers[&peer_text].file_epoch.clone();
+        e.inner.apply_probe(&peer_text,&delayed_ticket,delayed_l1);
+        assert!(Arc::ptr_eq(&accepted,&e.inner.run.lock().unwrap().peers[&peer_text].file_epoch),"late L1 contact cannot rewind L2's accepted file owner");
+        if force_test_epoch {e.inner.run.lock().unwrap().peers.get_mut(&peer_text).unwrap().file_epoch=Arc::new(());}
+        let progressed=tokio::time::timeout_at(fault+Duration::from_secs(30),async{
+            loop {
+                if work.is_finished(){break;}
+                if e.inner.run.lock().unwrap().transfer.as_ref().is_some_and(|t|t.done>16*1024){break;}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.is_ok();
+        let progress=e.inner.run.lock().unwrap().transfer.as_ref().map(|t|t.done).unwrap_or(data.len() as u64);
+        println!("F6 original_fault_elapsed_ms={} new_verified_bytes_by_deadline={progress} positive_control={force_test_epoch}",fault.elapsed().as_millis());
+        gate.release();let completed=tokio::time::timeout(Duration::from_secs(10),&mut work).await.unwrap().unwrap().unwrap();assert!(completed,"production publication completed");assert!(e.inner.store.is_complete(hash).await);assert_eq!(std::fs::read(&destination).unwrap(),data);
+        assert_eq!(node.link_id_to(&peer),Some(new),"late L1 completion must not replace authenticated L2");
+        let current=node.cached_contact_owner(&peer).unwrap();assert!(client.rns_files.lock().unwrap().get(&peer_text).and_then(|file|file.owner.as_ref()).is_some_and(|owner|Arc::ptr_eq(owner,&current)),"a late L1 verified reply must not roll back the accepted file attachment");
+        println!("F6 final destination {} bytes hash={} retained_first16KiB=true lateL1_fenced=true",data.len(),hash.to_hex());
+        e.inner.network.store(false,Ordering::Relaxed);if let Some(task)=e.inner.route_task.lock().unwrap().take(){task.abort();}progressed
+    });
+    gate.release();e.close();drop(server);rt.shutdown_timeout(Duration::from_secs(2));completed_by_original_deadline
+}
+#[test]
+fn f6_same_reticulum_replacement_resumes_actual_pending_file_within_original_30s(){assert!(f6_real_same_reticulum_case(false,true),"authenticated same-Reticulum L2 must advance the active file while L1 remains pending");}
+#[test]
+fn f6_forced_epoch_positive_control_keeps_chunks_and_late_old_result_fenced(){assert!(f6_real_same_reticulum_case(true,true));}
+
+#[test]
+fn f6_healthy_same_link_probe_preserves_actual_pending_file_window(){assert!(f6_real_same_reticulum_case(false,false));}
