@@ -2,6 +2,7 @@
 // /api/core) instead of running the engine. The same cases as sharing_test.dart where they make sense for the server, and the Sharing
 // page on that driver: its code, a pasted link, the linked device's row, and the Library, Models and Notebooks switches.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cache/screens/settings/sharing_page.dart';
@@ -53,8 +54,31 @@ FakeSharingHost _host() => FakeSharingHost(table: {
   'videos': {'videos': '/srv/videos'},
 });
 
-SharingState _web(FakeSharingHost host, Directory dir) =>
+SharingState _web(CoreTransport host, Directory dir) =>
     SharingState(policy: testPolicy(), supportDir: () async => dir, kinds: _kinds(), remote: host);
+
+/// Holds the first status reply while a tab is closed. Later reads are ordinary
+/// host requests, so a leaked poll is visible in the fake host's call log.
+class _HeldStateTransport implements CoreTransport {
+  _HeldStateTransport(this.host);
+
+  final FakeSharingHost host;
+  final release = Completer<void>();
+  bool _held = false;
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    final reply = await host.call(op, args);
+    if (op == 'sharing.state' && !_held) {
+      _held = true;
+      await release.future;
+    }
+    return reply;
+  }
+
+  @override
+  Future<void> close() => host.close();
+}
 
 void _tall(WidgetTester tester) {
   tester.view.physicalSize = const Size(1080, 5400);
@@ -104,7 +128,7 @@ void main() {
   });
 
 
-  testWidgets('not set up: nothing is asked of the engine and nothing polls; set up starts it on the server, not in the browser', (tester) async {
+  testWidgets('not set up: polling reads only the host cache; setup starts sharing on the server', (tester) async {
     final host = _host();
     final s = _web(host, dir);
     await s.init();
@@ -112,7 +136,9 @@ void main() {
     expect(s.running, isFalse);
     expect(host.sync.calls, isEmpty, reason: 'the engine runs on the server, and only once set up');
     await tester.pump(const Duration(seconds: 6));
-    expect(host.count('sharing.state'), 1, reason: 'one read at start; a server that is not set up is not polled');
+    expect(host.count('sharing.state'), greaterThan(1), reason: 'another tab can set up the shared host');
+    expect(host.ops.every((op) => op == 'sharing.state'), isTrue);
+    expect(host.sync.calls, isEmpty, reason: 'reading the cache does not open or operate the engine');
 
     await s.setUp();
     expect(s.enabled, isTrue);
@@ -124,6 +150,64 @@ void main() {
     expect(host.sync.calls, isNot(contains('set_policy')), reason: "the network rule is the phone's");
     s.dispose();
   });
+
+  testWidgets('an existing tab sees another tab set up sharing without reloading', (tester) async {
+    final host = _host();
+    final first = _web(host, dir);
+    final second = _web(host, dir);
+    await first.init();
+    await second.init();
+    expect(first.enabled, isFalse);
+    expect(second.enabled, isFalse);
+    expect(host.sync.calls, isEmpty);
+
+    await second.setUp();
+    await second.entryPointSet(host: 'rt.example.net', port: 4242);
+    await tester.pump(const Duration(seconds: 2));
+    expect(first.enabled, isTrue);
+    expect(first.running, isTrue);
+    expect(first.myId, second.myId);
+    expect(first.entries.single.host, 'rt.example.net');
+    expect(host.count('sharing.setup'), 1, reason: 'the observing tab never sets sharing up itself');
+    first.dispose();
+    second.dispose();
+  });
+
+  testWidgets('repeated initialization keeps one host poll', (tester) async {
+    final host = _host();
+    final s = _web(host, dir);
+    await s.init();
+    await s.init();
+    final before = host.count('sharing.state');
+    await tester.pump(const Duration(seconds: 2));
+    expect(host.count('sharing.state'), before + 1);
+    s.dispose();
+  });
+
+  for (final fail in [false, true]) {
+    testWidgets('disposing during the first status ${fail ? 'failure' : 'reply'} leaves no poll or notifications', (tester) async {
+      final host = _host()..enabled = true;
+      final transport = _HeldStateTransport(host);
+      final s = _web(transport, dir);
+      var notifications = 0;
+      s.addListener(() => notifications++);
+      final opening = s.init();
+      await tester.pump();
+      expect(host.count('sharing.state'), 1);
+      s.dispose();
+      if (fail) {
+        transport.release.completeError(const CacheSearchException('internal', 'host unavailable'));
+      } else {
+        transport.release.complete();
+      }
+      await opening;
+      await tester.pump(const Duration(seconds: 6));
+      expect(host.count('sharing.state'), 1);
+      expect(host.count('sharing.call'), 0, reason: 'the disposed tab does not fetch share items');
+      expect(notifications, 0);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('the state is read every 2 s while set up, and the poll stops with dispose', (tester) async {
     final host = _host()..enabled = true;
@@ -143,7 +227,57 @@ void main() {
     expect(host.count('sharing.state'), n + 2, reason: 'no poll after dispose');
   });
 
-  testWidgets('a server that cannot answer says so, and starting again works', (tester) async {
+  testWidgets('same-size share edits notify once after their revision settles', (tester) async {
+    final host = _host()..enabled = true;
+    final share = <String, dynamic>{'id': 'notebooks', 'name': 'Notebooks', 'files': 1, 'bytes': 100, 'revision': 'epoch:1'};
+    host.sync.shares.add(share);
+    final s = _web(host, dir);
+    final seen = <Set<String>>[];
+    s.onShareChanged = seen.add;
+    await s.init();
+    await s.refresh();
+    expect(seen, isEmpty, reason: 'the first snapshot and unchanged revision are not arrivals');
+
+    share['revision'] = 'epoch:2';
+    share['pending_files'] = 1;
+    await s.refresh();
+    expect(seen, isEmpty, reason: 'a partly received folder is not ready to read');
+    share['pending_files'] = 0;
+    await s.refresh();
+    expect(seen, [{'notebooks'}], reason: 'contents changed even though file and byte totals did not');
+    await s.refresh();
+    expect(seen, hasLength(1), reason: 'one callback per settled revision');
+
+    share['revision'] = 'new-epoch:2';
+    await s.refresh();
+    expect(seen, [{'notebooks'}, {'notebooks'}], reason: 'a replaced index is also a change');
+    s.dispose();
+  });
+
+  testWidgets('older hosts without a revision still notify on settled count and byte changes', (tester) async {
+    final host = _host()..enabled = true;
+    final share = <String, dynamic>{'id': 'libraries', 'name': 'Library', 'files': 1, 'bytes': 100};
+    host.sync.shares.add(share);
+    final s = _web(host, dir);
+    final seen = <Set<String>>[];
+    s.onShareChanged = seen.add;
+    await s.init();
+    share['bytes'] = 101;
+    share['pending_files'] = 1;
+    await s.refresh();
+    expect(seen, isEmpty);
+    share['pending_files'] = 0;
+    await s.refresh();
+    expect(seen, [{'libraries'}]);
+    share['files'] = 2;
+    await s.refresh();
+    expect(seen, [{'libraries'}, {'libraries'}]);
+    await s.refresh();
+    expect(seen, hasLength(2));
+    s.dispose();
+  });
+
+  testWidgets('an initial host failure is shown and polling recovers without reinitialization', (tester) async {
     final host = _host()..enabled = true;
     host.stateError = const CacheSearchException('internal', 'Cache Server could not be reached: offline');
     final s = _web(host, dir);
@@ -151,9 +285,10 @@ void main() {
     expect(s.running, isFalse);
     expect(s.error, contains('Sharing could not start'));
     host.stateError = null;
-    await s.init();
+    await tester.pump(const Duration(seconds: 2));
     expect(s.running, isTrue);
     expect(s.error, isNull);
+    expect(host.count('sharing.setup'), 0);
     s.dispose();
   });
 

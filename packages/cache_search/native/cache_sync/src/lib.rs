@@ -5626,6 +5626,9 @@ impl SyncEngine {
                 json!({
                     "id": sh.id, "name": sh.name, "path": sh.path,
                     "files": live.len(), "bytes": live.iter().map(|e| e.size).sum::<u64>(),
+                    // A same-size edit or rename changes the index without changing its totals. Keep the epoch too:
+                    // counters can repeat after a share is removed/recreated. A string preserves the full u64 in browsers.
+                    "revision": format!("{}:{}", idx.epoch, idx.counter),
                     "pending_files": pending, "pending_bytes": pending_bytes,
                     "only": inner.only.lock().unwrap().get(&sh.id).cloned(),
                     "never_fetch": inner.never_fetch.lock().unwrap().get(&sh.id).cloned(),

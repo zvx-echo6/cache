@@ -12,6 +12,21 @@ Bluetooth on a Linux host is a separate hardware-dependent capability. A machine
 
 ## Current package evidence
 
+### December 4 follow-up
+
+The combined Linux/recovery baseline is now published as signed commit `146b7c2de7f103f224c3f3dfa8748b103be0a588`, two commits after `60a6dfba8ec559e4ea62759203c8bac9e806d89d`. [PR #56](https://github.com/zvx-echo6/cache/pull/56) records completed local validation for that baseline. Its Linux helper, Android, guide and identity CI checks passed at review; the [full Tests run](https://github.com/zvx-echo6/cache/actions/runs/47362100286) was still running. These results do not validate the following changes.
+
+Source review on `fix/linux-parity-followup-20261204` found and corrected four gaps:
+
+- **Bluetooth ownership.** Generic BlueZ connection events previously armed Cache's four-second inbound setup timeout for unrelated devices. Admission now requires evidence of the Cache/PRNS service or activity on its own GATT characteristics. Cleanup retains known pairing/trust metadata, uses a bounded operation and preserves the existing cache-refresh behavior only for positively unpaired/untrusted service peers. Policy regressions run without a radio; actual device recovery still needs acceptance.
+- **Package installation.** The package carried source, architecture and checksums, but the installer did not enforce them. Current receipts are checked for completeness, architecture, web/native source equality and full file coverage before replacing a release or changing service/data state. Receipt-free older packages remain compatible; partial receipts fail. Receipts detect damage/mismatch and are not signatures. Linux build triggers now include the `cache_chunk` dependency.
+- **Browser sharing refresh.** A tab opened before setup now continues reading the host's cached status and observes setup in another tab. An initial failed read retries. Disposal and repeated initialization cannot leave extra polling timers.
+- **Same-size content changes.** The core exposes the saved index's epoch/counter as an opaque revision string. Helper and app watchers compare that revision as well as totals, so edits and renames with unchanged file counts/byte totals wake readers once the folder settles. Older cores retain the totals fallback; the existing pending-file guard remains.
+
+The expanded isolated installer suite passed **257 assertions**. Against the original installer, the same suite produced **60 failures**, demonstrating invalid packages reaching release/service mutations. Shell syntax, source whitespace and vendor provenance checks are performed during the edit review. Rust, Dart, Flutter, full packages, deployment and hardware acceptance for this follow-up remain Codex gates. Follow [LINUX_LOCAL_VALIDATION.md](LINUX_LOCAL_VALIDATION.md) from the selected full follow-up SHA, preserving later recovery work and the phone hold.
+
+### Earlier package history
+
 The latest complete successful Linux package run found in the reviewed history was [run 46230040731](https://github.com/zvx-echo6/cache/actions/runs/46230040731), source `cc5026f633e13ecec077b575ba99f48dea3a5ae7` (app build 62). Its web, both Valhalla, both package and both Debian package-check jobs passed. Later build 63 and build 65 package attempts were cancelled. These are CI observations, not an inspection of the owner's installed Linux system.
 
 The helper-only build at source `2737b1c2df2ce0258aa4135a8991704843ab339a` also [passed](https://github.com/zvx-echo6/cache/actions/runs/46367019094). A helper-only artifact does not update the web app or native libraries.
