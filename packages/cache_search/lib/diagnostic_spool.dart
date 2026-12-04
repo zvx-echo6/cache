@@ -101,6 +101,23 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
         throw const FormatException('Invalid diagnostic batch');
       }
       final evictedBefore = _evicted;
+      final pending = StringBuffer();
+      var pendingBytes = 0, pendingRecords = 0, pendingLastSequence = 0;
+      Future<void> flushSegment() async {
+        if (pendingRecords == 0) return;
+        final segment = _segments.last;
+        // The batch already has a hard byte cap. Flush each contiguous segment
+        // once, then advance its accounting only after that actual flush.
+        await _segment(
+          segment['number']!,
+        ).writeAsString(pending.toString(), mode: FileMode.append, flush: true);
+        segment['bytes'] = segment['bytes']! + pendingBytes;
+        segment['records'] = segment['records']! + pendingRecords;
+        segment['last'] = pendingLastSequence;
+        pending.clear();
+        pendingBytes = pendingRecords = 0;
+      }
+
       for (final record in batch.records) {
         final size = record.encodedBytes;
         if (size > limits.maxRecordBytes ||
@@ -109,7 +126,9 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
           throw const FormatException('Record does not belong to this spool');
         }
         if (_segments.isEmpty ||
-            _segments.last['bytes']! + size > limits.maxSegmentBytes) {
+            _segments.last['bytes']! + pendingBytes + size >
+                limits.maxSegmentBytes) {
+          await flushSegment();
           // Remove only our own numbered segment; never a foreign file or symlink.
           if (_segments.length >= limits.maxSegments) {
             final old = _segments.removeAt(0);
@@ -129,14 +148,12 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
             'last': record.sequence,
           });
         }
-        final segment = _segments.last;
-        await _segment(
-          segment['number']!,
-        ).writeAsString(record.jsonLine, mode: FileMode.append, flush: true);
-        segment['bytes'] = segment['bytes']! + size;
-        segment['records'] = segment['records']! + 1;
-        segment['last'] = record.sequence;
+        pending.write(record.jsonLine);
+        pendingBytes += size;
+        pendingRecords++;
+        pendingLastSequence = record.sequence;
       }
+      await flushSegment();
       final manifest = DiagnosticManifest.fromJson({
         ...batch.manifest.toJson(),
         'persistence': DiagnosticPersistence.flushed.name,
