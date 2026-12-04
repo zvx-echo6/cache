@@ -437,3 +437,49 @@ async fn same_reticulum_contact_without_a_file_preserves_metadata_epoch() {
     client.shutdown().await;
     assert!(!accepted && same,"same-link metadata contact cannot manufacture a file handoff");
 }
+
+
+async fn completed_or_dropped_file_claim(drop_pending:bool) {
+    use n0_future::StreamExt;
+    let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();let ka=SecretKey::generate();let kb=SecretKey::generate();
+    let client=transport(a.path(),&ka).await;let server=transport(b.path(),&kb).await;
+    let destination=Store::open(&a.path().join("store"),Default::default()).unwrap();let source=Store::open(&b.path().join("store"),Default::default()).unwrap();
+    let data=vec![0x43;1024*1024];let hash=source.add_bytes(&data).unwrap().hash;let peer=kb.public().to_string();let other=ka.public().to_string();
+    client.allow(&peer);server.allow(&other);
+    server.start_rns(kb.clone(),&source,Arc::new(Answer),vec![Iface::TcpListen("127.0.0.1:0".into())],false).await.unwrap();
+    let relay=relay(server.node().unwrap().tcp_listen_addresses()[0]).await;
+    client.start_rns(ka.clone(),&destination,Arc::new(Answer),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
+    for (node,who,key) in [(&client,&peer,&kb),(&server,&other,&ka)] {
+        let dest=cache_rns::destination_for(key).unwrap();assert!(node.learn_rns(who,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(key,&dest))));
+    }
+    client.set_probe_every(Duration::from_secs(3600));let node=client.node().unwrap();
+    tokio::time::timeout(Duration::from_secs(10),async {while !node.reachable(&kb.public()) {server.node().unwrap().announce().await.unwrap();tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
+    assert_eq!(client.ask(&peer,Ask::Entries,&AtomicU32::new(0)).await.unwrap().0,b"answer");
+    if drop_pending {relay.silent.store(true,Ordering::SeqCst);}
+    let mut fetch=RnsFetch::start(node.clone(),destination.clone(),hash,vec![kb.public()],client.rns_files.clone());
+    if drop_pending {
+        tokio::time::timeout(Duration::from_secs(2),async {while !client.rns_files.lock().unwrap().contains_key(&peer) {tokio::task::yield_now().await;}}).await.unwrap();
+        assert!(!fetch.task.is_finished(),"the actual provider future remains pending on the silent relay");
+        assert_eq!(client.rns_files.lock().unwrap()[&peer].active.strong_count(),1,"map and reply callback own no extra strong claim");
+        let task=fetch.task.abort_handle();drop(fetch);
+        tokio::time::timeout(Duration::from_secs(2),async {while !task.is_finished() {tokio::task::yield_now().await;}}).await.unwrap();
+        relay.silent.store(false,Ordering::SeqCst);
+    } else {
+        tokio::time::timeout(Duration::from_secs(10),async {while let Some(event)=fetch.next().await {assert!(!matches!(event,FetchEvent::Failed(_)|FetchEvent::Waiting(_)|FetchEvent::OverCap(_)),"real file completed: {event:?}");}}).await.unwrap();
+        drop(fetch);
+        let output=a.path().join("verified-payload");destination.export(&hash,&output,cache_store::ExportMode::Copy).unwrap();
+        let received=std::fs::read(&output).unwrap();assert_eq!(received,data);assert_eq!(blake3::hash(&received).as_bytes(),hash.as_bytes());
+    }
+    assert!(client.rns_files.lock().unwrap().get(&peer).is_some_and(|claim|claim.owner.is_some()&&claim.active.strong_count()==0),"historical attachment remains observable but no active provider owns it");
+    node.relink_own(&kb.public());assert!(node.measure(&kb.public(),Duration::from_secs(5)).await.is_ok());
+    let epoch=client.last_via.lock().unwrap().0.clone();let probe=client.probe_route(&peer).await;
+    assert!(probe.succeeded(),"authenticated replacement contact is still useful");
+    assert!(!client.accept_probe(&peer,&probe),"completed or dropped claim cannot manufacture an active-file handoff");
+    assert!(Arc::ptr_eq(&epoch,&client.last_via.lock().unwrap().0),"historical claim must not rotate metadata/retry affinity");
+    client.shutdown().await;server.shutdown().await;
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn completed_file_claim_does_not_promote_historical_attachment(){completed_or_dropped_file_claim(false).await;}
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn dropped_file_claim_does_not_promote_historical_attachment(){completed_or_dropped_file_claim(true).await;}
