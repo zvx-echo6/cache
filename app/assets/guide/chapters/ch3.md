@@ -350,7 +350,7 @@ Cache names the other device, for example "Linked with Android device". To renam
 
 Under "Linked devices", each device says how it is connected now:
 - "Same Wi-Fi": on the same network or phone hotspot as this device;
-- "Through rt.example.net": through an entry point you added (see Sharing and sync: ways to connect);
+- "Relay through rt.example.net": through an entry point you added (see Sharing and sync: ways to connect);
 - "Connected, slow link: small items only": on a slow connection. Notes, places and other small items go now; bigger files wait (see
   Files that wait for a faster connection).
 
