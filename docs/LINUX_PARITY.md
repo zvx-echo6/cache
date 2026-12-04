@@ -12,7 +12,15 @@ Bluetooth on a Linux host is a separate hardware-dependent capability. A machine
 
 ## Current package evidence
 
-### December 4 follow-up
+### Installed December 4 candidate and helper recovery follow-up
+
+Signed candidate `652e6c26f001fb708959e1c31f1f03082c2dcf7a` passed [full CI](https://github.com/zvx-echo6/cache/actions/runs/47387180456) and all seven jobs in the [complete Linux package workflow](https://github.com/zvx-echo6/cache/actions/runs/47399731084). Codex reports both downloaded packages verified and x86_64 version `0.1.0+652e6c2` installed with the service active/enabled. Installation, state preservation, rollback/return, real-model warming, prefix restoration/cancellation, recording, notebook folder sync, Reticulum API persistence and headless weather refresh passed. Remaining UI, deletion and attachment checks were not run in that handoff.
+
+That runtime work exposed a helper supervision defect: after the Dart child died without browser traffic, the Rust server only noticed the failure on the next core request. The follow-up on `fix/linux-helper-headless-restart-20261204` adds independent process-exit observation and shutdown fencing, with subprocess regressions and a no-API runtime crash check. These new source changes need their own validation and package evidence; the installed candidate's results remain attached to `652e6c2`.
+
+Final recovery acceptance remains blocked by the separate stale-measurement defect tracked in [PR #56](https://github.com/zvx-echo6/cache/pull/56). Its reported local signed repair `c6e90383083cff3dd1c1cb99152631cfca4ad6db` is still under full validation and is not incorporated or selected here. Preserve both repair histories and select one combined signed source before final validation and packaging. Physical Bluetooth needs hardware, phone holds remain intact, and no accepted release is claimed.
+
+### Earlier December 4 follow-up review
 
 The combined Linux/recovery baseline is now published as signed commit `146b7c2de7f103f224c3f3dfa8748b103be0a588`, two commits after `60a6dfba8ec559e4ea62759203c8bac9e806d89d`. [PR #56](https://github.com/zvx-echo6/cache/pull/56) records completed local validation for that baseline. Its Linux helper, Android, guide and identity CI checks passed at review; the [full Tests run](https://github.com/zvx-echo6/cache/actions/runs/47362100286) was still running. These results do not validate the following changes.
 
@@ -129,4 +137,4 @@ GPU acceleration, RNode support and operating Cache as a general Reticulum forwa
 
 In the editing environment, the existing installer suite passed 140 assertions with no failures. Modified workflow YAML parsed, embedded shell syntax checks passed, and the actual package-manifest command detected a changed payload in a temporary fixture. Source whitespace checks passed. New Dart/Flutter and Rust regressions must run in CI or on the configured builders; those toolchains are not installed in the editing environment.
 
-No fresh full Linux package, host upgrade, physical Bluetooth result or accepted Linux release is claimed by this document.
+The installed-candidate evidence reported by Codex is recorded above with its actual source. The new helper recovery follow-up still needs its own validation; physical Bluetooth and release acceptance remain outstanding.

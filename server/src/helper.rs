@@ -3,17 +3,18 @@
 //!
 //! `Helper` starts it, waits for `{"ready":true}`, sends `open` with `{"sources": <sources.json, or null>}` (the helper builds the rest of the config on the app folders), and then serializes requests through
 //! one lock. If the child dies or its pipe breaks, the request in flight fails with `Err(message)` (the route answers 503
-//! `core_unavailable`) and the child is started again in the background with a backoff, with `open` sent again.
+//! `core_unavailable`) and the child is started again in the background with a backoff, with `open` sent again. An idle child's
+//! exit is watched without sending core requests, so headless work resumes even when no browser or API client is active.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::timeout;
 
 pub struct HelperConfig {
@@ -147,7 +148,7 @@ pub struct Helper {
     engine_log: Arc<std::sync::OnceLock<EngineLog>>,
     state: Mutex<State>,
     next_id: AtomicU64,
-    stopping: AtomicBool,
+    stopping: watch::Sender<bool>,
     /// The port of the core's tile server, once asked for (see `tiles`).
     tile_port: std::sync::Mutex<Option<u16>>,
 }
@@ -159,12 +160,13 @@ fn unavailable(why: impl std::fmt::Display) -> String {
 impl Helper {
     /// Start the helper. If that fails the error is logged and the restart loop keeps trying; requests get 503 meanwhile.
     pub async fn start(cfg: HelperConfig) -> Arc<Helper> {
+        let (stopping, _) = watch::channel(false);
         let h = Arc::new(Helper {
             cfg,
             engine_log: Arc::new(std::sync::OnceLock::new()),
             state: Mutex::new(State { run: None, failures: 0, restarting: false, reason: String::new() }),
             next_id: AtomicU64::new(1),
-            stopping: AtomicBool::new(false),
+            stopping,
             tile_port: std::sync::Mutex::new(None),
         });
         let mut st = h.state.lock().await;
@@ -178,6 +180,7 @@ impl Helper {
             }
         }
         drop(st);
+        tokio::spawn(Self::watch_exit(Arc::downgrade(&h), h.stopping.subscribe()));
         h
     }
 
@@ -191,12 +194,18 @@ impl Helper {
     /// may have restarted, which starts a new tile server on another port). The core's `layers server` call starts the server once
     /// and returns its port; it is made here without an `online` option, so the connection setting is not touched.
     pub async fn tile_port(self: &Arc<Self>, fresh: bool) -> Result<u16, String> {
+        if *self.stopping.borrow() {
+            return Err(unavailable("the server is stopping"));
+        }
         if !fresh {
             if let Some(p) = *self.tile_port.lock().unwrap() {
                 return Ok(p);
             }
         }
-        let reply = self.call("layers", json!({"op": "server", "arg": null})).await?;
+        // Publish a newly discovered port under the same lock as its child. A retirement cannot clear the cache and then
+        // have an old reply repopulate it. The cached fast path above still avoids waiting behind an unrelated long RPC.
+        let mut st = self.state.lock().await;
+        let reply = self.call_locked(&mut st, "layers", json!({"op": "server", "arg": null})).await?;
         if reply["ok"] != json!(true) {
             return Err(unavailable(reply["error"]["message"].as_str().unwrap_or("the layer engine did not start")));
         }
@@ -208,48 +217,124 @@ impl Helper {
     /// Run one op. `Ok` is the helper's whole reply object (`{"id","ok",...}`); `Err` says why the core is unavailable.
     pub async fn call(self: &Arc<Self>, op: &str, args: Value) -> Result<Value, String> {
         let mut st = self.state.lock().await;
+        self.call_locked(&mut st, op, args).await
+    }
+
+    async fn call_locked(self: &Arc<Self>, st: &mut State, op: &str, args: Value) -> Result<Value, String> {
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow() {
+            return Err(unavailable("the server is stopping"));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let Some(run) = st.run.as_mut() else { return Err(unavailable("the helper is restarting")) };
-        match run.exchange(id, op, args).await {
+        let result = tokio::select! {
+            biased;
+            // Leave the child in State: shutdown will close its input and allow its normal stop/drain budget.
+            _ = stopping.changed() => return Err(unavailable("the server is stopping")),
+            result = run.exchange(id, op, args) => result,
+        };
+        match result {
             Ok(v) => {
                 st.failures = 0;
                 Ok(v)
             }
             Err(e) => {
                 eprintln!("cache: helper failed during {op}: {e}");
-                if let Some(mut dead) = st.run.take() {
-                    let _ = dead.child.start_kill();
-                }
-                st.failures += 1;
-                st.reason = e.clone();
-                self.schedule_restart(&mut st);
+                self.retire(st, e.clone());
                 Err(unavailable(e))
             }
         }
     }
 
+    /// Retire only the child currently held by the caller's state lock. Both request errors and idle exits take this path.
+    fn retire(self: &Arc<Self>, st: &mut State, reason: String) {
+        if let Some(mut dead) = st.run.take() {
+            let _ = dead.child.start_kill();
+        }
+        *self.tile_port.lock().unwrap() = None;
+        st.failures = st.failures.saturating_add(1);
+        st.reason = reason;
+        self.schedule_restart(st);
+    }
+
+    async fn watch_exit(weak: Weak<Self>, mut stopping: watch::Receiver<bool>) {
+        loop {
+            if *stopping.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            let Some(h) = weak.upgrade() else { return };
+            if *stopping.borrow() {
+                return;
+            }
+            // An exchange detects its own EOF/error. Never queue this watcher behind an active request, and never consume
+            // stdout or make a health RPC: checking the current process must not start work or keep a model alive.
+            let Ok(mut st) = h.state.try_lock() else { continue };
+            let Some(run) = st.run.as_mut() else { continue };
+            let reason = match run.child.try_wait() {
+                Ok(None) => continue,
+                Ok(Some(status)) => format!("the helper exited ({status})"),
+                Err(e) => format!("checking the helper process: {e}"),
+            };
+            eprintln!("cache: {reason}");
+            h.retire(&mut st, reason);
+        }
+    }
+
     fn schedule_restart(self: &Arc<Self>, st: &mut State) {
-        if st.restarting || self.stopping.load(Ordering::Relaxed) {
+        if st.restarting || *self.stopping.borrow() {
             return;
         }
         st.restarting = true;
-        tokio::spawn(self.clone().restart_loop());
+        tokio::spawn(Self::restart_loop(Arc::downgrade(self), self.stopping.subscribe()));
     }
 
-    async fn restart_loop(self: Arc<Self>) {
+    async fn restart_loop(weak: Weak<Self>, mut stopping: watch::Receiver<bool>) {
         loop {
-            let (failures, reason) = {
-                let st = self.state.lock().await;
-                (st.failures.max(1), st.reason.clone())
+            let Some(h) = weak.upgrade() else { return };
+            let (wait, reason) = {
+                let mut st = h.state.lock().await;
+                if *stopping.borrow() || st.run.is_some() {
+                    st.restarting = false;
+                    return;
+                }
+                let failures = st.failures.max(1);
+                let wait = h.cfg.backoff.get(failures - 1).or(h.cfg.backoff.last()).copied().unwrap_or(Duration::from_secs(1));
+                (wait, st.reason.clone())
             };
-            let wait = self.cfg.backoff.get(failures - 1).or(self.cfg.backoff.last()).copied().unwrap_or(Duration::from_secs(1));
+            // Neither background task owns Helper across an idle/backoff timer. A missing executable cannot keep a
+            // dropped Helper alive forever; an in-flight launch retains its existing bounded ready/open timeouts.
+            drop(h);
             eprintln!("cache: restarting the helper in {}s (reason: {reason})", wait.as_secs_f32());
-            tokio::time::sleep(wait).await;
-            if self.stopping.load(Ordering::Relaxed) {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let Some(h) = weak.upgrade() else { return };
+            let mut st = h.state.lock().await;
+            if *stopping.borrow() || st.run.is_some() {
+                st.restarting = false;
                 return;
             }
-            let mut st = self.state.lock().await;
-            match self.launch().await {
+            let result = tokio::select! {
+                biased;
+                _ = stopping.changed() => {
+                    st.restarting = false;
+                    return;
+                }
+                result = h.launch() => result,
+            };
+            // Shutdown can arrive as launch finishes. Dropping an unpublished Running kills that child.
+            if *stopping.borrow() {
+                st.restarting = false;
+                return;
+            }
+            match result {
                 Ok(run) => {
                     st.run = Some(run);
                     st.restarting = false;
@@ -257,7 +342,7 @@ impl Helper {
                     return;
                 }
                 Err(e) => {
-                    st.failures += 1;
+                    st.failures = st.failures.saturating_add(1);
                     eprintln!("cache: restarting the helper failed: {e}");
                     st.reason = e;
                 }
@@ -365,8 +450,10 @@ impl Helper {
 
     /// Close the helper's input and wait for it to exit, then kill it.
     pub async fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
+        self.stopping.send_replace(true);
         let Ok(mut st) = timeout(self.cfg.stop_wait, self.state.lock()).await else { return };
+        st.restarting = false;
+        *self.tile_port.lock().unwrap() = None;
         if let Some(run) = st.run.take() {
             let Running { mut child, stdin, .. } = run;
             drop(stdin);
