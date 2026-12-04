@@ -11,16 +11,35 @@
 //!   emitlog -> prints args.line on stderr behind the engine-log prefix, as the real helper does for the sync engine's lines
 //!   open    -> fails with ok:false when FAKE_OPEN_FAILS is set
 //! Every op it receives is appended to the file FAKE_LOG, one `op args` line each. FAKE_NO_READY makes it exit at once.
+//! When CACHE_DATA/fake-helper-control exists, supervision tests get isolated logs and per-process lifecycle markers there.
+//! A file named exit-PID kills that helper without a protocol request; hold-open blocks its open reply until removed.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+fn mark(control: &Path, event: &str) {
+    std::fs::write(control.join(format!("{event}-{}", std::process::id())), b"").unwrap();
+}
 
 fn main() {
-    if std::env::var_os("FAKE_NO_READY").is_some() {
+    let control = std::env::var_os("CACHE_DATA").map(|p| PathBuf::from(p).join("fake-helper-control")).filter(|p| p.is_dir());
+    if let Some(dir) = &control {
+        mark(dir, "started");
+        let dir = dir.clone();
+        std::thread::spawn(move || loop {
+            if dir.join(format!("exit-{}", std::process::id())).exists() {
+                mark(&dir, "exiting");
+                std::process::exit(17);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+    }
+    if control.is_none() && std::env::var_os("FAKE_NO_READY").is_some() {
         std::process::exit(3);
     }
-    let log_path = std::env::var("FAKE_LOG").ok();
-    let marker = std::env::var("FAKE_MARKER").ok();
+    let log_path = control.as_ref().map(|p| p.join("ops.log")).or_else(|| std::env::var_os("FAKE_LOG").map(PathBuf::from));
+    let marker = control.as_ref().map(|p| p.join("crash-marker")).or_else(|| std::env::var_os("FAKE_MARKER").map(PathBuf::from));
     let mut out = std::io::stdout();
     writeln!(out, "{}", json!({"ready": true})).unwrap();
     out.flush().unwrap();
@@ -32,6 +51,14 @@ fn main() {
         if let Some(p) = &log_path {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
             writeln!(f, "{op} {args}").unwrap();
+        }
+        if op == "open" {
+            if let Some(dir) = &control {
+                mark(dir, "opening");
+                while dir.join("hold-open").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
         }
         let reply = match op.as_str() {
             "version" => json!({"id": id, "ok": true, "result": "fake-1"}),
@@ -48,7 +75,7 @@ fn main() {
                 "shim": std::env::var("CACHE_VALHALLA_SHIM").ok(), "data": std::env::var("CACHE_DATA").ok()}}),
             "netguard" => json!({"id": id, "ok": true, "result": std::env::var("CACHE_NET_GUARD").ok()}),
             "echo" => json!({"id": id, "ok": true, "result": args}),
-            "open" if std::env::var_os("FAKE_OPEN_FAILS").is_some() => {
+            "open" if control.is_none() && std::env::var_os("FAKE_OPEN_FAILS").is_some() => {
                 json!({"id": id, "ok": false, "error": {"code": "bad_config", "message": "no"}})
             }
             "zimGet" => {
@@ -78,7 +105,7 @@ fn main() {
             "boom" => json!({"id": id, "ok": false, "error": {"code": "not_found", "message": "nothing here"}}),
             "crash" => {
                 let m = marker.as_ref().unwrap();
-                if std::path::Path::new(m).exists() {
+                if m.exists() {
                     json!({"id": id, "ok": true, "result": "back"})
                 } else {
                     std::fs::write(m, b"x").unwrap();
@@ -89,5 +116,13 @@ fn main() {
         };
         writeln!(out, "{reply}").unwrap();
         out.flush().unwrap();
+        if op == "open" {
+            if let Some(dir) = &control {
+                mark(dir, "opened");
+            }
+        }
+    }
+    if let Some(dir) = &control {
+        mark(dir, "stopped");
     }
 }
