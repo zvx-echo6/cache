@@ -55,6 +55,7 @@ From `packages/cache_search/native`, with the workflow's native dependencies pre
 
 ```sh
 cargo test --workspace --locked --no-fail-fast
+cargo test --locked -p cache_server --test proxy
 cargo clippy --locked -p cache_server --all-targets -- -D warnings
 cargo test --locked -p cache_rns --features linux-bluetooth,diagnostics
 cargo test --locked -p cache_sync --features linux-bluetooth,diagnostics --test linux_bluetooth --test share_revision
@@ -64,6 +65,8 @@ cargo clippy --locked -p cache_rns -p cache_sync --all-targets --features cache_
 ```
 
 The follow-up adds `cache_sync/tests/share_revision.rs`, `cache_rns/tests/linux_bluetooth_peer_lifecycle.rs`, helper settled-revision coverage and browser setup/retry/disposal coverage in `sharing_web_test.dart`. The normal workspace does not enable Linux Bluetooth; require the explicit feature suites above so its ownership tests actually run. The pure production peer-lifecycle module is compiled by the consumer test because dependency unit tests do not run automatically.
+
+The helper supervision follow-up adds subprocess regressions in `server/tests/proxy.rs`. Prove idle-child recovery by observing child lifecycle files and the replacement's `open`, before sending another API request. Polling `/api/core` or `/api/status` while waiting would mask the original defect. Include healthy idle operation, repeated child exits, and shutdown during restart/backoff or startup. The existing full workspace and both native package jobs already include these tests.
 
 The workspace includes `cache_server`; for a focused repair cycle use its LLM, Bookshelves and own-book tests rather than rerunning everything repeatedly. Run the explicit portable Reticulum/Bluetooth and internal-acceptance feature checks required by [PR #56's guide](RETICULUM_LOCAL_VALIDATION.md) as well. The dedicated Linux feature must not silently replace those bridge checks.
 
@@ -113,6 +116,7 @@ Use the existing install/upgrade procedure in [server/README.md](../server/READM
 | Model warm and prefix | Use a real model and eligible stable system prompt/tools. Compare warm check, warm read, repeated warm and generation reuse. Unload/reload and show prefix restoration from the host-owned folder. Browser-supplied filesystem options cannot change that folder. |
 | Model cancellation | Cancel a queued warm while another tab generates, then cancel active long warm/prefill before its first result. The canceled request releases the queue; the other tab and next request continue. Disconnect the browser during prefill and verify the same ownership. |
 | Headless work | Start a library index, a model/region download and an enabled live-data refresh as applicable; close the tabs and reopen later. Show host progress/persistence, not a browser-only timer. An equal-size incoming edit or rename must trigger the settled-change callback even when file/byte totals stay unchanged. |
+| Helper crash recovery | With browsers closed and no core/status API traffic, terminate only the owned Dart helper while leaving the Rust server running. Observe automatic child replacement and core reopening through process/journal evidence before querying the API. Verify enabled background work resumes with preserved settings. Record exit, restart and ready times; retain the configured retry backoff. Repeat the crash, then stop the service during restart and show that no replacement survives the stop. A healthy idle helper must not be restarted. |
 | Reticulum settings | Add an entry point, edit it without re-entering an unchanged private credential, toggle it, reopen a second tab and restart the helper. Show persisted state and real connector status. An existing tab opened before setup must observe setup in another tab, and an initial failed status read must recover without reloading. Stored passphrases are not returned by the browser API. |
 | Phone sharing | Pair using the existing code/Nearby flow. Send a new eligible file each way between Linux and a current validated phone build. Verify destination size/hash, then test automatic recovery after an active IP path is interrupted with another eligible path available. |
 | Host Bluetooth | Enable Bluetooth, close all tabs and verify the host session remains. Two tabs show the same wanted/status state; helper restart restores wanted state. Test adapter absent, denied D-Bus, powered off, daemon loss and recovery. Connect an unrelated keyboard/headset while Cache is enabled; it must stay connected and paired beyond the setup timeout. IP sharing continues. A ready adapter and peer count are not authentication proof. |
