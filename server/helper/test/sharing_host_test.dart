@@ -861,6 +861,32 @@ void main() {
     expect(seen, hasLength(n), reason: 'one change is reported once');
   });
 
+  test('same-size share edits notify once at settlement and a new epoch is a change', () async {
+    final h = host(poll: const Duration(hours: 1));
+    await h.setUp();
+    await h.setKind('notebooks', true);
+    final sh = disk.shares.firstWhere((s) => s['id'] == 'notebooks');
+    sh.addAll({'files': 1, 'bytes': 24, 'revision': 'first:1', 'pending_files': 0});
+    await h.call('sync_now', {});
+    final seen = <Set<String>>[];
+    h.onShareChanged = seen.add;
+    final before = (h.snapshot()['changed'] as Map)['notebooks'] as int? ?? 0;
+
+    sh.addAll({'revision': 'first:2', 'pending_files': 1});
+    await h.call('sync_now', {});
+    expect(seen, isEmpty, reason: 'an equal-size edit is not imported while files are pending');
+    sh['pending_files'] = 0;
+    await h.call('sync_now', {});
+    expect(seen, [{'notebooks'}]);
+    expect((h.snapshot()['changed'] as Map)['notebooks'], before + 1);
+    await h.call('sync_now', {});
+    expect(seen, hasLength(1), reason: 'the same settled revision is reported once');
+
+    sh['revision'] = 'replacement:2';
+    await h.call('sync_now', {});
+    expect(seen, [{'notebooks'}, {'notebooks'}], reason: 'a reset index cannot reuse a previous counter');
+  });
+
   test('a start that fails says why, leaves nothing half open, and set up again retries', () async {
     var fail = true;
     final h = host(
