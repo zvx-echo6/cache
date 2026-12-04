@@ -937,6 +937,7 @@ class _CacheAppState extends State<CacheApp> {
       setOn: weather.setRowOn,
     ),
     navigation: NavigationDeps(
+      supportsLiveNavigation: nav.supportsLiveNavigation,
       route: (id) async => (sources.core ?? (throw StateError('The search core is not available'))).mapRouteById(id),
       guiding: () => nav.guiding,
       preview: nav.previewSnapshot,
@@ -1034,6 +1035,7 @@ class _CacheAppState extends State<CacheApp> {
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
     diagnostics: _diagnostics,
+    supportsLiveNavigation: plat.isAndroid || plat.isIOS,
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
         : CoreMapBackend(() => sources.core!, embedder: searchModel.embedder.call, isAvailable: () => sources.coreReady && sources.openedExtra.containsKey('routing')),
@@ -1515,7 +1517,9 @@ class _CacheAppState extends State<CacheApp> {
     // A load in flight holds the release like an answer does: it never unloads a model the person just asked for, and when the
     // load ends with Cache still in the back, a new grace period starts.
     busy: () => chat.busy || app.loading != null,
-    loaded: () => app.active != null,
+    // A browser tab does not own the server's shared model. Its lifecycle must
+    // never unload an answer another tab is using.
+    loaded: () => app.modelIsLocal && app.active != null,
     release: () => app.release().then((_) async => logInfo('Model let go; ${await memorySnapshot()}')),
     changes: Listenable.merge([chat, app]),
   );
@@ -1524,7 +1528,7 @@ class _CacheAppState extends State<CacheApp> {
   late final AskIdleRelease _askIdleRelease = AskIdleRelease(
     diagnostics: _diagnostics,
     busy: () => chat.busy || app.loading != null || promptReadAhead.reading,
-    loaded: () => app.active != null,
+    loaded: () => app.modelIsLocal && app.active != null,
     release: () => app.release().then((_) async => logInfo('Model let go; ${await memorySnapshot()}')),
   );
   int? _backendGeneration;

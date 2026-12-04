@@ -237,5 +237,31 @@
       }
     ],
     "validation": "Actual registerNativeSubscription/NativeHello/Welcome/DATA production admission plus exact GattSource/spawn_gatt_merge reproduces queued and not-yet-produced member-close races. Before repair B DATA is WriteNotPermitted; after repair B DATA and late-close continuity pass. Healthy opposite-role and same-address/different-full-peer controls retained. Portable runtime/policy/control/DATA and strict ON/OFF evidence in cache-status/verification/apple-replacement-policy-race-20261203. Actual Objective-C/Apple platform compilation remains required in normal Family build. Physical Build72 incident association/cause remains unproved."
+  },
+  "linux_bluetooth_host_parity": {
+    "base_cache": "785a7c47196b1813d376b62a3f18d4a509a4faa2",
+    "scope": "Additive Linux BluerStatus control-plane health handle: successful radio/advertising/discovery, failure/recovery, power or daemon loss and retirement. No changes to framing, link negotiation, routing or the shared BluetoothAuto runtime.",
+    "validation": "Source review and regression tests added; Rust compilation, Linux service smoke and physical peer acceptance are still required on the exact merged source.",
+    "changed_files": [
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/linux.rs",
+        "base_cache_sha256": "58dea744154edf906d2c295372555a70379bd5c5b51cd5663659a49d34db12dd",
+        "current_sha256": "9ffd22fd80fdcd0b709f3ba4ad144e2c427571787f9839600e00404521b70244",
+        "bytes": 98072
+      },
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/mod.rs",
+        "base_cache_sha256": "4e277ea8d7ef5518aec97f1517faecc5bb158867e439727a0e7bb35f68b4fac8",
+        "current_sha256": "0d21953479337f30d9f55fe92347c3b927206fda45b48f757860027829885f3d",
+        "bytes": 896
+      },
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/linux_health.rs",
+        "base_cache_sha256": null,
+        "current_sha256": "b19e2d86071e3e38e1fb576adb7099e958d224577af5875b0f76e60dc7ed75d4",
+        "bytes": 3586
+      }
+    ],
+    "test_target": "cache_rns/tests/linux_bluetooth_health.rs includes the exact production linux_health.rs, so its radio-free regressions run in the locked consumer graph."
   }
 }

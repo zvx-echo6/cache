@@ -285,7 +285,10 @@ pub trait Transport: Send + Sync + 'static {
     fn set_ip_allowed(&self, _on: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
-    /// Creates the mobile BLE session after permission. Android starts its GATT adapter separately; iOS owns it in Rust.
+    /// Whether this transport includes an actual or portable BLE backend. Availability is reported separately.
+    fn bluetooth_supported(&self) -> bool { false }
+    fn bluetooth_backend(&self) -> Option<&'static str> { None }
+    /// Creates a BLE session. Android starts its GATT adapter separately; iOS/Linux own their backends in Rust.
     fn bluetooth_start(&self) -> Result<u64> {
         Err(anyhow!("Bluetooth peering is not available on this device"))
     }

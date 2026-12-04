@@ -14,7 +14,7 @@ import '../net/signed_out.dart' show reportSignedOut;
 abstract class ShelfServer {
   /// The server's id in the log, a text that changes when the logs or the libraries' books do ([stamp]), and the resolved view
   /// (server/builder/LIBRARY-LOG.md "The Bookshelves view", format 1).
-  Future<({String device, String stamp, Map<String, dynamic> view})> view();
+  Future<({String device, String stamp, Map<String, dynamic> view, bool canDeleteOwnBooks})> view();
 
   /// Only the stamp: cheap, so a page can ask whether anything changed.
   Future<String> stamp();
@@ -25,6 +25,10 @@ abstract class ShelfServer {
   /// Sends the events a book page writes (a log line's object each). The server shelves a book it built by its own filing, renames
   /// through the book's rename and appends the rest as they came.
   Future<void> events(List<Map<String, dynamic>> events);
+
+  /// Deletes this resolved book's copies from the host's own libraries. Only the
+  /// book identity crosses the API; the host chooses and validates its files.
+  Future<int> deleteOwnBook(String book);
 
   /// The PDF of book [doc] in library [library] (`GET /api/build/libraries/{id}/books/{doc}/pdf`), whole: the browser's reader opens it
   /// from these bytes. A [DeviceException] with status 404 when the server has no such PDF.
@@ -72,9 +76,9 @@ class HttpShelfServer implements ShelfServer {
   static Map<String, dynamic> _map(Object? o) => (o as Map).cast<String, dynamic>();
 
   @override
-  Future<({String device, String stamp, Map<String, dynamic> view})> view() async {
+  Future<({String device, String stamp, Map<String, dynamic> view, bool canDeleteOwnBooks})> view() async {
     final j = _map(await _call('GET', '/api/build/bookshelves'));
-    return (device: '${j['device']}', stamp: '${j['stamp']}', view: _map(j['view']));
+    return (device: '${j['device']}', stamp: '${j['stamp']}', view: _map(j['view']), canDeleteOwnBooks: j['delete_own_books'] == true);
   }
 
   @override
@@ -110,5 +114,11 @@ class HttpShelfServer implements ShelfServer {
   @override
   Future<void> events(List<Map<String, dynamic>> events) async {
     await _call('POST', '/api/build/bookshelves/events', body: {'events': events});
+  }
+
+  @override
+  Future<int> deleteOwnBook(String book) async {
+    final result = _map(await _call('POST', '/api/build/bookshelves/delete', body: {'book': book}));
+    return (result['copies'] as num).toInt();
   }
 }

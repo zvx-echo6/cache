@@ -38,6 +38,11 @@ use prns_core::interfaces::bluetooth_auto::{
     RadioMode, ScanningMode,
 };
 
+#[path = "linux_health.rs"]
+mod health;
+pub use health::BluerStatus;
+use health::ControlPlane;
+
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
 
 const GATT_FRAGMENT_PAYLOAD: usize = 180;
@@ -346,6 +351,7 @@ struct DiscoveryHealth {
     warned: bool,
 }
 
+
 struct AcceptRouter<S> {
     waiting: HashMap<Address, oneshot::Sender<S>>,
 }
@@ -433,6 +439,7 @@ enum Observed {
     },
     InboundSetupExpired(Address),
     AdapterEventsEnded,
+    AdapterChanged,
     GattRetry,
     Connected(Address, Result<BluerLink, BluerError>),
     Resweep,
@@ -596,6 +603,7 @@ impl ActiveLinkGenerations {
 }
 
 pub struct BluerBackend {
+    health: BluerStatus,
     adapter: Adapter,
     address: Address,
     address_type: AddressType,
@@ -637,6 +645,7 @@ pub struct BluerBackend {
 
 impl Drop for BluerBackend {
     fn drop(&mut self) {
+        self.health.reset(None);
         if let Some(acceptor) = self.l2cap_acceptor.take() {
             acceptor.abort();
         }
@@ -645,6 +654,8 @@ impl Drop for BluerBackend {
 
 impl BluerBackend {
     pub const MAX_PEERS: usize = 8;
+
+    pub fn status(&self) -> BluerStatus { self.health.clone() }
 
     pub async fn open(psm: Psm, identity: BleIdentity) -> Result<Self, BluerError> {
         let session = Session::new().await?;
@@ -667,6 +678,7 @@ impl BluerBackend {
             None
         };
         let mut backend = Self {
+            health: BluerStatus::default(),
             adapter,
             address,
             address_type,
@@ -854,6 +866,16 @@ impl BluerBackend {
     }
 
     async fn reconcile_advertisement(&mut self) -> Result<(), BluerError> {
+        let result = self.try_reconcile_advertisement().await;
+        if result.is_err() {
+            self.health.note(ControlPlane::Advertising, Err("BlueZ advertising or GATT service unavailable; check Bluetooth service access"));
+        } else if self.advertisement.is_registered() {
+            self.health.note(ControlPlane::Advertising, Ok(()));
+        }
+        result
+    }
+
+    async fn try_reconcile_advertisement(&mut self) -> Result<(), BluerError> {
         if !self.radio_power.is_on() || !self.advertisement.wants_airtime() {
             return Ok(());
         }
@@ -959,6 +981,7 @@ impl BluerBackend {
     }
 
     fn stop_radio_resources(&mut self) {
+        self.health.reset(None);
         self.scan_enabled = false;
         self.discovery = None;
         self.discovery_health = DiscoveryHealth::default();
@@ -1013,6 +1036,7 @@ impl BluerBackend {
     }
 
     fn recover_gatt_server(&mut self) {
+        self.health.note(ControlPlane::Advertising, Err("BlueZ GATT service stopped; reconnecting"));
         let resume_advertising = self.advertisement.wants_airtime();
         self.advertisement.stop();
         self.stop_gatt_server();
@@ -1062,8 +1086,10 @@ impl BluerBackend {
                     crate::diagnostic_log::debug!("bluetooth: scanning resumed");
                 }
                 self.discovery_health = DiscoveryHealth::default();
+                self.health.note(ControlPlane::Discovery, Ok(()));
             }
             Err(error) => {
+                self.health.note(ControlPlane::Discovery, Err("BlueZ discovery unavailable; check Bluetooth service access"));
                 self.discovery_health.retry_at = Some(now + CONTROL_PLANE_RETRY_INTERVAL);
                 let failing_since = *self.discovery_health.failing_since.get_or_insert(now);
                 if !self.discovery_health.warned
@@ -1438,9 +1464,13 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             crate::diagnostic_log::debug!("bluetooth: Linux BLE radio resources down");
             return Ok(());
         }
-        self.adapter.set_powered(true).await?;
+        if let Err(error) = self.adapter.set_powered(true).await {
+            self.health.reset(Some("Bluetooth adapter could not be powered; check Bluetooth service access"));
+            return Err(error.into());
+        }
         self.release_stale_prns_links().await;
         self.radio_power = RadioPower::On;
+        self.health.note(ControlPlane::Radio, Ok(()));
         crate::diagnostic_log::debug!("bluetooth: Linux BLE radio resources up");
         self.reconcile_advertisement().await
     }
@@ -1506,7 +1536,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     event = next_or_pending(adapter_events) => match event {
                         Some(AdapterEvent::DeviceAdded(address)) => Observed::DeviceAdded(address),
                         Some(AdapterEvent::DeviceRemoved(address)) => Observed::DeviceRemoved(address),
-                        Some(AdapterEvent::PropertyChanged(_)) => Observed::Idle,
+                        Some(AdapterEvent::PropertyChanged(_)) => Observed::AdapterChanged,
                         None => Observed::AdapterEventsEnded,
                     },
                     (address, event) = next_device_event(device_events) => match event {
@@ -1658,6 +1688,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     }
                 }
                 Observed::DiscoveryEnded => {
+                    self.health.note(ControlPlane::Discovery, Err("BlueZ discovery stopped; reconnecting"));
                     let now = Instant::now();
                     self.discovery = None;
                     self.discovery_health.retry_at = Some(now + CONTROL_PLANE_RETRY_INTERVAL);
@@ -1713,7 +1744,18 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                         self.republish_advertisement().await;
                     }
                 }
-                Observed::AdapterEventsEnded => self.adapter_events = None,
+                Observed::AdapterEventsEnded => {
+                    self.adapter_events = None;
+                    self.health.reset(Some("Bluetooth adapter or BlueZ service disconnected"));
+                }
+                Observed::AdapterChanged => {
+                    match self.adapter.is_powered().await {
+                        Ok(true) if self.radio_power.is_on() => self.health.note(ControlPlane::Radio, Ok(())),
+                        Ok(true) => {},
+                        Ok(false) => self.health.reset(Some("Bluetooth adapter is powered off")),
+                        Err(_) => self.health.reset(Some("Bluetooth adapter or BlueZ service unavailable")),
+                    }
+                }
                 Observed::GattRetry => self.gatt_retry_at = None,
                 Observed::Connected(target, result) => {
                     self.connecting.remove(&target);

@@ -36,7 +36,12 @@ class SourceDeps {
 }
 
 class NavigationDeps {
-  const NavigationDeps({required this.route, required this.guiding, required this.preview, required this.start, required this.show});
+  const NavigationDeps({required this.route, required this.guiding, required this.preview, required this.start, required this.show,
+    this.supportsLiveNavigation = true});
+
+  /// The same capability the Maps UI uses; route planning remains available
+  /// when the host cannot offer live guidance.
+  final bool supportsLiveNavigation;
 
   /// A route the navigate tool planned, by its route_id.
   final Future<MapRoute> Function(String routeId) route;
@@ -209,6 +214,7 @@ class AppActions {
       });
 
   void publishNavigation() => registry.publish('navigation', [
+        if (navigation.supportsLiveNavigation)
         {
           'id': 'navigation.start',
           'module': 'navigation',

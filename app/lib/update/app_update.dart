@@ -48,8 +48,10 @@ abstract class AppUpdateSource {
 ///  "android": {"build": 30, "link": "https://play.google.com/store/apps/details?id=com.happylittlellc.cache"}}
 /// ```
 ///
-/// Each platform names the build that is out for it (a store can lag the other); a platform without its own block uses the
-/// top-level build. A file in another format, or one that cannot be read, is no update.
+/// Each platform names the build that is out for it (a store can lag the other). Phone clients retain the top-level build
+/// fallback. Linux requires an explicit `linux.build`: a newer phone release does not mean a Linux package was published.
+/// A platform block may also carry its own `version`, `notes` and `published` when it ships separately; otherwise those
+/// fields use the top-level values. A file in another format, or one that cannot be read, is no update.
 class ReleaseFileSource implements AppUpdateSource {
   ReleaseFileSource({required this.installedBuild, String? platform, Future<String> Function(Uri url)? fetch, Uri? url, this.diagnostics})
       : platform = platform ?? (plat.isIOS ? 'ios' : 'android'),
@@ -60,7 +62,7 @@ class ReleaseFileSource implements AppUpdateSource {
   final int installedBuild;
   final DiagnosticRecorderGetter? diagnostics;
 
-  /// `ios` or `android`.
+  /// `ios`, `android` or `linux`.
   final String platform;
   final Uri url;
   final Future<String> Function(Uri url) _fetch;
@@ -99,8 +101,14 @@ class ReleaseFileSource implements AppUpdateSource {
         return null;
       }
       final mine = j[platform] is Map ? j[platform] as Map : const {};
+      if (platform == 'linux' && mine['build'] == null) {
+        // Linux packages are published independently. Do not offer an unavailable Linux update just because a phone
+        // build advanced, including when the publisher supplied a Linux link without a build number.
+        span?.end(DiagnosticOutcome.succeeded, flags: {DiagnosticFlag.available: false});
+        return null;
+      }
       final build = (mine['build'] ?? j['build']) as num?;
-      final version = j['version'];
+      final version = mine['version'] ?? j['version'];
       if (build == null || version is! String) {
         span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.decode);
         return null;
@@ -110,12 +118,14 @@ class ReleaseFileSource implements AppUpdateSource {
         return null;
       }
       final link = mine['link'];
+      final notes = mine['notes'] ?? j['notes'];
+      final published = mine['published'] ?? j['published'];
       final result = AppUpdate(
         version: version,
         build: build.toInt(),
-        notes: j['notes'] is String ? j['notes'] as String : null,
+        notes: notes is String ? notes : null,
         link: link is String ? Uri.tryParse(link) : null,
-        published: j['published'] is String ? j['published'] as String : null,
+        published: published is String ? published : null,
       );
       span?.end(DiagnosticOutcome.succeeded, flags: {DiagnosticFlag.available: true});
       return result;

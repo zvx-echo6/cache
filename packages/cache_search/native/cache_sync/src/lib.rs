@@ -4877,7 +4877,8 @@ impl SyncEngine {
                 inner.net.bluetooth_stop();
                 Ok(json!({"ok": true}))
             }
-            "bluetooth_status" => Ok(json!({"handle": inner.net.bluetooth_handle(), "peers": inner.net.bluetooth_peers(),
+            "bluetooth_status" => Ok(json!({"supported": inner.net.bluetooth_supported(), "backend": inner.net.bluetooth_backend(),
+                "handle": inner.net.bluetooth_handle(), "peers": inner.net.bluetooth_peers(),
                 "ready": inner.net.bluetooth_ready(), "error": inner.net.bluetooth_error()})),
             "set_name" => {
                 let name = s("name").filter(|n| !n.trim().is_empty()).ok_or_else(|| anyhow!("name is required"))?;

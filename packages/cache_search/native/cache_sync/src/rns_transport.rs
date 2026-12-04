@@ -829,6 +829,12 @@ impl Transport for MultiTransport {
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+    fn bluetooth_supported(&self) -> bool { true }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+    fn bluetooth_backend(&self) -> Option<&'static str> { Some(cache_rns::bluetooth::backend_name()) }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_start(&self) -> Result<u64> {
         let mut state = self.bluetooth.lock().unwrap();
         state.wanted = true;
@@ -1297,7 +1303,7 @@ mod tests {
         assert!(!limit.admit(now + Duration::from_secs(61)));
     }
 
-    #[cfg(feature = "bluetooth")]
+    #[cfg(all(feature = "bluetooth", not(all(target_os = "linux", feature = "linux-bluetooth"))))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bluetooth_restart_replaces_callbacks_but_an_explicit_stop_wins() {
         use std::future::Future;

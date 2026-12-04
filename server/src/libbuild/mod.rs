@@ -76,6 +76,7 @@ pub mod linked_where;
 pub mod removed;
 pub mod same;
 pub mod shelves_api;
+mod own_books;
 #[cfg(test)]
 pub(crate) mod testpdf;
 #[cfg(test)]

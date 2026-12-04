@@ -52,7 +52,7 @@ async fn enabling_ip_restores_configured_wifi_on_the_same_bluetooth_node() {
         }
         let local = client.node().unwrap();
         assert!(local.test_wifi_auto_ids().is_empty());
-        #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+        #[cfg(all(any(target_os = "android", target_os = "ios", feature = "bluetooth"), not(all(target_os = "linux", feature = "linux-bluetooth"))))]
         let bluetooth = client.bluetooth_start().unwrap();
 
         client.set_ip_allowed(true).await.unwrap();
@@ -61,7 +61,7 @@ async fn enabling_ip_restores_configured_wifi_on_the_same_bluetooth_node() {
         assert_eq!(attached.len(), 1);
         for _ in 0..3 { client.set_ip_allowed(true).await.unwrap(); }
         assert_eq!(local.test_wifi_auto_ids(), attached, "repeated enable must not create another supervisor");
-        #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+        #[cfg(all(any(target_os = "android", target_os = "ios", feature = "bluetooth"), not(all(target_os = "linux", feature = "linux-bluetooth"))))]
         assert_eq!(client.bluetooth_handle(), Some(bluetooth), "live Wi-Fi attach must retain the Bluetooth session");
 
         // A second deny retires this whole IP-capable node. Its retained Arc cannot attach

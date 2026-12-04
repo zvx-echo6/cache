@@ -383,7 +383,9 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
                   )),
                 ],
               ),
-              const NoteText('Records supported technical events. Sharing and saving use a snapshot of the available data.'),
+              NoteText(linuxUi
+                  ? 'Records supported technical events on the Linux host. All signed-in tabs share this recording; it continues until stopped, even after a tab closes. Sharing and saving use a snapshot of the available data.'
+                  : 'Records supported technical events. Sharing and saving use a snapshot of the available data.'),
             ],
             SettingsGroup(
               label: 'Log level',

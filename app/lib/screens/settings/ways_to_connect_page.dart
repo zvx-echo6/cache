@@ -28,6 +28,17 @@ String thisDeviceWays(int entriesOn, {bool bluetooth = false, bool ipAllowed = t
   _ => 'Wi-Fi and $entriesOn entry points',
 };
 
+/// The server may use Ethernet as well as Wi-Fi. Entry counts describe enabled settings, as on the phone.
+String thisServerWays(int entriesOn, {bool relay = false, bool bluetooth = false}) => bluetooth ? switch (entriesOn) {
+  0 => relay ? 'Online and Bluetooth' : 'Local network and Bluetooth',
+  1 => 'Local network, Bluetooth and 1 entry point',
+  _ => 'Local network, Bluetooth and $entriesOn entry points',
+} : switch (entriesOn) {
+  0 => relay ? 'Online' : 'Local network only',
+  1 => 'Local network and 1 entry point',
+  _ => 'Local network and $entriesOn entry points',
+};
+
 /// "Checked just now", "Checked 2 min ago".
 String checkedText(int? ms) {
   if (ms == null) return 'Checked just now';
@@ -51,8 +62,8 @@ Part entryStateWord(EntryPoint e) => switch (e.state) {
 };
 
 /// Settings > Sharing and sync > Ways to connect: the entry points under "Over the internet" the ones the person
-/// added, each opening its page with its own switch beside it, then "Add an entry point". The Wi-Fi and Bluetooth rows of the design are
-/// left out until there are switches that do something.
+/// added, each opening its page with its own switch beside it, then "Add an entry point". Bluetooth appears only when the device
+/// or Linux host reports the corresponding native capability.
 class WaysToConnectPage extends StatefulWidget {
   const WaysToConnectPage({super.key, required this.sharing});
 
@@ -107,12 +118,15 @@ class _WaysToConnectPageState extends State<WaysToConnectPage> {
           title: 'Ways to connect',
           children: [
             const NoteText("Cache uses every way that's on to reach your other devices."),
+            if (s.entriesError != null) NoteText(s.entriesError!),
             if (s.bluetoothStatus.supported) ...[
               SettingsGroup(rows: [SettingsRow(
                 key: const ValueKey('bluetooth-way'),
                 icon: Icons.bluetooth,
                 title: 'Bluetooth',
-                status: [Part(!s.bluetoothWanted ? 'Off' : s.bluetoothStatus.error != null ? 'Bluetooth could not start'
+                status: [Part(s.onServer && s.bluetoothStatus.error != null ? 'Bluetooth unavailable on this computer'
+                  : !s.bluetoothWanted ? 'Off' : s.bluetoothStatus.error != null ? 'Bluetooth could not start'
+                  : s.onServer ? (s.bluetoothStatus.active ? 'Ready for nearby devices' : 'Starting on this computer…')
                   : s.bluetoothStatus.permissions.isNotEmpty ? 'Permission needed'
                   : !s.bluetoothStatus.enabled ? 'Turn on Bluetooth on this device'
                   : s.bluetoothStatus.active ? 'Ready for nearby devices' : 'Starting…')],
@@ -121,7 +135,10 @@ class _WaysToConnectPageState extends State<WaysToConnectPage> {
               )]),
               if (s.bluetoothWanted && s.bluetoothStatus.permissions.isNotEmpty)
                 OutlinedButton(onPressed: _busy ? null : _allowBluetooth, child: const Text('Allow Bluetooth')),
-              const NoteText('Bluetooth peering runs while Cache is open. Small changes can sync without Wi-Fi or mobile data.'),
+              if (s.onServer && s.bluetoothStatus.error != null) NoteText('${s.bluetoothStatus.error}'),
+              NoteText(s.onServer
+                  ? 'Bluetooth peering uses this computer’s adapter while the Cache service is running, even with no browser open. Small changes can sync without a local network or internet connection.'
+                  : 'Bluetooth peering runs while Cache is open. Small changes can sync without Wi-Fi or mobile data.'),
             ],
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -141,7 +158,7 @@ class _WaysToConnectPageState extends State<WaysToConnectPage> {
                         children: [
                           const Text('No entry points yet', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500)),
                           const SizedBox(height: 2),
-                          _Plain(s.bluetoothWanted && s.bluetoothStatus.enabled ? 'Your devices can connect over Wi-Fi or Bluetooth.' : 'For now your devices connect only over Wi-Fi.'),
+                          _Plain(s.onServer ? 'Your devices can connect over the local network and available internet routes.' : s.bluetoothWanted && s.bluetoothStatus.enabled ? 'Your devices can connect over Wi-Fi or Bluetooth.' : 'For now your devices connect only over Wi-Fi.'),
                         ],
                       ),
                     ),

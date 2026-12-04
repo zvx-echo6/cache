@@ -4,7 +4,7 @@ import '../sharing/sharing_state.dart';
 import 'cds_shelf_source.dart';
 import 'shelf_source.dart';
 
-/// The phone's [BookFiles] for 1.1: "Delete from all your devices" for a book in the person's own library (My books), through
+/// "Delete from all your devices" for a book in the person's own library (My books), on this device or its Linux host, through
 /// [CdsShelfSource.deleteOwnBook]. Stream-back and "Remove from this device" (offload) come with 1.2, so they say they cannot be
 /// done here, as [BookFilesUnavailable] does.
 class OwnBookFiles extends ChangeNotifier implements BookFiles {
@@ -24,14 +24,14 @@ class OwnBookFiles extends ChangeNotifier implements BookFiles {
   @override
   Future<(RemoveOutcome, int, int)> removeFromDevice(List<ShelfBook> books) => throw UnsupportedError('not on this device yet');
   @override
-  bool get canDeleteEverywhere => true;
+  bool get canDeleteEverywhere => shelves.canDeleteOwnBooks;
   @override
-  bool canDeleteBook(ShelfBook book) => shelves.ownFilesOf(book).isNotEmpty;
+  bool canDeleteBook(ShelfBook book) => shelves.canDeleteOwnBooks && shelves.ownCopiesOf(book).isNotEmpty;
   @override
   bool syncedWithOtherDevice(ShelfBook book) {
     final sh = sharing;
     if (sh == null) return false;
-    return shelves.ownFilesOf(book).any((f) => sh.libraryTakenByAnotherDevice(f.library.folderName));
+    return shelves.ownCopiesOf(book).any((f) => sh.libraryTakenByAnotherDevice(f.library.folderName));
   }
   @override
   Future<void> deleteEverywhere(ShelfBook book) async {
