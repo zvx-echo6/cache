@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,13 +42,19 @@ use prns_core::interfaces::bluetooth_auto::{
 mod health;
 pub use health::BluerStatus;
 use health::ControlPlane;
+#[path = "linux_peer_lifecycle.rs"]
+mod peer_lifecycle;
+use peer_lifecycle::{
+    may_remove_device, ActiveLinkGenerations, DeviceRetention, LinkClosure,
+    PeerConnections, ServiceEvidence,
+};
 
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
 
 const GATT_FRAGMENT_PAYLOAD: usize = 180;
 const GATT_REASSEMBLY_CAP: usize = 600;
 const GATT_HALF_OPEN_TIMEOUT: Duration = super::runtime::HANDSHAKE_TIMEOUT;
-const INBOUND_GATT_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
+const DEVICE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const ADVERTISEMENT_CONSUMER_TTL: Duration = Duration::from_secs(60);
 
 const SCAN_STOP_POLL: Duration = Duration::from_millis(20);
@@ -178,6 +184,7 @@ pub enum BluerError {
     GattWriteChannelEnded,
     GattDataReaderUnavailable,
     GattDataWriterUnavailable,
+    DeviceCleanupTimeout,
     Closed,
 }
 
@@ -558,50 +565,6 @@ impl AdvertisementConsumers {
     }
 }
 
-struct ActiveLinkGenerations {
-    counts: HashMap<Address, usize>,
-}
-
-enum LinkClosure {
-    LastActiveGeneration,
-    SupersededGeneration,
-    Untracked,
-}
-
-impl ActiveLinkGenerations {
-    fn new() -> Self {
-        Self {
-            counts: HashMap::new(),
-        }
-    }
-
-    fn contains(&self, address: Address) -> bool {
-        self.counts.contains_key(&address)
-    }
-
-    fn activate(&mut self, address: Address) {
-        *self.counts.entry(address).or_insert(0) += 1;
-    }
-
-    fn close(&mut self, address: Address) -> LinkClosure {
-        match self.counts.entry(address) {
-            Entry::Occupied(mut entry) if *entry.get() > 1 => {
-                *entry.get_mut() -= 1;
-                LinkClosure::SupersededGeneration
-            }
-            Entry::Occupied(entry) => {
-                entry.remove();
-                LinkClosure::LastActiveGeneration
-            }
-            Entry::Vacant(_) => LinkClosure::Untracked,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.counts.clear();
-    }
-}
-
 pub struct BluerBackend {
     health: BluerStatus,
     adapter: Adapter,
@@ -611,8 +574,8 @@ pub struct BluerBackend {
     identity: BleIdentity,
     radio_power: RadioPower,
     connecting: HashSet<Address>,
-    active_links: ActiveLinkGenerations,
-    connected_devices: HashSet<Address>,
+    active_links: ActiveLinkGenerations<Address>,
+    connections: PeerConnections<{ BluerBackend::MAX_PEERS }>,
     connects: FuturesUnordered<ConnectFuture>,
     pending: HashMap<Address, PendingHalves>,
     scan_enabled: bool,
@@ -637,7 +600,6 @@ pub struct BluerBackend {
     l2cap_router: Arc<std::sync::Mutex<AcceptRouter<SeqPacket>>>,
     advertisement: AdvertisementRegistration,
     advertisement_consumers: AdvertisementConsumers,
-    inbound_setups: HashMap<Address, Instant>,
     gatt_retry_at: Option<Instant>,
     _application: Option<ApplicationHandle>,
     blocked: Option<&'static str>,
@@ -687,7 +649,7 @@ impl BluerBackend {
             radio_power: RadioPower::Off,
             connecting: HashSet::new(),
             active_links: ActiveLinkGenerations::new(),
-            connected_devices: HashSet::new(),
+            connections: PeerConnections::new(),
             connects: FuturesUnordered::new(),
             pending: HashMap::new(),
             scan_enabled: false,
@@ -712,7 +674,6 @@ impl BluerBackend {
             l2cap_router: Arc::new(std::sync::Mutex::new(AcceptRouter::new())),
             advertisement: AdvertisementRegistration::new(),
             advertisement_consumers: AdvertisementConsumers::new(),
-            inbound_setups: HashMap::new(),
             gatt_retry_at: None,
             _application: None,
             blocked,
@@ -777,12 +738,12 @@ impl BluerBackend {
             {
                 continue;
             }
-            match self.adapter.remove_device(address).await {
+            match recover_owned_device(&self.adapter, address).await {
                 Ok(()) => crate::diagnostic_log::debug!(
                     "bluetooth: released stale Prns link {address} from the previous process generation"
                 ),
                 Err(error) => crate::diagnostic_log::warn!(
-                    "bluetooth: stale Prns link {address} could not be released: {error}"
+                    "bluetooth: stale Prns link {address} could not be released: {error:?}"
                 ),
             }
         }
@@ -969,7 +930,7 @@ impl BluerBackend {
         self.awaiting_data_reader.clear();
         self.awaiting_data_writer.clear();
         self.advertisement_consumers.clear();
-        self.inbound_setups.clear();
+        self.connections.clear_pending();
         if let Some(acceptor) = self.l2cap_acceptor.take() {
             acceptor.abort();
         }
@@ -989,7 +950,7 @@ impl BluerBackend {
         self.stop_gatt_server();
         self.connecting.clear();
         self.active_links.clear();
-        self.connected_devices.clear();
+        self.connections.clear();
         self.connects = FuturesUnordered::new();
         self.resweep_next = 0;
         self.gatt_retry_at = None;
@@ -1003,22 +964,30 @@ impl BluerBackend {
         self.advertisement_consumers.prune(now);
     }
 
-    fn begin_inbound_setup(&mut self, address: Address) {
-        if !self.connecting.contains(&address) && can_admit_address(&self.inbound_setups, address) {
-            self.inbound_setups
-                .entry(address)
-                .or_insert_with(|| Instant::now() + INBOUND_GATT_SETUP_TIMEOUT);
-        }
+    async fn begin_physical_connection(&mut self, address: Address) -> bool {
+        let evidence = if self.connecting.contains(&address) {
+            ServiceEvidence::LocalDial
+        } else if self.connections.contains(address.0) {
+            ServiceEvidence::None // A previously admitted service connection.
+        } else if self.advertises_our_service(address).await {
+            ServiceEvidence::Advertisement
+        } else {
+            ServiceEvidence::None
+        };
+        self.connections.observe(address.0, evidence, Instant::now())
     }
 
-    fn begin_physical_connection(&mut self, address: Address) {
-        if self.connected_devices.insert(address) {
-            self.begin_inbound_setup(address);
-        }
+    fn begin_gatt_connection(&mut self, address: Address) -> bool {
+        let evidence = if self.connecting.contains(&address) {
+            ServiceEvidence::LocalDial
+        } else {
+            ServiceEvidence::OwnGatt
+        };
+        self.connections.observe(address.0, evidence, Instant::now())
     }
 
     fn end_physical_connection(&mut self, address: Address) -> bool {
-        self.connected_devices.remove(&address);
+        self.connections.retire(address.0);
         self.clear_inbound_state(address)
     }
 
@@ -1028,7 +997,7 @@ impl BluerBackend {
         self.pending_data.remove(&address);
         self.awaiting_data_reader.remove(&address);
         self.awaiting_data_writer.remove(&address);
-        self.inbound_setups.remove(&address);
+        self.connections.complete(address.0);
         if let Ok(mut router) = self.l2cap_router.lock() {
             router.cancel(&address);
         }
@@ -1114,7 +1083,7 @@ impl BluerBackend {
         address: Address,
         half: Half,
     ) -> GattAdmission {
-        if self.active_links.contains(address) && !self.inbound_setups.contains_key(&address) {
+        if self.active_links.contains(address) && !self.connections.pending(address.0) {
             return GattAdmission::ActiveLinkEventIgnored;
         }
         let pending = match protocol {
@@ -1227,7 +1196,7 @@ impl BluerBackend {
     }
 
     fn admit_data_half(&mut self, address: Address, half: Half) -> GattAdmission {
-        if self.active_links.contains(address) && !self.inbound_setups.contains_key(&address) {
+        if self.active_links.contains(address) && !self.connections.pending(address.0) {
             return match half {
                 Half::Writer(writer) => match self.awaiting_data_writer.remove(&address) {
                     Some(pending) => match pending.sender.send(writer) {
@@ -1302,11 +1271,11 @@ async fn next_device_event(events: &mut SelectAll<DeviceEventStream>) -> (Addres
     }
 }
 
-async fn next_inbound_setup_expiration(setups: &HashMap<Address, Instant>) -> Address {
-    match setups.iter().min_by_key(|(_, deadline)| *deadline) {
-        Some((&address, &deadline)) => {
+async fn next_inbound_setup_expiration(connections: &PeerConnections<{ BluerBackend::MAX_PEERS }>) -> Address {
+    match connections.next_deadline() {
+        Some((address, deadline)) => {
             tokio::time::sleep_until(deadline.into()).await;
-            address
+            Address::new(address)
         }
         None => core::future::pending().await,
     }
@@ -1357,11 +1326,39 @@ async fn next_l2cap_failure(failure: Option<&mut oneshot::Receiver<BluerError>>)
     }
 }
 
+/// Only call this for a connection owned by this service. RemoveDevice clears
+/// bonding and trust along with the discovery cache, so retained or unreadable
+/// devices may only be disconnected. BlueZ disables incoming LE connections
+/// after Disconnect for an untrusted device until Connect is called: preserve
+/// the existing cache-refresh recovery for confirmed unpaired/untrusted peers.
+/// https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst
+/// https://github.com/bluez/bluez/blob/master/doc/org.bluez.Device.rst
+async fn recover_owned_device(adapter: &Adapter, address: Address) -> Result<(), BluerError> {
+    async fn retention(device: &Device) -> DeviceRetention {
+        DeviceRetention {
+            paired: device.is_paired().await.ok(),
+            trusted: device.is_trusted().await.ok(),
+        }
+    }
+    tokio::time::timeout(DEVICE_CLEANUP_TIMEOUT, async {
+        let device = adapter.device(address)?;
+        let before = retention(&device).await;
+        // Re-read at the mutation boundary rather than reusing metadata from a
+        // discovery or earlier connection. A newly paired/trusted peer wins.
+        if before.may_remove() && may_remove_device(before, retention(&device).await) {
+            adapter.remove_device(address).await?;
+        } else {
+            device.disconnect().await?;
+        }
+        Ok(())
+    }).await.map_err(|_| BluerError::DeviceCleanupTimeout)?
+}
+
 async fn connect_link(adapter: Adapter, target: Address) -> Result<BluerLink, BluerError> {
     let discovered = adapter.device(target)?;
     let peer_address_type = discovered.address_type().await?;
     crate::diagnostic_log::debug!("bluetooth: dialing {target} over LE ({peer_address_type:?})");
-    let _ = adapter.remove_device(target).await;
+    let _ = recover_owned_device(&adapter, target).await;
     await_scan_stopped(&adapter).await;
     let device = match adapter.connect_device(target, peer_address_type).await {
         Ok(device) => device,
@@ -1523,7 +1520,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 let discovery = self.discovery.as_mut();
                 let adapter_events = self.adapter_events.as_mut();
                 let device_events = &mut self.device_events;
-                let inbound_setups = &self.inbound_setups;
+                let connections = &self.connections;
                 let control = self.control.as_mut();
                 let data_control = self.data_control.as_mut();
                 let columba_rx_control = self.columba_rx_control.as_mut();
@@ -1548,7 +1545,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                         }
                         _ => Observed::Idle,
                     },
-                    address = next_inbound_setup_expiration(inbound_setups) => {
+                    address = next_inbound_setup_expiration(connections) => {
                         Observed::InboundSetupExpired(address)
                     },
                     event = next_or_pending(discovery) => match event {
@@ -1644,11 +1641,12 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     address,
                     half,
                 } => {
+                    if !self.begin_gatt_connection(address) { continue; }
                     self.consume_advertisement(address).await;
                     self.prune_half_open_gatt(Instant::now());
                     match self.admit_greeting(protocol, address, half) {
                         GattAdmission::Ready(link) => {
-                            self.inbound_setups.remove(&address);
+                            self.connections.complete(address.0);
                             let peer_rssi = self.peer_rssi(address).await;
                             crate::diagnostic_log::debug!("bluetooth: inbound link from {address}");
                             return BleEvent::LinkReady {
@@ -1658,7 +1656,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             };
                         }
                         GattAdmission::ActiveLinkUpdated => {
-                            self.inbound_setups.remove(&address);
+                            self.connections.complete(address.0);
                         }
                         GattAdmission::Pending
                         | GattAdmission::ActiveLinkEventIgnored
@@ -1666,11 +1664,12 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     }
                 }
                 Observed::DataHalf { address, half } => {
+                    if !self.begin_gatt_connection(address) { continue; }
                     self.consume_advertisement(address).await;
                     self.prune_half_open_gatt(Instant::now());
                     match self.admit_data_half(address, half) {
                         GattAdmission::Ready(link) => {
-                            self.inbound_setups.remove(&address);
+                            self.connections.complete(address.0);
                             let peer_rssi = self.peer_rssi(address).await;
                             crate::diagnostic_log::debug!("bluetooth: inbound link from {address}");
                             return BleEvent::LinkReady {
@@ -1680,7 +1679,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             };
                         }
                         GattAdmission::ActiveLinkUpdated => {
-                            self.inbound_setups.remove(&address);
+                            self.connections.complete(address.0);
                         }
                         GattAdmission::Pending
                         | GattAdmission::ActiveLinkEventIgnored
@@ -1705,8 +1704,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 }
                 Observed::DeviceAdded(address) => match self.observe_device(address).await {
                     Ok(DeviceConnectionState::Connected) => {
-                        self.begin_physical_connection(address);
-                        self.consume_advertisement(address).await;
+                        if self.begin_physical_connection(address).await {
+                            self.consume_advertisement(address).await;
+                        }
                     }
                     Ok(DeviceConnectionState::Disconnected) => {}
                     Err(error) => crate::diagnostic_log::warn!(
@@ -1721,8 +1721,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     address,
                     state: DeviceConnectionState::Connected,
                 } => {
-                    self.begin_physical_connection(address);
-                    self.consume_advertisement(address).await;
+                    if self.begin_physical_connection(address).await {
+                        self.consume_advertisement(address).await;
+                    }
                 }
                 Observed::DeviceConnection {
                     address,
@@ -1731,14 +1732,14 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     self.end_physical_connection(address);
                 }
                 Observed::InboundSetupExpired(address) => {
-                    if self.inbound_setups.contains_key(&address) {
-                        self.clear_inbound_state(address);
-                        match self.adapter.remove_device(address).await {
+                    if self.connections.pending(address.0) {
+                        self.end_physical_connection(address);
+                        match recover_owned_device(&self.adapter, address).await {
                             Ok(()) => crate::diagnostic_log::warn!(
-                                "bluetooth: inbound GATT setup from {address} expired; stale physical link removed"
+                                "bluetooth: inbound GATT setup from {address} expired; stale physical link released"
                             ),
                             Err(error) => crate::diagnostic_log::warn!(
-                                "bluetooth: inbound GATT setup from {address} expired and could not be removed: {error:?}"
+                                "bluetooth: inbound GATT setup from {address} expired and could not be released: {error:?}"
                             ),
                         }
                         self.republish_advertisement().await;
@@ -1773,6 +1774,16 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             crate::diagnostic_log::warn!(
                                 "bluetooth: dial to {target} failed: {error:?}"
                             );
+                            // A successful inbound link may have arrived while
+                            // this outbound attempt was waiting. Its ownership
+                            // wins over the failed attempt's cleanup.
+                            if self.active_links.may_clean_up_failed_dial(target) {
+                                let consumed_advertisement = self.end_physical_connection(target);
+                                let _ = recover_owned_device(&self.adapter, target).await;
+                                if consumed_advertisement {
+                                    self.republish_advertisement().await;
+                                }
+                            }
                             return BleEvent::DialFailed {
                                 address: BleAddress::new(target.0),
                             };
@@ -1806,16 +1817,12 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
         self.discovery_health.retry_at = None;
         self.connecting.insert(target);
         let adapter = self.adapter.clone();
-        let cleanup_adapter = adapter.clone();
         self.connects.push(Box::pin(async move {
             let result =
                 match tokio::time::timeout(CONNECT_TIMEOUT, connect_link(adapter, target)).await {
                     Ok(result) => result,
                     Err(_) => Err(BluerError::DialTimeout),
                 };
-            if result.is_err() {
-                let _ = cleanup_adapter.remove_device(target).await;
-            }
             (target, result)
         }));
         DialOutcome::Started
@@ -1823,18 +1830,19 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
 
     async fn on_link_closed(&mut self, address: BleAddress) {
         let target = Address::new(*address.octets());
-        self.connecting.remove(&target);
-        if matches!(
-            self.active_links.close(target),
-            LinkClosure::SupersededGeneration
-        ) {
-            crate::diagnostic_log::debug!(
-                "bluetooth: {target} older link generation released; replacement remains active"
-            );
-            return;
+        let was_connecting = self.connecting.remove(&target);
+        match self.active_links.close(target) {
+            LinkClosure::SupersededGeneration => {
+                crate::diagnostic_log::debug!(
+                    "bluetooth: {target} older link generation released; replacement remains active"
+                );
+                return;
+            }
+            LinkClosure::Untracked if !was_connecting && !self.connections.contains(target.0) => return,
+            _ => {}
         }
-        let consumed_advertisement = self.clear_inbound_state(target);
-        let _ = self.adapter.remove_device(target).await;
+        let consumed_advertisement = self.end_physical_connection(target);
+        let _ = recover_owned_device(&self.adapter, target).await;
         if consumed_advertisement {
             self.republish_advertisement().await;
         }

@@ -11,6 +11,9 @@
 # the core links and finds next to itself), `lib/libcache_llama.so` (llama.cpp behind cl_embed: the server
 # loads it to embed text with the search model, which it downloads into the data folder on first need), `web/` (the browser app)
 # and a `VERSION` file.
+# Current packages also carry SOURCE, ARCH, BUILD-INFO.txt, web/SOURCE and SHA256SUMS. Their source/architecture and the
+# complete file manifest are checked before replacing a release. These receipts detect mismatches and damaged files; they
+# are not signatures. Packages from before receipts were added remain installable when all receipt files are absent.
 # Running this again with a newer tarball is an update: the data folder and the password stay.
 # The version is `<Cargo version>+<short git sha>`, so two builds of the same Cargo version are different releases. An
 # install keeps the release that was running as `previous` (and removes anything older); `--rollback` swaps `current` and
@@ -183,6 +186,40 @@ guard_after() {
     fi
 }
 
+# Check the receipt in the unpacked candidate before touching an installed release, its service or the person's data.
+# Either every receipt file is present, or this is an older package with none of them. A partial receipt is not a legacy
+# package. Compare the complete canonical manifest used by server-release.yml, rather than only checking listed hashes:
+# an omitted/unlisted payload file must fail too. Current packages contain only regular files and directories.
+check_package_receipt() {
+    PACKAGE_RECEIPT=0
+    for receipt_file in SOURCE ARCH BUILD-INFO.txt web/SOURCE SHA256SUMS; do
+        if [ -e "$STAGE/$receipt_file" ] || [ -L "$STAGE/$receipt_file" ]; then
+            PACKAGE_RECEIPT=1
+        fi
+    done
+    [ "$PACKAGE_RECEIPT" -eq 1 ] || return 0
+    for receipt_file in SOURCE ARCH BUILD-INFO.txt web/SOURCE SHA256SUMS; do
+        [ -f "$STAGE/$receipt_file" ] && [ ! -L "$STAGE/$receipt_file" ] && [ -s "$STAGE/$receipt_file" ] ||
+            die "the package receipt is incomplete: $receipt_file is missing or not a regular, nonempty file"
+    done
+    PACKAGE_SOURCE=$(cat "$STAGE/SOURCE")
+    case "$PACKAGE_SOURCE" in
+        *[!0-9a-f]*) die "the package SOURCE is not a full commit id" ;;
+    esac
+    [ "${#PACKAGE_SOURCE}" -eq 40 ] || die "the package SOURCE is not a full commit id"
+    [ "$(cat "$STAGE/web/SOURCE")" = "$PACKAGE_SOURCE" ] || die "the package web and native sources differ"
+    PACKAGE_ARCH=$(cat "$STAGE/ARCH")
+    [ "$PACKAGE_ARCH" = "$(uname -m)" ] || die "the package architecture $PACKAGE_ARCH does not match this machine ($(uname -m))"
+    [ -z "$(find "$STAGE" ! -type f ! -type d -print -quit)" ] ||
+        die "the package receipt cannot cover symbolic links or special files"
+    PACKAGE_SUMS=$(
+        cd "$STAGE" || exit 1
+        find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+    ) || die "the package files could not be checked"
+    [ "$PACKAGE_SUMS" = "$(cat "$STAGE/SHA256SUMS")" ] ||
+        die "the package checksums do not match its complete file contents"
+}
+
 USAGE="usage: install.sh [--user <name>] <path-to-release-tarball> | install.sh --rollback | install.sh --repair"
 ROLLBACK=0
 REPAIR=0
@@ -348,6 +385,7 @@ mkdir -p "$OPT/releases"
 STAGE=$(mktemp -d "$OPT/releases/.unpack.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 tar -xzf "$TARBALL" -C "$STAGE"
+check_package_receipt
 [ -f "$STAGE/VERSION" ] || die "the tarball has no VERSION file"
 VERSION=$(tr -d ' \r\n' <"$STAGE/VERSION")
 case "$VERSION" in
