@@ -274,6 +274,32 @@ jobs:
           restore-keys: |
             valhalla-ios-v2-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/valhalla/**') }}-
             valhalla-ios-v2-${{ steps.toolchain.outputs.id }}-
+      - name: Validate Apple native data-path readiness on the Mac host
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          CARGO_TARGET_DIR: ${{ runner.temp }}/prns-ffi-host-tests
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        working-directory: packages/cache_search/native
+        run: |
+          set -euo pipefail
+          env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
+            cargo test --locked -p cache_rns -p prns-ffi --features cache_rns/bluetooth \
+            --lib f5_data_readiness_tests -- --nocapture --color=never | tee "$RUNNER_TEMP/prns-ffi-host-tests.log"
+          python3 -I - "$RUNNER_TEMP/prns-ffi-host-tests.log" <<'PY'
+          import pathlib, sys
+          log = pathlib.Path(sys.argv[1]).read_text()
+          required = (
+              "a_native_sink_without_any_data_path_does_not_acknowledge_a_frame",
+              "an_undelivered_l2cap_lane_does_not_acknowledge_a_frame",
+              "native_control_ready_preserves_the_absence_of_a_data_characteristic",
+          )
+          for name in required:
+              if not any(line.startswith("test ") and f"::{name} ... ok" in line for line in log.splitlines()):
+                  raise SystemExit(f"Required Apple host test did not pass: {name}")
+          print("All three actual Apple data-path host tests passed.")
+          PY
       - name: Build the Rust core
         if: steps.out.outputs.cache-hit != 'true'
         env:
