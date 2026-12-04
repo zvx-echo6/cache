@@ -387,3 +387,53 @@ fn f6_forced_epoch_positive_control_keeps_chunks_and_late_old_result_fenced(){as
 
 #[test]
 fn f6_healthy_same_link_probe_preserves_actual_pending_file_window(){assert!(f6_real_same_reticulum_case(false,false));}
+
+/// A metadata-only authenticated contact must not invent a file-owner replacement or
+/// cancel the shared metadata affinity epoch when there is no file to hand off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_reticulum_contact_without_a_file_preserves_metadata_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ka = SecretKey::generate();
+    let kb = SecretKey::generate();
+    let server = Server(RnsNode::start(RnsConfig {
+        device: kb.clone(),
+        interfaces: vec![Iface::TcpListen("127.0.0.1:0".into())],
+        peers: vec![(ka.public(), Some(cache_rns::destination_for(&ka).unwrap()))],
+        wifi_group: None,
+        paths: vec![PATH_ENTRIES.into()],
+        open_paths: vec![],
+        max_bytes: MAX_INDEX as u64,
+        blobs: None,
+        pair_local_tcp: false,
+    }, Arc::new(Serving { serve: Arc::new(Answer) })).await.unwrap());
+    let relay = relay(server.0.tcp_listen_addresses()[0]).await;
+    let client = transport(dir.path(), &ka).await;
+    let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
+    client.start_rns(ka, &store, Arc::new(Answer), vec![Iface::TcpConnect(relay.address.to_string())], false).await.unwrap();
+    let peer = kb.public();
+    let peer_text = peer.to_string();
+    client.allow(&peer_text);
+    let destination = server.0.destination();
+    assert!(client.learn_rns(&peer_text, &cache_rns::dest_hex(&destination), &hex(&cache_rns::vouch_destination(&kb, &destination))));
+    // Keep the unrelated iroh candidate deterministic; it has no endpoint in this fixture.
+    client.learn_contact(&peer_text, false);
+    let node = client.node().unwrap();
+    node.speeds().set_probe_every(Duration::from_secs(3600));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !node.reachable(&peer) {
+            server.0.announce().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(client.ask(&peer_text, Ask::Entries, &AtomicU32::new(0)).await.unwrap().0, b"answer");
+    assert_eq!(client.last_via.lock().unwrap().1.get(&peer_text),Some(&Net::Reticulum));
+    assert!(!client.rns_files.lock().unwrap().contains_key(&peer_text));
+    let epoch=client.last_via.lock().unwrap().0.clone();
+    let probe=client.probe_route(&peer_text).await;
+    assert!(probe.succeeded(),"actual signed contact succeeded: {probe:?}");
+    let accepted=client.accept_probe(&peer_text,&probe);
+    let same=Arc::ptr_eq(&epoch,&client.last_via.lock().unwrap().0);
+    println!("METADATA_ONLY accepted={accepted} same_epoch={same} probe={probe:?}");
+    client.shutdown().await;
+    assert!(!accepted && same,"same-link metadata contact cannot manufacture a file handoff");
+}

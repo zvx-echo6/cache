@@ -441,7 +441,9 @@ impl Transport for MultiTransport {
         if let Some(owner)=&proposal.rns_owner {
             // A first verified reply may have caught up while the other candidate was pending.
             // Do not cancel a healthy window already using the proposed exact link.
-            if routes.1.get(peer)==Some(&Net::Reticulum) && files.get(peer).is_some_and(|binding|binding.owner.as_ref().is_none_or(|old|Arc::ptr_eq(old,owner))) {return false;}
+            // Without a file there is no old file attachment to supersede. Initial
+            // contact must not invalidate ordinary in-flight metadata/retry affinity.
+            if routes.1.get(peer)==Some(&Net::Reticulum) && files.get(peer).is_none_or(|binding|binding.owner.as_ref().is_none_or(|old|Arc::ptr_eq(old,owner))) {return false;}
             files.insert(peer.into(),RnsFileOwner{owner:Some(owner.clone()),binding:Arc::new(())});
         } else {files.remove(peer);}
         routes.1.insert(peer.into(),if proposal.ip{Net::Iroh}else{Net::Reticulum});
