@@ -2566,6 +2566,9 @@ impl Inner {
             }
             let iface_gen = self.net.interface_gen();
             for (peer, items) in held {
+                // Link setup and its signed probe are part of the retry wait. Starting
+                // this clock after measure would add that setup time to every hold.
+                let since = *self.resume_since.lock().unwrap().entry(peer.clone()).or_insert_with(Instant::now);
                 let new_link = self.net.measure(&peer).await;
                 // An interface of this device came up or went down since the watcher last looked: the path may be faster.
                 let iface_changed = self.resume_gen.lock().unwrap().insert(peer.clone(), iface_gen).is_some_and(|g| g != iface_gen);
@@ -2580,7 +2583,6 @@ impl Inner {
                     self.resume_since.lock().unwrap().remove(&peer);
                     continue;
                 }
-                let since = *self.resume_since.lock().unwrap().entry(peer.clone()).or_insert_with(Instant::now);
                 if fresh || since.elapsed() >= self.resume_hold_for(&peer) {
                     self.resume_since.lock().unwrap().remove(&peer);
                     self.resume_trial.lock().unwrap().insert(peer.clone());

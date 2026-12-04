@@ -5,6 +5,7 @@ use std::cell::RefCell;
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
 struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
+    measure_hold:AtomicBool,measure_calls:AtomicU64,measure_release:tokio::sync::Notify,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
 }
@@ -13,6 +14,16 @@ pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
 }
 struct Network {base:Arc<dyn Transport>,control:Arc<Control>}
 impl Transport for Network {
+    fn measure(&self,_:&str)->BoxFut<'_,bool> {
+        Box::pin(async move {
+            if self.control.measure_hold.load(Ordering::Relaxed) {
+                self.control.measure_calls.fetch_add(1,Ordering::Relaxed);
+                self.control.measure_release.notified().await;
+            }
+            false
+        })
+    }
+
     fn probe_route<'a>(&'a self,_:&'a str)->BoxFut<'a,transport::RouteProbe> {
         self.control.probe_calls.fetch_add(1,Ordering::Relaxed);
         Box::pin(async move {match self.control.probe_result.load(Ordering::Relaxed) {
@@ -581,4 +592,35 @@ pub(super) fn verified_progress_consumer_fixture() {
 // F6 fixture uses the existing Transport injection boundary, with the real MultiTransport.
 pub(super) fn reproduction_engine_with_transport(net:Arc<dyn Transport>)->(tempfile::TempDir,SyncEngine){
     let c=Arc::new(Control::default());*c.override_net.lock().unwrap()=Some(net);engine(c)
+}
+
+// Measurement may establish a link and wait for its signed reply. That time is
+// part of the retry hold, not a reason to start the entire hold over afterward.
+#[test]
+fn retry_hold_includes_measurement_setup_at_every_backoff_step() {
+    let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);c.measure_hold.store(true,Ordering::Relaxed);
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        let _round=e.inner.round.lock().await;
+        e.inner.waiting.lock().unwrap().insert(("peer".into(),"share".into(),String::new()),1);
+        e.inner.network.store(true,Ordering::Relaxed);
+        for (step,hold_ms) in [100,200,300,300,300].into_iter().enumerate() {
+            tokio::time::timeout(Duration::from_secs(2),async {while c.measure_calls.load(Ordering::Relaxed)<step as u64+1 {tokio::task::yield_now().await;}}).await.unwrap();
+            // The real production watcher is suspended inside Transport::measure.
+            // This state assertion is independent of OS scheduling or timer jitter.
+            let anchor=e.inner.resume_since.lock().unwrap().get("peer").copied();
+            assert!(anchor.is_some(),"retry hold must begin before awaiting link measurement; cancel step {step}");
+            assert_eq!(e.inner.resume_hold_for("peer"),Duration::from_millis(hold_ms));
+            tokio::time::sleep(Duration::from_millis(hold_ms+20)).await;
+            assert!(anchor.unwrap().elapsed()>=Duration::from_millis(hold_ms));
+            c.measure_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2),async {while !e.inner.resume_trial.lock().unwrap().contains("peer") {tokio::task::yield_now().await;}}).await.unwrap();
+            assert!(!e.inner.resume_since.lock().unwrap().contains_key("peer"));
+            e.inner.note_slow_cancel("peer");
+            assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&(step as u32+1)));
+        }
+        e.inner.network.store(false,Ordering::Relaxed);
+    });e.close();
 }
