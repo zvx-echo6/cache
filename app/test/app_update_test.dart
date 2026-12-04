@@ -33,7 +33,7 @@ void main() {
   test('a phone release cannot advertise a Linux package that has not been published', () {
     final s = ReleaseFileSource(installedBuild: 29, platform: 'linux');
     for (final entry in [null, 'not a platform block', <String, Object>{}, {'link': 'https://example.org/download'}]) {
-      expect(s.parse(jsonEncode({...file, if (entry != null) 'linux': entry})), isNull);
+      expect(s.parse(jsonEncode({...file, 'linux': ?entry})), isNull);
     }
   });
 

@@ -1,10 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:cache_search/cache_search.dart' show CoreTransport, HttpTransport;
 import 'package:cache_search/diagnostics.dart';
 import 'package:cache_search/diagnostic_save.dart';
-import 'package:cache_search/src/core_transport.dart';
-import 'package:cache_search/src/transport_http.dart';
 import 'package:flutter/widgets.dart';
 
 import '../share/share_fallback.dart';
