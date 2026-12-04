@@ -396,7 +396,9 @@ class DiagnosticRecordingStore {
   /// The Linux host may call this from its one active-recording timer.
   void pump() {
     if (_disposed || _closing || _busy || _pumping ||
-        (currentRecorder == null && !controller.nativeReport.retiringSdkActive)) return;
+        (currentRecorder == null && !controller.nativeReport.retiringSdkActive)) {
+      return;
+    }
     if (controller.nativeReport.callInFlight) {
       _changed();
       return;

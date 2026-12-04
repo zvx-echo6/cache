@@ -305,7 +305,8 @@ void main() {
       hook.after('notebook', {'op': 'notebook_save', 'args': {}});
       hook.after('notebook', {'op': 'entry_save', 'args': {}});
       hook.after('notebook', {'op': 'entry_save', 'args': {}});
-      await until(() => r.nb.passes == 1);
+      // The counter records pass admission; last is set after export completes.
+      await until(() => r.nb.last != null);
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(r.nb.passes, 1);
       expect(files(shareDir()).where((p) => p.endsWith('.md')), hasLength(1));
