@@ -583,23 +583,31 @@ mod f5_data_readiness_tests {
         };
         let mut sending = Box::pin(sink.send_frame(&[0x62, 0x8b]));
 
-        // Poll the actual send once while the genuine delivery channel is open but empty.
-        // Refusal or waiting is valid; reporting success before a writer exists is not.
+        // A negotiated L2CAP-only lane must wait for its actual writer, not reject
+        // the frame or acknowledge it before the writer exists.
         let first = poll_fn(|context| Poll::Ready(sending.as_mut().poll(context))).await;
-        match first {
-            Poll::Ready(result) => assert!(
-                result.is_err(),
-                "an armed but undelivered L2CAP lane has not accepted this frame"
-            ),
-            Poll::Pending => {
-                drop(delivery);
-                let result = tokio::time::timeout(Duration::from_secs(1), sending).await;
-                assert!(
-                    matches!(result, Ok(Err(_))),
-                    "abandoning the only possible writer must fail, not acknowledge the frame"
-                );
-            }
-        }
+        assert!(matches!(first, Poll::Pending));
+        drop(sending);
+        assert!(
+            !delivery.is_closed(),
+            "cancelling a send must preserve the pending lane for the next frame"
+        );
+        assert!(sink.l2cap_pending.is_some());
+
+        let mut retrying = Box::pin(sink.send_frame(&[0x62, 0x8b]));
+        let next = poll_fn(|context| Poll::Ready(retrying.as_mut().poll(context))).await;
+        assert!(matches!(next, Poll::Pending));
+        drop(delivery);
+        let result = tokio::time::timeout(Duration::from_secs(1), retrying).await;
+        assert!(
+            matches!(result, Ok(Err(MacosBleError::Closed))),
+            "abandoning the only possible writer must fail, not acknowledge the frame"
+        );
+        assert!(sink.l2cap_pending.is_none());
+        assert!(matches!(
+            sink.send_frame(&[0x62, 0x8b]).await,
+            Err(MacosBleError::Closed)
+        ));
     }
 }
 
@@ -610,13 +618,22 @@ impl BleSink for GattSink {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), MacosBleError> {
         if self.l2cap.is_none() {
             if let Some(pending) = self.l2cap_pending.as_mut() {
-                match pending.try_recv() {
-                    Ok(half) => {
-                        self.l2cap = Some(half);
-                        self.l2cap_pending = None;
+                if self.gatt.is_none() {
+                    // With no GATT floor, this same frame must wait for the negotiated
+                    // lane. Borrow the receiver so cancellation preserves the lane.
+                    let delivered = pending.await;
+                    self.l2cap_pending = None;
+                    self.l2cap = Some(delivered.map_err(|_| MacosBleError::Closed)?);
+                } else {
+                    // A usable GATT floor must not wait for the optional fast lane.
+                    match pending.try_recv() {
+                        Ok(half) => {
+                            self.l2cap = Some(half);
+                            self.l2cap_pending = None;
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => self.l2cap_pending = None,
+                        Err(oneshot::error::TryRecvError::Empty) => {}
                     }
-                    Err(oneshot::error::TryRecvError::Closed) => self.l2cap_pending = None,
-                    Err(oneshot::error::TryRecvError::Empty) => {}
                 }
             }
         }
@@ -637,7 +654,7 @@ impl BleSink for GattSink {
         if let Some(gatt) = &self.gatt {
             return gatt.send(frame).await;
         }
-        Ok(())
+        Err(MacosBleError::Closed)
     }
 }
 
