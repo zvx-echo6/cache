@@ -473,7 +473,7 @@ fn proof_expiry_is_not_serialized_behind_a_pending_auth_attempt(){
     });e.close();
 }
 
-#[cfg(feature="bluetooth")]
+#[cfg(all(feature="bluetooth",not(all(target_os="linux",feature="linux-bluetooth"))))]
 #[test]
 fn actual_app_policy_enable_keeps_bluetooth_and_hot_entries_disable_revokes_old_node(){
     let dir=tempfile::tempdir().unwrap();

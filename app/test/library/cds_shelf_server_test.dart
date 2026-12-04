@@ -5,6 +5,7 @@ import 'package:cache/app_fs.dart';
 import 'package:cache/browse/web/device_api.dart' show DeviceException;
 import 'package:cache/browse/web/device_files.dart';
 import 'package:cache/library/cds_shelf_source.dart';
+import 'package:cache/library/own_book_files.dart';
 import 'package:cache/library/shelf_source.dart';
 import 'package:cache/sources/libraries_state.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -181,6 +182,46 @@ void main() {
     await s.whenRead();
     expect(s.booksOn('350').single.callNumber, 'CDS 350-001');
     expect(s.booksOn('350').single.shelvedBy, ShelvedBy.person);
+  });
+
+  test('own-book deletion sends only the host book identity and refreshes the view', () async {
+    final own = writeBookLibrary(Directory('${tmp.path}/libraries'), 'my-books', const [
+      ('aid', 'Wilderness first aid', '210', null),
+    ], own: true, pdfs: {'aid'});
+    await libs.rescan();
+    server.canDeleteOwnBooks = true;
+    (server.viewJson['books']['aid']['copies'][0]['locs'] as List).add('my-books/aid');
+    final s = await open();
+    final files = OwnBookFiles(s);
+    addTearDown(files.dispose);
+    final aid = s.book('aid')!;
+    expect(s.isServerBacked, isTrue);
+    expect(files.canDeleteBook(aid), isTrue);
+    expect(files.canDeleteBook(s.book('bees')!), isFalse, reason: 'the other book has only a downloaded-library copy');
+    expect(s.ownFilesOf(aid), isEmpty, reason: 'a browser must not enumerate local files for its host');
+    expect(s.ownCopiesOf(aid).single.library.folderName, 'my-books');
+    final before = server.views;
+    server.onDelete = (_) => server.viewJson['books']['aid']['title'] = 'The refreshed host view';
+    await files.deleteEverywhere(aid);
+    expect(server.deletedBooks, ['aid']);
+    expect(server.views, greaterThan(before));
+    expect(s.book('aid')?.title, 'The refreshed host view');
+    expect(File('${own.path}/packs/aid@1.cdoc').existsSync(), isTrue, reason: 'the browser path never deletes through dart:io');
+    expect(File('${own.path}/bookshelf/${sampleHash('aid')}.pdf').existsSync(), isTrue);
+    expect(server.sent, isEmpty, reason: 'deletion keeps the Bookshelves event history');
+  });
+
+  test('an older host does not offer own-book deletion or receive a delete request', () async {
+    writeBookLibrary(Directory('${tmp.path}/libraries'), 'my-books', const [('aid', 'Aid', '210', null)], own: true);
+    await libs.rescan();
+    (server.viewJson['books']['aid']['copies'][0]['locs'] as List).add('my-books/aid');
+    final s = await open();
+    final files = OwnBookFiles(s);
+    addTearDown(files.dispose);
+    expect(files.canDeleteEverywhere, isFalse);
+    expect(files.canDeleteBook(s.book('aid')!), isFalse);
+    await expectLater(files.deleteEverywhere(s.book('aid')!), throwsStateError);
+    expect(server.deletedBooks, isEmpty);
   });
 
   test('with the server down the books show from their catalogues, in Unsorted, and nothing can be placed', () async {

@@ -1,11 +1,27 @@
 # Fast validation and a deployable x64 helper for Linux integration checks.
 # Full x64/ARM64 packages remain the responsibility of server-release.yml.
+# The helper imports shared Dart sources directly, so app/core changes must run
+# its checks even when no file under server/helper changes.
 name: Linux helper
 on:
   push:
     branches: [rel-1.1, main]
     tags: ['**']
-    paths: ['server/helper/**', '.github/workflows/server-helper.yml']
+    paths:
+      - 'server/helper/**'
+      - 'server/packaging/**'
+      - 'app/lib/**'
+      - 'packages/cache_search/lib/**'
+      - '.github/workflows/server-helper.yml'
+      - '.github/workflows/server-release.yml'
+  pull_request:
+    paths:
+      - 'server/helper/**'
+      - 'server/packaging/**'
+      - 'app/lib/**'
+      - 'packages/cache_search/lib/**'
+      - '.github/workflows/server-helper.yml'
+      - '.github/workflows/server-release.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,7 +37,7 @@ jobs:
       - name: Resolve, analyze and test
         working-directory: server/helper
         run: |
-          dart pub get
+          dart pub get --enforce-lockfile
           dart analyze
           dart test
       - name: Compile helper
@@ -38,3 +54,17 @@ jobs:
           path: server/helper/build/
           retention-days: 7
           if-no-files-found: error
+
+  packaging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packaging shell syntax
+        run: |
+          sh -n server/packaging/install.sh
+          bash -n server/packaging/os-check.sh
+      - name: Installer and rollback regressions
+        # This suite stubs system commands and confines every path to a temporary
+        # directory. It deliberately refuses root and never installs a service.
+        run: sh server/packaging/test/install_test.sh

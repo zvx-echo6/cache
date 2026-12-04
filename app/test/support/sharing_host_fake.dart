@@ -33,9 +33,12 @@ class FakeSharingHost implements CoreTransport {
 
   /// When set, every `sharing.state` fails with it (a server that has no sharing host).
   Object? stateError;
+  String? entriesError;
+  bool bluetoothWanted = false;
+  Map<String, dynamic> bluetooth = {'supported': false, 'enabled': false, 'active': false};
 
   /// The methods a browser may call (SharingHost.browserMethods).
-  static const allowed = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys'};
+  static const allowed = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', 'entry_points', 'entry_point_set', 'entry_point_on', 'entry_point_remove'};
 
   /// The keys the server's keystore holds that can sync, by name, with their values: the values stay in here and no answer carries one.
   final Map<String, String> keyValues = {};
@@ -69,6 +72,10 @@ class FakeSharingHost implements CoreTransport {
       'error': null,
       'name': sync.name,
       'status': enabled ? await sync.call('status') : <String, dynamic>{},
+      'entries': [if (enabled) for (final entry in sync.entries) {...entry}],
+      'entries_error': entriesError,
+      'bluetooth_wanted': bluetoothWanted,
+      'bluetooth': {...bluetooth},
       'ask_since': 1,
       'settings_applied': settingsApplied,
       'private_included': privateIncluded.toList()..sort(),
@@ -103,6 +110,14 @@ class FakeSharingHost implements CoreTransport {
         return _snapshot();
       case 'sharing.setup':
         enabled = true;
+        return _snapshot();
+      case 'sharing.bluetooth':
+        if (args['on'] is! bool) throw const CacheSearchException('bad_args', '"on" is required');
+        if (args['on'] == true && bluetooth['supported'] != true) {
+          throw const CacheSearchException('unsupported', 'This Cache service does not have Linux Bluetooth support');
+        }
+        bluetoothWanted = args['on'] == true;
+        if (!bluetoothWanted) bluetooth = {...bluetooth, 'enabled': false, 'active': false, 'error': null};
         return _snapshot();
       case 'sharing.set_kind':
         final kind = args['kind'] as String;

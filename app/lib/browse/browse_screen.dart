@@ -142,12 +142,14 @@ class _BrowseScreenState extends State<BrowseScreen> {
   CdsShelfSource? _ownShelves;
   late final ShelfSource _shelves = widget.shelves ??
       (_ownShelves = CdsShelfSource(libs, pollEvery: const Duration(seconds: 10), server: b.device == null ? null : (widget.shelfServer ?? (plat.isWeb ? HttpShelfServer() : null))));
-  // On this device (not a browser on a Cache device): "Delete from all your devices" for books in the person's own libraries.
+  // Own-book deletion belongs to this device or the browser's host. The source
+  // checks host capability and sends only the book identity for a remote delete.
   late final BookFiles _files = widget.files ?? _ownFiles();
 
   BookFiles _ownFiles() {
     final s = _shelves;
-    return s is CdsShelfSource && b.device == null && !plat.isWeb ? OwnBookFiles(s, sharing: widget.sharing) : BookFilesUnavailable();
+    return s is CdsShelfSource && (s.isServerBacked || (b.device == null && !plat.isWeb))
+        ? OwnBookFiles(s, sharing: widget.sharing) : BookFilesUnavailable();
   }
   late final ShelfLookPrefs _looks = widget.looks ?? ShelfLookPrefs();
 

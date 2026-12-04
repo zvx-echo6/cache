@@ -1,7 +1,7 @@
 //! The chat model on the server, for the browser build of the app: `/api/llm/*`, protocol version 1 (written down in
 //! server/docs/llm-protocol.md). The browser runs the whole Ask loop (prompt, tools, citations) itself; only the model runs here.
 //!
-//! The protocol mirrors the app's native session, packages/cache_llama/lib/llama_session_io.dart: `load` is `cl_load` + `cl_info`,
+//! The generation messages follow the app's native session, packages/cache_llama/lib/llama_session_io.dart: `load` is `cl_load` + `cl_info`,
 //! `generate` is `cl_start`, then `cl_next` until -1 with `cl_partial` after each token, then `cl_finish` (see [`run_generation`]),
 //! with `max_tokens` counted by this layer (`cl_generated_tokens`) exactly as the app counts it, and `stop` is `cl_stop`.
 //!
@@ -9,14 +9,15 @@
 //! their place. Loading and generating are blocking (llama.cpp), so they run on worker threads, never on the async threads.
 
 use crate::library::ApiErr;
-use cache_embed::chat::{ChatModel, StartFailure, CHAT_DEFAULT_N_CTX, START_CONTEXT_FULL};
+use cache_embed::chat::{ChatModel, StartFailure, WarmResult, CHAT_DEFAULT_N_CTX, START_CONTEXT_FULL};
 use hyper::body::Bytes;
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The protocol version every request carries as `"v"`.
 pub const PROTOCOL_VERSION: i64 = 1;
@@ -44,18 +45,42 @@ fn err(status: u16, code: &'static str, message: impl Into<String>) -> ApiErr {
 /// The native chat calls (`ChatModel` is the real one; the tests use a fake).
 pub trait ChatBackend: Send + Sync {
     fn start(&self, request_json: &str) -> Result<(), StartFailure>;
+    fn stop_epoch(&self) -> Option<u64> {
+        None
+    }
+    fn start_with_epoch(&self, request_json: &str, _epoch: Option<u64>) -> Result<(), StartFailure> {
+        self.start(request_json)
+    }
+    fn warm(&self, _request_json: &str, _check_only: bool, _epoch: Option<u64>) -> Result<WarmResult, String> {
+        Ok(WarmResult { outcome: 3, tokens: 0 })
+    }
     /// `cl_next`: byte count of the token, -1 finished, -2 error.
     fn next(&self) -> i32;
     fn partial(&self) -> Option<String>;
     fn finish(&self) -> Option<String>;
     fn prompt_tokens(&self) -> i32;
     fn generated_tokens(&self) -> i32;
+    fn reused_tokens(&self) -> Option<i32> {
+        None
+    }
+    fn prefix_note(&self) -> Option<String> {
+        None
+    }
     fn stop(&self);
 }
 
 impl ChatBackend for ChatModel {
     fn start(&self, r: &str) -> Result<(), StartFailure> {
         ChatModel::start(self, r)
+    }
+    fn stop_epoch(&self) -> Option<u64> {
+        ChatModel::stop_epoch(self)
+    }
+    fn start_with_epoch(&self, r: &str, epoch: Option<u64>) -> Result<(), StartFailure> {
+        ChatModel::start_with_epoch(self, r, epoch)
+    }
+    fn warm(&self, r: &str, check_only: bool, epoch: Option<u64>) -> Result<WarmResult, String> {
+        ChatModel::warm(self, r, check_only, epoch)
     }
     fn next(&self) -> i32 {
         ChatModel::next(self)
@@ -71,6 +96,12 @@ impl ChatBackend for ChatModel {
     }
     fn generated_tokens(&self) -> i32 {
         ChatModel::generated_tokens(self)
+    }
+    fn reused_tokens(&self) -> Option<i32> {
+        ChatModel::reused_tokens(self)
+    }
+    fn prefix_note(&self) -> Option<String> {
+        ChatModel::prefix_note(self)
     }
     fn stop(&self) {
         ChatModel::stop(self)
@@ -335,6 +366,22 @@ pub fn parse_generate(body: &[u8]) -> Result<(Option<String>, Value), ApiErr> {
     }
 }
 
+/// Warm-up always names the model: a stale tab cannot warm a replacement model
+/// loaded by another tab. This endpoint accepts no filesystem/load options.
+pub fn parse_warm(body: &[u8]) -> Result<(String, Value, bool), ApiErr> {
+    let v = parse_body(body)?;
+    let model = v.get("model").and_then(Value::as_str).filter(|m| valid_model_id(m))
+        .ok_or_else(|| err(400, "bad_model", "warm requires a model id"))?;
+    let request = v.get("request").filter(|r| r.is_object())
+        .ok_or_else(|| err(400, "bad_json", "\"request\" (the warm request object) is required"))?;
+    let check_only = match v.get("check_only") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(err(400, "bad_json", "check_only must be true or false")),
+    };
+    Ok((model.to_string(), request.clone(), check_only))
+}
+
 /// The token cap of a request: llama_session_io.dart takes `max_tokens` only when it is an int above 0.
 pub fn max_tokens_of(request: &Value) -> Option<i64> {
     request.get("max_tokens").and_then(Value::as_i64).filter(|m| *m > 0)
@@ -384,6 +431,32 @@ pub fn done_event(raw: &str, prompt_tokens: i32, generated_tokens: i32) -> Value
     Value::Object(m)
 }
 
+/// Observations for one native request, using the same boundaries as the phone
+/// worker. Queueing and network delivery time are deliberately outside them.
+struct GenerationMetrics {
+    reused_tokens: Option<i32>,
+    start_ms: u64,
+    first_token_ms: Option<u64>,
+    total_ms: u64,
+    prefix_note: Option<String>,
+}
+
+fn done_event_with_metrics(raw: &str, prompt_tokens: i32, generated_tokens: i32, metrics: GenerationMetrics) -> Value {
+    let mut event = done_event(raw, prompt_tokens, generated_tokens);
+    event["start_ms"] = json!(metrics.start_ms);
+    event["total_ms"] = json!(metrics.total_ms);
+    if let Some(ms) = metrics.first_token_ms {
+        event["first_token_ms"] = json!(ms);
+    }
+    if let Some(n) = metrics.reused_tokens.filter(|n| *n >= 0 && *n <= prompt_tokens) {
+        event["reused_tokens"] = json!(n);
+    }
+    if let Some(note) = metrics.prefix_note.filter(|s| !s.is_empty()) {
+        event["prefix_note"] = json!(note);
+    }
+    event
+}
+
 // ---------------------------------------------------------------- the service
 
 struct Loaded {
@@ -413,6 +486,7 @@ pub struct LlmService {
 impl LlmService {
     /// `lib` is the path of libcache_llama (it need not exist: a load then says so).
     pub fn new(data: PathBuf, lib: PathBuf, embed_file: String) -> Arc<LlmService> {
+        let prefix = data.join("model-prefix");
         let loader = move |path: &Path, n_ctx: i32| -> Result<(Arc<dyn ChatBackend>, String), String> {
             #[cfg(target_arch = "x86_64")]
             if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
@@ -421,7 +495,8 @@ impl LlmService {
             if !lib.is_file() {
                 return Err(format!("The model library {} is not installed.", lib.display()));
             }
-            let (m, info) = ChatModel::load(&lib.to_string_lossy(), &path.to_string_lossy(), n_ctx)?;
+            std::fs::create_dir_all(&prefix).map_err(|e| format!("could not create the model prefix folder: {e}"))?;
+            let (m, info) = ChatModel::load_with_prefix(&lib.to_string_lossy(), &path.to_string_lossy(), n_ctx, Some(&prefix.to_string_lossy()))?;
             Ok((Arc::new(m) as Arc<dyn ChatBackend>, info))
         };
         LlmService::with_loader(data, embed_file, Box::new(loader))
@@ -612,11 +687,96 @@ impl LlmService {
             return;
         }
         let gen_id = crate::auth::hex(&crate::auth::random_bytes::<16>().unwrap_or([0; 16]));
+        let epoch = backend.stop_epoch();
+        let watch = match ClientDisconnectWatch::new(backend.clone(), tx.clone()) {
+            Ok(watch) => watch,
+            Err(_) => { send(error_event("internal", "could not watch the model connection")); return; }
+        };
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen_id.clone(), backend.clone()));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate_loop(backend.as_ref(), &gen_id, &request, &send)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate_loop(backend.as_ref(), &gen_id, &request, epoch, &send)));
+        // Join before the queue turn is released. A disconnected old request
+        // must never send a late stop into the next tab's generation.
+        drop(watch);
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if r.is_err() {
             send(error_event("internal", "The model engine crashed while answering"));
+        }
+    }
+
+    /// Warm-up uses the same bounded queue and disconnect ownership as a
+    /// generation. Its stream is opened before native work, so aborting fetch
+    /// also cancels queued or currently decoding warm-up without an unscoped stop.
+    pub fn run_warm(&self, model: String, request: Value, check_only: bool, tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
+        let timeout = Duration::from_millis(self.send_timeout_ms.load(Ordering::SeqCst));
+        let send = |event| send_event(&tx, event, timeout);
+        let _turn = match self.queue.acquire(|position| { send(queued_event(position)); }, || tx.is_closed()) {
+            Ok(turn) => turn,
+            Err(Denied::Cancelled) => return,
+            Err(Denied::Busy) => { send(error_event("busy", "too many requests are waiting for the model")); return; }
+        };
+        let backend = {
+            let slot = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(loaded) if loaded.id == model => loaded.backend.clone(),
+                Some(_) => { send(error_event("model_changed", "The model on the server changed")); return; }
+                None => { send(error_event("no_model", "No model is loaded")); return; }
+            }
+        };
+        let epoch = backend.stop_epoch();
+        let watch = match ClientDisconnectWatch::new(backend.clone(), tx.clone()) {
+            Ok(watch) => watch,
+            Err(_) => { send(error_event("internal", "could not watch the model connection")); return; }
+        };
+        let id = crate::auth::hex(&crate::auth::random_bytes::<16>().unwrap_or([0; 16]));
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), backend.clone()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !send(started_event(&id)) { return; }
+            match backend.warm(&request.to_string(), check_only, epoch) {
+                Ok(result) if (0..=3).contains(&result.outcome) && result.tokens >= 0 => {
+                    let outcome = match result.outcome { 0 => "covered", 1 => "read", 2 => "stopped", _ => "skipped" };
+                    send(json!({"type": "warm", "outcome": outcome, "tokens": result.tokens}));
+                }
+                Ok(_) => { send(error_event("warm_failed", "The model returned an invalid warm result")); }
+                Err(message) => { send(error_event("warm_failed", &message)); }
+            }
+        }));
+        drop(watch);
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if result.is_err() { send(error_event("internal", "The model engine stopped while reading the prompt")); }
+    }
+}
+
+/// Exactly one watcher per active queue turn, never one per waiting request.
+/// Native stop is thread-safe and can interrupt prefill while no events exist.
+struct ClientDisconnectWatch {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClientDisconnectWatch {
+    fn new(backend: Arc<dyn ChatBackend>, tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) -> std::io::Result<Self> {
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let thread = std::thread::Builder::new().name("cache-model-connection".into()).spawn(move || {
+            while !finished.load(Ordering::Acquire) {
+                if tx.is_closed() {
+                    // Repeat while this turn is alive: legacy cl_start can clear
+                    // an earlier stop. The join prevents this reaching a successor.
+                    backend.stop();
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+        })?;
+        Ok(Self { done, thread: Some(thread) })
+    }
+}
+
+impl Drop for ClientDisconnectWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
         }
     }
 }
@@ -641,10 +801,21 @@ fn send_event(tx: &tokio::sync::mpsc::Sender<std::io::Result<Bytes>>, ev: Value,
     }
 }
 
-/// The worker of llama_session_io.dart (`case 'generate'`), call for call. `send` returns false once the client is gone.
-fn generate_loop(b: &dyn ChatBackend, gen_id: &str, request: &Value, send: &dyn Fn(Value) -> bool) {
+/// The generation loop and observations of llama_session_io.dart (`case 'generate'`). `send` returns false once the client is gone.
+fn generate_loop(b: &dyn ChatBackend, gen_id: &str, request: &Value, epoch: Option<u64>, send: &dyn Fn(Value) -> bool) {
+    let clock = Instant::now();
+    let sending = Cell::new(Duration::ZERO);
+    let send = |event| {
+        let began = Instant::now();
+        let sent = send(event);
+        sending.set(sending.get() + began.elapsed());
+        sent
+    };
+    // A slow browser can back up the event channel. That wait is not model
+    // inference time and must not inflate the phone-comparable measurements.
+    let elapsed_ms = || clock.elapsed().saturating_sub(sending.get()).as_millis() as u64;
     // jsonEncode(request): the whole map goes to the native layer ("max_tokens" is ignored there).
-    if let Err(f) = b.start(&request.to_string()) {
+    if let Err(f) = b.start_with_epoch(&request.to_string(), epoch) {
         // -3 (by the code, never the text): the prompt does not fit the context, the chat is full.
         if f.code == START_CONTEXT_FULL {
             send(error_event("context_full", CONTEXT_FULL));
@@ -653,6 +824,8 @@ fn generate_loop(b: &dyn ChatBackend, gen_id: &str, request: &Value, send: &dyn 
         }
         return;
     }
+    let start_ms = elapsed_ms();
+    let mut first_token_ms = None;
     let max_tokens = max_tokens_of(request);
     // cl_start has cleared the stop flag by now, so a stop that comes for this id from here on is not lost.
     let mut gone = false;
@@ -664,6 +837,11 @@ fn generate_loop(b: &dyn ChatBackend, gen_id: &str, request: &Value, send: &dyn 
         let n = b.next();
         if n < 0 {
             break n;
+        }
+        // A generated special token still counts as the first token, as in the
+        // phone worker, even when it emits no visible bytes yet.
+        if first_token_ms.is_none() {
+            first_token_ms = Some(elapsed_ms());
         }
         // The cap: the answer is what was generated up to it (cl_finish parses it as after a stop).
         let capped = max_tokens.is_some_and(|m| i64::from(b.generated_tokens()) >= m);
@@ -688,8 +866,15 @@ fn generate_loop(b: &dyn ChatBackend, gen_id: &str, request: &Value, send: &dyn 
         send(error_event("generation_failed", GENERATION_FAILED));
         return;
     }
+    let prefix_note = b.prefix_note();
     let fin = b.finish().unwrap_or_else(|| EMPTY_MESSAGE.to_string());
-    send(done_event(&fin, b.prompt_tokens(), b.generated_tokens()));
+    send(done_event_with_metrics(&fin, b.prompt_tokens(), b.generated_tokens(), GenerationMetrics {
+        reused_tokens: b.reused_tokens(),
+        start_ms,
+        first_token_ms,
+        total_ms: elapsed_ms(),
+        prefix_note,
+    }));
 }
 
 #[cfg(test)]
@@ -704,10 +889,14 @@ mod tests {
         tokens: i32,
         fail_after: Option<i32>,
         fail_start: Option<i32>,
+        reused: Option<i32>,
+        prefix: Option<String>,
         made: AtomicI32,
         stopped: AtomicBool,
         stops: AtomicI32,
         starts: AtomicI32,
+        warms: AtomicI32,
+        wait_for_stop: AtomicBool,
         last_request: Mutex<String>,
         /// start() waits for a message here when set (to hold a generation open)
         hold: Mutex<Option<mpsc::Receiver<()>>>,
@@ -719,13 +908,27 @@ mod tests {
                 tokens,
                 fail_after: None,
                 fail_start: None,
+                reused: None,
+                prefix: None,
                 made: AtomicI32::new(0),
                 stopped: AtomicBool::new(false),
                 stops: AtomicI32::new(0),
                 starts: AtomicI32::new(0),
+                warms: AtomicI32::new(0),
+                wait_for_stop: AtomicBool::new(false),
                 last_request: Mutex::new(String::new()),
                 hold: Mutex::new(None),
             })
+        }
+
+        fn wait_if_requested(&self) {
+            if self.wait_for_stop.swap(false, Ordering::SeqCst) {
+                let began = Instant::now();
+                while !self.stopped.load(Ordering::SeqCst) {
+                    assert!(began.elapsed() < Duration::from_secs(5), "native prefill was never cancelled");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
         }
     }
 
@@ -742,7 +945,15 @@ mod tests {
             if let Some(rx) = self.hold.lock().unwrap().take() {
                 let _ = rx.recv();
             }
+            self.wait_if_requested();
             Ok(())
+        }
+        fn warm(&self, request: &str, check_only: bool, _epoch: Option<u64>) -> Result<WarmResult, String> {
+            self.stopped.store(false, Ordering::SeqCst);
+            self.warms.fetch_add(1, Ordering::SeqCst);
+            *self.last_request.lock().unwrap() = json!({"request": serde_json::from_str::<Value>(request).unwrap(), "check_only": check_only}).to_string();
+            self.wait_if_requested();
+            Ok(WarmResult { outcome: if self.stopped.load(Ordering::SeqCst) { 2 } else { 1 }, tokens: 7 })
         }
         fn next(&self) -> i32 {
             if self.stopped.load(Ordering::SeqCst) {
@@ -769,6 +980,12 @@ mod tests {
         }
         fn generated_tokens(&self) -> i32 {
             self.made.load(Ordering::SeqCst)
+        }
+        fn reused_tokens(&self) -> Option<i32> {
+            self.reused
+        }
+        fn prefix_note(&self) -> Option<String> {
+            self.prefix.clone()
         }
         fn stop(&self) {
             self.stops.fetch_add(1, Ordering::SeqCst);
@@ -802,6 +1019,123 @@ mod tests {
 
     fn types(evs: &[Value]) -> Vec<&str> {
         evs.iter().map(|e| e["type"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn disconnect_cancels_native_prefill_without_waiting_for_its_first_event() {
+        let d = TempDir::new("llm-prefill-disconnect");
+        let fake = Fake::new(1);
+        fake.wait_for_stop.store(true, Ordering::SeqCst);
+        let service = service(&d, fake.clone());
+        service.load("chat-a.gguf", 8192).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (done, finished) = mpsc::channel();
+        let worker_service = service.clone();
+        let worker = std::thread::spawn(move || {
+            worker_service.run_generation(None, json!({"messages": []}), tx);
+            done.send(()).unwrap();
+        });
+        let began = Instant::now();
+        while fake.starts.load(Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // start() is blocked and no started/partial event has been emitted.
+        drop(rx);
+        finished.recv_timeout(Duration::from_secs(2)).expect("disconnected prefill held the model queue");
+        worker.join().unwrap();
+        let stops = fake.stops.load(Ordering::SeqCst);
+        assert!(stops > 0);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.run_generation(None, json!({"messages": []}), tx);
+        assert_eq!(types(&collect(rx)).last(), Some(&"done"));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), stops, "an old watcher stopped the next request");
+    }
+
+    #[test]
+    fn warm_requires_the_selected_model_and_preserves_native_results() {
+        let d = TempDir::new("llm-warm");
+        let fake = Fake::new(1);
+        let service = service(&d, fake.clone());
+        service.load("chat-a.gguf", 8192).unwrap();
+        let request = json!({"messages": [{"role": "system", "content": "rules"}]});
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.run_warm("different.gguf".into(), request.clone(), true, tx);
+        assert_eq!(collect(rx)[0]["code"], "model_changed");
+        assert_eq!(fake.warms.load(Ordering::SeqCst), 0);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.run_warm("chat-a.gguf".into(), request.clone(), true, tx);
+        let events = collect(rx);
+        assert_eq!(types(&events), ["started", "warm"]);
+        assert_eq!(events[1], json!({"type": "warm", "outcome": "read", "tokens": 7}));
+        assert_eq!(serde_json::from_str::<Value>(&fake.last_request.lock().unwrap()).unwrap(), json!({"request": request, "check_only": true}));
+        for bad in [br#"{"v":1,"request":{}}"#.as_slice(), br#"{"v":1,"model":"../m.gguf","request":{}}"#, br#"{"v":1,"model":"m.gguf","request":{},"check_only":1}"#] {
+            assert_eq!(parse_warm(bad).unwrap_err().status, 400);
+        }
+    }
+
+    #[test]
+    fn cancelling_active_warm_does_not_cancel_the_next_question() {
+        let d = TempDir::new("llm-warm-cancel");
+        let fake = Fake::new(1);
+        fake.wait_for_stop.store(true, Ordering::SeqCst);
+        let service = service(&d, fake.clone());
+        service.load("chat-a.gguf", 8192).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (done, finished) = mpsc::channel();
+        let worker_service = service.clone();
+        let worker = std::thread::spawn(move || {
+            worker_service.run_warm("chat-a.gguf".into(), json!({"messages": []}), false, tx);
+            done.send(()).unwrap();
+        });
+        let began = Instant::now();
+        while fake.warms.load(Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(rx);
+        finished.recv_timeout(Duration::from_secs(2)).expect("cancelled warm held the model queue");
+        worker.join().unwrap();
+        let stops = fake.stops.load(Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        service.run_generation(None, json!({"messages": []}), tx);
+        assert_eq!(types(&collect(rx)).last(), Some(&"done"));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), stops);
+    }
+
+    #[test]
+    fn cancelling_queued_warm_leaves_the_running_question_alone() {
+        let d = TempDir::new("llm-warm-queued-cancel");
+        let fake = Fake::new(1);
+        let (release, held) = mpsc::channel();
+        *fake.hold.lock().unwrap() = Some(held);
+        let service = service(&d, fake.clone());
+        service.load("chat-a.gguf", 8192).unwrap();
+        let (active_tx, active_rx) = tokio::sync::mpsc::channel(16);
+        let active_service = service.clone();
+        let active = std::thread::spawn(move || active_service.run_generation(None, json!({"messages": []}), active_tx));
+        let began = Instant::now();
+        while fake.starts.load(Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (done, finished) = mpsc::channel();
+        let warm_service = service.clone();
+        let warm = std::thread::spawn(move || {
+            warm_service.run_warm("chat-a.gguf".into(), json!({"messages": []}), false, tx);
+            done.send(()).unwrap();
+        });
+        let queued = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&queued).unwrap()["type"], "queued");
+        drop(rx);
+        finished.recv_timeout(Duration::from_secs(2)).expect("cancelled queued warm retained its turn");
+        warm.join().unwrap();
+        assert_eq!(fake.warms.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.stops.load(Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        active.join().unwrap();
+        assert_eq!(types(&collect(active_rx)).last(), Some(&"done"));
     }
 
     #[test]
@@ -1054,9 +1388,48 @@ mod tests {
         assert!(evs[0]["id"].as_str().is_some_and(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(evs[1]["content"], "t1");
         assert_eq!((evs[4]["content"].clone(), evs[4]["prompt_tokens"].clone(), evs[4]["generated_tokens"].clone()), (json!("all3"), json!(7), json!(3)));
+        let done = &evs[4];
+        let start = done["start_ms"].as_u64().unwrap();
+        let first = done["first_token_ms"].as_u64().unwrap();
+        let total = done["total_ms"].as_u64().unwrap();
+        assert!(start <= first && first <= total);
+        assert!(done.get("reused_tokens").is_none());
+        assert!(done.get("prefix_note").is_none());
         // the native layer got the request whole
         let sent: Value = serde_json::from_str(&fake.last_request.lock().unwrap()).unwrap();
         assert_eq!(sent, req);
+    }
+
+    #[test]
+    fn a_generation_carries_native_reuse_and_prefix_observations() {
+        let d = TempDir::new("llm-observations");
+        let mut fake = Fake::new(2);
+        Arc::get_mut(&mut fake).unwrap().reused = Some(4);
+        Arc::get_mut(&mut fake).unwrap().prefix = Some("Prompt prefix restored (4 tokens, 1 ms)".into());
+        let s = service(&d, fake);
+        s.load("chat-a.gguf", 8192).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        s.run_generation(None, json!({"messages": []}), tx);
+        let evs = collect(rx);
+        let done = evs.last().unwrap();
+        assert_eq!(done["reused_tokens"], 4);
+        assert_eq!(done["prefix_note"], "Prompt prefix restored (4 tokens, 1 ms)");
+        assert_eq!(done["prompt_tokens"], 7);
+        assert_eq!(done["generated_tokens"], 2);
+    }
+
+    #[test]
+    fn a_generation_without_tokens_has_no_first_token_time() {
+        let d = TempDir::new("llm-no-tokens");
+        let s = service(&d, Fake::new(0));
+        s.load("chat-a.gguf", 8192).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        s.run_generation(None, json!({"messages": []}), tx);
+        let evs = collect(rx);
+        let done = evs.last().unwrap();
+        assert_eq!(done["type"], "done");
+        assert!(done.get("first_token_ms").is_none());
+        assert!(done["start_ms"].as_u64().unwrap() <= done["total_ms"].as_u64().unwrap());
     }
 
     /// Replays recorded native outputs (cl_partial / cl_finish text) from the parity fixture.
@@ -1133,6 +1506,22 @@ mod tests {
             assert_eq!(got[0]["type"], "started");
             assert!(got[0]["id"].as_str().is_some_and(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit())));
             got[0]["id"] = json!("ID");
+            // Runtime observations have no deterministic value in the recorded
+            // fixture. Verify their contract before comparing message content.
+            for event in &mut got {
+                if event["type"] == "done" {
+                    let start = event["start_ms"].as_u64().unwrap();
+                    let total = event["total_ms"].as_u64().unwrap();
+                    assert!(start <= total);
+                    if let Some(first) = event.get("first_token_ms") {
+                        assert!((start..=total).contains(&first.as_u64().unwrap()));
+                    }
+                    let object = event.as_object_mut().unwrap();
+                    object.remove("start_ms");
+                    object.remove("first_token_ms");
+                    object.remove("total_ms");
+                }
+            }
             let want: Vec<Value> = case["events"].as_array().unwrap().clone();
             assert_eq!(got, want, "case {}", case["name"]);
         }
@@ -1222,7 +1611,7 @@ mod tests {
         drop(rx);
         hold_tx.send(()).unwrap();
         t.join().unwrap();
-        assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+        assert!(fake.stops.load(Ordering::SeqCst) >= 1);
         assert!(fake.made.load(Ordering::SeqCst) < 5, "it ran on after the client left");
         // the turn was given back: the next generation runs
         let (tx, rx) = tokio::sync::mpsc::channel(64);

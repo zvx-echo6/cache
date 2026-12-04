@@ -19,5 +19,5 @@ pub use host::{CoreBluetoothRestorationIdentifiers, CoreBluetoothRestorationIden
 ))]
 pub use host::{PreparedAutoBle, PreparedAutoBluetoothLe};
 #[cfg(all(feature = "bluetooth-auto", target_os = "linux"))]
-pub use linux::{BluerBackend, BluerError};
+pub use linux::{BluerBackend, BluerError, BluerStatus};
 pub use runtime::{BluetoothAuto, BluetoothAutoStatus, BluetoothPeer};

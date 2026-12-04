@@ -268,6 +268,14 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
   /// A browser: Cache Server's shelves, and its folders' files. Null on a phone and on desktop.
   final ShelfServer? _server;
   final DeviceFiles? _files;
+  bool _serverDeletesOwnBooks = false;
+
+  /// The libraries belong to a host, rather than this app's filesystem.
+  bool get isServerBacked => _server != null;
+
+  /// Older hosts do not expose the own-book delete operation. A failed view is
+  /// read-only until the host has answered again.
+  bool get canDeleteOwnBooks => !_readOnly && (_server == null || _serverDeletesOwnBooks);
   final Future<String?> Function()? _deviceId;
   final Future<List<String>> Function()? _ownIds;
   final Future<Directory?> Function() _dirOf;
@@ -695,9 +703,11 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
       }
       final v = await server.view();
       if (_disposed) return;
+      _serverDeletesOwnBooks = v.canDeleteOwnBooks;
       _apply(libs, v.view);
     } catch (_) {
       if (_disposed) return;
+      _serverDeletesOwnBooks = false;
       _apply(libs, null);
     }
   }
@@ -1228,18 +1238,16 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
     return [...packs, 'bookshelf/$pdfHash.pdf'];
   }
 
-  /// The files of [book] in the person's own libraries on this device (My books), which "Delete from all your devices" removes:
-  /// each copy's packs (every version of its document) and its PDF (`bookshelf/<copy>.pdf`). A copy in a downloaded or shared
-  /// library is not the person's to delete and is not listed. Empty when the book has none here.
-  List<({LibraryItem library, String docId, String copy, List<File> packs, File pdf})> ownFilesOf(ShelfBook book) {
+  /// Own-library identities from the resolved view, with no filesystem access.
+  /// Browser controls use these too; the host checks ownership again on delete.
+  List<({LibraryItem library, String docId, String copy})> ownCopiesOf(ShelfBook book) {
     final _ViewBook vb;
     try {
       vb = _vb(book);
     } catch (_) {
       return const [];
     }
-    final sep = Platform.pathSeparator;
-    final out = <({LibraryItem library, String docId, String copy, List<File> packs, File pdf})>[];
+    final out = <({LibraryItem library, String docId, String copy})>[];
     for (final c in vb.copies) {
       final copy = c['copy'] as String?;
       if (copy == null) continue;
@@ -1250,10 +1258,23 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         final (lid, doc) = (l.substring(0, slash), l.substring(slash + 1));
         final lb = _libs.where((x) => x.id == lid).firstOrNull;
         if (lb == null || lb.item.settings?['own'] != true || !isOwnLibraryFolderName(lb.item.folderName)) continue;
-        final targets = deleteTargets(lb.item.path, doc, lb.docs[doc]?.hash ?? copy);
-        File at(String rel) => File('${lb.item.path}$sep${rel.replaceAll('/', sep)}');
-        out.add((library: lb.item, docId: doc, copy: copy, packs: [for (final t in targets) if (t.startsWith('packs/')) at(t)], pdf: at(targets.last)));
+        out.add((library: lb.item, docId: doc, copy: copy));
       }
+    }
+    return out;
+  }
+
+  /// The local files removed by an own-book delete: every pack version and the
+  /// content-addressed PDF. A browser never enumerates host paths through dart:io.
+  List<({LibraryItem library, String docId, String copy, List<File> packs, File pdf})> ownFilesOf(ShelfBook book) {
+    if (_server != null) return const [];
+    final sep = Platform.pathSeparator;
+    final out = <({LibraryItem library, String docId, String copy, List<File> packs, File pdf})>[];
+    for (final c in ownCopiesOf(book)) {
+      final lb = _libs.firstWhere((l) => identical(l.item, c.library));
+      final targets = deleteTargets(c.library.path, c.docId, lb.docs[c.docId]?.hash ?? c.copy);
+      File at(String rel) => File('${c.library.path}$sep${rel.replaceAll('/', sep)}');
+      out.add((library: c.library, docId: c.docId, copy: c.copy, packs: [for (final t in targets) if (t.startsWith('packs/')) at(t)], pdf: at(targets.last)));
     }
     return out;
   }
@@ -1267,6 +1288,14 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
   /// a kill before the PDF leaves only a PDF nothing lists, and the rebuild runs at the next start if it did not here.
   /// Returns the number of copies deleted.
   Future<int> deleteOwnBook(ShelfBook book) async {
+    final server = _server;
+    if (server != null) {
+      if (!canDeleteOwnBooks || ownCopiesOf(book).isEmpty) throw StateError('the book cannot be deleted from this host');
+      final count = await server.deleteOwnBook(book.id);
+      _signature = '';
+      await _read();
+      return count;
+    }
     final files = ownFilesOf(book);
     if (files.isEmpty) throw StateError('the book has no copy in your own libraries on this device');
     for (final f in files) {

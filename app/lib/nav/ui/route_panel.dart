@@ -275,7 +275,7 @@ class RoutePanel extends StatelessWidget {
                         onPressed: !ready || r.maneuvers.isEmpty ? null : onNextTurn,
                         child: const FittedBox(fit: BoxFit.scaleDown, child: Text('Turns', maxLines: 1, softWrap: false)),
                       );
-                final start = FilledButton(
+                final start = nav.supportsLiveNavigation ? FilledButton(
                   key: const ValueKey('route-start'),
                   style: FilledButton.styleFrom(minimumSize: const Size(0, 48), padding: const EdgeInsets.symmetric(horizontal: 14)),
                   onPressed: ready ? nav.start : null,
@@ -284,7 +284,7 @@ class RoutePanel extends StatelessWidget {
                     fit: BoxFit.scaleDown,
                     child: Row(mainAxisSize: MainAxisSize.min, children: [Icon(Icons.navigation, size: 20), SizedBox(width: 8), Text('Start', maxLines: 1, softWrap: false)]),
                   ),
-                );
+                ) : null;
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -293,8 +293,9 @@ class RoutePanel extends StatelessWidget {
                     if (!big) const SizedBox(height: 8),
                     Row(
                       children: [
-                        if (turns != null) ...[Expanded(child: turns), const SizedBox(width: 8)],
-                        Expanded(child: start),
+                        if (turns != null) Expanded(child: turns),
+                        if (turns != null && start != null) const SizedBox(width: 8),
+                        if (start != null) Expanded(child: start),
                       ],
                     ),
                   ],

@@ -95,6 +95,10 @@ class AppState extends ChangeNotifier {
   /// A browser: the model files are the server's (list, delete, upload); there is no models folder here.
   final ServerModels? _server;
 
+  /// Only a local model belongs to this app lifecycle. A server model is shared
+  /// by every browser, so an idle tab cannot release it for the other tabs.
+  bool get modelIsLocal => _server == null;
+
   /// The device's free memory (a test hook; the system's reading by default).
   final Future<MemoryReading?> Function() memory;
 
@@ -674,8 +678,10 @@ class AppState extends ChangeNotifier {
   }
 
   /// Lets the model go from memory, keeping it the chosen one ([resting]): Android said memory is short. It loads again when Ask
-  /// opens ([wake]). Not while one loads.
+  /// opens ([wake]). Not while one loads. Server models are shared: only the
+  /// explicit [unload] action may unload one from a browser.
   Future<void> release() async {
+    if (!modelIsLocal) return;
     final a = active;
     if (loading != null || a == null) return;
     resting = a;
