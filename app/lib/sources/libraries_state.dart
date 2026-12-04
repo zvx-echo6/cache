@@ -584,12 +584,15 @@ class LibrariesState extends ChangeNotifier {
   /// Starts the keyword index of every installed library that should have one and has not (the app was closed while it was
   /// being built, or the index was removed).
   void _resumeIndexes() {
+    if (_disposed) return;
     final core = sources.core;
     if (core == null) return;
     for (final l in libraries) {
       final s = statusOf(l);
       if (s == null || s.id == null || s.error != null || s.opening || s.updating || s.indexed || s.building) continue;
-      if (_keywordOff(l) || _indexJobs.containsKey(l.path) || _indexFailed.containsKey(l.path)) continue;
+      if (_keywordOff(l) || _indexProgress.containsKey(l.path) || _indexJobs.containsKey(l.path) || _indexFailed.containsKey(l.path)) continue;
+      // Reserve the start before awaiting its handle: another rescan can arrive meanwhile.
+      _indexProgress[l.path] = null;
       final f = _indexInstalled(core, l);
       _pending.add(f);
       unawaited(f.whenComplete(() => _pending.remove(f)));
@@ -599,22 +602,25 @@ class LibrariesState extends ChangeNotifier {
   Future<void> _indexInstalled(SearchCore core, LibraryItem l) async {
     try {
       final job = await core.startJob('index_library', _indexParams(l.shardPath, l.indexPath, l.settings));
-      _indexJobs[l.path] = job;
-      _indexProgress[l.path] = null;
-      notifyListeners();
+      if (!_disposed) {
+        _indexJobs[l.path] = job;
+        _indexProgress[l.path] = null;
+        notifyListeners();
+      }
       final p = await _wait(job, (f) {
+        if (_disposed) return;
         _indexProgress[l.path] = f;
         notifyListeners();
       });
-      if (p.state == JobState.failed) _indexFailed[l.path] = p.errorMessage ?? 'The search index could not be built';
+      if (!_disposed && p.state == JobState.failed) _indexFailed[l.path] = p.errorMessage ?? 'The search index could not be built';
     } on CacheSearchException catch (e) {
-      if (e.code != 'busy') _indexFailed[l.path] = e.message;
+      if (!_disposed && e.code != 'busy') _indexFailed[l.path] = e.message;
     } finally {
       _indexJobs.remove(l.path);
       _indexProgress.remove(l.path);
       if (!_disposed) {
         await sources.refresh();
-        notifyListeners();
+        if (!_disposed) notifyListeners();
       }
     }
   }

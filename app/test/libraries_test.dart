@@ -266,6 +266,86 @@ String _lib({int docs = 3, String id = 'manuals', Object? version = '1', String 
       'fails_to_open': failsToOpen,
     });
 
+class _IndexLifetimeJob implements CoreJobHandle {
+  final firstEntered = Completer<void>();
+  final secondEntered = Completer<void>();
+  final first = Completer<JobProgress>();
+  final second = Completer<JobProgress>();
+  final freed = Completer<void>();
+  int progressCalls = 0;
+  int freeCalls = 0;
+
+  @override
+  Future<JobProgress> progress() {
+    progressCalls++;
+    if (progressCalls == 1) {
+      firstEntered.complete();
+      return first.future;
+    }
+    if (!secondEntered.isCompleted) secondEntered.complete();
+    return second.future;
+  }
+
+  @override
+  Future<void> free() async {
+    freeCalls++;
+    if (!freed.isCompleted) freed.complete();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _IndexLifetimeCore implements SearchCore {
+  final starts = <Completer<CoreJobHandle>>[];
+  void Function()? onStart;
+
+  @override
+  Future<CoreJobHandle> startJob(String kind, Map<String, dynamic> params) {
+    expect(kind, 'index_library');
+    onStart?.call();
+    final result = Completer<CoreJobHandle>();
+    starts.add(result);
+    return result.future;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _IndexLifetimeSources extends SourcesState {
+  _IndexLifetimeSources(this.indexCore);
+  final _IndexLifetimeCore indexCore;
+  bool indexed = false;
+  bool building = false;
+  int refreshCalls = 0;
+  Future<void> Function()? refreshWork;
+
+  @override
+  SearchCore get core => indexCore;
+  @override
+  Future<SearchCore?> whenCoreReady() async => indexCore;
+  @override
+  Future<void> refresh() async {
+    refreshCalls++;
+    await refreshWork?.call();
+  }
+
+  @override
+  SourceStatus? statusAt(String path) => SourceStatus(
+    id: 'lifetime',
+    kind: 'library',
+    path: path,
+    title: 'Lifetime',
+    indexed: indexed,
+    building: building,
+    stale: false,
+    opening: false,
+    updating: false,
+    docs: 3,
+  );
+}
+
 void main() {
   late Directory tmp;
   late SourcesState sources;
@@ -321,6 +401,221 @@ void main() {
     try {
       tmp.deleteSync(recursive: true);
     } catch (_) {}
+  });
+
+  group('installed index lifetime', () {
+    const running = JobProgress(state: JobState.running, done: 1, total: 2);
+    const done = JobProgress(state: JobState.done, done: 2, total: 2);
+
+    Future<(_IndexLifetimeCore, _IndexLifetimeSources)> prepare({
+      bool markBuilding = true,
+    }) async {
+      final core = _IndexLifetimeCore();
+      final state = _IndexLifetimeSources(core);
+      if (markBuilding) core.onStart = () => state.building = true;
+      sources = state;
+      final dir = Directory('${tmp.path}/libraries/lifetime')
+        ..createSync(recursive: true);
+      File('${dir.path}/cache-library.json').writeAsStringSync(
+        jsonEncode({
+          'format': 1,
+          'library_id': 'lifetime',
+          'title': 'Lifetime',
+          'fields': {'text': 'text'},
+        }),
+      );
+      Directory('${dir.path}/shard').createSync();
+      libs = LibrariesState(
+        sources: sources,
+        downloader: _FakeDownloader({}),
+        dirOverride: Directory('${tmp.path}/libraries'),
+        pollInterval: Duration.zero,
+      );
+      await libs.init();
+      return (core, state);
+    }
+
+    Future<void> collectErrors(
+      List<Object> errors,
+      Future<void> Function() body,
+    ) async {
+      await runZonedGuarded(body, (error, stack) => errors.add(error));
+      // Deliver unhandled completion-chain errors after all explicit job barriers finish.
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    Future<void> drained(List<Object> errors) =>
+        libs.whenIdle().catchError((Object error) {
+          errors.add(error);
+        });
+
+    test(
+      'dispose while startJob is awaiting still drains and frees the admitted job',
+      () async {
+        final errors = <Object>[];
+        final job = _IndexLifetimeJob();
+        await collectErrors(errors, () async {
+          final (core, state) = await prepare();
+          expect(core.starts, hasLength(1));
+          final refreshes = state.refreshCalls;
+          disposeBoth();
+          core.starts.single.complete(job);
+          job.first.complete(done);
+          await drained(errors);
+          expect(state.refreshCalls, refreshes);
+        });
+        expect(errors, isEmpty);
+        expect(job.progressCalls, 1);
+        expect(job.freeCalls, 1);
+      },
+    );
+
+    test(
+      'dispose during progress leaves polling and job cleanup intact without notifying',
+      () async {
+        final errors = <Object>[];
+        final job = _IndexLifetimeJob();
+        await collectErrors(errors, () async {
+          final (core, _) = await prepare();
+          core.starts.single.complete(job);
+          await job.firstEntered.future;
+          disposeBoth();
+          job.first.complete(running);
+          await Future.any([job.secondEntered.future, job.freed.future]);
+          if (job.secondEntered.isCompleted) job.second.complete(done);
+          await drained(errors);
+        });
+        expect(errors, isEmpty);
+        expect(job.progressCalls, 2);
+        expect(job.freeCalls, 1);
+      },
+    );
+
+    test(
+      'dispose during final source refresh does not notify after the await',
+      () async {
+        final errors = <Object>[];
+        final job = _IndexLifetimeJob();
+        await collectErrors(errors, () async {
+          final (core, state) = await prepare();
+          core.starts.single.complete(job);
+          await job.firstEntered.future;
+          final entered = Completer<void>();
+          final release = Completer<void>();
+          state.refreshWork = () {
+            entered.complete();
+            return release.future;
+          };
+          job.first.complete(done);
+          await entered.future;
+          disposeBoth();
+          release.complete();
+          await drained(errors);
+        });
+        expect(errors, isEmpty);
+        expect(job.freeCalls, 1);
+      },
+    );
+
+    test(
+      'an active job reports progress then refreshes the ready library and frees once',
+      () async {
+        final (core, state) = await prepare();
+        final job = _IndexLifetimeJob();
+        var notifications = 0;
+        libs.addListener(() => notifications++);
+        state.refreshWork = () async {
+          state.indexed = true;
+          state.building = false;
+        };
+        core.starts.single.complete(job);
+        await job.firstEntered.future;
+        job.first.complete(running);
+        await job.secondEntered.future;
+        expect(libs.indexFraction(libs.libraries.single), .5);
+        expect(libs.phaseOf(libs.libraries.single), LibraryPhase.indexing);
+        job.second.complete(done);
+        await libs.whenIdle();
+        expect(libs.phaseOf(libs.libraries.single), LibraryPhase.ready);
+        expect(notifications, greaterThanOrEqualTo(3));
+        expect(job.freeCalls, 1);
+      },
+    );
+
+    test(
+      'rescans share an index start that has not returned its handle yet',
+      () async {
+        final (core, state) = await prepare(markBuilding: false);
+        await libs.rescan();
+        await Future<void>.delayed(Duration.zero);
+        final starts = core.starts.length;
+        state.indexed = true;
+        final jobs = <_IndexLifetimeJob>[];
+        for (final start in core.starts) {
+          final job = _IndexLifetimeJob();
+          jobs.add(job);
+          job.first.complete(done);
+          start.complete(job);
+        }
+        await libs.whenIdle();
+        expect(
+          starts,
+          1,
+          reason: 'reserve the library before awaiting startJob',
+        );
+        expect(jobs.every((job) => job.freeCalls == 1), isTrue);
+      },
+    );
+
+    test(
+      'a refused busy start releases its reservation for the next rescan',
+      () async {
+        final (core, state) = await prepare();
+        core.starts.single.completeError(
+          const CacheSearchException('busy', 'Already indexing'),
+        );
+        await libs.whenIdle();
+        state.building = false;
+        await libs.rescan();
+        expect(core.starts, hasLength(2));
+        final job = _IndexLifetimeJob();
+        state.indexed = true;
+        state.building = false;
+        job.first.complete(done);
+        core.starts.last.complete(job);
+        await libs.whenIdle();
+        expect(libs.phaseOf(libs.libraries.single), LibraryPhase.ready);
+        expect(job.freeCalls, 1);
+      },
+    );
+
+    test(
+      'an active failed job still exposes its error and frees its handle',
+      () async {
+        final (core, state) = await prepare();
+        final job = _IndexLifetimeJob();
+        state.refreshWork = () async {
+          state.building = false;
+        };
+        job.first.complete(
+          const JobProgress(
+            state: JobState.failed,
+            done: 0,
+            total: 2,
+            errorCode: 'io',
+            errorMessage: 'Synthetic index failure',
+          ),
+        );
+        core.starts.single.complete(job);
+        await libs.whenIdle();
+        expect(libs.phaseOf(libs.libraries.single), LibraryPhase.failed);
+        expect(
+          libs.failureOf(libs.libraries.single),
+          'Synthetic index failure',
+        );
+        expect(job.freeCalls, 1);
+      },
+    );
   });
 
   File libFile(String name, String body) => File('${tmp.path}/$name')..writeAsStringSync(body);
