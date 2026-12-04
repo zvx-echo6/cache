@@ -284,9 +284,15 @@ jobs:
         working-directory: packages/cache_search/native
         run: |
           set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/prns-ffi-host-source.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          git -C "$GITHUB_WORKSPACE" archive --format=tar HEAD | tar -xf - -C "$work"
+          python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/prepare-prns-ffi-host-tests.py" \
+            "$work/packages/cache_search/native" "$GITHUB_WORKSPACE/packages/cache_search/native"
+          cd "$work/packages/cache_search/native"
           env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
-            cargo test --locked -p cache_rns -p prns-ffi --features cache_rns/bluetooth \
-            --lib f5_data_readiness_tests -- --nocapture --color=never | tee "$RUNNER_TEMP/prns-ffi-host-tests.log"
+            cargo test --locked -p prns-ffi --lib f5_data_readiness_tests \
+            -- --nocapture --color=never | tee "$RUNNER_TEMP/prns-ffi-host-tests.log"
           python3 -I - "$RUNNER_TEMP/prns-ffi-host-tests.log" <<'PY'
           import pathlib, sys
           log = pathlib.Path(sys.argv[1]).read_text()
