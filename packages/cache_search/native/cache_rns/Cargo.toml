@@ -15,6 +15,8 @@ default = []
 rnode = ["personal-rns/rnode"]
 # Mobile BLE uses Prns's portable supervisor and Android bridge, without bringing Linux's BlueZ/DBus backend into the app.
 bluetooth = ["dep:prns-ffi", "dep:prns-interfaces-tokio"]
+# The Linux service's real host backend, including BlueZ/D-Bus. `bluetooth` alone remains radio-free on hosts.
+linux-bluetooth = ["bluetooth", "prns-interfaces-tokio/bluetooth-auto", "dep:libdbus-sys"]
 # Tests only: lets a test attach another interface to a running node.
 test-hooks = []
 
@@ -45,6 +47,11 @@ zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Unify BlueZ's existing pinned libdbus dependency with its static build. Loading the core must not require a host
+# libdbus.so, Bluetooth daemon or adapter; only enabling Bluetooth requires the daemon and service-account access.
+libdbus-sys = { version = "=0.2.7", optional = true, features = ["vendored"] }
 
 [dev-dependencies]
 # Test-only (tests/interop.rs runs main's pre-6a window code beside the new one); dropped with iroh at step 6b.

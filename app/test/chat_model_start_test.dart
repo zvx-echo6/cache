@@ -105,6 +105,7 @@ void main() {
 
   test('let go, it rests again and the next Ask opening loads it again', () async {
     final app = make();
+    expect(app.modelIsLocal, isTrue);
     await app.init();
     await app.wake();
     await app.release();

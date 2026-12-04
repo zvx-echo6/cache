@@ -87,8 +87,8 @@ class StepArrows extends StatelessWidget {
 
 /// The route preview's step card: one turn of the route at a time, drawn as the drive screen draws its turn rows (the arrow, the
 /// router's words, how far, the lane arrows when the route has them, a stop's number and name), with the way back and forward
-/// through the turns (also a sideways swipe on the card), the count, a close button and Start. Back from the first turn, like
-/// close, returns to the whole route ([onClose]).
+/// through the turns (also a sideways swipe on the card), the count, a close button and Start on a live-guidance device. Back
+/// from the first turn, like close, returns to the whole route ([onClose]).
 class RouteStepCard extends StatefulWidget {
   const RouteStepCard({super.key, required this.nav, required this.rows, required this.index, required this.onStep, required this.onClose});
 
@@ -191,15 +191,17 @@ class _RouteStepCardState extends State<RouteStepCard> {
                 child: Row(
                   children: [
                     StepArrows(onBack: _back, onNext: _canNext ? _next : null),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: FilledButton.icon(
-                        key: const ValueKey('step-start'),
-                        onPressed: nav.route == null || nav.routing ? null : nav.start,
-                        icon: const Icon(Icons.navigation),
-                        label: const Text('Start'),
+                    if (nav.supportsLiveNavigation) ...[
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const ValueKey('step-start'),
+                          onPressed: nav.route == null || nav.routing ? null : nav.start,
+                          icon: const Icon(Icons.navigation),
+                          label: const Text('Start'),
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),

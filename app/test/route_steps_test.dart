@@ -61,6 +61,7 @@ const _to = MapPlace(id: 'place:test:1', type: 'place', name: 'Place 1', kind: '
 Future<void> _withPreview(
   WidgetTester tester, {
   Size size = const Size(390, 844),
+  bool supportsLiveNavigation = true,
   required Map<String, dynamic> Function(int call, String mode) route,
   required Future<void> Function(NavState nav, CameraController camera, FakeBackend backend) body,
 }) async {
@@ -77,7 +78,8 @@ Future<void> _withPreview(
   var calls = 0;
   final backend = FakeBackend()..onRoute = ((to, mode, from) async => MapRoute.fromJson(route(++calls, mode)));
   final gps = FakeNavPosition();
-  final nav = NavState(backend: backend, location: location, speaker: FakeSpeaker(), positionSource: gps, fmt: const Fmt(UnitSystem.imperial));
+  final nav = NavState(backend: backend, location: location, speaker: FakeSpeaker(), positionSource: gps,
+      fmt: const Fmt(UnitSystem.imperial), supportsLiveNavigation: supportsLiveNavigation);
   final camera = CameraController();
   try {
     await tester.runAsync(() async {
@@ -354,6 +356,30 @@ void main() {
       _expectWholeRoute(tester);
       await _open(tester);
       expect(_counter(tester), stepCounterText(1, 3));
+    });
+  });
+
+  testWidgets('Linux maps keep route and turn previews without offering or starting live guidance', (tester) async {
+    await _withPreview(tester, supportsLiveNavigation: false,
+        route: (n, mode) => stepRouteJson(id: 's$n', turns: 3), body: (nav, camera, backend) async {
+      _expectWholeRoute(tester);
+      expect(find.byKey(const ValueKey('route-start')), findsNothing);
+      expect(nav.route!.routeId, 's1');
+      await _open(tester);
+      expect(find.byKey(const ValueKey('step-start')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('step-next')));
+      await _settle(tester);
+      expect(_counter(tester), stepCounterText(2, 3));
+      _expectCameraOn(tester, camera, nav.route!, 1);
+
+      // A shortcut or another caller cannot bypass the same host capability.
+      await nav.start();
+      expect(nav.phase, NavPhase.previewing);
+      expect((nav.positionSource as FakeNavPosition).starts, 0);
+      expect(nav.location.streamHeld, isFalse);
+      expect((nav.speaker as FakeSpeaker).said, isEmpty);
+      expect(backend.calls.where((c) => c.startsWith('progress:')), isEmpty);
+      expect(tester.takeException(), isNull);
     });
   });
 

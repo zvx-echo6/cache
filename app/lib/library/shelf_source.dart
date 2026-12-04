@@ -395,8 +395,8 @@ enum RemoveOutcome {
 
 /// What this device can do with books beyond reading the PDF it has ([ShelfBook.pdfPath], opened in the PDF reader): which other
 /// device has a book, getting it, taking it off this device (only after a live check that another device has a checked copy),
-/// and deleting a book on every linked device. On phones none of this is available yet ([BookFilesUnavailable]); the book page
-/// then shows Download greyed and the delete choices as not available yet.
+/// and deleting a book on every linked device. Unsupported actions remain unavailable; own-library deletion is provided by
+/// OwnBookFiles on the phone and on a capable Linux host, while download and offload are still separate work.
 abstract class BookFiles implements Listenable {
   /// Which linked device has the book ([BookFileState.from]), when this device knows.
   BookFileState stateOf(ShelfBook book);
@@ -421,13 +421,13 @@ abstract class BookFiles implements Listenable {
   /// ([SharingState.libraryTakenByAnotherDevice]). Then Delete says it deletes from all synced devices.
   bool syncedWithOtherDevice(ShelfBook book);
 
-  /// Deletes the book, its search index and its call number on every linked device.
+  /// Deletes own-library packs/PDFs and lets each linked device rebuild its search data. The Bookshelves history and call number
+  /// are retained if the book is added again.
   Future<void> deleteEverywhere(ShelfBook book);
 }
 
-/// The phone's [BookFiles] for 1.1: STUB. Phones have no stream-back or offload yet (the live "does another device have a
-/// checked copy" check and fetching a book's pages from a linked device are not built), and deleting a book on every device
-/// needs the search core to drop its passages, which it cannot yet. Everything says it cannot be done, nothing is faked.
+/// No supported book-file operations for this source. Stream-back and offload need a live checked-copy protocol; own-library
+/// deletion uses OwnBookFiles where this device or its host owns those files.
 class BookFilesUnavailable extends ChangeNotifier implements BookFiles {
   @override
   BookFileState stateOf(ShelfBook book) => BookFileState.unknown;

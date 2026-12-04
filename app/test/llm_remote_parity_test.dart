@@ -22,6 +22,8 @@ Map<String, Object?> _flat(PartialMessage m) => {
       'startMs': m.startMs,
       'firstTokenMs': m.firstTokenMs,
       'totalMs': m.totalMs,
+      'prefixNote': m.prefixNote,
+      'cutByContext': m.cutByContext,
     };
 
 /// What llama_session_io.dart's _onMessage makes from the worker's 'partial' and 'final' messages.
@@ -44,6 +46,19 @@ String _ndjson(List events) => events.map((e) => '${jsonEncode(e)}\n').join();
 
 void main() {
   final fx = jsonDecode(File(_fixture).readAsStringSync()) as Map<String, dynamic>;
+
+  test('warm events preserve outcomes and reject malformed native results', () {
+    for (final entry in {'covered': WarmOutcome.covered, 'read': WarmOutcome.read, 'stopped': WarmOutcome.stopped, 'skipped': WarmOutcome.skipped}.entries) {
+      final result = parseLlmWarmEventLine(jsonEncode({'type': 'warm', 'outcome': entry.key, 'tokens': 7}))!;
+      expect((result.outcome, result.tokens), (entry.value, 7));
+    }
+    expect(parseLlmWarmEventLine('{"type":"queued","position":1}'), isNull);
+    expect(parseLlmWarmEventLine('{"type":"started","id":"one"}'), isNull);
+    expect(parseLlmWarmEventLine('{"type":"error","message":"failed"}')!.outcome, WarmOutcome.failed);
+    for (final line in ['[]', '{"type":"warm","outcome":"read","tokens":-1}', '{"type":"warm","outcome":"read","tokens":1.5}', '{"type":"warm","outcome":"invented","tokens":0}']) {
+      expect(() => parseLlmWarmEventLine(line), throwsFormatException);
+    }
+  });
 
   for (final c in (fx['cases'] as List).cast<Map<String, dynamic>>()) {
     test('events of ${c['name']} make the messages the phone makes', () async {
@@ -97,6 +112,39 @@ void main() {
   test('a queued stream has no id yet: stop closes the request', () {
     final run = LlmRunState()..see(const LlmQueued(2));
     expect(run.stopAction, LlmStopAction.abort);
+  });
+
+  test('server model observations reach the same final message fields as on the phone', () async {
+    final events = await parseLlmEvents(_chunked(_ndjson([
+      {
+        'type': 'done', 'role': 'assistant', 'content': 'Answer', 'tool_calls': [],
+        'prompt_tokens': 1900, 'generated_tokens': 12, 'reused_tokens': 1800,
+        'start_ms': 75, 'first_token_ms': 90, 'total_ms': 240,
+        'prefix_note': 'Prompt prefix restored (1800 tokens, 1 ms)',
+      },
+    ]), 3)).toList();
+    final message = (events.single as LlmDone).message;
+    final native = PartialMessage.fromJson(
+      {'role': 'assistant', 'content': 'Answer', 'tool_calls': []},
+      isFinal: true, promptTokens: 1900, generatedTokens: 12, reusedTokens: 1800,
+      startMs: 75, firstTokenMs: 90, totalMs: 240,
+      prefixNote: 'Prompt prefix restored (1800 tokens, 1 ms)',
+    );
+    expect(_flat(message), _flat(native));
+    expect(message.evaluatedPromptTokens, 100);
+  });
+
+  test('an older server leaves absent model observations unknown', () {
+    final event = parseLlmEventLine(jsonEncode({
+      'type': 'done', 'content': 'Answer', 'prompt_tokens': 7, 'generated_tokens': 3,
+    })) as LlmDone;
+    final message = event.message;
+    expect(message.reusedTokens, isNull);
+    expect(message.evaluatedPromptTokens, isNull);
+    expect(message.startMs, isNull);
+    expect(message.firstTokenMs, isNull);
+    expect(message.totalMs, isNull);
+    expect(message.prefixNote, isNull);
   });
 
   test('queued events carry the position; blank lines and unknown types are skipped', () async {

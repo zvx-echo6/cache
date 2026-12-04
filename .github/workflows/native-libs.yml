@@ -385,7 +385,7 @@ jobs:
         run: |
           # the unit-test executable of the core has no run path to libzim: the integration tests do (build.rs), this covers both
           export LD_LIBRARY_PATH="$(dirname "$(ls "$LIBZIM_DIR"/lib/*/libzim.so)")"
-          cargo test --locked -p cache_search --lib --test zimx_ffi --test zimx_small --test zim_ffi --test zim_open_closes \
+          cargo test --locked -p cache_search --features linux-bluetooth --lib --test zimx_ffi --test zimx_small --test zim_ffi --test zim_open_closes \
             --test zim_budget_ffi --test zim_read_identity --test zim_main_text --test search_ffi --test library_ffi --test conv_suggest_ffi \
             -- --nocapture 2>&1 | tee "$RUNNER_TEMP/zim-tests.log"
           grep -E 'fulltext=|^search ' "$RUNNER_TEMP/zim-tests.log" || true
@@ -395,10 +395,10 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-        run: cargo build --locked -p cache_search --release
+        run: cargo build --locked -p cache_search --features linux-bluetooth --release
       - name: Build (x86_64)
         if: matrix.arch != 'aarch64'
-        run: cargo build --locked -p cache_search --release
+        run: cargo build --locked -p cache_search --features linux-bluetooth --release
       - name: Package
         id: pack
         working-directory: .
@@ -413,6 +413,8 @@ jobs:
           {
             echo "cache_search (the core) with libzim for linux-${{ matrix.arch }}"
             echo "source commit: $GITHUB_SHA"
+            echo "core features: xapian, linux-bluetooth, diagnostics; internal acceptance disabled"
+            echo "Bluetooth: BlueZ host backend; vendored static libdbus-sys 0.2.7; daemon/adapter optional"
             echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(uname -srm)"
             echo "rust: $(rustc --version)"
             echo "compiler: $(g++ --version | sed -n 1p)"
@@ -446,6 +448,7 @@ jobs:
           done
           # the zimx shim and libzim are linked in: the core needs libzim.so.9 and finds it next to itself (RPATH $ORIGIN)
           readelf -d "$out/lib/libcache_search.so" | grep -q 'NEEDED.*\[libzim.so.9\]' || { echo "::error::libcache_search.so does not need libzim.so.9 (zimx not linked)"; fail=1; }
+          if readelf -d "$out/lib/libcache_search.so" | grep -q 'NEEDED.*\[libdbus'; then echo "::error::libdbus must be linked statically for IP-only hosts"; fail=1; fi
           readelf -d "$out/lib/libcache_search.so" | grep -E 'RPATH|RUNPATH' | grep -q '\$ORIGIN' || { echo "::error::libcache_search.so has no \$ORIGIN run path"; fail=1; }
           if env -u LD_LIBRARY_PATH ldd "$out/lib/libcache_search.so" | grep -q 'not found'; then echo "::error::a library of libcache_search.so is not found"; fail=1; fi
           env -u LD_LIBRARY_PATH ldd "$out/lib/libcache_search.so" | grep 'libzim' | grep -q "$out/lib/libzim.so.9" || { echo "::error::libzim.so.9 is not resolved next to the core"; fail=1; }

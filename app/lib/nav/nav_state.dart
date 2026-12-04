@@ -111,6 +111,7 @@ class NavState extends ChangeNotifier {
     this.arrivalEndAfter = const Duration(minutes: 5),
     this.prefs,
     this.diagnostics,
+    this.supportsLiveNavigation = true,
   }) : _clock = clock ?? DateTime.now {
     location.addListener(_onLocation);
     restored = _restore();
@@ -119,6 +120,10 @@ class NavState extends ChangeNotifier {
   /// Where the way of travel and its options are remembered across restarts; null remembers nothing (tests).
   final TravelPrefs? prefs;
   final DiagnosticRecorderGetter? diagnostics;
+
+  /// The app enables live guidance only on a native phone. A Linux host/browser
+  /// still plans routes and shows their turns, without taking a GPS stream.
+  final bool supportsLiveNavigation;
 
   /// Completes when what was remembered has been read and applied (immediately when nothing is remembered).
   late final Future<void> restored;
@@ -1028,7 +1033,7 @@ class NavState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceStart);
     final r = route;
-    if (r == null || phase != NavPhase.previewing) {
+    if (!supportsLiveNavigation || r == null || phase != NavPhase.previewing) {
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return;
     }

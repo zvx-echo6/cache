@@ -1,10 +1,17 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
+import '../notebook/save_bytes.dart';
 
-/// Starts a browser download of [text] as [fileName]. The browser build sets it; until then a download does nothing.
-void Function(String fileName, String text) startWebDownload = (_, _) {};
+/// Starts a browser download of [text] as [fileName]. Replaced by tests without
+/// touching the browser's actual download directory.
+void Function(String fileName, String text) startWebDownload = (fileName, text) =>
+    saveBytesInBrowser(fileName, fileName.endsWith('.json') ? 'application/json' : 'text/plain',
+      Uint8List.fromList(utf8.encode(text)));
 
 /// What the browser says when a download or a copy starts (the page cannot see whether the browser kept the file).
 const String kDownloadStarted = 'Download started';

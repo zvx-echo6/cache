@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 
-import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/native_io.dart';
 import 'core_open.dart';
 import 'own_libraries.dart';
@@ -25,6 +24,7 @@ import 'pass_lock.dart';
 import 'regions_ops.dart';
 import 'server_settings_sync.dart';
 import 'sharing_host.dart';
+import 'technical_recording.dart';
 import 'video_ops.dart';
 
 /// Cache for Linux's core helper. CACHE_CORE_LIB is the absolute path of libcache_search.so (cache_search.dll on Windows).
@@ -53,7 +53,8 @@ Future<void> main() async {
   for (final d in [dirs.support, dirs.docs]) {
     d.createSync(recursive: true);
   }
-  final dispatcher = CoreDispatcher(() => FfiCsNative(lib));
+  HostTechnicalRecording? recording;
+  final dispatcher = RecordingCoreDispatcher(() => FfiCsNative(lib), () => recording?.currentRecorder);
   void log(String m) => stderr.writeln('cache_core_helper: $m');
   // The keystore file is outside both fs.* roots: CACHE_KEYSTORE, else beside them in <support>/../keystore.json.
   final keystorePath = Platform.environment['CACHE_KEYSTORE'];
@@ -116,6 +117,16 @@ Future<void> main() async {
       : SharingHost(dataDir: data, supportDir: dirs.support, docsDir: dirs.docs, deviceName: Platform.localHostname, libraryPath: path, log: log,
           // the engine's own lines go to the server's app log (cache.log): the server reads this prefix on the helper's stderr
           engineLog: (l) => stderr.writeln('cache-log: $l'));
+  final recordingIdentity = hostRecordingIdentity();
+  final technicalRecording = HostTechnicalRecording(
+    directory: Directory('${(data ?? dirs.support.parent).path}/diagnostics'),
+    build: recordingIdentity.build,
+    sourceRevision: recordingIdentity.source,
+    sharing: sharing,
+  );
+  recording = technicalRecording;
+  // Recovery lists existing schema spools; it never starts a new recording.
+  unawaited(technicalRecording.prepare());
   // The settings log, run here with no tab open: a browser's write of a settings file (FsOps) and a linked device's change
   // (the settings share) both end in it.
   ServerSettingsSync? settingsSync;
@@ -201,6 +212,7 @@ Future<void> main() async {
     dispatcher,
     log: log,
     handlers: [
+      technicalRecording,
       OpenOp(dirs, dispatcher, log: log, indexer: indexer, guide: guide, own: own, given: givenSources, onOpened: () {
         updateIndexes();
         unawaited(notebookSync?.start() ?? Future<void>.value());
@@ -227,11 +239,12 @@ Future<void> main() async {
       nbSync?.changed();
       folders.changed();
     }, then: keys),
-    onEnd: () {
+    onEnd: () async {
+      await technicalRecording.close();
       settingsSync?.stop();
       notebookSync?.stop();
       folders.stop();
-      return sharing?.stop();
+      await sharing?.stop();
     },
   );
   indexer.stop();

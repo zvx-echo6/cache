@@ -1,5 +1,5 @@
 //! Software-only mobile bridge lifecycle through the public sync API. No native adapter, radio, relay or discovery service.
-#![cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "android")))]
+#![cfg(all(feature = "bluetooth", any(all(target_os = "linux", not(feature = "linux-bluetooth")), target_os = "android")))]
 
 use cache_sync::{Config, SyncEngine};
 use serde_json::json;

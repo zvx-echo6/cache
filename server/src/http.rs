@@ -357,6 +357,7 @@ async fn build_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]
         ("GET", ["bookshelves", "stamp"]) => blocking(move || Ok(b.bookshelves_stamp())).await,
         ("GET", ["bookshelves", "facts"]) => blocking(move || b.bookshelves_facts()).await,
         ("POST", ["bookshelves", "events"]) => blocking(move || b.bookshelves_events(&body_owned)).await,
+        ("POST", ["bookshelves", "delete"]) => blocking(move || b.delete_own_book(&body_owned)).await,
         ("GET", ["classes"]) => {
             let lib = crate::fetch::query_param(query, "library_id");
             blocking(move || b.classes_view(lib.as_deref())).await
@@ -545,6 +546,23 @@ async fn llm_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) 
             // stops the generation.
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             tokio::task::spawn_blocking(move || svc.run_generation(model, request, tx));
+            Reply {
+                status: 200,
+                headers: vec![("Content-Type", "application/x-ndjson".into()), ("X-Accel-Buffering", "no".into())],
+                body: vec![],
+                stream: Some(rx),
+            }
+        }
+        ("POST", "warm") => {
+            let (model, request, check_only) = match llm::parse_warm(body) {
+                Ok(request) => request,
+                Err(error) => return Some(api_error(error)),
+            };
+            if !svc.is_loaded() {
+                return Some(Reply::error(409, "no_model", "No model is loaded"));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::task::spawn_blocking(move || svc.run_warm(model, request, check_only, tx));
             Reply {
                 status: 200,
                 headers: vec![("Content-Type", "application/x-ndjson".into()), ("X-Accel-Buffering", "no".into())],
@@ -1084,7 +1102,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<ResponseBody>
     let signed_in = cookie.as_deref().and_then(token_from_cookie).is_some_and(|t| app.auth.is_signed_in(t));
     let limit = if path == "/api/core" && signed_in {
         MAX_CORE_BODY
-    } else if path == "/api/llm/generate" && signed_in {
+    } else if matches!(path.as_str(), "/api/llm/generate" | "/api/llm/warm") && signed_in {
         llm::MAX_GENERATE_BODY
     } else if path == "/auth/keyfile" {
         KEYFILE_MAX
@@ -1363,6 +1381,7 @@ mod tests {
         let (s, v) = json_call(&a, "GET", "/api/build/bookshelves", &c, "").await;
         assert_eq!(s, 200);
         assert_eq!(v["result"]["device"], json!(a.build.device));
+        assert_eq!(v["result"]["delete_own_books"], json!(true));
         let stamp = v["result"]["stamp"].as_str().unwrap().to_string();
         assert!(!stamp.is_empty());
         assert_eq!(json_call(&a, "GET", "/api/build/bookshelves/stamp", &c, "").await.1["result"]["stamp"], json!(stamp));
@@ -1403,6 +1422,10 @@ mod tests {
         ] {
             assert_eq!(json_call(&a, "POST", "/api/build/bookshelves/events", &c, &body).await.0, 400, "{body}");
         }
+        // The own-library operation cannot delete a server-built library's book.
+        let (status, denied) = json_call(&a, "POST", "/api/build/bookshelves/delete", &c, &json!({"book": copy}).to_string()).await;
+        assert_eq!(status, 403);
+        assert_eq!(denied["error"]["code"], "not_own_book");
     }
 
     #[tokio::test]
@@ -1530,7 +1553,7 @@ mod tests {
     async fn the_llm_routes_need_a_session_and_check_their_input() {
         let d = TempDir::new("route-llm");
         let a = file_app(&d);
-        for (m, p) in [("GET", "/api/llm/models"), ("POST", "/api/llm/load"), ("POST", "/api/llm/generate"), ("POST", "/api/llm/stop"), ("POST", "/api/llm/unload")] {
+        for (m, p) in [("GET", "/api/llm/models"), ("POST", "/api/llm/load"), ("POST", "/api/llm/generate"), ("POST", "/api/llm/warm"), ("POST", "/api/llm/stop"), ("POST", "/api/llm/unload")] {
             assert_eq!(route(&a, m, p, None, b"{}").await.status, 401, "{m} {p}");
         }
         let c = sign_in(&a).await;
@@ -1543,7 +1566,7 @@ mod tests {
         assert_eq!(json_call(&a, "GET", "/api/llm/models?v=2", &c, "").await.0, 400);
         assert_eq!(json_call(&a, "GET", "/api/llm/models?v=1", &c, "").await.0, 200);
         // every POST carries v:1
-        for p in ["load", "generate", "stop", "unload"] {
+        for p in ["load", "generate", "warm", "stop", "unload"] {
             let (s, v) = json_call(&a, "POST", &format!("/api/llm/{p}"), &c, r#"{"v":2,"model":"chat.gguf","request":{}}"#).await;
             assert_eq!((s, v["error"]["code"].clone()), (400, json!("unsupported_version")), "{p}");
             assert_eq!(json_call(&a, "POST", &format!("/api/llm/{p}"), &c, "{}").await.0, 400, "{p}");
@@ -2057,6 +2080,7 @@ mod tests {
             ("GET", "/api/build/bookshelves/stamp"),
             ("GET", "/api/build/bookshelves/facts"),
             ("POST", "/api/build/bookshelves/events"),
+            ("POST", "/api/build/bookshelves/delete"),
         ] {
             let r = route(&a, m, p, None, b"{}").await;
             assert_eq!(r.status, 401, "{m} {p}");

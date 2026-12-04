@@ -219,10 +219,11 @@ These calls cover every library in `<data>/app/docs/libraries`, the ones built h
 
 | Call | Body | Result |
 |---|---|---|
-| `GET /api/build/bookshelves` | | `{device, stamp, view}`: `device` is this server's id in the log; `view` is the view of LIBRARY-LOG.md, format 1 (what `cs_shelves_resolve` gives a phone) |
+| `GET /api/build/bookshelves` | | `{device, stamp, view, delete_own_books:true}`: `device` is this server's id in the log; `view` is the view of LIBRARY-LOG.md, format 1 (what `cs_shelves_resolve` gives a phone). `delete_own_books` advertises the own-book operation below; older hosts omit it. |
 | `GET /api/build/bookshelves/stamp` | | `{stamp}`: a short text that differs whenever a log file, a library's `documents.tsv` or `copies.jsonl`, or its packs folder changes. A page polls this and asks for the rest only when it changes. |
 | `GET /api/build/bookshelves/facts` | | `{libraries: {<library_id>: {<doc_id>: <the first line of the book's newest pack>}}}`, without the bulky `samebook` block. What a phone reads from its packs itself (suggested divisions, compression, source size, page count, author, edition, year). For a library this server builds each book's entry also has `on_device` (this device's own fact, not in the pack). A library with no packs has none. |
 | `POST /api/build/bookshelves/events` | `{"events": [event]}` | `{written, moved, titled, stamp}` |
+| `POST /api/build/bookshelves/delete` | `{"book":"<resolved book id>"}` | `{removed:true,copies:N}`; removes the book's packs and PDFs only from the host's eligible own libraries. Uses the existing Delete confirmation. |
 
 An event is a log line's object (`ev`, `copy`, and the fields of that event; `at` is now when left out; `v` and `dev` are the server's). The
 events a book page writes are `place`, `unsort`, `assign`, `retire`, `title`, `remove`, `restore`, `same`, `notsame` and `prefer`; any other
@@ -235,6 +236,24 @@ then). What the server does with them:
 - `title` for a book built here is the book's rename (`PATCH .../books/{doc}`), `titled` counts them.
 - Everything else, and every event for a copy that no built library holds (an installed library's books), is appended as it came; `written`
   counts them. The calls kept in the built libraries' books are refreshed and the view is made again.
+
+Own-book deletion is distinct from deleting a server-built library's book. The host resolves the book again and selects every copy in
+a folder named `my-books*` whose settings also say `"own":true`, the same ownership rule the phone and `own_library_sync` use. The
+browser sends only a book identity; it cannot choose a filesystem path. Every pack version of a selected document is removed before
+its content-addressed PDF. A PDF another surviving book still references is retained. Downloaded libraries, linked-folder originals,
+library settings and the Bookshelves log are preserved; the place and call number therefore remain if the book is added again.
+
+All selected paths are checked before deletion. Unsafe document ids, invalid content hashes, symlinked directories and symlinked
+files are refused with `409 book_files_changed`; a missing book is `404 not_found`, and a book with no eligible own copy is
+`403 not_own_book`. Linux reopens each containing directory through held descriptors without following symlinks when it unlinks, so
+a directory swap after those checks cannot redirect deletion to an original. An I/O failure after a partial deletion reports
+`500 delete_failed` and still schedules a rescan.
+
+As on the phone, the sync engine propagates the deleted packs/PDFs through its existing file tombstones. The helper's existing
+`own_library_sync` owner rebuilds the local shard and catalogues and refreshes the search sources, including retrying a busy native
+job. The delete response confirms the authoritative files were removed; catalogues and search may take a subsequent refresh when
+that rebuild is busy. This continues with the browser closed. The operation does not introduce a second rebuild owner or an
+unrelated Bookshelves hide event.
 
 ## Same book, different file
 

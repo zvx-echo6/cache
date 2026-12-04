@@ -16,6 +16,7 @@ class Fakes {
   bool available = true;
   bool missingKey = false;
   bool guiding = false;
+  bool supportsLiveNavigation = true;
   bool previewOk = true;
   final calls = <String>[];
 
@@ -53,6 +54,7 @@ class Fakes {
           setOn: (r, on) async => on ? rowsOn.add(r.title) : rowsOn.remove(r.title),
         ),
         navigation: NavigationDeps(
+          supportsLiveNavigation: supportsLiveNavigation,
           route: (id) async => id == 'r1' ? MapRoute.fromJson(fakeRouteJson(id: 'r1')) : throw StateError('evicted'),
           guiding: () => guiding,
           preview: (r) {
@@ -148,6 +150,20 @@ void main() {
     final r = await reg.run('navigation.start', {'route_id': 'r1'});
     expect(r['result'], {'opened': 'Guidance to Cassia Regional Hospital'});
     expect(f.calls, ['preview r1', 'show', 'start']);
+  });
+
+  test('a Linux host omits live guidance and rejects a stale action without opening Maps', () async {
+    f.supportsLiveNavigation = false;
+    f.actions(reg).publishNavigation();
+    expect(reg.definition('navigation.start'), isNull);
+    final result = await reg.run('navigation.start', {'route_id': 'r1'});
+    expect(result['ok'], isFalse);
+    expect(result['error']['type'], 'unknown_action');
+    expect(result.containsKey('result'), isFalse);
+    expect(f.calls, isEmpty, reason: 'unsupported guidance must not preview, show or start');
+    expect(reg.definition('places.list'), isNotNull);
+    expect(reg.definition('places.save'), isNotNull);
+    expect(reg.rejected, isEmpty);
   });
 
   test('navigation.start fails when guiding or the route is gone', () async {
