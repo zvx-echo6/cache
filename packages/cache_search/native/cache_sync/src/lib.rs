@@ -2546,30 +2546,61 @@ impl Inner {
     /// came up, or once the class has allowed it for 30 seconds. The rate cannot be measured while nothing flows, so the round
     /// that follows is the measurement: a link that is not fast after all gives the item back to waiting.
     async fn resume_loop(self: Arc<Self>) {
+        // A signed measurement keeps its full operation budget, but cannot own
+        // the retry timer. Keep one task per waiting peer rather than cancelling
+        // and restarting link/authentication work whenever a hold expires.
+        let mut measurements: HashMap<String, tokio::task::JoinSet<bool>> = HashMap::new();
+        let mut measurement_epoch = self.run.lock().unwrap().connector.clone();
+        let mut measurement_gen = self.net.interface_gen();
         loop {
             tokio::time::sleep(self.resume_check).await;
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
             if !self.network.load(Ordering::Relaxed) {
+                measurements.clear();
                 continue;
+            }
+            let epoch = self.run.lock().unwrap().connector.clone();
+            let iface_gen = self.net.interface_gen();
+            if !Arc::ptr_eq(&measurement_epoch, &epoch) || measurement_gen != iface_gen {
+                // Results from the retired connector/interface cannot reset a
+                // current peer's backoff. Dropping JoinSet cancels its owned work.
+                measurements.clear();
+                measurement_epoch = epoch;
+                measurement_gen = iface_gen;
             }
             let mut held: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
             for ((peer, share, path), size) in self.waiting.lock().unwrap().iter() {
                 held.entry(peer.clone()).or_default().push((share.clone(), path.clone(), *size));
             }
             self.resume_since.lock().unwrap().retain(|p, _| held.contains_key(p));
+            measurements.retain(|p, _| held.contains_key(p));
             // Nothing held from a device any more (it all came, or went): its backoff is over.
             let gone: Vec<String> = self.resume_cancels.lock().unwrap().keys().chain(self.resume_trial.lock().unwrap().iter()).filter(|p| !held.contains_key(*p)).cloned().collect();
             for p in gone {
                 self.end_backoff(&p);
             }
-            let iface_gen = self.net.interface_gen();
             for (peer, items) in held {
-                // Link setup and its signed probe are part of the retry wait. Starting
-                // this clock after measure would add that setup time to every hold.
                 let since = *self.resume_since.lock().unwrap().entry(peer.clone()).or_insert_with(Instant::now);
-                let new_link = self.net.measure(&peer).await;
+                let new_link = match measurements.entry(peer.clone()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let net = self.net.clone();
+                        let measuring = peer.clone();
+                        let mut task = tokio::task::JoinSet::new();
+                        task.spawn(async move { net.measure(&measuring).await });
+                        slot.insert(task);
+                        false
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if let Some(result) = slot.get_mut().try_join_next() {
+                            slot.remove();
+                            result.unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    }
+                };
                 // An interface of this device came up or went down since the watcher last looked: the path may be faster.
                 let iface_changed = self.resume_gen.lock().unwrap().insert(peer.clone(), iface_gen).is_some_and(|g| g != iface_gen);
                 let fresh = new_link || iface_changed;

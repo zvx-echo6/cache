@@ -5,7 +5,7 @@ use std::cell::RefCell;
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
 struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
-    measure_hold:AtomicBool,measure_calls:AtomicU64,measure_release:tokio::sync::Notify,
+    measure_hold:AtomicBool,measure_calls:AtomicU64,measure_completed:AtomicU64,measure_active:AtomicU64,measure_fresh:AtomicBool,interface_gen:AtomicU64,measure_release:tokio::sync::Notify,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
 }
@@ -13,16 +13,22 @@ pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
     CONTROL.with(|slot|slot.borrow().clone().map(|control|{let override_net=control.override_net.lock().unwrap().clone();override_net.unwrap_or_else(||Arc::new(Network{base,control}) as Arc<dyn Transport>)}))
 }
 struct Network {base:Arc<dyn Transport>,control:Arc<Control>}
+struct ActiveMeasurement<'a>(&'a AtomicU64);
+impl Drop for ActiveMeasurement<'_> {fn drop(&mut self){self.0.fetch_sub(1,Ordering::Relaxed);}}
 impl Transport for Network {
     fn measure(&self,_:&str)->BoxFut<'_,bool> {
         Box::pin(async move {
             if self.control.measure_hold.load(Ordering::Relaxed) {
+                self.control.measure_active.fetch_add(1,Ordering::Relaxed);
+                let _active=ActiveMeasurement(&self.control.measure_active);
                 self.control.measure_calls.fetch_add(1,Ordering::Relaxed);
                 self.control.measure_release.notified().await;
+                self.control.measure_completed.fetch_add(1,Ordering::Relaxed);
             }
-            false
+            self.control.measure_fresh.swap(false,Ordering::Relaxed)
         })
     }
+    fn interface_gen(&self)->u64 {self.control.interface_gen.load(Ordering::Relaxed)}
 
     fn probe_route<'a>(&'a self,_:&'a str)->BoxFut<'a,transport::RouteProbe> {
         self.control.probe_calls.fetch_add(1,Ordering::Relaxed);
@@ -617,10 +623,130 @@ fn retry_hold_includes_measurement_setup_at_every_backoff_step() {
             assert!(anchor.unwrap().elapsed()>=Duration::from_millis(hold_ms));
             c.measure_release.notify_one();
             tokio::time::timeout(Duration::from_secs(2),async {while !e.inner.resume_trial.lock().unwrap().contains("peer") {tokio::task::yield_now().await;}}).await.unwrap();
-            assert!(!e.inner.resume_since.lock().unwrap().contains_key("peer"));
+            assert!(e.inner.resume_since.lock().unwrap().get("peer").is_none_or(|next|*next>anchor.unwrap()),"the original hold was consumed, even if the next timer poll has begun another hold");
             e.inner.note_slow_cancel("peer");
             assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&(step as u32+1)));
         }
         e.inner.network.store(false,Ordering::Relaxed);
     });e.close();
+}
+
+
+/// The retry timer must still run while the original signed measurement waits
+/// for its reply. In particular, firing a retry must not cancel that work or
+/// restart an authentication budget merely to satisfy the retry timer.
+#[test]
+fn retry_hold_expires_while_the_original_measurement_stays_pending() {
+    let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);c.measure_hold.store(true,Ordering::Relaxed);
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        let _round=e.inner.round.lock().await;
+        e.inner.waiting.lock().unwrap().insert(("peer".into(),"share".into(),String::new()),1);
+        e.inner.network.store(true,Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2),async {while c.measure_calls.load(Ordering::Relaxed)==0 {tokio::task::yield_now().await;}}).await.unwrap();
+        for (step,hold_ms) in [100,200,300,300,300].into_iter().enumerate() {
+            assert_eq!(e.inner.resume_hold_for("peer"),Duration::from_millis(hold_ms));
+            let started=Instant::now();
+            let mut anchor=None;
+            tokio::time::timeout(Duration::from_secs(2),async {
+                loop {
+                    if anchor.is_none() {anchor=e.inner.resume_since.lock().unwrap().get("peer").copied();}
+                    if e.inner.resume_trial.lock().unwrap().contains("peer") {break;}
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("expired retry hold is independent of a still-pending measurement");
+            assert_eq!(c.measure_calls.load(Ordering::Relaxed),1,"do not replace/restart the pending measurement");
+            assert_eq!(c.measure_completed.load(Ordering::Relaxed),0,"no measurement reply has been supplied");
+            let anchor=anchor.expect("observed the allowed hold before its fire");
+            assert!(e.inner.resume_since.lock().unwrap().get("peer").is_none_or(|next|*next>anchor),"this hold was consumed even if another poll has already begun the next hold");
+            e.inner.note_slow_cancel("peer");
+            assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&(step as u32+1)));
+            eprintln!("pending measurement retry step={step} hold_ms={hold_ms} observed_ms={}",started.elapsed().as_millis());
+        }
+        c.measure_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2),async {while c.measure_completed.load(Ordering::Relaxed)==0 {tokio::task::yield_now().await;}}).await.unwrap();
+        assert_eq!(c.measure_calls.load(Ordering::Relaxed),1,"original authentication work completed rather than being cancelled at the hold");
+        e.inner.network.store(false,Ordering::Relaxed);
+    });e.close();
+}
+
+
+#[test]
+fn pending_measurement_preserves_disallowed_class_and_fresh_route_resets() {
+    let c=Arc::new(Control::default());c.measure_hold.store(true,Ordering::Relaxed);
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        let _round=e.inner.round.lock().await;
+        e.inner.waiting.lock().unwrap().insert(("peer".into(),"share".into(),String::new()),1);
+        e.inner.resume_cancels.lock().unwrap().insert("peer".into(),3);
+        e.inner.network.store(true,Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2),async {while c.measure_calls.load(Ordering::Relaxed)==0 {tokio::task::yield_now().await;}}).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(!e.inner.resume_since.lock().unwrap().contains_key("peer"),"disallowed class never accumulates an allowed hold");
+        assert!(!e.inner.resume_trial.lock().unwrap().contains("peer"),"pending measurement must not bypass the class policy");
+        assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&3));
+        c.hold.store(true,Ordering::Relaxed);
+        c.interface_gen.store(1,Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2),async {while !e.inner.resume_trial.lock().unwrap().contains("peer") {tokio::task::yield_now().await;}}).await.unwrap();
+        assert!(!e.inner.resume_cancels.lock().unwrap().contains_key("peer"),"a fresh interface resets the backoff even during a pending measurement");
+        tokio::time::timeout(Duration::from_secs(2),async {while c.measure_calls.load(Ordering::Relaxed)<2 {tokio::task::yield_now().await;}}).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2),async {while c.measure_active.load(Ordering::Relaxed)!=1 {tokio::task::yield_now().await;}}).await.unwrap();
+        assert_eq!(c.measure_active.load(Ordering::Relaxed),1,"the obsolete interface's measurement was cancelled");
+        assert_eq!(c.measure_completed.load(Ordering::Relaxed),0);
+        e.inner.note_slow_cancel("peer");
+        assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&1));
+        c.measure_fresh.store(true,Ordering::Relaxed);c.measure_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2),async {while c.measure_completed.load(Ordering::Relaxed)==0 || !e.inner.resume_trial.lock().unwrap().contains("peer") {tokio::task::yield_now().await;}}).await.unwrap();
+        assert!(!e.inner.resume_cancels.lock().unwrap().contains_key("peer"),"the completed original measurement still reports a genuinely new link");
+        e.inner.network.store(false,Ordering::Relaxed);
+    });e.close();
+}
+
+
+/// Virtual time fixes the ordering: an old measurement completes with `fresh`,
+/// then the owner changes, then the real watcher polls it. No late result may
+/// end the current backoff. Other cases keep the measurement genuinely pending.
+#[test]
+fn retry_measurements_are_owned_by_network_peer_connector_and_lifetime() {
+    for cause in ["network","connector","interface","removed","stop"] {
+        let c=Arc::new(Control::default());c.measure_hold.store(true,Ordering::Relaxed);
+        let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+        e.rt.block_on(async {
+            let _round=e.inner.round.lock().await;
+            e.inner.waiting.lock().unwrap().insert(("peer".into(),"share".into(),String::new()),1);
+            e.inner.resume_cancels.lock().unwrap().insert("peer".into(),3);
+            e.inner.network.store(true,Ordering::Relaxed);
+            for _ in 0..8 {tokio::task::yield_now().await;}
+            tokio::time::advance(Duration::from_secs(5)).await;
+            for _ in 0..8 {tokio::task::yield_now().await;}
+            assert_eq!(c.measure_calls.load(Ordering::Relaxed),1,"{cause}: one pending measure");
+            assert_eq!(c.measure_active.load(Ordering::Relaxed),1);
+            if cause=="connector" || cause=="interface" {
+                c.measure_fresh.store(true,Ordering::Relaxed);c.measure_release.notify_one();
+                for _ in 0..8 {tokio::task::yield_now().await;}
+                assert_eq!(c.measure_completed.load(Ordering::Relaxed),1,"old result is completed but not polled by the sleeping watcher");
+            }
+            match cause {
+                "network"=>e.inner.network.store(false,Ordering::Relaxed),
+                "connector"=>e.inner.run.lock().unwrap().connector=Arc::new(()),
+                "interface"=>{c.interface_gen.store(1,Ordering::Relaxed);},
+                "removed"=>e.inner.waiting.lock().unwrap().clear(),
+                "stop"=>e.inner.stop.store(true,Ordering::Relaxed),
+                _=>unreachable!(),
+            }
+            tokio::time::advance(Duration::from_secs(5)).await;
+            for _ in 0..8 {tokio::task::yield_now().await;}
+            assert_eq!(c.measure_active.load(Ordering::Relaxed),if cause=="connector" || cause=="interface" {1}else{0},"{cause}: only a current owner's work may remain");
+            if cause=="connector" {assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&3),"old fresh reply cannot reset replacement connector's backoff");}
+            if cause=="interface" {assert!(!e.inner.resume_cancels.lock().unwrap().contains_key("peer"),"the actual new interface still resets backoff independently");}
+            if cause=="connector" || cause=="interface" {assert_eq!(c.measure_calls.load(Ordering::Relaxed),2);}
+            assert!(!e.inner.resume_trial.lock().unwrap().contains("peer"),"{cause}: class is still disallowed");
+            e.inner.network.store(false,Ordering::Relaxed);
+        });e.close();
+        assert_eq!(c.measure_active.load(Ordering::Relaxed),0,"{cause}: engine close drops the last owned measurement");
+    }
 }

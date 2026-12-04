@@ -118,7 +118,7 @@ pub(crate) fn diagnostic_probe_candidate(parent:&tracing::Span,transport:u64,res
 
 /// iroh with Reticulum beside it.
 /// The active fetch binding fences replies from an older, cancelled RNS stream.
-struct RnsFileOwner {owner:Option<Arc<()>>,binding:Arc<()>}
+struct RnsFileOwner {owner:Option<Arc<()>>,binding:Arc<()>,active:std::sync::Weak<()>}
 type RnsFileOwners=Arc<Mutex<HashMap<String,RnsFileOwner>>>;
 
 pub struct MultiTransport {
@@ -319,6 +319,10 @@ impl MultiTransport {
         self.rns.read().unwrap().as_ref().filter(|r| !r.may_have_ip || self.iroh.ip_allowed()).map(|r| r.node.clone())
     }
 
+    fn current_measurement(&self, node: &Arc<RnsNode>, fresh: bool) -> bool {
+        fresh && self.node().is_some_and(|current| Arc::ptr_eq(&current, node))
+    }
+
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn ensure_bluetooth(&self, state: &mut MobileBluetooth) -> Result<u64> {
         if let Some(session) = state.session.as_ref() {
@@ -443,8 +447,9 @@ impl Transport for MultiTransport {
             // Do not cancel a healthy window already using the proposed exact link.
             // Without a file there is no old file attachment to supersede. Initial
             // contact must not invalidate ordinary in-flight metadata/retry affinity.
-            if routes.1.get(peer)==Some(&Net::Reticulum) && files.get(peer).is_none_or(|binding|binding.owner.as_ref().is_none_or(|old|Arc::ptr_eq(old,owner))) {return false;}
-            files.insert(peer.into(),RnsFileOwner{owner:Some(owner.clone()),binding:Arc::new(())});
+            if routes.1.get(peer)==Some(&Net::Reticulum) && files.get(peer).is_none_or(|binding|binding.active.strong_count()==0 || binding.owner.as_ref().is_none_or(|old|Arc::ptr_eq(old,owner))) {return false;}
+            let active=files.get(peer).map(|claim|claim.active.clone()).unwrap_or_default();
+            files.insert(peer.into(),RnsFileOwner{owner:Some(owner.clone()),binding:Arc::new(()),active});
         } else {files.remove(peer);}
         routes.1.insert(peer.into(),if proposal.ip{Net::Iroh}else{Net::Reticulum});
         // Fence outstanding ordinary metadata winners too, before cancelling their futures.
@@ -654,7 +659,10 @@ impl Transport for MultiTransport {
         let key = peer.parse::<PublicKey>().ok().zip(self.node()).filter(|_| self.reached_over_rns(peer));
         Box::pin(async move {
             match key {
-                Some((k, n)) => n.measure(&k, Duration::from_secs(30)).await.unwrap_or(false),
+                Some((k, n)) => {
+                    let fresh = n.measure(&k, Duration::from_secs(30)).await.unwrap_or(false);
+                    self.current_measurement(&n, fresh)
+                }
                 None => false,
             }
         })
@@ -1074,7 +1082,10 @@ impl RnsFetch {
                 let (h, t2) = (have.clone(), tx.clone());
                 let source_peer=peer.to_string();
                 let binding=Arc::new(());
-                {let mut owners=owners.lock().unwrap();owners.insert(source_peer.clone(),RnsFileOwner{owner:node.cached_contact_owner(&peer),binding:binding.clone()});}
+                // Only this provider future owns the live claim. The map and
+                // reply callback retain no strong lifetime after it ends.
+                let active=Arc::new(());
+                {let mut owners=owners.lock().unwrap();owners.insert(source_peer.clone(),RnsFileOwner{owner:node.cached_contact_owner(&peer),binding:binding.clone(),active:Arc::downgrade(&active)});}
                 let reply_owners=owners.clone();
                 let mut completed_windows=0;
                 let mut failure = None;
@@ -1100,6 +1111,7 @@ impl RnsFetch {
                         }
                     }
                 };
+                drop(active);
                 match res {
                     Ok(f) => {
                         let _ = tx.send(FetchEvent::Progress(f.size)).await;
@@ -1557,6 +1569,84 @@ mod rns_fetch_progress_tests {
         assert_eq!(verified.len(),1,"only the newly imported middle window is a fresh reply: {after:?}");
         assert_eq!(verified[0].0,32768);assert!(verified[0].1>=released);assert!(verified[0].2>=verified[0].1);
         assert!(after.iter().any(|e|matches!(e,FetchEvent::Progress(49152))),"cached tail retains old reply metadata but must stay plain progress");
+    }
+}
+
+#[cfg(test)]
+mod measurement_owner_tests {
+    use super::*;
+    use n0_future::StreamExt;
+
+    struct MeasurementAnswer {refuse:bool}
+    impl Serve for MeasurementAnswer {
+        fn pair_hello(&self,_:&str,_:&[u8])->Vec<u8>{panic!("no pairing in node-owner control")}
+        fn pair_short(self:Arc<Self>,_:Vec<u8>)->BoxFut<'static,Vec<u8>>{panic!("no pairing in node-owner control")}
+        fn answer(self:Arc<Self>,_:String,what:Ask)->BoxFut<'static,Vec<u8>>{assert!(matches!(what,Ask::Entries));Box::pin(async{b"answer".to_vec()})}
+        fn answer_delta(self:Arc<Self>,_:String,_:Delta,_:Vec<u8>)->BoxFut<'static,Vec<u8>>{panic!("no request in node-owner control")}
+        fn asked(&self,_:&str){}
+        #[cfg(feature="test-hooks")]
+        fn test_refuse_blobs(&self)->bool{self.refuse}
+        fn nearby_linked(&self,_:&str,_:&str,_:&str,_:&str){panic!("no pairing in node-owner control")}
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    async fn a_completed_refused_file_cannot_promote_a_historical_attachment() {
+        async fn transport(dir:&std::path::Path,key:&SecretKey)->Arc<MultiTransport> {
+            let bridge=crate::bridge::Bridge::new(dir.join("iroh-view"),Arc::default(),Arc::default());
+            let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
+            MultiTransport::new(ip,[])
+        }
+        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();let ka=SecretKey::generate();let kb=SecretKey::generate();
+        let client=transport(a.path(),&ka).await;let server=transport(b.path(),&kb).await;
+        let destination=Store::open(&a.path().join("store"),Default::default()).unwrap();let source=Store::open(&b.path().join("store"),Default::default()).unwrap();
+        let hash=source.add_bytes(&vec![0x42;1024*1024]).unwrap().hash;
+        let peer=kb.public().to_string();let other=ka.public().to_string();
+        client.allow(&peer);server.allow(&other);
+        server.start_rns(kb.clone(),&source,Arc::new(MeasurementAnswer{refuse:true}),vec![Iface::TcpListen("127.0.0.1:0".into())],false).await.unwrap();
+        let address=server.node().unwrap().tcp_listen_addresses()[0];
+        client.start_rns(ka.clone(),&destination,Arc::new(MeasurementAnswer{refuse:false}),vec![Iface::TcpConnect(address.to_string())],false).await.unwrap();
+        for (node,who,key) in [(&client,&peer,&kb),(&server,&other,&ka)] {
+            node.allow(who);let dest=cache_rns::destination_for(key).unwrap();
+            assert!(node.learn_rns(who,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(key,&dest))));
+        }
+        client.set_probe_every(Duration::from_secs(3600));let node=client.node().unwrap();
+        tokio::time::timeout(Duration::from_secs(10),async {while !node.reachable(&kb.public()) {server.node().unwrap().announce().await.unwrap();tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
+        assert_eq!(client.ask(&peer,Ask::Entries,&AtomicU32::new(0)).await.unwrap().0,b"answer");
+        let mut fetch=RnsFetch::start(node.clone(),destination,hash,vec![kb.public()],client.rns_files.clone());
+        let refused=tokio::time::timeout(Duration::from_secs(10),async {
+            loop {match fetch.next().await {Some(FetchEvent::Waiting(_))=>break true,None=>break false,_=>{}}}
+        }).await.unwrap();assert!(refused,"actual provider refused the real blob window");
+        drop(fetch);tokio::task::yield_now().await;
+        assert!(client.rns_files.lock().unwrap().get(&peer).is_some_and(|claim|claim.owner.is_some()),"retain actual historical attachment to test its lifetime, not an empty map");
+        // The real refused transfer remade its link to refresh the answering
+        // end's measurement. There is no longer an active file on its old owner.
+        assert!(node.measure(&kb.public(),Duration::from_secs(5)).await.is_ok());
+        let before=client.last_via.lock().unwrap().0.clone();let probe=client.probe_route(&peer).await;
+        assert!(probe.succeeded(),"real authenticated current contact remains useful: {probe:?}");
+        assert!(!client.accept_probe(&peer,&probe),"completed refused file is not an active attachment to supersede");
+        assert!(Arc::ptr_eq(&before,&client.last_via.lock().unwrap().0),"historical file claim cannot rotate ordinary metadata/retry affinity");
+        client.shutdown().await;server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_completed_retired_node_measurement_cannot_reset_the_replacement() {
+        let dir=tempfile::tempdir().unwrap();let key=SecretKey::generate();
+        let bridge=crate::bridge::Bridge::new(dir.path().join("iroh-view"),Arc::default(),Arc::default());
+        let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
+        let client=MultiTransport::new(ip,[]);let store=Store::open(&dir.path().join("store"),Default::default()).unwrap();
+        client.start_rns(key,&store,Arc::new(MeasurementAnswer{refuse:false}),vec![],false).await.unwrap();
+        let old=client.node().unwrap();
+        assert!(client.current_measurement(&old,true));
+        assert!(!client.current_measurement(&old,false));
+        // The completed bool carries the original Arc, not just a node-local
+        // interface generation (which can be identical on the replacement).
+        let old_generation=old.interface_gen();client.restart().await.unwrap();
+        let current=client.node().unwrap();assert_eq!(current.interface_gen(),old_generation);
+        assert!(!Arc::ptr_eq(&old,&current));
+        assert!(!client.current_measurement(&old,true),"a late successful old-node result cannot reset current backoff");
+        assert!(client.current_measurement(&current,true));
+        client.shutdown().await;
+        assert!(!client.current_measurement(&current,true),"stopped node result is not fresh either");
     }
 }
 
