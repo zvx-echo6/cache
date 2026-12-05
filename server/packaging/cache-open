@@ -1,0 +1,155 @@
+#!/bin/sh
+# Open this person's Cache browser, optionally handing it one received cachelink: URI. The URI stays in the fragment; it is
+# never sent in an HTTP request or used as shell text. The app still asks the person before linking a device.
+set -eu
+LC_ALL=C
+export LC_ALL
+
+die() {
+    printf 'Cache: %s\n' "$1" >&2
+    exit 1
+}
+
+[ "$#" -le 1 ] || die 'Open one Cache link at a time.'
+link=${1:-}
+if [ "$#" -eq 1 ]; then
+    [ -n "$link" ] && [ "${#link}" -le 2065 ] || die 'This Cache link is empty or too long.'
+    case "$link" in
+        *[![:graph:]]*) die 'This Cache link contains unsupported characters.' ;;
+    esac
+    case "$link" in
+        [cC][aA][cC][hH][eE][lL][iI][nN][kK]:?*) ;;
+        *) die 'This is not a Cache link.' ;;
+    esac
+fi
+
+# The installed service defaults to HTTPS on port 8443. A person using another hostname or port can choose that origin;
+# a received link cannot choose it. Read the configuration as plain data, never as shell commands.
+origin=https://localhost:8443/
+if [ "${CACHE_BROWSER_ORIGIN+x}" = x ]; then
+    origin=$CACHE_BROWSER_ORIGIN
+else
+    config_base=${XDG_CONFIG_HOME:-}
+    if [ -z "$config_base" ] && [ -n "${HOME:-}" ]; then
+        config_base=$HOME/.config
+    fi
+    if [ -n "$config_base" ]; then
+        case "$config_base" in /*) ;; *) die 'The desktop configuration folder must be an absolute path.' ;; esac
+        origin_file=$config_base/cache-app/browser-origin
+        if [ -e "$origin_file" ] || [ -L "$origin_file" ]; then
+            [ -f "$origin_file" ] && [ -r "$origin_file" ] || die 'The saved Cache browser address cannot be read.'
+            # Validate bytes before command substitution: shells discard NUL bytes, and normally trim every final newline.
+            # Read once, bounded to the limit plus one permitted newline and one overflow byte. A read failure adds a NUL
+            # sentinel, which the byte validator rejects. Only one final newline is permitted.
+            origin=$(
+                { head -c 2050 "$origin_file" 2>/dev/null || printf '\000'; } | od -An -v -tu1 | awk '
+                {
+                    for (i = 1; i <= NF; i++) {
+                        byte = $i + 0
+                        count++
+                        if (count > 2049 || ended) bad = 1
+                        if (byte == 10) ended = 1
+                        else if (byte < 33 || byte > 126) bad = 1
+                        else value = value sprintf("%c", byte)
+                    }
+                }
+                END {
+                    if (bad || length(value) == 0 || length(value) > 2048) exit 1
+                    printf "%s", value
+                }'
+            ) || die 'The saved Cache browser address must be one bounded, plain-text origin.'
+        fi
+    fi
+fi
+[ -n "$origin" ] && [ "${#origin}" -le 2048 ] || die 'The Cache browser address must be a single HTTP or HTTPS origin.'
+case "$origin" in *[![:graph:]]*) die 'The Cache browser address must be a single HTTP or HTTPS origin.' ;; esac
+
+# Only an origin, with an optional final slash. HTTPS accepts a DNS name, IPv4 or IPv6 literal. Plain HTTP is limited to
+# the three explicit loopback spellings: never a remote host, a lookalike name or another spelling of a loopback address.
+if ! printf '%s\n' "$origin" | awk '
+function ipv4(s, a, n, i) {
+    n = split(s, a, /[.]/)
+    if (n != 4) return 0
+    for (i = 1; i <= n; i++) if (a[i] !~ /^[0-9]+$/ || length(a[i]) > 3 || a[i] + 0 > 255) return 0
+    return 1
+}
+function ipv6(s, a, n, i, count, p, compressed) {
+    if (s !~ /^[0-9A-Fa-f:.]+$/ || index(s, ":::")) return 0
+    p = index(s, "::")
+    compressed = p > 0
+    if (compressed && index(substr(s, p + 2), "::")) return 0
+    n = split(s, a, ":")
+    if ((a[1] == "" && substr(s, 1, 2) != "::") || (a[n] == "" && substr(s, length(s) - 1) != "::")) return 0
+    count = 0
+    for (i = 1; i <= n; i++) {
+        if (a[i] == "") continue
+        if (index(a[i], ".")) {
+            if (i != n || !ipv4(a[i])) return 0
+            count += 2
+        } else {
+            if (a[i] !~ /^[0-9A-Fa-f]+$/ || length(a[i]) > 4) return 0
+            count++
+        }
+    }
+    return compressed ? count < 8 : count == 8
+}
+function hostname(s, a, n, i) {
+    if (length(s) > 253) return 0
+    if (s ~ /^[0-9.]+$/ && index(s, ".")) return ipv4(s)
+    n = split(s, a, /[.]/)
+    for (i = 1; i <= n; i++) {
+        if (length(a[i]) < 1 || length(a[i]) > 63 || a[i] !~ /^[A-Za-z0-9-]+$/ || a[i] ~ /^-/ || a[i] ~ /-$/) return 0
+    }
+    return n > 0
+}
+{
+    if (NR != 1) exit 1
+    value = $0
+    sub(/\/$/, "", value)
+    lower = tolower(value)
+    if (substr(lower, 1, 8) == "https://") { scheme = "https"; authority = substr(value, 9) }
+    else if (substr(lower, 1, 7) == "http://") { scheme = "http"; authority = substr(value, 8) }
+    else exit 1
+    port = ""
+    if (substr(authority, 1, 1) == "[") {
+        end = index(authority, "]")
+        if (!end || !ipv6(substr(authority, 2, end - 2))) exit 1
+        host = substr(authority, 1, end)
+        rest = substr(authority, end + 1)
+        if (rest != "") {
+            if (substr(rest, 1, 1) != ":") exit 1
+            port = substr(rest, 2)
+            if (port == "") exit 1
+        }
+    } else {
+        colon = index(authority, ":")
+        host = colon ? substr(authority, 1, colon - 1) : authority
+        if (!hostname(host)) exit 1
+        if (colon) {
+            port = substr(authority, colon + 1)
+            if (port == "") exit 1
+        }
+    }
+    if (port != "" && (port !~ /^[0-9]+$/ || length(port) > 5 || port + 0 < 1 || port + 0 > 65535)) exit 1
+    host = tolower(host)
+    if (scheme == "http" && host != "localhost" && host != "127.0.0.1" && host != "[::1]") exit 1
+    valid = 1
+}
+END { if (NR != 1 || !valid) exit 1 }
+'; then
+    die 'Use an HTTPS Cache address, or HTTP on localhost, 127.0.0.1 or [::1], with no path, credentials, query or fragment.'
+fi
+target=${origin%/}/
+if [ -n "$link" ]; then
+    encoded=$(printf '%s' "$link" | od -An -v -tx1 | awk '{ for (i = 1; i <= NF; i++) printf "%%%s", toupper($i) }')
+    [ "${#encoded}" -eq "$((3 * ${#link}))" ] || die 'The Cache link could not be opened.'
+    target=$target'#cachelink='$encoded
+fi
+
+[ "$(id -u)" -ne 0 ] || die 'Open Cache from your desktop account, without sudo.'
+[ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || die 'Open Cache from a Linux desktop session.'
+command -v xdg-open >/dev/null 2>&1 || die 'The desktop URL opener xdg-open is unavailable.'
+# Some openers repeat their argument on failure. Keep pairing codes out of terminal/journal diagnostics.
+if ! xdg-open "$target" >/dev/null 2>&1; then
+    die 'The desktop could not open Cache. Open its address in your browser and try the link again.'
+fi
