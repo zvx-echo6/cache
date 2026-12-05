@@ -39,6 +39,8 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(120);
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(8);
 /// While a window is on its way, the fetch says so this often.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// One shared health deadline, including Reticulum's owned cleanup and optional refresh.
+const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PATH_INDEX: &str = "/cache/index";
 const PATH_SECRETS: &str = "/cache/secrets";
@@ -115,16 +117,22 @@ pub(crate) fn diagnostic_probe_candidate(parent:&tracing::Span,transport:u64,res
 }
 
 /// iroh with Reticulum beside it.
+/// The active fetch binding fences replies from an older, cancelled RNS stream.
+struct RnsFileOwner {owner:Option<Arc<()>>,binding:Arc<()>,active:std::sync::Weak<()>}
+type RnsFileOwners=Arc<Mutex<HashMap<String,RnsFileOwner>>>;
+
 pub struct MultiTransport {
     iroh: Arc<IrohTransport>,
     rns: RwLock<Option<Rns>>,
     restart_gate: tokio::sync::Mutex<()>,
+    ip_policy_gate: tokio::sync::Mutex<()>,
     schedule: Arc<Mutex<cache_rns::announce_policy::Schedule>>,
     /// What the node was started with, to start it again (a used-up Nearby pairing pool).
     start_args: Mutex<Option<StartArgs>>,
     /// Linked devices (iroh ids) and the Reticulum destination of each, when known (hex).
     peers: Mutex<HashMap<String, Option<String>>>,
     last_via: Mutex<(Arc<()>,HashMap<String, Net>)>,
+    rns_files:RnsFileOwners,
     /// Devices that used to be linked (iroh ids), for the node to answer "not linked" to.
     former: Mutex<Vec<String>>,
     /// Tests only: how long without an announce makes a device reachable again, in ms (0: the node's own).
@@ -195,10 +203,10 @@ impl MultiTransport {
     /// `peers`: the linked devices with the Reticulum destination saved for each.
     pub fn new(iroh: Arc<IrohTransport>, peers: impl IntoIterator<Item = (String, Option<String>)>) -> Arc<MultiTransport> {
         Arc::new(MultiTransport {
-            iroh, rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()),
+            iroh, rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
-            last_via: Mutex::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
+            last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
             entry_caps: Mutex::default(), probe_ms: AtomicU64::new(u64::MAX),
             #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
             bluetooth: Mutex::default(),
@@ -208,6 +216,7 @@ impl MultiTransport {
     /// Starts the Reticulum node (after the store has opened): the linked devices and their saved destinations, then the
     /// requests answered by `serve`. `interfaces` are the test block's; none means Wi-Fi auto.
     pub async fn start_rns(&self, device: SecretKey, store: &Store, serve: Arc<dyn Serve>, interfaces: Vec<Iface>, pair_local_tcp: bool) -> Result<()> {
+        let _one = self.restart_gate.lock().await;
         // The entry points among the interfaces are kept apart: a start again (a used-up Nearby pool) uses the list as it is then.
         let (entries, interfaces): (Vec<Iface>, Vec<Iface>) = interfaces.into_iter().partition(|i| matches!(i, Iface::Entry(_)));
         *self.entries.lock().unwrap() = entries.into_iter().filter_map(|i| if let Iface::Entry(e) = i { Some(e) } else { None }).collect();
@@ -249,6 +258,14 @@ impl MultiTransport {
     /// iroh carries them meanwhile. The old node's listeners may take a moment to let go, so the start is retried.
     async fn restart(&self) -> Result<()> {
         let _one = self.restart_gate.lock().await;
+        if self.rns.read().unwrap().is_none() {
+            bail!("Reticulum is not running");
+        }
+        self.restart_locked().await
+    }
+
+    /// The caller holds restart_gate and has checked the current node under that gate.
+    async fn restart_locked(&self) -> Result<()> {
         // Revoke old callbacks without changing the person's requested state. Stop during the await below must win.
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
         self.bluetooth.lock().unwrap().session.take();
@@ -300,6 +317,10 @@ impl MultiTransport {
         // Immediately stop new requests using a node that still owns IP interfaces, including while its replacement waits
         // for the serialized restart. A local-only replacement becomes usable before permission is restored.
         self.rns.read().unwrap().as_ref().filter(|r| !r.may_have_ip || self.iroh.ip_allowed()).map(|r| r.node.clone())
+    }
+
+    fn current_measurement(&self, node: &Arc<RnsNode>, fresh: bool) -> bool {
+        fresh && self.node().is_some_and(|current| Arc::ptr_eq(&current, node))
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
@@ -372,20 +393,21 @@ impl Transport for MultiTransport {
         let decision_parent=diagnostic.clone();
         let work=async move {
             let epoch=self.last_via.lock().unwrap().0.clone();
+            let bound=tokio::time::Instant::now()+ROUTE_PROBE_TIMEOUT;
             let rns=async {
-                if !self.peers.lock().unwrap().get(peer).is_some_and(Option::is_some){return RouteProbe::Idle;}
-                let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else {return RouteProbe::Unknown;};
-                match node.contact_receipt(&key,Duration::from_secs(12)).await {
-                    Ok(via)=>RouteProbe::observed(via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty())),
-                    Err(e) if cache_rns::is_contact_failure(&e)=>RouteProbe::Failed,
-                    Err(_)=>RouteProbe::Unknown,
+                if !self.peers.lock().unwrap().get(peer).is_some_and(Option::is_some){return (RouteProbe::Idle,None);}
+                let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else {return (RouteProbe::Unknown,None);};
+                match node.contact_with_owner_until(&key,bound).await {
+                    Ok(receipt)=>(RouteProbe::observed(receipt.via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty())),Some(receipt.owner)),
+                    Err(e) if cache_rns::is_contact_failure(&e)=>(RouteProbe::Failed,None),
+                    Err(_)=>(RouteProbe::Unknown,None),
                 }
             };
             // Do not drop a slower candidate merely because the current carrier answered first.
-            // Both attempts fit one bounded check; each receipt keeps its actual response clock.
-            let bound=tokio::time::Instant::now()+Duration::from_secs(10);
-            let (a,b)=tokio::join!(tokio::time::timeout_at(bound,rns),tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
-            let a=a.unwrap_or(RouteProbe::Unknown);let b=b.unwrap_or(RouteProbe::Unknown);
+            // Reticulum owns its deadline so expired hellos retire only their cached LinkId
+            // before returning. An outer timeout here used to cancel that cleanup at 10 s.
+            let ((a,rns_owner),b)=tokio::join!(rns,tokio::time::timeout_at(bound,self.iroh.probe_route(peer)));
+            let b=b.unwrap_or(RouteProbe::Unknown);
             #[cfg(feature="diagnostics")]
             {
                 diagnostic_probe_candidate(&decision_parent,1,&a);
@@ -395,7 +417,15 @@ impl Transport for MultiTransport {
             let rns_speed=peer.parse::<PublicKey>().ok().zip(self.node()).map(|(key,node)|speed_of(node.speeds().ask_speed(&key)));
             let file_stalled=file_stalled();
             let (result,promote)=choose_probe(current,rns_speed,file_stalled,a,b);
-            match promote {Some(net)=>result.propose(net==Net::Iroh,epoch),None=>result}
+            match (promote,rns_owner) {
+                (Some(Net::Iroh),_)=>result.propose(true,epoch),
+                (Some(Net::Reticulum),Some(owner))=>result.propose_rns(owner,epoch),
+                (None,Some(owner)) if current==Some(Net::Reticulum)=>{
+                    let changed=self.rns_files.lock().unwrap().get(peer).is_none_or(|binding|binding.owner.as_ref().is_some_and(|old|!Arc::ptr_eq(old,&owner)));
+                    if changed {result.propose_rns(owner,epoch)} else {result}
+                },
+                _=>result,
+            }
         };
         #[cfg(feature="diagnostics")]
         {Box::pin(work.instrument(diagnostic))}
@@ -405,8 +435,22 @@ impl Transport for MultiTransport {
 
     fn accept_probe(&self,peer:&str,result:&crate::transport::RouteProbe)->bool{
         let crate::transport::RouteProbe::Authenticated{promotion:Some(proposal),..}=result else{return false;};
+        if let Some(owner)=&proposal.rns_owner {
+            let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else{return false;};
+            if !node.contact_owner_is_current(&key,owner){return false;}
+        }
         let mut routes=self.last_via.lock().unwrap();
         if !Arc::ptr_eq(&routes.0,&proposal.epoch){return false;}
+        let mut files=self.rns_files.lock().unwrap();
+        if let Some(owner)=&proposal.rns_owner {
+            // A first verified reply may have caught up while the other candidate was pending.
+            // Do not cancel a healthy window already using the proposed exact link.
+            // Without a file there is no old file attachment to supersede. Initial
+            // contact must not invalidate ordinary in-flight metadata/retry affinity.
+            if routes.1.get(peer)==Some(&Net::Reticulum) && files.get(peer).is_none_or(|binding|binding.active.strong_count()==0 || binding.owner.as_ref().is_none_or(|old|Arc::ptr_eq(old,owner))) {return false;}
+            let active=files.get(peer).map(|claim|claim.active.clone()).unwrap_or_default();
+            files.insert(peer.into(),RnsFileOwner{owner:Some(owner.clone()),binding:Arc::new(()),active});
+        } else {files.remove(peer);}
         routes.1.insert(peer.into(),if proposal.ip{Net::Iroh}else{Net::Reticulum});
         // Fence outstanding ordinary metadata winners too, before cancelling their futures.
         routes.0=Arc::new(());true
@@ -615,7 +659,10 @@ impl Transport for MultiTransport {
         let key = peer.parse::<PublicKey>().ok().zip(self.node()).filter(|_| self.reached_over_rns(peer));
         Box::pin(async move {
             match key {
-                Some((k, n)) => n.measure(&k, Duration::from_secs(30)).await.unwrap_or(false),
+                Some((k, n)) => {
+                    let fresh = n.measure(&k, Duration::from_secs(30)).await.unwrap_or(false);
+                    self.current_measurement(&n, fresh)
+                }
                 None => false,
             }
         })
@@ -762,21 +809,38 @@ impl Transport for MultiTransport {
 
     fn set_ip_allowed(&self, on: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {
-            let changed = self.iroh.ip_allowed() != on;
+            // Serialize policy requests, but apply a denial before waiting for an unrelated
+            // node restart. node() must fence a retained IP-capable node immediately.
+            let _policy = self.ip_policy_gate.lock().await;
             self.iroh.set_ip_allowed(on).await?;
-            if changed && on {
+            let _one = self.restart_gate.lock().await;
+            if on {
                 // Enabling IP must not break a healthy Bluetooth carrier before candidate auth.
-                // Existing entry interfaces can attach live. WiFiAuto remains startup-only.
+                // Restore configured discovery and entries on the same node, including a node
+                // initially launched while IP was denied. Repeated enables are idempotent.
+                let wifi=self.start_args.lock().unwrap().as_ref()
+                    .is_some_and(|a|a.interfaces.iter().any(|i|matches!(i,Iface::WifiAuto)));
                 let node={let mut rns=self.rns.write().unwrap();rns.as_mut().map(|r|{r.may_have_ip=true;r.node.clone()})};
-                if let Some(node)=node{node.set_entry_points(&self.entries.lock().unwrap());}
-            } else if changed && self.rns.read().unwrap().is_some() {
+                if let Some(node)=node {
+                    if wifi {node.ensure_wifi_auto()?;}
+                    node.set_entry_points(&self.entries.lock().unwrap());
+                }
+            } else {
                 // Permission loss still revokes IP links/routes and old callbacks immediately.
-                // may_have_ip fences the retained node while this original restart settles.
-                self.restart().await?;
+                // Recheck after the gate: a launch may have published since denial, or shutdown
+                // may have taken the node. Retained start_args alone must never resurrect it.
+                let needs_restart=self.rns.read().unwrap().as_ref().is_some_and(|r|r.may_have_ip);
+                if needs_restart {self.restart_locked().await?;}
             }
             Ok(())
         })
     }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+    fn bluetooth_supported(&self) -> bool { true }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+    fn bluetooth_backend(&self) -> Option<&'static str> { Some(cache_rns::bluetooth::backend_name()) }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_start(&self) -> Result<u64> {
@@ -829,6 +893,7 @@ impl Transport for MultiTransport {
         self.iroh.disallow(peer);
         self.peers.lock().unwrap().remove(peer);
         self.last_via.lock().unwrap().1.remove(peer);
+        self.rns_files.lock().unwrap().remove(peer);
         self.push_peers();
     }
 
@@ -850,9 +915,12 @@ impl Transport for MultiTransport {
             match node {
                 Some(node) if iroh_providers.is_empty() && !rns_providers.is_empty() => {
                     let keys: Vec<PublicKey> = rns_providers.iter().filter_map(|p| p.parse().ok()).collect();
-                    Ok(Box::pin(RnsFetch::start(node, store.clone(), hash, keys)) as BoxStream<FetchEvent>)
+                    Ok(Box::pin(RnsFetch::start(node, store.clone(), hash, keys,self.rns_files.clone())) as BoxStream<FetchEvent>)
                 }
-                _ => self.iroh.fetch(store, hash, if iroh_providers.is_empty() { providers } else { iroh_providers }).await,
+                _ => {
+                    for peer in &providers {self.rns_files.lock().unwrap().remove(peer);}
+                    self.iroh.fetch(store, hash, if iroh_providers.is_empty() { providers } else { iroh_providers }).await
+                },
             }
         })
     }
@@ -919,6 +987,7 @@ impl Transport for MultiTransport {
 
     fn network_change(&self) -> BoxFut<'_, ()> {
         {let mut routes=self.last_via.lock().unwrap();routes.0=Arc::new(());}
+        self.rns_files.lock().unwrap().clear();
         Box::pin(async move {
             self.iroh.network_change().await;
             if let Some(n) = self.node() {let _=n.announce().await;}
@@ -935,6 +1004,7 @@ impl Transport for MultiTransport {
 
     fn shutdown(&self) -> BoxFut<'_, ()> {
         Box::pin(async move {
+            let _one = self.restart_gate.lock().await;
             self.bluetooth_stop();
             if let Some(rns) = self.rns.write().unwrap().take() {
                 rns.node.stop();
@@ -1001,7 +1071,7 @@ fn rns_window_progress(peer:&str,completed:&mut u64,f:&blobs::Fetched)->FetchEve
 }
 
 impl RnsFetch {
-    fn start(node: Arc<RnsNode>, store: Store, hash: Hash, providers: Vec<PublicKey>) -> RnsFetch {
+    fn start(node: Arc<RnsNode>, store: Store, hash: Hash, providers: Vec<PublicKey>,owners:RnsFileOwners) -> RnsFetch {
         let (tx, rx) = mpsc::channel(32);
         let task = tokio::spawn(async move {
             let have = Arc::new(AtomicU64::new(0));
@@ -1011,10 +1081,22 @@ impl RnsFetch {
             for peer in providers {
                 let (h, t2) = (have.clone(), tx.clone());
                 let source_peer=peer.to_string();
+                let binding=Arc::new(());
+                // Only this provider future owns the live claim. The map and
+                // reply callback retain no strong lifetime after it ends.
+                let active=Arc::new(());
+                {let mut owners=owners.lock().unwrap();owners.insert(source_peer.clone(),RnsFileOwner{owner:node.cached_contact_owner(&peer),binding:binding.clone(),active:Arc::downgrade(&active)});}
+                let reply_owners=owners.clone();
                 let mut completed_windows=0;
                 let mut failure = None;
                 let res = {
                     let fetch = blobs::fetch_diagnosed(&node, &peer, &store, hash, WINDOW_TIMEOUT, move |f| {
+                        if f.windows>completed_windows {
+                            if let Some(owner)=&f.reply_owner {
+                                let mut owners=reply_owners.lock().unwrap();
+                                if let Some(current)=owners.get_mut(&source_peer).filter(|current|Arc::ptr_eq(&current.binding,&binding)) {current.owner=Some(owner.clone());}
+                            }
+                        }
                         h.store(f.have, Ordering::Relaxed);
                         let _ = t2.try_send(rns_window_progress(&source_peer,&mut completed_windows,f));
                     }, &mut failure);
@@ -1029,6 +1111,7 @@ impl RnsFetch {
                         }
                     }
                 };
+                drop(active);
                 match res {
                     Ok(f) => {
                         let _ = tx.send(FetchEvent::Progress(f.size)).await;
@@ -1200,6 +1283,10 @@ impl Handler for Serving {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/transport_route_health.rs"]
+mod route_health_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1228,7 +1315,7 @@ mod tests {
         assert!(!limit.admit(now + Duration::from_secs(61)));
     }
 
-    #[cfg(feature = "bluetooth")]
+    #[cfg(all(feature = "bluetooth", not(all(target_os = "linux", feature = "linux-bluetooth"))))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bluetooth_restart_replaces_callbacks_but_an_explicit_stop_wins() {
         use std::future::Future;
@@ -1467,7 +1554,7 @@ mod rns_fetch_progress_tests {
         tokio::time::timeout(Duration::from_secs(20),async {
             while !pair.client.reachable(&ka.public()) {pair.server.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(50)).await;}
         }).await.unwrap();
-        let mut stream=RnsFetch::start(pair.client.clone(),target.clone(),hash,vec![ka.public()]);
+        let mut stream=RnsFetch::start(pair.client.clone(),target.clone(),hash,vec![ka.public()],Arc::default());
         let first=tokio::time::timeout(Duration::from_secs(5),async {
             loop {let event=stream.next().await.unwrap();if matches!(&event,FetchEvent::Progress(n)|FetchEvent::Verified{bytes:n,..} if *n>0){break event;}}
         }).await.unwrap();
@@ -1482,6 +1569,84 @@ mod rns_fetch_progress_tests {
         assert_eq!(verified.len(),1,"only the newly imported middle window is a fresh reply: {after:?}");
         assert_eq!(verified[0].0,32768);assert!(verified[0].1>=released);assert!(verified[0].2>=verified[0].1);
         assert!(after.iter().any(|e|matches!(e,FetchEvent::Progress(49152))),"cached tail retains old reply metadata but must stay plain progress");
+    }
+}
+
+#[cfg(test)]
+mod measurement_owner_tests {
+    use super::*;
+    use n0_future::StreamExt;
+
+    struct MeasurementAnswer {refuse:bool}
+    impl Serve for MeasurementAnswer {
+        fn pair_hello(&self,_:&str,_:&[u8])->Vec<u8>{panic!("no pairing in node-owner control")}
+        fn pair_short(self:Arc<Self>,_:Vec<u8>)->BoxFut<'static,Vec<u8>>{panic!("no pairing in node-owner control")}
+        fn answer(self:Arc<Self>,_:String,what:Ask)->BoxFut<'static,Vec<u8>>{assert!(matches!(what,Ask::Entries));Box::pin(async{b"answer".to_vec()})}
+        fn answer_delta(self:Arc<Self>,_:String,_:Delta,_:Vec<u8>)->BoxFut<'static,Vec<u8>>{panic!("no request in node-owner control")}
+        fn asked(&self,_:&str){}
+        #[cfg(feature="test-hooks")]
+        fn test_refuse_blobs(&self)->bool{self.refuse}
+        fn nearby_linked(&self,_:&str,_:&str,_:&str,_:&str){panic!("no pairing in node-owner control")}
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=4)]
+    async fn a_completed_refused_file_cannot_promote_a_historical_attachment() {
+        async fn transport(dir:&std::path::Path,key:&SecretKey)->Arc<MultiTransport> {
+            let bridge=crate::bridge::Bridge::new(dir.join("iroh-view"),Arc::default(),Arc::default());
+            let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
+            MultiTransport::new(ip,[])
+        }
+        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();let ka=SecretKey::generate();let kb=SecretKey::generate();
+        let client=transport(a.path(),&ka).await;let server=transport(b.path(),&kb).await;
+        let destination=Store::open(&a.path().join("store"),Default::default()).unwrap();let source=Store::open(&b.path().join("store"),Default::default()).unwrap();
+        let hash=source.add_bytes(&vec![0x42;1024*1024]).unwrap().hash;
+        let peer=kb.public().to_string();let other=ka.public().to_string();
+        client.allow(&peer);server.allow(&other);
+        server.start_rns(kb.clone(),&source,Arc::new(MeasurementAnswer{refuse:true}),vec![Iface::TcpListen("127.0.0.1:0".into())],false).await.unwrap();
+        let address=server.node().unwrap().tcp_listen_addresses()[0];
+        client.start_rns(ka.clone(),&destination,Arc::new(MeasurementAnswer{refuse:false}),vec![Iface::TcpConnect(address.to_string())],false).await.unwrap();
+        for (node,who,key) in [(&client,&peer,&kb),(&server,&other,&ka)] {
+            node.allow(who);let dest=cache_rns::destination_for(key).unwrap();
+            assert!(node.learn_rns(who,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(key,&dest))));
+        }
+        client.set_probe_every(Duration::from_secs(3600));let node=client.node().unwrap();
+        tokio::time::timeout(Duration::from_secs(10),async {while !node.reachable(&kb.public()) {server.node().unwrap().announce().await.unwrap();tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
+        assert_eq!(client.ask(&peer,Ask::Entries,&AtomicU32::new(0)).await.unwrap().0,b"answer");
+        let mut fetch=RnsFetch::start(node.clone(),destination,hash,vec![kb.public()],client.rns_files.clone());
+        let refused=tokio::time::timeout(Duration::from_secs(10),async {
+            loop {match fetch.next().await {Some(FetchEvent::Waiting(_))=>break true,None=>break false,_=>{}}}
+        }).await.unwrap();assert!(refused,"actual provider refused the real blob window");
+        drop(fetch);tokio::task::yield_now().await;
+        assert!(client.rns_files.lock().unwrap().get(&peer).is_some_and(|claim|claim.owner.is_some()),"retain actual historical attachment to test its lifetime, not an empty map");
+        // The real refused transfer remade its link to refresh the answering
+        // end's measurement. There is no longer an active file on its old owner.
+        assert!(node.measure(&kb.public(),Duration::from_secs(5)).await.is_ok());
+        let before=client.last_via.lock().unwrap().0.clone();let probe=client.probe_route(&peer).await;
+        assert!(probe.succeeded(),"real authenticated current contact remains useful: {probe:?}");
+        assert!(!client.accept_probe(&peer,&probe),"completed refused file is not an active attachment to supersede");
+        assert!(Arc::ptr_eq(&before,&client.last_via.lock().unwrap().0),"historical file claim cannot rotate ordinary metadata/retry affinity");
+        client.shutdown().await;server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_completed_retired_node_measurement_cannot_reset_the_replacement() {
+        let dir=tempfile::tempdir().unwrap();let key=SecretKey::generate();
+        let bridge=crate::bridge::Bridge::new(dir.path().join("iroh-view"),Arc::default(),Arc::default());
+        let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
+        let client=MultiTransport::new(ip,[]);let store=Store::open(&dir.path().join("store"),Default::default()).unwrap();
+        client.start_rns(key,&store,Arc::new(MeasurementAnswer{refuse:false}),vec![],false).await.unwrap();
+        let old=client.node().unwrap();
+        assert!(client.current_measurement(&old,true));
+        assert!(!client.current_measurement(&old,false));
+        // The completed bool carries the original Arc, not just a node-local
+        // interface generation (which can be identical on the replacement).
+        let old_generation=old.interface_gen();client.restart().await.unwrap();
+        let current=client.node().unwrap();assert_eq!(current.interface_gen(),old_generation);
+        assert!(!Arc::ptr_eq(&old,&current));
+        assert!(!client.current_measurement(&old,true),"a late successful old-node result cannot reset current backoff");
+        assert!(client.current_measurement(&current,true));
+        client.shutdown().await;
+        assert!(!client.current_measurement(&current,true),"stopped node result is not fresh either");
     }
 }
 

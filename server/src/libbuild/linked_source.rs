@@ -91,7 +91,7 @@ fn fingerprint(meta: &fs::Metadata) -> (u64, u64) {
 // redirect hashing or serving. Acquiring the root descriptor itself still relies on the registered
 // canonical root path not being adversarially replaced at that instant.
 #[cfg(unix)]
-fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
+pub(super) fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
     if !valid_relative(relative) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative source path"));
     }
@@ -128,7 +128,7 @@ fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
+pub(super) fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
     if !valid_relative(relative) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid relative source path"));
     }

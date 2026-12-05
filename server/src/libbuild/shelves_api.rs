@@ -62,11 +62,12 @@ impl BuildService {
         out
     }
 
-    /// `GET /api/build/bookshelves`: `{device, stamp, view}`. `device` is this server's id in the Bookshelves log (the cache_sync
-    /// identity in `<data>/sync`); `view` is the view of LIBRARY-LOG.md, format 1.
+    /// `GET /api/build/bookshelves`: `{device, stamp, view, delete_own_books}`. `device` is this server's id in the Bookshelves log
+    /// (the cache_sync identity in `<data>/sync`); `view` is the view of LIBRARY-LOG.md, format 1. The capability keeps a new browser
+    /// from offering deletion against an older host that has no such operation.
     pub fn bookshelves_view(&self) -> Result<Value, ApiErr> {
         let s = self.shelves().map_err(|e| err(500, "server_error", e))?;
-        Ok(json!({"device": self.device, "stamp": self.shelves_stamp(), "view": view_value(&s.resolved, &s.libs, &s.files)}))
+        Ok(json!({"device": self.device, "stamp": self.shelves_stamp(), "view": view_value(&s.resolved, &s.libs, &s.files), "delete_own_books": true}))
     }
 
     /// `GET /api/build/bookshelves/stamp`: `{stamp}`.

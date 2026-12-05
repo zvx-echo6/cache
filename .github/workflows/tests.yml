@@ -1,7 +1,8 @@
 # Routine checks: run on main (where work goes), tags, pull requests and by hand (rel-1.1 is frozen at build 54); branches are checked on the Cache build boxes. No secrets are used.
 #
 #   rust     the whole Rust workspace in packages/cache_search/native: cargo test (every crate, including cache_search's FFI
-#            and parity tests, cache_places' S14 golden tests, cache_regions), then cargo clippy -D warnings
+#            and parity tests, cache_places' S14 golden tests, cache_regions), explicit portable Bluetooth recovery tests,
+#            then cargo clippy -D warnings. The portable tests do not exercise Android GATT or Apple CoreBluetooth.
 #   flutter  flutter analyze and flutter test in app/ (the app tests use fakes for the core, no native library), a browser
 #            compile of the app (flutter build web, the Linux build's web flags), then the
 #            cache_search plugin's own Dart tests from its folder (its fixture paths are relative to it), and cache_ocr's analyze
@@ -49,6 +50,11 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      # Keep workspace and feature-variant test binaries within the hosted runner's disk budget.
+      # This changes debug symbols only; test code and debug assertions stay enabled.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     defaults:
       run:
         working-directory: packages/cache_search/native
@@ -103,6 +109,38 @@ jobs:
           echo "CACHE_REQUIRE_OCR_TESTS=1" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+      # Linux does not enable the mobile bridge by default. Exercise it explicitly so its
+      # lifecycle and route recovery regressions cannot silently compile to zero tests.
+      - name: Portable Bluetooth recovery (software bridge)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p cache_rns --features bluetooth --lib
+          cargo test --locked -p cache_sync --features bluetooth --lib route_health_tests
+          cargo test --locked -p cache_sync --features bluetooth --test bluetooth_lifecycle
+      # Internal phone builds add fault injection and diagnostics; check the same route
+      # recovery policy with that feature graph, without repeating unrelated workspace tests.
+      - name: Portable route recovery (internal acceptance features)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p cache_rns --features bluetooth,diagnostics,internal-acceptance --lib contact_refresh_tests
+          cargo test --locked -p cache_sync --features bluetooth,diagnostics,internal-acceptance --lib route_health_tests
+      # The real Linux backend has its own feature graph. These checks never open
+      # an adapter; the ignored startup probe remains an explicit hardware gate.
+      - name: Linux Bluetooth capability and feature compilation
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p cache_rns --features linux-bluetooth --lib bluetooth::linux::tests
+          cargo test --locked -p cache_rns --features linux-bluetooth --test linux_bluetooth_health
+          cargo test --locked -p cache_sync --features linux-bluetooth --test linux_bluetooth
+          cargo clippy --locked -p cache_search -p cache_rns -p cache_sync --features cache_search/linux-bluetooth --lib -- -D warnings
+      # Linux fault hooks are separate from the portable phone bridge. Compile
+      # and exercise that graph here; release packages keep internal acceptance off.
+      - name: Linux Bluetooth (internal acceptance features)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p cache_rns --features linux-bluetooth,diagnostics,internal-acceptance --lib bluetooth::linux::tests
+          cargo test --locked -p cache_rns --features linux-bluetooth,diagnostics,internal-acceptance --test linux_bluetooth_health
+          cargo test --locked -p cache_sync --features linux-bluetooth,diagnostics,internal-acceptance --test linux_bluetooth
       - name: Windowed ZIM reader regressions (iOS path)
         run: cargo test --manifest-path vendor/zim-0.5.0/Cargo.toml --target-dir target --lib --features windowed-mmap
       # The crates the build machine lints, with every target (tests too), as it runs them.
@@ -151,6 +189,11 @@ jobs:
       - name: App tests
         working-directory: app
         run: flutter test --no-pub
+      # ubuntu-latest includes Chrome. These @TestOn('browser') regressions are
+      # skipped by the VM suite; run only the changed Linux control surface.
+      - name: Browser host recording controls
+        working-directory: app
+        run: flutter test --no-pub --platform chrome test/app_recording_web_test.dart
       # When the phone guard fails, its expected, actual and difference pictures, so the change can be seen (debug output only).
       - name: Phone guard failure pictures
         if: failure()
@@ -170,6 +213,11 @@ jobs:
         run: |
           flutter pub get
           flutter test --no-pub
+      - name: Browser model observation and warm controls
+        working-directory: packages/cache_llama
+        run: |
+          flutter pub get
+          flutter test --no-pub --platform chrome test/observation_web_test.dart
       # The OCR engine layer's Dart side with a fake engine and a mocked channel (the real engines run in ocr.yml).
       - name: Plugin tests (cache_ocr)
         working-directory: packages/cache_ocr

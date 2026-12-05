@@ -12,6 +12,9 @@ class FakeShelfServer implements ShelfServer {
   int stamps = 0;
   int views = 0;
   final List<List<Map<String, dynamic>>> sent = [];
+  bool canDeleteOwnBooks = false;
+  final List<String> deletedBooks = [];
+  void Function(String)? onDelete;
 
   /// The events call (1 = the first) that fails, as a request the server refused (413); the ones before it are kept in [sent].
   int? failOnCall;
@@ -28,10 +31,10 @@ class FakeShelfServer implements ShelfServer {
   }
 
   @override
-  Future<({String device, String stamp, Map<String, dynamic> view})> view() async {
+  Future<({String device, String stamp, Map<String, dynamic> view, bool canDeleteOwnBooks})> view() async {
     if (down) throw StateError('down');
     views++;
-    return (device: 'server-device', stamp: stampText, view: viewJson);
+    return (device: 'server-device', stamp: stampText, view: viewJson, canDeleteOwnBooks: canDeleteOwnBooks);
   }
 
   @override
@@ -50,5 +53,14 @@ class FakeShelfServer implements ShelfServer {
     eventCalls++;
     if (failOnCall == eventCalls) throw const DeviceException('too_large', 'request body too large', status: 413);
     sent.add(events);
+  }
+
+  @override
+  Future<int> deleteOwnBook(String book) async {
+    if (down) throw StateError('down');
+    if (!canDeleteOwnBooks) throw const DeviceException('unsupported', 'own-book deletion is not available', status: 404);
+    deletedBooks.add(book);
+    onDelete?.call(book);
+    return 1;
   }
 }

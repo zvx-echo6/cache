@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:cache/app_state.dart';
 import 'package:cache/models/server_models.dart';
+import 'package:cache/platform/model_release.dart';
 import 'package:cache_llama/cache_llama.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -11,6 +12,7 @@ const _info = ModelInfo(description: 'Gemma 4 E2B', nCtx: 8192, chatFormat: 'gem
 class _Session implements LlamaSession {
   final loads = <String>[];
   final adopted = <String>[];
+  int unloads = 0;
 
   @override
   void adopt(String id) => adopted.add(id);
@@ -20,6 +22,9 @@ class _Session implements LlamaSession {
     loads.add(path);
     return _info;
   }
+
+  @override
+  Future<void> unload() async => unloads++;
 
   @override
   dynamic noSuchMethod(Invocation i) => null;
@@ -108,5 +113,44 @@ void main() {
     await app.wake();
     expect(fake.reads, before + 1);
     expect(app.active?.fileName, 'a.gguf');
+  });
+
+  testWidgets('an idle or hidden browser leaves the shared model available to other tabs', (tester) async {
+    fake.loaded = 'a.gguf';
+    await app.syncServerModel();
+    expect(app.modelIsLocal, isFalse);
+    final generation = app.modelGeneration;
+    final background = BackgroundModelRelease(
+      busy: () => false,
+      loaded: () => app.modelIsLocal && app.active != null,
+      release: app.release,
+    );
+    final idle = AskIdleRelease(
+      busy: () => false,
+      loaded: () => app.modelIsLocal && app.active != null,
+      release: app.release,
+    );
+    addTearDown(background.dispose);
+    addTearDown(idle.dispose);
+    idle.askShown(true);
+    idle.askShown(false);
+    background.toBackground();
+    await tester.pump(kAskIdleRelease + kBackgroundReleaseGrace);
+    // The ownership boundary also protects callers other than these timers.
+    await app.release();
+    expect(session.unloads, 0);
+    expect(app.active?.fileName, 'a.gguf');
+    expect(app.resting, isNull);
+    expect(app.modelGeneration, generation);
+    expect(fake.loaded, 'a.gguf');
+  });
+
+  test('an explicit Unload still unloads the shared server model', () async {
+    fake.loaded = 'a.gguf';
+    await app.syncServerModel();
+    await app.unload();
+    expect(session.unloads, 1);
+    expect(app.active, isNull);
+    expect(app.resting, isNull);
   });
 }

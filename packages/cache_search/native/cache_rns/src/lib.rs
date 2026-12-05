@@ -412,6 +412,8 @@ struct State {
     link_to: HashMap<[u8; 32], LinkId>,
     /// Attachment provenance captured for the exact established link; never refreshed from an announce.
     link_via: HashMap<LinkId,Via>,
+    /// Opaque per-link incarnation, retained while an admitted window still uses the link.
+    contact_owners: HashMap<LinkId,Arc<()>>,
     /// When each linked device's announce was last heard.
     last_announce: HashMap<[u8; 32], std::time::Instant>,
     path_flights: HashMap<[u8; 16], tokio::sync::watch::Receiver<Option<bool>>>,
@@ -447,6 +449,7 @@ fn diagnostic_link(state: &Mutex<State>, link: LinkId) -> Option<u64> {
 }
 
 impl State {
+    fn contact_owner(&mut self,link:LinkId)->Arc<()> {self.contact_owners.entry(link).or_insert_with(||Arc::new(())).clone()}
     fn forget_failed_link(&mut self, peer: &[u8; 32], failed: LinkId) {
         if self.link_to.get(peer) == Some(&failed) {
             self.link_to.remove(peer);
@@ -455,6 +458,7 @@ impl State {
     }
     fn forget_closed_link(&mut self, link: LinkId) {
         self.link_via.remove(&link);
+        self.contact_owners.remove(&link);
         #[cfg(feature="diagnostics")]
         self.diagnostic_links.remove(&link);
         self.identity_on_link.remove(&link);
@@ -493,18 +497,19 @@ struct StaleContact(String);
 impl std::fmt::Display for StaleContact {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(&self.0)}}
 impl std::error::Error for StaleContact {}
 fn retryable_contact(e:&anyhow::Error)->bool {is_contact_failure(e)||e.chain().any(|e|e.is::<StaleContact>()||e.is::<ContactDeadline>())}
-async fn contact_with_one_refresh<F,Fut>(mut attempt:F)->Result<Option<Via>>
-where F:FnMut()->Fut,Fut:Future<Output=Result<Option<Via>>> {
-    match attempt().await {Err(e) if retryable_contact(&e)=>attempt().await,answer=>answer}
-}
-
 
 #[derive(Debug)]
 pub struct RequestReceipt {
     pub body: Vec<u8>,
     pub via: Option<Via>,
+    /// Internal immutable owner of the actual admitted authenticated link, never a wire field.
+    pub owner: Arc<()>,
     link: LinkId,
 }
+
+/// Authenticated contact and the exact link incarnation that answered it (Rust only).
+#[derive(Debug,Clone)]
+pub struct ContactReceipt {pub via:Option<Via>,pub owner:Arc<()>}
 
 /// A retained Arc makes failure versions immune to reuse while an older request is still in flight.
 fn clear_observed_down(down: &mut HashMap<[u8; 32], Arc<()>>, peer: &[u8; 32], observed: Option<&Arc<()>>) -> bool {
@@ -805,7 +810,7 @@ impl SetupContext {
             Err(_) => {
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                bail!("the hello timed out")
+                Err(anyhow::Error::new(ContactDeadline("the hello timed out".into())))
             },
         }
     }
@@ -823,8 +828,9 @@ pub struct RnsNode {
     my_identity: IdentityHash,
     device: SecretKey,
     tcp_listeners: Vec<std::net::SocketAddr>,
-    /// Wi-Fi auto discovery's handle, when attached.
-    wifi: Option<AutoWifiStatus>,
+    /// Shared with Nearby so live attachment also restores local pairing announces.
+    wifi: Arc<Mutex<Option<AutoWifiStatus>>>,
+    wifi_group: Option<Vec<u8>>,
     /// Nearby linking.
     nearby: Arc<nearby::Nearby>,
     /// The linked devices' stored destinations, as Nearby needs them (their announces are not pairing announces).
@@ -951,6 +957,7 @@ impl RnsNode {
                 bail!("the Wi-Fi discovery group is not valid");
             }
         }
+        let wifi_status = Arc::new(Mutex::new(wifi_status));
         let listens: Vec<String> = cfg
             .interfaces
             .iter()
@@ -1370,7 +1377,7 @@ impl RnsNode {
                                 if let Some(hook) = setup_test {
                                     hook.links.lock().unwrap().push(token.link_id);
                                     if hook.calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {
-                                        hook.entered.notify_one();
+                                        if !hook.defer_hello_reply.load(std::sync::atomic::Ordering::SeqCst) {hook.entered.notify_one();}
                                         if hook.hold {hook.release.acquire().await.unwrap().forget();}
                                     }
                                     if hook.reject.load(std::sync::atomic::Ordering::SeqCst) {handle.respond_bytes(token,NOT_LINKED);continue;}
@@ -1410,6 +1417,12 @@ impl RnsNode {
                                     if let Some((peer,via))=proof {handler.authenticated_contact(peer,via,observed);}
                                 }
                                 if let Some(reply) = reply {
+                                    #[cfg(test)]
+                                    if let Some(hook)=state.lock().unwrap().setup_test.clone().filter(|h|h.defer_hello_reply.swap(false,std::sync::atomic::Ordering::SeqCst)) {
+                                        *hook.deferred_hello_reply.lock().unwrap()=Some((handle.clone(),token,reply.to_vec()));
+                                        hook.entered.notify_one();
+                                        continue;
+                                    }
                                     let _submitted = handle.respond_bytes(token, reply).is_some();
                                     #[cfg(feature="diagnostics")]
                                     if observe_provider { request_diagnostics::submission(11,_submitted,diagnostic_link_token); }
@@ -1624,6 +1637,7 @@ impl RnsNode {
             my_identity,
             device: cfg.device.clone(),
             wifi: wifi_status,
+            wifi_group: cfg.wifi_group.clone(),
             tcp_listeners,
             #[cfg(feature = "rnode")]
             rnode_ifaces: rnode_ids,
@@ -1793,17 +1807,40 @@ impl RnsNode {
 
     /// Wi-Fi auto discovery's current members (interfaces to other devices found on the local network).
     pub fn wifi_members(&self) -> usize {
-        self.wifi.as_ref().map_or(0, |w| w.members().len())
+        self.wifi.lock().unwrap().as_ref().map_or(0, |w| w.members().len())
     }
 
     /// The local addresses Wi-Fi auto discovery is using.
     pub fn wifi_local_addresses(&self) -> Vec<(std::net::IpAddr, u32)> {
-        self.wifi.as_ref().map(|w| w.local_addresses()).unwrap_or_default()
+        self.wifi.lock().unwrap().as_ref().map(|w| w.local_addresses()).unwrap_or_default()
+    }
+
+    /// Attach configured Wi-Fi discovery after IP permission returns, without replacing this
+    /// node or its Bluetooth links. The shared slot serializes attach with stop and with other
+    /// enable requests; Nearby reads the same live status. No lock is held across an await.
+    pub fn ensure_wifi_auto(&self) -> Result<()> {
+        let mut wifi = self.wifi.lock().unwrap();
+        if !self.connector_active.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("Reticulum stopped");
+        }
+        if wifi.is_some() {
+            return Ok(());
+        }
+        let interface = AutoWifi::new();
+        let status = interface.status();
+        if let Some(group) = &self.wifi_group {
+            if !status.set_group_id(group) {
+                bail!("the Wi-Fi discovery group is not valid");
+            }
+        }
+        self.handle.attach(interface);
+        *wifi = Some(status);
+        Ok(())
     }
 
     /// Turns Wi-Fi auto discovery on or off (when attached).
     pub fn set_wifi_enabled(&self, on: bool) {
-        if let Some(w) = &self.wifi {
+        if let Some(w) = self.wifi.lock().unwrap().as_ref() {
             if on {
                 w.enable()
             } else {
@@ -1877,27 +1914,122 @@ impl RnsNode {
     }
 
     /// Authenticated fixed-size hello, returning the attachment captured on the used link.
+    /// `timeout` bounds the entire check, including at most one refreshed link.
     pub async fn contact_receipt(&self,peer:&PublicKey,timeout:Duration)->Result<Option<Via>> {
-        contact_with_one_refresh(||self.contact_once(peer,timeout)).await
+        self.contact_receipt_until(peer,tokio::time::Instant::now()+timeout).await
     }
-    async fn contact_once(&self,peer:&PublicKey,timeout:Duration)->Result<Option<Via>> {
-        let link=self.link_to(peer,timeout).await?;
-        let via=self.state.lock().unwrap().link_via.get(&link).cloned();
-        if let Err(error)=self.hello(link,timeout).await {
+
+    /// Own the caller's absolute health deadline and complete failed-hello cleanup before
+    /// returning, without an outer timeout. A cached link gets half the time, reserving one refresh; a
+    /// first connection gets the full budget for path discovery and authentication.
+    pub async fn contact_receipt_until(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<Option<Via>> {
+        self.contact_with_owner_until(peer,deadline).await.map(|receipt|receipt.via)
+    }
+
+    /// The original deadline and result-owned cleanup also apply to this opaque owner receipt.
+    pub async fn contact_with_owner_until(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<ContactReceipt> {
+        let now=tokio::time::Instant::now();
+        if now>=deadline {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
+        let cached=self.state.lock().unwrap().link_to.contains_key(peer.as_bytes());
+        let first_deadline=if cached {now+(deadline-now)/2}else{deadline};
+        match self.contact_once(peer,first_deadline).await {
+            Err(error) if retryable_contact(&error) && tokio::time::Instant::now()<deadline => {
+                self.contact_once(peer,deadline).await
+            }
+            result=>result,
+        }
+    }
+
+    async fn contact_once(&self,peer:&PublicKey,deadline:tokio::time::Instant)->Result<ContactReceipt> {
+        let remaining=deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
+        let link=tokio::time::timeout_at(deadline,self.link_to(peer,remaining)).await
+            .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("contact setup deadline".into()))))?;
+        let remaining=deadline.saturating_duration_since(tokio::time::Instant::now());
+        // No hello was submitted when setup exhausted the budget. Leave a shared, successfully
+        // published link alone; cancellation of unpublished setup is owned by SetupWaiter.
+        if remaining.is_zero() {return Err(anyhow::Error::new(ContactDeadline("contact deadline".into())));}
+        let (via,owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
+        let mut answer=tokio::time::timeout_at(deadline,self.hello(link,remaining)).await
+            .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("contact hello deadline".into()))));
+        // Tokio polls a ready inner future before its timer. A delayed poll must not turn a
+        // response observed after this attempt's immutable deadline into a timely receipt.
+        if answer.is_ok() && tokio::time::Instant::now()>=deadline {
+            answer=Err(anyhow::Error::new(ContactDeadline("contact hello deadline".into())));
+        }
+        if let Err(error)=answer {
             // Retire only this cached ownership. Existing file windows keep their actual LinkId;
             // a failed health probe must never close their transport underneath them.
             if retryable_contact(&error){self.forget_link(peer,link);}
             return Err(error);
         }
-        Ok(via)
+        Ok(ContactReceipt{via,owner})
+    }
+
+    /// The cached link was published only after its signed hello succeeded.
+    pub fn cached_contact_owner(&self,peer:&PublicKey)->Option<Arc<()>> {
+        if !self.connector_active.load(std::sync::atomic::Ordering::Acquire){return None;}
+        let mut state=self.state.lock().unwrap();let link=*state.link_to.get(peer.as_bytes())?;Some(state.contact_owner(link))
+    }
+
+    /// An older contact cannot promote a link superseded during the other candidate's wait.
+    pub fn contact_owner_is_current(&self,peer:&PublicKey,owner:&Arc<()>)->bool {
+        if !self.connector_active.load(std::sync::atomic::Ordering::Acquire){return false;}
+        let state=self.state.lock().unwrap();state.link_to.get(peer.as_bytes()).and_then(|link|state.contact_owners.get(link)).is_some_and(|current|Arc::ptr_eq(current,owner))
     }
 
     /// Measures the link to `peer` now with a small request (making the link first if there is none), whatever the time since the
     /// last measurement. Whether a new link had to come up since the last call.
     pub async fn measure(&self, peer: &PublicKey, timeout: Duration) -> Result<bool> {
-        let link = self.link_to(peer, timeout).await?;
-        self.probe(peer, link, timeout).await?;
-        Ok(self.speeds.take_fresh(peer))
+        let deadline=tokio::time::Instant::now()+timeout;
+        loop {
+            if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link measurement deadline".into())));}
+            let link=tokio::time::timeout_at(deadline,self.link_to(peer,deadline.saturating_duration_since(tokio::time::Instant::now())))
+                .await.map_err(|_|anyhow::Error::new(ContactDeadline("link measurement deadline".into())))??;
+            let owner={
+                let mut state=self.state.lock().unwrap();
+                if state.link_to.get(peer.as_bytes())!=Some(&link) {continue;}
+                state.contact_owner(link)
+            };
+            let sent=std::time::Instant::now();
+            // Await only the authenticated reply here. The shared probe helper
+            // commits RTT/cleanup before a measurement can fence an old owner.
+            let probe=tokio::time::timeout_at(deadline,self.hello(link,deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_secs(30))));
+            tokio::pin!(probe);
+            loop {
+                tokio::select! {
+                    result=&mut probe=>{
+                        let mut state=self.state.lock().unwrap();
+                        let current=state.link_to.get(peer.as_bytes()).and_then(|link|state.contact_owners.get(link))
+                            .is_some_and(|current|Arc::ptr_eq(current,&owner));
+                        // An old success or error cannot change the current
+                        // speed, consume its freshness, or retire its cache.
+                        if !current {break;}
+                        let result=if tokio::time::Instant::now()>=deadline {
+                            Err(anyhow::Error::new(ContactDeadline("link measurement deadline".into())))
+                        }else{result.unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("link measurement deadline".into()))))};
+                        match result {
+                            Ok(_)=>{
+                                self.speeds.note_probe(peer,sent.elapsed().as_millis() as u64);
+                                return Ok(self.speeds.take_fresh(peer));
+                            }
+                            Err(error)=>{
+                                state.forget_failed_link(peer.as_bytes(),link);
+                                drop(state);
+                                let _=self.handle.close_link(link);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    _=tokio::time::sleep(Duration::from_millis(100))=>{
+                        // Only an obsolete probe is dropped. A healthy same-owner
+                        // probe keeps its full remaining operation budget.
+                        if !self.contact_owner_is_current(peer,&owner) {break;}
+                    }
+                }
+            }
+            // Replacement setup shares the one original absolute deadline.
+        }
     }
 
     /// [`RnsNode::relink`] for a link this device ends itself to tell the answering end the current round trip time: the link that
@@ -1972,6 +2104,12 @@ impl RnsNode {
         self.handle.interfaces().iter().map(|x| format!("{x:?}")).collect()
     }
 
+    /// Tests only: the actual attached Wi-Fi supervisors, independent of local NIC availability.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_wifi_auto_ids(&self) -> Vec<InterfaceId> {
+        self.handle.interfaces().iter().filter(|i| i.id.kind()==Some(InterfaceKind::AutoWifi)).map(|i|i.id).collect()
+    }
+
     /// The link this device has open to `peer` (one it opened), as Prns numbers it: for telling whether a link was kept or made
     /// again.
     pub fn link_id_to(&self, peer: &PublicKey) -> Option<impl std::fmt::Debug + PartialEq + Clone> {
@@ -2017,7 +2155,7 @@ impl RnsNode {
         let diagnostic_link_token=if observe_request {diagnostic_link(&self.state,link)} else {None};
         #[cfg(feature="diagnostics")]
         if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-        let receipt_via=self.state.lock().unwrap().link_via.get(&link).cloned();
+        let (receipt_via,receipt_owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
@@ -2047,7 +2185,7 @@ impl RnsNode {
                 }
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,bytes=body.len() as u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
-                Ok(RequestReceipt { body, link, via: receipt_via })
+                Ok(RequestReceipt { body, link, via: receipt_via, owner: receipt_owner })
             }
             Ok(Err(e)) => {
                 #[cfg(feature="diagnostics")]
@@ -2170,7 +2308,11 @@ impl RnsNode {
         Arc::new(move|observed|{if active.load(std::sync::atomic::Ordering::Acquire){if let Some(handler)=handler.as_ref().and_then(|h|h.upgrade()){handler.connector_changed(observed);}}})
     }
     pub fn stop(&self) {
-        self.connector_active.store(false,std::sync::atomic::Ordering::Release);
+        {
+            let mut wifi=self.wifi.lock().unwrap();
+            self.connector_active.store(false,std::sync::atomic::Ordering::Release);
+            if let Some(status)=wifi.take() {status.disable();}
+        }
         let flights:Vec<_>=self.link_setups.lock().unwrap().drain().map(|(_,flight)|flight).collect();
         for flight in flights {flight.retire();}
         for t in &self.tasks {
@@ -3097,47 +3239,20 @@ mod route_receipt_tests {
 }
 
 #[cfg(test)]
-mod contact_refresh_tests {
-    use super::*;
-    #[tokio::test]
-    async fn actual_probe_retry_helper_refreshes_once_after_definitive_or_stale_link_failure() {
-        for stale in [false,true] {
-            let calls=std::sync::atomic::AtomicU64::new(0);
-            let answer=contact_with_one_refresh(|| {
-                let n=calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                async move {if n==0 {if stale {Err(anyhow::Error::new(StaleContact("stale".into())))}else{Err(anyhow::Error::new(ContactFailure("closed".into())))}}else{Ok(Some(Via::Bluetooth))}}
-            }).await.unwrap();
-            assert_eq!(answer,Some(Via::Bluetooth));assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),2);
-        }
-    }
-    #[test]
-    fn a_probe_deadline_is_retryable_but_not_definitive_peer_failure() {
-        let deadline=anyhow::Error::new(ContactDeadline("probe deadline".into()));
-        assert!(retryable_contact(&deadline));assert!(!is_contact_failure(&deadline));
-        assert!(is_contact_failure(&anyhow::Error::new(ContactFailure("closed".into()))));
-    }
-    #[tokio::test]
-    async fn actual_probe_retry_helper_does_not_retry_local_admission_or_create_third_attempt() {
-        for definite in [false,true] {
-            let calls=std::sync::atomic::AtomicU64::new(0);
-            let answer=contact_with_one_refresh(|| {
-                calls.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                async move {if definite {Err(anyhow::Error::new(ContactFailure("closed".into())))}else{Err(anyhow!("local admission unavailable"))}}
-            }).await;
-            assert!(answer.is_err());assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed),if definite{2}else{1});
-        }
-    }
-}
+#[path="../tests/support/contact_refresh.rs"]
+mod contact_refresh_tests;
 
 #[cfg(test)]
 struct SetupTest {
     entered:tokio::sync::Notify,release:tokio::sync::Semaphore,hold:bool,
     calls:std::sync::atomic::AtomicUsize,reject:std::sync::atomic::AtomicBool,links:Mutex<Vec<LinkId>>,
     before_identify:bool,fail_identify:std::sync::atomic::AtomicBool,
+    defer_hello_reply:std::sync::atomic::AtomicBool,
+    deferred_hello_reply:Mutex<Option<(PrnsNodeHandle,RespondToken,Vec<u8>)>>,
 }
 #[cfg(test)]
 impl SetupTest {
-    fn new(hold:bool)->Arc<Self>{Arc::new(Self{entered:tokio::sync::Notify::new(),release:tokio::sync::Semaphore::new(0),hold,calls:0.into(),reject:false.into(),links:Mutex::new(Vec::new()),before_identify:false,fail_identify:false.into()})}
+    fn new(hold:bool)->Arc<Self>{Arc::new(Self{entered:tokio::sync::Notify::new(),release:tokio::sync::Semaphore::new(0),hold,calls:0.into(),reject:false.into(),links:Mutex::new(Vec::new()),before_identify:false,fail_identify:false.into(),defer_hello_reply:false.into(),deferred_hello_reply:Mutex::new(None)})}
 }
 #[cfg(test)]
 #[path="../tests/support/setup_ownership.rs"]

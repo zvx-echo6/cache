@@ -15,6 +15,12 @@ Cache aims to be an all-in-one emergency app: install it, configure it while thi
 
 ## Decisions
 
+**Reticulum implementation update (2026-12-03):** the Sharing and sync transport choice below and the later proposed
+Reticulum module describe the original plan. Current 1.2 development instead integrates PRNS Reticulum alongside iroh,
+with native Android/iOS Bluetooth adapters. The statement that Reticulum is not used and the proposed separate-process
+module are historical, not descriptions of the current implementation. See [the current review](RETICULUM_REVIEW.md)
+and [local validation guide](RETICULUM_LOCAL_VALIDATION.md) for recovery work, remaining gaps and acceptance evidence.
+
 | Area | Decision |
 |---|---|
 | Name | Cache. |

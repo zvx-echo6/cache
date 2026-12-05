@@ -197,6 +197,9 @@ final _nativeMeasures = <String, DiagnosticMeasure>{
   'providerVerdictCode': DiagnosticMeasure.nativeProviderVerdictCode,
   'responseSubmissionCode': DiagnosticMeasure.nativeResponseSubmissionCode,
   'rnsLinkAlias': DiagnosticMeasure.nativeRnsLinkAlias,
+  'requestSubscriptionId': DiagnosticMeasure.nativeRequestSubscriptionId,
+  'selectedSessionId': DiagnosticMeasure.nativeSelectedSessionId,
+  'sessionSubscriptionId': DiagnosticMeasure.nativeSessionSubscriptionId,
 };
 // Native diagnostic schema 2 catalogs. Existing reason codes retain their meaning.
 // An alias is recording-local; it is never a peer identity or an address.
@@ -255,6 +258,7 @@ final _nativeFlags = <String, DiagnosticFlag>{
   'remoteAssociationKnown': DiagnosticFlag.nativeRemoteAssociationKnown,
   'resultApplied': DiagnosticFlag.nativeResultApplied,
   'coverageAvailable': DiagnosticFlag.nativeCoverageAvailable,
+  'nativeDataOpen': DiagnosticFlag.nativeDataOpen,
 };
 
 class DiagnosticExternalSource {
@@ -412,6 +416,15 @@ class DiagnosticExternalRecord {
     }
     if (measures['rnsLinkAlias'] != null) {
       _nativeInt(measures['rnsLinkAlias'], positive: true);
+    }
+    for (final key in const [
+      'requestSubscriptionId',
+      'selectedSessionId',
+      'sessionSubscriptionId',
+    ]) {
+      if (measures[key] != null) {
+        _nativeInt(measures[key]);
+      }
     }
     if (flags.values.any((v) => v is! bool)) {
       throw const FormatException('Invalid native flag');

@@ -98,6 +98,41 @@ mod carrier_tests {
     }
 }
 
+#[cfg(test)]
+mod wifi_attachment_tests {
+    use super::*;
+
+    struct Quiet;
+    impl Handler for Quiet {
+        fn request(&self, _: crate::Asker, _: &str, _: Vec<u8>) -> crate::BoxFut<Result<Vec<u8>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    }
+
+    #[tokio::test]
+    async fn nearby_observes_live_wifi_attachment_group_and_shutdown() {
+        let group = b"cache-live-wifi-test".to_vec();
+        let node = crate::RnsNode::start(crate::Config {
+            device: SecretKey::generate(), interfaces: vec![], peers: vec![],
+            wifi_group: Some(group.clone()), paths: vec![], open_paths: vec![],
+            max_bytes: 1024, blobs: None, pair_local_tcp: false,
+        }, Arc::new(Quiet)).await.unwrap();
+        assert!(node.nearby().wifi.lock().unwrap().is_none());
+        node.ensure_wifi_auto().unwrap();
+        let status = node.nearby().wifi.lock().unwrap().clone().expect("Nearby sees the newly attached supervisor");
+        let expected = AutoWifi::new().status();
+        assert!(expected.set_group_id(&group));
+        assert_eq!(status.discovery_groups(), expected.discovery_groups());
+        node.ensure_wifi_auto().unwrap();
+        assert_eq!(node.nearby().wifi.lock().unwrap().as_ref().unwrap().id(), status.id());
+        node.stop();
+        assert!(node.nearby().wifi.lock().unwrap().is_none());
+        assert!(!status.is_enabled());
+        assert!(node.ensure_wifi_auto().is_err(), "a retained stopped node cannot attach a new supervisor");
+    }
+}
+
 /// A device heard nearby and asked for its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NearbyDevice {
@@ -235,7 +270,7 @@ pub struct Nearby {
     device: SecretKey,
     me: DestinationHash,
     handler: Arc<dyn Handler>,
-    wifi: Option<personal_rns::wifi_auto::AutoWifiStatus>,
+    wifi: Arc<Mutex<Option<personal_rns::wifi_auto::AutoWifiStatus>>>,
     /// For tests: TCP interfaces count as local (loopback tests have no Wi-Fi). Off in production.
     local_tcp: bool,
     pool: Vec<DestinationHash>,
@@ -252,7 +287,7 @@ impl Nearby {
         device: SecretKey,
         me: DestinationHash,
         handler: Arc<dyn Handler>,
-        wifi: Option<personal_rns::wifi_auto::AutoWifiStatus>,
+        wifi: Arc<Mutex<Option<personal_rns::wifi_auto::AutoWifiStatus>>>,
         local_tcp: bool,
         pool: Vec<DestinationHash>,
         peers_dest: Arc<Mutex<Vec<DestinationHash>>>,
@@ -400,7 +435,7 @@ impl Nearby {
         let targets: Vec<AnnounceTarget> = if self.local_tcp {
             vec![AnnounceTarget::AllInterfaces]
         } else {
-            let mut ids: Vec<_> = self.wifi.as_ref().map(|w| w.members().iter().map(|m| m.id())
+            let mut ids: Vec<_> = self.wifi.lock().unwrap().as_ref().map(|w| w.members().iter().map(|m| m.id())
                 .filter(|id| matches!(id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::WifiPeer))).collect()).unwrap_or_default();
             for snapshot in self.handle.interfaces() {
                 if snapshot.id.kind() == Some(InterfaceKind::BluetoothPeer) && !ids.contains(&snapshot.id) {

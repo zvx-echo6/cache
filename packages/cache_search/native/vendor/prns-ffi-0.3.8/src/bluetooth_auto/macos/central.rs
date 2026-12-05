@@ -2081,3 +2081,50 @@ fn issue_unacknowledged_write(peripheral: &CBPeripheral, request: GattWriteReque
     };
     request.complete(Ok(()));
 }
+
+#[cfg(test)]
+mod f5_data_readiness_tests {
+    use super::*;
+    use objc2_core_bluetooth::{
+        CBAttributePermissions, CBCharacteristicProperties, CBMutableCharacteristic,
+    };
+
+    #[test]
+    fn native_control_ready_preserves_the_absence_of_a_data_characteristic() {
+        let (control_tx, _control_rx) = tokio_mpsc::channel(CENTRAL_CONTROL_INBOUND_CAPACITY);
+        let (completion_tx, mut completion_rx) = oneshot::channel();
+        let (data_tx, _data_rx) = super::super::gatt_link::gatt_inbound_channel();
+        let mut session = CentralPeerSession::new(
+            BleAddress::new([0x35; 6]),
+            control_tx,
+            completion_tx,
+            data_tx,
+        );
+        // This is a real framework-owned mutable characteristic, not a fabricated peripheral
+        // or pointer. It is retained locally and never published or used for radio I/O.
+        // SAFETY: the initializer receives a live UUID, valid properties and no borrowed value;
+        // it returns ownership of the new characteristic, as in the production publisher.
+        let characteristic = unsafe {
+            CBMutableCharacteristic::initWithType_properties_value_permissions(
+                CBMutableCharacteristic::alloc(),
+                &control_uuid(),
+                CBCharacteristicProperties::Write | CBCharacteristicProperties::Notify,
+                None,
+                CBAttributePermissions::Writeable,
+            )
+        };
+        let control: &CBCharacteristic = &characteristic;
+
+        session.select_native(None);
+        session.native_ready(SendCharacteristicRef(control.retain()));
+
+        // CONTROL readiness enables the greeting/negotiation; it is not proof that DATA exists.
+        // Preserve this distinction rather than imposing DATA on legitimate L2CAP-only peers.
+        assert!(matches!(
+            completion_rx.try_recv(),
+            Ok(DialCompletion::Ready(chars))
+                if chars.peer_protocol == PeerProtocol::Native && chars.data.is_none()
+        ));
+        assert!(!session.data_receiver_closed());
+    }
+}

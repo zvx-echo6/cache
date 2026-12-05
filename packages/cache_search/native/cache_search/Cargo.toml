@@ -7,6 +7,8 @@ license = "AGPL-3.0-or-later"
 [features]
 # Default-off internal acceptance controls, independent of diagnostics.
 internal-acceptance = ["cache_sync/internal-acceptance"]
+# Linux service builds attach the real BlueZ adapter; portable/mobile builds do not enable it.
+linux-bluetooth = ["cache_sync/linux-bluetooth"]
 # Keyword search over a ZIM's own built-in Xapian index, through the C++ shim ../zimx over the official prebuilt libzim
 # (GPL-2.0-or-later; see ../zimx/LIBZIM.md and DESIGN.md "Licences"). Takes effect on Windows, Android, iOS and Linux (not on other targets); any
 # build with --no-default-features is the Tantivy-only core.

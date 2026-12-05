@@ -40,7 +40,14 @@ import java.util.concurrent.atomic.AtomicInteger
 @TargetApi(Build.VERSION_CODES.P)
 @SuppressLint("MissingPermission")
 @Suppress("PropertyName")
-class BleLink(private val context: Context, private val NativeBridge: BleBridge) {
+class BleLink(
+    private val context: Context,
+    private val NativeBridge: BleBridge,
+    private val nowMillis: () -> Long = SystemClock::elapsedRealtime,
+    private val openGatt: (BluetoothDevice, BluetoothGattCallback) -> BluetoothGatt? = { device, callback ->
+        device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+    },
+) {
     private val bluetoothManager =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val adapter: BluetoothAdapter? = bluetoothManager?.adapter
@@ -52,6 +59,11 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
 
     @Volatile
     private var advertiser: BluetoothLeAdvertiser? = null
+
+    private val scanStarts = BleStartRetry(10_000L)
+    private val advertisingStarts = BleStartRetry(1_000L)
+    private var scanCallback: ScanCallback? = null
+    private var advertiseCallback: AdvertiseCallback? = null
 
     @Volatile
     private var gattServer: BluetoothGattServer? = null
@@ -107,6 +119,13 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         Terminal,
     }
 
+    private enum class ClientConnectionAdmission {
+        Connected,
+        Duplicate,
+        Expired,
+        Retired,
+    }
+
     private class LinkState(
         val connId: Int,
         val address: String,
@@ -120,6 +139,42 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
 
         @Volatile
         var clientGatt: BluetoothGatt? = null
+
+        private var clientRetired = false
+        private var clientConnected = false
+        private var clientRequestedAtMillis: Long? = null
+
+        @Synchronized fun beginClientRequest(nowMillis: Long) {
+            check(!clientRetired && clientRequestedAtMillis == null)
+            clientRequestedAtMillis = nowMillis
+        }
+
+        @Synchronized fun claimClientGatt(gatt: BluetoothGatt): Boolean {
+            if (clientRetired) return false
+            if (clientGatt == null) clientGatt = gatt
+            return clientGatt === gatt
+        }
+
+        @Synchronized fun expireInitialConnection(nowMillis: Long, timeoutMillis: Long): Boolean {
+            val requestedAt = clientRequestedAtMillis ?: return false
+            if (clientRetired || clientConnected || nowMillis - requestedAt < timeoutMillis) return false
+            clientRetired = true
+            return true
+        }
+
+        @Synchronized fun connectClientOnce(gatt: BluetoothGatt, nowMillis: Long): ClientConnectionAdmission {
+            if (!claimClientGatt(gatt)) return ClientConnectionAdmission.Retired
+            if (clientConnected) return ClientConnectionAdmission.Duplicate
+            if (expireInitialConnection(nowMillis, CLIENT_CONNECT_TIMEOUT_MS)) return ClientConnectionAdmission.Expired
+            if (clientRequestedAtMillis == null || !gattState.beginStartup(nowMillis)) return ClientConnectionAdmission.Retired
+            clientConnected = true
+            return ClientConnectionAdmission.Connected
+        }
+
+        @Synchronized fun retireClientGatt(): BluetoothGatt? {
+            clientRetired = true
+            return clientGatt.also { clientGatt = null }
+        }
 
         @Volatile
         var clientControl: BluetoothGattCharacteristic? = null
@@ -148,9 +203,9 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         fun cancelGattOperation(operation: PendingGattOperation) = gattState.cancel(operation)
     }
 
-    private val scanCallback = object : ScanCallback() {
+    private fun newScanCallback(attempt: BleStartRetry.Attempt) = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (!running || !radioActive || !scanningWanted) {
+            if (!running || !radioActive || !scanningWanted || !scanStarts.owns(attempt)) {
                 return
             }
             val device = result.device
@@ -168,17 +223,19 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         }
 
         override fun onScanFailed(errorCode: Int) {
-            Log.w(TAG, "scan failed code=$errorCode")
+            scanFailed(attempt, this, errorCode)
         }
     }
 
-    private val advertiseCallback = object : AdvertiseCallback() {
+    private fun newAdvertiseCallback(attempt: BleStartRetry.Attempt) = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-            Log.i(TAG, "advertising $PRNS_SERVICE mode=${settingsInEffect.mode}")
+            if (advertisingStarts.started(attempt)) {
+                Log.i(TAG, "advertising $PRNS_SERVICE mode=${settingsInEffect.mode}")
+            }
         }
 
         override fun onStartFailure(errorCode: Int) {
-            Log.w(TAG, "advertise failed code=$errorCode")
+            advertiseFailed(attempt, this, errorCode)
         }
     }
 
@@ -189,7 +246,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 return
             }
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                val connId = inboundByAddr.remove(device.address) ?: return
+                val connId = inboundByAddr[device.address] ?: return
                 Log.i(TAG, "listener[$connId] ${device.address} disconnected")
                 closeLink(connId)
             }
@@ -460,8 +517,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         }
         val victim = devices.keys.firstOrNull {
             !inboundByAddr.containsKey(it) &&
-                !dialingAddrs.contains(it) &&
-                !connectedAddrs.contains(it)
+                !clientByAddr.containsKey(it)
         } ?: return false
         devices.remove(victim)
         devices[address] = device
@@ -483,7 +539,9 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startL2capOpenPump()
     }
 
-    fun isRadioActive(): Boolean = running && radioActive
+    fun isRadioActive(): Boolean = running && radioActive &&
+        (!scanningWanted || scanStarts.isStarted()) &&
+        (!advertisingWanted || advertisingStarts.isStarted())
 
     private fun startWorker(name: String, task: () -> Unit) {
         startOwnedWorker(name, false, null, task)
@@ -534,8 +592,27 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
 
     private fun startRadioStatePump() {
         startWorker("radio-state") {
-            runRadioStatePump(NativeBridge, { running }, { radioActive }, ::applyDesiredRadioState)
+            runRadioStatePump(
+                NativeBridge, { running }, { radioActive }, ::applyDesiredRadioState, ::maintainRadio,
+            )
         }
+    }
+
+    private fun maintainRadio() {
+        if (!running || !radioActive) return
+        // This existing worker wakes at least once per second, including with no native callback.
+        // Bound the initial request separately, preserving the existing post-connect GATT budget.
+        val now = nowMillis()
+        for (link in links.values) {
+            if (link.dialed && (link.expireInitialConnection(now, CLIENT_CONNECT_TIMEOUT_MS) ||
+                    link.gattState.expireStartup(now, CLIENT_LINK_READY_TIMEOUT_MS))) {
+                Log.w(TAG, "dialer[${link.connId}] ${link.address} startup deadline; retiring GATT")
+                closeLink(link.connId)
+            }
+        }
+        val adapter = adapter ?: return
+        if (scanningWanted) startScan(adapter)
+        if (advertisingWanted && gattServer != null) startAdvertise(adapter)
     }
 
     @Synchronized
@@ -888,23 +965,46 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 direct.position(0)
                 direct.get(octets, 0, 6)
                 val address = formatMac(octets)
-                if (inboundByAddr.containsKey(address) ||
-                    dialingAddrs.contains(address) ||
-                    connectedAddrs.contains(address)
-                ) {
-                    continue
-                }
                 val device = devices[address]
                 if (device == null) {
                     Log.w(TAG, "dial $address requested but device not sighted")
                     continue
                 }
-                dialingAddrs.add(address)
-                val connId = nextConnId.getAndIncrement()
-                Log.i(TAG, "dialing[$connId] $address as gatt client")
-                links[connId] = LinkState(connId, address, dialed = true, peerProtocol = BlePeerProtocol.Native)
-                device.connectGatt(context, false, clientCallback(connId, address), BluetoothDevice.TRANSPORT_LE)
+                startClientDial(device)
             }
+        }
+    }
+
+    private fun startClientDial(device: BluetoothDevice) {
+        val link = synchronized(this) {
+            val address = device.address
+            if (!running || !radioActive || inboundByAddr.containsKey(address) ||
+                clientByAddr.containsKey(address)
+            ) return
+            val connId = nextConnId.getAndIncrement()
+            LinkState(connId, address, dialed = true, peerProtocol = BlePeerProtocol.Native).also {
+                it.beginClientRequest(nowMillis())
+                links[connId] = it
+                clientByAddr[address] = connId
+            }
+        }
+        val callback = clientCallback(link.connId, link.address, link)
+        Log.i(TAG, "dialing[${link.connId}] ${link.address} as gatt client")
+        val gatt = try {
+            openGatt(device, callback)
+        } catch (error: Exception) {
+            Log.w(TAG, "dialer[${link.connId}] connection request failed: $error")
+            closeLink(link.connId)
+            return
+        }
+        if (gatt == null) {
+            Log.w(TAG, "dialer[${link.connId}] connection request returned no GATT")
+            closeLink(link.connId)
+        } else if (!link.claimClientGatt(gatt)) {
+            // A synchronous callback may already have failed, or the deadline may have retired
+            // this attempt while connectGatt was returning. Never assign this handle to a new one.
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
         }
     }
 
@@ -997,13 +1097,13 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         }
     }
 
-    private fun clientCallback(connId: Int, address: String): BluetoothGattCallback =
+    private fun clientCallback(connId: Int, address: String, owned: LinkState): BluetoothGattCallback =
         object : BleNotificationCallback() {
+            private fun current(gatt: BluetoothGatt): LinkState? =
+                links[connId]?.takeIf { it === owned && it.clientGatt === gatt }
+
             override fun onServiceChanged(gatt: BluetoothGatt) {
-                val link = links[connId] ?: return
-                if (link.clientGatt !== gatt) {
-                    return
-                }
+                current(gatt) ?: return
                 // Discovered characteristics and subscriptions belong to this database incarnation.
                 // Retire it through the normal close path; a new connection discovers afresh.
                 Log.w(TAG, "dialer[$connId] service database changed; retiring connection")
@@ -1011,22 +1111,30 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
             }
 
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                if (!running || !radioActive) {
+                if (!running || !radioActive || links[connId] !== owned) {
                     runCatching { gatt.disconnect() }
                     runCatching { gatt.close() }
-                    closeLink(connId)
+                    if (links[connId] === owned) closeLink(connId)
+                    return
+                }
+                if (!owned.claimClientGatt(gatt)) {
+                    runCatching { gatt.disconnect() }
+                    runCatching { gatt.close() }
                     return
                 }
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    val link = links[connId] ?: run {
-                        runCatching { gatt.disconnect() }
-                        runCatching { gatt.close() }
+                    val link = current(gatt) ?: return
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        closeLink(connId)
                         return
                     }
-                    link.clientGatt = gatt
-                    connectedAddrs.add(address)
-                    if (!link.gattState.beginStartup(SystemClock.elapsedRealtime())) {
-                        return
+                    when (link.connectClientOnce(gatt, nowMillis())) {
+                        ClientConnectionAdmission.Duplicate -> return
+                        ClientConnectionAdmission.Expired, ClientConnectionAdmission.Retired -> {
+                            closeLink(connId)
+                            return
+                        }
+                        ClientConnectionAdmission.Connected -> {}
                     }
                     val mtuOperation = PendingGattOperation(GattOperationKind.Mtu, null)
                     if (!link.beginGattOperation(mtuOperation)) {
@@ -1039,22 +1147,8 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                         link.cancelGattOperation(mtuOperation)
                         requestClientServices(gatt, link, "mtu request rejected")
                     }
-                    scheduleClientOpenTimeout(connId, address, gatt)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     Log.i(TAG, "dialer[$connId] $address disconnected status=$status")
-                    if (!linkedConnIds.remove(connId)) {
-                        parseMac(address)?.let { octets ->
-                            val direct = ByteBuffer.allocateDirect(6)
-                            direct.put(octets)
-                            if (!NativeBridge.nativeBleDialFailed(direct)) {
-                                Log.w(TAG, "dialer[$connId] failure event admission rejected")
-                            }
-                        }
-                    }
-                    dialingAddrs.remove(address)
-                    connectedAddrs.remove(address)
-                    runCatching { gatt.disconnect() }
-                    runCatching { gatt.close() }
                     closeLink(connId)
                 }
             }
@@ -1063,7 +1157,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 if (!running || !radioActive) {
                     return
                 }
-                val link = links[connId] ?: return
+                val link = current(gatt) ?: return
                 if (!link.completeGattOperation(GattOperationKind.Mtu)) {
                     return
                 }
@@ -1075,7 +1169,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 if (!running || !radioActive) {
                     return
                 }
-                val link = links[connId] ?: return
+                val link = current(gatt) ?: return
                 if (!link.completeGattOperation(GattOperationKind.ServiceDiscovery)) {
                     return
                 }
@@ -1129,7 +1223,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                     closeLink(connId)
                     return
                 }
-                links[connId]?.apply {
+                link.apply {
                     peerProtocol = BlePeerProtocol.Columba
                     clientData = columbaRx
                     clientColumbaTx = columbaTx
@@ -1180,7 +1274,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 if (characteristic.uuid != COLUMBA_IDENTITY) {
                     return
                 }
-                val link = links[connId] ?: return
+                val link = current(gatt) ?: return
                 if (!link.completeGattOperation(
                         GattOperationKind.CharacteristicRead,
                         characteristic.uuid,
@@ -1223,8 +1317,8 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 if (!running || !radioActive) {
                     return
                 }
-                val link = links[connId] ?: return
-                if (link.clientGatt !== gatt || descriptor.uuid != CCCD) {
+                val link = current(gatt) ?: return
+                if (descriptor.uuid != CCCD) {
                     return
                 }
                 if (!link.completeGattOperation(
@@ -1306,7 +1400,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 if (!running || !radioActive) {
                     return
                 }
-                val link = links[connId] ?: return
+                val link = current(gatt) ?: return
                 if (link.completeGattOperation(GattOperationKind.ClientWrite, characteristic.uuid)) {
                     NativeBridge.nativeBleWakePumps()
                     if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -1324,6 +1418,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
                 if (!running || !radioActive) {
                     return
                 }
+                current(gatt) ?: return
                 val dataLane = characteristic.uuid == NATIVE_DATA || characteristic.uuid == COLUMBA_TX
                 Log.i(TAG, "dialer[$connId] notify ${if (dataLane) "DATA" else "CONTROL"} ${value.size}B")
                 if (deliverGattInbound(connId, dataLane, value) == NativeBridge.BLE_INGRESS_CLOSED) {
@@ -1389,22 +1484,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         return false
     }
 
-    private fun scheduleClientOpenTimeout(connId: Int, address: String, gatt: BluetoothGatt) {
-        startLinkWorker(connId, "client-timeout-$connId") {
-            // Android still owns an accepted MTU request until its callback. A missing callback
-            // closes the link at the startup deadline; it cannot authorize service discovery.
-            Thread.sleep(CLIENT_LINK_READY_TIMEOUT_MS)
-            val link = links[connId] ?: return@startLinkWorker
-            if (running && radioActive &&
-                link.gattState.expireStartup(SystemClock.elapsedRealtime(), CLIENT_LINK_READY_TIMEOUT_MS)
-            ) {
-                Log.w(TAG, "dialer[$connId] $address did not become a Prns link; closing stale GATT")
-                runCatching { gatt.disconnect() }
-                closeLink(connId)
-            }
-        }
-    }
-
+    @Synchronized
     private fun closeLink(connId: Int) {
         val link = links.remove(connId)
         val current = Thread.currentThread()
@@ -1417,17 +1497,25 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
             return
         }
         link.gattState.close()
-        inboundByAddr.remove(link.address, connId)
-        columbaSubscribedCentrals.remove(link.address)
-        dialingAddrs.remove(link.address)
-        connectedAddrs.remove(link.address)
+        if (inboundByAddr.remove(link.address, connId)) {
+            columbaSubscribedCentrals.remove(link.address)
+        }
+        clientByAddr.remove(link.address, connId)
+        if (link.dialed && !linkedConnIds.remove(connId)) {
+            parseMac(link.address)?.let { octets ->
+                if (!NativeBridge.nativeBleDialFailed(directBufferOf(octets))) {
+                    Log.w(TAG, "dialer[$connId] failure event admission rejected")
+                }
+            }
+        }
         runCatching { link.openingL2capSocket?.close() }
         runCatching { link.l2capSocket?.close() }
         if (!link.dialed) {
             link.central?.let { central -> runCatching { gattServer?.cancelConnection(central) } }
         }
-        runCatching { link.clientGatt?.disconnect() }
-        runCatching { link.clientGatt?.close() }
+        val clientGatt = link.retireClientGatt()
+        runCatching { clientGatt?.disconnect() }
+        runCatching { clientGatt?.close() }
         ownedWorkers.forEach(Thread::interrupt)
         NativeBridge.nativeBleDisconnected(connId)
     }
@@ -1508,21 +1596,35 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         Log.i(TAG, "gatt server open; Prns native + Columba service added")
     }
 
+    @Synchronized
     private fun startScan(adapter: BluetoothAdapter) {
         if (!running || !radioActive || !scanningWanted || scanner != null) {
             return
         }
         val scanner = adapter.bluetoothLeScanner ?: return
+        val attempt = scanStarts.begin(nowMillis()) ?: return
+        val callback = newScanCallback(attempt)
         val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(PRNS_SERVICE)).build())
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .build()
         try {
-            scanner.startScan(filters, settings, scanCallback)
             this.scanner = scanner
-            Log.i(TAG, "scanning for service $PRNS_SERVICE")
+            scanCallback = callback
+            scanner.startScan(filters, settings, callback)
+            // Android reports start failure asynchronously; there is no scan-start success callback.
+            if (scanStarts.started(attempt)) {
+                Log.i(TAG, "scanning for service $PRNS_SERVICE")
+            }
         } catch (e: SecurityException) {
             Log.w(TAG, "scan permission denied: $e")
+            scanFailed(attempt, callback, SCAN_PERMISSION_DENIED)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "scan start unavailable: $e")
+            scanFailed(attempt, callback, ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "scan configuration rejected: $e")
+            scanFailed(attempt, callback, SCAN_CONFIGURATION_REJECTED)
         }
     }
 
@@ -1532,6 +1634,8 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
             return
         }
         val advertiser = adapter.bluetoothLeAdvertiser ?: return
+        val attempt = advertisingStarts.begin(nowMillis()) ?: return
+        val callback = newAdvertiseCallback(attempt)
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
             .setConnectable(true)
@@ -1546,21 +1650,63 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
             )
             .build()
         try {
-            advertiser.startAdvertising(settings, data, advertiseCallback)
             this.advertiser = advertiser
+            advertiseCallback = callback
+            advertiser.startAdvertising(settings, data, callback)
         } catch (e: SecurityException) {
             Log.w(TAG, "advertise permission denied: $e")
+            advertiseFailed(attempt, callback, ADVERTISE_PERMISSION_DENIED)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "advertise start unavailable: $e")
+            advertiseFailed(attempt, callback, AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "advertise configuration rejected: $e")
+            advertiseFailed(attempt, callback, ADVERTISE_CONFIGURATION_REJECTED)
         }
     }
 
-    private fun stopScan() {
-        runCatching { scanner?.stopScan(scanCallback) }
+    @Synchronized
+    private fun scanFailed(attempt: BleStartRetry.Attempt, callback: ScanCallback, errorCode: Int) {
+        val retryable = errorCode == ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED ||
+            errorCode == ScanCallback.SCAN_FAILED_INTERNAL_ERROR ||
+            errorCode == ScanCallback.SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES ||
+            errorCode == ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY
+        val delay = if (errorCode == ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY) 60_000L else 0L
+        if (!scanStarts.failed(attempt, nowMillis(), retryable, delay)) return
+        Log.w(TAG, "scan failed code=$errorCode retryable=$retryable")
+        // Stop only this registration. Advertising and established peer connections stay live.
+        runCatching { scanner?.stopScan(callback) }
         scanner = null
+        scanCallback = null
+        NativeBridge.nativeBleWakePumps()
     }
 
-    private fun stopAdvertise() {
-        runCatching { advertiser?.stopAdvertising(advertiseCallback) }
+    @Synchronized
+    private fun advertiseFailed(attempt: BleStartRetry.Attempt, callback: AdvertiseCallback, errorCode: Int) {
+        val retryable = errorCode == AdvertiseCallback.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS ||
+            errorCode == AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR
+        if (!advertisingStarts.failed(attempt, nowMillis(), retryable)) return
+        Log.w(TAG, "advertise failed code=$errorCode retryable=$retryable")
+        runCatching { advertiser?.stopAdvertising(callback) }
         advertiser = null
+        advertiseCallback = null
+        NativeBridge.nativeBleWakePumps()
+    }
+
+    @Synchronized
+    private fun stopScan() {
+        scanStarts.stop()
+        scanCallback?.let { callback -> runCatching { scanner?.stopScan(callback) } }
+        scanner = null
+        scanCallback = null
+    }
+
+    @Synchronized
+    private fun stopAdvertise() {
+        advertisingStarts.stop()
+        advertiseCallback?.let { callback -> runCatching { advertiser?.stopAdvertising(callback) } }
+        advertiser = null
+        advertiseCallback = null
     }
 
     fun stop() {
@@ -1608,8 +1754,7 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         devices.clear()
         inboundByAddr.clear()
         columbaSubscribedCentrals.clear()
-        dialingAddrs.clear()
-        connectedAddrs.clear()
+        clientByAddr.clear()
         linkedConnIds.clear()
         l2capOpening.clear()
         val current = Thread.currentThread()
@@ -1717,10 +1862,15 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         private const val DATA_CHUNK = 512
         private const val RSSI_NONE = 127
         private const val MAX_ATT_MTU = 517
+        private const val CLIENT_CONNECT_TIMEOUT_MS = 8_000L
         private const val CLIENT_LINK_READY_TIMEOUT_MS = 8_000L
         private const val WORKER_SHUTDOWN_TIMEOUT_MS = 2_000L
         private const val GATT_BUSY_RETRY_MS = 4L
         private const val ERROR_GATT_WRITE_REQUEST_BUSY = 201
+        private const val SCAN_PERMISSION_DENIED = -1
+        private const val ADVERTISE_PERMISSION_DENIED = -1
+        private const val SCAN_CONFIGURATION_REJECTED = -2
+        private const val ADVERTISE_CONFIGURATION_REJECTED = -2
         private const val ATT_INSUFFICIENT_RESOURCES = 0x11
         private const val L2CAP_OPEN_RETRIES = 5
         private const val L2CAP_OPEN_RETRY_MS = 200L
@@ -1739,7 +1889,6 @@ class BleLink(private val context: Context, private val NativeBridge: BleBridge)
         private const val COLUMBA_IDENTITY_LEN = 16
     }
 
-    private val dialingAddrs = ConcurrentHashMap.newKeySet<String>()
-    private val connectedAddrs = ConcurrentHashMap.newKeySet<String>()
+    private val clientByAddr = ConcurrentHashMap<String, Int>()
     private val linkedConnIds = ConcurrentHashMap.newKeySet<Int>()
 }

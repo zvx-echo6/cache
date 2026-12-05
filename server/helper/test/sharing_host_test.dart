@@ -29,6 +29,13 @@ class FakeCore implements SyncCoreLike {
   Completer<void>? linkGate;
   Object? linkError;
   List<Map<String, dynamic>> peers = [];
+  List<Map<String, dynamic>> entries = [];
+  final Map<String, Object> failures = {};
+  Map<String, dynamic> bluetooth = {'supported': false, 'handle': null, 'ready': null, 'peers': 0, 'error': null};
+  int _bluetoothHandle = 0;
+  String? bluetoothOpenError;
+  bool bluetoothReadyOnStart = false;
+  Completer<void>? bluetoothStatusGate;
 
   List<String> names(String m) => [for (final c in calls) if (c.$1 == m) c.$1];
   List<Map<String, Object?>> argsOf(String m) => [for (final c in calls) if (c.$1 == m) c.$2];
@@ -37,6 +44,7 @@ class FakeCore implements SyncCoreLike {
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
     if (closed) throw const CacheSearchException('sync', 'Sharing is stopped');
     calls.add((method, args));
+    if (failures.containsKey(method)) throw failures[method]!;
     switch (method) {
       case 'status':
         return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})], 'offers': <Object>[]};
@@ -53,6 +61,18 @@ class FakeCore implements SyncCoreLike {
         return {'ok': true, 'peer': 'peer-1', 'name': 'Phone'};
       case 'link_code':
         return {'code': 'CACHE1-abc', 'valid_secs': 900};
+      case 'entry_points':
+        return {'entries': [for (final e in entries) {...e}]};
+      case 'bluetooth_status':
+        final result = {...bluetooth};
+        await bluetoothStatusGate?.future;
+        return result;
+      case 'bluetooth_start':
+        bluetooth = {...bluetooth, 'handle': ++_bluetoothHandle, 'ready': bluetoothReadyOnStart, 'error': bluetoothOpenError};
+        return {'ok': true, 'handle': _bluetoothHandle};
+      case 'bluetooth_stop':
+        bluetooth = {...bluetooth, 'handle': null, 'ready': null, 'peers': 0, 'error': null};
+        return {'ok': true};
       case 'take_secrets':
         return {
           'secrets': {
@@ -104,6 +124,7 @@ void main() {
     Future<SyncCoreLike> Function(Map<String, Object?>)? opener,
     void Function(String)? log,
     List<String> Function()? drainLog,
+    DateTime Function()? bluetoothNow,
   }) {
     final h = SharingHost(
       log: log,
@@ -113,6 +134,7 @@ void main() {
       docsDir: docs,
       deviceName: 'Test box',
       pollEvery: poll,
+      bluetoothNow: bluetoothNow,
       opener: opener ??
           (cfg) async {
             final c = FakeCore(disk, cfg);
@@ -125,6 +147,151 @@ void main() {
   }
 
   Map<String, dynamic> flag() => jsonDecode(File('${data.path}/sharing.json').readAsStringSync()) as Map<String, dynamic>;
+
+  Future<SyncCoreLike> bluez(Map<String, Object?> cfg) async {
+    final c = FakeCore(disk, cfg)..bluetooth['supported'] = true;
+    c.bluetooth['backend'] = 'bluez';
+    opened.add(c);
+    return c;
+  }
+
+  test('Linux Bluetooth is one persisted host choice and cached status for all tabs', () async {
+    final h = host(opener: bluez, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    expect((h.snapshot()['bluetooth'] as Map)['supported'], isTrue);
+    expect(core.names('bluetooth_start'), isEmpty);
+    await h.invoke('sharing.bluetooth', {'on': true});
+    expect(flag()['bluetooth'], isTrue);
+    expect(core.names('bluetooth_start'), hasLength(1));
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isFalse, reason: 'starting is not proof of a usable adapter');
+    core.bluetooth['ready'] = true;
+    await h.call('sync_now', {});
+    final reads = core.names('bluetooth_status').length;
+    for (var i = 0; i < 50; i++) {
+      final state = (await h.invoke('sharing.state', {})) as Map;
+      expect((state['bluetooth'] as Map)['active'], isTrue);
+      (state['bluetooth'] as Map)['active'] = false;
+    }
+    expect(core.names('bluetooth_status'), hasLength(reads), reason: 'tabs do not poll or start the native adapter');
+    for (final method in ['bluetooth_start', 'bluetooth_stop', 'bluetooth_status']) {
+      await expectLater(h.call(method, {}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')));
+    }
+    await h.stop();
+    final reopened = host(opener: bluez, poll: const Duration(hours: 1));
+    await reopened.init();
+    expect(reopened.snapshot()['bluetooth_wanted'], isTrue);
+    expect(opened.last.names('bluetooth_start'), hasLength(1), reason: 'the service restores the choice without a browser');
+    await reopened.invoke('sharing.bluetooth', {'on': false});
+    expect(flag()['bluetooth'], isNot(true));
+    expect((reopened.snapshot()['bluetooth'] as Map)['active'], isFalse);
+    expect(opened.last.bluetooth['handle'], isNull);
+  });
+
+  test('an unavailable adapter keeps IP alive and retries only after the host backoff', () async {
+    var now = DateTime.utc(2026, 12, 4);
+    File('${data.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true, 'bluetooth': true, 'ask_since': 1}));
+    final h = host(poll: const Duration(hours: 1), bluetoothNow: () => now, opener: (cfg) async {
+      final c = await bluez(cfg) as FakeCore;
+      c.bluetoothOpenError = 'BlueZ service unavailable';
+      return c;
+    });
+    await h.init();
+    final core = opened.single;
+    expect(h.running, isTrue);
+    expect(h.error, isNull);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], 'BlueZ service unavailable');
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isFalse);
+    expect(core.names('bluetooth_start'), hasLength(1));
+    for (var i = 0; i < 5; i++) { await h.call('sync_now', {}); }
+    expect(core.names('bluetooth_start'), hasLength(1));
+    now = now.add(const Duration(seconds: 31));
+    core.bluetoothOpenError = null;
+    core.bluetoothReadyOnStart = true;
+    await h.call('sync_now', {});
+    expect(core.names('bluetooth_start'), hasLength(2));
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
+    expect(core.argsOf('set_policy'), [{'network': true}], reason: 'Bluetooth availability never revokes IP');
+    expect(core.closed, isFalse);
+    // Discovery may degrade while an established peer still transfers. Do not tear that peer down to retry discovery.
+    core.bluetooth.addAll({'error': 'Discovery unavailable', 'peers': 1});
+    now = now.add(const Duration(seconds: 31));
+    await h.call('sync_now', {});
+    expect(core.names('bluetooth_start'), hasLength(2));
+    expect(core.names('bluetooth_stop'), hasLength(1));
+  });
+
+  test('a native start error remains visible during backoff and does not abort sharing', () async {
+    var now = DateTime.utc(2026, 12, 4);
+    final h = host(opener: bluez, poll: const Duration(hours: 1), bluetoothNow: () => now);
+    await h.setUp();
+    final core = opened.single;
+    core.failures['bluetooth_start'] = const CacheSearchException('sync', 'Reticulum is restarting');
+    await h.setBluetooth(true);
+    await h.call('sync_now', {});
+    expect((h.snapshot()['bluetooth'] as Map)['supported'], isTrue);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], contains('could not start'));
+    expect(core.names('bluetooth_start'), hasLength(1));
+    expect(h.running, isTrue);
+    core.failures.clear();
+    core.bluetoothReadyOnStart = true;
+    now = now.add(const Duration(seconds: 31));
+    await h.call('sync_now', {});
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
+  });
+
+  test('portable or older native builds never claim a Linux radio', () async {
+    final h = host(poll: const Duration(hours: 1), opener: (cfg) async {
+      final c = await bluez(cfg) as FakeCore;
+      c.bluetooth['backend'] = 'android';
+      return c;
+    });
+    await h.setUp();
+    expect((h.snapshot()['bluetooth'] as Map)['supported'], isFalse);
+    await expectLater(h.invoke('sharing.bluetooth', {'on': true}), throwsA(isA<CacheSearchException>()));
+    await expectLater(h.invoke('sharing.bluetooth', {'on': 'yes'}), throwsA(isA<CacheSearchException>()));
+    expect(opened.single.names('bluetooth_start'), isEmpty);
+    opened.single.bluetooth = {'handle': null, 'peers': 0};
+    await h.call('sync_now', {});
+    expect((h.snapshot()['bluetooth'] as Map)['supported'], isFalse);
+  });
+
+  test('a failed Bluetooth status query keeps the control visible without claiming readiness', () async {
+    final h = host(opener: bluez, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single..bluetoothReadyOnStart = true;
+    await h.setBluetooth(true);
+    core.failures['bluetooth_status'] = const CacheSearchException('sync', 'query failed');
+    await h.call('sync_now', {});
+    expect((h.snapshot()['bluetooth'] as Map)['supported'], isTrue);
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isFalse);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], isNotNull);
+    expect(core.names('bluetooth_start'), hasLength(1), reason: 'an unreadable status must not start another adapter');
+    expect(h.running, isTrue);
+    core.failures.clear();
+    await h.call('sync_now', {});
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
+  });
+
+  test('a late Bluetooth status cannot repopulate a stopped host', () async {
+    final h = host(opener: bluez);
+    await h.setUp();
+    final core = opened.single;
+    core.bluetoothReadyOnStart = true;
+    await h.setBluetooth(true);
+    final reads = core.names('bluetooth_status').length;
+    final gate = core.bluetoothStatusGate = Completer<void>();
+    await until(() => core.names('bluetooth_status').length > reads);
+    await h.stop();
+    gate.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isFalse);
+    expect((h.snapshot()['bluetooth'] as Map)['supported'], isFalse);
+    expect(h.running, isFalse);
+  });
 
   test('the share table maps the phone\'s share ids onto the server folders', () {
     final t = host().table;
@@ -356,6 +523,74 @@ void main() {
 
   test('the production poll is every 2 s', () {
     expect(SharingHost(dataDir: data, supportDir: support, docsDir: docs).pollEvery, const Duration(seconds: 2));
+  });
+
+  test('entry points are cached once for every tab and expose public settings without credentials', () async {
+    final h = host(poll: const Duration(days: 1), opener: (cfg) async {
+      final c = FakeCore(disk, cfg)
+        ..entries = [
+          {
+            'id': 'entry-1', 'host': 'rt.example.net', 'port': 4242, 'private': true, 'network_name': 'family',
+            'has_passphrase': true, 'passphrase': 'never-return-this', 'on': true, 'cap_bytes': 50 << 20,
+            'status': 'connected', 'checked': 1234, 'dev': 'internal-device', 't': 42,
+          },
+        ];
+      opened.add(c);
+      return c;
+    });
+    await h.setUp();
+    final c = opened.single;
+    final entries = h.snapshot()['entries'] as List;
+    expect(entries.single, {
+      'id': 'entry-1', 'host': 'rt.example.net', 'port': 4242, 'private': true, 'network_name': 'family',
+      'has_passphrase': true, 'on': true, 'cap_bytes': 50 << 20, 'status': 'connected', 'checked': 1234,
+    });
+    expect(jsonEncode(h.snapshot()), isNot(contains('never-return-this')));
+    final before = c.calls.length;
+    for (var i = 0; i < 50; i++) {
+      expect((await h.invoke('sharing.state', {}) as Map)['entries'], entries);
+      expect(await h.invoke('sharing.call', {'method': 'entry_points'}), {'entries': entries});
+    }
+    expect(c.calls.length, before, reason: 'tabs read the host cache, not the native engine');
+    (entries.single as Map)['host'] = 'changed-in-a-tab';
+    expect((h.snapshot()['entries'] as List).single['host'], 'rt.example.net', reason: 'a response cannot mutate the host cache');
+
+    c.failures['entry_points'] = const CacheSearchException('sync', 'engine unavailable');
+    await h.invoke('sharing.call', {'method': 'sync_now'});
+    expect((h.snapshot()['entries'] as List).single['host'], 'rt.example.net');
+    expect(h.snapshot()['entries_error'], isNotNull, reason: 'a failed refresh keeps the last settings with an explicit warning');
+    await expectLater(h.invoke('sharing.call', {'method': 'entry_points'}), throwsA(isA<CacheSearchException>()));
+    c.failures.clear();
+    await h.invoke('sharing.call', {'method': 'sync_now'});
+    expect(h.snapshot()['entries_error'], isNull);
+    await h.stop();
+    expect(h.snapshot()['entries'], isEmpty, reason: 'the next engine must not inherit a stopped session\'s settings');
+  });
+
+  test('entry-point edits reach the engine, refresh the public list and preserve validation failures', () async {
+    final h = host(poll: const Duration(days: 1));
+    await h.setUp();
+    final c = opened.single;
+    const entry = {'id': 'entry-1', 'host': 'rt.example.net', 'port': 4242, 'has_passphrase': true};
+    c.entries = [{...entry}];
+    final set = {'id': 'entry-1', 'host': 'rt.example.net', 'port': 4242, 'private': true, 'network_name': 'family', 'passphrase': 'submitted-only'};
+    await h.invoke('sharing.call', {'method': 'entry_point_set', 'args': set});
+    expect(c.argsOf('entry_point_set').single, set);
+    expect(h.snapshot()['entries'], [entry]);
+    expect(jsonEncode(h.snapshot()), isNot(contains('submitted-only')));
+
+    await h.invoke('sharing.call', {'method': 'entry_point_on', 'args': {'id': 'entry-1', 'on': false}});
+    expect(c.argsOf('entry_point_on').single, {'id': 'entry-1', 'on': false});
+    c.entries = [];
+    await h.invoke('sharing.call', {'method': 'entry_point_remove', 'args': {'id': 'entry-1'}});
+    expect(c.argsOf('entry_point_remove').single, {'id': 'entry-1'});
+    expect(h.snapshot()['entries'], isEmpty);
+
+    c.failures['entry_point_set'] = const CacheSearchException('bad_args', 'That entry point is already in your list.');
+    await expectLater(
+      h.invoke('sharing.call', {'method': 'entry_point_set', 'args': set}),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args').having((e) => e.message, 'message', 'That entry point is already in your list.')),
+    );
   });
 
   test('a browser cannot reach the keys, nor anything the host owns; the allowed methods pass through', () async {

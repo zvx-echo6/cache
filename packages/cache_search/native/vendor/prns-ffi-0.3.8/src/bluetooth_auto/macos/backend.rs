@@ -1081,6 +1081,11 @@ impl BleBackend<{ MacosBleBackend::MAX_PEERS }> for MacosBleBackend {
                     address,
                     data_inbound_rx: Some(data_inbound_rx),
                     l2cap_pending: None,
+                    #[cfg(feature = "cache-diagnostics")]
+                    diagnostic: super::gatt_link::GattDiagnosticOrigin {
+                        span: tracing::Span::current(),
+                        ..Default::default()
+                    },
                 },
                 peer_rssi,
             }

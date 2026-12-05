@@ -40,14 +40,52 @@ impl InboundProfile {
 
 /// A queue-owned CONTROL subscription incarnation, never a physical BLE identity.
 #[derive(Clone)]
-pub(super) struct NativeSubscription(Arc<()>);
+pub(super) struct NativeSubscription {
+    token: Arc<()>,
+    #[cfg(feature = "cache-diagnostics")]
+    diagnostic_id: u64,
+    #[cfg(feature = "cache-diagnostics")]
+    diagnostic_origin: tracing::Span,
+}
+
+// Diagnostic lifetime IDs are process-local counters, never addresses, peer identities or
+// physical GATT generations. Zero means unavailable after the safe-integer namespace fills.
+#[cfg(feature = "cache-diagnostics")]
+static DIAGNOSTIC_LIFETIMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "cache-diagnostics")]
+pub(super) fn diagnostic_lifetime_id() -> u64 {
+    use std::sync::atomic::Ordering;
+    DIAGNOSTIC_LIFETIMES
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < ((1u64 << 53) - 1)).then_some(n + 1)
+        })
+        .ok()
+        .map(|n| n + 1)
+        .unwrap_or(0)
+}
 
 impl NativeSubscription {
     pub(super) fn new() -> Self {
-        Self(Arc::new(()))
+        #[cfg(feature = "cache-diagnostics")]
+        let diagnostic_id = diagnostic_lifetime_id();
+        Self {
+            token: Arc::new(()),
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic_id,
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic_origin: tracing::info_span!(target:"cache::diagnostics",
+                "apple_control_subscription", operationCode=5u64,
+                requestSubscriptionId=diagnostic_id),
+        }
     }
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.token, &other.token)
+    }
+    #[cfg(feature = "cache-diagnostics")]
+    pub(super) fn diagnostic_id(&self) -> u64 {
+        self.diagnostic_id
     }
 }
 
@@ -93,6 +131,10 @@ pub(super) struct WriteSession<C> {
     pub(super) subscription: Option<NativeSubscription>,
     pub(super) control_tx: mpsc::Sender<Control>,
     pub(super) data_tx: GattInboundSender,
+    #[cfg(feature = "cache-diagnostics")]
+    pub(super) diagnostic_id: u64,
+    #[cfg(feature = "cache-diagnostics")]
+    pub(super) diagnostic_origin: tracing::Span,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +152,8 @@ pub(super) struct WriteRequest<C> {
     pub(super) subscription: Option<NativeSubscription>,
     pub(super) offset: usize,
     pub(super) value: Option<Box<[u8]>>,
+    #[cfg(feature = "cache-diagnostics")]
+    pub(super) diagnostic_selected_session: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +200,36 @@ fn observed_error(error:WriteError, _reason:u64)->WriteError {
     error
 }
 
+/// More precise status for the existing operation5/reason43 refusal. These are admission
+/// states, not ATT codes: historical reason43 alone still means Full OR Closed.
+#[cfg(feature = "cache-diagnostics")]
+fn observe_control_reservation<C>(
+    request: &WriteRequest<C>,
+    session: &WriteSession<C>,
+    error: Option<&mpsc::error::TrySendError<mpsc::Sender<Control>>>,
+) {
+    let request_subscription = request.subscription.as_ref().map_or(0, NativeSubscription::diagnostic_id);
+    let session_subscription = session.subscription.as_ref().map_or(0, NativeSubscription::diagnostic_id);
+    let data_open = !session.data_tx.is_closed();
+    match error {
+        None => tracing::info!(target:"cache::diagnostics", operationCode=5u64,
+            phaseCode=5u64,outcomeCode=0u64,reasonCode=0u64,inbound=true,
+            requestSubscriptionId=request_subscription,selectedSessionId=session.diagnostic_id,
+            sessionSubscriptionId=session_subscription,nativeDataOpen=data_open),
+        Some(error) => {
+            let status = match error {
+                mpsc::error::TrySendError::Full(_) => 1101u64,
+                mpsc::error::TrySendError::Closed(_) => 1102u64,
+            };
+            tracing::info!(target:"cache::diagnostics", operationCode=5u64,
+                phaseCode=6u64,outcomeCode=2u64,reasonCode=43u64,nativeStatusCode=status,
+                inbound=true,requestSubscriptionId=request_subscription,
+                selectedSessionId=session.diagnostic_id,sessionSubscriptionId=session_subscription,
+                nativeDataOpen=data_open);
+        }
+    }
+}
+
 /// Closed native profile-admission statuses for operation5/reason47. These values describe
 /// the typed admission state, NOT OS/CoreBluetooth ATT error codes. The ATT reply remains
 /// WriteNotPermitted for every case; no peer identity, characteristic UUID or bytes are emitted.
@@ -199,6 +273,23 @@ pub(super) fn admit_write_batch<C: Clone, L>(
 
     for request in requests {
         let mut request = request?;
+        // Only CONTROL gets an extra diagnostic span. DATA callbacks keep their existing
+        // record volume; a write's source-local span is its observational identity.
+        #[cfg(feature = "cache-diagnostics")]
+        let diagnostic = if matches!(request.target, WriteTarget::Control) {
+            let span = tracing::info_span!(target:"cache::diagnostics", "apple_control_write",
+                operationCode=5u64,
+                requestSubscriptionId=request.subscription.as_ref().map_or(0, NativeSubscription::diagnostic_id),
+                selectedSessionId=tracing::field::Empty,sessionSubscriptionId=tracing::field::Empty);
+            if let Some(subscription) = &request.subscription {
+                span.follows_from(subscription.diagnostic_origin.id());
+            }
+            span
+        } else {
+            tracing::Span::none()
+        };
+        #[cfg(feature = "cache-diagnostics")]
+        let _diagnostic_enter = diagnostic.enter();
         // These are message endpoints, not mutable long-write attributes. Never interpret an
         // offset fragment as a complete control message or transport frame.
         if request.offset != 0 {
@@ -269,6 +360,15 @@ pub(super) fn admit_write_batch<C: Clone, L>(
                 .map_err(|_| observed_error(WriteError::InsufficientResources,42))?;
             let (control_tx, control_rx) = mpsc::channel(8);
             let (data_tx, data_rx) = gatt_inbound_channel();
+            #[cfg(feature = "cache-diagnostics")]
+            let diagnostic_id = diagnostic_lifetime_id();
+            #[cfg(feature = "cache-diagnostics")]
+            {
+                request.diagnostic_selected_session = diagnostic_id;
+                diagnostic.record("selectedSessionId", diagnostic_id);
+                diagnostic.record("sessionSubscriptionId", request.subscription.as_ref()
+                    .map_or(0, NativeSubscription::diagnostic_id));
+            }
             let link = make_link(&request, profile, control_rx, data_rx);
             new_sessions.insert(
                 request.peer_id,
@@ -278,6 +378,10 @@ pub(super) fn admit_write_batch<C: Clone, L>(
                     subscription: request.subscription.clone(),
                     control_tx,
                     data_tx,
+                    #[cfg(feature = "cache-diagnostics")]
+                    diagnostic_id,
+                    #[cfg(feature = "cache-diagnostics")]
+                    diagnostic_origin: tracing::Span::current(),
                 },
             );
             if replace_native {
@@ -291,11 +395,23 @@ pub(super) fn admit_write_batch<C: Clone, L>(
             .or_else(|| sessions.get(&request.peer_id))
             .ok_or(WriteError::WriteNotPermitted)?;
         if let Some(control) = control {
-            let permit = session
-                .control_tx
-                .clone()
-                .try_reserve_owned()
-                .map_err(|_| observed_error(WriteError::InsufficientResources,43))?;
+            #[cfg(feature = "cache-diagnostics")]
+            {
+                diagnostic.record("selectedSessionId", session.diagnostic_id);
+                diagnostic.record("sessionSubscriptionId", session.subscription.as_ref()
+                    .map_or(0, NativeSubscription::diagnostic_id));
+                if diagnostic.id() != session.diagnostic_origin.id() {
+                    diagnostic.follows_from(session.diagnostic_origin.id());
+                }
+                observe_control_reservation(&request, session, None);
+            }
+            let permit = session.control_tx.clone().try_reserve_owned().map_err(|error| {
+                #[cfg(feature = "cache-diagnostics")]
+                observe_control_reservation(&request, session, Some(&error));
+                #[cfg(not(feature = "cache-diagnostics"))]
+                let _ = error;
+                WriteError::InsufficientResources
+            })?;
             writes.push(ReservedWrite::Control(permit, control));
         } else if data {
             if let (Some(expected), Some(actual)) = (&session.subscription, &request.subscription) {

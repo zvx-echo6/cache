@@ -318,7 +318,7 @@ class VideoCaptionsIndex {
     needsBuild: j['needs_build'] == true,
   );
 
-  /// "<instance>/<video uuid>".
+  /// `<instance>/<video uuid>`.
   final String sourceId;
   final int files;
   final bool built;

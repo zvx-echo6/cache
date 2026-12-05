@@ -62,6 +62,64 @@ Map<String, dynamic> versionedBatch(
 ) => batch(source, rows)..['schemaVersion'] = 2;
 
 void main() {
+  test('Apple CONTROL cause and selected lifetimes survive export unchanged', () async {
+    final recorder = start(MemoryWriter(), bound: contractLimits());
+    final source = recorder.createExternalSource(
+      clockDomain: DiagnosticClockDomain.rustProcessMonotonic,
+    )!;
+    final rows = [
+      for (final code in [1101, 1102])
+        row(code - 1100, operation: 5, phase: 6, outcome: 2, reason: 43)
+          ..['parent'] = 3
+          ..['measures'] = {
+            'nativeStatusCode': code,
+            'requestSubscriptionId': 17,
+            'selectedSessionId': 23,
+            'sessionSubscriptionId': 17,
+          }
+          ..['flags'] = {'inbound': true, 'nativeDataOpen': true},
+    ];
+    final admission = recorder.tryIngest(
+      decode(versionedBatch(source, rows), recorder), source: source,
+    );
+    expect(admission.acceptedRecords, 2);
+    expect(admission.rejectedRecords, 0);
+    final snapshot = await recorder.stop(drainBudget: const Duration(seconds: 1));
+    final exported = DiagnosticExportBundle.fromSnapshots([snapshot]);
+    final records = exported.recordsJsonl.split('\n').where((s) => s.isNotEmpty)
+        .map((s) => jsonDecode(s) as Map<String, dynamic>)
+        .map((w) => w['record'] as Map<String, dynamic>)
+        .where((r) => r['kind'] == 'external').toList();
+    expect(records, hasLength(2));
+    for (var i = 0; i < records.length; i++) {
+      final origin = records[i]['external'] as Map<String, dynamic>;
+      final native = origin['record'] as Map<String, dynamic>;
+      expect(origin['schemaVersion'], 2);
+      expect((origin['source'] as Map)['streamId'], source.streamId);
+      expect((origin['source'] as Map)['generation'], source.generation);
+      expect(native['reasonCode'], 43);
+      expect(native['measures'], rows[i]['measures']);
+      expect(native['flags'], rows[i]['flags']);
+      expect(native['span'], 7);
+      expect(native['parent'], 3);
+      expect(DiagnosticRecord.fromJson(records[i]).toJson(), records[i]);
+    }
+  });
+
+  test('Apple CONTROL lifetime IDs reject noninteger and negative values', () {
+    for (final key in ['requestSubscriptionId', 'selectedSessionId', 'sessionSubscriptionId']) {
+      for (final value in [-1, 1.5, 9007199254740992]) {
+        final native = row(1, operation: 5, phase: 6, outcome: 2, reason: 43)
+          ..['measures'] = {key: value};
+        expect(() => DiagnosticExternalRecord.fromNativeJson(native, schemaVersion: 2),
+            throwsFormatException);
+      }
+      final unknown = row(1, operation: 5, phase: 6, outcome: 2, reason: 43)
+        ..['measures'] = {key: 0};
+      expect(DiagnosticExternalRecord.fromNativeJson(unknown, schemaVersion: 2), isNotNull);
+    }
+  });
+
   test(
     'typed request catalogs survive unchanged origin and schema export',
     () async {

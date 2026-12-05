@@ -48,6 +48,8 @@ internal-acceptance = ["cache_rns/internal-acceptance", "iroh/internal-acceptanc
 diagnostics = ["dep:arc-swap", "dep:tracing", "dep:tracing-subscriber", "cache_rns/diagnostics"]
 # Enables the mobile bridge on a software-only host for carrier/lifecycle verification. Android includes it natively.
 bluetooth = ["cache_rns/bluetooth"]
+# Separate from the portable bridge used by software tests. Linux packages opt into BlueZ explicitly.
+linux-bluetooth = ["bluetooth", "cache_rns/linux-bluetooth"]
 # Lets the tests cut a write off half way, as if the app were stopped, hold a rescan part way, make one round panic, make one
 # file fail to fetch, and shorten the wait for a new link to be confirmed.
 test-hooks = ["cache_rns/test-hooks"]

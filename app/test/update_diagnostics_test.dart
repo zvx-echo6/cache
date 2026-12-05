@@ -46,6 +46,13 @@ void main() {
       expect(end.outcome,DiagnosticOutcome.succeeded);expect(end.flags[DiagnosticFlag.available],isFalse);_private(r);
     });
   }
+  test('no published Linux build is a successful check with no availability',(){
+    final r=componentRecording();final source=ReleaseFileSource(installedBuild:1,platform:'linux',diagnostics:()=>r);
+    final phoneOnly=Map<String,Object>.from(_file)..remove('linux');
+    expect(source.parse(jsonEncode(phoneOnly)),isNull);
+    final end=_ends(r,DiagnosticSuboperation.updateReleaseParse).single;
+    expect(end.outcome,DiagnosticOutcome.succeeded);expect(end.flags[DiagnosticFlag.available],isFalse);_private(r);
+  });
   test('unsupported format and malformed schema are distinct branches',(){
     final r=componentRecording();final source=ReleaseFileSource(installedBuild:1,diagnostics:()=>r);
     for(final value in [[],{'format':2},{'format':1,'version':'PRIVATE'}, {'format':1,'version':3,'build':99}]) {

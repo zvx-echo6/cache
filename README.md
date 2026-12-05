@@ -43,7 +43,9 @@ Cache is in open testing. Its home page is [cached.info](https://cached.info).
 - **iPhone and iPad:** [join the test on TestFlight](https://testflight.apple.com/join/EcC7T8wx).
 - **Android APK for sideloading:** coming in [GitHub Releases](https://github.com/zvx-echo6/cache/releases).
 
-Android 9 (API 28) or later on a 64-bit (arm64) phone, or iOS 16.3 or later. Linux and Raspberry Pi: coming in 1.1.
+Android 9 (API 28) or later on a 64-bit (arm64) phone, or iOS 16.3 or later.
+Linux and 64-bit Raspberry Pi have a [server and browser build](server/README.md), with native x86_64 and aarch64 packages.
+See [Linux parity and validation](docs/LINUX_PARITY.md) for its current status and remaining work.
 
 ## What it does (1.0.30)
 
@@ -95,6 +97,22 @@ Android 9 (API 28) or later on a 64-bit (arm64) phone, or iOS 16.3 or later. Lin
 - Layouts for phones, tablets (two panes) and wide windows.
 
 The full user guide is in [docs/guide](docs/guide/ch1.md).
+
+## Current Reticulum development
+
+The 1.2 development code runs PRNS Reticulum alongside iroh, including native Bluetooth peering on Android and iOS.
+Recovery work is based on build 74; the older feature list above and original plan do not describe all of this development.
+See the [Reticulum and Bluetooth review](docs/RETICULUM_REVIEW.md) for the current architecture, confirmed gaps and evidence,
+and the [local validation handoff](docs/RETICULUM_LOCAL_VALIDATION.md) for the regression and device tests. Passing software
+tests is separate from proving automatic failover and content delivery on physical phones.
+
+## Linux development
+
+Cache on Linux runs its core, models, downloads, indexing and sync on the host and serves the shared app in a browser.
+The goal is parity for that role: Ask, Library, Maps and route planning, offline regions, Videos, Notebooks, live data and sharing.
+Live turn-by-turn navigation and phone-only integrations are outside the Linux acceptance scope.
+The [Linux parity record](docs/LINUX_PARITY.md) separates implemented features, current fixes and outstanding capabilities;
+the [local validation guide](docs/LINUX_LOCAL_VALIDATION.md) covers the complete package and browser checks.
 
 ## Build from source
 

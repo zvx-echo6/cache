@@ -4,6 +4,29 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'partial_message.dart';
+import 'warm_result.dart';
+
+/// Terminal event of /api/llm/warm. Queue/start messages are informational;
+/// malformed results are errors rather than invented successful reads.
+WarmResult? parseLlmWarmEventLine(String line) {
+  final value = jsonDecode(line);
+  if (value is! Map<String, dynamic>) throw const FormatException('Invalid warm event');
+  if (value['type'] == 'queued' || value['type'] == 'started') return null;
+  if (value['type'] == 'error') {
+    return WarmResult(WarmOutcome.failed, error: value['message'] is String ? value['message'] as String : 'The server could not read the prompt');
+  }
+  if (value['type'] != 'warm') throw const FormatException('Unknown warm event');
+  final outcome = switch (value['outcome']) {
+    'covered' => WarmOutcome.covered,
+    'read' => WarmOutcome.read,
+    'stopped' => WarmOutcome.stopped,
+    'skipped' => WarmOutcome.skipped,
+    _ => throw const FormatException('Unknown warm result'),
+  };
+  final tokens = value['tokens'];
+  if (tokens is! int || tokens < 0) throw const FormatException('Invalid warm token count');
+  return WarmResult(outcome, tokens: tokens);
+}
 
 /// One event of a `generate` stream.
 sealed class LlmRemoteEvent {
@@ -62,7 +85,12 @@ LlmRemoteEvent? parseLlmEventLine(String line) {
       return LlmDone(PartialMessage.fromJson(j,
           isFinal: true,
           promptTokens: (j['prompt_tokens'] as num?)?.toInt() ?? 0,
-          generatedTokens: (j['generated_tokens'] as num?)?.toInt() ?? 0));
+          generatedTokens: (j['generated_tokens'] as num?)?.toInt() ?? 0,
+          reusedTokens: (j['reused_tokens'] as num?)?.toInt(),
+          startMs: (j['start_ms'] as num?)?.toInt(),
+          firstTokenMs: (j['first_token_ms'] as num?)?.toInt(),
+          totalMs: (j['total_ms'] as num?)?.toInt(),
+          prefixNote: j['prefix_note'] as String?));
     case 'error':
       return LlmError((j['code'] ?? '') as String, (j['message'] ?? '') as String);
   }

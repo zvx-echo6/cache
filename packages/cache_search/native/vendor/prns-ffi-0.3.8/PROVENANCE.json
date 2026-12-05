@@ -523,5 +523,16 @@
       }
     ],
     "validation": "Actual registerNativeSubscription/NativeHello/Welcome/DATA production admission plus exact GattSource/spawn_gatt_merge reproduces queued and not-yet-produced member-close races. Before repair B DATA is WriteNotPermitted; after repair B DATA and late-close continuity pass. Healthy opposite-role and same-address/different-full-peer controls retained. Portable runtime/policy/control/DATA and strict ON/OFF evidence in cache-status/verification/apple-replacement-policy-race-20261203. Actual Objective-C/Apple platform compilation remains required in normal Family build. Physical Build72 incident association/cause remains unproved."
+  },
+  "apple_sink_send_readiness_followup": {
+    "base_cache": "55e655c54f8716d804b59d60ecdef6715078d17e",
+    "scope": "Only GattSink send readiness: refuse frames when no data writer exists; await a pending L2CAP-only writer using the same frame and a borrowed receiver, retaining cancellation safety. Preserve nonblocking GATT fallback. No control/DATA negotiation, protocol, timer, dependency, or lifecycle expansion.",
+    "files": [
+      {
+        "path": "src/bluetooth_auto/macos/gatt_link.rs",
+        "current_sha256": "7fb7652d4ec2e04e7812284556de1057fba6544ef6814618b8a773902a58b4d1"
+      }
+    ],
+    "validation": "Actual macOS run47279362527 executed three tests: both sink false-ack regressions failed and the CONTROL-without-DATA characterization passed. Focused repair strengthens pending-first-poll, cancellation, delivery closure and repeated closed-send controls. Post-repair actual Mac tests/core build and physical legitimate L2CAP delivery remain required."
   }
 }

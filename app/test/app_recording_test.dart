@@ -100,8 +100,34 @@ void main() {
   test(
     'real schema spool persists starts, final records and stop then exports',
     () async {
-      final c = make();
+      final c = make(
+        writerFactory: (path, limits) {
+          final writer = GatedRecordingWriter(path, limits);
+          gates.add(writer);
+          return writer;
+        },
+      );
       final r = await start(c);
+      final writer = gates.single;
+      await writer.entered.future;
+      // Starting enables capture; it does not await the initial disk append.
+      // Establish a durable start before testing the final-record stop budget.
+      var baselineReady = false;
+      final baselineFuture = r
+          .exportSnapshot(drainBudget: recordingPolicy().limits.writeTimeout)
+          .then((snapshot) {
+            baselineReady = true;
+            return snapshot;
+          });
+      await recordingSettled();
+      expect(baselineReady, isFalse);
+      writer.gate.complete();
+      final baseline = await baselineFuture;
+      expect(baseline.manifest.writeFailure, DiagnosticWriteFailure.none);
+      expect(
+        baseline.manifest.flushedThroughSequence,
+        baseline.manifest.attemptedSequence,
+      );
       r
           .begin(
             DiagnosticOperation.coreCall,
@@ -126,6 +152,34 @@ void main() {
       );
       expect(slots(), hasLength(1));
       expect(File('${slots().single.path}/manifest.json').existsSync(), isTrue);
+    },
+  );
+  test(
+    'stopping before the initial real append settles reports a truthful timeout',
+    () async {
+      final c = make(
+        writerFactory: (path, limits) {
+          final writer = GatedRecordingWriter(path, limits);
+          gates.add(writer);
+          return writer;
+        },
+      );
+      final r = await start(c);
+      final writer = gates.single;
+      await writer.entered.future;
+      expect(writer.closed.isCompleted, isFalse);
+      await c.stop();
+      final stopped = r.snapshot().manifest;
+      expect(c.currentRecorder, isNull);
+      expect(c.status.phase, AppRecordingPhase.off);
+      expect(stopped.recording, isFalse);
+      expect(stopped.writeFailure, DiagnosticWriteFailure.timeout);
+      expect(stopped.persistence, DiagnosticPersistence.unknown);
+      expect(stopped.unacknowledgedRecords, greaterThan(0));
+      expect(stopped.flushedThroughSequence, isNull);
+      expect(writer.closed.isCompleted, isFalse);
+      writer.gate.complete();
+      await writer.closed.future;
     },
   );
   test(
