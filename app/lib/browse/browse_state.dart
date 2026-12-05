@@ -365,7 +365,11 @@ class BrowseState extends ChangeNotifier {
         if (url != null) {
           final png = await _iconFetch(url);
           if (png != null && png.isNotEmpty) {
-            await sources.saveIcon(z, png);
+            if (device case final host?) {
+              await host.icons.save('zim', z.fileName, png);
+            } else {
+              await sources.saveIcon(z, png);
+            }
             return true;
           }
         }
@@ -373,6 +377,13 @@ class BrowseState extends ChangeNotifier {
         logInfo('Get icon: catalogue not reached (${e.message})', detail: z.path);
       } catch (e) {
         logError('Get icon', error: e);
+      }
+    }
+    if (device case final host?) {
+      try {
+        return await host.icons.refreshIllustration(z.fileName, () => sources.illustrationBytes(z));
+      } catch (_) {
+        return false;
       }
     }
     final own = await sources.refreshIllustration(z);

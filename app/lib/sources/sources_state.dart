@@ -409,8 +409,8 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     if (!_closed) notifyListeners();
   }
 
-  /// The ZIM's own icon read through the core now (null when it has none or there is no core).
-  @visibleForTesting
+  /// The ZIM's own icon read through the core now (null when it has none or there
+  /// is no core). The browser keeps these bytes in memory as its icon fallback.
   Future<Uint8List?> illustrationBytes(ZimFile z) async {
     final core = _core, id = idOf(z);
     if (core == null || id == null) return null;

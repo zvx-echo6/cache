@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cache_search/cache_search.dart' show ZimSubIndex;
 import 'package:flutter/material.dart';
@@ -55,6 +56,7 @@ import 'web/device_api.dart' show DeviceJob;
 import 'web/local_files.dart' show LocalFile;
 import 'web/device_flows.dart';
 import 'web/device_library.dart' show kUploadedAgain;
+import 'web/library_icons.dart' show pickBrowserLibraryIcon;
 import 'web/device_widgets.dart';
 import 'zim_urls.dart';
 
@@ -316,6 +318,20 @@ class _BrowseScreenState extends State<BrowseScreen> {
 
   int? get _free => b.device != null ? b.device!.spaceForDialog.free : freeBytesOnDisk(sources.zimsDir?.path ?? '.');
 
+  Future<void> _changeHostIcon(String kind, String name) async {
+    final host = b.device;
+    if (host == null) return;
+    try {
+      final bytes = await pickBrowserLibraryIcon();
+      if (bytes == null) return;
+      await host.icons.save(kind, name, bytes);
+    } on FormatException catch (e) {
+      if (mounted) _say(e.message);
+    } catch (_) {
+      if (mounted) _say('The icon could not be saved. Try again.');
+    }
+  }
+
   LibraryActions _zimActions(ZimFile z, {VoidCallback? addToHome, bool parts = true}) {
     final id = sources.idOf(z);
     final layout = widget.layout;
@@ -341,8 +357,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
               final u = b.updates[z.path];
               say(b.updateError ?? (u == null ? '${sources.titleOf(z)} is up to date' : 'Update ready: ${u.release}, ${formatBytes(u.size)}'));
             },
-      // A picture is kept beside the file on the phone; the browser has no such file to change.
-      changeIcon: b.device != null ? null : () async {
+      // The host's installed-item API writes the same sidecar under its item lock.
+      changeIcon: b.device != null ? () => _changeHostIcon('zim', z.fileName) : () async {
         final dest = File('${z.path}.icon.png');
         if (await pickIconInto(dest)) {
           await FileImage(dest).evict();
@@ -351,11 +367,13 @@ class _BrowseScreenState extends State<BrowseScreen> {
           _say('Choose a picture (PNG, JPEG, WebP or GIF).');
         }
       },
-      getIcon: b.device != null ? null : () async {
+      getIcon: () async {
         _say('Getting icon…');
         final got = await b.getIconFromSource(z);
-        await FileImage(File('${z.path}.icon.png')).evict();
-        await FileImage(File('${z.path}.illustration.png')).evict();
+        if (b.device == null) {
+          await FileImage(File('${z.path}.icon.png')).evict();
+          await FileImage(File('${z.path}.illustration.png')).evict();
+        }
         if (!mounted) return;
         setState(() {});
         _say(got ? 'Icon updated' : 'No icon found at the source');
@@ -449,7 +467,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
     title: libs!.titleOf(l),
     bytes: l.size,
     free: _free,
-    changeIcon: b.device != null ? null : () async {
+    changeIcon: b.device != null ? () => _changeHostIcon('library', l.folderName) : () async {
       final dest = File('${l.path}${Platform.pathSeparator}icon.png');
       if (await pickIconInto(dest)) {
         await FileImage(dest).evict();
@@ -731,7 +749,9 @@ class _BrowseScreenState extends State<BrowseScreen> {
     final f = from;
     return LibraryRow(
       key: ValueKey('zim-${z.fileName}'),
-      icon: sources.iconOf(z),
+      icon: b.device == null ? sources.iconOf(z) : null,
+      iconBytes: b.device?.icons.bytesFor('zim', z.fileName,
+        illustration: sources.coreReady && sources.idOf(z) != null ? () => sources.illustrationBytes(z) : null),
       tintIcon: true,
       title: sources.titleOf(z),
       detail: [
@@ -771,6 +791,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
       for (final l in bc.libraries)
         LibraryRow(
           key: ValueKey('built-${l.id}'),
+          iconBytes: b.device?.icons.bytesFor('library', l.id),
           title: l.title,
           detail: builtLibraryLine(l, bc.freesOf(l.id)),
           badge: switch (buildBadge(bc, l)) {
@@ -779,6 +800,11 @@ class _BrowseScreenState extends State<BrowseScreen> {
           },
           selected: from != null ? LibraryNav.of(from).isOpen('built:${l.id}') : isPaneSelected(context, 'built:${l.id}'),
           onTap: () => from != null ? _openBuiltFrom(from, l.id) : _openBuilt(l.id),
+          onHold: b.device?.icons.contains('library', l.id) == true
+              ? () => showLibraryMenu(from ?? context, LibraryActions(
+                  title: l.title, bytes: bc.freesOf(l.id) ?? 0,
+                  changeIcon: () => _changeHostIcon('library', l.id)))
+              : null,
         ),
     ];
   }
@@ -797,6 +823,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
     return LibraryRow(
       key: ValueKey('library-${l.folderName}'),
       icon: icon != null && icon.existsSync() ? icon : null,
+      iconBytes: b.device?.icons.bytesFor('library', l.folderName),
       title: s.titleOf(l),
       // The guide ships inside the app; every other library is one the person added.
       detail: [s.isGuide(l) ? 'Built in' : 'Your own', if (n > 0) '$n ${n == 1 ? 'entry' : 'entries'}', formatBytes(l.size)].join(' · '),
@@ -832,7 +859,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
 /// One row of the Library: the icon (the source's own, or a letter), the name on one line, the description and size on one line,
 /// and a badge for an exception. The size always stays visible; a long name ends in an ellipsis.
 class LibraryRow extends StatelessWidget {
-  const LibraryRow({super.key, required this.title, required this.detail, this.icon, this.badge, this.onTap, this.onHold, this.selected = false, this.below, this.tintIcon = false});
+  const LibraryRow({super.key, required this.title, required this.detail, this.icon, this.iconBytes, this.badge, this.onTap, this.onHold, this.selected = false, this.below, this.tintIcon = false});
 
   final String title;
   final String detail;
@@ -840,6 +867,7 @@ class LibraryRow extends StatelessWidget {
   /// A line under the detail with its own tap (ZIM Collections' search line).
   final Widget? below;
   final File? icon;
+  final Uint8List? iconBytes;
 
   /// Draws the picture in the theme's single hue (Tactical) when the theme has one: a ZIM's icon, which is full colour art from
   /// elsewhere. The letter stays in the theme's colours either way.
@@ -862,7 +890,7 @@ class LibraryRow extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Row(
               children: [
-                LetterIcon(title: title, file: icon, tint: tintIcon),
+                LetterIcon(title: title, file: icon, bytes: iconBytes, tint: tintIcon),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -894,10 +922,11 @@ class LibraryRow extends StatelessWidget {
 
 /// A small square icon: the picture when there is one, else the first letter of the name.
 class LetterIcon extends StatelessWidget {
-  const LetterIcon({super.key, required this.title, this.file, this.size = 32, this.tint = false});
+  const LetterIcon({super.key, required this.title, this.file, this.bytes, this.size = 32, this.tint = false});
 
   final String title;
   final File? file;
+  final Uint8List? bytes;
   final double size;
 
   /// The picture goes through the theme's [CacheTokens.brandFilter] (null in the full-colour themes: no change).
@@ -914,10 +943,12 @@ class LetterIcon extends StatelessWidget {
         width: size,
         height: size,
         color: k.background,
-        child: file == null
+        child: file == null && bytes == null
             ? fallback
             : () {
-                final picture = Image.file(file!, fit: BoxFit.cover, errorBuilder: (_, _, _) => fallback);
+                final picture = bytes != null
+                    ? Image.memory(bytes!, fit: BoxFit.cover, errorBuilder: (_, _, _) => fallback)
+                    : Image.file(file!, fit: BoxFit.cover, errorBuilder: (_, _, _) => fallback);
                 final f = tint ? k.brandFilter : null;
                 return f == null ? picture : ColorFiltered(colorFilter: f, child: picture);
               }(),
