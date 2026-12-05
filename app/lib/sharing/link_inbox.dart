@@ -1,16 +1,20 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'link_inbox_browser_stub.dart' if (dart.library.js_interop) 'link_inbox_browser_web.dart' as browser;
+
 /// Where a `cachelink:` link from outside (a system camera, another app) waits until the Sharing page takes it.
 ///
 /// The phone hands the link to the app natively (Android `MainActivity`, iPhone `SceneDelegate`) on the channel `co.cache/link`,
 /// not through Flutter's own deep-link routing (switched off in the manifest and Info.plist). Dart pulls with `take` once at
 /// start (a link that opened the app arrives before Dart listens) and receives `opened` while the app runs.
+/// The browser's early URL handoff holds one link in memory until this inbox starts, then reports later links here too.
 /// One link waits at most; a second one while one waits is dropped. While the app lock is on nothing consumes it, so it waits.
 class LinkInbox extends ChangeNotifier {
   LinkInbox({MethodChannel? channel}) : _channel = channel ?? const MethodChannel('co.cache/link');
 
   final MethodChannel _channel;
+  VoidCallback? _stopBrowser;
   String? _pending;
   String? _last;
   DateTime _lastAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -21,8 +25,12 @@ class LinkInbox extends ChangeNotifier {
   /// The link waiting, or null.
   String? get pending => _pending;
 
-  /// Starts listening and takes a link the app was opened with. A platform with no such channel (browser, desktop) does nothing.
+  /// Starts listening and takes a link the app was opened with. A native platform without the channel does nothing.
   Future<void> start() async {
+    if (kIsWeb) {
+      _stopBrowser ??= browser.listenBrowserLinks(offer);
+      return;
+    }
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'opened' && call.arguments is String) offer(call.arguments as String);
       return null;
@@ -54,6 +62,12 @@ class LinkInbox extends ChangeNotifier {
       _lastAt = DateTime.now();
     }
     return p;
+  }
+
+  @override
+  void dispose() {
+    _stopBrowser?.call();
+    super.dispose();
   }
 }
 

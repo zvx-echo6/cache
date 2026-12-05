@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Sign in</title>
+<script>{{LINK_HANDOFF}}</script>
 <style>
 /* Tokens copied from the Cache app (app/lib/theme.dart): Light and Dark. */
 :root{
@@ -187,7 +188,7 @@ form{width:100%;display:flex;flex-direction:column;align-items:center;gap:24px}
   function success(){
     clearAll(); flag('ok',1); flag('okpill',1); say('Signed in'); busy=true;
     setTimeout(function(){document.body.classList.add('leaving')},350);
-    setTimeout(function(){location.reload()},650);
+    setTimeout(function(){window.cacheLinkHandoff.restoreForReload();location.reload()},650);
   }
   function wrong(){
     pw.value=''; busy=false; flag('wrong',1); flag('shake',1); say('Wrong password'); pw.focus();

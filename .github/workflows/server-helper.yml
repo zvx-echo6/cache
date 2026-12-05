@@ -63,7 +63,12 @@ jobs:
       - name: Packaging shell syntax
         run: |
           sh -n server/packaging/install.sh
+          sh -n server/packaging/cache-open
+          sh -n server/packaging/test/cache_open_test.sh
           bash -n server/packaging/os-check.sh
+      - name: Desktop link launcher regressions
+        # Uses a stub browser opener; no desktop or installed Cache is touched.
+        run: sh server/packaging/test/cache_open_test.sh
       - name: Installer and rollback regressions
         # This suite stubs system commands and confines every path to a temporary
         # directory. It deliberately refuses root and never installs a service.
