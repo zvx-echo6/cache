@@ -48,14 +48,16 @@ class CprAudioVoiceGate {
 /// The metronome still owns all compression timing and the visual beat.
 class AudioCprFeedback implements CprFeedback {
   AudioCprFeedback({
-    required CprAudioOutput Function() output,
+    required this.output,
     Future<void> Function(Duration)? delay,
+    Duration Function()? elapsed,
     this.diagnostics,
-  }) : _output = output,
-       _delay = delay ?? Future<void>.delayed;
+  }) : _delay = delay ?? Future<void>.delayed,
+       _elapsed = elapsed ?? _monotonicClock();
 
-  final CprAudioOutput Function() _output;
+  final CprAudioOutput Function() output;
   final Future<void> Function(Duration) _delay;
+  final Duration Function() _elapsed;
   final DiagnosticRecorderGetter? diagnostics;
   _AudioSession? _session;
   int _cueGeneration = 0;
@@ -74,7 +76,7 @@ class AudioCprFeedback implements CprFeedback {
         suboperation: DiagnosticSuboperation.cprFeedbackBegin);
     _AudioSession? session;
     try {
-      session = _AudioSession(_output());
+      session = _AudioSession(output());
       _session = session;
       // No await precedes this call. A pending begin never holds up Stop, and
       // completion does not create or reactivate another output.
@@ -106,7 +108,9 @@ class AudioCprFeedback implements CprFeedback {
 
   bool _tick(_AudioSession? session) {
     if (session == null || !identical(session, _session) ||
-        session.closing != null || !session.output.ready) return false;
+        session.closing != null || !session.output.ready) {
+      return false;
+    }
     session.output.tick();
     return true;
   }
@@ -127,9 +131,20 @@ class AudioCprFeedback implements CprFeedback {
     final cue = ++_cueGeneration;
     final session = _session;
     if (!sound || !_tick(session)) return;
+    final due = _elapsed() + kCprCueGap;
     await _delay(kCprCueGap);
-    if (cue == _cueGeneration) _tick(session);
+    // A browser can suspend a timer long after the breath cue was relevant.
+    // Keep its original deadline: a delayed continuation must not replay the
+    // second tone seconds later or acquire a new timing budget on resume.
+    if (cue == _cueGeneration && _elapsed() <= due + kCprCueGap) {
+      _tick(session);
+    }
   }
+}
+
+Duration Function() _monotonicClock() {
+  final clock = Stopwatch()..start();
+  return () => clock.elapsed;
 }
 
 class _AudioSession {

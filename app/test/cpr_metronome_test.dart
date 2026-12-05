@@ -12,6 +12,113 @@ CprMetronome make(FakeClock c, FakeFeedback f, AwakeLog a, {CprMode mode = CprMo
     CprMetronome(feedback: f, mode: mode, now: () => c.now, timer: c.timer, keepAwake: a.call, sound: sound, vibration: vibration);
 
 void main() {
+  group('browser delivery timing', () {
+    CprMetronome browser(FakeClock clock, FakeFeedback feedback,
+        {CprMode mode = CprMode.handsOnly, CprTimerFactory? timer}) => CprMetronome(
+      feedback: feedback,
+      rescheduleFromDelivery: true,
+      mode: mode,
+      now: () => clock.now,
+      timer: timer ?? clock.timer,
+    );
+
+    test('healthy browser cadence keeps the existing 110 per minute', () async {
+      final clock = FakeClock();
+      final feedback = FakeFeedback(clock);
+      final metronome = browser(clock, feedback);
+      await metronome.start();
+      clock.advance(const Duration(minutes: 2));
+      expect(feedback.ticks, inInclusiveRange(220, 222));
+      final beat = Duration(microseconds: kCprBeatMicros.round());
+      for (var i = 1; i < feedback.tickTimes.length; i++) {
+        expect(feedback.tickTimes[i].difference(feedback.tickTimes[i - 1]), beat);
+      }
+      metronome.dispose();
+      // The existing native behavior is still the constructor default.
+      final native = CprMetronome(feedback: feedback);
+      expect(native.rescheduleFromDelivery, isFalse);
+      native.dispose();
+    });
+
+    test('timer delay can slow browser beats but never compress the next interval', () async {
+      final clock = FakeClock();
+      final feedback = FakeFeedback(clock);
+      Timer late(Duration delay, void Function() callback) =>
+          clock.timer(delay + const Duration(milliseconds: 30), callback);
+      final metronome = browser(clock, feedback, timer: late);
+      await metronome.start();
+      clock.advance(const Duration(seconds: 10));
+      final beat = Duration(microseconds: kCprBeatMicros.round());
+      expect(feedback.ticks, greaterThan(15));
+      for (var i = 1; i < feedback.tickTimes.length; i++) {
+        expect(feedback.tickTimes[i].difference(feedback.tickTimes[i - 1]),
+          beat + const Duration(milliseconds: 30));
+      }
+      metronome.dispose();
+    });
+
+    test('a wall-clock change during delivery cannot shorten the browser beat timer', () async {
+      final clock = FakeClock();
+      final feedback = FakeFeedback(clock);
+      final requested = <Duration>[];
+      Timer observed(Duration delay, void Function() callback) {
+        requested.add(delay);
+        return clock.timer(delay, callback);
+      }
+      final metronome = browser(clock, feedback, timer: observed);
+      metronome.addListener(() {
+        if (metronome.count == 1) {
+          clock.now = clock.now.add(const Duration(hours: 1));
+        }
+      });
+      await metronome.start();
+      expect(requested.first, Duration(microseconds: kCprBeatMicros.round()),
+        reason: 'the compression timer is relative, not a wall-clock subtraction');
+      expect(feedback.ticks, 1);
+      await metronome.stop();
+      metronome.dispose();
+    });
+
+    for (final continueEarly in [false, true]) {
+      test('a delayed browser round counts delivered beats before ${continueEarly ? 'Continue' : 'natural resume'}', () async {
+        final clock = FakeClock();
+        final feedback = FakeFeedback(clock);
+        final metronome = browser(clock, feedback, mode: CprMode.withBreaths);
+        final beat = Duration(microseconds: kCprBeatMicros.round());
+        await metronome.start();
+        clock.advance(beat * 14);
+        expect(metronome.count, 15);
+        clock.now = clock.now.add(const Duration(seconds: 10));
+        clock.advance(Duration.zero);
+        expect(metronome.count, 16, reason: 'suspended time does not invent compressions');
+        expect(metronome.phase, CprPhase.pushing);
+        clock.advance(beat * 14);
+        expect(metronome.count, 30);
+        expect(feedback.ticks, 30);
+        expect(metronome.phase, CprPhase.breaths);
+        expect(feedback.cues, hasLength(1));
+        if (continueEarly) {
+          clock.advance(const Duration(seconds: 2));
+          metronome.continueNow();
+        } else {
+          clock.advance(const Duration(seconds: kCprBreathsSeconds));
+        }
+        expect(metronome.phase, CprPhase.pushing);
+        expect(metronome.count, 1);
+        expect(feedback.ticks, 31);
+        clock.advance(beat - const Duration(microseconds: 1));
+        expect(feedback.ticks, 31);
+        clock.advance(const Duration(microseconds: 1));
+        expect(feedback.ticks, 32);
+        expect(metronome.count, 2);
+        await metronome.stop();
+        clock.advance(const Duration(seconds: 10));
+        expect(feedback.ticks, 32);
+        metronome.dispose();
+      });
+    }
+  });
+
   group('the beat', () {
     test('110 a minute over two minutes of time, each beat on its own moment (no drift)', () async {
       final c = FakeClock(), f = FakeFeedback(c), a = AwakeLog();

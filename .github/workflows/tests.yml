@@ -196,6 +196,7 @@ jobs:
             test/link_scan_camera_test.dart \
             test/link_scan_decode_test.dart \
             test/cpr_audio_feedback_test.dart \
+            test/cpr_metronome_test.dart \
             test/browse/web_library_icons_test.dart
       - name: App tests
         working-directory: app

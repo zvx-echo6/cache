@@ -17,11 +17,47 @@ For each action below, retain its actual source and package identity, whether it
 | Recovery repair `c6e90383083cff3dd1c1cb99152631cfca4ad6db` | Separate local and exact-source CI evidence for the authenticated measurement-owner repair. Physical acceptance remains separate. |
 | PR #60 `da429fc8561edd0cbeaf1c08b7acc3e570d54249` | Combined tree `26b597f8cc0c9dc409e2d3fea9d91c0803fad74e` preserves both repairs. [Full CI 47454660640](https://github.com/zvx-echo6/cache/actions/runs/47454660640) completed: Rust, Add PDF and embedding checks passed; Flutter failed the recording deadline assertion. |
 | Local signed equivalent `edd5c05c2f0cb342ce6e8f1e670088935372a523` | Codex reports a valid signature and the same combined tree/parents. That local signature report is not a claim that GitHub has published or verified this commit. |
-| Feature follow-up based on PR #60 | QR pairing, browser CPR sound and host library icons are additional source work. Their code review/tests must retain their own identities; installed `652` passes do not validate them. |
+| First feature candidate `656b2e789c1d313f6f368ceafec6628642ceb112` | PR #61's unsigned tree `cc88bbde6fd902c1112c42736b2c8bfcadbf881a` was verified but failed independent validation. Retain its results below; repairs require their own evidence. Installed `652` passes do not validate this source. |
 
 The native Flutter Add PDF abort is unresolved. Codex reports a successful controlled capture on `652`: `flutter_tester` PID 2827465, aborting DartWorker thread 2827475, all 39 threads retained. Named frames include `cs_ingest_step`, `dlopen` and a `std::regex` constructor in `libcache_llama.so`. This identifies an observed call path, not a cause. Resolve unnamed frames and examine retained stderr with matching binaries/symbols before selecting a repair. The loaded PDFium bytes matching the pinned archive establish identity only.
 
 The installed browser/server PDF build passed with real embeddings and identical stored bytes. Keep that result separate from the native Flutter abort. The recording investigation has demonstrated a possible fixture-timing assumption failure, but has not established the cause of the PR #60 CI failure. Neither failure is waived by the other passing checks.
+
+## First feature candidate: failed validation retained
+
+Codex's independent validation of `656b2e789c1d313f6f368ceafec6628642ceb112` reported:
+
+- Passed: locked dependencies, web compilation, 29 affected Rust tests, strict server Clippy, controlled browser QR/lifecycle checks and audio start/stop/restart cleanup.
+- Failed: valid icon normalization accessed `ImageDescriptor.width`, which is unsupported on web. Delayed CPR recovery produced three ticks within 100 ms. Analysis reported five issues. Focused totals were **198 passed / 1 failed on the VM** and **33 passed / 7 failed in Chrome**.
+- Not established: physical camera pairing, speaker audibility and full host acceptance. Source verification and successful compilation did not make the feature candidate acceptable.
+
+[CI 47473161743](https://github.com/zvx-echo6/cache/actions/runs/47473161743) subsequently completed with **Flutter and Rust failed**; Add PDF and embedding parity passed. Flutter stopped at analysis. Rust's workspace test step passed, but portable Bluetooth lifecycle test `linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied` failed its live-peer assertion at `cache_sync/tests/bluetooth_lifecycle.rs:152`. Its test file is byte-identical to recovery source `c6e90383`, and PR #61 did not change `cache_sync`, `cache_rns` or the native vendor tree relative to PR #60. These comparisons establish source boundaries, not the cause of that failure. Keep the failure open with the existing recovery owner.
+
+The stale Library menu assertion expected the browser to omit **Change icon**, although the feature now intentionally provides that action. Correcting that assertion must retain the existing deletion confirmations and positively check the new actions; it must not skip the test.
+
+Follow-up repairs remain separate from PR #56/c6, mobile artifacts and the installed host. Preserve the original Codex ledger and telemetry alongside the exact new source and new results. No rebuild or retest may replace the failed candidate's evidence.
+
+### Repair behavior
+
+Icon normalization uses the existing pinned `image` decoder on both the VM and browser instead of Flutter's unsupported web descriptor dimensions. It checks the input and decoded image bounds, decodes one frame with its canvas/orientation, resizes without changing aspect ratio and re-encodes a fresh PNG without source metadata. The authenticated item-owned server write remains unchanged.
+
+The browser CPR screen explicitly opts into scheduling each next compression a full existing beat interval after delivery. Suspended time is not repaid as catch-up ticks, including after a previous audio source has ended. The displayed count advances only for delivered cues. Browser throttling can slow the rhythm; the implementation does not claim accurate cadence while the browser is suspended. Native scheduling stays the constructor default and retains its fixed grid. The configured rate, 30:2 sequence and clinical text are unchanged. A delayed second breath tone retains its original monotonic expiry and cannot replay seconds later.
+
+### Local repair verification
+
+The [verification record](verification/pr61-browser-repair.json) retains commands, exact code/test input hashes, tool versions, result counts and log hashes. Flutter 3.44.8 / Dart 3.12.2 and Chrome for Testing 158.0.8127.107 were used in an isolated editing workspace.
+
+| Check | Observed result |
+| --- | --- |
+| Original icon suite in Chrome | 4 passed / 7 failed on unchanged original production source. |
+| New delay regressions against original CPR production code | 0 passed / 3 failed, including the three-recovery-ticks-within-100-ms control. The isolated test adaptation omits newly introduced named arguments unavailable on that old source; production files are unchanged. |
+| Original browser Library menu assertion | Failed because Change icon is now present. |
+| Locked dependencies and Flutter analysis on repair | Passed; no analysis issues. |
+| Focused Flutter VM suite on repair | **219 passed / 0 failed**. |
+| Focused Chrome suite on repair | **74 passed / 0 failed**, including actual image normalization, lifecycle, delayed audio and native-default timing controls. |
+| Web release compilation on repair | Passed with local web resources. Optional Wasm diagnostics reported incompatibilities in unchanged `flutter_tts`; no Wasm acceptance is claimed. |
+
+These are focused source-level checks, not physical camera/speaker tests, a complete Linux package or full host acceptance. The repair does not change Rust/server/native source, replace Codex's earlier results, resolve the separate Bluetooth/PDF/recording failures or lift any hold. Full CI and independent candidate validation remain required.
 
 ## Feature actions to complete
 
@@ -38,9 +74,9 @@ This is a working action-level inventory, not a claim that untested actions have
 | Discover | Browse/filter content, inspect details, install/download to the correct host module, and reopen downloaded content offline. | Shared Discover screen exists and belongs in the acceptance list. No complete current runtime result has been supplied here. |
 | Notebooks and connected folders | Create/edit/delete notes, connect folders, synchronize both ways, handle concurrent changes and rename/edit detection, images/files, export and privacy. | Notebook folder sync, photo picker/save/reopen/full-size rendering and attachment storage/export/privacy passed on `652` as reported. Complete bidirectional and deletion acceptance remains required. |
 | Weather, live data and alerts | Configure sources/places, refresh headlessly, report source age/offline state, honor notification rules/quiet hours, deliver appropriate background alerts and open the relevant item. | Headless refresh passed on `652`. Delivery after closing the browser is a confirmed open implementation gap; inbox refresh alone does not close it. |
-| First aid | Read reference guides; run CPR visual/audio cues, stop/restart and sound controls; create/edit/export patient records with the existing local privacy boundary. | Browser CPR audio is feature follow-up work. Clinical text and metronome timing are unchanged. Patient records already have browser-local storage/export; do not move them into host sync to imitate another platform. |
+| First aid | Read reference guides; run CPR visual/audio cues, stop/restart and sound controls; create/edit/export patient records with the existing local privacy boundary. | Browser CPR audio and delay recovery are feature follow-up work. Preserve clinical text, configured rate/30:2 and native timing behavior; browser recovery must not replay missed beats. Patient records already have browser-local storage/export; do not move them into host sync to imitate another platform. |
 | Pairing and sharing | Show/read/paste link codes, camera scan where available, external-link handoff, authenticate, transfer verified data in both directions, survive restarts and route loss, converge changes/deletions. | IP/Reticulum settings and persistence exist; recovery fix is separately tested. Browser QR scanning is feature follow-up work. External `cachelink:` handoff remains open. Disposable-peer authentication blocked deletion testing. |
-| Bluetooth | Correct service-account access, adapter absence/denial/loss/recovery, paired-device preservation, both initiation directions and verified payloads with IP isolated. | Software checks passed. Physical Linux↔Android/iPhone acceptance remains blocked by missing hardware. A ready badge is not transfer evidence. |
+| Bluetooth | Correct service-account access, adapter absence/denial/loss/recovery, paired-device preservation, both initiation directions and verified payloads with IP isolated. | Earlier source-specific software checks passed, but first PR #61 CI failed the portable lifecycle live-peer assertion described above. Physical Linux↔Android/iPhone acceptance remains blocked by missing hardware. A ready badge is not transfer evidence. |
 | Settings, privacy and updates | API keys, storage controls, notification/appearance settings, setup, source/version identity, logs, technical recording/export, and eligible Linux updates. | Host-owned settings and update eligibility exist. Helper recording start/stop/export is implemented; browser UI and Rust model-event coverage remain open. Confirm every applicable setting's persistence and behavior. |
 | Packaging and publication | Reproducible complete packages for both architectures, verified installation, preserved state, rollback, final runtime checks and durable accepted downloads. | `652` packages/install/rollback passed. Final combined/feature packages, installation and accepted release publication remain pending. |
 
@@ -69,7 +105,7 @@ Follow [LINUX_LOCAL_VALIDATION.md](LINUX_LOCAL_VALIDATION.md) for the establishe
 
 ## Focused feature-follow-up checks
 
-Run from `app/` on the selected follow-up source. The editing environment has no Dart/Flutter toolchain; source review and whitespace/manifest checks are not execution passes.
+Run from `app/` on the selected follow-up source. The first candidate was edited without a Dart/Flutter toolchain. Follow-up validation uses the project's pinned Flutter version; record the exact command, source, result and limitations rather than carrying earlier results forward.
 
 ```sh
 flutter pub get --enforce-lockfile
@@ -85,7 +121,8 @@ flutter test --no-pub \
   test/browse/browse_state_test.dart
 flutter test --no-pub --platform chrome \
   test/link_scan_camera_test.dart test/link_scan_decode_test.dart \
-  test/cpr_audio_feedback_test.dart test/browse/web_library_icons_test.dart
+  test/cpr_audio_feedback_test.dart test/cpr_metronome_test.dart \
+  test/browse/web_library_icons_test.dart
 flutter build web --no-pub --release --no-tree-shake-icons --no-web-resources-cdn
 ```
 

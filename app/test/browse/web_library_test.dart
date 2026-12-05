@@ -337,7 +337,7 @@ void main() {
       expect(find.textContaining('partly uploaded'), findsNothing);
     });
 
-    testWidgets('with something in the Library and nothing going on, the line about changing icons is not there (a browser cannot)', (tester) async {
+    testWidgets('an idle browser Library keeps its compact list without the icon hint', (tester) async {
       File('${sources.zimsDir!.path}/one.zim').writeAsBytesSync(List.filled(2048, 0));
       await sources.refresh();
       await show(tester);
@@ -367,7 +367,8 @@ void main() {
       await tester.pump();
       await tester.longPress(find.text('Uploaded one'));
       await tester.pumpAndSettle();
-      expect(find.text('Change icon'), findsNothing, reason: 'the picture is a file beside the ZIM on a phone');
+      expect(find.text('Change icon'), findsOneWidget, reason: 'browser icons are saved by the host');
+      expect(find.text('Get icon from source'), findsOneWidget);
       await tester.tap(find.textContaining('Delete · frees'));
       await tester.pumpAndSettle();
       expect(find.text('You uploaded this file. To get it back, upload it again.'), findsOneWidget);

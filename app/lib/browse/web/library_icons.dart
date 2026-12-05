@@ -1,9 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:image/image.dart' as img;
 
 import '../../app_fs.dart';
 import 'device_api.dart';
@@ -19,34 +18,96 @@ Future<Uint8List> libraryIconPng(Uint8List bytes) async {
   if (bytes.isEmpty || bytes.length > kLibraryIconMaxBytes) {
     throw const FormatException('Choose a picture smaller than 4 MB.');
   }
-  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-  ui.ImageDescriptor? descriptor;
-  ui.Codec? codec;
-  ui.Image? image;
   try {
-    descriptor = await ui.ImageDescriptor.encoded(buffer);
-    if (descriptor.width <= 0 || descriptor.height <= 0 ||
-        descriptor.width * descriptor.height > kLibraryIconMaxPixels) {
+    // ImageDescriptor dimensions are unavailable on Flutter web. Use the
+    // already-pinned decoder on both targets, with limits on each decoder as
+    // well as the header check before allocating the first frame's pixels.
+    img.Decoder? decoder;
+    for (final candidate in <img.Decoder>[
+      img.PngDecoder(maxPixels: kLibraryIconMaxPixels),
+      img.JpegDecoder(maxPixels: kLibraryIconMaxPixels),
+      img.WebPDecoder()..maxPixels = kLibraryIconMaxPixels,
+      img.GifDecoder()..maxPixels = kLibraryIconMaxPixels,
+    ]) {
+      if (candidate.isValidFile(bytes)) {
+        decoder = candidate;
+        break;
+      }
+    }
+    final info = decoder?.startDecode(bytes);
+    if (decoder == null || info == null) {
+      throw const FormatException('Choose a PNG, JPEG, WebP or GIF picture.');
+    }
+    if (info.width <= 0 || info.height <= 0 ||
+        info.width * info.height > kLibraryIconMaxPixels) {
       throw const FormatException('Choose a picture no larger than 16 megapixels.');
     }
-    codec = await descriptor.instantiateCodec(
-      targetWidth: descriptor.width >= descriptor.height && descriptor.width > kLibraryIconEdge ? kLibraryIconEdge : null,
-      targetHeight: descriptor.height > descriptor.width && descriptor.height > kLibraryIconEdge ? kLibraryIconEdge : null,
-    );
-    image = (await codec.getNextFrame()).image;
-    final png = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (png == null) throw const FormatException('Choose a PNG, JPEG, WebP or GIF picture.');
-    if (png.lengthInBytes > kLibraryIconStoredBytes) throw const FormatException('Choose a smaller picture.');
-    return png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
+    var image = decoder.decodeFrame(0);
+    if (image == null || image.width <= 0 || image.height <= 0 ||
+        image.width * image.height > kLibraryIconMaxPixels) {
+      throw const FormatException('Choose a PNG, JPEG, WebP or GIF picture.');
+    }
+    // GIF/WebP frames can occupy only part of their logical canvas. Keep the
+    // first displayed image's shape and placement without decoding later
+    // animation frames or allocating their canvases.
+    int? frameX;
+    int? frameY;
+    img.Color? background;
+    if (info is img.GifInfo) {
+      final first = info.frames.first;
+      frameX = first.x;
+      frameY = first.y;
+      final colors = info.globalColorMap;
+      if (first.transparent < 0 && colors != null) {
+        final index = info.backgroundColor?.r.toInt() ?? 0;
+        if (index < 0 || index >= colors.numColors) {
+          throw const FormatException('Choose a valid picture.');
+        }
+        background = colors.color(index);
+      }
+    } else if (info is img.WebPInfo && info.hasAnimation) {
+      frameX = info.frames.first.x;
+      frameY = info.frames.first.y;
+    }
+    if (frameX != null && frameY != null &&
+        (frameX != 0 || frameY != 0 || image.width != info.width || image.height != info.height)) {
+      if (frameX < 0 || frameY < 0 || frameX + image.width > info.width || frameY + image.height > info.height) {
+        throw const FormatException('Choose a valid picture.');
+      }
+      final canvas = img.Image(width: info.width, height: info.height,
+        numChannels: 4, exif: image.exif);
+      if (background != null) img.fill(canvas, color: background);
+      img.compositeImage(canvas, image, dstX: frameX, dstY: frameY, blend: img.BlendMode.direct);
+      image = canvas;
+    }
+    if (image.exif.imageIfd.hasOrientation && image.exif.imageIfd.orientation != 1) {
+      image = img.bakeOrientation(image);
+    }
+    final longest = image.width >= image.height ? image.width : image.height;
+    if (longest > kLibraryIconEdge) {
+      final scale = kLibraryIconEdge / longest;
+      image = img.copyResize(image,
+        width: (image.width * scale).round().clamp(1, kLibraryIconEdge).toInt(),
+        height: (image.height * scale).round().clamp(1, kLibraryIconEdge).toInt(),
+        interpolation: img.Interpolation.average,
+      );
+    }
+    // A fresh image carries only pixels, never EXIF, text, location, profiles
+    // or animation metadata copied by the decoder/resize operation.
+    final rgba = image.convert(format: img.Format.uint8, numChannels: 4)
+      .getBytes(order: img.ChannelOrder.rgba);
+    final clean = img.Image.fromBytes(width: image.width, height: image.height,
+      bytes: rgba.buffer, bytesOffset: rgba.offsetInBytes, numChannels: 4,
+      order: img.ChannelOrder.rgba);
+    final png = img.encodePng(clean);
+    if (png.length > kLibraryIconStoredBytes) {
+      throw const FormatException('Choose a smaller picture.');
+    }
+    return png;
   } on FormatException {
     rethrow;
   } catch (_) {
-    throw const FormatException('Choose a PNG, JPEG, WebP or GIF picture.');
-  } finally {
-    image?.dispose();
-    codec?.dispose();
-    descriptor?.dispose();
-    buffer.dispose();
+    throw const FormatException('Choose a valid PNG, JPEG, WebP or GIF picture no larger than 16 megapixels.');
   }
 }
 
@@ -77,7 +138,9 @@ class LibraryIconStore extends ChangeNotifier {
 
   static String? _key(String kind, String name) {
     if ((kind != 'zim' && kind != 'library') || name.isEmpty || name == '.' || name == '..' ||
-        name.contains('/') || name.contains('\\') || name.contains('\u0000')) return null;
+        name.contains('/') || name.contains('\\') || name.contains('\u0000')) {
+      return null;
+    }
     return '$kind/$name';
   }
 

@@ -150,6 +150,7 @@ class _CprScreenState extends State<CprScreen> {
         CprMetronome(
           diagnostics: widget.diagnostics,
           feedback: widget.feedback ?? createCprFeedback(diagnostics: widget.diagnostics),
+          rescheduleFromDelivery: kIsWeb,
           keepAwake: keepScreenOn,
           log: (line) => appLog.add(LogLevel.detailed, 'INFO', line),
           sound: widget.prefs.sound,
