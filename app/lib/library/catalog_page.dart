@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../browse/letter_icon.dart';
 import '../guide/app_links.dart' show AppPlace;
 import '../guide/place_link.dart';
 import '../pdf/index/pdf_index_app.dart' show pdfIndexShared, pdfZimRef;
@@ -42,6 +43,7 @@ class CatalogEntry {
     this.fraction,
     this.pdf,
     this.onOpen,
+    this.icon,
   });
 
   /// The scheduler's key of its work (`zim-pdf/<id>`), or another unique key.
@@ -52,6 +54,10 @@ class CatalogEntry {
   final String state;
   final bool ready;
   final Tone tone;
+
+  /// A host library's chosen artwork, or its letter while absent or loading.
+  /// Other index rows and the native layout keep their existing presentation.
+  final Widget? icon;
 
   /// The bar while it is being made, when known.
   final double? fraction;
@@ -90,6 +96,13 @@ List<CatalogEntry> catalogEntries(LibraryDeps d) {
           key: key,
           group: books ? CatalogGroup.books : CatalogGroup.own,
           name: libs.titleOf(l),
+          // This list also supplies the root page's readiness count. Register
+          // artwork reads only when its Catalog row is actually displayed.
+          icon: d.browse.device == null ? null : Builder(builder: (_) => LetterIcon(
+            title: libs.titleOf(l),
+            bytes: d.browse.device!.icons.bytesFor('library', l.folderName),
+            tint: true,
+          )),
           kind: books ? 'BOOKS' : 'LIBRARY',
           ready: phase == LibraryPhase.ready,
           fraction: phase == LibraryPhase.indexing ? f : null,
@@ -352,6 +365,7 @@ class CatalogRow extends StatelessWidget {
         children: [
           Row(
             children: [
+              if (e.icon case final icon?) ...[icon, const SizedBox(width: 12)],
               Expanded(child: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: k.text))),
               const SizedBox(width: 8),
               tag,

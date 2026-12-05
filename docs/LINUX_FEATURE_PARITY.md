@@ -2,7 +2,7 @@
 
 ## Goal and evidence rules
 
-The target is full functional parity with Cache on Android and iOS. **Live navigation is the owner's explicit exclusion.** A successful build, a present module screen, or passing tests for a subset of actions does not complete the feature comparison.
+The target is full functional parity with Cache on Android and iOS. **The owner's explicit exclusions are live navigation and Linux QR/camera acceptance.** Existing shared QR code and its regression coverage remain preserved; a camera is not a Linux completion prerequisite. Authenticated linking, verified transfer and deletion convergence remain required. A successful build, a present module screen, or passing tests for a subset of actions does not complete the feature comparison.
 
 Compare user-visible outcomes. Linux may use a host-owned background service, a browser control surface, server-side indexing and a different media/AI backend. Those are valid implementations when they deliver the corresponding function. CPU inference is a current acceleration limitation, not evidence that Ask is absent. Features not implemented on either phone, such as the future Games module, are not Linux parity work.
 
@@ -57,7 +57,34 @@ The [verification record](verification/pr61-browser-repair.json) retains command
 | Focused Chrome suite on repair | **74 passed / 0 failed**, including actual image normalization, lifecycle, delayed audio and native-default timing controls. |
 | Web release compilation on repair | Passed with local web resources. Optional Wasm diagnostics reported incompatibilities in unchanged `flutter_tts`; no Wasm acceptance is claimed. |
 
-These are focused source-level checks, not physical camera/speaker tests, a complete Linux package or full host acceptance. The repair does not change Rust/server/native source, replace Codex's earlier results, resolve the separate Bluetooth/PDF/recording failures or lift any hold. Full CI and independent candidate validation remain required.
+These are focused source-level checks, not speaker confirmation, a complete Linux package or full host acceptance. The repair does not change Rust/server/native source, replace Codex's earlier results, resolve the separate Bluetooth/PDF/recording failures or lift any hold. The subsequent exact-source CI and independent results are recorded below.
+
+### Completed CI and subsequent browser findings on `958`
+
+Source `958103237f2dd15b65b91d11fc0298035e8879c1` has tree `750a052b09ebb73ea61f0c77e5d7eac783773718` and remains unsigned. [CI 47487653448](https://github.com/zvx-echo6/cache/actions/runs/47487653448) completed successfully: Flutter, Rust, Add PDF and embedding parity passed. Its PR merge checkout `090e30e1d938c530ca8ebd95ab05d61b6ff3c11e` has that exact same tree. Analysis reported no issues, the focused Chrome suite passed 74 tests, and the full app suite passed 4,587 with 39 skipped. This result applies to that source; it does not pre-validate later repairs or explain the original Bluetooth, recording or PDF findings.
+
+The following independent results are from the owner's forwarded Codex reports. The underlying host ledger and recordings are retained by Codex and were not inspected from this editing workspace.
+
+| Action on `958` | Reported result |
+| --- | --- |
+| ZIM icon selection/replacement, invalid-image rejection, reopening, second-tab visibility and Tactical tinting | Passed. |
+| Ordinary-library picker, replacement and saved-image verification in a second tab | Passed. |
+| Saved ordinary-library icon in the active Catalog row and library detail page | **Failed; source repair required.** Saving the bytes does not establish that these views render them. |
+| Catalogue artwork retrieval, saving and display | Passed. |
+| Embedded artwork fallback preserving a chosen icon; removed-library rejection without recreation | Passed. |
+| CPR controls, cleanup and delayed recovery | Passed; observed ticks remained approximately 545 ms apart. Audible confirmation is still unverified. |
+| Controlled QR fallback, denial, cancellation and hidden-tab recovery | Passed historically; QR/camera acceptance is now excluded from Linux scope by the owner. |
+| Authenticated linking using a permitted disposable peer | Unverified; the recovery owner must clear the route. |
+
+The isolated browser backend reused components with verified source equality. It was not a complete `958` package acceptance. Installed `652` remains unchanged, temporary processes are stopped, and all existing holds remain. The focused ordinary-library display repair must have its own source, actual-view regressions and independent acceptance.
+
+### Ordinary-library Catalog/detail rendering repair
+
+The active Catalog row and library detail page did not use the saved host image. The older browse list already did, which is why storage and picker checks did not cover the missing displays. An icon-only change also leaves the library's name and size unchanged, so `LibrariesState` does not notify the open detail page.
+
+The repair uses the existing host icon store, addressed by the library's folder name, in both views. The detail listens directly to icon-store updates. Catalog artwork is read only when its row is displayed, so readiness counting does not fetch hidden images. The existing `LetterIcon` implementation is shared without changing its image fallback or Tactical filter, and its original import remains supported. Native layout, picking, normalization and server persistence are unchanged.
+
+The [rendering verification record](verification/pr61-library-icon-rendering.json) preserves the failing original-source checks, exact final source/test hashes, commands and local results. Seven new regressions cover the actual views, Catalog-to-detail navigation, replacement while open, an independent tab's refresh, reopening, Tactical tint, missing/invalid artwork and deferred reads. These checks do not replace independent browser acceptance on the published repair or complete-package validation.
 
 ## Feature actions to complete
 
@@ -75,7 +102,7 @@ This is a working action-level inventory, not a claim that untested actions have
 | Notebooks and connected folders | Create/edit/delete notes, connect folders, synchronize both ways, handle concurrent changes and rename/edit detection, images/files, export and privacy. | Notebook folder sync, photo picker/save/reopen/full-size rendering and attachment storage/export/privacy passed on `652` as reported. Complete bidirectional and deletion acceptance remains required. |
 | Weather, live data and alerts | Configure sources/places, refresh headlessly, report source age/offline state, honor notification rules/quiet hours, deliver appropriate background alerts and open the relevant item. | Headless refresh passed on `652`. Delivery after closing the browser is a confirmed open implementation gap; inbox refresh alone does not close it. |
 | First aid | Read reference guides; run CPR visual/audio cues, stop/restart and sound controls; create/edit/export patient records with the existing local privacy boundary. | Browser CPR audio and delay recovery are feature follow-up work. Preserve clinical text, configured rate/30:2 and native timing behavior; browser recovery must not replay missed beats. Patient records already have browser-local storage/export; do not move them into host sync to imitate another platform. |
-| Pairing and sharing | Show/read/paste link codes, camera scan where available, external-link handoff, authenticate, transfer verified data in both directions, survive restarts and route loss, converge changes/deletions. | IP/Reticulum settings and persistence exist; recovery fix is separately tested. Browser QR scanning is feature follow-up work. External `cachelink:` handoff remains open. Disposable-peer authentication blocked deletion testing. |
+| Pairing and sharing | Show/read/paste link codes, external-link handoff, authenticate, transfer verified data in both directions, survive restarts and route loss, converge changes/deletions. | IP/Reticulum settings and persistence exist; recovery fix is separately tested. QR/camera acceptance is excluded from Linux scope. External `cachelink:` handoff remains open. Disposable-peer authentication blocked deletion testing. |
 | Bluetooth | Correct service-account access, adapter absence/denial/loss/recovery, paired-device preservation, both initiation directions and verified payloads with IP isolated. | Earlier source-specific software checks passed, but first PR #61 CI failed the portable lifecycle live-peer assertion described above. Physical Linux↔Android/iPhone acceptance remains blocked by missing hardware. A ready badge is not transfer evidence. |
 | Settings, privacy and updates | API keys, storage controls, notification/appearance settings, setup, source/version identity, logs, technical recording/export, and eligible Linux updates. | Host-owned settings and update eligibility exist. Helper recording start/stop/export is implemented; browser UI and Rust model-event coverage remain open. Confirm every applicable setting's persistence and behavior. |
 | Packaging and publication | Reproducible complete packages for both architectures, verified installation, preserved state, rollback, final runtime checks and durable accepted downloads. | `652` packages/install/rollback passed. Final combined/feature packages, installation and accepted release publication remain pending. |
@@ -84,9 +111,9 @@ This is a working action-level inventory, not a claim that untested actions have
 
 | Gap | Source evidence | Work needed and completion proof |
 | --- | --- | --- |
-| Browser QR camera pairing | [scanner selection](../app/lib/sharing/link_scan.dart), [browser scanner](../app/lib/sharing/link_scan_zxing_web.dart) | Add local offline decoding, permission/secure-origin feedback and lifecycle cleanup. Prove scan/authentication, cancellation, denied/missing camera, late permission response and phone regressions. No remote decode service. |
-| CPR sound | [feedback](../app/lib/firstaid/cpr_feedback.dart), [screen](../app/lib/firstaid/first_aid_screen.dart) | Add browser audio for the same existing tick and breaths cue. Preserve timing/clinical content and visual fallback. Prove sound selection, lifecycle cleanup, stop during initialization/cue, rapid restart and phone behavior. |
-| Host library and ZIM icons | [library actions](../app/lib/browse/browse_screen.dart), [host item owner](../server/src/library.rs) | Read through the confined host filesystem; write through the authenticated installed-item icon operation under the existing install/remove lock. No parent directory creation. Keep extracted fallback artwork in memory. Prove replace/reopen, source icons, invalid input/path rejection and concurrent deletion. |
+| Browser QR camera pairing (excluded Linux acceptance scope) | [scanner selection](../app/lib/sharing/link_scan.dart), [browser scanner](../app/lib/sharing/link_scan_zxing_web.dart) | Preserve implemented local offline decoding, permission feedback and lifecycle cleanup plus shared/phone regressions. Real QR/camera checks are not a Linux completion gate. Authenticated linking remains required through a permitted route. |
+| CPR sound | [feedback](../app/lib/firstaid/cpr_feedback.dart), [screen](../app/lib/firstaid/first_aid_screen.dart) | Browser audio and delayed recovery passed automated and controlled interactive checks on `958`. A person hearing both the tick and breaths cue remains unverified. Preserve configured timing/clinical content, visual fallback, lifecycle cleanup and native behavior. |
+| Host library and ZIM icons | [library actions](../app/lib/browse/browse_screen.dart), [active Catalog](../app/lib/library/catalog_page.dart), [host item owner](../server/src/library.rs) | Picker, saved bytes, catalogue artwork and fallback preservation passed on `958`; active ordinary-library Catalog/detail rendering failed and is repaired by the follow-up above. Verify the actual two views on the published repair. Confined authenticated item-owned writes and install/remove coordination remain unchanged. |
 | Closed-browser alert delivery | [host refresh owner](../server/helper/bin/live_timer.dart), [browser delivery](../app/lib/weather/browser_notification_web.dart) | Implement an appropriate delivery owner. A local Linux desktop session and a remote browser are different delivery targets; record each supported behavior. Reuse notification rules/deduplication, handle absent desktop/permission, and verify alert delivery after tabs close. |
 | Complete technical recording | [browser recorder](../app/lib/platform/app_recording_web.dart), [host recorder](../server/helper/bin/technical_recording.dart), [model service](../server/src/llm.rs) | Add bounded typed UI/model producers to the existing recording owner, with source/session identity, stop/restart fencing, loss accounting and privacy tests. Do not mark coverage integrated before actual producers exist. |
 | External link handoff | [link inbox](../app/lib/sharing/link_inbox.dart) | Establish the Linux/browser equivalent of opening a received Cache link. Pasting a code and reading a camera QR are separate supported paths; do not claim they also implement external URL handling. |
@@ -96,7 +123,7 @@ GPU backends, desktop notification/session requirements, background location, ca
 ## Execution order and completion
 
 1. Preserve the installed service and existing crash artifacts. Finish the native PDF diagnosis and recording-test investigation with their current owners. Do not change the retained native binaries to test a speculative fix or acceleration backend.
-2. Review and validate the feature follow-up independently. Run focused unit/widget/browser regressions, dependency-lock validation and web compilation, followed by required phone/shared-code regressions. New camera/audio/icon behavior still needs real browser acceptance.
+2. Review and validate the feature follow-up independently. Run focused unit/widget/browser regressions, dependency-lock validation and web compilation, followed by required phone/shared-code regressions. Repair the ordinary-library Catalog/detail rendering and retain the completed independent browser results. Audible CPR and permitted peer linking remain open; Linux QR/camera acceptance is excluded.
 3. Finish the remaining implementation gaps and the per-action phone comparison. Record every remaining blocked/not-run action; do not replace those results with a percentage or a module-level assertion.
 4. Select one final signed source containing the accepted repairs and feature changes. Validate that source, build both complete packages, install on the test host and repeat affected acceptance, including automatic helper restart with zero API traffic and real sharing/deletion convergence.
 5. Publish the accepted Linux download and correct update metadata through the project's release process only after its existing acceptance requirements are met.
@@ -143,8 +170,8 @@ The icon API accepts a bounded PNG for an existing opaque item ID, never a clien
 
 Real browser acceptance must cover:
 
-- QR: HTTPS/localhost camera permission, denied/missing camera, cancellation while permission is pending, hidden-tab stop/retry, a real phone link code and authenticated linking. Plain HTTP at a remote LAN address is subject to browser camera restrictions and must show the fallback clearly.
+- Linking: use a disposable authenticated peer through a route cleared by the recovery owner. Preserve show/read/paste behavior and verify the applicable transfer/deletion actions. QR/camera checks are excluded from Linux scope; do not use held phones to satisfy them.
 - CPR: audible tick and breaths cue from an explicit Start action, disabled sound, Stop, page departure, rapid restart, Continue during the cue gap and recovery from a long tab/system delay. Check that no burst of old sounds plays and that native phone timing/feedback remains unchanged.
-- Icons: choose/replace, reopen, observe from another tab, fetch catalogue/ZIM artwork, retain a chosen icon over fallback artwork, reject invalid images, and handle a removed library without recreating it. Confirm the phone menu and Tactical tinting remain intact.
+- Icons: choose/replace, reopen, observe from another tab, fetch catalogue/ZIM artwork, retain a chosen icon over fallback artwork, reject invalid images, and handle a removed library without recreating it. Confirm the actual active Catalog row and ordinary-library detail page display the saved image, including replacement while open. Confirm the phone menu and Tactical tinting remain intact.
 
 Keep saved crash binaries and the installed service unchanged during these focused checks. Do not turn this handoff into another complete native rebuild or deployment before the existing prerequisites are met.
