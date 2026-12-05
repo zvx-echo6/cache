@@ -46,6 +46,7 @@ import 'free_space.dart' show freeBytesOnDisk;
 import 'zim_dl.dart';
 import '../downloads/download_row.dart';
 import 'library_actions.dart';
+import 'letter_icon.dart';
 import '../linked_folders/linked_folder_management.dart';
 import 'reader_screen.dart';
 import 'library_passage_screen.dart';
@@ -59,6 +60,8 @@ import 'web/device_library.dart' show kUploadedAgain;
 import 'web/library_icons.dart' show pickBrowserLibraryIcon;
 import 'web/device_widgets.dart';
 import 'zim_urls.dart';
+
+export 'letter_icon.dart' show LetterIcon;
 
 /// The Library module (1.1, UX-library-11b): four rows, ZIM Collections, Bookshelves, Catalog and Cache Documentation, with the
 /// search progress above them and "Add to Library", the one way to add anything. ZIM Collections is the list people know (each ZIM
@@ -920,43 +923,6 @@ class LibraryRow extends StatelessWidget {
   }
 }
 
-/// A small square icon: the picture when there is one, else the first letter of the name.
-class LetterIcon extends StatelessWidget {
-  const LetterIcon({super.key, required this.title, this.file, this.bytes, this.size = 32, this.tint = false});
-
-  final String title;
-  final File? file;
-  final Uint8List? bytes;
-  final double size;
-
-  /// The picture goes through the theme's [CacheTokens.brandFilter] (null in the full-colour themes: no change).
-  final bool tint;
-
-  @override
-  Widget build(BuildContext context) {
-    final k = context.t;
-    final letter = title.isEmpty ? '?' : title.characters.first.toUpperCase();
-    final fallback = Center(child: Text(letter, style: TextStyle(fontSize: size * 0.42, fontWeight: FontWeight.w700, color: k.accent)));
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        width: size,
-        height: size,
-        color: k.background,
-        child: file == null && bytes == null
-            ? fallback
-            : () {
-                final picture = bytes != null
-                    ? Image.memory(bytes!, fit: BoxFit.cover, errorBuilder: (_, _, _) => fallback)
-                    : Image.file(file!, fit: BoxFit.cover, errorBuilder: (_, _, _) => fallback);
-                final f = tint ? k.brandFilter : null;
-                return f == null ? picture : ColorFiltered(colorFilter: f, child: picture);
-              }(),
-      ),
-    );
-  }
-}
-
 /// One of your own libraries, opened: what it holds, with the same menu as the list behind "...".
 class LibraryItemScreen extends StatelessWidget {
   const LibraryItemScreen({super.key, required this.libraries, required this.item, required this.menu});
@@ -969,10 +935,14 @@ class LibraryItemScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final k = context.t;
     final s = libraries;
+    final icons = s.device?.icons;
     return ListenableBuilder(
-      listenable: s,
+      // An icon replacement need not change the library's name or size, so it
+      // does not cause LibrariesState to rescan or notify this open page.
+      listenable: icons == null ? s : Listenable.merge([s, icons]),
       builder: (context, _) {
         final l = s.libraries.where((x) => x.path == item.path).firstOrNull ?? item;
+        final title = Text(s.titleOf(l), maxLines: 1, overflow: TextOverflow.ellipsis);
         final whole = s.wholeLibraryOnly(l);
         final rows = <(String, String)>[
           ('Entries', '${s.docsOf(l)}'),
@@ -984,7 +954,11 @@ class LibraryItemScreen extends StatelessWidget {
         ];
         return Scaffold(
           appBar: AppBar(leading: paneShowButton(context), 
-            title: Text(s.titleOf(l), maxLines: 1, overflow: TextOverflow.ellipsis),
+            title: icons == null ? title : Row(children: [
+              LetterIcon(title: s.titleOf(l), bytes: icons.bytesFor('library', l.folderName), tint: true),
+              const SizedBox(width: 12),
+              Expanded(child: title),
+            ]),
             actions: [IconButton(key: const ValueKey('item-menu'), tooltip: 'More', icon: const Icon(Icons.more_horiz), onPressed: () => menu(context))],
           ),
           body: ListView(
