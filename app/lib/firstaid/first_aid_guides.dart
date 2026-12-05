@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../net/web_link.dart';
 import '../theme.dart';
 import 'emergency_number.dart';
+import 'first_aid_layout.dart';
 
 class FirstAidGuide {
   const FirstAidGuide(
@@ -204,91 +205,102 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
   Widget build(BuildContext context) {
     final k = context.t;
     final guide = widget.guide;
-    return Scaffold(
-      appBar: AppBar(title: Text(guide.title)),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-        children: [
-          if (guide.isEmergency && _canCall)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: SizedBox(
-                height: 68,
-                child: FilledButton.icon(
-                  key: const ValueKey('guide-call'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: k.emergency,
-                    foregroundColor: Colors.white,
-                    textStyle: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  onPressed: _call,
-                  icon: const Icon(Icons.call, size: 28),
-                  label: const Text('Call emergency services'),
+    final overview = <Widget>[
+      if (guide.isEmergency && _canCall)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: SizedBox(
+            height: 68,
+            child: FilledButton.icon(
+              key: const ValueKey('guide-call'),
+              style: FilledButton.styleFrom(
+                backgroundColor: k.emergency,
+                foregroundColor: Colors.white,
+                textStyle: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-            ),
-          _card(
-            context,
-            Text(
-              guide.emergency,
-              style: TextStyle(
-                color: guide.isEmergency ? k.emergency : k.text,
-                fontWeight: FontWeight.w700,
-                fontSize: 16,
-                height: 1.4,
-              ),
+              onPressed: _call,
+              icon: const Icon(Icons.call, size: 28),
+              label: const Text('Call emergency services'),
             ),
           ),
-          if (guide.signs.isNotEmpty) ...[
-            _heading(context, 'Signs'),
-            _card(
-              context,
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final sign in guide.signs)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: Text(
-                        sign,
-                        style: TextStyle(
-                          color: k.text,
-                          fontSize: 16,
-                          height: 1.35,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ],
-          _heading(context, guide.actionsHeading),
-          _card(
-            context,
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                for (var i = 0; i < guide.actions.length; i++)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: Text(
-                      '${guide.numberedActions ? '${i + 1}.' : '•'} ${guide.actions[i]}',
-                      style: TextStyle(
-                        color: k.text,
-                        fontSize: 16,
-                        height: 1.35,
-                      ),
+        ),
+      _card(
+        context,
+        Text(
+          guide.emergency,
+          style: TextStyle(
+            color: guide.isEmergency ? k.emergency : k.text,
+            fontWeight: FontWeight.w700,
+            fontSize: 16,
+            height: 1.4,
+          ),
+        ),
+      ),
+      if (guide.signs.isNotEmpty) ...[
+        _heading(context, 'Signs'),
+        _card(
+          context,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final sign in guide.signs)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Text(
+                    sign,
+                    style: TextStyle(
+                      color: k.text,
+                      fontSize: 16,
+                      height: 1.35,
                     ),
                   ),
-              ],
-            ),
+                ),
+            ],
           ),
-          _GuideSource(guide: guide),
-        ],
+        ),
+      ],
+    ];
+    final steps = <Widget>[
+      _heading(context, guide.actionsHeading),
+      _card(
+        context,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (var i = 0; i < guide.actions.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  '${guide.numberedActions ? '${i + 1}.' : '•'} ${guide.actions[i]}',
+                  style: TextStyle(
+                    color: k.text,
+                    fontSize: 16,
+                    height: 1.35,
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
+      _GuideSource(guide: guide),
+    ];
+    return Scaffold(
+      appBar: AppBar(title: Text(guide.title)),
+      body: FirstAidFrame(builder: (context, split) {
+        if (!split) {
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            children: [...overview, ...steps],
+          );
+        }
+        return FirstAidColumns(
+          left: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: overview),
+          right: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: steps),
+        );
+      }),
     );
   }
 
