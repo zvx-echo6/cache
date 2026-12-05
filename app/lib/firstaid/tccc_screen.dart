@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'first_aid_layout.dart';
 import 'tccc_model.dart';
 import 'tccc_store.dart';
 import 'tccc_details.dart';
@@ -59,84 +60,131 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
     }
   }
 
+  Widget _recordCard(TcccRecord r) => Card(
+    child: ListTile(
+      title: Text(r.title),
+      subtitle: Text(
+        '${r.marks.length} injury marks · ${r.updated.substring(0, 10)}',
+      ),
+      onTap: () => _open(r),
+      trailing: IconButton(
+        tooltip: 'Delete card',
+        onPressed: () => _delete(r),
+        icon: const Icon(Icons.delete_outline),
+      ),
+    ),
+  );
+
+  Widget _recordsList(bool split) => FutureBuilder<TcccListing>(
+    future: _records,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        return Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text("Couldn't read the cards. No records were changed."),
+              TextButton(onPressed: _refresh, child: const Text('Retry')),
+            ],
+          ),
+        );
+      }
+      if (!snapshot.hasData) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      final listing = snapshot.data!;
+      final messages = <Widget>[
+        if (listing.issues.isNotEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.warning_amber_outlined),
+                  Text(
+                    "${listing.issues.length} ${listing.issues.length == 1 ? 'card could' : 'cards could'} not be read. Their files were kept.",
+                    key: const ValueKey('tccc-read-warning'),
+                  ),
+                  TextButton(
+                    onPressed: _refresh,
+                    child: const Text('Retry unreadable cards'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (listing.isEmpty && listing.issues.isEmpty)
+          const Text(
+            'No cards yet. Start with an injury location; patient details can be added later.',
+          ),
+      ];
+      if (split) {
+        return ListView.builder(
+          padding: const EdgeInsets.only(bottom: 24),
+          itemCount: messages.length + listing.length,
+          itemBuilder: (context, i) => i < messages.length
+              ? messages[i]
+              : _recordCard(listing[i - messages.length]),
+        );
+      }
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
+        children: [_storageNote, ...messages, for (final record in listing) _recordCard(record)],
+      );
+    },
+  );
+
+  static const _storageNote = Padding(
+    padding: EdgeInsets.only(bottom: 16),
+    child: Text(
+      'Saved in Cache on this device. Cards are not included in notebook sharing or sync. Export a PDF only when you choose.',
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('TCCC cards')),
-    floatingActionButton: FloatingActionButton.extended(
-      key: const ValueKey('tccc-new'),
-      onPressed: () => _open(null),
-      icon: const Icon(Icons.add),
-      label: const Text('New card'),
-    ),
-    body: FutureBuilder<TcccListing>(
-      future: _records,
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text("Couldn't read the cards. No records were changed."),
-                TextButton(onPressed: _refresh, child: const Text('Retry')),
-              ],
-            ),
-          );
-        }
-        if (!snapshot.hasData) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        return ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
-          children: [
-            const Padding(
-              padding: EdgeInsets.only(bottom: 16),
-              child: Text(
-                'Saved in Cache on this device. Cards are not included in notebook sharing or sync. Export a PDF only when you choose.',
-              ),
-            ),
-            if (snapshot.data!.issues.isNotEmpty)
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(Icons.warning_amber_outlined),
-                      Text(
-                        "${snapshot.data!.issues.length} ${snapshot.data!.issues.length == 1 ? 'card could' : 'cards could'} not be read. Their files were kept.",
-                        key: const ValueKey('tccc-read-warning'),
-                      ),
-                      TextButton(
-                        onPressed: _refresh,
-                        child: const Text('Retry unreadable cards'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            if (snapshot.data!.isEmpty && snapshot.data!.issues.isEmpty)
-              const Text(
-                'No cards yet. Start with an injury location; patient details can be added later.',
-              ),
-            for (final r in snapshot.data!)
-              Card(
-                child: ListTile(
-                  title: Text(r.title),
-                  subtitle: Text(
-                    '${r.marks.length} injury marks · ${r.updated.substring(0, 10)}',
-                  ),
-                  onTap: () => _open(r),
-                  trailing: IconButton(
-                    tooltip: 'Delete card',
-                    onPressed: () => _delete(r),
-                    icon: const Icon(Icons.delete_outline),
-                  ),
-                ),
-              ),
-          ],
+    body: FirstAidFrame(builder: (context, split) {
+      if (!split) {
+        return Scaffold(
+          body: _recordsList(false),
+          floatingActionButton: FloatingActionButton.extended(
+            key: const ValueKey('tccc-new'),
+            onPressed: () => _open(null),
+            icon: const Icon(Icons.add),
+            label: const Text('New card'),
+          ),
         );
-      },
-    ),
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            width: 280,
+            child: ListView(children: [
+              FilledButton.icon(
+                key: const ValueKey('tccc-new'),
+                onPressed: () => _open(null),
+                icon: const Icon(Icons.add),
+                label: const Text('New card'),
+              ),
+              const SizedBox(height: 20),
+              _storageNote,
+            ]),
+          ),
+          const VerticalDivider(width: 48),
+          Expanded(child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('Saved cards', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 12),
+              Expanded(child: _recordsList(true)),
+            ],
+          )),
+        ],
+      );
+    }),
   );
 }
 
@@ -710,6 +758,119 @@ class _TcccEditorState extends State<TcccEditor> {
     );
   }
 
+  Widget _mapTools() => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          Expanded(
+            child: SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'front', label: Text('Front')),
+                ButtonSegment(value: 'back', label: Text('Back')),
+              ],
+              selected: {_side},
+              onSelectionChanged: (v) {
+                if (_pendingConflict()) return;
+                setState(() {
+                  _side = v.first;
+                  _selected = null;
+                  _transform.value = Matrix4.identity();
+                });
+              },
+            ),
+          ),
+          IconButton(
+            tooltip: 'Zoom in',
+            onPressed: () =>
+                _transform.value = _transform.value.clone()
+                  ..scaleByDouble(1.3, 1.3, 1, 1),
+            icon: const Icon(Icons.zoom_in),
+          ),
+          IconButton(
+            tooltip: 'Fit whole body',
+            onPressed: () => _transform.value = Matrix4.identity(),
+            icon: const Icon(Icons.fit_screen),
+          ),
+        ],
+      ),
+    );
+
+  List<Widget> _markChips() => [
+    for (final m in _record.marks)
+      ActionChip(
+        label: Text(
+          'Mark ${_record.marks.indexOf(m) + 1}: ${[...m.mechanisms, if (m.tqLimb != null) 'Tourniquet'].join(' + ')}',
+        ),
+        onPressed: () {
+          setState(() => _side = m.side);
+          _select(m);
+        },
+      ),
+  ];
+
+  Widget _summary(bool split) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text(_record.title)),
+              TextButton(
+                onPressed: _details,
+                child: const Text('More details'),
+              ),
+            ],
+          ),
+          if (_record.marks.isNotEmpty)
+            if (split)
+              Wrap(spacing: 8, runSpacing: 4, children: _markChips())
+            else
+              SizedBox(height: 54, child: ListView(scrollDirection: Axis.horizontal, children: _markChips())),
+          Row(
+            children: [
+              Expanded(
+                child: TextButton(
+                  onPressed: () =>
+                      _details(group: 'Observation 1'),
+                  child: const Text('Add observation'),
+                ),
+              ),
+              if (_exists)
+                Expanded(
+                  child: TextButton(
+                    onPressed: _export,
+                    child: const Text('Export PDF'),
+                  ),
+                ),
+            ],
+          ),
+          if (_record.tqReviewLimbs.isNotEmpty)
+            TextButton(
+              key: const ValueKey('tccc-review-tq'),
+              onPressed: () => _details(group: 'Tourniquets'),
+              child: const Text(
+                'Review retained tourniquet details',
+              ),
+            ),
+          _saveButton(),
+        ],
+      ),
+    );
+
+  Widget _bodyMap({required bool split}) => Column(
+    children: [
+      _mapTools(),
+      Padding(
+        padding: const EdgeInsets.all(8),
+        child: Text(split ? 'Select an injury location.' : 'Tap an injury location. Pinch to zoom.'),
+      ),
+      Expanded(child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: _map(),
+      )),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: _exit || (!_dirty && !_busy),
@@ -747,122 +908,27 @@ class _TcccEditorState extends State<TcccEditor> {
         absorbing: _busy,
         child: SafeArea(
           top: false,
-          child: LayoutBuilder(
-            builder: (context, box) => Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: SegmentedButton<String>(
-                          segments: const [
-                            ButtonSegment(value: 'front', label: Text('Front')),
-                            ButtonSegment(value: 'back', label: Text('Back')),
-                          ],
-                          selected: {_side},
-                          onSelectionChanged: (v) {
-                            if (_pendingConflict()) return;
-                            setState(() {
-                              _side = v.first;
-                              _selected = null;
-                              _transform.value = Matrix4.identity();
-                            });
-                          },
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Zoom in',
-                        onPressed: () =>
-                            _transform.value = _transform.value.clone()
-                              ..scaleByDouble(1.3, 1.3, 1, 1),
-                        icon: const Icon(Icons.zoom_in),
-                      ),
-                      IconButton(
-                        tooltip: 'Fit whole body',
-                        onPressed: () => _transform.value = Matrix4.identity(),
-                        icon: const Icon(Icons.fit_screen),
-                      ),
-                    ],
-                  ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.all(8),
-                  child: Text('Tap an injury location. Pinch to zoom.'),
-                ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: _map(),
-                  ),
-                ),
-                if (_selected != null) _panel(math.max(0, box.maxHeight * .55)),
-                if (_selected == null)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                    child: Column(
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(child: Text(_record.title)),
-                            TextButton(
-                              onPressed: _details,
-                              child: const Text('More details'),
-                            ),
-                          ],
-                        ),
-                        if (_record.marks.isNotEmpty)
-                          SizedBox(
-                            height: 54,
-                            child: ListView(
-                              scrollDirection: Axis.horizontal,
-                              children: [
-                                for (final m in _record.marks)
-                                  ActionChip(
-                                    label: Text(
-                                      'Mark ${_record.marks.indexOf(m) + 1}: ${[...m.mechanisms, if (m.tqLimb != null) 'Tourniquet'].join(' + ')}',
-                                    ),
-                                    onPressed: () {
-                                      setState(() => _side = m.side);
-                                      _select(m);
-                                    },
-                                  ),
-                              ],
-                            ),
-                          ),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextButton(
-                                onPressed: () =>
-                                    _details(group: 'Observation 1'),
-                                child: const Text('Add observation'),
-                              ),
-                            ),
-                            if (_exists)
-                              Expanded(
-                                child: TextButton(
-                                  onPressed: _export,
-                                  child: const Text('Export PDF'),
-                                ),
-                              ),
-                          ],
-                        ),
-                        if (_record.tqReviewLimbs.isNotEmpty)
-                          TextButton(
-                            key: const ValueKey('tccc-review-tq'),
-                            onPressed: () => _details(group: 'Tourniquets'),
-                            child: const Text(
-                              'Review retained tourniquet details',
-                            ),
-                          ),
-                        _saveButton(),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ),
+          child: FirstAidFrame(builder: (context, split) => LayoutBuilder(
+            builder: (context, box) {
+              if (split) {
+                return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Expanded(flex: 3, child: _bodyMap(split: true)),
+                  const VerticalDivider(width: 24),
+                  Expanded(flex: 2, child: _selected == null
+                      ? SingleChildScrollView(child: _summary(true))
+                      : _panel(box.maxHeight)),
+                ]);
+              }
+              // A short landscape window or an open keyboard still needs room
+              // for the body diagram, the form and the Save action.
+              final height = math.max(box.maxHeight, 440.0);
+              final editor = SizedBox(height: height, child: Column(children: [
+                Expanded(child: _bodyMap(split: false)),
+                if (_selected != null) _panel(height * .55) else _summary(false),
+              ]));
+              return height > box.maxHeight ? SingleChildScrollView(child: editor) : editor;
+            },
+          )),
         ),
       ),
     ),
