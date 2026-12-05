@@ -292,10 +292,14 @@ impl Default for GattDiagnosticOrigin {
 
 #[cfg(feature = "cache-diagnostics")]
 impl GattDiagnosticOrigin {
-    fn follow_from_current(&self) {
+    fn follow_from(&self, current: &tracing::Span) {
         // The recorder links only spans from the SAME recording source. It never rebinds an
         // old origin to a new source; explicit numeric IDs still identify the local lifetime.
-        tracing::Span::current().follows_from(self.span.id());
+        current.follows_from(self.span.id());
+    }
+
+    fn follow_from_current(&self) {
+        self.follow_from(&tracing::Span::current());
     }
 }
 
@@ -928,7 +932,7 @@ mod peripheral_write_tests {
     use tracing::{
         field::{Field, Visit},
         instrument::WithSubscriber,
-        span::{Attributes, Current, Id, Record},
+        span::{Attributes, Id, Record},
         Event, Metadata, Subscriber,
     };
 
@@ -944,7 +948,6 @@ mod peripheral_write_tests {
     struct Observed {
         next: u64,
         spans: BTreeMap<u64, (&'static Metadata<'static>, Numbers)>,
-        entered: Vec<u64>,
         links: Vec<(u64, u64)>,
         events: usize,
     }
@@ -972,24 +975,14 @@ mod peripheral_write_tests {
             self.0.lock().unwrap().links.push((id.into_u64(), follows.into_u64()));
         }
         fn event(&self, _: &Event<'_>) { self.0.lock().unwrap().events += 1; }
-        fn enter(&self, id: &Id) { self.0.lock().unwrap().entered.push(id.into_u64()); }
-        fn exit(&self, id: &Id) {
-            let mut observed = self.0.lock().unwrap();
-            assert_eq!(observed.entered.pop(), Some(id.into_u64()));
-        }
-        fn current_span(&self) -> Current {
-            let observed = self.0.lock().unwrap();
-            match observed.entered.last().and_then(|id| observed.spans.get(id).map(|(meta, _)| (*id, *meta))) {
-                Some((id, meta)) => Current::new(Id::from_u64(id), meta),
-                None => Current::none(),
-            }
-        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
     }
 
     #[tokio::test]
     async fn control_origin_links_and_existing_data_spans_preserve_selected_lifetime() {
         let observed = Arc::new(Mutex::new(Observed::default()));
-        async {
+        let expected_link = async {
             let write = tracing::info_span!(target:"cache::diagnostics", "selected_write",operationCode=5u64);
             let diagnostic = GattDiagnosticOrigin {
                 span: write,
@@ -997,10 +990,10 @@ mod peripheral_write_tests {
                 session_subscription_id: 17,
             };
             let control = tracing::info_span!(target:"cache::diagnostics", "control_receive",operationCode=4u64);
-            {
-                let _entered = control.enter();
-                diagnostic.follow_from_current();
-            }
+            let expected_link = (control.id().unwrap().into_u64(), diagnostic.span.id().unwrap().into_u64());
+            // Exercise the same edge helper as control_send/control_recv without naming
+            // tracing-core's Current type (which tracing does not re-export).
+            diagnostic.follow_from(&control);
             let (tx, inbound) = tokio_mpsc::channel(2);
             tx.send(Box::from(&[1, 2][..])).await.unwrap();
             tx.send(Box::from(&[3, 4][..])).await.unwrap();
@@ -1010,9 +1003,10 @@ mod peripheral_write_tests {
             assert_eq!(frame, [1, 2]);
             assert_eq!(source.recv_frame(&mut frame).await.unwrap(), 2);
             assert_eq!(frame, [3, 4]);
+            expected_link
         }.with_subscriber(Capture(observed.clone())).await;
         let observed = observed.lock().unwrap();
-        assert_eq!(observed.links.len(), 1); // CONTROL edge only, no per-frame causal records.
+        assert_eq!(observed.links, vec![expected_link]); // Exact CONTROL edge only, no per-frame links.
         assert_eq!(observed.events, 0); // Existing I/O span fields, no added DATA events.
         let io: Vec<_> = observed.spans.values().filter(|(meta, _)| meta.name() == "apple_io").collect();
         assert_eq!(io.len(), 2);
