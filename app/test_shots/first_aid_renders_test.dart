@@ -5,7 +5,13 @@ import 'dart:io';
 
 import 'package:cache/firstaid/cpr_metronome.dart';
 import 'package:cache/firstaid/cpr_prefs.dart';
+import 'package:cache/firstaid/first_aid_guides.dart';
 import 'package:cache/firstaid/first_aid_screen.dart';
+import 'package:cache/firstaid/tccc_details.dart';
+import 'package:cache/firstaid/tccc_model.dart';
+import 'package:cache/firstaid/tccc_screen.dart';
+import 'package:cache/firstaid/tccc_store.dart';
+import 'package:cache/linux_ui.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +20,12 @@ import '../test/support/cpr_fakes.dart';
 import 'shot_kit.dart';
 
 const _folder = 'first_aid';
+
+class _SampleCards extends TcccStore {
+  final record = TcccRecord.empty()..fields['name'] = 'Sample patient';
+  @override
+  Future<TcccListing> list() async => TcccListing([record], []);
+}
 
 void main() {
   setUpAll(loadShotFonts);
@@ -49,5 +61,47 @@ void main() {
     await shot('06-handsonly', mode: CprMode.handsOnly, start: true, after: const Duration(seconds: 134));
     prefs.dispose();
     dir.deleteSync(recursive: true);
+  });
+
+  testWidgets('First aid at 1920 by 1080 with the Linux desktop theme', (tester) async {
+    final previous = debugLinuxUi;
+    debugLinuxUi = true;
+    addTearDown(() => debugLinuxUi = previous);
+    phone(tester, size: const Size(1920, 1080), ratio: 1);
+    final prefs = CprPrefs();
+    addTearDown(prefs.dispose);
+
+    Future<void> show(Widget page) async {
+      await tester.pumpWidget(shotApp(page, desktop: true, theme: CacheThemeId.dark, insets: EdgeInsets.zero));
+      await tester.pumpAndSettle();
+    }
+
+    await show(FirstAidScreen(prefs: prefs, canCall: false));
+    await snap(tester, _folder, 'desktop-home');
+    await show(FirstAidGuideScreen(guide: firstAidGuides[1], canCall: false));
+    await snap(tester, _folder, 'desktop-guide');
+
+    final clock = FakeClock();
+    final m = CprMetronome(feedback: FakeFeedback(clock), mode: CprMode.withBreaths, now: () => clock.now, timer: clock.timer);
+    await show(CprScreen(prefs: prefs, metronome: m, canCall: false, canVibrate: false));
+    await snap(tester, _folder, 'desktop-cpr-ready');
+    await m.start();
+    clock.advance(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    await snap(tester, _folder, 'desktop-cpr-running');
+    clock.advance(const Duration(seconds: 12));
+    await tester.pumpAndSettle();
+    await snap(tester, _folder, 'desktop-cpr-breaths');
+
+    final cards = _SampleCards();
+    await show(TcccCardsScreen(store: cards));
+    await snap(tester, _folder, 'desktop-saved-cards');
+    await show(TcccEditor(store: cards, record: cards.record));
+    await tester.tapAt(tester.getCenter(find.byKey(const ValueKey('tccc-map'))));
+    await tester.pumpAndSettle();
+    await snap(tester, _folder, 'desktop-mark-editor');
+    await show(TcccDetailsScreen(record: cards.record));
+    await snap(tester, _folder, 'desktop-card-details');
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }
