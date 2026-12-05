@@ -135,8 +135,14 @@ For physical Bluetooth, isolate all IP carriers for the test pair and prove both
 
 Use a single 30-second deadline from the actual connector fault when assessing the recovery target; include detection, alternate setup, authentication and new verified transfer bytes. Record the negotiated transport rather than inferring it from a badge. Keep five-peer fairness results separate from the two-device baseline.
 
+## Feature parity completion
+
+Complete the action-level inventory in [LINUX_FEATURE_PARITY.md](LINUX_FEATURE_PARITY.md) alongside the checks in this guide. Camera pairing, CPR audio, library/ZIM icons, background notification delivery, external-link handoff and complete diagnostic coverage remain feature work until their corresponding implementation and runtime evidence are recorded. A green package or a subset of successful runtime checks does not establish full parity.
+
+Keep installed `652` results, the combined helper/recovery candidate and subsequent feature changes separately identified. For each new feature, run its focused tests and real browser/host acceptance before treating it as delivered. Preserve ongoing PDF and recording investigations and their exact original inputs.
+
 ## Completion report
 
 Return the final source SHA, PR and CI links, both Linux artifact identities/checksums, the installed test-host version, a short result for each applicable acceptance row and the remaining failures. For each gate say passed, failed, skipped or not run. Distinguish source implementation, software validation and physical acceptance. Report any correction as a new source SHA and repeat the checks affected by it before producing a package; all final candidates must agree on source.
 
-Live navigation and handset-only features are excluded. Rust-server/browser diagnostic event families outside the helper recorder, GPU acceleration, RNode/gateway work and release publication remain explicitly described in the parity record rather than being implied by a green build.
+Live navigation is the explicit agreed exclusion. Record other hardware/platform applicability decisions individually; do not silently exclude desktop-capable equivalents. Rust-server/browser diagnostic event families outside the helper recorder, notification delivery and the other implementation gaps remain open in the feature checklist. Record GPU acceleration separately from functional Ask parity. RNode/gateway work must be compared with the actual phone baseline before being counted as a parity gap, and release publication remains a separate recorded step.

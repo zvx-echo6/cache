@@ -140,7 +140,8 @@ List<CatalogEntry> catalogEntries(LibraryDeps d) {
       ),
     );
     final pdf = pdfIndexShared;
-    // a browser makes no PDF index of its own (the server builds none for ZIM PDFs yet), so there is nothing to list or pause
+    // A browser has no local PdfIndexState: the host's index driver owns ZIM-PDF
+    // indexing and pause/resume. This row is for the phone's local owner only.
     if (pdf != null && id != null && !plat.isWeb) {
       final ref = pdfZimRef(sources, z);
       final part = pdf.partOf(ref);

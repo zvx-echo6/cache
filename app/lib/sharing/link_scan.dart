@@ -1,7 +1,7 @@
 import 'package:flutter/widgets.dart';
 
 import '../platform.dart' as plat;
-// The camera code is left out of the web build (a browser does not scan; link_scan_zxing_web.dart is the empty stand-in).
+// Phones use zxing-cpp; the browser reads local camera frames with the bundled Dart decoder.
 import 'link_scan_zxing.dart' if (dart.library.js_interop) 'link_scan_zxing_web.dart';
 import 'link_url.dart';
 
@@ -12,6 +12,15 @@ enum ScanProblem {
 
   /// No camera, or it could not be opened.
   unavailable,
+
+  /// The browser blocked this site's camera permission.
+  browserDenied,
+
+  /// Browsers require HTTPS (or localhost) before granting camera access.
+  insecureContext,
+
+  /// The tab was hidden while scanning. Resume only after another explicit attempt.
+  paused,
 }
 
 /// The camera that reads a QR code: a widget that shows it and reports what it reads. The scan screen owns everything around it
@@ -26,11 +35,11 @@ abstract class LinkScanner {
   Future<void> openSettings();
 }
 
-/// The scanner for this platform, or null where Cache does not scan (Linux, Windows, macOS and the web: type or paste the code).
-LinkScanner? linkScannerFor({required bool android, required bool ios}) => (android || ios) ? ZxingLinkScanner() : null;
+/// Linux uses the browser scanner. Other native desktop builds retain type/paste.
+LinkScanner? linkScannerFor({required bool android, required bool ios, bool web = false}) => (android || ios || web) ? ZxingLinkScanner() : null;
 
 /// [linkScannerFor] for the platform this runs on.
-LinkScanner? defaultLinkScanner() => linkScannerFor(android: plat.isAndroid, ios: plat.isIOS);
+LinkScanner? defaultLinkScanner() => linkScannerFor(android: plat.isAndroid, ios: plat.isIOS, web: plat.isWeb);
 
 final _code = RegExp(r'^CACHE\d*-[A-Z0-9-]+$', caseSensitive: false);
 

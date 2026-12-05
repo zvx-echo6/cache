@@ -121,6 +121,13 @@ class _Refused extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final denied = problem == ScanProblem.denied;
+    final explanation = switch (problem) {
+      ScanProblem.denied => 'Cache cannot use the camera, so it cannot read the code.',
+      ScanProblem.browserDenied => 'Camera access is blocked for this site. Allow it in your browser\'s site settings, then try again.',
+      ScanProblem.insecureContext => 'Your browser needs a secure connection to use the camera. Open Cache using HTTPS or on localhost.',
+      ScanProblem.paused => 'Scanning paused when you left this tab. Try again to turn the camera back on.',
+      ScanProblem.unavailable => 'The camera could not be opened, so Cache cannot read the code.',
+    };
     return ColoredBox(
       color: const Color(0xFF121212),
       child: Center(
@@ -133,7 +140,7 @@ class _Refused extends StatelessWidget {
               const SizedBox(height: 16),
               Text(
                 key: const ValueKey('scan-refused'),
-                denied ? 'Cache cannot use the camera, so it cannot read the code.' : "The camera could not be opened, so Cache cannot read the code.",
+                explanation,
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white, fontSize: 17),
               ),

@@ -1,12 +1,18 @@
 # Cache on Linux: parity and current work
 
+## Completion target
+
+The owner reaffirmed **full functional parity with the phone apps**, with live navigation excluded. The successful package/runtime checks below do not establish that every phone feature is available on Linux. Follow [LINUX_FEATURE_PARITY.md](LINUX_FEATURE_PARITY.md) for the current action-level completion checklist, confirmed implementation gaps and the distinction between installed evidence and new source.
+
+Browser/server implementations may differ from phone implementations while delivering the same function. Missing audio, camera workflows, alert delivery or diagnostic coverage must remain visible work; they are not automatically excluded because Linux uses a browser. Hardware-dependent functions must have an explicit capability and acceptance result. GPU acceleration is recorded separately from whether Ask and its tools work.
+
 Reviewed December 4, 2026. Source baseline: `785a7c47196b1813d376b62a3f18d4a509a4faa2`, the published head of [PR #56](https://github.com/zvx-echo6/cache/pull/56) when this work started. Linux changes were prepared on `feat/linux-parity-20261204` for integration into the active recovery development branch, `fix/reticulum-recovery-hardening-20261203`. This is a source implementation and validation record, not a release acceptance claim.
 
 ## Product scope
 
 Linux is the Cache host and browser application already implemented in this repository. The Rust server supervises a Dart helper that opens the shared native core. The browser uses the shared Flutter application. Models, library files, downloads, indexing and sharing belong to the host; opening another tab does not create another Cache device.
 
-The owner clarified that parity means the features appropriate to Linux. Maps, route planning, saved places, offline regions, Ask, Library, Videos, Notebooks, First aid reference material, live data and sharing are in scope. Live turn-by-turn navigation, background GPS tracking, Android Auto/CarPlay, phone dialer integration and handset-specific haptics are not required for Linux acceptance. Do not copy phone lifecycle rules into the host merely to make implementations look alike.
+Maps, route planning, saved places, offline regions, Ask, Library, Videos, Discover, Notebooks, First aid, live data and sharing are in scope. Live turn-by-turn navigation is the explicit owner-approved exclusion. Background GPS, Android Auto/CarPlay, phone dialer integration and handset-specific haptics were recorded as platform-specific scope in the earlier review; do not treat that list as additional individually approved exclusions or use it to omit applicable desktop functions. Record each hardware/platform boundary and its supported Linux equivalent in the completion checklist. Do not copy phone lifecycle rules into the host merely to make implementations look alike.
 
 Bluetooth on a Linux host is a separate hardware-dependent capability. A machine without an adapter must still work over IP. A browser's Bluetooth permission does not provide the Linux service with a BlueZ connection.
 
@@ -131,7 +137,7 @@ New packages include a full `SOURCE`, `ARCH`, `BUILD-INFO.txt`, per-file checksu
 3. **Exercise all new ownership and persistence boundaries.** Run recording retention/privacy and multi-tab tests, cold model-prefix restore, cancel during prefill, the next queued request and own-book deletion convergence. Shared recording code also requires the existing mobile regressions. Keep missing diagnostic event families visible; broader instrumentation needs typed boundaries before it can be reported as covered.
 4. **Establish a durable accepted Linux download.** The inspected Linux workflow publishes expiring Actions artifacts, not a GitHub Release. Publish an accepted package through the project's chosen release channel and only then update its Linux release metadata. This work does not change an independently operated download site.
 
-GPU acceleration, RNode support and operating Cache as a general Reticulum forwarding gateway are separate backend/product work. The current Linux package uses CPU inference. These are not substitutes for proving the in-scope host features above.
+The current Linux package uses CPU inference. GPU acceleration is an explicit backend/performance work item; CPU inference alone does not mean that Ask is missing. RNode support and operating Cache as a general Reticulum forwarding gateway must be compared against the actual phone feature baseline before being counted as parity gaps; this work does not silently add new product features that neither phone provides. None of these items substitutes for proving the host features above.
 
 ## Validation record
 

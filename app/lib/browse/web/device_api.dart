@@ -135,6 +135,11 @@ abstract class DeviceApi {
   Future<List<int>> fetch(Uri url, {String? scope, bool plain = false});
 }
 
+/// Optional operation on hosts with serialized, installed-item icon writes.
+abstract interface class DeviceIconApi implements DeviceApi {
+  Future<void> setItemIcon(String id, List<int> png);
+}
+
 /// The kinds of read Cache Server's `/api/fetch` knows (server/src/fetch_scope.rs). Each allows its own addresses and holds the answer
 /// to small text, data or pictures; none reaches a private address.
 class FetchScope {
@@ -153,7 +158,7 @@ class FetchScope {
 const Duration kDeviceCallTimeout = Duration(seconds: 30);
 
 /// The browser's [DeviceApi]: Cache for Linux's `/api/library/...` and `/api/fetch`, same origin, so the session goes along.
-class HttpDeviceApi implements DeviceApi {
+class HttpDeviceApi implements DeviceIconApi {
   HttpDeviceApi({http.Client? client}) : _client = client ?? http.Client();
 
   final http.Client _client;
@@ -239,6 +244,11 @@ class HttpDeviceApi implements DeviceApi {
   @override
   Future<void> removeItem(String id) async {
     await _result('DELETE', '/api/library/items/${Uri.encodeComponent(id)}');
+  }
+
+  @override
+  Future<void> setItemIcon(String id, List<int> png) async {
+    await _result('POST', '/api/library/items/${Uri.encodeComponent(id)}/icon', body: {'png': base64Encode(png)});
   }
 
   @override
