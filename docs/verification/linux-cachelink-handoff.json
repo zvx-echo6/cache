@@ -1,0 +1,495 @@
+{
+  "purpose": "Linux external Cache-link handoff source validation; no installation, desktop dispatch, package or real-peer acceptance",
+  "parent": {
+    "commit": "2046f041a39dcac02b48d0e8f93c45096eece665",
+    "tree": "5f57b7401e469b5c1e5aa12e5f96872107bd9278",
+    "pr": "https://github.com/zvx-echo6/cache/pull/61"
+  },
+  "original_development_parent": {
+    "commit": "958103237f2dd15b65b91d11fc0298035e8879c1",
+    "tree": "750a052b09ebb73ea61f0c77e5d7eac783773718"
+  },
+  "final_stacked_inputs": {
+    "parent": "2046f041a39dcac02b48d0e8f93c45096eece665",
+    "parent_tree": "5f57b7401e469b5c1e5aa12e5f96872107bd9278",
+    "files": {
+      ".github/workflows/server-helper.yml": "35af45c47f4276de4c6ca1a69a9218e97b4bc33f9740034f7947fca4ef5e3dde",
+      ".github/workflows/server-release.yml": "52d92df1cac408bf549c2739cc70dd449b33c7eade10ff510a20a0b0ce43bd8b",
+      ".github/workflows/tests.yml": "c3035685d3957b0df2f2859602505315eb847b474e9003fc0f991588500a87b1",
+      "app/.gitignore": "e11a784c02755ddf97b3d8f9f78c959e33cfa208a08d452d685840b1c15fb721",
+      "app/lib/sharing/link_inbox.dart": "29e4f35980b6675bdd87f6cd634c4c02d299fde6e2b5823bdf16abe362cbb58c",
+      "app/lib/sharing/link_inbox_browser_stub.dart": "b4ad1c3b002bab9389643317ae713d43987f239c6075099c830a04320cfa63b5",
+      "app/lib/sharing/link_inbox_browser_web.dart": "8d6b117b1db64156aca1c134f7fdbe4bb55b5852ae3a330c504ac5396093d402",
+      "app/test/link_handoff_web_test.dart": "bae0eb1217a04aaa87ba35b88db1c7becb26170e3c20deb022137608fcc33375",
+      "app/test_web/cache_link_handoff_test.cjs": "b11a3a0c65477af799016cf959c9bbfcc2bd2b514daa0e2404401eb7468790be",
+      "app/web/cache_link_handoff.js": "360de920602ce42e0c52e519d656af01dd32a2c653c54eaa65d54db7fbe441c5",
+      "app/web/index.html": "a9ee15c91fbf7f4351af15df9b283d1fa54d234a73f610c79360384401508fad",
+      "docs/LINUX_FEATURE_PARITY.md": "9fc4129051c159e441e3c0ac61a1dee66b17f583864b3fc212361075d3409282",
+      "docs/LINUX_LINK_HANDOFF.md": "4c77b69079194ac9ec195bd053e84fa1c0d8a85e60210257abe78e60f26eeb9d",
+      "server/README.md": "0dfb3735819a043771bb1d2282efdd65ea92b064b54be6ae2b43888a66e4262c",
+      "server/packaging/cache-open": "ed1b66c1db48449c5b1fe69f28dac7234563ae01201f8614b8bcec35de93ab31",
+      "server/packaging/co.cache.Cache.desktop": "09275a97d30638507aa1c8e31db07f1cbf2db3fd127332613094f4517ddc9185",
+      "server/packaging/install.sh": "d82ddaa83518eec45568af23768eb5515af0dee576bc8f61c9bdbb9d450e8f09",
+      "server/packaging/test/cache_open_test.sh": "27d040d15e06f5d488cdb6c13eb54fca1d30c5b6ad89a332885ec3746b830dc0",
+      "server/packaging/test/install_test.sh": "a64e8c65f8b144c0a7ea5fd7cbded726d31425528b4b480154cfe177d62fd577",
+      "server/src/pages.rs": "23a8553279409dc163b47787e4820063b27e855b43d9c8016377940f1899a2a1",
+      "server/src/pages/signin.html": "e6f2e9106a6b3d1361548e2f69a60995747af07e50a342e74eef274c100103f8"
+    },
+    "inherited_icon_inputs_match": true,
+    "bootstrap_and_staged_copy_sha256": "360de920602ce42e0c52e519d656af01dd32a2c653c54eaa65d54db7fbe441c5"
+  },
+  "inherited_icon_inputs": {
+    "app/lib/browse/browse_screen.dart": "f2632ee621251fce1d74e8a43cc9359153533a2d54620c4c7385d76f691aa53d",
+    "app/lib/browse/letter_icon.dart": "52b3590e42182fa41062a10bfb99778e8f86501ef9910bc265fa05adf629b191",
+    "app/lib/library/catalog_page.dart": "781a717eb322cc577af611266aa4c5ce3d39736addf3355ee5df6cd3f598c97d",
+    "app/test/browse/web_ordinary_library_icon_test.dart": "29930ba2ba28d4911772f9005d8de155fe04ca4fe5c88fc9c998cae90d9f759e"
+  },
+  "input_preservation": {
+    "all_handoff_production_and_test_inputs_equal_pre_stack": true,
+    "changed_during_stack": [
+      ".github/workflows/tests.yml combined both independent Chrome-test additions",
+      "docs/LINUX_FEATURE_PARITY.md retained icon repair and owner QR/camera exclusion",
+      "docs/LINUX_LINK_HANDOFF.md names the new parent and requires the retained new installer for rollback and return"
+    ],
+    "pre_stack_inputs": {
+      "parent": "958103237f2dd15b65b91d11fc0298035e8879c1",
+      "parent_tree": "750a052b09ebb73ea61f0c77e5d7eac783773718",
+      "files": {
+        ".github/workflows/server-helper.yml": "35af45c47f4276de4c6ca1a69a9218e97b4bc33f9740034f7947fca4ef5e3dde",
+        ".github/workflows/server-release.yml": "52d92df1cac408bf549c2739cc70dd449b33c7eade10ff510a20a0b0ce43bd8b",
+        ".github/workflows/tests.yml": "1c940067ff8cb50a3a07da7a7fa4f1494adfeac10f3cf60e61fbca7e132e614f",
+        "app/.gitignore": "e11a784c02755ddf97b3d8f9f78c959e33cfa208a08d452d685840b1c15fb721",
+        "app/lib/sharing/link_inbox.dart": "29e4f35980b6675bdd87f6cd634c4c02d299fde6e2b5823bdf16abe362cbb58c",
+        "app/lib/sharing/link_inbox_browser_stub.dart": "b4ad1c3b002bab9389643317ae713d43987f239c6075099c830a04320cfa63b5",
+        "app/lib/sharing/link_inbox_browser_web.dart": "8d6b117b1db64156aca1c134f7fdbe4bb55b5852ae3a330c504ac5396093d402",
+        "app/test/link_handoff_web_test.dart": "bae0eb1217a04aaa87ba35b88db1c7becb26170e3c20deb022137608fcc33375",
+        "app/test_web/cache_link_handoff_test.cjs": "b11a3a0c65477af799016cf959c9bbfcc2bd2b514daa0e2404401eb7468790be",
+        "app/web/cache_link_handoff.js": "360de920602ce42e0c52e519d656af01dd32a2c653c54eaa65d54db7fbe441c5",
+        "app/web/index.html": "a9ee15c91fbf7f4351af15df9b283d1fa54d234a73f610c79360384401508fad",
+        "docs/LINUX_FEATURE_PARITY.md": "2432fddf82f908be7afaba8fa712db4753b8881598327135282accff28741a26",
+        "docs/LINUX_LINK_HANDOFF.md": "a8aee73cfaf46ef011881ad0e3ad608638f5d25b1c6b878c5e563c5f9733cc52",
+        "server/README.md": "0dfb3735819a043771bb1d2282efdd65ea92b064b54be6ae2b43888a66e4262c",
+        "server/packaging/cache-open": "ed1b66c1db48449c5b1fe69f28dac7234563ae01201f8614b8bcec35de93ab31",
+        "server/packaging/co.cache.Cache.desktop": "09275a97d30638507aa1c8e31db07f1cbf2db3fd127332613094f4517ddc9185",
+        "server/packaging/install.sh": "d82ddaa83518eec45568af23768eb5515af0dee576bc8f61c9bdbb9d450e8f09",
+        "server/packaging/test/cache_open_test.sh": "27d040d15e06f5d488cdb6c13eb54fca1d30c5b6ad89a332885ec3746b830dc0",
+        "server/packaging/test/install_test.sh": "a64e8c65f8b144c0a7ea5fd7cbded726d31425528b4b480154cfe177d62fd577",
+        "server/src/pages.rs": "23a8553279409dc163b47787e4820063b27e855b43d9c8016377940f1899a2a1",
+        "server/src/pages/signin.html": "e6f2e9106a6b3d1361548e2f69a60995747af07e50a342e74eef274c100103f8"
+      }
+    },
+    "generated_and_built_bootstrap_sha256": "360de920602ce42e0c52e519d656af01dd32a2c653c54eaa65d54db7fbe441c5",
+    "built_index_loads_handoff_before_flutter": true
+  },
+  "tools": {
+    "flutter": "3.44.8",
+    "dart": "3.12.2",
+    "framework_revision": "058e0af2c2b57e369d905a03ac9748b0ebf543c6",
+    "flutter_archive": {
+      "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.44.8-stable.tar.xz",
+      "sha256": "672089e001571a9fbb209a495c583580c0c6c73ef98999264ba07fa93ace332d",
+      "bytes": 1545329948,
+      "version": "3.44.8"
+    },
+    "chrome": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-headless-shell-linux64.zip",
+      "sha256": "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
+      "version": "158.0.8127.107"
+    },
+    "node": "v24.22.3",
+    "shell_tests": "sh with stubbed desktop/system commands and disposable filesystem roots"
+  },
+  "gates": [
+    {
+      "label": "dependencies",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "pub",
+        "get",
+        "--enforce-lockfile"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 11.493,
+      "log_sha256": "d089474f2f0234dd763487c2f30e0b8ea0df2caea69fefab806c16b9ab28019e",
+      "log_bytes": 2782,
+      "source": "before stacking on icon repair",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/dependencies.log"
+    },
+    {
+      "label": "bootstrap-js",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "node",
+        "--test",
+        "test_web/cache_link_handoff_test.cjs"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.419,
+      "log_sha256": "1236bf7e1d6bad4b7425c5a36f281d6d917f6288a57b9431ba98487af69016e5",
+      "log_bytes": 1928,
+      "source": "final handoff code, before stacking; relevant inputs unchanged",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/bootstrap-js.log",
+      "passed": 20,
+      "failed": 0
+    },
+    {
+      "label": "launcher-final",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff",
+      "command": [
+        "sh",
+        "server/packaging/test/cache_open_test.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 1.136,
+      "log_sha256": "82c065c084efa27e1dbf5e1c05a20a2ac4d9bf0e633ff398628287fc5b4c7aa4",
+      "log_bytes": 64,
+      "source": "intermediate launcher revision before final bounded-origin controls",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/launcher-final.log",
+      "passed": 179,
+      "failed": 0
+    },
+    {
+      "label": "installer-final",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff",
+      "command": [
+        "sh",
+        "server/packaging/test/install_test.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 9.533,
+      "log_sha256": "aebea14dd07aed4ebbe616b98d228e31cdc7d39b27f8a5764c187d4557d24a91",
+      "log_bytes": 2526,
+      "source": "installer before final launcher controls",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/installer-final.log",
+      "passed": 326,
+      "failed": 0
+    },
+    {
+      "label": "launcher-final-v2",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff",
+      "command": [
+        "sh",
+        "server/packaging/test/cache_open_test.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 1.3,
+      "log_sha256": "3a69c1bf1ded3cd2c34b51c269ae5a178e459b1bb377452db4055e25b2f583d0",
+      "log_bytes": 64,
+      "source": "final launcher inputs; unchanged after stacking",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/launcher-final-v2.log",
+      "passed": 181,
+      "failed": 0
+    },
+    {
+      "label": "installer-final-v2",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff",
+      "command": [
+        "sh",
+        "server/packaging/test/install_test.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 10.492,
+      "log_sha256": "aebea14dd07aed4ebbe616b98d228e31cdc7d39b27f8a5764c187d4557d24a91",
+      "log_bytes": 2526,
+      "source": "final installer inputs; unchanged after stacking",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/installer-final-v2.log",
+      "passed": 326,
+      "failed": 0
+    },
+    {
+      "label": "flutter-analysis",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "analyze"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 31.967,
+      "log_sha256": "1979269aec9dd2b37e431c803e1e24d357e9e7815020e4595e0dd90a53ea7346",
+      "log_bytes": 2879,
+      "source": "intermediate test fixture before synchronization correction",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/flutter-analysis.log"
+    },
+    {
+      "label": "native-link-regressions",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "test/link_qr_test.dart",
+        "test/settings_link_web_test.dart",
+        "test/link_scan_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 32.28,
+      "log_sha256": "af614e4f77d188a8a4db1ac49b5cd3c8a736ab27a24d1eca7b289495185f6a6e",
+      "log_bytes": 28443,
+      "source": "final handoff production before stacking",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/native-link-regressions.log",
+      "passed": 60,
+      "failed": 0
+    },
+    {
+      "label": "chrome-handoff",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "test/link_handoff_web_test.dart"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 49.368,
+      "log_sha256": "23cb1aaa6c48bf37edcdfa1540709db4f6abe2e3f16d177c5fde9ddd7c14a610",
+      "log_bytes": 1355,
+      "source": "original handoff widget fixture",
+      "result": "failed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/chrome-handoff.log",
+      "passed": 9,
+      "failed": 1
+    },
+    {
+      "label": "chrome-handoff-diagnostic",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "test/link_handoff_web_test.dart"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 32.854,
+      "log_sha256": "f96bc7de6d333fd285d1a33aca8e2551e3b93f7a5dbe522f47c31b026c2da89e",
+      "log_bytes": 5912,
+      "source": "same fixture with forwarding exception logger",
+      "result": "failed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/chrome-handoff-diagnostic.log",
+      "passed": 9,
+      "failed": 1
+    },
+    {
+      "label": "chrome-handoff-v2",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "test/link_handoff_web_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 33.164,
+      "log_sha256": "bb8c1e35b2146a277c0748d6a51d5e0c5c4653c2ff7c8be2a32c8ce15dbafb9b",
+      "log_bytes": 994,
+      "source": "corrected fixture with forwarding logger; production unchanged",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/chrome-handoff-v2.log",
+      "passed": 10,
+      "failed": 0
+    },
+    {
+      "label": "chrome-handoff-final",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "test/link_handoff_web_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 32.177,
+      "log_sha256": "bb8c1e35b2146a277c0748d6a51d5e0c5c4653c2ff7c8be2a32c8ce15dbafb9b",
+      "log_bytes": 994,
+      "source": "final test and production inputs before stacking",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/chrome-handoff-final.log",
+      "passed": 10,
+      "failed": 0
+    },
+    {
+      "label": "flutter-analysis-final",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "analyze",
+        "--no-pub"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 5.867,
+      "log_sha256": "a8908cca5ab85b348ba0f2b204b039378b44ff390bc0c44dce44a9c9b00c1af2",
+      "log_bytes": 96,
+      "source": "final handoff inputs before stacking",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/flutter-analysis-final.log"
+    },
+    {
+      "label": "stacked-dependencies",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "pub",
+        "get",
+        "--enforce-lockfile"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 9.183,
+      "log_sha256": "d089474f2f0234dd763487c2f30e0b8ea0df2caea69fefab806c16b9ab28019e",
+      "log_bytes": 2782,
+      "source": "final_stacked_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/stacked-dependencies.log"
+    },
+    {
+      "label": "stacked-vm",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/link_qr_test.dart",
+        "test/settings_link_web_test.dart",
+        "test/link_scan_test.dart",
+        "test/browse/web_ordinary_library_icon_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 14.945,
+      "log_sha256": "76b418d7868b3b7215b9070139a3361e040f64a74f49b53bf270868b683bde76",
+      "log_bytes": 29859,
+      "source": "final_stacked_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/stacked-vm.log",
+      "passed": 67,
+      "failed": 0
+    },
+    {
+      "label": "stacked-chrome",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "--reporter",
+        "expanded",
+        "test/link_handoff_web_test.dart",
+        "test/browse/web_ordinary_library_icon_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 50.592,
+      "log_sha256": "9cd175a54788e218e7f8958a14bb3d04a853317e643518686d13ce49d1a7dac4",
+      "log_bytes": 2396,
+      "source": "final_stacked_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/stacked-chrome.log",
+      "passed": 17,
+      "failed": 0
+    },
+    {
+      "label": "stacked-analysis",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "analyze",
+        "--no-pub"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 7.419,
+      "log_sha256": "cea16c35227826600689c9a63341c54c90e6727cf9066a244bd360a60e7af178",
+      "log_bytes": 96,
+      "source": "final_stacked_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/stacked-analysis.log"
+    },
+    {
+      "label": "stacked-web-release",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-cachelink-handoff/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "build",
+        "web",
+        "--no-pub",
+        "--release",
+        "--no-tree-shake-icons",
+        "--no-web-resources-cdn"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 98.278,
+      "log_sha256": "ea20f95e4531dd3bef37ccb82fae0b5421ab7aa8e0bddeae9128c6be1358f74b",
+      "log_bytes": 1328,
+      "source": "final_stacked_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/cachelink-handoff-evidence/stacked-web-release.log"
+    }
+  ],
+  "web_output": {
+    "app/build/web/main.dart.js": {
+      "sha256": "ebb18f2fa86c2d9969c90ad432e70b58474bbde04b94d49126fe68c19fb3323b",
+      "bytes": 9153663
+    },
+    "app/build/web/index.html": {
+      "sha256": "cfda6976449f93835e1099f22248f40cc0d3dd6d8ba3b6ae29247548030f01c9",
+      "bytes": 1936
+    },
+    "app/build/web/cache_link_handoff.js": {
+      "sha256": "360de920602ce42e0c52e519d656af01dd32a2c653c54eaa65d54db7fbe441c5",
+      "bytes": 3166
+    }
+  },
+  "implementation_boundaries": [
+    "cache-open accepts zero arguments or one bounded printable-ASCII cachelink URI, validates a configured HTTP(S) origin, percent-encodes the URI into a fragment and passes one quoted argument to xdg-open. It requires a non-root desktop session and never starts the service.",
+    "The desktop entry advertises x-scheme-handler/cachelink without changing user MIME defaults. Installer synchronization preserves unrelated entries and follows installation, repair, old-release rollback and return.",
+    "Retain the new installer outside the selected release and use it for both rollback and return across this feature; an old installer cannot manage the new desktop entry.",
+    "The same early JavaScript runs in the built app and inline in sign-in. It scrubs the reserved fragment before routing/auth requests, preserves unrelated routes/history state, holds one in-memory link, and restores it only immediately before successful-auth reload.",
+    "The Dart browser adapter delivers to the existing inbox and Sharing confirmation. Pairing starts only on explicit Link. The native method-channel implementation, link-code format and pairing protocol are unchanged.",
+    "No Web Storage is used for pending link codes. Refreshing/closing sign-in can discard its in-memory item. Address scrubbing is not a promise to remove browser-managed history or operating-system launch records.",
+    "The optional app PIN lock is currently disabled; these checks do not claim an active PIN gate."
+  ],
+  "test_fixture_history": [
+    "Two early Chrome attempts passed nine cases and failed the confirmation fixture with Unexpected null value. The generated JS/sourcemap was not retained, so its original exact null assertion could not be mapped conclusively.",
+    "The fixture now explicitly advances the existing 500 ms progress-poll interval, retains all setup/cancel/explicit-Link and fake-engine completion expectations, and disposes polling owners before binding timer checks. Production source did not change for this correction.",
+    "The final ten-test Chrome run removed the temporary forwarding logger. After stacking on the exact icon repair, all 17 combined Chrome and 67 combined VM tests passed.",
+    "The launcher and installer tests use stubs and isolated roots. No actual desktop, service, user MIME default, installed host or phone was changed."
+  ],
+  "remaining": [
+    "The published GitHub source is unsigned; required full CI and its Rust sign-in page tests remain separate from local Dart/JavaScript/shell checks. No local Rust workspace or server compile was run.",
+    "Optional Wasm diagnostics remain in unchanged flutter_tts 4.2.5. JavaScript release compilation passed; Wasm support is not claimed.",
+    "Both complete packages must later include matching launcher/desktop/bootstrap receipts on one selected signed source, after the existing packaging hold is lifted.",
+    "Actual Linux desktop MIME dispatch, configured-origin certificate/sign-in behavior in every enabled mode, installation/rollback/return and permitted real-peer authentication remain unverified.",
+    "Peer linking requires a recovery-owner-cleared disposable route; do not use held phones or substitute artifacts into PR #56 mobile work.",
+    "Linux QR/camera acceptance is excluded by the owner. Audible CPR, broader per-action parity, closed-browser alerts, complete technical recording and separately owned PDF/recording/Bluetooth findings remain open.",
+    "Installed 652 and packaging/deployment, final recovery acceptance, merge/release and phone holds remain unchanged."
+  ]
+}

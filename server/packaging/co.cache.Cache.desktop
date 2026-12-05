@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cache
+Comment=Open Cache and received Cache links
+Exec=/opt/cache-app/current/cache-open %u
+TryExec=/opt/cache-app/current/cache-open
+Icon=/opt/cache-app/current/web/icons/Icon-192.png
+Terminal=false
+Categories=Utility;
+MimeType=x-scheme-handler/cachelink;
+X-Cache-Desktop-Entry=1
