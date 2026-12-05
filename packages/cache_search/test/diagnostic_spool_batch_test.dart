@@ -29,18 +29,21 @@ class _Capture implements DiagnosticRecordWriter {
   Future<void> close() async {}
 }
 
-DiagnosticLimits _limits({int segment = 8192, int segments = 16}) =>
-    DiagnosticLimits(
-      maxRecords: 512,
-      maxRetainedBytes: 262144,
-      maxRecordBytes: segment < 4096 ? segment : 4096,
-      maxInFlight: 128,
-      maxQueuedBytes: 131072,
-      maxBatchBytes: 65536,
-      maxSegmentBytes: segment,
-      maxSegments: segments,
-      writeTimeout: const Duration(seconds: 2),
-    );
+DiagnosticLimits _limits({
+  int segment = 8192,
+  int segments = 16,
+  int records = 512,
+}) => DiagnosticLimits(
+  maxRecords: records,
+  maxRetainedBytes: 262144,
+  maxRecordBytes: segment < 4096 ? segment : 4096,
+  maxInFlight: 128,
+  maxQueuedBytes: 131072,
+  maxBatchBytes: 65536,
+  maxSegmentBytes: segment,
+  maxSegments: segments,
+  writeTimeout: const Duration(seconds: 2),
+);
 
 Future<DiagnosticBatch> _batch(DiagnosticLimits limits) async {
   final capture = _Capture();
@@ -62,6 +65,22 @@ Future<DiagnosticBatch> _batch(DiagnosticLimits limits) async {
   await recorder.stop(drainBudget: const Duration(seconds: 1));
   expect(capture.batches, hasLength(1));
   return capture.batches.single;
+}
+
+Future<DiagnosticLimits> _checkpointWithoutStop(Directory dir) async {
+  final limits = _limits(segment: 65536);
+  final batch = await _batch(limits);
+  final writer = FileDiagnosticRecordWriter(directory: dir, limits: limits);
+  await writer.append(
+    DiagnosticBatch(
+      batch.records
+          .where((r) => r.kind != DiagnosticRecordKind.recordingStop)
+          .toList(),
+      batch.manifest,
+    ),
+  );
+  await writer.close();
+  return limits;
 }
 
 typedef _BeforeWrite =
@@ -170,6 +189,163 @@ void main() {
   tearDown(() async {
     await root.delete(recursive: true);
   });
+
+  test(
+    'a flushed stopped checkpoint survives a queue-dropped stop record',
+    () async {
+      final capture = _Capture();
+      final probe = DiagnosticRecorder(
+        resource: DiagnosticResource(
+          build: 74,
+          platform: DiagnosticPlatform.linux,
+          stream: DiagnosticStream.application,
+          generation: 1,
+        ),
+        limits: _limits(),
+        writer: capture,
+        monotonicClock: () => Duration.zero,
+      )..start(coverage: {});
+      final startBytes = probe.snapshot().records.single.encodedBytes;
+      await probe.stop(drainBudget: const Duration(seconds: 1));
+      // Fill the queue exactly with Start. Stop is attempted synchronously before
+      // the first drain, so its event is lost while its terminal state persists.
+      final limits = DiagnosticLimits(
+        maxRecords: 32,
+        maxRetainedBytes: 8192,
+        maxRecordBytes: startBytes,
+        maxInFlight: 16,
+        maxQueuedBytes: startBytes,
+        maxBatchBytes: startBytes,
+        maxSegmentBytes: 4096,
+        maxSegments: 2,
+        writeTimeout: const Duration(seconds: 2),
+      );
+      final recorder = DiagnosticRecorder(
+        resource: probe.resource,
+        limits: limits,
+        writer: FileDiagnosticRecordWriter(directory: dir, limits: limits),
+        monotonicClock: () => Duration.zero,
+      )..start(coverage: {});
+      final stopped = await recorder.stop(
+        drainBudget: const Duration(seconds: 1),
+      );
+      expect(stopped.manifest.recording, isFalse);
+      expect(stopped.manifest.loss[DiagnosticLoss.queueFull], 1);
+      final recovered = (await FileDiagnosticRecordWriter(
+        directory: dir,
+        limits: limits,
+      ).recover())!;
+      expect(recovered.records.map((r) => r.kind), [
+        DiagnosticRecordKind.recordingStart,
+      ]);
+      expect(recovered.manifest.persistence, DiagnosticPersistence.flushed);
+      expect(recovered.manifest.writeFailure, DiagnosticWriteFailure.none);
+      expect(recovered.manifest.recording, isFalse);
+    },
+  );
+
+  test(
+    'bounded recovery projection does not reactivate a stopped checkpoint',
+    () async {
+      await _checkpointWithoutStop(dir);
+      final recovered = (await FileDiagnosticRecordWriter(
+        directory: dir,
+        limits: _limits(segment: 65536, records: 1),
+      ).recover())!;
+      expect(recovered.records, hasLength(1));
+      expect(recovered.manifest.recoveryTruncated, isTrue);
+      expect(recovered.manifest.recording, isFalse);
+    },
+  );
+
+  test('a flushed active checkpoint remains protected after a crash', () async {
+    final limits = _limits();
+    final recorder = DiagnosticRecorder(
+      resource: DiagnosticResource(
+        build: 74,
+        platform: DiagnosticPlatform.linux,
+        stream: DiagnosticStream.application,
+        generation: 1,
+      ),
+      limits: limits,
+      writer: FileDiagnosticRecordWriter(directory: dir, limits: limits),
+    )..start(coverage: {});
+    recorder
+        .begin(DiagnosticOperation.coreCall)
+        .end(DiagnosticOutcome.succeeded);
+    await recorder.exportSnapshot(drainBudget: const Duration(seconds: 1));
+    final recovered = (await FileDiagnosticRecordWriter(
+      directory: dir,
+      limits: limits,
+    ).recover())!;
+    expect(recovered.manifest.recording, isTrue);
+    expect(
+      recovered.records.any(
+        (r) => r.kind == DiagnosticRecordKind.recordingStop,
+      ),
+      isFalse,
+    );
+    await recorder.stop(drainBudget: const Duration(seconds: 1));
+  });
+
+  for (final damage in ['missing', 'truncated', 'corrupt', 'extra']) {
+    test('a $damage segment cannot establish a stopped checkpoint', () async {
+      final limits = await _checkpointWithoutStop(dir);
+      final segments = await dir
+          .list()
+          .where((f) => f.path.endsWith('.jsonl'))
+          .cast<File>()
+          .toList();
+      final file = segments.last;
+      final lines = await file.readAsLines();
+      switch (damage) {
+        case 'missing':
+          await file.delete();
+        case 'truncated':
+          await file.writeAsString(
+            '${lines.take(lines.length - 1).join('\n')}\n',
+          );
+        case 'corrupt':
+          await file.writeAsString(
+            '${lines.take(lines.length - 1).join('\n')}\n{bad-json}\n',
+          );
+        case 'extra':
+          await file.writeAsString('${lines.join('\n')}\n${lines.last}\n');
+      }
+      final recovered = (await FileDiagnosticRecordWriter(
+        directory: dir,
+        limits: limits,
+      ).recover())!;
+      expect(recovered.manifest.recoveryTruncated, isTrue);
+      expect(recovered.manifest.recording, isTrue);
+    });
+  }
+
+  for (final uncertainty in [
+    'persistence',
+    'write_failure',
+    'unacknowledged_records',
+    'last_spool_sequence',
+  ]) {
+    test('an uncertain $uncertainty checkpoint remains protected', () async {
+      final limits = await _checkpointWithoutStop(dir);
+      final file = File('${dir.path}/manifest.json');
+      final metadata = jsonDecode(await file.readAsString()) as Map;
+      final manifest = metadata['manifest'] as Map;
+      manifest[uncertainty] = switch (uncertainty) {
+        'persistence' => 'unknown',
+        'write_failure' => 'timeout',
+        'unacknowledged_records' => 1,
+        _ => (manifest[uncertainty] as int) + 1,
+      };
+      await file.writeAsString(jsonEncode(metadata));
+      final recovered = (await FileDiagnosticRecordWriter(
+        directory: dir,
+        limits: limits,
+      ).recover())!;
+      expect(recovered.manifest.recording, isTrue);
+    });
+  }
 
   test(
     'a bounded batch is durably recoverable within the existing 500ms stop allowance on a latent filesystem',

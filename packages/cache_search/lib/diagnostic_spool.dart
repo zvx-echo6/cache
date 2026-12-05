@@ -237,6 +237,8 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
       final records = Queue<DiagnosticRecord>();
       var bytes = 0, previous = 0;
       var truncated = false;
+      var checkpointIntact = true;
+      int? firstSpoolSequence;
       var inFlightDropped = 0;
       final inFlight = {
         for (final span in manifest.inFlight) span.context.spanId: span,
@@ -256,11 +258,15 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
         if (await FileSystemEntity.type(file.path, followLinks: false) !=
             FileSystemEntityType.file) {
           truncated = true;
+          checkpointIntact = false;
           continue;
         }
-        if (await file.length() > limits.maxSegmentBytes) {
+        final segmentBytes = await file.length();
+        if (segmentBytes > limits.maxSegmentBytes) {
           throw const FormatException('Spool segment exceeds limit');
         }
+        var segmentRecords = 0;
+        int? segmentFirst, segmentLast;
         for (final line in const LineSplitter().convert(
           await file.readAsString(),
         )) {
@@ -277,6 +283,10 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
               throw const FormatException('Record source/range mismatch');
             }
             previous = record.sequence;
+            firstSpoolSequence ??= record.sequence;
+            segmentFirst ??= record.sequence;
+            segmentLast = record.sequence;
+            segmentRecords++;
             records.add(record);
             bytes += record.encodedBytes;
             if (record.kind == DiagnosticRecordKind.spanStart &&
@@ -306,13 +316,36 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
             }
           } catch (_) {
             truncated = true;
+            checkpointIntact = false;
           }
         }
+        if (segmentBytes != segment['bytes'] ||
+            segmentRecords != segment['records'] ||
+            segmentFirst != segment['first'] ||
+            segmentLast != segment['last']) {
+          checkpointIntact = false;
+          truncated = true;
+        }
       }
+      // Stop itself can be dropped by a full queue. An atomic, flushed terminal
+      // checkpoint still proves the recorder stopped. Trust it only when its
+      // complete disk suffix validates; projection limits may trim that suffix
+      // in memory without making the durable checkpoint incomplete.
+      final stoppedCheckpoint =
+          !manifest.recording &&
+          manifest.persistence == DiagnosticPersistence.flushed &&
+          manifest.writeFailure == DiagnosticWriteFailure.none &&
+          manifest.unacknowledgedRecords == 0 &&
+          manifest.inFlight.isEmpty &&
+          checkpointIntact &&
+          segments.isNotEmpty &&
+          firstSpoolSequence == manifest.firstSpoolSequence &&
+          previous == manifest.lastSpoolSequence &&
+          previous == manifest.flushedThroughSequence;
       final recovered = DiagnosticManifest.fromJson({
         ...manifest.toJson(),
         'recovered': true,
-        'recording': !sawStop,
+        'recording': !sawStop && !stoppedCheckpoint,
         'in_flight': inFlight.values.map((s) => s.toJson()).toList(),
         'recovery_truncated': truncated,
         'loss': {
