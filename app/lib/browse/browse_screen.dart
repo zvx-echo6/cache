@@ -623,7 +623,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
                     style: TextStyle(fontSize: 14, color: k.secondary),
                   ),
                 )
-              // In a browser the icons cannot be changed, so the line about changing them is left out; the line about what is going on stays.
+              // The compact browser list shows a header only for host activity; icon actions remain available in the hold menu.
               else if (b.device == null || b.device!.activityHint != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),

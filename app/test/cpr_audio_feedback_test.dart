@@ -66,6 +66,7 @@ class _TimedOutput extends _Output {
   final voice = CprAudioVoiceGate();
   final _sources = <Timer>[];
   late Duration duration;
+  final tickTimes = <DateTime>[];
   int active = 0, mostActive = 0, coalesced = 0;
 
   @override
@@ -81,6 +82,7 @@ class _TimedOutput extends _Output {
   void tick() {
     if (!voice.play((ended) {
       super.tick();
+      tickTimes.add(clock.now);
       active++;
       if (active > mostActive) mostActive = active;
       late final Timer source;
@@ -90,7 +92,9 @@ class _TimedOutput extends _Output {
         ended();
       });
       _sources.add(source);
-    })) coalesced++;
+    })) {
+      coalesced++;
+    }
   }
 
   @override
@@ -134,6 +138,45 @@ void main() {
     final cue = feedback.breathsCue(sound: true, vibration: false);
     expect(output.ticks, 1);
     expect(delay.durations, [kCprCueGap]);
+    delay.pending.single.complete();
+    await cue;
+    expect(output.ticks, 2);
+    await feedback.end();
+  });
+
+  test('a suspended second breath tone expires at its original deadline', () async {
+    final output = _Output();
+    final delay = _Delay();
+    var elapsed = Duration.zero;
+    final feedback = AudioCprFeedback(
+      output: () => output,
+      delay: delay.call,
+      elapsed: () => elapsed,
+    );
+    await feedback.begin();
+    final cue = feedback.breathsCue(sound: true, vibration: false);
+    expect(output.ticks, 1);
+    elapsed = const Duration(seconds: 5);
+    delay.pending.single.complete();
+    await cue;
+    expect(output.ticks, 1, reason: 'resuming a tab does not replay its old breath tone');
+    await feedback.tick();
+    expect(output.ticks, 2, reason: 'an expired cue does not mute current compressions');
+    await feedback.end();
+  });
+
+  test('a small breath timer delay retains the healthy second tone', () async {
+    final output = _Output();
+    final delay = _Delay();
+    var elapsed = Duration.zero;
+    final feedback = AudioCprFeedback(
+      output: () => output,
+      delay: delay.call,
+      elapsed: () => elapsed,
+    );
+    await feedback.begin();
+    final cue = feedback.breathsCue(sound: true, vibration: false);
+    elapsed = kCprCueGap + const Duration(milliseconds: 30);
     delay.pending.single.complete();
     await cue;
     expect(output.ticks, 2);
@@ -249,6 +292,7 @@ void main() {
     final clock = FakeClock();
     final output = _Output();
     final metronome = CprMetronome(
+      rescheduleFromDelivery: true,
       feedback: AudioCprFeedback(output: () => output),
       mode: CprMode.withBreaths,
       now: () => clock.now,
@@ -271,6 +315,7 @@ void main() {
     final output = _Output();
     final delay = _Delay();
     final metronome = CprMetronome(
+      rescheduleFromDelivery: true,
       feedback: AudioCprFeedback(output: () => output, delay: delay.call),
       mode: CprMode.withBreaths,
       now: () => clock.now,
@@ -294,30 +339,52 @@ void main() {
     metronome.dispose();
   });
 
-  test('overdue metronome callbacks share one active tick and are not replayed afterward', () async {
-    final clock = FakeClock();
-    final output = _TimedOutput(clock);
-    final metronome = CprMetronome(
-      feedback: AudioCprFeedback(output: () => output),
-      now: () => clock.now,
-      timer: clock.timer,
-      vibration: false,
-    );
-    await metronome.start();
-    expect(output.ticks, 1);
-    // Simulate a main-thread gap: the clock jumped before queued callbacks run.
-    clock.now = clock.now.add(const Duration(seconds: 10));
-    clock.advance(Duration.zero);
-    expect(metronome.totalBeats, greaterThan(15), reason: 'the unchanged metronome caught up its overdue callbacks');
-    expect(output.coalesced, greaterThan(10));
-    expect(output.ticks, 2, reason: 'the catch-up callbacks start only one new voice');
-    expect(output.mostActive, 1);
-    clock.advance(output.duration + const Duration(milliseconds: 1));
-    expect(output.ticks, 2, reason: 'ending that voice does not replay suppressed ticks');
-    expect(output.active, 0);
-    await metronome.stop();
-    metronome.dispose();
-  });
+  for (final delayedAt in [
+    const Duration(seconds: 10),
+    Duration(microseconds: (2 * kCprBeatMicros).round() - 1000),
+    Duration(microseconds: (20 * kCprBeatMicros).round() - 1000),
+  ]) {
+    test('browser delay $delayedAt retires overdue beats after voices end', () async {
+      final clock = FakeClock();
+      final output = _TimedOutput(clock);
+      // Unlike draining all queued events at one frozen instant, this models
+      // catch-up callbacks arriving after the prior 35 ms source has ended.
+      Timer queued(Duration delay, void Function() callback) => clock.timer(
+        delay == Duration.zero ? const Duration(milliseconds: 40) : delay,
+        callback,
+      );
+      final metronome = CprMetronome(
+        feedback: AudioCprFeedback(output: () => output),
+        rescheduleFromDelivery: true,
+        now: () => clock.now,
+        timer: queued,
+        vibration: false,
+      );
+      await metronome.start();
+      expect(output.ticks, 1);
+      final start = clock.now;
+      clock.now = start.add(delayedAt);
+      final recoveredAt = clock.now;
+      clock.advance(const Duration(milliseconds: 100));
+      expect(output.ticks, 2,
+        reason: 'the old replay loop emitted three sounds inside this recovery window');
+      expect(metronome.totalBeats, 2,
+        reason: 'missed timer slots are not counted as delivered compressions');
+      expect(output.active, 0, reason: 'the recovery voice has actually ended');
+      expect(output.mostActive, 1);
+      final nextDue = recoveredAt.add(Duration(microseconds: kCprBeatMicros.round()));
+      clock.advance(nextDue.difference(clock.now) - const Duration(microseconds: 1));
+      expect(output.ticks, 2, reason: 'the next nominal old grid slot cannot add a near-boundary beat');
+      clock.advance(const Duration(microseconds: 1));
+      expect(output.ticks, 3);
+      expect(output.tickTimes.last.difference(output.tickTimes[1]),
+        Duration(microseconds: kCprBeatMicros.round()));
+      await metronome.stop();
+      clock.advance(const Duration(seconds: 2));
+      expect(output.ticks, 3, reason: 'no queued recovery remains after Stop');
+      metronome.dispose();
+    });
+  }
 
   test('the 30th compression supplies the coincident first cue and the second tone still plays', () async {
     final clock = FakeClock();
@@ -328,6 +395,7 @@ void main() {
       return done.future;
     }
     final metronome = CprMetronome(
+      rescheduleFromDelivery: true,
       feedback: AudioCprFeedback(output: () => output, delay: delay),
       mode: CprMode.withBreaths,
       now: () => clock.now,
@@ -368,6 +436,7 @@ void main() {
       final clock = FakeClock();
       final output = _Output(beginFailure: refuseBegin, tickFailure: !refuseBegin);
       final metronome = CprMetronome(
+      rescheduleFromDelivery: true,
         feedback: AudioCprFeedback(output: () => output),
         now: () => clock.now,
         timer: clock.timer,
@@ -388,6 +457,7 @@ void main() {
     final open = Completer<void>();
     final output = _Output(open: open);
     final metronome = CprMetronome(
+      rescheduleFromDelivery: true,
       feedback: AudioCprFeedback(output: () => output),
       now: () => clock.now,
       timer: clock.timer,
