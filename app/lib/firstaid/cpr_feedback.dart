@@ -1,6 +1,6 @@
 // The tick and the buzz of the CPR metronome on a phone. A short dry tick is made here as a small WAV (no sound file is shipped) and
 // played by the platform: Android plays it on the alarm stream with audio focus (the ringer mode does not mute it), iOS in a playback
-// audio session (the silent switch does not mute it). Elsewhere (a computer, a browser) there is no sound or buzz: the screen shows the beat.
+// audio session (the silent switch does not mute it). The platform factory selects separate Web Audio feedback in browsers.
 
 import 'dart:math' as math;
 import 'dart:async';

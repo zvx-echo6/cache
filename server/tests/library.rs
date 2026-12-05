@@ -3,6 +3,7 @@
 //! whose log shows that `sources.rescan` was sent.
 //! The 2 GB streaming test is in tests/upload_stream.rs (its own process, so memory can be measured).
 
+use base64::Engine;
 use cache_server::auth::{Auth, Sessions, StoredPassword};
 use cache_server::fetch::FETCH_HOSTS;
 use cache_server::helper::{Helper, HelperConfig};
@@ -1010,6 +1011,77 @@ fn the_fetch_allow_list_is_exactly_the_hosts_the_apps_catalogues_use() {
 }
 
 // ---- what is installed
+
+#[tokio::test]
+async fn item_icons_require_session_and_existing_items() {
+    let _g = LOCK.lock().await;
+    let mut setup = Setup::new();
+    setup.seed = Some(Box::new(|data, _| {
+        std::fs::write(data.join("app/docs/zims/maps.zim"), b"zim").unwrap();
+        std::fs::create_dir_all(data.join("app/docs/libraries/guide/shard")).unwrap();
+    }));
+    let rig = rig("item-icons", setup).await;
+    let png = base64::engine::general_purpose::STANDARD.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    ).unwrap();
+    let body_of = |bytes: &[u8]| json!({"png": base64::engine::general_purpose::STANDARD.encode(bytes)}).to_string();
+    let body = body_of(&png);
+    let (status, listed) = rig.call("GET", "/api/library/items", "").await;
+    assert_eq!(status, 200);
+    let items = listed["result"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        let id = item["id"].as_str().unwrap();
+        let endpoint = format!("/api/library/items/{id}/icon");
+        assert_eq!(route(&rig.app, "POST", &endpoint, None, body.as_bytes()).await.status, 401);
+        let (status, result) = rig.call("POST", &endpoint, &body).await;
+        assert_eq!((status, result["result"].clone()), (200, json!({"saved": true, "id": id})), "{result}");
+        let path = if item["kind"] == "zim" {
+            rig.zims().join("maps.zim.icon.png")
+        } else {
+            rig.data().join("app/docs/libraries/guide/icon.png")
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        assert!(!std::fs::read_dir(path.parent().unwrap()).unwrap().flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".icon-")), "temporary writes must be cleaned up");
+
+        let mut too_wide = png.clone();
+        too_wide[16..20].copy_from_slice(&257_u32.to_be_bytes());
+        let mut zero_height = png.clone();
+        zero_height[20..24].copy_from_slice(&0_u32.to_be_bytes());
+        for (invalid, expected) in [
+            ("{}".to_string(), 400),
+            (json!({"png": "not base64!"}).to_string(), 400),
+            (body_of(b"not a PNG"), 400),
+            (json!({"png": base64::engine::general_purpose::STANDARD.encode(&png), "path": "../outside"}).to_string(), 400),
+            (body_of(&too_wide), 400),
+            (body_of(&zero_height), 400),
+            (body_of(&vec![0; 512 * 1024 + 1]), 413),
+            (" ".repeat((1 << 20) + 1), 413),
+        ] {
+            assert_eq!(rig.call("POST", &endpoint, &invalid).await.0, expected);
+            assert_eq!(std::fs::read(&path).unwrap(), png, "rejected input must preserve the saved icon");
+        }
+    }
+    for (path, expected) in [
+        ("/api/library/items/icon", 400),
+        ("/api/library/items//icon", 400),
+        ("/api/library/items/../outside/icon", 400),
+        ("/api/library/items/..%2Foutside/icon", 404),
+        ("/api/library/items/library-0000000000000000/icon", 404),
+    ] {
+        assert_eq!(rig.call("POST", path, &body).await.0, expected, "{path}");
+    }
+    for item in items {
+        let id = item["id"].as_str().unwrap();
+        assert_eq!(rig.call("DELETE", &format!("/api/library/items/{id}"), "").await.0, 200);
+        assert_eq!(rig.call("POST", &format!("/api/library/items/{id}/icon"), &body).await.0, 404);
+    }
+    assert!(!rig.zims().join("maps.zim").exists());
+    assert!(!rig.zims().join("maps.zim.icon.png").exists());
+    assert!(!rig.data().join("app/docs/libraries/guide").exists());
+    stop(&rig).await;
+}
 
 #[tokio::test]
 async fn items_list_what_is_installed_and_remove_takes_files_sidecars_and_index() {

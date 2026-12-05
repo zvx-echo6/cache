@@ -1,0 +1,249 @@
+{
+  "purpose": "PR61 browser feature repair validation; not release or hardware acceptance",
+  "baseline": {
+    "commit": "656b2e789c1d313f6f368ceafec6628642ceb112",
+    "tree": "cc88bbde6fd902c1112c42736b2c8bfcadbf881a"
+  },
+  "repair_inputs": {
+    "parent": "656b2e789c1d313f6f368ceafec6628642ceb112",
+    "code_and_test_sha256": {
+      "app/lib/browse/browse_screen.dart": "2e4aee0eb74ecc31ac3cf0bd381378afb00e15693522fbba54f820beea6962ba",
+      "app/lib/browse/web/library_icons.dart": "e790b43824c8bfb38662e7dbb3bd6f48ece8f2310c2d79d6d974e87eb0cb98b6",
+      "app/lib/firstaid/cpr_audio_feedback.dart": "399737f85f18f4876b91714027bb4b9351baffc10abf2a008d29bfbcc5934f4c",
+      "app/lib/firstaid/cpr_metronome.dart": "208602277457ad4520d4276d5b1d9061221c799e1620b0651786fe6c9d3edfd8",
+      "app/lib/firstaid/first_aid_screen.dart": "4ce79c289d187488c25a8ebdfba4e9f248e7ca9f9e4f13f8c8b964ba0c2566e4",
+      "app/test/browse/web_library_icons_test.dart": "fff7524cc788744fad837ec3d31b684da81708c1d3f52cac862b484dff67a52a",
+      "app/test/browse/web_library_test.dart": "c30538f51fa25890a6399a2396722684a648ed817d8a4af43889e580e8129ead",
+      "app/test/cpr_audio_feedback_test.dart": "e1a4166834eb36805583acc56392b1973c687c1c800b66e829718ea119e7e86b",
+      "app/test/cpr_metronome_test.dart": "90775eaac95cc27c8616e8acb4c87ca2ac90f9de4c38b9e78c9f3efa1db086d3"
+    }
+  },
+  "tools": {
+    "flutter": "3.44.8",
+    "dart": "3.12.2",
+    "framework_revision": "058e0af2c2b57e369d905a03ac9748b0ebf543c6",
+    "flutter_archive": {
+      "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.44.8-stable.tar.xz",
+      "sha256": "672089e001571a9fbb209a495c583580c0c6c73ef98999264ba07fa93ace332d",
+      "bytes": 1545329948,
+      "version": "3.44.8"
+    },
+    "chrome": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-headless-shell-linux64.zip",
+      "sha256": "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
+      "version": "158.0.8127.107"
+    }
+  },
+  "gates": [
+    {
+      "name": "baseline-chrome-icons-official",
+      "source": "baseline",
+      "result": "failed_as_expected",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "--reporter",
+        "expanded",
+        "test/browse/web_library_icons_test.dart"
+      ],
+      "exit_code": 1,
+      "log_sha256": "96c52e54985af55aafe99957ddf3bd3813387dcbe50af990f04876fd591ec690",
+      "log_bytes": 177996,
+      "passed": 4,
+      "failed": 7
+    },
+    {
+      "name": "baseline-chrome-cpr-delay",
+      "source": "baseline",
+      "result": "failed_as_expected",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "--reporter",
+        "expanded",
+        "test/pr61_cpr_delay_regression_test.dart",
+        "--plain-name",
+        "browser delay"
+      ],
+      "exit_code": 1,
+      "log_sha256": "f8c61ea4f1a45d1797707d5682bff35abe3354230622c87537f49c09d1636991",
+      "log_bytes": 47360,
+      "passed": 0,
+      "failed": 3
+    },
+    {
+      "name": "baseline-vm-stale-menu",
+      "source": "baseline",
+      "result": "failed_as_expected",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/web_library_test.dart",
+        "--plain-name",
+        "deleting a ZIM that was uploaded"
+      ],
+      "exit_code": 1,
+      "log_sha256": "89d056ef903ddca181d50c21b3159256066b4b365847c5619231ebeb9df3818f",
+      "log_bytes": 2854,
+      "passed": 0,
+      "failed": 1
+    },
+    {
+      "name": "repair-pub-get",
+      "source": "repair",
+      "result": "passed",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "pub",
+        "get",
+        "--enforce-lockfile"
+      ],
+      "exit_code": 0,
+      "log_sha256": "d089474f2f0234dd763487c2f30e0b8ea0df2caea69fefab806c16b9ab28019e",
+      "log_bytes": 2782
+    },
+    {
+      "name": "repair-analyze",
+      "source": "repair",
+      "result": "passed",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "analyze",
+        "--no-pub"
+      ],
+      "exit_code": 0,
+      "log_sha256": "463b94dd67f4a2965231447962a38118d0c2fc7af33ecc03bd738c9c1a114d95",
+      "log_bytes": 97
+    },
+    {
+      "name": "repair-chrome-focused",
+      "source": "repair",
+      "result": "passed",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "--reporter",
+        "expanded",
+        "test/link_scan_camera_test.dart",
+        "test/link_scan_decode_test.dart",
+        "test/cpr_audio_feedback_test.dart",
+        "test/cpr_metronome_test.dart",
+        "test/browse/web_library_icons_test.dart"
+      ],
+      "exit_code": 0,
+      "log_sha256": "f3489e0bb14969d3f89661e9541acb37ed18ded72b62a46bd0ad18d6b145e0d0",
+      "log_bytes": 8889,
+      "passed": 74,
+      "failed": 0
+    },
+    {
+      "name": "repair-vm-focused",
+      "source": "repair",
+      "result": "passed",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/link_scan_camera_test.dart",
+        "test/link_scan_decode_test.dart",
+        "test/link_scan_test.dart",
+        "test/link_qr_decode_test.dart",
+        "test/cpr_audio_feedback_test.dart",
+        "test/cpr_feedback_test.dart",
+        "test/cpr_metronome_test.dart",
+        "test/cpr_diagnostics_test.dart",
+        "test/first_aid_screen_test.dart",
+        "test/browse/web_library_icons_test.dart",
+        "test/browse/zim_icon_test.dart",
+        "test/browse/web_library_test.dart",
+        "test/browse/web_device_test.dart",
+        "test/browse/browse_state_test.dart"
+      ],
+      "exit_code": 0,
+      "log_sha256": "00f55b147096bde66de45a53218cf6f24f96c127c2ad5eddabfd624ab96a9e74",
+      "log_bytes": 60891,
+      "passed": 219,
+      "failed": 0
+    },
+    {
+      "name": "repair-web-release",
+      "source": "repair",
+      "result": "passed",
+      "cwd": "app",
+      "command": [
+        "flutter",
+        "--no-version-check",
+        "build",
+        "web",
+        "--no-pub",
+        "--release",
+        "--no-tree-shake-icons",
+        "--no-web-resources-cdn"
+      ],
+      "exit_code": 0,
+      "log_sha256": "88491c0c979584e0005a499970184b35bdfb440fdd4d79f19d020253fb1133dd",
+      "log_bytes": 1328
+    }
+  ],
+  "baseline_cpr_test": {
+    "baseline_source": "656b2e789c1d313f6f368ceafec6628642ceb112",
+    "baseline_production_unchanged": true,
+    "repair_test_sha256": "e1a4166834eb36805583acc56392b1973c687c1c800b66e829718ea119e7e86b",
+    "baseline_test_sha256": "282cf54768413cc9687b93de0ab26cbc2704ef8775edf997a115a0b28400f301",
+    "test_only_adaptation": "Omit newly introduced named arguments unavailable on old production types; select only browser-delay regressions.",
+    "removed_lines": [
+      "      elapsed: () => elapsed,",
+      "      elapsed: () => elapsed,",
+      "      rescheduleFromDelivery: true,",
+      "      rescheduleFromDelivery: true,",
+      "        rescheduleFromDelivery: true,",
+      "      rescheduleFromDelivery: true,",
+      "      rescheduleFromDelivery: true,",
+      "      rescheduleFromDelivery: true,"
+    ]
+  },
+  "interpretation": [
+    "The original icon suite reproduced four passes and seven failures in Chrome.",
+    "Three new CPR delay regressions fail against unchanged original production files. The 10-second control records three recovery sounds within 100 ms (four total including Start); the near-boundary controls also reject replayed slots.",
+    "The baseline menu assertion incorrectly expects Change icon to be absent. The repair positively checks both icon menu actions and retains deletion confirmations.",
+    "The repair passes the listed focused VM and actual Chrome test runners; output devices and camera permissions are controlled in tests, not physical acceptance.",
+    "All 9 listed changed code/test SHA256 inputs were checked unchanged after execution; remaining production files and dependency manifests remain the baseline contents.",
+    "Web release compilation passed. Its optional Wasm dry run reports JS interop incompatibilities in unchanged flutter_tts 4.2.5; no Wasm compatibility is claimed."
+  ],
+  "remaining": [
+    "Published commits created through the GitHub connector are unsigned; this record is not a signed deployment candidate.",
+    "Required full CI on the published repair remains separate from these local results.",
+    "Original full CI 47473161743 failed Flutter analysis and the portable Bluetooth live-peer assertion; Add PDF and embedding parity passed. No cause or waiver is inferred for Bluetooth.",
+    "Rust/server/native source is unchanged by this repair. Earlier 29 affected Rust tests and strict server Clippy were reported by Codex on the baseline and were not rerun here.",
+    "Physical camera pairing, speaker audibility and full host acceptance remain unverified.",
+    "Installed 652, the native PDF capture, recording investigation, PR #56/c6 mobile source/artifacts, deployment/release/phone holds and builder ownership remain unchanged."
+  ]
+}

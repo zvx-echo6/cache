@@ -186,6 +186,19 @@ jobs:
       - name: Analyze
         working-directory: app
         run: flutter analyze
+      # Exercise the browser implementations as well as the VM regressions.
+      # Run before the full app suite so an unrelated app-test failure does not
+      # hide the focused Linux feature result; all steps still gate this job.
+      - name: Browser QR, CPR audio and host icons
+        working-directory: app
+        run: |
+          flutter test --no-pub --platform chrome \
+            test/link_scan_camera_test.dart \
+            test/link_scan_decode_test.dart \
+            test/cpr_audio_feedback_test.dart \
+            test/cpr_metronome_test.dart \
+            test/browse/web_library_icons_test.dart \
+            test/browse/web_ordinary_library_icon_test.dart
       - name: App tests
         working-directory: app
         run: flutter test --no-pub

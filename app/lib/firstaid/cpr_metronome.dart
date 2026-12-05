@@ -58,6 +58,7 @@ class CprMetronome extends ChangeNotifier {
     this.log,
     this.sound = true,
     this.vibration = true,
+    this.rescheduleFromDelivery = false,
     this.diagnostics,
   })  : _now = now ?? DateTime.now,
         _timer = timer ?? Timer.new;
@@ -76,6 +77,12 @@ class CprMetronome extends ChangeNotifier {
   CprMode mode;
   bool sound;
   bool vibration;
+
+  /// Browser timers may be suspended or throttled. In that environment each
+  /// delivered compression starts the next full beat interval; missed timers
+  /// are never replayed to catch up. A delay can slow the browser rhythm, but
+  /// cannot turn it into a burst. Native feedback retains the fixed grid.
+  final bool rescheduleFromDelivery;
 
   CprPhase _phase = CprPhase.ready;
   CprPhase get phase => _phase;
@@ -97,7 +104,8 @@ class CprMetronome extends ChangeNotifier {
   /// The time since Start: compressions and pauses together.
   Duration get elapsed => _startedAt == null ? Duration.zero : _now().difference(_startedAt!);
 
-  // Every beat is scheduled from the moment this round of pushing began, so the rhythm does not drift: a late timer is not added up.
+  // Native beats use the round's fixed grid. The browser opt-in schedules a
+  // fresh relative interval after delivery and does not use this time anchor.
   DateTime? _round;
   int _beat = 0;
   Timer? _beatTimer;
@@ -233,6 +241,12 @@ class CprMetronome extends ChangeNotifier {
   }
 
   void _scheduleBeat() {
+    if (rescheduleFromDelivery) {
+      // A relative timer also avoids an intervening wall-clock adjustment
+      // shortening the interval. Work or delay can only make it longer.
+      _beatTimer = _timer(Duration(microseconds: kCprBeatMicros.round()), _onBeat);
+      return;
+    }
     final due = _round!.add(Duration(microseconds: (_beat * kCprBeatMicros).round()));
     var wait = due.difference(_now());
     if (wait < Duration.zero) wait = Duration.zero;

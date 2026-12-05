@@ -54,10 +54,11 @@ void main() {
   });
 
   group('where Scan is offered', () {
-    test('Android and iPhone only', () {
+    test('Android, iPhone and browser; other native desktops keep type/paste', () {
       expect(linkScannerFor(android: true, ios: false), isNotNull);
       expect(linkScannerFor(android: false, ios: true), isNotNull);
-      expect(linkScannerFor(android: false, ios: false), isNull, reason: 'Linux, Windows, macOS and the web');
+      expect(linkScannerFor(android: false, ios: false, web: true), isNotNull, reason: 'Cache on Linux runs in the browser');
+      expect(linkScannerFor(android: false, ios: false), isNull, reason: 'native desktop builds');
     });
   });
 
@@ -190,7 +191,31 @@ void main() {
       await r.dispose(tester);
     });
 
-    testWidgets('on this machine (Linux), with no scanner given, there is no Scan button and typing works', (tester) async {
+    for (final problem in [ScanProblem.browserDenied, ScanProblem.insecureContext, ScanProblem.paused]) {
+      testWidgets('browser ${problem.name}: clear fallback, no fake settings link, and retry', (tester) async {
+        final r = await open(tester, scanner: FakeScanner(problem: problem));
+        await tester.tap(find.byKey(const ValueKey('scan-code')));
+        await tester.pumpAndSettle();
+        final message = tester.widget<Text>(find.byKey(const ValueKey('scan-refused'))).data!;
+        expect(message, contains(switch (problem) {
+          ScanProblem.browserDenied => 'site settings',
+          ScanProblem.insecureContext => 'HTTPS',
+          _ => 'Scanning paused',
+        }));
+        expect(find.byKey(const ValueKey('scan-settings')), findsNothing);
+        expect(find.byKey(const ValueKey('scan-type')), findsOneWidget);
+        cam.problem = null;
+        await tester.tap(find.byKey(const ValueKey('scan-retry')));
+        await tester.pumpAndSettle();
+        expect(cam.opened, 2);
+        cam.read(short);
+        await afterScan(tester);
+        expect(r.sync.argsOf['link']!.single['code'], short);
+        await r.dispose(tester);
+      });
+    }
+
+    testWidgets('on a native desktop test host, with no scanner given, typing works', (tester) async {
       final r = await open(tester, injected: false);
       expect(find.byKey(const ValueKey('scan-code')), findsNothing);
       expect(find.text('Scan a code'), findsNothing);

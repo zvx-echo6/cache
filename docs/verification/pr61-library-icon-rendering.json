@@ -1,0 +1,462 @@
+{
+  "purpose": "PR61 ordinary-library Catalog/detail rendering repair; not a signed deployment candidate or complete-package acceptance",
+  "baseline": {
+    "commit": "958103237f2dd15b65b91d11fc0298035e8879c1",
+    "tree": "750a052b09ebb73ea61f0c77e5d7eac783773718",
+    "prior_full_ci": "https://github.com/zvx-echo6/cache/actions/runs/47487653448"
+  },
+  "final_repair_inputs": {
+    "parent": "958103237f2dd15b65b91d11fc0298035e8879c1",
+    "code_test_workflow_sha256": {
+      "app/lib/browse/browse_screen.dart": "f2632ee621251fce1d74e8a43cc9359153533a2d54620c4c7385d76f691aa53d",
+      "app/lib/browse/letter_icon.dart": "52b3590e42182fa41062a10bfb99778e8f86501ef9910bc265fa05adf629b191",
+      "app/lib/library/catalog_page.dart": "781a717eb322cc577af611266aa4c5ce3d39736addf3355ee5df6cd3f598c97d",
+      "app/test/browse/web_ordinary_library_icon_test.dart": "29930ba2ba28d4911772f9005d8de155fe04ca4fe5c88fc9c998cae90d9f759e",
+      ".github/workflows/tests.yml": "4a247c2f4533d94263d46f588f257771ff51974253e1ef60629d9df0e85d0970"
+    },
+    "dependency_manifests_unchanged": true
+  },
+  "baseline_regression_inputs": [
+    {
+      "baseline_commit": "958103237f2dd15b65b91d11fc0298035e8879c1",
+      "baseline_tree": "750a052b09ebb73ea61f0c77e5d7eac783773718",
+      "production_unchanged": true,
+      "test_path": "app/test/browse/web_ordinary_library_icon_test.dart",
+      "test_sha256": "08a5229c6214cd2ffc7906d602bd4575ed3a89c48dd3ba6c77b650da11bf89ce"
+    },
+    {
+      "baseline_commit": "958103237f2dd15b65b91d11fc0298035e8879c1",
+      "baseline_tree": "750a052b09ebb73ea61f0c77e5d7eac783773718",
+      "production_unchanged": true,
+      "test_path": "app/test/browse/web_ordinary_library_icon_test.dart",
+      "test_sha256": "43fc91c0b598401305c378d0a11cbf42c535a7580d021fe825f3a1d63dc2ad20",
+      "test_fixture_correction": "Keep in-memory fixture work in the widget test zone and await the actual library notification; behavioral expectations unchanged."
+    },
+    {
+      "baseline_commit": "958103237f2dd15b65b91d11fc0298035e8879c1",
+      "baseline_tree": "750a052b09ebb73ea61f0c77e5d7eac783773718",
+      "production_unchanged": true,
+      "test_path": "app/test/browse/web_ordinary_library_icon_test.dart",
+      "test_sha256": "d56705fbb90152a3a666f20608dac6478ef042eb0272aa4e145cfa472a87c60b",
+      "difference_from_v2": "Only checks detail before Catalog in the same-size replacement case; both behavioral expectations retained."
+    }
+  ],
+  "tools": {
+    "flutter": "3.44.8",
+    "dart": "3.12.2",
+    "framework_revision": "058e0af2c2b57e369d905a03ac9748b0ebf543c6",
+    "flutter_archive": {
+      "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.44.8-stable.tar.xz",
+      "sha256": "672089e001571a9fbb209a495c583580c0c6c73ef98999264ba07fa93ace332d",
+      "bytes": 1545329948,
+      "version": "3.44.8"
+    },
+    "chrome": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-headless-shell-linux64.zip",
+      "sha256": "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
+      "version": "158.0.8127.107"
+    }
+  },
+  "gates": [
+    {
+      "label": "original-rendering-vm",
+      "source": "baseline with first regression fixture",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/web_ordinary_library_icon_test.dart"
+      ],
+      "exit_code": 130,
+      "result": "interrupted_incomplete",
+      "observed_failures": 1,
+      "log_sha256": "e70c66046a25b5e02084659df20c8ce7181a5eac4ca98c57b53ac0ca7ccd3d49",
+      "log_bytes": 2073,
+      "interpretation": "The first test observed no Image in the active Catalog row. The run was interrupted while the second test waited; no complete-suite result or product deadlock diagnosis is claimed. Test fixture zone handling is under correction.",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/original-rendering-vm.log"
+    },
+    {
+      "label": "original-rendering-vm-v2",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/web_ordinary_library_icon_test.dart"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 10.812,
+      "log_sha256": "3a1a30fb434086903cbe6e78b08a36c5f744ca9a6e13e60f21eb880ca561a15f",
+      "log_bytes": 12195,
+      "source": "baseline with corrected one-zone fixture",
+      "result": "failed_as_expected",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/original-rendering-vm-v2.log",
+      "passed": 0,
+      "failed": 6
+    },
+    {
+      "label": "original-detail-vm",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/web_ordinary_library_icon_test.dart",
+        "--plain-name",
+        "open Catalog and detail update after same-size icon replacement without a library rescan"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 9.704,
+      "log_sha256": "be65b76ca34ffa1c3ca7e55d0f263cc9d0b08828cb875b8bbe150657e435ef30",
+      "log_bytes": 2311,
+      "source": "baseline with detail-first assertion order",
+      "result": "failed_as_expected",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/original-detail-vm.log",
+      "passed": 0,
+      "failed": 1
+    },
+    {
+      "label": "repair-vm-focused",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/web_ordinary_library_icon_test.dart",
+        "test/browse/web_library_icons_test.dart",
+        "test/browse/zim_icon_test.dart",
+        "test/browse/web_library_test.dart",
+        "test/browse/web_stable_rows_test.dart",
+        "test/browse/web_device_test.dart",
+        "test/library/catalog_library_docs_test.dart",
+        "test/library/catalog_count_test.dart",
+        "test/library/catalog_pause_gate_test.dart",
+        "test/browse/screens_test.dart"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 20.829,
+      "log_sha256": "9b380e836f655f6e2fe8bbf5245e1b115fac919a45abe1fb05bd0480ba3d0a5e",
+      "log_bytes": 27933,
+      "source": "intermediate repair before deferred-read adjustment",
+      "result": "failed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/repair-vm-focused.log",
+      "passed": 109,
+      "failed": 2
+    },
+    {
+      "label": "baseline-dependencies",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-pr61-icon-baseline/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "pub",
+        "get",
+        "--enforce-lockfile"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 10.997,
+      "log_sha256": "d089474f2f0234dd763487c2f30e0b8ea0df2caea69fefab806c16b9ab28019e",
+      "log_bytes": 2782,
+      "source": "unchanged baseline",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/baseline-dependencies.log"
+    },
+    {
+      "label": "baseline-download-dialogs",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-pr61-icon-baseline/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/screens_test.dart",
+        "--name",
+        "a collection.s download button|the Library lists ZIMs"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 32.879,
+      "log_sha256": "f1edfee84b7970d7ea5ecd46b4d271f8f1c9e08910cc3575d94fb2b83e235d6a",
+      "log_bytes": 5034,
+      "source": "unchanged baseline on default temporary filesystem",
+      "result": "failed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/baseline-download-dialogs.log",
+      "passed": 0,
+      "failed": 2
+    },
+    {
+      "label": "baseline-download-space-probe",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-pr61-icon-baseline/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/pr61_download_space_probe_test.dart",
+        "--name",
+        "a collection.s download button|the Library lists ZIMs"
+      ],
+      "exit_code": 1,
+      "elapsed_seconds": 12.112,
+      "log_sha256": "8514be609a35d1236f4413990bc60ef4e0f3ce505dff67bf554c372cc3993d3f",
+      "log_bytes": 5326,
+      "source": "unchanged baseline with print-only diagnostic test copy",
+      "result": "failed_original_assertions",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/baseline-download-space-probe.log",
+      "passed": 0,
+      "failed": 2
+    },
+    {
+      "label": "baseline-download-dialogs-workspace-temp",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-pr61-icon-baseline/app",
+      "command": [
+        "env",
+        "TMPDIR=/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/native-fixture-tmp",
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/screens_test.dart",
+        "--name",
+        "a collection.s download button|the Library lists ZIMs"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 9.861,
+      "log_sha256": "24e5cf02d440c6b6ee9548f6d57a577c27c68a2099254f9f35ec4d4c596ad190",
+      "log_bytes": 358,
+      "source": "unchanged baseline with a larger disposable temporary filesystem",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/baseline-download-dialogs-workspace-temp.log",
+      "passed": 2,
+      "failed": 0
+    },
+    {
+      "label": "repair-dependencies",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "pub",
+        "get",
+        "--enforce-lockfile"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 10.514,
+      "log_sha256": "d089474f2f0234dd763487c2f30e0b8ea0df2caea69fefab806c16b9ab28019e",
+      "log_bytes": 2782,
+      "source": "final_repair_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/repair-dependencies.log"
+    },
+    {
+      "label": "repair-vm-final",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "env",
+        "TMPDIR=/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/native-fixture-tmp",
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--reporter",
+        "expanded",
+        "test/browse/web_ordinary_library_icon_test.dart",
+        "test/browse/web_library_icons_test.dart",
+        "test/browse/zim_icon_test.dart",
+        "test/browse/web_library_test.dart",
+        "test/browse/web_stable_rows_test.dart",
+        "test/browse/web_device_test.dart",
+        "test/library/catalog_library_docs_test.dart",
+        "test/library/catalog_count_test.dart",
+        "test/library/catalog_pause_gate_test.dart",
+        "test/browse/screens_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 19.978,
+      "log_sha256": "a5f6c31672cd83d379ddbe57e451db6304ffa31a4392243be8ff0ecabfe44c57",
+      "log_bytes": 22680,
+      "source": "final_repair_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/repair-vm-final.log",
+      "passed": 112,
+      "failed": 0
+    },
+    {
+      "label": "repair-chrome-final",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "test",
+        "--no-pub",
+        "--platform",
+        "chrome",
+        "--reporter",
+        "expanded",
+        "test/browse/web_ordinary_library_icon_test.dart",
+        "test/browse/web_library_icons_test.dart"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 40.913,
+      "log_sha256": "04b4e61e52cc4e1836d79d5be9eff666319008b8585b6bb2c7441f21d3d6d297",
+      "log_bytes": 3684,
+      "source": "final_repair_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/repair-chrome-final.log",
+      "passed": 29,
+      "failed": 0
+    },
+    {
+      "label": "repair-analysis",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "analyze",
+        "--no-pub"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 6.843,
+      "log_sha256": "299a08d5e6e9669288403af5901868cc592ca593c570243e960849657503daa2",
+      "log_bytes": 96,
+      "source": "final_repair_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/repair-analysis.log"
+    },
+    {
+      "label": "repair-web-release",
+      "cwd": "/workspace/scratch/9fce68ac345d/cache-linux-parity-complete/app",
+      "command": [
+        "/workspace/scratch/9fce68ac345d/pr61-toolchain/flutter/bin/flutter",
+        "--no-version-check",
+        "build",
+        "web",
+        "--no-pub",
+        "--release",
+        "--no-tree-shake-icons",
+        "--no-web-resources-cdn"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 81.407,
+      "log_sha256": "851043b6d9cac8bb8fdae085f99655839d79cc8080b55f20ebae4577c1c861a0",
+      "log_bytes": 1328,
+      "source": "final_repair_inputs",
+      "result": "passed",
+      "retained_log": "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/repair-web-release.log"
+    }
+  ],
+  "download_dialog_environment_control": {
+    "source_and_capacity_record": {
+      "filesystem_capacity": {
+        "/tmp": {
+          "total_bytes": 5225697280,
+          "available_bytes": 4997947392
+        },
+        "/workspace/scratch/9fce68ac345d/pr61-icon-rendering-evidence/native-fixture-tmp": {
+          "total_bytes": 20957446144,
+          "available_bytes": 11948494848
+        }
+      },
+      "minimum_reserve_bytes": 5368709120,
+      "source_equality": {
+        "app/test/browse/screens_test.dart": {
+          "sha256": "9c2c114a0b4f5695cbdf1cd5a9c9bc0c067f30672007333e97cffefe4edbd3db",
+          "equals_baseline": true
+        },
+        "app/test/flutter_test_config.dart": {
+          "sha256": "357b05d37d5c6fd18c81d7db9200584cb7b5039094d5ccd2858bce0d951679da",
+          "equals_baseline": true
+        },
+        "app/lib/browse/library_actions.dart": {
+          "sha256": "2f3fda5abfa109714c5b442215de503eb09e59e4a2e8ce140595893a94034f5b",
+          "equals_baseline": true
+        },
+        "app/lib/screens/download_confirm.dart": {
+          "sha256": "95dc0bdde835be168036d8bfe33550141e405287c77782b91a07e96ec269d1d5",
+          "equals_baseline": true
+        },
+        "app/lib/settings/space.dart": {
+          "sha256": "ed6363fea961123923974b2cde0237c9d2e5423a93162bde63691fe5187d02f9",
+          "equals_baseline": true
+        },
+        "app/lib/browse/free_space_io.dart": {
+          "sha256": "f266ce0ca68d4173c53f85902758ff4eac1dc71ea45ebd5c60cf0cc7090e22ae",
+          "equals_baseline": true
+        },
+        "app/lib/settings/total_space_io.dart": {
+          "sha256": "905858583fc2df5563854d3e0e27e5020727f5cd373a2be4d7bf1837614cd36d",
+          "equals_baseline": true
+        }
+      },
+      "planned_control": "Run unchanged tests with their disposable native temporary directory on the workspace filesystem; preserve the production reserve and original failing logs."
+    },
+    "probe_inputs": {
+      "baseline": "958103237f2dd15b65b91d11fc0298035e8879c1",
+      "production_unchanged": true,
+      "original_test_sha256": "9c2c114a0b4f5695cbdf1cd5a9c9bc0c067f30672007333e97cffefe4edbd3db",
+      "probe_test_sha256": "f32fe6f77dd077fd0607e27b4fe770cfb9c46b91750e62459956fc74049d4e2e",
+      "adaptation": "Copied original tests, added only storage import and print of actual temporary path, actual native Space values and alternate title count immediately before the two original assertions. All original assertions retained."
+    },
+    "observed_probe": [
+      {
+        "temporary_directory": "/tmp",
+        "free_bytes": 4776206336,
+        "reserve_bytes": 5368709120,
+        "usable_bytes": 0,
+        "not_enough_space_widgets": 1
+      },
+      {
+        "temporary_directory": "/tmp",
+        "free_bytes": 4776202240,
+        "reserve_bytes": 5368709120,
+        "usable_bytes": 0,
+        "not_enough_space_widgets": 1
+      }
+    ],
+    "interpretation": "Both unchanged958 tests failed their expected title on the default temporary filesystem. The retained print-only probe observed zero usable space and the Not enough space title. The unchanged tests passed when only their disposable temporary location moved to the workspace filesystem. Final repair VM checks used that same location. Production storage policy and all test expectations were preserved."
+  },
+  "web_output": {
+    "app/build/web/main.dart.js": {
+      "sha256": "54cfdc2019b82a19d4b94a3cdc0fece9a57d8542a84b6295f0dddf186b294f17",
+      "bytes": 9153310
+    },
+    "app/build/web/index.html": {
+      "sha256": "a6a6c1b2e483ed1c717b5bc40ae81c66aa77bb50bbc18b794b3575cf5b4c2c25",
+      "bytes": 1814
+    }
+  },
+  "interpretation": [
+    "Original958 production failed six actual-view regressions. A separate detail-first run independently observed the missing detail Image.",
+    "The first fixture attempt was interrupted after one observed Catalog failure while a later fixture wait was unresolved. Keeping fake host operations in one widget-test async zone allowed the complete RED run. The interrupted wait is not diagnosed as a product defect.",
+    "The final seven new tests cover lazy artwork reads, active Catalog-to-detail navigation, same-metadata replacement without a library rescan, independent reader refresh/reopening, Tactical filtering and missing/invalid fallback. Both VM and actual Chrome runners passed these tests.",
+    "Catalog uses folder identity for the host icon. Its existing device notification route refreshes the row; detail also listens directly to the icon store.",
+    "LetterIcon was extracted without implementation changes and re-exported from its prior import. Existing native row/title branches, picker/store/normalizer and Rust/server source remain unchanged.",
+    "Optional web-build Wasm diagnostics are in unchanged flutter_tts4.2.5. JavaScript release compilation passed; no Wasm acceptance is claimed.",
+    "All final listed source/test/workflow hashes were rechecked after execution. Publication must preserve these inputs and verify the complete Git tree."
+  ],
+  "remaining": [
+    "Required CI and independent browser acceptance on the published repair remain separate from these local results; prior958 green CI does not pre-validate this repair.",
+    "Repeat actual saved-image display and replacement in active Catalog and detail in the permitted isolated setup, with exact web/backend identities and source-equality evidence.",
+    "Audible CPR confirmation and authenticated linking through a recovery-owner-cleared disposable peer remain open. QR/camera checks are excluded from Linux scope by the owner.",
+    "Broader parity, final signed source, both complete packages and installed acceptance remain pending.",
+    "Installed652, separate Bluetooth/PDF/recording findings, PR56 mobile work and packaging/deployment, final recovery, merge/release and phone holds remain unchanged."
+  ]
+}
