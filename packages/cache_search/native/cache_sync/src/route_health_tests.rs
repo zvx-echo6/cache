@@ -210,8 +210,9 @@ fn actual_check_deadline_keeps_unknown_instead_of_fabricating_unreachable() {
     e.rt.block_on(async {
         e.inner.network.store(true,Ordering::Relaxed);
         let start=tokio::time::Instant::now();e.inner.recheck_routes(true);
+        let admitted=e.inner.route_task.lock().unwrap().as_ref().unwrap().abort_handle();
         tokio::time::timeout(Duration::from_secs(30),async {
-            loop {if e.inner.route_task.lock().unwrap().as_ref().is_some_and(|t|t.is_finished()){break;}tokio::time::sleep(Duration::from_millis(10)).await;}
+            loop {if admitted.is_finished(){break;}tokio::time::sleep(Duration::from_millis(10)).await;}
         }).await.unwrap();
         assert!(start.elapsed()>=Duration::from_secs(12));assert!(start.elapsed()<Duration::from_secs(30));
         let run=e.inner.run.lock().unwrap();assert_eq!(run.peers["peer"].connection_state,ConnectionState::Checking);assert_eq!(run.peers["peer"].last_seen,None);
@@ -749,4 +750,38 @@ fn retry_measurements_are_owned_by_network_peer_connector_and_lifetime() {
         });e.close();
         assert_eq!(c.measure_active.load(Ordering::Relaxed),0,"{cause}: engine close drops the last owned measurement");
     }
+}
+
+
+#[test]
+fn deadline_observer_identity_witness() {
+    let c=Arc::new(Control::default());c.probe_result.store(3,Ordering::Relaxed);
+    let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        for _ in 0..16 {tokio::task::yield_now().await;}
+        let _round=e.inner.round.lock().await;
+        e.inner.network.store(true,Ordering::Relaxed);
+        let start=tokio::time::Instant::now();e.inner.recheck_routes(true);
+        let admitted=e.inner.route_task.lock().unwrap().as_ref().unwrap().abort_handle();
+        let mut first_finished=None;
+        for _ in 0..28 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..32 {tokio::task::yield_now().await;}
+            if admitted.is_finished() && first_finished.is_none() {first_finished=Some(start.elapsed());}
+        }
+        let completed=first_finished.expect("the original production check finishes by its unchanged28s deadline");
+        assert!(completed>=Duration::from_secs(12) && completed<Duration::from_secs(30));
+        // Leave production liveness enabled and let its next2s tick admit a
+        // periodic check before the delayed fixture observer reads the slot.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..32 {tokio::task::yield_now().await;}
+        let slot=e.inner.route_task.lock().unwrap().as_ref().unwrap().abort_handle();
+        assert_ne!(slot.id(),admitted.id(),"actual production liveness replaced the completed handle");
+        assert!(!slot.is_finished());assert!(admitted.is_finished());
+        assert!(c.probe_calls.load(Ordering::Relaxed)>=2);
+        let run=e.inner.run.lock().unwrap();assert_eq!(run.peers["peer"].connection_state,ConnectionState::Checking);assert_eq!(run.peers["peer"].last_seen,None);drop(run);
+        eprintln!("DEADLINE_IDENTITY original={} completed_at_ms={} original_finished={} replacement={} replacement_finished={} observed_at_ms={} calls={}",admitted.id(),completed.as_millis(),admitted.is_finished(),slot.id(),slot.is_finished(),start.elapsed().as_millis(),c.probe_calls.load(Ordering::Relaxed));
+        let observed_finished=admitted.is_finished();
+        assert!(observed_finished,"the deadline observer must report completion of its admitted attempt, not the later periodic slot");
+    });e.close();
 }

@@ -272,3 +272,136 @@ async fn authenticated_contact_owner_is_stable_until_the_exact_link_retires(){
     let mut retired=State::default();let before=retired.contact_owner(reply.link);retired.forget_closed_link(reply.link);let after=retired.contact_owner(reply.link);
     assert!(!Arc::ptr_eq(&before,&after),"even a reused native LinkId cannot alias a physically retired incarnation");
 }
+
+
+/// A delayed native response on L1 must not own progress after L1 was removed
+/// from the cache. This is the synchronous half of relink/health retirement;
+/// the native close/response event may be delivered later independently.
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn a_pending_old_measurement_cannot_hide_an_authenticated_replacement() {
+    let pair=pair().await;
+    let old=pair.client.state.lock().unwrap().link_to[pair.peer.as_bytes()];
+    let old_owner=pair.client.cached_contact_owner(&pair.peer).unwrap();
+    assert!(pair.client.speeds().take_fresh(&pair.peer));
+    let hook=SetupTest::new(false);hook.defer_hello_reply.store(true,Ordering::SeqCst);
+    pair.server.state.lock().unwrap().setup_test=Some(hook.clone());
+    let mut measurement=Box::pin(pair.client.measure(&pair.peer,Duration::from_secs(5)));
+    tokio::select! {
+        _=hook.entered.notified()=>{},
+        result=&mut measurement=>panic!("old native HELLO finished before its response was released: {result:?}"),
+        _=tokio::time::sleep(Duration::from_secs(2))=>panic!("native L1 measurement was not admitted"),
+    }
+    assert!(hook.deferred_hello_reply.lock().unwrap().is_some(),"a real verified HELLO response is owned by the gate");
+    pair.server.state.lock().unwrap().setup_test=None;
+    let fault=tokio::time::Instant::now();pair.client.forget_link(&pair.peer,old);
+    let reply=pair.client.request_with_receipt(&pair.peer,"/contact-test",b"L2",Duration::from_secs(3)).await.unwrap();
+    assert_ne!(reply.link,old);let new_owner=pair.client.cached_contact_owner(&pair.peer).unwrap();
+    assert!(!Arc::ptr_eq(&old_owner,&new_owner),"a real signed HELLO installed a distinct L2 owner");
+    let authenticated=tokio::time::Instant::now();
+    let result=tokio::time::timeout(Duration::from_secs(1),&mut measurement).await;
+    let timely=matches!(result,Ok(Ok(true)));
+    eprintln!("native pending measurement: fault_to_auth_ms={} auth_to_observation_ms={} fault_to_observation_ms={} fresh={timely} old_response_still_held={}",authenticated.duration_since(fault).as_millis(),authenticated.elapsed().as_millis(),fault.elapsed().as_millis(),hook.deferred_hello_reply.lock().unwrap().is_some());
+    // Always release the native token before asserting the expected outcome.
+    let (handle,token,body)=hook.deferred_hello_reply.lock().unwrap().take().unwrap();
+    let _=handle.respond_bytes(token,&body);
+    if result.is_err(){let late=tokio::time::timeout(Duration::from_secs(3),measurement).await.unwrap();eprintln!("late L1 measurement result after release: {late:?}");}
+    assert!(timely,"an authenticated current L2 must be visible without waiting for a retired L1 measurement response");
+}
+
+fn defer_next_hello_reply(server:&RnsNode)->Arc<SetupTest> {
+    let hook=SetupTest::new(false);hook.defer_hello_reply.store(true,Ordering::SeqCst);
+    server.state.lock().unwrap().setup_test=Some(hook.clone());hook
+}
+fn release_deferred_hello_reply(hook:&SetupTest) {
+    let (handle,token,body)=hook.deferred_hello_reply.lock().unwrap().take().unwrap();
+    assert!(handle.respond_bytes(token,&body).is_some(),"the withheld native response is submitted");
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn a_same_owner_measurement_keeps_its_pending_reply_across_owner_polls() {
+    let pair=pair().await;let owner=pair.client.cached_contact_owner(&pair.peer).unwrap();
+    assert!(pair.client.speeds().take_fresh(&pair.peer));
+    let hook=defer_next_hello_reply(&pair.server);
+    let mut measurement=Box::pin(pair.client.measure(&pair.peer,Duration::from_secs(5)));
+    tokio::select! {_=hook.entered.notified()=>{},result=&mut measurement=>panic!("probe ended before native admission: {result:?}")}
+    let waited=tokio::time::timeout(Duration::from_millis(250),&mut measurement).await;
+    assert!(waited.is_err(),"100 ms ownership checks must not cancel or restart a healthy same-owner probe");
+    assert!(pair.client.contact_owner_is_current(&pair.peer,&owner));
+    assert_eq!(hook.calls.load(Ordering::SeqCst),1,"one original measurement, not a short timeout/retry loop");
+    release_deferred_hello_reply(&hook);
+    assert!(!tokio::time::timeout(Duration::from_secs(1),measurement).await.unwrap().unwrap(),"the same measured link is not fresh");
+    assert!(pair.client.contact_owner_is_current(&pair.peer,&owner));
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn a_measurement_replacement_keeps_the_original_absolute_deadline() {
+    let pair=pair().await;let old=pair.client.state.lock().unwrap().link_to[pair.peer.as_bytes()];
+    pair.client.speeds().take_fresh(&pair.peer);
+    // This older fixture holds the application pump: neither the old response
+    // nor a replacement's HELLO can finish before the one original deadline.
+    let hook=hold_next_hello(&pair.server);let started=tokio::time::Instant::now();
+    let mut measurement=Box::pin(pair.client.measure(&pair.peer,Duration::from_millis(600)));
+    tokio::select! {_=hook.entered.notified()=>{},result=&mut measurement=>panic!("probe ended before native admission: {result:?}")}
+    tokio::time::sleep(Duration::from_millis(200)).await;pair.client.forget_link(&pair.peer,old);
+    let result=tokio::time::timeout(Duration::from_secs(1),measurement).await.unwrap().unwrap_err();
+    let elapsed=started.elapsed();hook.release.add_permits(2);
+    assert!(elapsed>=Duration::from_millis(500) && elapsed<Duration::from_millis(900),"replacement must share the original 600 ms, not restart it: {elapsed:?}");
+    assert!(result.chain().any(|error|error.is::<ContactDeadline>()),"deadline remains an inconclusive measurement: {result:?}");
+    assert!(pair.client.link_setups.lock().unwrap().is_empty(),"the cancelled caller retires its unpublished replacement");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(pair.client.cached_contact_owner(&pair.peer).is_none(),"no response after the deadline may publish a replacement");
+    eprintln!("measurement one-deadline control: elapsed_ms={}",elapsed.as_millis());
+}
+
+// Keep the virtual owner-poll clock fixed while real native I/O progresses.
+// This forces the old result before the 100 ms retirement-poll branch, rather
+// than depending on which select branch happens to win under host load.
+async fn drive_native_io<F:std::future::Future>(work:F)->F::Output {
+    tokio::pin!(work);let end=std::time::Instant::now()+Duration::from_secs(2);
+    loop {
+        tokio::select! {result=&mut work=>return result,_=tokio::task::yield_now()=>{}}
+        assert!(std::time::Instant::now()<end,"live native I/O did not reach its controlled barrier");
+    }
+}
+
+async fn late_old_measurement_result(rejected:bool) {
+        let pair=pair().await;let old=pair.client.state.lock().unwrap().link_to[pair.peer.as_bytes()];
+        assert!(pair.client.speeds().take_fresh(&pair.peer));let first=defer_next_hello_reply(&pair.server);
+        tokio::time::pause();
+        let mut measurement=Box::pin(pair.client.measure(&pair.peer,Duration::from_secs(5)));
+        drive_native_io(async {tokio::select! {_=first.entered.notified()=>{},result=&mut measurement=>panic!("old measurement ended before native admission: {result:?}")}}).await;
+        pair.server.state.lock().unwrap().setup_test=None;pair.client.forget_link(&pair.peer,old);
+        let reply=drive_native_io(pair.client.request_with_receipt(&pair.peer,"/contact-test",b"L2",Duration::from_secs(3))).await.unwrap();assert_ne!(reply.link,old);
+        let current=pair.client.cached_contact_owner(&pair.peer).unwrap();
+        pair.client.speeds().note_probe(&pair.peer,2000);
+        assert_eq!(pair.client.speeds().ask_speed(&pair.peer),Speed::Slow,"controlled current L2 speed");
+        let second=defer_next_hello_reply(&pair.server);
+        let (handle,token,body)=first.deferred_hello_reply.lock().unwrap().take().unwrap();
+        assert!(handle.respond_bytes(token,if rejected{NOT_LINKED}else{&body}).is_some());
+        drive_native_io(async {tokio::select! {
+            _=second.entered.notified()=>{},
+            result=&mut measurement=>panic!("obsolete L1 result escaped before measuring current L2 (rejected={rejected}): {result:?}"),
+        }}).await;
+        assert_eq!(pair.client.speeds().ask_speed(&pair.peer),Speed::Slow,"old L1 success must not overwrite current L2 RTT/class");
+        assert!(pair.client.contact_owner_is_current(&pair.peer,&current),"obsolete failure must not retire authenticated L2");
+        release_deferred_hello_reply(&second);
+        assert!(drive_native_io(measurement).await.unwrap(),"only the actual current L2 response consumes its freshness");
+        assert!(pair.client.contact_owner_is_current(&pair.peer,&current));
+        tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_late_old_measurement_reply_cannot_consume_current_freshness() {late_old_measurement_result(false).await;}
+#[tokio::test]
+async fn an_obsolete_measurement_error_cannot_abort_the_authenticated_replacement() {late_old_measurement_result(true).await;}
+
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+async fn a_current_measurement_failure_keeps_its_error_and_exact_cleanup() {
+    let pair=pair().await;let owner=pair.client.cached_contact_owner(&pair.peer).unwrap();
+    let hook=SetupTest::new(false);hook.reject.store(true,Ordering::SeqCst);pair.server.state.lock().unwrap().setup_test=Some(hook.clone());
+    let error=pair.client.measure(&pair.peer,Duration::from_secs(3)).await.unwrap_err();
+    assert_eq!(error.to_string(),NOT_LINKED_ERROR);
+    assert_eq!(hook.calls.load(Ordering::SeqCst),1,"a current-owner refusal is not retried or ignored");
+    assert!(!pair.client.contact_owner_is_current(&pair.peer,&owner));
+    assert!(pair.client.cached_contact_owner(&pair.peer).is_none(),"current failure retires exactly its cached owner");
+}

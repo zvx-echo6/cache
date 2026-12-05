@@ -198,6 +198,161 @@ async fn a_crash_mid_request_gives_503_then_the_helper_comes_back() {
     rig.app.helper.as_ref().unwrap().shutdown().await;
 }
 
+#[cfg(unix)]
+mod headless_supervision {
+    use super::*;
+
+    struct IdleRig {
+        // Drop the helper before removing its files if an assertion fails.
+        helper: Arc<Helper>,
+        dir: Dir,
+    }
+
+    impl IdleRig {
+        async fn start(tag: &str, backoff: Duration) -> Self {
+            let dir = Dir::new(tag);
+            std::fs::create_dir(dir.0.join("fake-helper-control")).unwrap();
+            std::fs::write(dir.0.join("sources.json"), r#"[{"kind":"zim","path":"/saved.zim"}]"#).unwrap();
+            let mut cfg = HelperConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_fake-helper")), PathBuf::from("libfake"), dir.0.join("sources.json"));
+            // The fake helper's opt-in control directory overrides inherited FAKE_LOG/FAKE_MARKER. Each child and replacement
+            // receives its own fixed folder through HelperConfig; these tests never change process-global environment variables.
+            cfg.data_dir = Some(dir.0.clone());
+            cfg.backoff = vec![backoff];
+            cfg.ready_timeout = Duration::from_secs(5);
+            cfg.open_timeout = Duration::from_secs(5);
+            cfg.stop_wait = Duration::from_millis(100);
+            let helper = Helper::start(cfg).await;
+            let rig = Self { helper, dir };
+            wait_for(|| rig.pids("opened").len() == 1, "initial helper did not finish opening").await;
+            rig
+        }
+
+        fn control(&self) -> PathBuf {
+            self.dir.0.join("fake-helper-control")
+        }
+
+        fn pids(&self, event: &str) -> Vec<u32> {
+            let prefix = format!("{event}-");
+            let mut pids: Vec<u32> = std::fs::read_dir(self.control()).unwrap().map(|entry| entry.unwrap().file_name()).filter_map(|name| name.to_str()?.strip_prefix(&prefix)?.parse().ok()).collect();
+            pids.sort_unstable();
+            pids
+        }
+
+        fn log(&self) -> Vec<String> {
+            std::fs::read_to_string(self.control().join("ops.log")).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+
+        async fn exit(&self, pid: u32) {
+            std::fs::write(self.control().join(format!("exit-{pid}")), b"").unwrap();
+            wait_for(|| self.pids("exiting").contains(&pid), "helper did not observe its external exit trigger").await;
+            wait_for(|| !process_exists(pid), "exited helper was not reaped").await;
+        }
+
+        async fn no_more_starts(&self, expected: usize) {
+            // Observe several supervisor ticks and longer than these tests' restart backoff. This is a negative-control window,
+            // not a sleep used to assume a positive event happened: all startup/exit/open assertions wait on process markers.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+            loop {
+                assert_eq!(self.pids("started").len(), expected, "unexpected helper launch");
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    async fn wait_for(mut condition: impl FnMut() -> bool, failure: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{failure}"));
+    }
+
+    fn process_exists(pid: u32) -> bool {
+        // kill(0) only checks existence. No PID is signalled; the fake helper exits through its per-process file trigger.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+    }
+
+    #[tokio::test]
+    async fn idle_helper_deaths_restart_without_a_core_request() {
+        let _g = LOCK.lock().await;
+        let rig = IdleRig::start("idle-restart", Duration::from_millis(50)).await;
+        let mut current = rig.pids("opened")[0];
+        for expected in 2..=3 {
+            let before = rig.pids("opened");
+            rig.exit(current).await;
+            wait_for(|| rig.pids("opened").len() == expected, "idle helper did not reopen without a core request").await;
+            current = rig.pids("opened").into_iter().find(|pid| !before.contains(pid)).unwrap();
+        }
+        rig.no_more_starts(3).await;
+        let log = rig.log();
+        assert_eq!(log.len(), 3, "only automatic open requests are permitted during headless recovery: {log:?}");
+        for line in log {
+            assert_eq!(open_args(&line), json!({"sources": [{"kind": "zim", "path": "/saved.zim"}]}));
+        }
+        // Only after both automatic restarts were proved do we send a user request.
+        assert_eq!(rig.helper.call("version", json!({})).await.unwrap()["result"], "fake-1");
+        rig.helper.shutdown().await;
+        wait_for(|| !process_exists(current), "shutdown left the recovered helper alive").await;
+    }
+
+    #[tokio::test]
+    async fn healthy_idle_helper_is_not_restarted_or_polled_through_the_protocol() {
+        let _g = LOCK.lock().await;
+        let rig = IdleRig::start("idle-healthy", Duration::from_millis(50)).await;
+        let pid = rig.pids("opened")[0];
+        rig.no_more_starts(1).await;
+        assert!(process_exists(pid));
+        assert_eq!(rig.log().len(), 1, "healthy idle supervision must not send status/core requests");
+        assert!(rig.log()[0].starts_with("open "));
+        rig.helper.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_pending_helper_restart() {
+        let _g = LOCK.lock().await;
+        let rig = IdleRig::start("restart-stop", Duration::from_millis(300)).await;
+        // A failed request deterministically schedules the existing restart task. The headless test above separately proves
+        // idle detection without requests; here the assertion is that shutdown cancels an already scheduled restart.
+        assert!(rig.helper.call("crash", json!({})).await.is_err());
+        rig.helper.shutdown().await;
+        rig.no_more_starts(1).await;
+        assert!(rig.helper.call("version", json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_helper_blocked_in_restart_open() {
+        let _g = LOCK.lock().await;
+        let rig = IdleRig::start("restart-open-stop", Duration::from_millis(50)).await;
+        let original = rig.pids("opened")[0];
+        std::fs::write(rig.control().join("hold-open"), b"").unwrap();
+        rig.exit(original).await;
+        wait_for(|| rig.pids("opening").len() == 2, "replacement never reached its blocked open").await;
+        let replacement = rig.pids("opening").into_iter().find(|pid| *pid != original).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rig.helper.shutdown()).await.expect("shutdown waited for the blocked open timeout");
+        wait_for(|| !process_exists(replacement), "replacement child survived shutdown while its open was blocked").await;
+        std::fs::remove_file(rig.control().join("hold-open")).unwrap();
+        rig.no_more_starts(2).await;
+        assert_eq!(rig.pids("opened"), vec![original], "a replacement must never become ready after shutdown");
+        assert!(rig.helper.call("version", json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_owner_does_not_leave_a_supervisor_or_child_alive() {
+        let _g = LOCK.lock().await;
+        let rig = IdleRig::start("idle-drop", Duration::from_millis(50)).await;
+        let pid = rig.pids("opened")[0];
+        let weak = Arc::downgrade(&rig.helper);
+        let IdleRig { helper, dir } = rig;
+        drop(helper);
+        wait_for(|| weak.upgrade().is_none(), "supervisor retained the last helper owner").await;
+        wait_for(|| !process_exists(pid), "dropping the last owner left its child alive").await;
+        drop(dir);
+    }
+}
+
 #[tokio::test]
 async fn a_helper_that_never_starts_gives_503() {
     let _g = LOCK.lock().await;

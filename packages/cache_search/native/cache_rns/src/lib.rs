@@ -1377,7 +1377,7 @@ impl RnsNode {
                                 if let Some(hook) = setup_test {
                                     hook.links.lock().unwrap().push(token.link_id);
                                     if hook.calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0 {
-                                        hook.entered.notify_one();
+                                        if !hook.defer_hello_reply.load(std::sync::atomic::Ordering::SeqCst) {hook.entered.notify_one();}
                                         if hook.hold {hook.release.acquire().await.unwrap().forget();}
                                     }
                                     if hook.reject.load(std::sync::atomic::Ordering::SeqCst) {handle.respond_bytes(token,NOT_LINKED);continue;}
@@ -1417,6 +1417,12 @@ impl RnsNode {
                                     if let Some((peer,via))=proof {handler.authenticated_contact(peer,via,observed);}
                                 }
                                 if let Some(reply) = reply {
+                                    #[cfg(test)]
+                                    if let Some(hook)=state.lock().unwrap().setup_test.clone().filter(|h|h.defer_hello_reply.swap(false,std::sync::atomic::Ordering::SeqCst)) {
+                                        *hook.deferred_hello_reply.lock().unwrap()=Some((handle.clone(),token,reply.to_vec()));
+                                        hook.entered.notify_one();
+                                        continue;
+                                    }
                                     let _submitted = handle.respond_bytes(token, reply).is_some();
                                     #[cfg(feature="diagnostics")]
                                     if observe_provider { request_diagnostics::submission(11,_submitted,diagnostic_link_token); }
@@ -1975,9 +1981,55 @@ impl RnsNode {
     /// Measures the link to `peer` now with a small request (making the link first if there is none), whatever the time since the
     /// last measurement. Whether a new link had to come up since the last call.
     pub async fn measure(&self, peer: &PublicKey, timeout: Duration) -> Result<bool> {
-        let link = self.link_to(peer, timeout).await?;
-        self.probe(peer, link, timeout).await?;
-        Ok(self.speeds.take_fresh(peer))
+        let deadline=tokio::time::Instant::now()+timeout;
+        loop {
+            if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link measurement deadline".into())));}
+            let link=tokio::time::timeout_at(deadline,self.link_to(peer,deadline.saturating_duration_since(tokio::time::Instant::now())))
+                .await.map_err(|_|anyhow::Error::new(ContactDeadline("link measurement deadline".into())))??;
+            let owner={
+                let mut state=self.state.lock().unwrap();
+                if state.link_to.get(peer.as_bytes())!=Some(&link) {continue;}
+                state.contact_owner(link)
+            };
+            let sent=std::time::Instant::now();
+            // Await only the authenticated reply here. The shared probe helper
+            // commits RTT/cleanup before a measurement can fence an old owner.
+            let probe=tokio::time::timeout_at(deadline,self.hello(link,deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_secs(30))));
+            tokio::pin!(probe);
+            loop {
+                tokio::select! {
+                    result=&mut probe=>{
+                        let mut state=self.state.lock().unwrap();
+                        let current=state.link_to.get(peer.as_bytes()).and_then(|link|state.contact_owners.get(link))
+                            .is_some_and(|current|Arc::ptr_eq(current,&owner));
+                        // An old success or error cannot change the current
+                        // speed, consume its freshness, or retire its cache.
+                        if !current {break;}
+                        let result=if tokio::time::Instant::now()>=deadline {
+                            Err(anyhow::Error::new(ContactDeadline("link measurement deadline".into())))
+                        }else{result.unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("link measurement deadline".into()))))};
+                        match result {
+                            Ok(_)=>{
+                                self.speeds.note_probe(peer,sent.elapsed().as_millis() as u64);
+                                return Ok(self.speeds.take_fresh(peer));
+                            }
+                            Err(error)=>{
+                                state.forget_failed_link(peer.as_bytes(),link);
+                                drop(state);
+                                let _=self.handle.close_link(link);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    _=tokio::time::sleep(Duration::from_millis(100))=>{
+                        // Only an obsolete probe is dropped. A healthy same-owner
+                        // probe keeps its full remaining operation budget.
+                        if !self.contact_owner_is_current(peer,&owner) {break;}
+                    }
+                }
+            }
+            // Replacement setup shares the one original absolute deadline.
+        }
     }
 
     /// [`RnsNode::relink`] for a link this device ends itself to tell the answering end the current round trip time: the link that
@@ -3195,10 +3247,12 @@ struct SetupTest {
     entered:tokio::sync::Notify,release:tokio::sync::Semaphore,hold:bool,
     calls:std::sync::atomic::AtomicUsize,reject:std::sync::atomic::AtomicBool,links:Mutex<Vec<LinkId>>,
     before_identify:bool,fail_identify:std::sync::atomic::AtomicBool,
+    defer_hello_reply:std::sync::atomic::AtomicBool,
+    deferred_hello_reply:Mutex<Option<(PrnsNodeHandle,RespondToken,Vec<u8>)>>,
 }
 #[cfg(test)]
 impl SetupTest {
-    fn new(hold:bool)->Arc<Self>{Arc::new(Self{entered:tokio::sync::Notify::new(),release:tokio::sync::Semaphore::new(0),hold,calls:0.into(),reject:false.into(),links:Mutex::new(Vec::new()),before_identify:false,fail_identify:false.into()})}
+    fn new(hold:bool)->Arc<Self>{Arc::new(Self{entered:tokio::sync::Notify::new(),release:tokio::sync::Semaphore::new(0),hold,calls:0.into(),reject:false.into(),links:Mutex::new(Vec::new()),before_identify:false,fail_identify:false.into(),defer_hello_reply:false.into(),deferred_hello_reply:Mutex::new(None)})}
 }
 #[cfg(test)]
 #[path="../tests/support/setup_ownership.rs"]
