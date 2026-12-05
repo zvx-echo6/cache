@@ -273,6 +273,32 @@ async fn central_write(
     }
 }
 
+/// Observational lineage only. IDs name queue-owned logical lifetimes, not GATT generations.
+/// I/O reuses its existing spans with these numeric fields; it creates no extra per-frame events.
+#[cfg(feature = "cache-diagnostics")]
+#[derive(Clone)]
+pub(super) struct GattDiagnosticOrigin {
+    pub(super) span: tracing::Span,
+    pub(super) selected_session_id: u64,
+    pub(super) session_subscription_id: u64,
+}
+
+#[cfg(feature = "cache-diagnostics")]
+impl Default for GattDiagnosticOrigin {
+    fn default() -> Self {
+        Self { span: tracing::Span::none(), selected_session_id: 0, session_subscription_id: 0 }
+    }
+}
+
+#[cfg(feature = "cache-diagnostics")]
+impl GattDiagnosticOrigin {
+    fn follow_from_current(&self) {
+        // The recorder links only spans from the SAME recording source. It never rebinds an
+        // old origin to a new source; explicit numeric IDs still identify the local lifetime.
+        tracing::Span::current().follows_from(self.span.id());
+    }
+}
+
 pub struct GattLink {
     pub(super) peer_protocol: PeerProtocol,
     pub(super) peer_identity: Option<BleIdentity>,
@@ -281,6 +307,8 @@ pub struct GattLink {
     pub(super) address: BleAddress,
     pub(super) data_inbound_rx: Option<GattInboundReceiver>,
     pub(super) l2cap_pending: Option<oneshot::Receiver<DataPlane>>,
+    #[cfg(feature = "cache-diagnostics")]
+    pub(super) diagnostic: GattDiagnosticOrigin,
 }
 
 impl BleLink for GattLink {
@@ -336,8 +364,11 @@ impl BleLink for GattLink {
         .await
     }
 
-    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_send", skip_all, fields(operationCode=4u64)))]
+    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_send", skip_all, fields(operationCode=4u64,selectedSessionId=self.diagnostic.selected_session_id,
+        sessionSubscriptionId=self.diagnostic.session_subscription_id)))]
     async fn control_send(&mut self, msg: &Control) -> Result<(), MacosBleError> {
+        #[cfg(feature = "cache-diagnostics")]
+        self.diagnostic.follow_from_current();
         let mut buf = [0u8; CONTROL_MAX_LEN];
         let len = msg.encode(&mut buf).ok_or(MacosBleError::ControlTooLarge)?;
         match &self.control {
@@ -397,8 +428,11 @@ impl BleLink for GattLink {
         }
     }
 
-    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_recv", skip_all, fields(operationCode=4u64)))]
+    #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_recv", skip_all, fields(operationCode=4u64,selectedSessionId=self.diagnostic.selected_session_id,
+        sessionSubscriptionId=self.diagnostic.session_subscription_id)))]
     async fn control_recv(&mut self) -> Result<Control, MacosBleError> {
+        #[cfg(feature = "cache-diagnostics")]
+        self.diagnostic.follow_from_current();
         let control = self.control_rx.recv().await.ok_or(MacosBleError::Closed)?;
         crate::diagnostic_log::debug!("bluetooth: {:02x?} <- {control:?}", self.address.octets());
         Ok(control)
@@ -459,11 +493,15 @@ impl BleLink for GattLink {
             GattSource {
                 inbound: merged_rx,
                 l2cap_end,
+                #[cfg(feature = "cache-diagnostics")]
+                diagnostic: self.diagnostic.clone(),
             },
             GattSink {
                 gatt: gatt_writer(&self.control),
                 l2cap: None,
                 l2cap_pending,
+                #[cfg(feature = "cache-diagnostics")]
+                diagnostic: self.diagnostic,
             },
         )
     }
@@ -516,12 +554,15 @@ fn gatt_writer(control: &ControlPlane) -> Option<GattWriter> {
 pub struct GattSource {
     inbound: tokio_mpsc::Receiver<Box<[u8]>>,
     l2cap_end: Option<oneshot::Receiver<DataPlaneEnd>>,
+    #[cfg(feature = "cache-diagnostics")]
+    diagnostic: GattDiagnosticOrigin,
 }
 
 impl BleSource for GattSource {
     type Error = MacosBleError;
 
-    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_io",skip_all,fields(operationCode=6u64)))]
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_io",skip_all,fields(operationCode=6u64,selectedSessionId=self.diagnostic.selected_session_id,
+        sessionSubscriptionId=self.diagnostic.session_subscription_id)))]
     async fn recv_frame(&mut self, out: &mut [u8]) -> Result<usize, MacosBleError> {
         let frame = loop {
             let Some(l2cap_end) = self.l2cap_end.as_mut() else {
@@ -549,6 +590,8 @@ pub struct GattSink {
     gatt: Option<GattWriter>,
     l2cap: Option<WriteHalf>,
     l2cap_pending: Option<oneshot::Receiver<WriteHalf>>,
+    #[cfg(feature = "cache-diagnostics")]
+    diagnostic: GattDiagnosticOrigin,
 }
 
 #[cfg(test)]
@@ -563,6 +606,8 @@ mod f5_data_readiness_tests {
             gatt: None,
             l2cap: None,
             l2cap_pending: None,
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: GattDiagnosticOrigin::default(),
         };
 
         let result = sink.send_frame(&[0x51, 0x7a]).await;
@@ -580,6 +625,8 @@ mod f5_data_readiness_tests {
             gatt: None,
             l2cap: None,
             l2cap_pending: Some(pending),
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: GattDiagnosticOrigin::default(),
         };
         let mut sending = Box::pin(sink.send_frame(&[0x62, 0x8b]));
 
@@ -614,7 +661,8 @@ mod f5_data_readiness_tests {
 impl BleSink for GattSink {
     type Error = MacosBleError;
 
-    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_io",skip_all,fields(operationCode=6u64)))]
+    #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="apple_io",skip_all,fields(operationCode=6u64,selectedSessionId=self.diagnostic.selected_session_id,
+        sessionSubscriptionId=self.diagnostic.session_subscription_id)))]
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), MacosBleError> {
         if self.l2cap.is_none() {
             if let Some(pending) = self.l2cap_pending.as_mut() {
@@ -674,6 +722,8 @@ mod source_lifecycle_tests {
         let mut source = GattSource {
             inbound,
             l2cap_end: None,
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: GattDiagnosticOrigin::default(),
         };
         let mut small = [0xA5; 2];
         assert!(matches!(
@@ -696,6 +746,8 @@ mod source_lifecycle_tests {
         let mut source = GattSource {
             inbound: gatt_rx,
             l2cap_end: Some(end_rx),
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: GattDiagnosticOrigin::default(),
         };
 
         assert!(end_tx.send(DataPlaneEnd::Terminated).is_ok());
@@ -715,6 +767,8 @@ mod source_lifecycle_tests {
         let mut source = GattSource {
             inbound: gatt_rx,
             l2cap_end: Some(end_rx),
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: GattDiagnosticOrigin::default(),
         };
 
         drop(end_tx);
@@ -863,5 +917,108 @@ mod inbound_reservation_tests {
         // try_send uses this same publication path and retains its Closed result.
         assert_eq!(fallible.publish(), Err(GattInboundSendError::Closed));
         assert_eq!(sender.queued_bytes.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(all(test, feature = "cache-diagnostics"))]
+mod peripheral_write_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tracing::{
+        field::{Field, Visit},
+        instrument::WithSubscriber,
+        span::{Attributes, Current, Id, Record},
+        Event, Metadata, Subscriber,
+    };
+
+    #[derive(Default)]
+    struct Numbers(BTreeMap<String, u64>);
+    impl Visit for Numbers {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_owned(), value);
+        }
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    }
+    #[derive(Default)]
+    struct Observed {
+        next: u64,
+        spans: BTreeMap<u64, (&'static Metadata<'static>, Numbers)>,
+        entered: Vec<u64>,
+        links: Vec<(u64, u64)>,
+        events: usize,
+    }
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Observed>>);
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "cache::diagnostics"
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let mut fields = Numbers::default();
+            attrs.record(&mut fields);
+            let mut observed = self.0.lock().unwrap();
+            observed.next += 1;
+            let id = observed.next;
+            observed.spans.insert(id, (attrs.metadata(), fields));
+            Id::from_u64(id)
+        }
+        fn record(&self, id: &Id, values: &Record<'_>) {
+            if let Some((_, numbers)) = self.0.lock().unwrap().spans.get_mut(&id.into_u64()) {
+                values.record(numbers);
+            }
+        }
+        fn record_follows_from(&self, id: &Id, follows: &Id) {
+            self.0.lock().unwrap().links.push((id.into_u64(), follows.into_u64()));
+        }
+        fn event(&self, _: &Event<'_>) { self.0.lock().unwrap().events += 1; }
+        fn enter(&self, id: &Id) { self.0.lock().unwrap().entered.push(id.into_u64()); }
+        fn exit(&self, id: &Id) {
+            let mut observed = self.0.lock().unwrap();
+            assert_eq!(observed.entered.pop(), Some(id.into_u64()));
+        }
+        fn current_span(&self) -> Current {
+            let observed = self.0.lock().unwrap();
+            match observed.entered.last().and_then(|id| observed.spans.get(id).map(|(meta, _)| (*id, *meta))) {
+                Some((id, meta)) => Current::new(Id::from_u64(id), meta),
+                None => Current::none(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn control_origin_links_and_existing_data_spans_preserve_selected_lifetime() {
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        async {
+            let write = tracing::info_span!(target:"cache::diagnostics", "selected_write",operationCode=5u64);
+            let diagnostic = GattDiagnosticOrigin {
+                span: write,
+                selected_session_id: 23,
+                session_subscription_id: 17,
+            };
+            let control = tracing::info_span!(target:"cache::diagnostics", "control_receive",operationCode=4u64);
+            {
+                let _entered = control.enter();
+                diagnostic.follow_from_current();
+            }
+            let (tx, inbound) = tokio_mpsc::channel(2);
+            tx.send(Box::from(&[1, 2][..])).await.unwrap();
+            tx.send(Box::from(&[3, 4][..])).await.unwrap();
+            let mut source = GattSource { inbound, l2cap_end: None, diagnostic };
+            let mut frame = [0; 2];
+            assert_eq!(source.recv_frame(&mut frame).await.unwrap(), 2);
+            assert_eq!(frame, [1, 2]);
+            assert_eq!(source.recv_frame(&mut frame).await.unwrap(), 2);
+            assert_eq!(frame, [3, 4]);
+        }.with_subscriber(Capture(observed.clone())).await;
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.links.len(), 1); // CONTROL edge only, no per-frame causal records.
+        assert_eq!(observed.events, 0); // Existing I/O span fields, no added DATA events.
+        let io: Vec<_> = observed.spans.values().filter(|(meta, _)| meta.name() == "apple_io").collect();
+        assert_eq!(io.len(), 2);
+        for (_, fields) in io {
+            assert_eq!(fields.0.get("selectedSessionId"), Some(&23));
+            assert_eq!(fields.0.get("sessionSubscriptionId"), Some(&17));
+        }
     }
 }

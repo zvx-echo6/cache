@@ -306,6 +306,41 @@ jobs:
                   raise SystemExit(f"Required Apple host test did not pass: {name}")
           print("All three actual Apple data-path host tests passed.")
           PY
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > "$RUNNER_TEMP/apple-control-tested-source.txt"
+          env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
+            cargo test --locked -p prns-ffi --lib peripheral_write_tests \
+            -- --nocapture --color=never | tee "$RUNNER_TEMP/apple-control-host-normal.log"
+          env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
+            cargo test --locked -p prns-ffi --features cache-diagnostics --lib peripheral_write_tests \
+            -- --nocapture --color=never | tee "$RUNNER_TEMP/apple-control-host-diagnostics.log"
+          python3 -I - "$RUNNER_TEMP/apple-control-host-normal.log" "$RUNNER_TEMP/apple-control-host-diagnostics.log" <<'PY'
+          import pathlib, sys
+          required = (
+              "full_control_queue_refuses_reserved_data_without_changing_old_input",
+              "closed_control_or_data_receiver_refuses_the_other_lanes_prefix",
+              "no_new_subscription_or_non_hello_control_cannot_retire_healthy_data",
+              "new_subscription_hello_restarts_settled_control_without_waiting_for_old_data",
+              "fresh_subscription_replaces_blocked_welcome_and_current_callback_data_is_admitted",
+              "a_request_tagged_with_retired_subscription_cannot_deliver_data_into_replacement",
+          )
+          for path in map(pathlib.Path, sys.argv[1:]):
+              log = path.read_text()
+              for name in required:
+                  if not any(line.startswith("test ") and f"::{name} ... ok" in line for line in log.splitlines()):
+                      raise SystemExit(f"Required Apple CONTROL host test did not pass in {path.name}: {name}")
+          print("Apple CONTROL Full/Closed, DATA preservation and subscription replacement tests passed in both feature modes.")
+          PY
+      - name: Keep Apple native host-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-control-host-tests
+          path: |
+            ${{ runner.temp }}/apple-control-tested-source.txt
+            ${{ runner.temp }}/apple-control-host-normal.log
+            ${{ runner.temp }}/apple-control-host-diagnostics.log
+            ${{ runner.temp }}/prns-ffi-host-tests.log
+          retention-days: 2
       - name: Build the Rust core
         if: steps.out.outputs.cache-hit != 'true'
         env:

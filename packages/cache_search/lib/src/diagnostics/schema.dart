@@ -601,6 +601,9 @@ enum DiagnosticMeasure {
   nativeProviderVerdictCode,
   nativeResponseSubmissionCode,
   nativeRnsLinkAlias,
+  nativeRequestSubscriptionId,
+  nativeSelectedSessionId,
+  nativeSessionSubscriptionId,
 }
 
 enum DiagnosticFlag {
@@ -630,6 +633,7 @@ enum DiagnosticFlag {
   bindingPresent,
   cancelled,
   truncated,
+  nativeDataOpen,
 }
 
 enum DiagnosticLoss {

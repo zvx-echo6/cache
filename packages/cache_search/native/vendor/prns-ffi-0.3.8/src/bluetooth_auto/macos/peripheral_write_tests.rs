@@ -78,6 +78,10 @@ impl Harness {
                 subscription: None,
                 control_tx,
                 data_tx,
+                #[cfg(feature = "cache-diagnostics")]
+                diagnostic_id: super::peripheral_write::diagnostic_lifetime_id(),
+                #[cfg(feature = "cache-diagnostics")]
+                diagnostic_origin: tracing::Span::current(),
             },
         );
         TestLink {
@@ -154,6 +158,8 @@ fn request(peer_id: CoreBluetoothPeerId, target: WriteTarget, value: &[u8]) -> W
         subscription: None,
         offset: 0,
         value: Some(Box::from(value)),
+        #[cfg(feature = "cache-diagnostics")]
+        diagnostic_selected_session: 0,
     }
 }
 
@@ -1144,4 +1150,121 @@ mod profile_diagnostics {
             assert!(rows.iter().any(|row| row.numbers.get("reasonCode") == Some(&reason)));
         }
     }
+
+    #[tokio::test]
+    async fn current_subscription_callback_reports_closed_control_without_retiring_live_data() {
+        use tracing::instrument::WithSubscriber;
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let captured = rows.clone();
+        let (session_id, subscription_id) = async {
+            let mut harness = Harness::new(1, 1);
+            let (subscription, mut data) = established_native(&mut harness).await;
+            let subscriptions = HashMap::from([(peer(1), subscription.clone())]);
+            let session_id = harness.sessions[&peer(1)].diagnostic_id;
+            assert!(harness.sessions[&peer(1)].control_tx.is_closed());
+            assert!(!harness.sessions[&peer(1)].data_tx.is_closed());
+            // This is exactly production's current-map callback selection, not a fabricated
+            // physical generation. A fresh wire HELLO alone does not establish a new token.
+            assert_eq!(harness.admit([Ok(callback_hello(&subscriptions))]),
+                Err(WriteError::InsufficientResources));
+            assert_eq!(harness.sessions[&peer(1)].diagnostic_id, session_id);
+            assert!(harness.sessions[&peer(1)].subscription.as_ref().unwrap().same(&subscription));
+            harness.admit([Ok(callback_request(&subscriptions, WriteTarget::Data, &[41, 42]))]).unwrap();
+            assert_eq!(receive_data(&mut data).await.as_ref(), &[41, 42]);
+            harness.assert_no_new_link();
+            (session_id, subscription.diagnostic_id())
+        }.with_subscriber(Capture(captured)).await;
+        let rows = rows.lock().unwrap();
+        let refusals: Vec<_> = rows.iter().filter(|r| r.numbers.get("reasonCode") == Some(&43)).collect();
+        assert_eq!(refusals.len(), 1);
+        let row = refusals[0];
+        assert_eq!(row.numbers.get("nativeStatusCode"), Some(&1102));
+        assert_eq!(row.numbers.get("requestSubscriptionId"), Some(&subscription_id));
+        assert_eq!(row.numbers.get("sessionSubscriptionId"), Some(&subscription_id));
+        assert_eq!(row.numbers.get("selectedSessionId"), Some(&session_id));
+        assert_eq!(row.flags.get("nativeDataOpen"), Some(&true));
+        assert!(row.other.is_empty());
+    }
+
+    #[tokio::test]
+    async fn genuinely_full_control_queue_reports_full_and_preserves_the_selected_session() {
+        use tracing::instrument::WithSubscriber;
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let captured = rows.clone();
+        let (session_id, subscription_id) = async {
+            let mut harness = Harness::new(1, 1);
+            let mut link = harness.add_session(peer(1), InboundProfile::Native, 1, 32);
+            let subscription = NativeSubscription::new();
+            harness.sessions.get_mut(&peer(1)).unwrap().subscription = Some(subscription.clone());
+            let subscriptions = HashMap::from([(peer(1), subscription.clone())]);
+            let session_id = harness.sessions[&peer(1)].diagnostic_id;
+            harness.sessions[&peer(1)].control_tx.try_send(welcome()).unwrap();
+            assert!(!harness.sessions[&peer(1)].control_tx.is_closed());
+            assert_eq!(harness.admit([Ok(callback_hello(&subscriptions))]),
+                Err(WriteError::InsufficientResources));
+            // Admission did not consume old input, replace the session or close its DATA.
+            assert_eq!(link.control.try_recv(), Ok(welcome()));
+            assert_eq!(harness.sessions[&peer(1)].diagnostic_id, session_id);
+            harness.admit([Ok(callback_hello(&subscriptions))]).unwrap();
+            assert_eq!(link.control.try_recv(), Ok(hello()));
+            harness.admit([Ok(callback_request(&subscriptions, WriteTarget::Data, &[43]))]).unwrap();
+            assert_eq!(receive_data(&mut link.data).await.as_ref(), &[43]);
+            harness.assert_no_new_link();
+            (session_id, subscription.diagnostic_id())
+        }.with_subscriber(Capture(captured)).await;
+        let rows = rows.lock().unwrap();
+        let refusals: Vec<_> = rows.iter().filter(|r| r.numbers.get("reasonCode") == Some(&43)).collect();
+        assert_eq!(refusals.len(), 1);
+        let row = refusals[0];
+        assert_eq!(row.numbers.get("nativeStatusCode"), Some(&1101));
+        assert_eq!(row.numbers.get("selectedSessionId"), Some(&session_id));
+        assert_eq!(row.numbers.get("requestSubscriptionId"), Some(&subscription_id));
+        assert_eq!(row.numbers.get("sessionSubscriptionId"), Some(&subscription_id));
+        assert_eq!(row.flags.get("nativeDataOpen"), Some(&true));
+        assert!(row.other.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replacement_and_late_callback_diagnostics_keep_current_subscription_and_data() {
+        use tracing::instrument::WithSubscriber;
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let captured = rows.clone();
+        let (old_session, new_session, old_subscription, new_subscription) = async {
+            let mut harness = Harness::new(1, 1);
+            let (old, mut old_data) = established_native(&mut harness).await;
+            let old_session = harness.sessions[&peer(1)].diagnostic_id;
+            let mut subscriptions = HashMap::from([(peer(1), old.clone())]);
+            assert!(register_native_subscription(&mut subscriptions, peer(1), 1));
+            let new = subscriptions[&peer(1)].clone();
+            assert!(!old.same(&new));
+            assert_ne!(old.diagnostic_id(), new.diagnostic_id());
+            harness.admit([Ok(callback_hello(&subscriptions))]).unwrap();
+            let new_session = harness.sessions[&peer(1)].diagnostic_id;
+            assert_ne!(old_session, new_session);
+            assert!(old_data.recv().await.is_none());
+            let link = harness.links.try_recv().unwrap();
+            let mut current_data = settled_listener_data(link).await;
+            // A later callback is tagged from the CURRENT platform map, as production does.
+            // Repeating HELLO cannot evict that now-settled healthy DATA session.
+            assert_eq!(harness.admit([Ok(callback_hello(&subscriptions))]),
+                Err(WriteError::InsufficientResources));
+            assert_eq!(harness.sessions[&peer(1)].diagnostic_id, new_session);
+            assert!(!current_data.notifications.is_closed());
+            harness.admit([Ok(callback_request(&subscriptions, WriteTarget::Data, &[44]))]).unwrap();
+            assert_eq!(receive_data(&mut current_data).await.as_ref(), &[44]);
+            assert!(!may_retire_subscription(&new, &old, false));
+            harness.assert_no_new_link();
+            (old_session, new_session, old.diagnostic_id(), new.diagnostic_id())
+        }.with_subscriber(Capture(captured)).await;
+        let rows = rows.lock().unwrap();
+        assert!(rows.iter().any(|r| r.numbers.get("selectedSessionId") == Some(&old_session)
+            && r.numbers.get("sessionSubscriptionId") == Some(&old_subscription)));
+        assert!(rows.iter().any(|r| r.numbers.get("selectedSessionId") == Some(&new_session)
+            && r.numbers.get("requestSubscriptionId") == Some(&new_subscription)));
+        let refusal = rows.iter().find(|r| r.numbers.get("reasonCode") == Some(&43)).unwrap();
+        assert_eq!(refusal.numbers.get("nativeStatusCode"), Some(&1102));
+        assert_eq!(refusal.numbers.get("selectedSessionId"), Some(&new_session));
+        assert_eq!(refusal.numbers.get("sessionSubscriptionId"), Some(&new_subscription));
+    }
+
 }
