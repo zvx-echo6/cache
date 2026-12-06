@@ -14,6 +14,7 @@ import 'package:cache/firstaid/tccc_store.dart';
 import 'package:cache/linux_ui.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../test/support/cpr_fakes.dart';
@@ -22,13 +23,18 @@ import 'shot_kit.dart';
 const _folder = 'first_aid';
 
 class _SampleCards extends TcccStore {
-  final record = TcccRecord.empty()..fields['name'] = 'Sample patient';
+  final record = TcccRecord.empty()..fields.addAll({'name': 'Sample patient', 'roster': 'Example 01', 'unit': 'Training group'});
   @override
   Future<TcccListing> list() async => TcccListing([record], []);
 }
 
 void main() {
-  setUpAll(loadShotFonts);
+  setUpAll(() async {
+    await loadShotFonts();
+    final font = FontLoader('Libre Baskerville')
+      ..addFont(rootBundle.load('assets/fonts/LibreBaskerville-Variable.ttf'));
+    await font.load();
+  });
 
   testWidgets('First aid pictures', (tester) async {
     final dir = Directory.systemTemp.createTempSync('cpr-shot');
@@ -96,7 +102,14 @@ void main() {
     final cards = _SampleCards();
     await show(TcccCardsScreen(store: cards));
     await snap(tester, _folder, 'desktop-saved-cards');
+    final cardsContext = tester.element(find.byType(TcccCardsScreen));
+    await tester.runAsync(() => precacheImage(const AssetImage('assets/firstaid/tccc-front.png'), cardsContext));
     await show(TcccEditor(store: cards, record: cards.record));
+    final bodyImage = find.descendant(
+      of: find.byKey(const ValueKey('tccc-map')),
+      matching: find.byType(RawImage),
+    );
+    expect(tester.widget<RawImage>(bodyImage).image, isNotNull);
     await tester.tapAt(tester.getCenter(find.byKey(const ValueKey('tccc-map'))));
     await tester.pumpAndSettle();
     await snap(tester, _folder, 'desktop-mark-editor');

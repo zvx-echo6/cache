@@ -167,7 +167,9 @@ void main() {
       await tester.pump();
       expect(dials, 1);
       final source = find.byKey(const ValueKey('guide-source'));
-      await tester.scrollUntilVisible(source, 300);
+      await tester.scrollUntilVisible(source.hitTestable(), 180);
+      await tester.pumpAndSettle();
+      expect(source.hitTestable(), findsOneWidget);
       await tester.tap(source);
       await tester.pump();
       expect(opened, [firstAidGuides[1].url]);

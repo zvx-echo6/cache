@@ -17,6 +17,8 @@ class FirstAidGuide {
     this.isEmergency = true,
     this.actionsHeading = 'What to do',
     this.numberedActions = true,
+    this.chokingAudience,
+    this.firstActionInSummary = false,
   });
 
   final String title, subtitle, emergency;
@@ -24,6 +26,8 @@ class FirstAidGuide {
   final String source, url;
   final bool isEmergency, numberedActions;
   final String actionsHeading;
+  final String? chokingAudience;
+  final bool firstActionInSummary;
 }
 
 const firstAidGuides = <FirstAidGuide>[
@@ -59,6 +63,7 @@ const firstAidGuides = <FirstAidGuide>[
     ],
     'National Institute of Neurological Disorders and Stroke, Signs and Symptoms',
     'https://www.ninds.nih.gov/health-information/stroke/signs-and-symptoms',
+    firstActionInSummary: true,
   ),
   FirstAidGuide(
     'Heart attack',
@@ -126,6 +131,7 @@ const firstAidGuides = <FirstAidGuide>[
     ],
     "American Red Cross, Adult and Child Choking; American Heart Association, 2025 guidance",
     "https://www.redcross.org/take-a-class/resources/learn-first-aid/adult-child-choking",
+    chokingAudience: "Adults and children",
   ),
   FirstAidGuide(
     "Choking: infants",
@@ -145,6 +151,7 @@ const firstAidGuides = <FirstAidGuide>[
     ],
     "American Heart Association, 2025 Pediatric Basic Life Support, Foreign-Body Airway Obstruction",
     "https://cpr.heart.org/en/resuscitation-science/cpr-and-ecc-guidelines/pediatric-basic-life-support",
+    chokingAudience: "Infants",
   ),
   FirstAidGuide(
     "First-aid kit",
@@ -205,119 +212,83 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
   Widget build(BuildContext context) {
     final k = context.t;
     final guide = widget.guide;
-    final overview = <Widget>[
-      if (guide.isEmergency && _canCall)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: SizedBox(
-            height: 68,
-            child: FilledButton.icon(
-              key: const ValueKey('guide-call'),
-              style: FilledButton.styleFrom(
-                backgroundColor: k.emergency,
-                foregroundColor: Colors.white,
-                textStyle: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              onPressed: _call,
-              icon: const Icon(Icons.call, size: 28),
-              label: const Text('Call emergency services'),
-            ),
-          ),
-        ),
-      _card(
-        context,
-        Text(
-          guide.emergency,
-          style: TextStyle(
-            color: guide.isEmergency ? k.emergency : k.text,
-            fontWeight: FontWeight.w700,
-            fontSize: 16,
-            height: 1.4,
-          ),
-        ),
-      ),
-      if (guide.signs.isNotEmpty) ...[
-        _heading(context, 'Signs'),
-        _card(
-          context,
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final sign in guide.signs)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: Text(
-                    sign,
-                    style: TextStyle(
-                      color: k.text,
-                      fontSize: 16,
-                      height: 1.35,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ],
-    ];
-    final steps = <Widget>[
-      _heading(context, guide.actionsHeading),
-      _card(
-        context,
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            for (var i = 0; i < guide.actions.length; i++)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: Text(
-                  '${guide.numberedActions ? '${i + 1}.' : '•'} ${guide.actions[i]}',
-                  style: TextStyle(
-                    color: k.text,
-                    fontSize: 16,
-                    height: 1.35,
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-      _GuideSource(guide: guide),
-    ];
     return Scaffold(
       appBar: AppBar(title: Text(guide.title)),
       body: FirstAidFrame(builder: (context, split) {
-        if (!split) {
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-            children: [...overview, ...steps],
-          );
-        }
-        return FirstAidColumns(
-          left: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: overview),
-          right: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: steps),
+        final body = Theme.of(context).textTheme.bodyLarge?.copyWith(
+          color: k.text, fontSize: split ? 20 : 16, height: 1.45,
+        );
+        final alert = guide.isEmergency ? k.emergency : k.accent;
+        final actions = guide.actions.skip(split && guide.firstActionInSummary ? 1 : 0).toList();
+        final signs = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _heading(context, 'Signs'),
+          for (final sign in guide.signs)
+            Padding(padding: const EdgeInsets.only(bottom: 14), child: Text(sign, style: body)),
+        ]);
+        final steps = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _heading(context, guide.actionsHeading),
+          for (final (i, action) in actions.indexed)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                SizedBox(width: 38, child: Text(guide.numberedActions ? '${i + 1}.' : '•',
+                    style: body?.copyWith(color: k.accent, fontWeight: FontWeight.bold))),
+                Expanded(child: Text(action, style: body)),
+              ]),
+            ),
+          _GuideSource(guide: guide),
+        ]);
+        return SingleChildScrollView(
+          padding: split ? const EdgeInsets.only(bottom: 32) : const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: split && guide.signs.isNotEmpty ? 1200 : 840),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Container(
+                  decoration: BoxDecoration(
+                    border: Border(left: BorderSide(width: 4, color: alert)),
+                    color: alert.withValues(alpha: .08),
+                  ),
+                  padding: EdgeInsets.all(split ? 24 : 16),
+                  child: Text(guide.emergency, style: body?.copyWith(
+                    fontSize: split ? 25 : 17, fontWeight: FontWeight.w700,
+                  )),
+                ),
+                if (guide.isEmergency && _canCall)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: FilledButton.icon(
+                        key: const ValueKey('guide-call'),
+                        style: FilledButton.styleFrom(backgroundColor: k.emergency, foregroundColor: Colors.white),
+                        onPressed: _call, icon: const Icon(Icons.call),
+                        label: const Text('Call emergency services'),
+                      ),
+                    ),
+                  ),
+                if (guide.signs.isNotEmpty && split)
+                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Expanded(flex: 2, child: signs),
+                    const SizedBox(width: 48),
+                    Expanded(flex: 3, child: steps),
+                  ])
+                else ...[
+                  if (guide.signs.isNotEmpty) signs,
+                  steps,
+                ],
+              ]),
+            ),
+          ),
         );
       }),
     );
   }
 
   Widget _heading(BuildContext context, String text) => Padding(
-    padding: const EdgeInsets.fromLTRB(2, 20, 2, 8),
-    child: Text(
-      text,
-      style: TextStyle(
-        fontSize: 22,
-        fontWeight: FontWeight.w700,
-        color: context.t.text,
-      ),
-    ),
-  );
-  Widget _card(BuildContext context, Widget child) => Card(
-    margin: EdgeInsets.zero,
-    child: Padding(padding: const EdgeInsets.all(16), child: child),
+    padding: const EdgeInsets.only(top: 24, bottom: 10),
+    child: Text(text, style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold)),
   );
 }
 
