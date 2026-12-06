@@ -17,7 +17,12 @@ class TcccCardsScreen extends StatefulWidget {
 class _TcccCardsScreenState extends State<TcccCardsScreen> {
   late Future<TcccListing> _records = widget.store.list();
   String? _selectedId;
-  void _refresh() => setState(() => _records = widget.store.list());
+  void _refresh() {
+    final updated = widget.store.list();
+    setState(() {
+      _records = updated;
+    });
+  }
   Future<void> _open(TcccRecord? record) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
