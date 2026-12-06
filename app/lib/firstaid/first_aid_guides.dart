@@ -230,11 +230,13 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
           for (final (i, action) in actions.indexed)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                SizedBox(width: 38, child: Text(guide.numberedActions ? '${i + 1}.' : '•',
-                    style: body?.copyWith(color: k.accent, fontWeight: FontWeight.bold))),
-                Expanded(child: Text(action, style: body)),
-              ]),
+              child: split
+                  ? MergeSemantics(child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      SizedBox(width: 38, child: Text(guide.numberedActions ? '${i + 1}.' : '•',
+                          style: body?.copyWith(color: k.accent, fontWeight: FontWeight.bold))),
+                      Expanded(child: Text(action, style: body)),
+                    ]))
+                  : Text("${guide.numberedActions ? '${i + 1}.' : '•'} $action", style: body),
             ),
           _GuideSource(guide: guide),
         ]);
