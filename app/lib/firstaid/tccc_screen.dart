@@ -7,9 +7,98 @@ import 'tccc_store.dart';
 import 'tccc_details.dart';
 import 'tccc_export.dart';
 
+/// Where on the body a mark sits, from its place on the diagram (the patient's own left and right).
+String tcccMarkRegion(TcccMark m) {
+  final front = m.side == 'front';
+  final dx = (m.x - .5).abs();
+  final patientRight = front ? m.x < .5 : m.x > .5;
+  final side = patientRight ? 'right' : 'left';
+  final y = m.y;
+  if (y < .11) return 'head';
+  if (y < .16) return 'neck';
+  if (dx > .2 && y < .58) return y < .47 ? '$side arm' : '$side hand';
+  if (y < .38) return front ? 'chest' : 'upper back';
+  if (y < .5) return front ? 'abdomen' : 'lower back';
+  if (y < .58) return front ? 'groin' : 'buttocks';
+  if (y < .76) return '$side thigh';
+  if (y < .92) return '$side lower leg';
+  return '$side foot';
+}
+
+/// One mark as a line: "1 Front, groin: GSW" or "2 Back, upper back: No details yet".
+String tcccMarkLine(TcccRecord record, TcccMark m) {
+  final details = [...m.mechanisms, if (m.tqLimb != null) 'Tourniquet'].join(' + ');
+  return '${record.marks.indexOf(m) + 1} ${m.side == 'front' ? 'Front' : 'Back'}, ${tcccMarkRegion(m)}: ${details.isEmpty ? 'No details yet' : details}';
+}
+
+/// One side of the body with its numbered marks, small (the saved-cards preview).
+class _BodyThumb extends StatelessWidget {
+  const _BodyThumb({super.key, required this.record, required this.side});
+  final TcccRecord record;
+  final String side;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = side == 'front' ? const Size(314, 694) : const Size(315, 699);
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Text(side == 'front' ? 'Front' : 'Back', style: Theme.of(context).textTheme.labelLarge),
+      const SizedBox(height: 4),
+      Flexible(child: AspectRatio(
+        aspectRatio: size.width / size.height,
+        child: ColoredBox(
+          color: Colors.white,
+          child: LayoutBuilder(builder: (context, box) => Stack(children: [
+            Positioned.fill(child: Image.asset('assets/firstaid/tccc-$side.png', fit: BoxFit.fill, gaplessPlayback: true)),
+            for (final m in record.marks.where((m) => m.side == side))
+              Positioned(
+                left: m.x * box.maxWidth - 11,
+                top: m.y * box.maxHeight - 11,
+                child: _MarkBadge(number: record.marks.indexOf(m) + 1, size: 22),
+              ),
+          ])),
+        ),
+      )),
+    ]);
+  }
+}
+
+/// The red X of a mark with its number.
+class _MarkBadge extends StatelessWidget {
+  const _MarkBadge({super.key, required this.number, required this.size});
+  final int number;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: size,
+    height: size,
+    child: Stack(clipBehavior: Clip.none, alignment: Alignment.center, children: [
+      Container(
+        decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.red.withValues(alpha: .12), border: Border.all(color: Colors.red.shade800)),
+        alignment: Alignment.center,
+        child: Text('×', style: TextStyle(color: Colors.red.shade800, fontSize: size * .55, fontWeight: FontWeight.bold, height: 1)),
+      ),
+      Positioned(
+        right: -size * .12,
+        top: -size * .12,
+        child: Container(
+          constraints: BoxConstraints(minWidth: size * .42, minHeight: size * .42),
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          decoration: BoxDecoration(color: Colors.red.shade800, borderRadius: BorderRadius.circular(size)),
+          alignment: Alignment.center,
+          child: Text('$number', style: TextStyle(color: Colors.white, fontSize: math.max(9, size * .3), fontWeight: FontWeight.bold, height: 1)),
+        ),
+      ),
+    ]),
+  );
+}
+
 class TcccCardsScreen extends StatefulWidget {
-  const TcccCardsScreen({super.key, required this.store});
+  const TcccCardsScreen({super.key, required this.store, this.exporter});
   final TcccStore store;
+
+  /// How a card becomes a PDF (the real exporter when null).
+  final Future<bool> Function(TcccRecord)? exporter;
   @override
   State<TcccCardsScreen> createState() => _TcccCardsScreenState();
 }
@@ -59,10 +148,36 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
       await widget.store.delete(r.id);
       if (mounted) {
         _refresh();
-        _message(context, 'Card deleted');
+        _message(context, 'Card deleted', lift: false);
       }
     } catch (_) {
-      if (mounted) _message(context, "Couldn't delete the card. Try again.");
+      if (mounted) _message(context, "Couldn't delete the card. Try again.", lift: false);
+    }
+  }
+
+  Future<void> _export(TcccRecord r) async {
+    final agreed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Export two-sided PDF?'),
+        content: const Text(
+          'The PDF contains the details recorded on this card, including patient information. Choose where to save it next.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Export PDF')),
+        ],
+      ),
+    );
+    if (agreed != true || !mounted) return;
+    try {
+      final export = widget.exporter ?? (c) => exportTcccPdf(c, diagnostics: widget.store.diagnostics);
+      final saved = await export(r.copy());
+      if (mounted) _message(context, saved ? 'PDF exported' : 'Export canceled', lift: false);
+    } on TcccExportException catch (e) {
+      if (mounted) _message(context, e.message, lift: false);
+    } catch (_) {
+      if (mounted) _message(context, "Couldn't export the PDF. The card is unchanged.", lift: false);
     }
   }
 
@@ -75,7 +190,8 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
         '${r.marks.length} injury marks · ${r.updated.substring(0, 10)}',
       ),
       onTap: split ? () => setState(() => _selectedId = r.id) : () => _open(r),
-      trailing: IconButton(
+      // Beside a preview, delete lives in the preview's menu; a phone has no preview.
+      trailing: split ? null : IconButton(
         tooltip: 'Delete card',
         onPressed: () => _delete(r),
         icon: const Icon(Icons.delete_outline),
@@ -94,9 +210,47 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
       key: ValueKey('tccc-preview-${record.id}'),
       primary: false,
       children: [
-        Text(record.title, style: type.headlineMedium),
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(child: Text(record.title, style: type.headlineMedium)),
+          PopupMenuButton<String>(
+            key: const ValueKey('tccc-preview-menu'),
+            tooltip: 'Card actions',
+            onSelected: (v) {
+              if (v == 'delete') _delete(record);
+            },
+            itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('Delete card'))],
+          ),
+        ]),
         const SizedBox(height: 8),
         Text('Updated ${record.updated.substring(0, 10)} · ${record.marks.length} injury marks'),
+        const SizedBox(height: 12),
+        Wrap(spacing: 12, runSpacing: 8, children: [
+          FilledButton.icon(
+            key: const ValueKey('tccc-open-selected'),
+            icon: const Icon(Icons.edit_outlined),
+            label: const Text('Open card'),
+            onPressed: () => _open(record),
+          ),
+          OutlinedButton.icon(
+            key: const ValueKey('tccc-export-selected'),
+            icon: const Icon(Icons.picture_as_pdf_outlined),
+            label: const Text('Export PDF'),
+            onPressed: () => _export(record),
+          ),
+        ]),
+        const SizedBox(height: 16),
+        SizedBox(
+          height: 300,
+          child: Row(mainAxisAlignment: MainAxisAlignment.start, children: [
+            _BodyThumb(key: ValueKey('tccc-thumb-front-${record.id}'), record: record, side: 'front'),
+            const SizedBox(width: 24),
+            _BodyThumb(key: ValueKey('tccc-thumb-back-${record.id}'), record: record, side: 'back'),
+          ]),
+        ),
+        const SizedBox(height: 12),
+        if (record.marks.isEmpty) const Text('No injury marks.'),
+        for (final m in record.marks)
+          Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(tcccMarkLine(record, m), style: type.bodyLarge)),
         const Divider(height: 32),
         for (final (label, value) in info)
           Padding(
@@ -106,15 +260,6 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
               SelectableText(value, style: type.bodyLarge),
             ]),
           ),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: FilledButton.icon(
-            key: const ValueKey('tccc-open-selected'),
-            icon: const Icon(Icons.edit_outlined),
-            label: const Text('Open card'),
-            onPressed: () => _open(record),
-          ),
-        ),
       ],
     );
   }
@@ -197,7 +342,7 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('TCCC cards')),
+    appBar: AppBar(title: const Text('Casualty cards')),
     body: FirstAidFrame(builder: (context, split) {
       if (!split) {
         return Scaffold(
@@ -228,10 +373,15 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
   );
 }
 
-void _message(BuildContext context, String text) =>
+/// Floats above the fixed bottom bar instead of covering Save.
+const _kSnackMargin = EdgeInsets.fromLTRB(16, 0, 16, 84);
+
+void _message(BuildContext context, String text, {bool lift = true}) =>
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+      ..showSnackBar(lift
+          ? SnackBar(content: Text(text), behavior: SnackBarBehavior.floating, margin: _kSnackMargin)
+          : SnackBar(content: Text(text)));
 
 class TcccEditor extends StatefulWidget {
   const TcccEditor({
@@ -476,27 +626,32 @@ class _TcccEditorState extends State<TcccEditor> {
     }
   }
 
-  Widget _saveButton() => SizedBox(
-    width: double.infinity,
-    height: 50,
-    child: FilledButton(
-      key: const ValueKey('tccc-save'),
-      onPressed: _busy ? null : _save,
-      child: Text(_busy ? 'Saving…' : 'Save card'),
-    ),
+  /// The one Save, fixed at the bottom of the screen whatever else is open.
+  Widget _saveBar() => FirstAidBottomBar(
+    child: Row(children: [
+      TextButton(onPressed: _busy ? null : _details, child: const Text('Details')),
+      const SizedBox(width: 12),
+      Expanded(child: SizedBox(
+        height: 48,
+        child: FilledButton(
+          key: const ValueKey('tccc-save'),
+          onPressed: _busy ? null : _save,
+          child: Text(_busy ? 'Saving…' : 'Save card'),
+        ),
+      )),
+    ]),
   );
   Widget _map() => LayoutBuilder(
     builder: (context, box) {
       _mapSize = box.biggest;
+      // The body keeps a margin all round so a mark at its edge is never cut off.
+      final area = Rect.fromLTWH(30, 30, math.max(1, box.maxWidth - 60), math.max(1, box.maxHeight - 60));
       final fit = applyBoxFit(
         BoxFit.contain,
         _side == 'front' ? const Size(314, 694) : const Size(315, 699),
-        box.biggest,
+        area.size,
       );
-      _bodyRect = Alignment.center.inscribe(
-        fit.destination,
-        Offset.zero & box.biggest,
-      );
+      _bodyRect = Alignment.center.inscribe(fit.destination, area);
       return ClipRRect(
         borderRadius: BorderRadius.circular(14),
         child: ColoredBox(
@@ -529,24 +684,10 @@ class _TcccEditorState extends State<TcccEditor> {
                         top: _bodyRect.top + m.y * _bodyRect.height - 30,
                         child: GestureDetector(
                           onTap: () => _select(m),
-                          child: Container(
+                          child: _MarkBadge(
                             key: ValueKey('tccc-mark-${m.id}'),
-                            width: 60,
-                            height: 60,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: Colors.red.withValues(alpha: .12),
-                              border: Border.all(color: Colors.red.shade800),
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              '×',
-                              style: TextStyle(
-                                color: Colors.red.shade800,
-                                fontSize: 32,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
+                            number: _record.marks.indexOf(m) + 1,
+                            size: 60,
                           ),
                         ),
                       ),
@@ -593,6 +734,8 @@ class _TcccEditorState extends State<TcccEditor> {
                       });
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
+                          behavior: SnackBarBehavior.floating,
+                          margin: _kSnackMargin,
                           content: const Text('Mark removed'),
                           action: SnackBarAction(
                             label: 'Undo',
@@ -789,8 +932,6 @@ class _TcccEditorState extends State<TcccEditor> {
                   ),
                 ),
               ),
-              const SizedBox(height: 8),
-              _saveButton(),
             ],
           ),
         ),
@@ -804,9 +945,9 @@ class _TcccEditorState extends State<TcccEditor> {
         children: [
           Expanded(
             child: SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(value: 'front', label: Text('Front')),
-                ButtonSegment(value: 'back', label: Text('Back')),
+              segments: [
+                ButtonSegment(value: 'front', label: Text('Front (${_record.marks.where((m) => m.side == 'front').length})')),
+                ButtonSegment(value: 'back', label: Text('Back (${_record.marks.where((m) => m.side == 'back').length})')),
               ],
               selected: {_side},
               onSelectionChanged: (v) {
@@ -838,9 +979,8 @@ class _TcccEditorState extends State<TcccEditor> {
   List<Widget> _markChips() => [
     for (final m in _record.marks)
       ActionChip(
-        label: Text(
-          'Mark ${_record.marks.indexOf(m) + 1}: ${[...m.mechanisms, if (m.tqLimb != null) 'Tourniquet'].join(' + ')}',
-        ),
+        key: ValueKey('tccc-chip-${m.id}'),
+        label: Text(tcccMarkLine(_record, m)),
         onPressed: () {
           setState(() => _side = m.side);
           _select(m);
@@ -852,15 +992,7 @@ class _TcccEditorState extends State<TcccEditor> {
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
       child: Column(
         children: [
-          Row(
-            children: [
-              Expanded(child: Text(_record.title)),
-              TextButton(
-                onPressed: _details,
-                child: const Text('More details'),
-              ),
-            ],
-          ),
+          Align(alignment: Alignment.centerLeft, child: Text(_record.title)),
           if (_record.marks.isNotEmpty)
             if (split)
               Wrap(spacing: 8, runSpacing: 4, children: _markChips())
@@ -892,7 +1024,6 @@ class _TcccEditorState extends State<TcccEditor> {
                 'Review retained tourniquet details',
               ),
             ),
-          _saveButton(),
         ],
       ),
     );
@@ -920,7 +1051,7 @@ class _TcccEditorState extends State<TcccEditor> {
     child: Scaffold(
       appBar: AppBar(
         leading: BackButton(onPressed: _back),
-        title: Text(_exists ? 'TCCC card' : 'New TCCC card'),
+        title: Text(_exists ? 'Casualty card' : 'New casualty card'),
         actions: [
           PopupMenuButton<String>(
             enabled: !_busy,
@@ -944,10 +1075,13 @@ class _TcccEditorState extends State<TcccEditor> {
           ),
         ],
       ),
+      // The bar is part of the body, not the scaffold's bottom bar, so it rises above the keyboard.
       body: AbsorbPointer(
         absorbing: _busy,
-        child: SafeArea(
+        child: Column(children: [
+          Expanded(child: SafeArea(
           top: false,
+          bottom: false,
           child: FirstAidFrame(builder: (context, split) => LayoutBuilder(
             builder: (context, box) {
               if (split) {
@@ -968,8 +1102,9 @@ class _TcccEditorState extends State<TcccEditor> {
               ]));
               return height > box.maxHeight ? SingleChildScrollView(child: editor) : editor;
             },
-          )),
-        ),
+          )))),
+          _saveBar(),
+        ]),
       ),
     ),
   );

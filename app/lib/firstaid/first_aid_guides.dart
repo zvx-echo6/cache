@@ -19,6 +19,8 @@ class FirstAidGuide {
     this.numberedActions = true,
     this.chokingAudience,
     this.firstActionInSummary = false,
+    this.linkedTool,
+    this.signsFirstOnPhone = false,
   });
 
   final String title, subtitle, emergency;
@@ -28,7 +30,32 @@ class FirstAidGuide {
   final String actionsHeading;
   final String? chokingAudience;
   final bool firstActionInSummary;
+
+  /// The tool this guide leads on to (`kLinkedToolCpr`), shown as a button in the guide's bottom bar; null for none.
+  final String? linkedTool;
+
+  /// On a phone the signs come above the steps (choking, stroke: you must recognise it first); otherwise below them.
+  final bool signsFirstOnPhone;
 }
+
+/// The linked tool that opens the CPR metronome.
+const String kLinkedToolCpr = 'cpr';
+
+/// The order guides are listed in on the First aid home, at every size. The kit is not an emergency guide; it sits under "Prepare and record".
+const List<String> kFirstAidHomeOrder = [
+  'Choking: adults and children',
+  'Choking: infants',
+  'Severe bleeding',
+  'Stroke',
+  'Heart attack',
+  'Heat illness',
+  'Poisoning',
+];
+
+/// The emergency guides in home order.
+List<FirstAidGuide> firstAidHomeGuides() => [
+  for (final title in kFirstAidHomeOrder) firstAidGuides.singleWhere((g) => g.title == title),
+];
 
 const firstAidGuides = <FirstAidGuide>[
   FirstAidGuide(
@@ -64,6 +91,7 @@ const firstAidGuides = <FirstAidGuide>[
     'National Institute of Neurological Disorders and Stroke, Signs and Symptoms',
     'https://www.ninds.nih.gov/health-information/stroke/signs-and-symptoms',
     firstActionInSummary: true,
+    signsFirstOnPhone: true,
   ),
   FirstAidGuide(
     'Heart attack',
@@ -82,6 +110,7 @@ const firstAidGuides = <FirstAidGuide>[
     ],
     'National Heart, Lung, and Blood Institute, Heart Attack Symptoms',
     'https://www.nhlbi.nih.gov/health/heart-attack/symptoms',
+    linkedTool: kLinkedToolCpr,
   ),
   FirstAidGuide(
     'Heat illness',
@@ -132,6 +161,8 @@ const firstAidGuides = <FirstAidGuide>[
     "American Red Cross, Adult and Child Choking; American Heart Association, 2025 guidance",
     "https://www.redcross.org/take-a-class/resources/learn-first-aid/adult-child-choking",
     chokingAudience: "Adults and children",
+    linkedTool: kLinkedToolCpr,
+    signsFirstOnPhone: true,
   ),
   FirstAidGuide(
     "Choking: infants",
@@ -152,6 +183,8 @@ const firstAidGuides = <FirstAidGuide>[
     "American Heart Association, 2025 Pediatric Basic Life Support, Foreign-Body Airway Obstruction",
     "https://cpr.heart.org/en/resuscitation-science/cpr-and-ecc-guidelines/pediatric-basic-life-support",
     chokingAudience: "Infants",
+    linkedTool: kLinkedToolCpr,
+    signsFirstOnPhone: true,
   ),
   FirstAidGuide(
     "First-aid kit",
@@ -181,10 +214,14 @@ class FirstAidGuideScreen extends StatefulWidget {
     required this.guide,
     this.canCall,
     this.openDialer,
+    this.onStartCpr,
   });
   final FirstAidGuide guide;
   final bool? canCall;
   final Future<bool> Function()? openDialer;
+
+  /// Opens the CPR metronome (for a guide whose [FirstAidGuide.linkedTool] is CPR).
+  final VoidCallback? onStartCpr;
 
   @override
   State<FirstAidGuideScreen> createState() => _FirstAidGuideScreenState();
@@ -193,28 +230,15 @@ class FirstAidGuideScreen extends StatefulWidget {
 class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
   bool get _canCall => widget.canCall ?? emergencyDialerAvailable;
 
-  Future<void> _call() async {
-    final ok = await (widget.openDialer ?? () => openEmergencyDialer())();
-    if (!ok && mounted) {
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(
-            content: Text(
-              "Couldn't open the phone app. Dial the emergency number yourself.",
-            ),
-          ),
-        );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final guide = widget.guide;
+    final linksCpr = guide.linkedTool == kLinkedToolCpr && widget.onStartCpr != null;
     return Scaffold(
       appBar: AppBar(title: Text(guide.title)),
-      body: FirstAidFrame(builder: (context, split) {
+      bottomNavigationBar: FirstAidBottomBar(child: _bar(context, linksCpr)),
+      body: FirstAidFrame(desktopMaxWidth: 1100, builder: (context, split) {
         final body = Theme.of(context).textTheme.bodyLarge?.copyWith(
           color: k.text, fontSize: split ? 20 : 16, height: 1.45,
         );
@@ -225,67 +249,86 @@ class _FirstAidGuideScreenState extends State<FirstAidGuideScreen> {
           for (final sign in guide.signs)
             Padding(padding: const EdgeInsets.only(bottom: 14), child: Text(sign, style: body)),
         ]);
+        final numberStyle = body?.copyWith(color: k.accent, fontWeight: FontWeight.bold, fontSize: split ? 22 : 18);
         final steps = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           _heading(context, guide.actionsHeading),
           for (final (i, action) in actions.indexed)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: split
-                  ? MergeSemantics(child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      SizedBox(width: 38, child: Text(guide.numberedActions ? '${i + 1}.' : '•',
-                          style: body?.copyWith(color: k.accent, fontWeight: FontWeight.bold))),
-                      Expanded(child: Text(action, style: body)),
-                    ]))
-                  : Text("${guide.numberedActions ? '${i + 1}.' : '•'} $action", style: body),
+              child: MergeSemantics(child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                SizedBox(
+                  width: split ? 40 : 30,
+                  child: Text(guide.numberedActions ? '${i + 1}.' : '•', key: ValueKey('guide-step-number-$i'), style: numberStyle),
+                ),
+                Expanded(child: Text(action, style: body)),
+              ])),
             ),
-          _GuideSource(guide: guide),
         ]);
         return SingleChildScrollView(
-          padding: split ? const EdgeInsets.only(bottom: 32) : const EdgeInsets.fromLTRB(16, 8, 16, 24),
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: split && guide.signs.isNotEmpty ? 1200 : 840),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Container(
-                  decoration: BoxDecoration(
-                    border: Border(left: BorderSide(width: 4, color: alert)),
-                    color: alert.withValues(alpha: .08),
-                  ),
-                  padding: EdgeInsets.all(split ? 24 : 16),
-                  child: Text(guide.emergency, style: body?.copyWith(
-                    fontSize: split ? 25 : 17, fontWeight: FontWeight.w700,
-                  )),
-                ),
-                if (guide.isEmergency && _canCall)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: FilledButton.icon(
-                        key: const ValueKey('guide-call'),
-                        style: FilledButton.styleFrom(backgroundColor: k.emergency, foregroundColor: Colors.white),
-                        onPressed: _call, icon: const Icon(Icons.call),
-                        label: const Text('Call emergency services'),
-                      ),
-                    ),
-                  ),
-                if (guide.signs.isNotEmpty && split)
-                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Expanded(flex: 2, child: signs),
-                    const SizedBox(width: 48),
-                    Expanded(flex: 3, child: steps),
-                  ])
-                else ...[
-                  if (guide.signs.isNotEmpty) signs,
-                  steps,
+          padding: split ? const EdgeInsets.only(bottom: 16) : const EdgeInsets.fromLTRB(16, 8, 16, 16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Container(
+              decoration: BoxDecoration(
+                border: Border(left: BorderSide(width: 4, color: alert)),
+                color: alert.withValues(alpha: .08),
+              ),
+              padding: EdgeInsets.all(split ? 24 : 16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(guide.emergency, style: body?.copyWith(
+                  fontSize: split ? 25 : 17, fontWeight: FontWeight.w700,
+                )),
+                if (guide.isEmergency) ...[
+                  const SizedBox(height: 10),
+                  EmergencyNumberLine(canCall: _canCall),
                 ],
               ]),
             ),
-          ),
+            if (guide.isEmergency && _canCall)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: FilledButton.icon(
+                    key: const ValueKey('guide-call'),
+                    style: FilledButton.styleFrom(backgroundColor: k.emergency, foregroundColor: Colors.white),
+                    onPressed: () => dialEmergency(context, widget.openDialer), icon: const Icon(Icons.call),
+                    label: const Text('Call emergency services'),
+                  ),
+                ),
+              ),
+            if (split)
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(flex: 3, child: steps),
+                const SizedBox(width: 48),
+                Expanded(flex: 2, child: guide.signs.isNotEmpty ? signs : const SizedBox.shrink()),
+              ])
+            else ...[
+              if (guide.signs.isNotEmpty && guide.signsFirstOnPhone) signs,
+              steps,
+              if (guide.signs.isNotEmpty && !guide.signsFirstOnPhone) signs,
+            ],
+          ]),
         );
       }),
     );
+  }
+
+  Widget _bar(BuildContext context, bool linksCpr) {
+    final source = _GuideSource(guide: widget.guide);
+    if (!linksCpr) return Align(alignment: Alignment.centerLeft, heightFactor: 1, child: source);
+    final button = SizedBox(
+      height: 52,
+      child: FilledButton.icon(
+        key: const ValueKey('guide-start-cpr'),
+        onPressed: widget.onStartCpr,
+        icon: const Icon(Icons.monitor_heart_outlined),
+        label: const Text('Start CPR', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+      ),
+    );
+    if (MediaQuery.sizeOf(context).width >= 600) {
+      return Row(children: [Expanded(child: source), const SizedBox(width: 16), button]);
+    }
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [button, source]);
   }
 
   Widget _heading(BuildContext context, String text) => Padding(
@@ -299,11 +342,11 @@ class _GuideSource extends StatelessWidget {
   final FirstAidGuide guide;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(top: 12),
-    child: InkWell(
-      key: const ValueKey('guide-source'),
-      onTap: () => openWebLink(context, guide.url),
+  Widget build(BuildContext context) => InkWell(
+    key: const ValueKey('guide-source'),
+    onTap: () => openWebLink(context, guide.url),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
       child: Text(
         'Source: ${guide.source}',
         style: TextStyle(fontSize: 13, color: context.t.secondary),

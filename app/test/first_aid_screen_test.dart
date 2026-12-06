@@ -6,6 +6,7 @@ import 'package:cache/firstaid/cpr_metronome.dart';
 import 'package:cache/firstaid/cpr_prefs.dart';
 import 'package:cache/firstaid/emergency_number.dart';
 import 'package:cache/firstaid/first_aid_guides.dart';
+import 'package:cache/firstaid/first_aid_layout.dart';
 import 'package:cache/firstaid/first_aid_screen.dart';
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/layout/modules.dart';
@@ -86,8 +87,8 @@ void main() {
     await tester.runAsync(prefs.init);
     await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: FirstAidScreen(prefs: prefs, canCall: true)));
     expect(find.text('First aid'), findsOneWidget);
-    expect(find.text('CPR metronome'), findsOneWidget);
-    expect(find.text('Keeps the beat for chest compressions'), findsOneWidget);
+    expect(find.text('Start CPR'), findsOneWidget);
+    expect(find.byKey(const ValueKey('first-aid-call')), findsOneWidget, reason: 'the call is pinned where a phone has a dialer');
     await tester.tap(find.byKey(const ValueKey('first-aid-cpr')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('cpr-start')), findsOneWidget);
@@ -108,8 +109,12 @@ void main() {
           home: FirstAidScreen(prefs: prefs, canCall: false),
         ),
       );
-      expect(find.text('CPR metronome'), findsOneWidget);
-      expect(find.text('Guides'), findsOneWidget);
+      expect(find.text('Start CPR'), findsOneWidget);
+      expect(find.text('What is happening?'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Prepare and record'), 200, scrollable: find.byType(Scrollable).first);
+      expect(find.text('Casualty cards'), findsOneWidget);
+      expect(find.textContaining('TCCC'), findsNothing);
+      await tester.scrollUntilVisible(find.text('What is happening?'), -200, scrollable: find.byType(Scrollable).first);
       for (final guide in firstAidGuides) {
         final row = find.byKey(ValueKey('first-aid-guide-${guide.title}'));
         await tester.scrollUntilVisible(row, 200, scrollable: find.byType(Scrollable).first);
@@ -161,6 +166,7 @@ void main() {
           ),
         ),
       );
+      await tester.ensureVisible(find.byKey(const ValueKey('first-aid-guide-Stroke')));
       await tester.tap(find.byKey(const ValueKey('first-aid-guide-Stroke')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('guide-call')));
@@ -298,7 +304,7 @@ void main() {
       expect(find.textContaining('/ 30'), findsNothing);
       expect(find.text('Keep pushing until help arrives'), findsOneWidget);
       expect(find.text('01:01'), findsOneWidget);
-      expect(find.text('110 per minute'), findsOneWidget);
+      expect(find.text('110/min'), findsOneWidget);
       expect(find.byKey(const ValueKey('cpr-stop')), findsOneWidget);
       expect(call, findsOneWidget);
       expect(r.awake.on, isTrue);
@@ -319,12 +325,13 @@ void main() {
       await r.advance(tester, Duration(microseconds: (13 * kCprBeatMicros).round()));
       expect(find.text('Give 2 breaths'), findsOneWidget);
       expect(find.text('One second each. Watch the chest rise.'), findsOneWidget);
-      expect(find.text('Pushing starts again in 5'), findsOneWidget);
+      expect(find.text('5'), findsOneWidget, reason: 'the countdown is shown once');
+      expect(find.textContaining('Pushing starts again in'), findsNothing);
       expect(find.byKey(const ValueKey('cpr-continue')), findsOneWidget);
       expect(find.byKey(const ValueKey('cpr-stop')), findsOneWidget);
       expect(call, findsOneWidget, reason: 'Call is on the breaths screen too');
       await r.advance(tester, const Duration(seconds: 1));
-      expect(find.text('Pushing starts again in 4'), findsOneWidget);
+      expect(find.text('4'), findsOneWidget);
       await r.advance(tester, const Duration(seconds: 4));
       expect(find.text('1 / 30'), findsOneWidget, reason: 'pushing starts by itself, counting from 1');
       await r.done(tester);
@@ -396,9 +403,11 @@ void main() {
       final r = _Rig();
       await r.show(tester, canCall: false);
       expect(call, findsNothing);
+      expect(find.text(kUseAPhoneText), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('cpr-start')));
       await tester.pump();
       expect(call, findsNothing);
+      expect(find.textContaining('Emergency number: 911'), findsOneWidget, reason: 'the number is still shown as text while running');
       await r.done(tester);
     });
 
