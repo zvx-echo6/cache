@@ -32,6 +32,17 @@ class _Cards extends TcccStore {
 }
 
 void main() {
+  // Chrome CI can omit Flutter's console dump. Preserve the original error in
+  // the test report as well, including the assertion location.
+  final originalReporter = reportTestException;
+  setUpAll(() {
+    reportTestException = (details, description) {
+      printOnFailure('${details.exceptionAsString()}\n${details.stack}');
+      originalReporter(details, description);
+    };
+  });
+  tearDownAll(() => reportTestException = originalReporter);
+
   testWidgets('desktop index opens each choking audience and keeps the stroke alert above its steps', (tester) async {
     final prefs = CprPrefs();
     addTearDown(prefs.dispose);

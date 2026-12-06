@@ -62,15 +62,14 @@ class FirstAidScreen extends StatelessWidget {
           ? const Row(mainAxisSize: MainAxisSize.min, children: [Icon(Icons.menu_book_outlined), SizedBox(width: 12), Text('Cache')])
           : const Text('First aid')),
       body: FirstAidFrame(desktopMaxWidth: 1760, builder: (context, split) => split
-          ? _desktopHome(context)
+          ? _desktopHome(context, broad: box.maxWidth >= 1400)
           : _compactHome(context)),
     );
   });
 
-  Widget _desktopHome(BuildContext context) {
+  Widget _desktopHome(BuildContext context, {required bool broad}) {
     final k = context.t;
     final type = Theme.of(context).textTheme;
-    final broad = MediaQuery.sizeOf(context).width >= 1400;
     final title = type.titleLarge?.copyWith(fontWeight: FontWeight.w700, fontSize: broad ? 36 : 26);
     final section = type.headlineMedium?.copyWith(fontWeight: FontWeight.w700, fontSize: broad ? 40 : 30);
     final topics = firstAidGuides.where((g) => g.isEmergency && g.chokingAudience == null);
