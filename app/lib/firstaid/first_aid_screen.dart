@@ -1,5 +1,6 @@
 // First aid tools, guides and the CPR session view.
 
+import 'dart:math' as math;
 import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart';
@@ -50,185 +51,96 @@ class FirstAidScreen extends StatelessWidget {
   ));
 
   void _openGuide(BuildContext context, FirstAidGuide guide) => Navigator.of(context).push(MaterialPageRoute<void>(
-    builder: (_) => FirstAidGuideScreen(guide: guide, canCall: canCall, openDialer: openDialer),
+    builder: (_) => FirstAidGuideScreen(guide: guide, canCall: canCall, openDialer: openDialer, onStartCpr: () => _openCpr(context)),
   ));
 
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
-    final contentHeight = box.maxHeight - kToolbarHeight - MediaQuery.paddingOf(context).top;
-    final wide = FirstAidFrame.fits(context, box.maxWidth, contentHeight);
-    return Scaffold(
-      appBar: AppBar(title: wide
-          ? const Row(mainAxisSize: MainAxisSize.min, children: [Icon(Icons.menu_book_outlined), SizedBox(width: 12), Text('Cache')])
-          : const Text('First aid')),
-      body: FirstAidFrame(desktopMaxWidth: 1760, builder: (context, split) => split
-          ? _desktopHome(context, broad: box.maxWidth >= 1400)
-          : _compactHome(context)),
-    );
-  });
+  bool get _canCall => canCall ?? emergencyDialerAvailable;
 
-  Widget _desktopHome(BuildContext context, {required bool broad}) {
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('First aid')),
+    // On a phone the call is pinned where a thumb reaches it.
+    bottomNavigationBar: _canCall
+        ? FirstAidBottomBar(child: SizedBox(
+            height: 56,
+            child: FilledButton.icon(
+              key: const ValueKey('first-aid-call'),
+              style: FilledButton.styleFrom(backgroundColor: context.t.emergency, foregroundColor: Colors.white),
+              onPressed: () => dialEmergency(context, openDialer),
+              icon: const Icon(Icons.call),
+              label: Text('Call ${currentEmergencyNumber()}', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
+            ),
+          ))
+        : null,
+    body: FirstAidFrame(desktopMaxWidth: 1100, builder: (context, split) => _home(context, split)),
+  );
+
+  Widget _home(BuildContext context, bool split) {
     final k = context.t;
     final type = Theme.of(context).textTheme;
-    final title = type.titleLarge?.copyWith(fontWeight: FontWeight.w700, fontSize: broad ? 36 : 26);
-    final section = type.headlineMedium?.copyWith(fontWeight: FontWeight.w700, fontSize: broad ? 40 : 30);
-    final topics = firstAidGuides.where((g) => g.isEmergency && g.chokingAudience == null);
-    final audiences = firstAidGuides.where((g) => g.chokingAudience != null);
-
-    Widget topic(FirstAidGuide guide) => ListTile(
-      key: ValueKey('first-aid-guide-${guide.title}'),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
-      minTileHeight: broad ? 88 : 66,
-      title: Text(guide.title, style: title),
-      trailing: const Icon(Icons.arrow_forward),
-      onTap: () => _openGuide(context, guide),
+    Widget tile(Key key, String title, String subtitle, VoidCallback onTap, {IconData? icon}) => Card(
+      margin: EdgeInsets.zero,
+      child: ListTile(
+        key: key,
+        minTileHeight: 64,
+        leading: icon == null ? null : Icon(icon, color: k.accent, size: 28),
+        title: Text(title, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: k.text)),
+        subtitle: Text(subtitle, style: TextStyle(fontSize: 14, color: k.secondary)),
+        trailing: Icon(Icons.chevron_right, color: k.secondary),
+        onTap: onTap,
+      ),
     );
-
-    final index = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Semantics(header: true, child: Text('Emergency guides', style: section)),
-      const SizedBox(height: 18),
-      const Divider(height: 1),
-      for (final guide in topics.take(1)) topic(guide),
-      const Divider(height: 1),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(4, 14, 4, 2),
-        child: Text('Choking', style: title),
-      ),
-      Wrap(spacing: 12, children: [
-        for (final guide in audiences)
-          TextButton(
-            key: ValueKey('first-aid-guide-${guide.title}'),
-            onPressed: () => _openGuide(context, guide),
-            child: Text(guide.chokingAudience!, style: TextStyle(fontSize: broad ? 24 : 18, decoration: TextDecoration.underline)),
-          ),
-      ]),
-      const Divider(height: 1),
-      for (final guide in topics.skip(1)) ...[topic(guide), const Divider(height: 1)],
-    ]);
-
-    final tools = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      DecoratedBox(
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.secondaryContainer,
-          borderRadius: BorderRadius.circular(kControlRadius),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Icon(Icons.timer_outlined, size: 32, color: k.accent),
-            const SizedBox(height: 10),
-            Text('CPR metronome', style: title),
-            const SizedBox(height: 6),
-            Text('Pace chest compressions.', style: type.bodyLarge?.copyWith(fontSize: broad ? 22 : 18)),
-            const SizedBox(height: 18),
-            FilledButton(
-              style: FilledButton.styleFrom(minimumSize: Size(broad ? 230 : 160, 52)),
-              key: const ValueKey('first-aid-cpr'),
-              onPressed: () => _openCpr(context),
-              child: const Text('Open metronome', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w600)),
-            ),
-          ]),
-        ),
-      ),
-      const SizedBox(height: 20),
-      ListTile(
-        key: const ValueKey('tccc-cards'),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-        title: Text('Casualty cards', style: title),
-        subtitle: Text('Create or open a TCCC record.', style: type.bodyLarge),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: () => _openCards(context),
-      ),
-      for (final guide in firstAidGuides.where((g) => !g.isEmergency)) ...[
-        const Divider(height: 1),
-        ListTile(
-          key: ValueKey('first-aid-guide-${guide.title}'),
-          contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-          title: Text(guide.title, style: title),
-          subtitle: Text(guide.subtitle),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _openGuide(context, guide),
-        ),
-      ],
-    ]);
-    return ListView(padding: const EdgeInsets.fromLTRB(8, 14, 8, 32), children: [
-      Semantics(header: true, child: Text('First aid', style: type.displayMedium?.copyWith(
-        fontFamily: 'Libre Baskerville', fontSize: broad ? 76 : 52, fontWeight: FontWeight.bold, color: k.text,
-      ))),
-      const SizedBox(height: 12),
-      Align(alignment: Alignment.centerLeft, child: Container(width: 72, height: 4, color: Theme.of(context).colorScheme.secondary)),
-      const SizedBox(height: 32),
-      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Expanded(flex: 3, child: index),
-        const SizedBox(width: 32),
-        Expanded(flex: 2, child: Container(
-          padding: const EdgeInsets.only(left: 24),
-          decoration: BoxDecoration(border: Border(left: BorderSide(color: Theme.of(context).dividerColor))),
-          child: tools,
-        )),
-      ]),
-    ]);
-  }
-
-  Widget _compactHome(BuildContext context) {
-    final k = context.t;
-    final tools = <Widget>[
-      Card(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        child: ListTile(
-          key: const ValueKey('first-aid-cpr'),
-          minTileHeight: 72,
-          leading: Icon(Icons.monitor_heart_outlined, color: k.accent, size: 30),
-          title: Text('CPR metronome', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: k.text)),
-          subtitle: Text('Keeps the beat for chest compressions', style: TextStyle(fontSize: 15, color: k.secondary)),
-          trailing: Icon(Icons.chevron_right, color: k.secondary),
-          onTap: () => _openCpr(context),
-        ),
-      ),
-      Card(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        child: ListTile(
-          key: const ValueKey('tccc-cards'),
-          minTileHeight: 72,
-          leading: Icon(Icons.assignment_outlined, color: k.accent, size: 30),
-          title: const Text('TCCC cards', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-          subtitle: const Text('Record casualty details and care given'),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _openCards(context),
-        ),
-      ),
-    ];
-    final guides = <Widget>[
-      for (final guide in firstAidGuides)
-        Card(
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          child: ListTile(
-            key: ValueKey('first-aid-guide-${guide.title}'),
-            minTileHeight: 72,
-            title: Text(
-              guide.title,
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
-                color: k.text,
-              ),
-            ),
-            subtitle: Text(
-              guide.subtitle,
-              style: TextStyle(fontSize: 15, color: k.secondary),
-            ),
-            trailing: Icon(Icons.chevron_right, color: k.secondary),
-            onTap: () => _openGuide(context, guide),
-          ),
-        ),
-    ];
-    final titleStyle = Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700);
+    final kit = firstAidGuides.where((g) => !g.isEmergency);
+    Widget heading(String text) => Padding(
+      padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
+      child: Semantics(header: true, child: Text(text, style: type.titleLarge?.copyWith(fontWeight: FontWeight.w700))),
+    );
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+      padding: EdgeInsets.fromLTRB(split ? 0 : 16, split ? 0 : 12, split ? 0 : 16, 24),
       children: [
-        ...tools,
-        Padding(padding: const EdgeInsets.fromLTRB(4, 20, 4, 8), child: Text('Guides', style: titleStyle)),
-        ...guides,
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: k.emergency.withValues(alpha: .08),
+            border: Border(left: BorderSide(width: 4, color: k.emergency)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 12,
+              spacing: 16,
+              children: [
+                Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                  EmergencyNumberLine(canCall: _canCall, big: true),
+                  const SizedBox(height: 10),
+                  Text('NOT BREATHING?', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, letterSpacing: .6, color: k.emergency)),
+                ]),
+                SizedBox(
+                  height: 64,
+                  width: split ? 260 : double.infinity,
+                  child: FilledButton.icon(
+                    key: const ValueKey('first-aid-cpr'),
+                    onPressed: () => _openCpr(context),
+                    icon: const Icon(Icons.monitor_heart_outlined, size: 28),
+                    label: const Text('Start CPR', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        heading('What is happening?'),
+        FirstAidGrid(minColumnWidth: 320, children: [
+          for (final guide in firstAidHomeGuides())
+            tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => _openGuide(context, guide)),
+        ]),
+        heading('Prepare and record'),
+        FirstAidGrid(minColumnWidth: 320, children: [
+          tile(const ValueKey('tccc-cards'), 'Casualty cards', 'Record casualty details and care given', () => _openCards(context), icon: Icons.assignment_outlined),
+          for (final guide in kit)
+            tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => _openGuide(context, guide), icon: Icons.medical_services_outlined),
+        ]),
       ],
     );
   }
@@ -282,17 +194,10 @@ class _CprScreenState extends State<CprScreen> {
   bool get _canCall => widget.canCall ?? emergencyDialerAvailable;
   bool get _canVibrate => widget.canVibrate ?? !kIsWeb;
 
-  Future<void> _call() async {
-    final ok = await (widget.openDialer ?? () => openEmergencyDialer())();
-    if (!ok && mounted) {
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text("Couldn't open the phone app. Dial the emergency number yourself.")));
-    }
-  }
+  Future<void> _call() => dialEmergency(context, widget.openDialer);
 
   Widget _callButton(BuildContext context, {bool compact = false}) {
-    if (!_canCall) return const SizedBox.shrink();
+    if (!_canCall) return const Padding(padding: EdgeInsets.only(top: 12), child: EmergencyNumberLine(canCall: false));
     final k = context.t;
     return Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -331,12 +236,20 @@ class _CprScreenState extends State<CprScreen> {
     );
   }
 
-  Widget _timer(BuildContext context) {
+  /// The elapsed time and the rate, in the top bar at every size (only while a session runs).
+  List<Widget> _clock(BuildContext context) {
+    if (_m.phase == CprPhase.ready) return const [];
     final k = context.t;
-    return Column(children: [
-      Text(cprClock(_m.elapsed), key: const ValueKey('cpr-time'), style: TextStyle(fontSize: 44, fontWeight: FontWeight.w700, color: k.text, fontFeatures: const [FontFeature.tabularFigures()])),
-      Text('$kCprPerMinute per minute', style: TextStyle(fontSize: 16, color: k.secondary)),
-    ]);
+    return [
+      Center(child: Padding(
+        padding: const EdgeInsets.only(right: 16),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Text(cprClock(_m.elapsed), key: const ValueKey('cpr-time'), style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700, color: k.text, fontFeatures: const [FontFeature.tabularFigures()])),
+          const SizedBox(width: 10),
+          Text('$kCprPerMinute/min', style: TextStyle(fontSize: 14, color: k.secondary)),
+        ]),
+      )),
+    ];
   }
 
   /// One screen's content: it scrolls when the phone is too small, and every part is built (so Call is always there).
@@ -357,11 +270,11 @@ class _CprScreenState extends State<CprScreen> {
       onSelectionChanged: (s) => _m.setMode(s.first),
     );
     final start = SizedBox(
-      height: split ? 56 : 150,
+      height: split ? 120 : 150,
       child: FilledButton(
         key: const ValueKey('cpr-start'),
         onPressed: _m.start,
-        child: Text('Start', style: TextStyle(fontSize: split ? 23 : 40, fontWeight: FontWeight.w700)),
+        child: Text('Start', style: TextStyle(fontSize: split ? 36 : 40, fontWeight: FontWeight.w700)),
       ),
     );
     final sound = Wrap(alignment: split ? WrapAlignment.start : WrapAlignment.center, spacing: 12, runSpacing: 8, children: [
@@ -417,106 +330,135 @@ class _CprScreenState extends State<CprScreen> {
     ),
   );
 
-  Widget _session(BuildContext context, bool split, List<Widget> cues, List<Widget> actions) {
-    if (!split) {
-      return _page(children: [
-        Center(child: _timer(context)), const SizedBox(height: 16),
-        ...cues, const SizedBox(height: 20), ...actions,
-      ]);
-    }
-    return LayoutBuilder(builder: (context, box) => SingleChildScrollView(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(minHeight: box.maxHeight),
-        child: Center(child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 640),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 20),
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              ...cues,
-              const SizedBox(height: 24),
-              const Divider(),
-              Text('Elapsed time', style: Theme.of(context).textTheme.titleMedium),
-              _timer(context),
-              const SizedBox(height: 16),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 360),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: actions),
-              ),
-            ]),
-          ),
-        )),
-      ),
-    ));
+  /// The running screen's middle: the circle (or the breaths panel in its place) sized to the window, and the cue under it.
+  Widget _stage(BuildContext context, bool split, {required Widget Function(double outer) centre, required Widget cue}) {
+    final height = MediaQuery.sizeOf(context).height;
+    return LayoutBuilder(builder: (context, box) {
+      final outer = split
+          ? (height * .55).clamp(260.0, math.max(260.0, math.min(box.maxWidth - 40, box.maxHeight - 90))).toDouble()
+          : 300.0;
+      return SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: box.maxHeight),
+          child: Center(child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [centre(outer), const SizedBox(height: 16), cue]),
+          )),
+        ),
+      );
+    });
   }
 
   Widget _pushing(BuildContext context, bool split) {
     final k = context.t;
     final counted = _m.mode == CprMode.withBreaths;
-    return _session(context, split, [
-      Center(
-        child: _pulse(
+    return _stage(
+      context, split,
+      centre: (outer) {
+        final grow = (outer / 300).clamp(1.0, 2.2);
+        return _pulse(
           context,
           counted
               ? Column(mainAxisSize: MainAxisSize.min, children: [
-                  Text('${_m.count} / $kCprCompressions', key: const ValueKey('cpr-count'), style: TextStyle(fontSize: 64, fontWeight: FontWeight.w700, color: k.onPrimary)),
-                  Text('compressions', style: TextStyle(fontSize: 18, color: k.onPrimary.withValues(alpha: 0.85))),
+                  Text('${_m.count} / $kCprCompressions', key: const ValueKey('cpr-count'), style: TextStyle(fontSize: 64 * grow, fontWeight: FontWeight.w700, color: k.onPrimary)),
+                  Text('compressions', style: TextStyle(fontSize: 18 * grow, color: k.onPrimary.withValues(alpha: 0.85))),
                 ])
-              : Text('Push', key: const ValueKey('cpr-push'), style: TextStyle(fontSize: 64, fontWeight: FontWeight.w700, color: k.onPrimary)),
-        ),
+              : Text('Push', key: const ValueKey('cpr-push'), style: TextStyle(fontSize: 64 * grow, fontWeight: FontWeight.w700, color: k.onPrimary)),
+          core: outer - 70,
+        );
+      },
+      cue: Text(
+        counted ? 'Push hard and fast' : 'Keep pushing until help arrives',
+        textAlign: TextAlign.center,
+        style: TextStyle(fontSize: split ? 30 : (counted ? 22 : 26), fontWeight: FontWeight.w700, color: k.text),
       ),
-      const SizedBox(height: 16),
-      Center(
-        child: Text(
-          counted ? 'Push hard and fast' : 'Keep pushing until help arrives',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: counted ? 22 : 26, fontWeight: FontWeight.w700, color: k.text),
-        ),
-      ),
-    ], [
-      SizedBox(
-        width: double.infinity,
-        height: 64,
-        child: OutlinedButton(key: const ValueKey('cpr-stop'), onPressed: _m.stop, child: const Text('Stop', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700))),
-      ),
-      _callButton(context, compact: true),
-    ]);
+    );
   }
 
   Widget _breaths(BuildContext context, bool split) {
     final k = context.t;
-    return _session(context, split, [
-      Container(
-        padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 20),
+    return _stage(
+      context, split,
+      centre: (outer) => Container(
+        // The same place and height the circle has, so nothing moves.
+        width: split ? outer * 1.25 : double.infinity,
+        height: outer,
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
         decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(kControlRadius), border: Border.all(color: k.accent, width: 3)),
-        child: Column(children: [
-          Text('Give 2 breaths', textAlign: TextAlign.center, style: TextStyle(fontSize: 46, fontWeight: FontWeight.w800, color: k.text, height: 1.1)),
-          const SizedBox(height: 12),
-          Text('One second each. Watch the chest rise.', textAlign: TextAlign.center, style: TextStyle(fontSize: 19, color: k.secondary)),
-          const SizedBox(height: 18),
-          Container(
-            width: 96,
-            height: 96,
-            decoration: BoxDecoration(shape: BoxShape.circle, color: k.primary),
-            alignment: Alignment.center,
-            child: Text('${_m.breathsLeft}', key: const ValueKey('cpr-breaths-left'), style: TextStyle(fontSize: 52, fontWeight: FontWeight.w700, color: k.onPrimary)),
-          ),
-          const SizedBox(height: 10),
-          Text('Pushing starts again in ${_m.breathsLeft}', style: TextStyle(fontSize: 17, color: k.secondary)),
-        ]),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('Give 2 breaths', textAlign: TextAlign.center, style: TextStyle(fontSize: 46, fontWeight: FontWeight.w800, color: k.text, height: 1.1)),
+            const SizedBox(height: 12),
+            Text('One second each. Watch the chest rise.', textAlign: TextAlign.center, style: TextStyle(fontSize: 19, color: k.secondary)),
+            const SizedBox(height: 18),
+            Container(
+              width: 96,
+              height: 96,
+              decoration: BoxDecoration(shape: BoxShape.circle, color: k.primary),
+              alignment: Alignment.center,
+              child: Text('${_m.breathsLeft}', key: const ValueKey('cpr-breaths-left'), style: TextStyle(fontSize: 52, fontWeight: FontWeight.w700, color: k.onPrimary)),
+            ),
+            const SizedBox(height: 10),
+            Text('seconds until pushing starts again', style: TextStyle(fontSize: 17, color: k.secondary)),
+          ]),
+        ),
       ),
-    ], [
-      SizedBox(height: 64, child: FilledButton(key: const ValueKey('cpr-continue'), onPressed: _m.continueNow, child: const Text('Continue', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w700)))),
-      const SizedBox(height: 12),
-      SizedBox(width: double.infinity, height: 52, child: OutlinedButton(key: const ValueKey('cpr-stop'), onPressed: _m.stop, child: const Text('Stop'))),
-      _callButton(context, compact: true),
-    ]);
+      cue: const SizedBox.shrink(),
+    );
+  }
+
+  /// The fixed bottom bar while a session runs: Sound and Vibration (changed without stopping), the call, and Stop.
+  Widget _runningBar(BuildContext context) {
+    final breaths = _m.phase == CprPhase.breaths;
+    final k = context.t;
+    final stop = SizedBox(
+      height: breaths ? 56 : 72,
+      child: OutlinedButton(
+        key: const ValueKey('cpr-stop'),
+        onPressed: _m.stop,
+        child: Text('Stop', style: TextStyle(fontSize: breaths ? 20 : 26, fontWeight: FontWeight.w700)),
+      ),
+    );
+    return FirstAidBottomBar(child: Column(mainAxisSize: MainAxisSize.min, children: [
+      Wrap(crossAxisAlignment: WrapCrossAlignment.center, spacing: 12, runSpacing: 4, children: [
+        _toggleChip(context, const ValueKey('cpr-sound'), Icons.volume_up_outlined, 'Sound', _m.sound, (v) {
+          _m.setSound(v);
+          widget.prefs.set(sound: v);
+        }),
+        if (_canVibrate) _toggleChip(context, const ValueKey('cpr-vibration'), Icons.vibration, 'Vibration', _m.vibration, (v) {
+          _m.setVibration(v);
+          widget.prefs.set(vibration: v);
+        }),
+        if (_canCall)
+          OutlinedButton.icon(
+            key: const ValueKey('cpr-call'),
+            style: OutlinedButton.styleFrom(foregroundColor: k.emergency, side: BorderSide(color: k.emergency)),
+            onPressed: _call,
+            icon: const Icon(Icons.call, size: 20),
+            label: Text('Call ${currentEmergencyNumber()}', style: const TextStyle(fontWeight: FontWeight.w700)),
+          )
+        else
+          Text('Emergency number: ${currentEmergencyNumber()}. Use a phone.', key: const ValueKey('emergency-number'), style: TextStyle(fontSize: 14, color: k.text)),
+      ]),
+      const SizedBox(height: 8),
+      if (breaths)
+        Row(children: [
+          Expanded(flex: 3, child: SizedBox(height: 72, child: FilledButton(key: const ValueKey('cpr-continue'), onPressed: _m.continueNow, child: const Text('Continue', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700))))),
+          const SizedBox(width: 12),
+          Expanded(flex: 1, child: stop),
+        ])
+      else
+        SizedBox(width: double.infinity, child: stop),
+    ]));
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
         listenable: _m,
         builder: (context, _) => Scaffold(
-          appBar: AppBar(title: const Text('CPR metronome')),
+          appBar: AppBar(title: Text(_m.phase == CprPhase.ready ? 'CPR metronome' : (_m.mode == CprMode.handsOnly ? 'CPR  ·  Hands-only' : 'CPR  ·  30:2')), actions: _clock(context)),
+          bottomNavigationBar: _m.phase == CprPhase.ready ? null : _runningBar(context),
           body: FirstAidFrame(builder: (context, split) => switch (_m.phase) {
             CprPhase.ready => _ready(context, split),
             CprPhase.pushing => _pushing(context, split),

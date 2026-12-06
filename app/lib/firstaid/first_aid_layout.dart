@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../layout/adaptive.dart';
+import '../theme.dart';
+import 'emergency_number.dart';
 
 /// Use the space assigned to the route. A narrow pane on a large monitor
 /// still needs the compact layout, just like a split-screen tablet.
@@ -73,5 +75,68 @@ class FirstAidGrid extends StatelessWidget {
         children: [for (final child in children) SizedBox(width: width, child: child)],
       );
     },
+  );
+}
+
+/// The emergency number for this device's region, as text (the same choice the dialer uses).
+String currentEmergencyNumber() => emergencyNumberFor(deviceRegion());
+
+/// The wording shown next to the number where this device cannot dial.
+const String kUseAPhoneText = 'Use a phone. Put it on speaker.';
+
+/// Opens the dialer (never places the call); says so when it cannot.
+Future<void> dialEmergency(BuildContext context, Future<bool> Function()? openDialer) async {
+  final ok = await (openDialer ?? () => openEmergencyDialer())();
+  if (!ok && context.mounted) {
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text("Couldn't open the phone app. Dial the emergency number yourself.")));
+  }
+}
+
+/// "Emergency number: 911" as text, with "Use a phone. Put it on speaker." where there is no dialer.
+class EmergencyNumberLine extends StatelessWidget {
+  const EmergencyNumberLine({super.key, required this.canCall, this.big = false});
+
+  final bool canCall;
+  final bool big;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = context.t;
+    final number = currentEmergencyNumber();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+      Text.rich(
+        TextSpan(children: [
+          TextSpan(text: 'Emergency number: ', style: TextStyle(fontSize: big ? 20 : 16, color: k.secondary)),
+          TextSpan(text: number, style: TextStyle(fontSize: big ? 32 : 22, fontWeight: FontWeight.w800, color: k.emergency)),
+        ]),
+        key: const ValueKey('emergency-number'),
+      ),
+      if (!canCall) Text(kUseAPhoneText, key: const ValueKey('use-a-phone'), style: TextStyle(fontSize: big ? 18 : 15, color: k.text)),
+    ]);
+  }
+}
+
+/// A bar fixed to the bottom of a screen.
+class FirstAidBottomBar extends StatelessWidget {
+  const FirstAidBottomBar({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.surface,
+    elevation: 6,
+    child: SafeArea(
+      top: false,
+      child: Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1100),
+          child: Padding(padding: EdgeInsets.fromLTRB(MediaQuery.sizeOf(context).width >= 900 ? 24 : 16, 8, MediaQuery.sizeOf(context).width >= 900 ? 24 : 16, 8), child: child),
+        ),
+      ),
+    ),
   );
 }

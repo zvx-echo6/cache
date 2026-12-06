@@ -219,7 +219,7 @@ void main() {
       expect(find.textContaining('No cards yet'), findsNothing);
       await tester.tap(find.text('Readable sample'));
       await tester.pumpAndSettle();
-      expect(find.text('TCCC card'), findsOneWidget);
+      expect(find.text('Casualty card'), findsOneWidget);
       expect(
         await tester.runAsync(
           () => File(
