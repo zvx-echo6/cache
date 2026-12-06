@@ -9,12 +9,15 @@ class FirstAidFrame extends StatelessWidget {
 
   final Widget Function(BuildContext context, bool split) builder;
 
+  static bool fits(BuildContext context, double width, double height) {
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+    return width >= kTwoColumnMinWidth * scale.clamp(1, 2) + 48 && height >= kShortHeight;
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, box) {
-      final textScale = MediaQuery.textScalerOf(context).scale(16) / 16;
-      final split = box.maxWidth >= kTwoColumnMinWidth * textScale.clamp(1, 2) + 48
-          && box.maxHeight >= kShortHeight;
+      final split = fits(context, box.maxWidth, box.maxHeight);
       return ContentWidth(
         maxWidth: split ? kDesktopDetailMaxWidth : kContentMaxWidth,
         child: SizedBox.expand(

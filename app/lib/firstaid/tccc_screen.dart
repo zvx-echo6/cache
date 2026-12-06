@@ -16,6 +16,7 @@ class TcccCardsScreen extends StatefulWidget {
 
 class _TcccCardsScreenState extends State<TcccCardsScreen> {
   late Future<TcccListing> _records = widget.store.list();
+  String? _selectedId;
   void _refresh() => setState(() => _records = widget.store.list());
   Future<void> _open(TcccRecord? record) async {
     await Navigator.of(context).push<void>(
@@ -60,13 +61,15 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
     }
   }
 
-  Widget _recordCard(TcccRecord r) => Card(
+  Widget _recordCard(TcccRecord r, {bool split = false, bool selected = false}) => Card(
     child: ListTile(
+      key: ValueKey('tccc-record-${r.id}'),
+      selected: selected,
       title: Text(r.title),
       subtitle: Text(
         '${r.marks.length} injury marks · ${r.updated.substring(0, 10)}',
       ),
-      onTap: () => _open(r),
+      onTap: split ? () => setState(() => _selectedId = r.id) : () => _open(r),
       trailing: IconButton(
         tooltip: 'Delete card',
         onPressed: () => _delete(r),
@@ -74,6 +77,41 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
       ),
     ),
   );
+
+  Widget _preview(TcccRecord record) {
+    final type = Theme.of(context).textTheme;
+    final info = [
+      for (final field in tcccGroups['Patient & evacuation']!)
+        if (!field.flag && field.key != 'name' && record.value(field.key).trim().isNotEmpty)
+          (field.label, record.value(field.key)),
+    ];
+    return ListView(
+      key: ValueKey('tccc-preview-${record.id}'),
+      children: [
+        Text(record.title, style: type.headlineMedium),
+        const SizedBox(height: 8),
+        Text('Updated ${record.updated.substring(0, 10)} · ${record.marks.length} injury marks'),
+        const Divider(height: 32),
+        for (final (label, value) in info)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(label, style: type.labelLarge),
+              SelectableText(value, style: type.bodyLarge),
+            ]),
+          ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.icon(
+            key: const ValueKey('tccc-open-selected'),
+            icon: const Icon(Icons.edit_outlined),
+            label: const Text('Open card'),
+            onPressed: () => _open(record),
+          ),
+        ),
+      ],
+    );
+  }
 
   Widget _recordsList(bool split) => FutureBuilder<TcccListing>(
     future: _records,
@@ -120,13 +158,21 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
           ),
       ];
       if (split) {
-        return ListView.builder(
-          padding: const EdgeInsets.only(bottom: 24),
-          itemCount: messages.length + listing.length,
-          itemBuilder: (context, i) => i < messages.length
-              ? messages[i]
-              : _recordCard(listing[i - messages.length]),
-        );
+        if (listing.isEmpty) return ListView(children: messages);
+        final selected = listing.firstWhere((r) => r.id == _selectedId, orElse: () => listing.first);
+        return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Expanded(flex: 2, child: ListView.builder(
+            padding: const EdgeInsets.only(bottom: 24),
+            itemCount: messages.length + listing.length,
+            itemBuilder: (context, i) {
+              if (i < messages.length) return messages[i];
+              final record = listing[i - messages.length];
+              return _recordCard(record, split: true, selected: record.id == selected.id);
+            },
+          )),
+          const VerticalDivider(width: 40),
+          Expanded(flex: 3, child: _preview(selected)),
+        ]);
       }
       return ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
@@ -157,33 +203,20 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
           ),
         );
       }
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SizedBox(
-            width: 280,
-            child: ListView(children: [
-              FilledButton.icon(
-                key: const ValueKey('tccc-new'),
-                onPressed: () => _open(null),
-                icon: const Icon(Icons.add),
-                label: const Text('New card'),
-              ),
-              const SizedBox(height: 20),
-              _storageNote,
-            ]),
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Wrap(alignment: WrapAlignment.spaceBetween, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          Text('Saved cards', style: Theme.of(context).textTheme.headlineMedium),
+          FilledButton.icon(
+            key: const ValueKey('tccc-new'),
+            onPressed: () => _open(null),
+            icon: const Icon(Icons.add),
+            label: const Text('New card'),
           ),
-          const VerticalDivider(width: 48),
-          Expanded(child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Saved cards', style: Theme.of(context).textTheme.titleLarge),
-              const SizedBox(height: 12),
-              Expanded(child: _recordsList(true)),
-            ],
-          )),
-        ],
-      );
+        ]),
+        const SizedBox(height: 12),
+        _storageNote,
+        Expanded(child: _recordsList(true)),
+      ]);
     }),
   );
 }
