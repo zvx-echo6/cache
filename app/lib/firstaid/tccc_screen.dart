@@ -87,6 +87,7 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
     ];
     return ListView(
       key: ValueKey('tccc-preview-${record.id}'),
+      primary: false,
       children: [
         Text(record.title, style: type.headlineMedium),
         const SizedBox(height: 8),
@@ -162,6 +163,7 @@ class _TcccCardsScreenState extends State<TcccCardsScreen> {
         final selected = listing.firstWhere((r) => r.id == _selectedId, orElse: () => listing.first);
         return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Expanded(flex: 2, child: ListView.builder(
+            primary: false,
             padding: const EdgeInsets.only(bottom: 24),
             itemCount: messages.length + listing.length,
             itemBuilder: (context, i) {

@@ -199,7 +199,7 @@ jobs:
       - name: Browser QR, CPR audio and host icons
         working-directory: app
         run: |
-          flutter test --no-pub --platform chrome \
+          flutter test --no-pub --reporter expanded --platform chrome \
             test/link_handoff_web_test.dart \
             test/link_scan_camera_test.dart \
             test/link_scan_decode_test.dart \
