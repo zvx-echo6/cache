@@ -103,7 +103,7 @@ For bigger icons, go to ["Settings" > "Appearance"](cache://settings/appearance)
 
 ## First aid
 
-"First aid" is in "Modules", after "Notebooks". It holds the "CPR metronome", offline first-aid guides, a first-aid kit guide and "TCCC cards". The metronome keeps the beat for chest compressions. These tools work with no connection.
+"First aid" is in "Modules", after "Notebooks". It holds the "CPR metronome", offline first-aid guides, a first-aid kit guide and "Casualty cards". The metronome keeps the beat for chest compressions. These tools work with no connection.
 
 ## Use the CPR metronome
 
@@ -130,15 +130,15 @@ The start screen shows a reminder: "Push hard and fast in the center of the ches
 
 ## Offline first-aid guides
 
-Below the metronome and TCCC cards, choose Severe bleeding, Stroke, Heart attack, Heat illness, Poisoning, Choking: adults and children, Choking: infants, or First-aid kit. The text is stored in the app. Each guide links to its source; opening that source needs a connection. On a phone, an emergency guide can open the emergency dialer without placing a call.
+Below the metronome and Casualty cards, choose Severe bleeding, Stroke, Heart attack, Heat illness, Poisoning, Choking: adults and children, Choking: infants, or First-aid kit. The text is stored in the app. Each guide links to its source; opening that source needs a connection. On a phone, an emergency guide can open the emergency dialer without placing a call.
 
 The choking guides are separate by age. Choose the adult and child guide for someone age 1 year or older, or the infant guide for someone younger than 1 year. Follow the guide and the emergency dispatcher's instructions. The metronome's adult compression-depth reminder is not infant CPR guidance.
 
 "First-aid kit" is a preparation guide with starter supplies and advice on tailoring them to people, activities and distance from medical help. It has no checkboxes, saved inventory or reminders, and does not show the emergency-call button.
 
-## Create and edit TCCC cards
+## Create and edit Casualty cards
 
-Open "First aid", then "TCCC cards".
+Open "First aid", then "Casualty cards".
 
 1. Tap "New card". The body map opens immediately; you do not have to enter a name first.
 2. Choose "Front" or "Back". Tap the injury location. Pinch to zoom, or use the zoom and fit buttons. Tap an existing X to edit that mark.
@@ -146,11 +146,11 @@ Open "First aid", then "TCCC cards".
 4. If needed, tap "Add tourniquet" at that mark. Enter the known limb, type and application time. Adding a tourniquet keeps the injury mechanism. "Remove tourniquet only" keeps the injury mark.
 5. Tap "Save card". Unknown details can stay blank. Times are not filled from the current clock. Close the details panel to return to the map; close does not save the card.
 
-"More details" contains optional patient and evacuation details, four timed observations, source-form treatments, fluids, blood products, medications, notes and responder details. "Add observation" opens the first observation. In these detailed forms, "Apply to card" returns your edits to the card; then tap "Save card". Back from a detail form cancels that form's changes. Back from the card offers to discard unsaved changes or keep editing.
+"Details" contains optional patient and evacuation details, four timed observations, source-form treatments, fluids, blood products, medications, notes and responder details. "Add observation" opens the first observation. In these detailed forms, "Apply to card" returns your edits to the card; then tap "Save card". Back from a detail form cancels that form's changes. Back from the card offers to discard unsaved changes or keep editing.
 
 ## TCCC card storage and sync
 
-Open "First aid", then "TCCC cards". Cards are kept in Cache on this device, separately from Notebooks, model tools and notebook sharing or sync. They are not medical treatment instructions. In a browser, cards stay in that browser's storage; clearing site data removes them. They are not sent to Cache's backend computer.
+Open "First aid", then "Casualty cards". Cards are kept in Cache on this device, separately from Notebooks, model tools and notebook sharing or sync. They are not medical treatment instructions. In a browser, cards stay in that browser's storage; clearing site data removes them. They are not sent to Cache's backend computer.
 
 To delete a saved card, return to the card list, tap its delete button and confirm "Delete". Deleting a card does not remove PDFs you already exported. Losing this device or its app data can lose these local records; keep an explicit PDF when you need a copy elsewhere.
 
