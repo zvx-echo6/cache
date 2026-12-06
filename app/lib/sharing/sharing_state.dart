@@ -199,6 +199,10 @@ class SharingState extends ChangeNotifier {
 
   Future<void> setBluetooth(bool on) async {
     final driver = _driver;
+    if (driver is _WebDriver) {
+      await driver.setBluetooth(on);
+      return;
+    }
     if (driver is! _PhoneDriver || _bluetoothPlatform == null) throw UnsupportedError('Bluetooth is not available on this device');
     await driver.setBluetooth(on);
   }
@@ -410,9 +414,12 @@ class SharingState extends ChangeNotifier {
 
   String get name => (status['name'] as String?) ?? deviceName;
 
-  /// The entry points the person entered (the engine's `entry_points`), as last read; empty until the first read, and in a browser
-  /// (Cache Server's sharing host does not carry them yet).
+  /// The entry points the person entered (the engine's `entry_points`), as last read. The browser receives the server's
+  /// cached public list with its sharing state; the engine keeps private-network credentials on the host.
   List<EntryPoint> entries = const [];
+
+  /// A server refresh failure leaves its last public settings visible, with this explanation until its next successful poll.
+  String? entriesError;
 
   /// The entry point with this id, or null (removed, or not read yet).
   EntryPoint? entryOf(String id) => entries.where((e) => e.id == id).firstOrNull;
@@ -1396,6 +1403,17 @@ class _WebDriver implements SharingDriver {
       ..addAll({if (inc is List) for (final x in inc) '$x'});
     final st = snap['status'];
     s.status = st is Map ? st.cast<String, dynamic>() : const {};
+    s.entries = EntryPoint.listFrom({'entries': snap['entries']});
+    s.entriesError = snap['entries_error'] as String?;
+    s.bluetoothWanted = snap['bluetooth_wanted'] == true;
+    final bluetooth = snap['bluetooth'];
+    final hostBluetooth = bluetooth is Map && bluetooth['supported'] == true && bluetooth['backend'] == 'bluez';
+    s.bluetoothStatus = bluetooth is Map ? BluetoothStatus(
+      supported: hostBluetooth,
+      enabled: hostBluetooth && bluetooth['enabled'] == true,
+      active: hostBluetooth && bluetooth['active'] == true,
+      error: bluetooth['error'] is String ? bluetooth['error'] as String : null,
+    ) : const BluetoothStatus();
     s._drainNow();
     s._noteShareChanges();
     s._noteSettingsApplied(snap['settings_applied']);
@@ -1406,6 +1424,10 @@ class _WebDriver implements SharingDriver {
     final snap = await _op('sharing.state');
     _apply(snap);
     return snap;
+  }
+
+  Future<void> setBluetooth(bool on) async {
+    _apply(await _op('sharing.bluetooth', {'on': on}));
   }
 
   @override

@@ -1066,6 +1066,7 @@ impl BleBackend<{ MacosBleBackend::MAX_PEERS }> for MacosBleBackend {
             };
             DialTaskOutcome::Ready {
                 link: GattLink {
+                    greeting_exchange: Default::default(),
                     peer_protocol: chars.peer_protocol,
                     peer_identity: chars.peer_identity,
                     control: ControlPlane::Central {
@@ -1081,6 +1082,11 @@ impl BleBackend<{ MacosBleBackend::MAX_PEERS }> for MacosBleBackend {
                     address,
                     data_inbound_rx: Some(data_inbound_rx),
                     l2cap_pending: None,
+                    #[cfg(feature = "cache-diagnostics")]
+                    diagnostic: super::gatt_link::GattDiagnosticOrigin {
+                        span: tracing::Span::current(),
+                        ..Default::default()
+                    },
                 },
                 peer_rssi,
             }

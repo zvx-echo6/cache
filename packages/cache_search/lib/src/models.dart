@@ -396,8 +396,8 @@ class RejectedSnapshot {
   final String buildId;
   final String? reason;
 
-  /// The snapshot's folder relative to the indexes folder, as the core writes it: "<kind>/<source id, as a folder name>/snap/
-  /// <build id>".
+  /// The snapshot's folder relative to the indexes folder, as the core writes it:
+  /// `<kind>/<source id, as a folder name>/snap/<build id>`.
   final String? path;
 
   Map<String, dynamic> toJson() => {'kind': kind, 'source_id': sourceId, 'build_id': buildId, 'reason': reason, 'path': path};

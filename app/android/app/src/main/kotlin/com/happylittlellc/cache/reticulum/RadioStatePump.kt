@@ -6,6 +6,7 @@ internal fun runRadioStatePump(
     running: () -> Boolean,
     active: () -> Boolean,
     applyState: (Int) -> Unit,
+    maintain: () -> Unit = {},
 ) {
     try {
         var lastState = Int.MIN_VALUE
@@ -19,6 +20,7 @@ internal fun runRadioStatePump(
                 lastState = state
                 if (!wasActive && active()) bridge.nativeBleWakePumps()
             }
+            maintain()
             generation = bridge.nativeBleWaitForWork(generation, 1_000L)
         }
     } finally {

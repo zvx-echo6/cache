@@ -19,6 +19,224 @@ async fn owned_link(
     }
 }
 
+// Exercise the shipping BleLink handoff, not a fixture which only drops a receiver.
+// The pure Handshake is the same validator used by drive_handshake in the runtime.
+async fn negotiated_native_link(
+    listener: bool,
+) -> (AndroidBleBridge, super::AndroidBleLink, prns_core::interfaces::bluetooth_auto::Control) {
+    use prns_core::interfaces::bluetooth_auto::{
+        AppleHost, BleBackend, BleEvent, BleIdentity, BleLink, Control, DiscoveryGroupSet,
+        Endpoint, Handshake, HandshakeOutcome, HandshakeRole, LinkCapabilities, LocalPeer,
+        CONTROL_MAX_LEN,
+    };
+    let bridge = AndroidBleBridge::new();
+    let mut backend = super::AndroidBleBackend::new(bridge.clone());
+    assert!(bridge.link_up(41, [4; 6], None, !listener));
+    let mut link = match backend.next_event().await {
+        BleEvent::Inbound(link) | BleEvent::LinkReady { link, .. } => link,
+        _ => panic!("expected native link"),
+    };
+    let local = LocalPeer {
+        identity: BleIdentity::new([1; 16]),
+        endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
+        capabilities: LinkCapabilities { l2cap: None, link_mtu: 512 },
+        discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+    };
+    let remote = LocalPeer { identity: BleIdentity::new([2; 16]), ..local };
+    let role = if listener { HandshakeRole::Listener } else { HandshakeRole::Dialer };
+    let remote_role = if listener { HandshakeRole::Dialer } else { HandshakeRole::Listener };
+    let (mut handshake, opening) = Handshake::begin(role, local, Some(-55));
+    let (mut remote_handshake, remote_opening) = Handshake::begin(remote_role, remote, Some(-60));
+    let incoming = if let Some(opening) = opening {
+        link.control_send(&opening).await.unwrap();
+        let mut encoded = [0; CONTROL_MAX_LEN];
+        let len = bridge.control_out(41, &mut encoded);
+        assert_eq!(Control::decode(&encoded[..len]), Some(opening));
+        assert!(bridge.commit_control_out(41));
+        remote_handshake.absorb(remote, opening).reply.unwrap()
+    } else {
+        remote_opening.unwrap()
+    };
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = incoming.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    let reaction = handshake.absorb(local, link.control_recv().await.unwrap());
+    assert!(matches!(reaction.outcome, HandshakeOutcome::Settled(_)));
+    if let Some(reply) = reaction.reply {
+        link.control_send(&reply).await.unwrap();
+        let len = bridge.control_out(41, &mut encoded);
+        assert_eq!(Control::decode(&encoded[..len]), Some(reply));
+        assert!(bridge.commit_control_out(41));
+        assert!(matches!(remote_handshake.absorb(remote, reply).outcome, HandshakeOutcome::Settled(_)));
+    }
+    (bridge, link, incoming)
+}
+
+async fn assert_owned_data_works(
+    bridge: &AndroidBleBridge,
+    source: &mut super::AndroidBleSource,
+    sink: &mut super::AndroidBleSink,
+) {
+    use prns_core::interfaces::bluetooth_auto::{fragments_of, BleSink, BleSource};
+    sink.send_frame(b"outbound-owned-data").await.unwrap();
+    let mut encoded = [0; 256];
+    assert!(bridge.data_out(41, &mut encoded) > 0);
+    assert!(bridge.commit_data_out(41));
+    let fragment = fragments_of(b"inbound-owned-data", 180).next().unwrap();
+    let len = fragment.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.data_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    let mut frame = [0; 64];
+    let len = tokio::time::timeout(Duration::from_secs(1), source.recv_frame(&mut frame))
+        .await.unwrap().unwrap();
+    assert_eq!(&frame[..len], b"inbound-owned-data");
+    assert_eq!(bridge.next_close(), None);
+}
+
+#[tokio::test]
+async fn settled_listener_replies_to_same_subscription_hello_without_replacing_data() {
+    use prns_core::interfaces::bluetooth_auto::{BleLink, Control, CONTROL_MAX_LEN};
+    let (bridge, link, hello) = negotiated_native_link(true).await;
+    let (mut source, mut sink) = link.into_data();
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = hello.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted,
+        "settlement must retain CONTROL for a logical reconnect on the same subscription");
+    let welcome = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let len = bridge.control_out(41, &mut encoded);
+            if len != 0 { break Control::decode(&encoded[..len]).unwrap(); }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert!(bridge.commit_control_out(41));
+    assert_owned_data_works(&bridge, &mut source, &mut sink).await;
+}
+
+#[tokio::test]
+async fn settled_listener_revalidates_a_restarted_peers_new_l2cap_psm_without_changing_data() {
+    use prns_core::interfaces::bluetooth_auto::{BleLink, Control, Psm, CONTROL_MAX_LEN};
+    let (bridge, link, mut hello) = negotiated_native_link(true).await;
+    let (mut source, mut sink) = link.into_data();
+    // Android republishes its listener on a logical restart; the PSM is not a
+    // stable peer/session identity and must not make a legitimate HELLO vanish.
+    if let Control::Hello { capabilities, .. } = &mut hello { capabilities.l2cap = Psm::new(142); }
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = hello.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    let reply = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let len = bridge.control_out(41, &mut encoded);
+            if len != 0 { break Control::decode(&encoded[..len]).unwrap(); }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("same admitted peer with a new valid PSM must receive a Welcome");
+    assert!(matches!(reply, Control::Welcome { .. }));
+    assert!(bridge.commit_control_out(41));
+    assert_owned_data_works(&bridge, &mut source, &mut sink).await;
+}
+
+#[tokio::test]
+async fn settled_dialer_consumes_late_welcome_without_closing_owned_data() {
+    use prns_core::interfaces::bluetooth_auto::{BleLink, CONTROL_MAX_LEN};
+    let (bridge, link, welcome) = negotiated_native_link(false).await;
+    let (mut source, mut sink) = link.into_data();
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = welcome.encode(&mut encoded).unwrap();
+    for _ in 0..24 {
+        assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted,
+            "valid late CONTROL must not become Java ingressClosed and close DATA");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(bridge.control_out(41, &mut encoded), 0);
+    assert_owned_data_works(&bridge, &mut source, &mut sink).await;
+    drop(source);
+    assert_eq!(bridge.next_close(), None);
+    drop(sink);
+    assert_eq!(bridge.next_close(), Some(41));
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Closed);
+}
+
+#[tokio::test]
+async fn settled_control_pressure_stays_bounded_and_does_not_block_data() {
+    use prns_core::interfaces::bluetooth_auto::{BleLink, CONTROL_MAX_LEN, BLE_HW_MTU};
+    let (bridge, link, hello) = negotiated_native_link(true).await;
+    let outbound = link.control_out.clone();
+    // Fill the real platform output budget so the responder must wait for commit.
+    outbound.push(vec![vec![0xa5; 8 * BLE_HW_MTU]]).await.unwrap();
+    let (mut source, mut sink) = link.into_data();
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = hello.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    tokio::task::yield_now().await; // responder now waits on the bounded output queue
+    for _ in 0..8 {
+        assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    }
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Full);
+    assert_owned_data_works(&bridge, &mut source, &mut sink).await;
+    assert!(bridge.commit_control_out(41));
+    tokio::task::yield_now().await;
+    assert!(bridge.control_out(41, &mut encoded) > 0, "the validated reply resumes after commit");
+    // Cancelling a blocked responder cannot keep the connection or affect another ID.
+    drop(source);
+    drop(sink);
+    assert_eq!(bridge.next_close(), Some(41));
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Closed);
+}
+
+#[tokio::test]
+async fn settled_control_rejects_unrelated_greetings_without_eviction_or_reply() {
+    use prns_core::interfaces::bluetooth_auto::{BleIdentity, BleLink, Control, DiscoveryGroupId, DiscoveryGroupSet, PeerDiscoveryGroups, CONTROL_MAX_LEN};
+    let (bridge, link, hello) = negotiated_native_link(true).await;
+    let (mut source, mut sink) = link.into_data();
+    let mut unrelated = hello;
+    if let Control::Hello { identity, .. } = &mut unrelated { *identity = BleIdentity::new([9; 16]); }
+    let mut encoded = [0; CONTROL_MAX_LEN];
+    let len = unrelated.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    assert_eq!(bridge.control_in(41, &[0xff]), AndroidBleIngressAdmission::Accepted);
+    let mut unshared = hello;
+    if let Control::Hello { discovery_groups, .. } = &mut unshared {
+        *discovery_groups = PeerDiscoveryGroups::Explicit(
+            DiscoveryGroupSet::from_singleton(DiscoveryGroupId::parse("unshared-test-group").unwrap()).hashes());
+    }
+    let len = unshared.encode(&mut encoded).unwrap();
+    assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+    tokio::task::yield_now().await;
+    assert_eq!(bridge.control_out(41, &mut encoded), 0, "no welcome to an unadmitted identity");
+    assert_owned_data_works(&bridge, &mut source, &mut sink).await;
+    let mut repeated = hello;
+    if let Control::Hello { peer_rssi, .. } = &mut repeated { *peer_rssi = Some(-70); }
+    let len = repeated.encode(&mut encoded).unwrap();
+    for _ in 0..24 {
+        assert_eq!(bridge.control_in(41, &encoded[..len]), AndroidBleIngressAdmission::Accepted);
+        tokio::task::yield_now().await;
+        let reply_len = bridge.control_out(41, &mut encoded);
+        assert!(matches!(Control::decode(&encoded[..reply_len]), Some(Control::Welcome { .. })));
+        assert!(bridge.commit_control_out(41));
+        repeated.encode(&mut encoded).unwrap();
+    }
+    assert_owned_data_works(&bridge, &mut source, &mut sink).await;
+}
+
+#[tokio::test]
+async fn settled_control_retirement_and_late_data_drops_cannot_close_a_reused_id() {
+    use prns_core::interfaces::bluetooth_auto::BleLink;
+    let (bridge, link, _) = negotiated_native_link(false).await;
+    let (old_source, old_sink) = link.into_data();
+    bridge.disconnected(41);
+    assert_eq!(bridge.control_in(41, &[1]), AndroidBleIngressAdmission::Closed);
+    let mut backend = super::AndroidBleBackend::new(bridge.clone());
+    let fresh = owned_link(&bridge, &mut backend, 41, [4; 6]).await;
+    drop(old_source);
+    drop(old_sink);
+    tokio::task::yield_now().await;
+    assert_eq!(bridge.next_close(), None);
+    assert_eq!(bridge.control_in(41, &[1]), AndroidBleIngressAdmission::Accepted);
+    drop(fresh);
+    assert_eq!(bridge.next_close(), Some(41));
+}
+
 #[tokio::test]
 async fn dropping_a_handshake_closes_only_its_incarnation_until_ack() {
     let bridge = AndroidBleBridge::new();

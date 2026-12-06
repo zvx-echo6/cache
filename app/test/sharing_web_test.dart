@@ -5,6 +5,7 @@
 import 'dart:io';
 
 import 'package:cache/screens/settings/sharing_page.dart';
+import 'package:cache/screens/settings/ways_to_connect_page.dart';
 import 'package:cache/screens/settings/widgets.dart' show SettingsRow;
 import 'package:cache/settings/data_kinds.dart';
 import 'package:cache/sharing/share_items.dart';
@@ -203,6 +204,118 @@ void main() {
     await s.unlink('p1');
     expect(s.peers, isEmpty);
     expect(host.count('sharing.call'), greaterThanOrEqualTo(7));
+    s.dispose();
+  });
+
+  testWidgets('entry points are read from the host snapshot, changed through the host and survive a tab reload', (tester) async {
+    final host = _host()..enabled = true;
+    final s = _web(host, dir);
+    await s.init();
+    final id = await s.entryPointSet(host: 'rt.example.net', port: 4242, private: true, networkName: 'family', passphrase: 'submitted-only');
+    expect(s.entries.single.id, id);
+    expect(s.entries.single.host, 'rt.example.net');
+    expect(s.entries.single.hasPassphrase, isTrue);
+    expect(host.sync.argsOf['entry_point_set']!.single['passphrase'], 'submitted-only');
+    expect(host.sync.calls, isNot(contains('entry_points')), reason: 'the browser receives the already cached list with sharing.state');
+
+    await s.entryPointSet(id: id, capBytes: 100 << 20);
+    expect(s.entries.single.capBytes, 100 << 20);
+    expect(s.entries.single.hasPassphrase, isTrue);
+    expect(host.sync.argsOf['entry_point_set']!.last.containsKey('passphrase'), isFalse, reason: 'an unchanged private credential stays on the server');
+    await s.entryPointOn(id, false);
+    expect(s.entries.single.on, isFalse);
+    s.dispose();
+
+    final again = _web(host, dir);
+    await again.init();
+    expect(again.entries.single.host, 'rt.example.net');
+    expect(again.entries.single.on, isFalse);
+    expect(again.entries.single.hasPassphrase, isTrue);
+    await again.entryPointRemove(id);
+    expect(again.entries, isEmpty);
+    again.dispose();
+  });
+
+  testWidgets('the server exposes Ways to connect and names the entry point used by a peer', (tester) async {
+    _tall(tester);
+    final host = _host()..enabled = true;
+    host.sync.addEntry('entry-1', 'rt.example.net', 4242, private: true, network: 'family', pass: true);
+    host.sync.peers.add({'id': 'phone', 'name': 'Pixel', 'linked': 1, 'last_seen': 1, 'via': 'entry:entry-1', 'live': true, 'error': null, 'connection_state': 'connected'});
+    final s = _web(host, dir);
+    await s.init();
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: SharingPage(sharing: s)));
+    await _settle(tester);
+    expect(find.textContaining('Relay through rt.example.net'), findsOneWidget);
+    expect(find.textContaining('Local network and 1 entry point'), findsNWidgets(2));
+    await _tap(tester, find.byKey(const ValueKey('ways-to-connect')));
+    expect(find.byType(WaysToConnectPage), findsOneWidget);
+    expect(find.byKey(const ValueKey('entry-entry-1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('bluetooth-way')), findsNothing, reason: 'entry-point support does not claim a Linux Bluetooth adapter');
+    host.entriesError = 'Entry point status could not be refreshed. Cache will retry.';
+    await s.refresh();
+    await _settle(tester);
+    expect(find.text(host.entriesError!), findsOneWidget, reason: 'cached settings are not presented as freshly checked after a host failure');
+    host.entriesError = null;
+    await s.refresh();
+    await _settle(tester);
+    await _tap(tester, find.byKey(const ValueKey('entry-switch-entry-1')));
+    expect(host.sync.argsOf['entry_point_on']!.single, {'id': 'entry-1', 'on': false});
+    expect(s.entries.single.on, isFalse);
+    await tester.pumpWidget(const SizedBox());
+    s.dispose();
+  });
+
+  testWidgets('Linux Bluetooth controls the host and distinguishes starting, unavailable and adapter readiness', (tester) async {
+    _tall(tester);
+    final host = _host()..enabled = true;
+    host.bluetooth = {'supported': true, 'backend': 'bluez', 'enabled': false, 'active': false};
+    final s = _web(host, dir);
+    await s.init();
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: WaysToConnectPage(sharing: s)));
+    await _settle(tester);
+    final way = find.byKey(const ValueKey('bluetooth-way'));
+    expect(way, findsOneWidget);
+    expect(find.textContaining('even with no browser open'), findsOneWidget);
+    await _tap(tester, find.descendant(of: way, matching: find.byType(Switch)));
+    expect(host.count('sharing.bluetooth'), 1);
+    expect(host.bluetoothWanted, isTrue);
+    expect(s.bluetoothWanted, isTrue);
+    expect(find.textContaining('Starting on this computer'), findsOneWidget);
+    expect(host.sync.calls, isNot(contains('bluetooth_start')), reason: 'a browser asks the service, never a mobile or Web Bluetooth adapter');
+    expect(File('${dir.path}/sharing.json').existsSync(), isFalse);
+
+    host.bluetooth['error'] = 'BlueZ discovery unavailable; check Bluetooth service access';
+    await s.refresh();
+    await _settle(tester);
+    expect(find.textContaining('Bluetooth unavailable on this computer'), findsOneWidget);
+    expect(find.text(host.bluetooth['error'] as String), findsOneWidget);
+    host.bluetooth.addAll({'error': null, 'enabled': true, 'active': true});
+    await s.refresh();
+    await _settle(tester);
+    expect(find.textContaining('Ready for nearby devices'), findsOneWidget);
+    expect(s.peers, isEmpty, reason: 'adapter readiness never invents an authenticated device');
+    expect(thisServerWays(0, bluetooth: true), 'Local network and Bluetooth');
+
+    await tester.pumpWidget(const SizedBox());
+    s.dispose();
+    final reloaded = _web(host, dir);
+    await reloaded.init();
+    expect(reloaded.bluetoothWanted, isTrue);
+    expect(reloaded.bluetoothStatus.active, isTrue);
+    await reloaded.setBluetooth(false);
+    expect(host.bluetoothWanted, isFalse);
+    expect(reloaded.bluetoothStatus.active, isFalse);
+    reloaded.dispose();
+  });
+
+  testWidgets('portable bridge metadata is never displayed as a Linux Bluetooth capability', (tester) async {
+    final host = _host()..enabled = true;
+    host.bluetoothWanted = true;
+    host.bluetooth = {'supported': true, 'backend': 'android', 'enabled': true, 'active': true};
+    final s = _web(host, dir);
+    await s.init();
+    expect(s.bluetoothStatus.supported, isFalse);
+    expect(s.bluetoothStatus.active, isFalse);
     s.dispose();
   });
 

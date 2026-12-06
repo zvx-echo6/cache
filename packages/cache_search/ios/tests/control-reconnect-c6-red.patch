@@ -1,0 +1,183 @@
+diff --git a/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/gatt_link.rs b/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/gatt_link.rs
+--- a/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/gatt_link.rs
++++ b/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/gatt_link.rs
+@@ -164,6 +164,12 @@
+ }
+ 
+ pub(super) enum ControlPlane {
++    #[cfg(test)]
++    Harness {
++        control: tokio_mpsc::Sender<Control>,
++        data: tokio_mpsc::Sender<Box<[u8]>>,
++        notifications: Arc<NotificationSession>,
++    },
+     Listener {
+         peer_id: CoreBluetoothPeerId,
+         delegate: SendPeripheralDelegate,
+@@ -184,6 +190,8 @@
+ impl ControlPlane {
+     const fn l2cap_failure_policy(&self) -> FailurePolicy {
+         match self {
++            #[cfg(test)]
++            Self::Harness { .. } => FailurePolicy::EndInboundLink,
+             Self::Central { .. } => FailurePolicy::RetainGattFloor,
+             Self::Listener { .. } => FailurePolicy::EndInboundLink,
+         }
+@@ -191,6 +199,8 @@
+ }
+ 
+ enum GattWriter {
++    #[cfg(test)]
++    Harness(tokio_mpsc::Sender<Box<[u8]>>),
+     Central {
+         peer_id: CoreBluetoothPeerId,
+         peripheral: SendPeripheral,
+@@ -211,6 +221,8 @@
+     async fn send(&self, frame: &[u8]) -> Result<(), MacosBleError> {
+         let mut buf = [0u8; FRAGMENT_HEADER_LEN + BLE_HW_MTU];
+         match self {
++            #[cfg(test)]
++            Self::Harness(data) => data.send(Box::from(frame)).await.map_err(|_| MacosBleError::Closed),
+             Self::Listener { peer_id, delegate, fragment_mtu, notifications } => {
+                 listener_notify::send_ordered(
+                     notifications, fragments_of(frame, *fragment_mtu), &mut buf,
+@@ -283,6 +295,27 @@
+     pub(super) l2cap_pending: Option<oneshot::Receiver<DataPlane>>,
+ }
+ 
++#[cfg(test)]
++impl GattLink {
++    pub(super) fn test_listener(
++        control_rx: tokio_mpsc::Receiver<Control>,
++        data: GattInboundReceiver,
++        address: BleAddress,
++    ) -> (Self, tokio_mpsc::Receiver<Control>, tokio_mpsc::Receiver<Box<[u8]>>) {
++        let (control, replies) = tokio_mpsc::channel(1);
++        let (data_out, frames) = tokio_mpsc::channel(1);
++        (Self {
++            peer_protocol: PeerProtocol::Native,
++            peer_identity: None,
++            control: ControlPlane::Harness { control, data: data_out, notifications: data.notifications.clone() },
++            control_rx,
++            address,
++            data_inbound_rx: Some(data),
++            l2cap_pending: None,
++        }, replies, frames)
++    }
++}
++
+ impl BleLink for GattLink {
+     type Error = MacosBleError;
+     type Source = GattSource;
+@@ -301,6 +334,8 @@
+         // retires, independently of the detached GATT/L2CAP merge and Fleet polling.
+         // A central or an active listener (including L2CAP) is never inferred dead.
+         let notifications = match &self.control {
++            #[cfg(test)]
++            ControlPlane::Harness { notifications, .. } => Some(notifications.clone()),
+             ControlPlane::Listener { notifications, .. } => Some(notifications.clone()),
+             ControlPlane::Central { .. } => None,
+         };
+@@ -341,6 +376,11 @@
+         let mut buf = [0u8; CONTROL_MAX_LEN];
+         let len = msg.encode(&mut buf).ok_or(MacosBleError::ControlTooLarge)?;
+         match &self.control {
++            #[cfg(test)]
++            ControlPlane::Harness { control, notifications, .. } => {
++                if notifications.is_closed() { return Err(MacosBleError::Closed); }
++                control.send(*msg).await.map_err(|_| MacosBleError::Closed)
++            },
+             ControlPlane::Listener {
+                 peer_id, delegate, notifications, ..
+             } => {
+@@ -412,6 +452,8 @@
+             L2capPlan::Accept => {
+                 let (tx, rx) = oneshot::channel::<DataPlane>();
+                 match &self.control {
++                    #[cfg(test)]
++                    ControlPlane::Harness { .. } => drop(tx),
+                     ControlPlane::Central {
+                         peer_id,
+                         peripheral_manager,
+@@ -471,6 +513,8 @@
+ 
+ fn gatt_writer(control: &ControlPlane) -> Option<GattWriter> {
+     match control {
++        #[cfg(test)]
++        ControlPlane::Harness { data, .. } => Some(GattWriter::Harness(data.clone())),
+         ControlPlane::Central {
+             peer_id,
+             peripheral,
+diff --git a/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/peripheral_write_tests.rs b/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/peripheral_write_tests.rs
+--- a/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/peripheral_write_tests.rs
++++ b/packages/cache_search/native/vendor/prns-ffi-0.3.8/src/bluetooth_auto/macos/peripheral_write_tests.rs
+@@ -662,6 +662,69 @@
+     reaction.reply.unwrap()
+ }
+ 
++fn production_listener_link(
++    request: &WriteRequest<u8>,
++    profile: InboundProfile,
++    control: mpsc::Receiver<Control>,
++    data: GattInboundReceiver,
++) -> (super::gatt_link::GattLink, mpsc::Receiver<Control>, mpsc::Receiver<Box<[u8]>>) {
++    assert_eq!(profile.protocol(), PeerProtocol::Native);
++    super::gatt_link::GattLink::test_listener(control, data, request.peer_id.address())
++}
++
++#[tokio::test]
++async fn settled_listener_production_handoff_answers_same_subscription_hello_and_preserves_data() {
++    use prns_core::interfaces::bluetooth_auto::{fragments_of, BleLink, BleSink, BleSource, Psm};
++    let mut sessions = HashMap::new();
++    let (incoming, mut links) = mpsc::channel(1);
++    let subscription = NativeSubscription::new();
++    admit_write_batch(true, [Ok(subscribed_control(peer(1), hello(), &subscription))],
++        &mut sessions, 1, &incoming, production_listener_link).unwrap();
++    let (mut link, mut replies, mut outbound) = links.recv().await.unwrap();
++    let welcome = listener_welcome(link.control_recv().await.unwrap());
++    link.control_send(&welcome).await.unwrap();
++    assert_eq!(replies.recv().await, Some(welcome));
++    let control_sender = sessions[&peer(1)].control_tx.clone();
++    let notifications = sessions[&peer(1)].data_tx.notifications.clone();
++    let (mut source, mut sink) = link.into_data();
++    let mut reconnect = hello();
++    if let Control::Hello { capabilities, .. } = &mut reconnect { capabilities.l2cap = Psm::new(142); }
++
++    for _ in 0..24 {
++        let admission = admit_write_batch(true, [Ok(subscribed_control(peer(1), reconnect, &subscription))],
++            &mut sessions, 1, &incoming, production_listener_link);
++        assert_eq!(admission, Ok(()), "settled CONTROL is {}; expected Accepted",
++            if sessions[&peer(1)].control_tx.is_closed() { "Closed" } else { "Open" });
++        assert_eq!(tokio::time::timeout(Duration::from_secs(1), replies.recv()).await.unwrap(), Some(welcome));
++        assert!(control_sender.same_channel(&sessions[&peer(1)].control_tx));
++        assert!(Arc::ptr_eq(&notifications, &sessions[&peer(1)].data_tx.notifications));
++        assert!(!notifications.is_closed());
++        assert!(matches!(links.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "no replacement member");
++    }
++
++    sink.send_frame(b"still-owned-outbound").await.unwrap();
++    assert_eq!(outbound.recv().await.unwrap().as_ref(), b"still-owned-outbound");
++    let mut encoded = [0; 256];
++    let fragment = fragments_of(b"still-owned-inbound", 180).next().unwrap();
++    let len = fragment.encode(&mut encoded).unwrap();
++    admit_write_batch(true, [Ok(request(peer(1), WriteTarget::Data, &encoded[..len]))],
++        &mut sessions, 1, &incoming, production_listener_link).unwrap();
++    let mut frame = [0; 64];
++    let len = tokio::time::timeout(Duration::from_secs(1), source.recv_frame(&mut frame)).await.unwrap().unwrap();
++    assert_eq!(&frame[..len], b"still-owned-inbound");
++
++    // No executor turn: fill the actual 8-item admission queue, rather than
++    // manufacturing a closed receiver and calling that pressure.
++    for _ in 0..8 {
++        admit_write_batch(true, [Ok(subscribed_control(peer(1), hello(), &subscription))],
++            &mut sessions, 1, &incoming, production_listener_link).unwrap();
++    }
++    assert_eq!(admit_write_batch(true, [Ok(subscribed_control(peer(1), hello(), &subscription))],
++        &mut sessions, 1, &incoming, production_listener_link), Err(WriteError::InsufficientResources));
++    assert!(!notifications.is_closed());
++    assert!(control_sender.same_channel(&sessions[&peer(1)].control_tx));
++}
++
+ async fn settled_listener_data(mut link: TestLink) -> GattInboundReceiver {
+     listener_welcome(link.control.recv().await.unwrap());
+     drop(link.control);

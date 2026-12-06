@@ -1,8 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cache_search/cache_search.dart';
-import 'package:cache_search/src/transport_http.dart';
 import 'package:cache_search/src/wire.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -12,6 +12,13 @@ HttpTransport _t(Future<http.Response> Function(http.Request) h) =>
     HttpTransport(client: MockClient(h), endpoint: Uri.parse('https://cache.test/api/core'));
 
 http.Response _json(Object body, [int status = 200]) => http.Response(jsonEncode(body), status, headers: {'content-type': 'application/json'});
+
+class _StreamClient extends http.BaseClient {
+  _StreamClient(this.respond);
+  final Future<http.StreamedResponse> Function(http.BaseRequest) respond;
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) => respond(request);
+}
 
 void main() {
   group('wire encoding', () {
@@ -38,6 +45,40 @@ void main() {
   });
 
   group('HttpTransport', () {
+    test('bounded response accepts protocol JSON and rejects a stream over the cap', () async {
+      final good = HttpTransport(client: MockClient((_) async => _json({'ok': true, 'result': 7})),
+        endpoint: Uri.parse('https://cache.test/api/core'), maxResponseBytes: 64,
+        requestTimeout: const Duration(seconds: 1));
+      expect(await good.call('recording.status', {}), 7);
+      await good.close();
+      var aborted = false;
+      final large = HttpTransport(client: _StreamClient((request) async {
+        unawaited((request as http.AbortableRequest).abortTrigger!.then((_) { aborted = true; }));
+        return http.StreamedResponse(Stream.fromIterable([List.filled(20, 32), List.filled(20, 32)]), 200);
+      }), endpoint: Uri.parse('https://cache.test/api/core'), maxResponseBytes: 32);
+      await expectLater(large.call('recording.export', {}),
+        throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', contains('exceeds bound'))));
+      expect(aborted, isTrue);
+      await large.close();
+    });
+
+    test('bounded request deadline aborts the HTTP request', () async {
+      final aborted = Completer<void>();
+      final t = HttpTransport(client: _StreamClient((request) async {
+        final trigger = (request as http.AbortableRequest).abortTrigger!;
+        final body = trigger.then<List<int>>((_) {
+          aborted.complete();
+          throw http.ClientException('aborted');
+        });
+        return http.StreamedResponse(Stream<List<int>>.fromFuture(body), 200);
+      }), endpoint: Uri.parse('https://cache.test/api/core'), maxResponseBytes: 64,
+        requestTimeout: const Duration(milliseconds: 20));
+      await expectLater(t.call('recording.status', {}),
+        throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', contains('timed out'))));
+      await aborted.future;
+      await t.close();
+    });
+
     test('posts {op,args} as JSON and returns the decoded result', () async {
       late http.Request seen;
       final t = _t((r) async {

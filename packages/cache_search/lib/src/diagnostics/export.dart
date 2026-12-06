@@ -8,6 +8,62 @@ class DiagnosticExportBundle {
     this.summaryText,
   );
   final String recordsJsonl, manifestJson, summaryText;
+  /// Rehydrate an authenticated host export through the same closed schema as
+  /// local recovery. Summary prose is regenerated; arbitrary text is not copied.
+  factory DiagnosticExportBundle.fromSerialized({
+    required String recordsJsonl,
+    required String manifestJson,
+    required int maxBytes,
+    int maxRecords = 8192,
+    int maxStreams = 2,
+  }) {
+    if (maxBytes <= 0 || maxRecords <= 0 || maxStreams <= 0 ||
+        utf8.encode(recordsJsonl).length + utf8.encode(manifestJson).length > maxBytes) {
+      throw const FormatException('Export exceeds bounds');
+    }
+    final metadata = _map(jsonDecode(manifestJson));
+    _keys(metadata, {'schema', 'streams', 'cross_stream_links'});
+    if (metadata['schema'] != diagnosticSchemaVersion || metadata['cross_stream_links'] != 'explicit_context_only') {
+      throw const FormatException('Unknown export schema');
+    }
+    final rawStreams = metadata['streams'];
+    if (rawStreams is! List || rawStreams.isEmpty || rawStreams.length > maxStreams) {
+      throw const FormatException('Invalid export streams');
+    }
+    final manifests = <String, DiagnosticManifest>{};
+    final records = <String, List<DiagnosticRecord>>{};
+    for (final raw in rawStreams) {
+      final manifest = DiagnosticManifest.fromJson(_map(raw));
+      if (manifests.containsKey(manifest.streamId)) throw const FormatException('Duplicate export stream');
+      manifests[manifest.streamId] = manifest;
+      records[manifest.streamId] = [];
+    }
+    var count = 0;
+    for (final line in const LineSplitter().convert(recordsJsonl)) {
+      if (line.isEmpty) continue;
+      if (++count > maxRecords) throw const FormatException('Too many exported records');
+      final value = _map(jsonDecode(line));
+      _keys(value, {'resource', 'record'});
+      final resource = DiagnosticResource.fromJson(_map(value['resource']));
+      final record = DiagnosticRecord.fromJson(_map(value['record']));
+      final manifest = manifests[record.context.streamId];
+      final stream = records[record.context.streamId];
+      if (manifest == null || stream == null || record.context.recordingId != manifest.recordingId ||
+          jsonEncode(resource.toJson()) != jsonEncode(manifest.resource.toJson()) ||
+          (stream.isNotEmpty && record.sequence <= stream.last.sequence)) {
+        throw const FormatException('Record does not belong to export');
+      }
+      stream.add(record);
+    }
+    final bundle = DiagnosticExportBundle.fromSnapshots([
+      for (final manifest in manifests.values) DiagnosticSnapshot(manifest, records[manifest.streamId]!),
+    ]);
+    if (utf8.encode(bundle.recordsJsonl).length + utf8.encode(bundle.manifestJson).length +
+        utf8.encode(bundle.summaryText).length > maxBytes) {
+      throw const FormatException('Export exceeds bounds');
+    }
+    return bundle;
+  }
   factory DiagnosticExportBundle.fromSnapshots(
     Iterable<DiagnosticSnapshot> snapshots,
   ) {

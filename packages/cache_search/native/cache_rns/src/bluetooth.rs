@@ -1,6 +1,6 @@
-//! Mobile BLE lifetime. Prns owns negotiation, framing and backpressure. Android supplies its native GATT bridge after
+//! BLE lifetime. Prns owns negotiation, framing and backpressure. Android supplies its native GATT bridge after
 //! permission; iOS attaches Prns's CoreBluetooth backend after permission. Engine handles rotate so late callbacks cannot
-//! enter a replacement engine. Host tests use the portable Android bridge without opening a platform radio.
+//! enter a replacement engine. Linux service builds opt into BlueZ; portable host tests still use the Android bridge.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,8 +25,19 @@ static BRIDGES: OnceLock<Mutex<HashMap<u64, AndroidBleBridge>>> = OnceLock::new(
 
 #[cfg(target_os = "ios")]
 pub type MobileSession = AppleSession;
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(target_os = "linux", feature = "linux-bluetooth"))]
+#[path = "linux_bluetooth.rs"]
+mod linux;
+#[cfg(all(target_os = "linux", feature = "linux-bluetooth"))]
+pub type MobileSession = linux::LinuxSession;
+#[cfg(not(any(target_os = "ios", all(target_os = "linux", feature = "linux-bluetooth"))))]
 pub type MobileSession = AndroidSession;
+
+pub const fn backend_name() -> &'static str {
+    if cfg!(all(target_os = "linux", feature = "linux-bluetooth")) { "bluez" }
+    else if cfg!(target_os = "ios") { "corebluetooth" }
+    else { "android" }
+}
 
 fn new_handle() -> Result<u64> {
     NEXT_HANDLE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))

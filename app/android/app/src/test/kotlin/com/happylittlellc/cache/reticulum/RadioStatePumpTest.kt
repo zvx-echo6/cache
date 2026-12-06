@@ -25,10 +25,10 @@ class RadioStatePumpTest {
             }
         }
         try {
-            runRadioStatePump(native, { true }, { radioActive }) { state ->
+            runRadioStatePump(native, { true }, { radioActive }, applyState = { state ->
                 applied.add(state)
                 radioActive = state != 0
-            }
+            })
             fail("interruption must reach the outer worker")
         } catch (e: InterruptedException) {
             assertSame(revoked, e)
@@ -55,5 +55,26 @@ class RadioStatePumpTest {
         }
         runRadioStatePump(native, { false }, { false }, applied::add)
         assertEquals(listOf(0), applied)
+    }
+
+    @Test fun maintenanceRunsWithUnchangedDesiredStateAndNoNativeEvents() {
+        val applied = mutableListOf<Int>()
+        var passes = 0
+        var active = false
+        val native = bridge { method ->
+            when (method) {
+                "nativeBleWorkGeneration", "nativeBleWaitForWork" -> 0L
+                "nativeBleDesiredState" -> 1
+                "getBLE_RADIO_ENABLED" -> 1
+                "nativeBleWakePumps" -> null
+                else -> error("Unexpected bridge call: $method")
+            }
+        }
+        runRadioStatePump(native, { passes < 3 }, { active }, { state ->
+            applied.add(state)
+            active = state != 0
+        }, { passes++ })
+        assertEquals(3, passes)
+        assertEquals("maintenance must not reset the healthy radio", listOf(1, 0), applied)
     }
 }

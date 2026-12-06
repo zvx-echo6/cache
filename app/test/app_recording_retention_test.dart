@@ -26,11 +26,17 @@ void main() {
       final directory = Directory.systemTemp.createTempSync(
         'recording-retention-',
       );
+      final writers = <GatedRecordingWriter>[];
       final c = createAppRecording(
         policy: recordingPolicy(),
         build: 65,
         platform: DiagnosticPlatform.linux,
         supportPath: () async => directory.path,
+        writerFactory: (path, limits) {
+          final writer = GatedRecordingWriter(path, limits)..gate.complete();
+          writers.add(writer);
+          return writer;
+        },
       );
       final gates = <Completer<void>>[], operations = <Future<int>>[];
       final refs = <WeakReference<DiagnosticRecorder>>[],
@@ -59,6 +65,9 @@ void main() {
           operations.add(_heldOperation(r, gate.future));
           refs.add(WeakReference(r));
           await c.stop();
+          // Stop is bounded; scheduler turns alone do not prove real IO closed.
+          // Keep the protected-session contract and wait for its actual receipt.
+          await writers.last.closed.future;
           await recordingSettled();
           snapshots.add(r.snapshot());
           rss.add(ProcessInfo.currentRss);
@@ -110,6 +119,7 @@ void main() {
         }
         await Future.wait(operations);
         await c.stop();
+        await Future.wait(writers.map((writer) => writer.closed.future));
         c.dispose();
         await recordingSettled();
         await directory.delete(recursive: true);

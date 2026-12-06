@@ -15,15 +15,27 @@ since() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.2f", b - a }'; }
 
 . /etc/os-release
 echo "system: $PRETTY_NAME, $(uname -m), $(ldd --version | head -n 1)"
+(cd "$W" && sha256sum --strict --check cache-*-linux-*.tar.gz.sha256)
 mkdir -p /pkg && tar -xzf "$W"/cache-*-linux-*.tar.gz -C /pkg
+(cd /pkg && sha256sum --strict --check SHA256SUMS > /dev/null)
+source_sha=$(cat /pkg/SOURCE)
+[[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid package source commit"; exit 1; }
+test "$(cat /pkg/web/SOURCE)" = "$source_sha" || { echo "web and native package sources differ"; exit 1; }
+test "$(cat /pkg/ARCH)" = "$(uname -m)" || { echo "package architecture does not match this machine"; exit 1; }
+echo "package source: $source_sha"
 test -x /pkg/cache || { echo "no /pkg/cache in the package"; exit 1; }
 test -s /pkg/lib/tessdata/eng.traineddata || { echo "the package has no lib/tessdata/eng.traineddata"; exit 1; }
 echo "package version: $(cat /pkg/VERSION)"
 /pkg/cache --version
 # every binary of the package must find all its libraries here
-for f in /pkg/cache /pkg/lib/libcache_search.so /pkg/lib/libcache_llama.so /pkg/lib/libvalhalla_shim.so; do
+for f in /pkg/cache /pkg/helper/cache-core-helper /pkg/lib/libcache_search.so /pkg/lib/libcache_llama.so /pkg/lib/libvalhalla_shim.so; do
   if env -u LD_LIBRARY_PATH ldd "$f" | grep 'not found'; then echo "$f has a missing library on this system"; exit 1; fi
 done
+# The BlueZ client is statically linked: an IP-only installation must load without
+# a host libdbus package, system bus or Bluetooth service.
+if env -u LD_LIBRARY_PATH ldd /pkg/lib/libcache_search.so | grep 'libdbus'; then
+  echo "the Linux core unexpectedly requires a shared libdbus"; exit 1
+fi
 echo "libraries: all found"
 
 CB=/tmp/cache-build

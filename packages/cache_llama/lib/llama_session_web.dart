@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:web/web.dart' as web;
 
 import 'llm_remote_events.dart';
@@ -19,17 +20,30 @@ class LlamaSession {
 
   final LlamaObservationFactory? observe;
 
+  /// The browser request boundary; tests can hold a response across disposal
+  /// without touching a real server or the shared model.
+  @visibleForTesting
+  Future<web.Response> Function(String path, Map<String, dynamic> body, {web.AbortSignal? signal}) sendRequest = _post;
+
   String? _modelId;
   _Run? _run;
+  _Run? _warm;
   final StreamController<int?> _queue = StreamController<int?>.broadcast();
 
   bool get isLoaded => _modelId != null;
 
   /// Takes [id] as the loaded model without asking the server to load anything: another tab loaded it there.
-  void adopt(String id) => _modelId = id;
+  void adopt(String id) {
+    if (_modelId != id) cancelWarm();
+    _modelId = id;
+  }
 
   /// Where this session's generation waits: how many are ahead of it (1 is next), null when it is running or none waits.
   Stream<int?> get queuePosition => _queue.stream;
+
+  void _queuePosition(int? position) {
+    if (!_queue.isClosed) _queue.add(position);
+  }
 
   /// Loads the model with this id on the server (replacing the one loaded before; the server has one for all browsers).
   /// Throws a [StateError] with the reason on failure.
@@ -38,8 +52,9 @@ class LlamaSession {
     final observation = beginLlamaObservation(observe, LlamaOperation.load);
     var reason = LlamaReason.exception;
     try {
+    cancelWarm();
     _modelId = null;
-    final r = await _post('/api/llm/load', {'v': 1, 'model': path, 'n_ctx': nCtx});
+    final r = await sendRequest('/api/llm/load', {'v': 1, 'model': path, 'n_ctx': nCtx});
     observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
     final body = await _text(r);
     if (!r.ok) reason = LlamaReason.transport;
@@ -77,15 +92,64 @@ class LlamaSession {
     return c.stream;
   }
 
-  /// Reads the prompt start ahead on the phone (cl_warm). The server keeps its own prompt start, so here there is nothing to do.
+  /// Reads the stable prompt prefix on the host. It shares the host's model
+  /// queue; cancellation closes only this warm request, never another tab's work.
   Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) async {
-    beginLlamaObservation(observe, checkOnly ? LlamaOperation.warmCheck : LlamaOperation.warm)
-        ?.end(LlamaOutcome.skipped, reason: LlamaReason.unsupported);
-    return const WarmResult(WarmOutcome.skipped);
+    final observation = beginLlamaObservation(observe, checkOnly ? LlamaOperation.warmCheck : LlamaOperation.warm);
+    final model = _modelId;
+    if (model == null) {
+      observation?.end(LlamaOutcome.skipped, reason: LlamaReason.notLoaded);
+      return const WarmResult(WarmOutcome.skipped);
+    }
+    cancelWarm();
+    final run = _Run(observation);
+    _warm = run;
+    try {
+      final response = await sendRequest('/api/llm/warm', {'v': 1, 'model': model, 'request': request, 'check_only': checkOnly}, signal: run.abort.signal);
+      if (run.aborted) {
+        observation?.end(LlamaOutcome.cancelled, reason: LlamaReason.lifecycle);
+        return const WarmResult(WarmOutcome.stopped);
+      }
+      observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: response.status));
+      if (response.status == 404) {
+        observation?.end(LlamaOutcome.skipped, reason: LlamaReason.unsupported);
+        return const WarmResult(WarmOutcome.skipped);
+      }
+      if (!response.ok) throw StateError(llmErrorMessage(await _text(response), 'The server could not read the prompt'));
+      final body = response.body;
+      if (body == null) throw const FormatException('The server sent no warm result');
+      await for (final line in _chunks(body).transform(utf8.decoder).transform(const LineSplitter())) {
+        if (run.aborted) {
+          observation?.end(LlamaOutcome.cancelled, reason: LlamaReason.lifecycle);
+          return const WarmResult(WarmOutcome.stopped);
+        }
+        if (line.trim().isEmpty) continue;
+        final result = parseLlmWarmEventLine(line);
+        if (result == null) continue;
+        observation?.end(switch (result.outcome) {
+          WarmOutcome.covered || WarmOutcome.read => LlamaOutcome.succeeded,
+          WarmOutcome.stopped => LlamaOutcome.cancelled,
+          WarmOutcome.skipped => LlamaOutcome.skipped,
+          WarmOutcome.failed => LlamaOutcome.failed,
+        }, counters: LlamaCounters(promptTokens: result.tokens));
+        return result;
+      }
+      throw StateError('The connection ended before the prompt read completed');
+    } catch (error) {
+      observation?.end(run.aborted ? LlamaOutcome.cancelled : LlamaOutcome.failed,
+          reason: run.aborted ? LlamaReason.lifecycle : error is FormatException ? LlamaReason.decode : LlamaReason.transport);
+      return run.aborted ? const WarmResult(WarmOutcome.stopped) : WarmResult(WarmOutcome.failed, error: '$error');
+    } finally {
+      run.finished = true;
+      if (identical(_warm, run)) _warm = null;
+    }
   }
 
-  /// Stops a read ahead (none here).
-  void cancelWarm() {}
+  /// The receiver closing cancels this queue turn, including native prefill.
+  void cancelWarm() {
+    final run = _warm;
+    if (run != null && !run.finished) _abort(run);
+  }
 
   Future<void> _pump(_Run run, String id, Map<String, dynamic> request, StreamController<PartialMessage> c) async {
     void fail(Object e, {LlamaReason reason = LlamaReason.exception}) {
@@ -94,7 +158,8 @@ class LlamaSession {
     }
 
     try {
-      final r = await _post('/api/llm/generate', {'v': 1, 'model': id, 'request': request}, signal: run.abort.signal);
+      final r = await sendRequest('/api/llm/generate', {'v': 1, 'model': id, 'request': request}, signal: run.abort.signal);
+      if (run.aborted) return;
       run.observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
       if (!r.ok) {
         fail(StateError(llmErrorMessage(await _text(r), 'The server could not start the answer (HTTP ${r.status})')), reason: LlamaReason.transport);
@@ -107,31 +172,31 @@ class LlamaSession {
       }
       var ended = false;
       await for (final e in parseLlmEvents(_chunks(body))) {
-        if (c.isClosed) return;
+        if (c.isClosed || run.aborted) return;
         run.state.see(e);
         switch (e) {
           case LlmStarted():
-            _queue.add(null);
+            _queuePosition(null);
             run.observation?.event(LlamaPhase.sent);
           case LlmQueued(:final position):
-            _queue.add(position);
+            _queuePosition(position);
             run.observation?.event(LlamaPhase.queued, counters: LlamaCounters(queuePosition: position));
           case LlmPartial(:final message):
-            _queue.add(null);
+            _queuePosition(null);
             c.add(message);
             if (!run.firstPartial) {
               run.firstPartial = true;
               run.observation?.event(LlamaPhase.firstPartial);
             }
           case LlmDone(:final message):
-            _queue.add(null);
+            _queuePosition(null);
             c.add(message);
             run.observation?.end(message.parseError == null ? LlamaOutcome.completedUnknown : LlamaOutcome.failed,
                 reason: message.parseError == null ? LlamaReason.unknown : LlamaReason.decode,
-                counters: LlamaCounters(promptTokens: message.promptTokens, generatedTokens: message.generatedTokens));
+                counters: LlamaCounters(promptTokens: message.promptTokens, generatedTokens: message.generatedTokens, reusedTokens: message.reusedTokens));
             ended = true;
           case LlmError():
-            _queue.add(null);
+            _queuePosition(null);
             fail(e.toException(), reason: e.code == 'context_full' ? LlamaReason.contextFull : LlamaReason.unknown);
             ended = true;
         }
@@ -147,7 +212,7 @@ class LlamaSession {
     } finally {
       run.finished = true;
       if (identical(_run, run)) _run = null;
-      _queue.add(null);
+      _queuePosition(null);
       if (!c.isClosed) await c.close();
       run.observation?.end(run.aborted ? LlamaOutcome.cancelled : LlamaOutcome.completedUnknown,
           reason: run.aborted ? LlamaReason.lifecycle : LlamaReason.unknown);
@@ -177,7 +242,7 @@ class LlamaSession {
 
   Future<void> _requestStop(_Run run, LlamaObservationTicket? observation) async {
     try {
-      final r = await _post('/api/llm/stop', {'v': 1, 'id': run.state.id});
+      final r = await sendRequest('/api/llm/stop', {'v': 1, 'id': run.state.id});
       observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
       if (r.ok) {
         observation?.end(LlamaOutcome.completedUnknown);
@@ -208,9 +273,10 @@ class LlamaSession {
     final observation = beginLlamaObservation(observe, LlamaOperation.unload);
     var reason = LlamaReason.exception;
     try {
+    cancelWarm();
     stop();
     await unloadOnServer((path, body) async {
-      final r = await _post(path, body);
+      final r = await sendRequest(path, body);
       observation?.event(LlamaPhase.received, counters: LlamaCounters(osCode: r.status));
       if (!r.ok) reason = LlamaReason.transport;
       return LlmHttpReply(r.status, await _text(r));
@@ -224,9 +290,11 @@ class LlamaSession {
   }
 
   Future<void> dispose() async {
-    stop();
+    cancelWarm();
+    final run = _run;
+    if (run != null && !run.finished) _abort(run);
     _modelId = null;
-    await _queue.close();
+    if (!_queue.isClosed) await _queue.close();
   }
 }
 

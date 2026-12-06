@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -12,14 +13,24 @@ import 'wire.dart';
 /// session cookie goes along). The answer is `{"ok":true,"result":...}` or `{"ok":false,"error":{"code","message"}}`; an
 /// error is raised as the same [CacheSearchException] the phone would get. Byte arrays travel as `{"$bytes": base64}`.
 class HttpTransport implements CoreTransport {
-  HttpTransport({http.Client? client, Uri? endpoint, this.diagnostics})
+  HttpTransport({http.Client? client, Uri? endpoint, this.diagnostics,
+    this.maxResponseBytes, this.requestTimeout})
       : _client = client ?? http.Client(),
-        _endpoint = endpoint ?? Uri.parse('/api/core');
+        _endpoint = endpoint ?? Uri.parse('/api/core') {
+    if ((maxResponseBytes != null && maxResponseBytes! <= 0) ||
+        (requestTimeout != null && requestTimeout! <= Duration.zero)) {
+      throw ArgumentError('Invalid HTTP response bounds');
+    }
+  }
 
   /// Called when the server answers 401 (the browser's session ended): the app shows its way back to the sign-in page.
   static void Function()? onUnauthorized;
 
   final DiagnosticRecorderGetter? diagnostics;
+  /// Optional bounds for small control protocols and technical exports. Existing
+  /// core calls retain their policy unless their owner supplies explicit limits.
+  final int? maxResponseBytes;
+  final Duration? requestTimeout;
   final http.Client _client;
   final Uri _endpoint;
 
@@ -35,11 +46,7 @@ class HttpTransport implements CoreTransport {
     try {
       final http.Response res;
       try {
-        res = await _client.post(
-          _endpoint,
-          headers: const {'content-type': 'application/json'},
-          body: jsonEncode({'op': op, 'args': wireEncode(args)}),
-        );
+        res = await _post(jsonEncode({'op': op, 'args': wireEncode(args)}));
       } catch (e) {
         reason = e is TimeoutException ? DiagnosticReason.timeout : DiagnosticReason.transport;
         throw CacheSearchException('internal', 'Cache Server could not be reached: $e');
@@ -81,6 +88,48 @@ class HttpTransport implements CoreTransport {
       }
       span?.end(cancelled ? DiagnosticOutcome.cancelled : reason == DiagnosticReason.timeout ? DiagnosticOutcome.timedOut : DiagnosticOutcome.failed, reason: reason);
       rethrow;
+    }
+  }
+
+  Future<http.Response> _post(String body) async {
+    if (maxResponseBytes == null && requestTimeout == null) {
+      return _client.post(_endpoint,
+        headers: const {'content-type': 'application/json'}, body: body);
+    }
+    final abort = Completer<void>();
+    void cancel() { if (!abort.isCompleted) abort.complete(); }
+    final request = http.AbortableRequest('POST', _endpoint, abortTrigger: abort.future)
+      ..headers['content-type'] = 'application/json'
+      ..body = body;
+    Future<http.Response> receive() async {
+      final response = await _client.send(request);
+      final limit = maxResponseBytes;
+      if (limit != null && (response.contentLength ?? 0) > limit) {
+        cancel();
+        throw const FormatException('HTTP response exceeds bound');
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.stream) {
+        if (limit != null && bytes.length + chunk.length > limit) {
+          cancel();
+          throw const FormatException('HTTP response exceeds bound');
+        }
+        bytes.add(chunk);
+      }
+      return http.Response.bytes(bytes.takeBytes(), response.statusCode,
+        headers: response.headers, request: response.request,
+        reasonPhrase: response.reasonPhrase, isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection);
+    }
+    try {
+      final response = receive();
+      final timeout = requestTimeout;
+      return timeout == null ? await response : await response.timeout(timeout, onTimeout: () {
+        cancel();
+        throw TimeoutException('Cache Server response timed out', timeout);
+      });
+    } finally {
+      cancel();
     }
   }
 

@@ -68,6 +68,7 @@ impl BleBackend<{ AndroidBleBackend::MAX_PEERS }> for AndroidBleBackend {
                     let dialed = pending.dialed;
                     let peer_rssi = pending.rssi;
                     let link = AndroidBleLink {
+                        greeting_exchange: Default::default(),
                         conn_id: pending.conn_id,
                         close_guard: std::sync::Arc::new(LinkCloseGuard::new(
                             &self.bridge.shared, pending.conn_id, pending.incarnation,

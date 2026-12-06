@@ -103,6 +103,8 @@ fn write_request(
         target,
         offset,
         value: value.map(|value| value.to_vec().into_boxed_slice()),
+        #[cfg(feature = "cache-diagnostics")]
+        diagnostic_selected_session: 0,
     })
 }
 
@@ -771,6 +773,7 @@ impl PeripheralDelegate {
         let gatt_mtu = unsafe { request.central.maximumUpdateValueLength() }
             .clamp(FRAGMENT_HEADER_LEN + 1, BLE_HW_MTU);
         GattLink {
+            greeting_exchange: Default::default(),
             peer_protocol: protocol,
             peer_identity,
             control: ControlPlane::Listener {
@@ -783,6 +786,13 @@ impl PeripheralDelegate {
             address: peer_id.address(),
             data_inbound_rx: Some(data_rx),
             l2cap_pending: None,
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: super::gatt_link::GattDiagnosticOrigin {
+                span: tracing::Span::current(),
+                selected_session_id: request.diagnostic_selected_session,
+                session_subscription_id: request.subscription.as_ref()
+                    .map_or(0, NativeSubscription::diagnostic_id),
+            },
         }
     }
 

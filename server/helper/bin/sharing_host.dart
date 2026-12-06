@@ -15,8 +15,9 @@ import 'line_protocol.dart';
 /// policy a phone gives it (app/lib/sharing/sharing_state.dart `_start`), and polled once every 2 s into a cached status that every
 /// browser tab reads. Nothing in a browser drives the engine: a tab only asks the host (`sharing.*` ops, [SharingOps]).
 ///
-/// What the host keeps, in `<data>/sharing.json` in the phone's format (`enabled`, `ask_since`, `off`): whether sharing is set up
-/// and the items switched off. The shares themselves are the engine's own (`<data>/sync/sync.json`); the config that is not saved
+/// What the host keeps, in `<data>/sharing.json` in the phone's format (`enabled`, `ask_since`, `off`, `bluetooth`): whether sharing
+/// is set up, the items switched off and whether to use the host's Bluetooth adapter. The shares themselves are the engine's own
+/// (`<data>/sync/sync.json`); the config that is not saved
 /// (what never syncs, off lists, which links a share is kept with) is given again at every open. Sharing starts at helper start
 /// when `sharing.json` says it is enabled, with no browser open, and not before it is set up.
 ///
@@ -36,6 +37,8 @@ class SharingHost {
     this.libraryPath,
     this.engineConfig = const {},
     this.pollEvery = const Duration(seconds: 2),
+    this.bluetoothRetryEvery = const Duration(seconds: 30),
+    this.bluetoothNow,
     this.log,
     this.drainLog,
     this.engineLog,
@@ -53,6 +56,9 @@ class SharingHost {
   /// Added to the engine's config (tests only; see the class comment).
   final Map<String, Object?> engineConfig;
   final Duration pollEvery;
+  /// Failed, peerless Bluetooth sessions are retried by the host, never by a browser tab.
+  final Duration bluetoothRetryEvery;
+  final DateTime Function()? bluetoothNow;
   final void Function(String message)? log;
 
   /// Takes the engine's buffered lines ([SyncCore.takeLog]; the real one when null). The engine never calls into Dart, so the lines
@@ -69,6 +75,14 @@ class SharingHost {
   bool _stopped = false;
   String? error;
   Map<String, dynamic> status = const {};
+  List<Map<String, dynamic>> _entries = const [];
+  String? _entriesError;
+  bool _bluetoothWanted = false;
+  Map<String, dynamic> _bluetooth = const {'supported': false, 'enabled': false, 'active': false, 'peers': 0};
+  DateTime? _bluetoothRetryAfter;
+  String? _bluetoothAttemptError;
+  int _bluetoothRevision = 0;
+  Future<void> _bluetoothChain = Future.value();
   Timer? _poll;
   bool _polling = false;
   int _ticks = 0;
@@ -97,6 +111,9 @@ class SharingHost {
   /// How many settings changes from linked devices the host applied (set by the helper; tabs read their files again when it moves).
   int Function()? settingsApplied;
   bool get running => _core != null;
+
+  /// The host recorder borrows this exact engine incarnation. Never exposed by a browser operation.
+  SyncCoreLike? get diagnosticCore => _core;
 
   /// Called with the ids of the shared folders whose files a sync added, changed or removed, once the folder has nothing more to
   /// fetch (a library is never read half-way through): what the server reads again after a sync (library rescan, indexes).
@@ -130,6 +147,7 @@ class SharingHost {
           if (!f.existsSync()) return;
           final j = jsonDecode(f.readAsStringSync());
           if (j is! Map) return;
+          _bluetoothWanted = j['bluetooth'] == true;
           final off = j['off'];
           if (off is Map) {
             _off
@@ -159,6 +177,7 @@ class SharingHost {
     f.parent.createSync(recursive: true);
     final text = jsonEncode({
       'enabled': _enabled,
+      if (_bluetoothWanted) 'bluetooth': true,
       'ask_since': ?_askSince,
       if (_off.values.any((v) => v.isNotEmpty)) 'off': {for (final e in _off.entries) if (e.value.isNotEmpty) e.key: [...e.value]..sort()},
     });
@@ -182,6 +201,9 @@ class SharingHost {
     if (_core != null || _starting || _stopped) return;
     _starting = true;
     error = null;
+    _entries = const [];
+    _entriesError = null;
+    _resetBluetooth();
     try {
       syncDir.createSync(recursive: true);
       final open = opener ?? _openReal;
@@ -227,6 +249,9 @@ class SharingHost {
       log?.call(error!);
       final c = _core;
       _core = null;
+      _entries = const [];
+      _entriesError = null;
+      _resetBluetooth();
       _poll?.cancel();
       _poll = null;
       try {
@@ -245,6 +270,9 @@ class SharingHost {
     await _locked(() async {
       final c = _core;
       _core = null;
+      _entries = const [];
+      _entriesError = null;
+      _resetBluetooth();
       try {
         await c?.close();
       } catch (e) {
@@ -311,11 +339,137 @@ class SharingHost {
     final c = _core;
     if (c == null) return;
     try {
-      status = await c.call('status');
-      _noteShareChanges();
+      final fresh = await c.call('status');
+      if (identical(c, _core)) {
+        status = fresh;
+        _noteShareChanges();
+      }
     } catch (_) {}
+    try {
+      // Read once for all browser tabs. Entry points are owned and persisted by the same engine as on the phone.
+      // Keep only the public fields, including whether a passphrase exists, never the passphrase itself.
+      final entries = _publicEntries(await c.call('entry_points'));
+      if (identical(c, _core)) {
+        _entries = entries;
+        _entriesError = null;
+      }
+    } catch (_) {
+      if (identical(c, _core)) _entriesError = 'Entry point status could not be refreshed. Cache will retry.';
+    }
+    await _refreshBluetooth(c);
     _drain();
   }
+
+  // ---- the Linux host's Bluetooth adapter
+
+  void _resetBluetooth() {
+    _bluetoothRevision++;
+    _bluetoothRetryAfter = null;
+    _bluetoothAttemptError = null;
+    _bluetooth = const {'supported': false, 'enabled': false, 'active': false, 'peers': 0};
+  }
+
+  /// Persist one host-owned choice, shared by every browser tab. The native radio methods remain private to the host.
+  Future<void> setBluetooth(bool on) => _locked(() async {
+        _needCore();
+        if (on && _bluetooth['supported'] != true) {
+          throw const CacheSearchException('unsupported', 'This Cache service does not have Linux Bluetooth support');
+        }
+        _bluetoothWanted = on;
+        _bluetoothRevision++;
+        _bluetoothRetryAfter = null;
+        _save();
+        await _refreshBluetooth(_core!);
+      });
+
+  Future<void> _refreshBluetooth(SyncCoreLike core) {
+    // Refresh can also follow a background link or settings operation. Serialize radio changes separately, and fence every
+    // awaited result by the exact engine and choice revision so a late start cannot undo Off or publish into a new engine.
+    final next = _bluetoothChain.then((_) => _reconcileBluetooth(core));
+    _bluetoothChain = next.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return next;
+  }
+
+  Future<void> _reconcileBluetooth(SyncCoreLike core) async {
+    final revision = _bluetoothRevision;
+    bool current() => identical(core, _core) && revision == _bluetoothRevision;
+    if (!current()) return;
+    final wanted = _bluetoothWanted;
+    try {
+      var native = await core.call('bluetooth_status');
+      if (!current()) return;
+      // A portable Android bridge on Linux is useful to tests but is not a physical Linux adapter.
+      final supported = native['supported'] == true && native['backend'] == 'bluez';
+      if (!supported) {
+        _bluetooth = {'supported': false, 'enabled': false, 'active': false, 'peers': 0,
+          if (wanted) 'error': 'This Cache service does not have Linux Bluetooth support'};
+        return;
+      }
+      _bluetooth = {..._bluetooth, 'supported': true, 'backend': 'bluez'};
+      final now = (bluetoothNow ?? DateTime.now)();
+      final handle = native['handle'];
+      final peers = (native['peers'] as num?)?.toInt() ?? 0;
+      final failed = native['error'] is String && (native['error'] as String).isNotEmpty;
+      if (!wanted) {
+        if (handle != null) {
+          await core.call('bluetooth_stop');
+          if (!current()) return;
+          native = await core.call('bluetooth_status');
+          if (!current()) return;
+        }
+        _bluetoothRetryAfter = null;
+        _bluetoothAttemptError = null;
+      } else if ((handle == null || (failed && peers == 0)) &&
+          (_bluetoothRetryAfter == null || !now.isBefore(_bluetoothRetryAfter!))) {
+        _bluetoothRetryAfter = now.add(bluetoothRetryEvery);
+        if (handle != null) {
+          await core.call('bluetooth_stop');
+          if (!current()) return;
+        }
+        try {
+          await core.call('bluetooth_start');
+          if (!current()) return;
+          _bluetoothAttemptError = null;
+        } catch (_) {
+          if (current()) _bluetoothAttemptError = 'Bluetooth could not start. Check the computer’s adapter and Bluetooth service access; Cache will retry.';
+          rethrow;
+        }
+        if (!current()) return;
+        native = await core.call('bluetooth_status');
+        if (!current()) return;
+      }
+      final ready = native['ready'] == true && native['handle'] != null;
+      final failure = wanted
+          ? native['error'] is String && (native['error'] as String).isNotEmpty
+              ? native['error'] as String : native['handle'] == null ? _bluetoothAttemptError : null
+          : native['handle'] != null ? 'Bluetooth has not stopped yet. Cache will retry.' : null;
+      _bluetooth = {
+        'supported': true,
+        'backend': 'bluez',
+        'enabled': ready,
+        'active': ready && failure == null,
+        'peers': (native['peers'] as num?)?.toInt() ?? 0,
+        'error': failure,
+      };
+    } catch (_) {
+      if (!current()) return;
+      // A radio failure does not change IP policy, close sharing, or fail helper startup.
+      _bluetooth = {..._bluetooth, 'enabled': false, 'active': false,
+        'error': wanted
+            ? 'Bluetooth is unavailable. Check the computer’s adapter and Bluetooth service access; Cache will retry.'
+            : 'Bluetooth status could not be confirmed. Cache will retry.'};
+    }
+  }
+
+  static const _entryFields = {
+    'id', 'host', 'port', 'private', 'network_name', 'has_passphrase', 'on', 'cap_bytes', 'status', 'checked',
+  };
+
+  static List<Map<String, dynamic>> _publicEntries(Map<String, dynamic> result) => [
+        for (final entry in (result['entries'] as List? ?? const []))
+          if (entry is Map && entry['id'] is String && entry['host'] is String)
+            {for (final key in _entryFields) if (entry.containsKey(key)) key: entry[key]},
+      ];
 
   /// Takes the engine's buffered lines and writes each to the log (the same lines, one each, as the phone's app log).
   void _drain() {
@@ -360,10 +514,11 @@ class SharingHost {
 
   /// What the browser reads (`sharing.state`): the cached engine status, never a fresh engine call.
   ///
-  /// `{enabled, running, starting, error, name, status, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
+  /// `{enabled, running, starting, error, name, status, entries, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
   /// last polled (`{}` before the engine runs); `kinds` is the share table (`[{id, label, shares: [share ids]}]`); `off` the items
   /// switched off by kind (item keys `<share>/<path>`); `changed` the per-share counter of settled changes; `link` the
-  /// `link_start` progress.
+  /// `link_start` progress. `entries` is the engine's public entry-point list, without private credentials. `bluetooth_wanted` is
+  /// the persisted host choice; `bluetooth` separates compiled BlueZ support and adapter availability from authenticated peers.
   Map<String, dynamic> snapshot() => {
         'enabled': _enabled,
         'running': running,
@@ -371,6 +526,10 @@ class SharingHost {
         'error': error,
         'name': (status['name'] as String?) ?? deviceName,
         'status': status,
+        'entries': [for (final entry in _entries) {...entry}],
+        'entries_error': _entriesError,
+        'bluetooth_wanted': _bluetoothWanted,
+        'bluetooth': {..._bluetooth},
         'ask_since': _askSince,
         'kinds': [
           for (final k in table.kinds) {'id': k.id, 'label': k.label, 'shares': k.shares.keys.toList()},
@@ -631,7 +790,11 @@ class SharingHost {
   /// `key_names` and `set_key_on` are not the engine's: the host answers them itself, from [keyNames] and [setKeyOn] (the settings
   /// sync's key list and tick). They give a browser the names of the keys that can go to a linked device and which are ticked, and
   /// take a tick; a key's value is in neither.
-  static const Set<String> browserMethods = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', ...nearbyMethods};
+  static const Set<String> browserMethods = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', ...nearbyMethods, ...entryPointMethods};
+
+  /// Entry-point settings belong to this Cache device. The browser may edit them through the engine's validation;
+  /// reads use the shared, public cache. Credentials submitted for a private network are never returned to a browser.
+  static const Set<String> entryPointMethods = {'entry_points', 'entry_point_set', 'entry_point_on', 'entry_point_remove'};
 
   /// The Nearby linking calls (while a browser's "Show my link code" page is open): the device's own say, like the rest.
   static const Set<String> nearbyMethods = {'pairing_open', 'pairing_close', 'nearby_list', 'nearby_link', 'nearby_state', 'nearby_answer'};
@@ -672,6 +835,11 @@ class SharingHost {
     if (!trusted && !browserMethods.contains(method)) {
       final why = secretMethods.contains(method) ? 'Keys are handled on the server only' : 'Not available from a browser';
       throw CacheSearchException('forbidden', '$why: $method');
+    }
+    if (method == 'entry_points') {
+      _needCore();
+      if (_entriesError != null) throw CacheSearchException('sync', _entriesError!);
+      return {'entries': [for (final entry in _entries) {...entry}]};
     }
     if (method == 'key_names') {
       final f = keyNames;
@@ -732,6 +900,11 @@ class SharingHost {
       case 'sharing.setup':
         await setUp();
         return snapshot();
+      case 'sharing.bluetooth':
+        final on = a['on'];
+        if (on is! bool) throw const CacheSearchException('bad_args', '"on" (true or false) is required');
+        await setBluetooth(on);
+        return snapshot();
       case 'sharing.set_kind':
         await setKind(_str(a, 'kind'), a['on'] == true);
         return snapshot();
@@ -780,7 +953,7 @@ class SharingOps implements OpHandler {
 
   final SharingHost host;
 
-  static const Set<String> ops = {'sharing.state', 'sharing.setup', 'sharing.set_kind', 'sharing.set_item', 'sharing.set_private', 'sharing.link_start', 'sharing.call'};
+  static const Set<String> ops = {'sharing.state', 'sharing.setup', 'sharing.bluetooth', 'sharing.set_kind', 'sharing.set_item', 'sharing.set_private', 'sharing.link_start', 'sharing.call'};
 
   @override
   bool handles(String op) => op.startsWith('sharing.');

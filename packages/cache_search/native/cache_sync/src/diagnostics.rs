@@ -58,7 +58,7 @@ mod enabled {
     // Reserve the complete empty envelope, largest safe53 values, all loss/coverage fields.
     // The real serialized size is checked before ANY record is removed by drain.
     const ENVELOPE_RESERVE: usize = 2048;
-    const MEASURES: [&str; 31] = [
+    const MEASURES: [&str; 34] = [
         "elapsedNs",
         "queuedNs",
         "runNs",
@@ -90,8 +90,11 @@ mod enabled {
         "providerVerdictCode",
         "responseSubmissionCode",
         "rnsLinkAlias",
+        "requestSubscriptionId",
+        "selectedSessionId",
+        "sessionSubscriptionId",
     ];
-    const FLAGS: [&str; 13] = [
+    const FLAGS: [&str; 14] = [
         "eligibleNode",
         "runtimeBindingPresent",
         "pathKnown",
@@ -105,6 +108,7 @@ mod enabled {
         "remoteAssociationKnown",
         "resultApplied",
         "coverageAvailable",
+        "nativeDataOpen",
     ];
     static CURRENT: OnceLock<Arc<ArcSwapOption<Source>>> = OnceLock::new();
     static CONTROL: Mutex<()> = Mutex::new(());
@@ -137,7 +141,7 @@ mod enabled {
         matches!(n,0..=7|10..=11|20..=28|30..=35|40..=47|50..=53|60..=76|80..=82|90..=96)
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct Fields {
         operation: u64,
         phase: u64,
@@ -151,8 +155,19 @@ mod enabled {
         object_generation: Option<u64>,
         rns_link_token: Option<u64>,
         rns_link_supplied: bool,
-        measures: [Option<u64>; 31],
-        flags: [Option<bool>; 13],
+        measures: [Option<u64>; 34],
+        flags: [Option<bool>; 14],
+    }
+    impl Default for Fields {
+        fn default() -> Self {
+            Self {
+                operation: 0, phase: 0, outcome: 0, reason: 0,
+                engine: None, node: None, adapter: None,
+                object_kind: None, object_generation: None,
+                rns_link_token: None, rns_link_supplied: false,
+                measures: [None; 34], flags: [None; 14],
+            }
+        }
     }
     impl Visit for Fields {
         // Deliberately do NOT format Debug, strings, errors, raw IDs or unknown fields.
@@ -219,7 +234,7 @@ mod enabled {
                 self.object_kind = p.object_kind;
                 self.object_generation = p.object_generation;
             }
-            for i in [25, 26] {
+            for i in [25, 26, 31, 32, 33] {
                 self.measures[i] = self.measures[i].or(p.measures[i]);
             }
             for i in [0, 1, 3, 4] {
@@ -1155,6 +1170,41 @@ mod enabled {
                 ])
             );
         }
+        #[test]
+        fn apple_control_selection_fields_and_origin_link_survive_native_drain() {
+            let source = Arc::new(Source::new(31, 1, 64, 262144, 65536, 64, true));
+            let current = Arc::new(ArcSwapOption::from(Some(source.clone())));
+            let subscriber = tracing_subscriber::registry().with(NativeLayer { current });
+            tracing::subscriber::with_default(subscriber, || {
+                let origin = tracing::info_span!(target:"cache::diagnostics", "selected_write",
+                    operationCode=5u64,requestSubscriptionId=17u64,
+                    selectedSessionId=23u64,sessionSubscriptionId=17u64);
+                let _origin_enter = origin.enter();
+                let control = tracing::info_span!(target:"cache::diagnostics", "control_receive",operationCode=4u64);
+                control.follows_from(origin.id());
+                let _control_enter = control.enter();
+                for code in [1101u64, 1102u64] {
+                    tracing::info!(target:"cache::diagnostics",operationCode=5u64,phaseCode=6u64,
+                        outcomeCode=2u64,reasonCode=43u64,nativeStatusCode=code,nativeDataOpen=true);
+                }
+            });
+            let ring = source.ring.lock().unwrap();
+            let records: Vec<_> = ring.records.iter().map(Entry::json).collect();
+            let refusals: Vec<_> = records.iter().filter(|r| r["reasonCode"] == 43).collect();
+            assert_eq!(refusals.len(), 2);
+            for (row, code) in refusals.iter().zip([1101, 1102]) {
+                assert_eq!(row["measures"]["nativeStatusCode"], code);
+                assert_eq!(row["measures"]["requestSubscriptionId"], 17);
+                assert_eq!(row["measures"]["selectedSessionId"], 23);
+                assert_eq!(row["measures"]["sessionSubscriptionId"], 17);
+                assert_eq!(row["flags"]["nativeDataOpen"], true);
+                assert!(row["span"].as_u64().is_some());
+                assert!(row["parent"].as_u64().is_some());
+            }
+            assert!(records.iter().any(|r| r["phaseCode"] == 7
+                && r["links"].as_array().is_some_and(|links| links.len() == 1)));
+        }
+
         #[test]
         fn request_catalog_and_recording_local_link_alias_are_closed_and_bounded() {
             for n in [0,1,2,3,10,17,20,30,40,45,50,55] {

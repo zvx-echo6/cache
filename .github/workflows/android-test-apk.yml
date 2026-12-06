@@ -22,6 +22,10 @@ on:
         type: string
         required: false
         default: ''
+      internal_acceptance:
+        description: Enable bounded internal diagnostics in the side-by-side test APK
+        type: boolean
+        default: false
 
 concurrency:
   group: android-test-apk-${{ github.ref }}
@@ -144,6 +148,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TEST_BUILD_NUMBER: ${{ needs.plan.outputs.test_build_number }}
+      CACHE_INTERNAL_ACCEPTANCE: ${{ inputs.internal_acceptance && 'true' || 'false' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -255,16 +260,59 @@ jobs:
           flutter pub get
           # Test builds never edit pubspec.yaml. Use the validated override or run-based default;
           # an upgrade over a higher installed test build requires an explicit higher override.
-          flutter build apk --release --target-platform android-arm64 --build-number="$TEST_BUILD_NUMBER"
+          flutter build apk --release --target-platform android-arm64 --build-number="$TEST_BUILD_NUMBER" \
+            --dart-define=CACHE_INTERNAL_ACCEPTANCE="$CACHE_INTERNAL_ACCEPTANCE"
           mkdir -p "$GITHUB_WORKSPACE/out"
           source_sha=$(git rev-parse HEAD)
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve the checked-out source commit"; exit 1; }
           cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/out/Cache-test-${source_sha::7}.apk"
-          printf 'source_sha=%s\ntest_build_number=%s\n' "$source_sha" "$TEST_BUILD_NUMBER" > "$GITHUB_WORKSPACE/out/source.txt"
+          printf 'source_sha=%s\ntest_build_number=%s\ninternal_acceptance=%s\n' \
+            "$source_sha" "$TEST_BUILD_NUMBER" "$CACHE_INTERNAL_ACCEPTANCE" > "$GITHUB_WORKSPACE/out/source.txt"
+          cp build/cache_search/cargo-ndk/native-build-receipt.json "$GITHUB_WORKSPACE/out/native-build-receipt.json"
       - name: Verify the APK
         run: |
           apk=$(ls out/*.apk)
           ls -l "$apk"; sha256sum "$apk"
+          python3 -I - "$apk" <<'PY'
+          import hashlib, json, os, pathlib, sys, zipfile
+          receipt = json.loads(pathlib.Path("out/native-build-receipt.json").read_text())
+          expected = os.environ["CACHE_INTERNAL_ACCEPTANCE"] == "true"
+          if receipt.get("internalAcceptance") is not expected:
+              raise SystemExit("Native receipt does not match the requested Dart diagnostic mode")
+          command = receipt.get("cargoCommand", [])
+          if ("internal-acceptance" in command) != expected:
+              raise SystemExit("Native Cargo feature does not match the requested diagnostic mode")
+          def file_hash(path):
+              value = hashlib.sha256()
+              with path.open("rb") as stream:
+                  while block := stream.read(1024 * 1024):
+                      value.update(block)
+              return value.hexdigest()
+          source = pathlib.Path("app/build/cache_search/cargo-ndk/jniLibs/arm64-v8a/libcache_search.so")
+          source_hash = file_hash(source)
+          if source_hash != receipt.get("binaries", {}).get("arm64-v8a"):
+              raise SystemExit("Native JNI input does not match its source/mode receipt")
+          digest = hashlib.sha256()
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              with apk.open("lib/arm64-v8a/libcache_search.so") as binary:
+                  while chunk := binary.read(1024 * 1024):
+                      digest.update(chunk)
+          packaged_hash = digest.hexdigest()
+          if packaged_hash != source_hash:
+              # AGP may strip an already built library. Pin both sides of that
+              # packaging transformation instead of claiming identical bytes.
+              intermediate = pathlib.Path("app/build/app/intermediates")
+              merged = intermediate / "merged_native_libs/release/mergeReleaseNativeLibs/out/lib/arm64-v8a/libcache_search.so"
+              stripped = intermediate / "stripped_native_libs/release/stripReleaseDebugSymbols/out/lib/arm64-v8a/libcache_search.so"
+              if not merged.is_file() or not stripped.is_file() or file_hash(merged) != source_hash or file_hash(stripped) != packaged_hash:
+                  raise SystemExit("Packaged native core has no verified JNI/AGP source lineage")
+          pathlib.Path("out/packaged-native-identity.json").write_text(json.dumps({
+              "internalAcceptance": expected, "sourceContentSha256": receipt["sourceContentSha256"],
+              "jniInputSha256": source_hash, "packagedSha256": packaged_hash,
+              "packagingChangedBytes": packaged_hash != source_hash,
+          }, sort_keys=True, indent=2) + "\n")
+          print("Packaged native core matches the requested diagnostic mode and build receipt.")
+          PY
           aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
           "$aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -E "^package:|^application-label:|^native-code:" "$RUNNER_TEMP/badging.txt"
@@ -304,6 +352,8 @@ jobs:
           name: Cache-test-apk
           path: |
             out/*.apk
+            out/native-build-receipt.json
+            out/packaged-native-identity.json
             out/source.txt
           retention-days: 7
       - name: Save cache (Cargo registry cache) (main and rel-1.1 only)

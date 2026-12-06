@@ -379,8 +379,7 @@ class _SharingPageState extends State<SharingPage> {
                   icon: s.onServer ? Icons.dns : Icons.smartphone,
                   title: s.name,
                   status: [
-                    // "Wi-Fi and 2 entry points · 10.0 GB free" (a browser's server has no entry points to list).
-                    online ? Part(s.onServer ? (relay != null ? 'Online' : 'Local network only') : thisDeviceWays(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled, ipAllowed: s.status['ip_network'] != false), s.onServer ? (relay != null ? Tone.ok : Tone.warn) : Tone.normal) : const Part('Paused: no network it may use', Tone.warn),
+                    online ? Part(s.onServer ? thisServerWays(s.entriesOn, relay: relay != null, bluetooth: s.bluetoothWanted && s.bluetoothStatus.active) : thisDeviceWays(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled, ipAllowed: s.status['ip_network'] != false), s.onServer ? (relay != null ? Tone.ok : s.entriesOn == 0 ? Tone.warn : Tone.normal) : Tone.normal) : const Part('Paused: no network it may use', Tone.warn),
                     if (st['free_bytes'] is int) Part(' · ${formatBytes(st['free_bytes'] as int)} free'),
                   ],
                   statusLines: 2,
@@ -404,19 +403,18 @@ class _SharingPageState extends State<SharingPage> {
                 SettingsRow(key: const ValueKey('enter-code'), icon: Icons.keyboard_outlined, title: 'Enter a link code', onTap: _busy ? null : _enterCode),
               ],
             ),
-            if (!s.onServer)
-              SettingsGroup(
-                label: 'Ways to connect',
-                rows: [
-                  SettingsRow(
-                    key: const ValueKey('ways-to-connect'),
-                    title: 'Ways to connect',
-                    status: [Part(waysSummary(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled))],
-                    statusLines: 2,
-                    onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => WaysToConnectPage(sharing: s))),
-                  ),
-                ],
-              ),
+            SettingsGroup(
+              label: 'Ways to connect',
+              rows: [
+                SettingsRow(
+                  key: const ValueKey('ways-to-connect'),
+                  title: 'Ways to connect',
+                  status: [Part(s.onServer ? thisServerWays(s.entriesOn, relay: relay != null, bluetooth: s.bluetoothWanted && s.bluetoothStatus.active) : waysSummary(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled))],
+                  statusLines: 2,
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => WaysToConnectPage(sharing: s))),
+                ),
+              ],
+            ),
             SettingsGroup(
               label: 'Shared with linked devices',
               rows: [
