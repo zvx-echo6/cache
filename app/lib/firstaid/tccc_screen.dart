@@ -819,6 +819,11 @@ class _TcccEditorState extends State<TcccEditor> {
                             ),
                         ],
                       ),
+                      if (mark.mechanisms.any(tcccRetiredMechanisms.contains))
+                        Text(
+                          'Earlier cause (read-only): ${mark.mechanisms.where(tcccRetiredMechanisms.contains).join(', ')}',
+                          key: const ValueKey('tccc-retired-mechanisms'),
+                        ),
                       if (mark.mechanisms.contains('Other'))
                         TextField(
                           controller: _other,

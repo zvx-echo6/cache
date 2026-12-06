@@ -23,7 +23,7 @@ import 'shot_kit.dart';
 const _folder = 'first_aid';
 
 class _SampleCards extends TcccStore {
-  final record = TcccRecord.empty()..fields.addAll({'name': 'Sample patient', 'roster': 'Example 01', 'unit': 'Training group'});
+  final record = TcccRecord.empty()..fields.addAll({'name': 'Sample patient', 'sex': 'F', 'allergies': 'None known'});
   @override
   Future<TcccListing> list() async => TcccListing([record], []);
 }

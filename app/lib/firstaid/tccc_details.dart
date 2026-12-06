@@ -71,6 +71,22 @@ class _TcccDetailsScreenState extends State<TcccDetailsScreen> {
           decoration: InputDecoration(labelText: f.label),
         );
 
+  Widget _older() => ExpansionTile(
+    key: const ValueKey('tccc-older-details'),
+    tilePadding: EdgeInsets.zero,
+    title: const Text('Older card details'),
+    subtitle: const Text('Saved earlier. Shown for reference only.'),
+    children: [
+      for (final (label, value) in _draft.olderDetails)
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: Text(label),
+          subtitle: Text(value),
+        ),
+    ],
+  );
+
   static const _intro = Text(
     'Fill in what is known. Leave other details blank. Injury and application times are entered separately from when a card is saved.',
   );
@@ -107,6 +123,7 @@ class _TcccDetailsScreenState extends State<TcccDetailsScreen> {
                       Padding(padding: const EdgeInsets.only(bottom: 14), child: _field(f)),
                   ],
                 ),
+              if (_draft.olderDetails.isNotEmpty) _older(),
             ],
           )),
           Padding(padding: const EdgeInsets.all(16), child: SizedBox(width: double.infinity, child: _applyButton())),
@@ -133,6 +150,7 @@ class _TcccDetailsScreenState extends State<TcccDetailsScreen> {
               Text(selected, style: Theme.of(context).textTheme.headlineSmall),
               const SizedBox(height: 8), _intro, const SizedBox(height: 24),
               FirstAidGrid(children: [for (final f in groups[selected]!) _field(f)]),
+              if (_draft.olderDetails.isNotEmpty) _older(),
               const SizedBox(height: 20),
             ],
           )),
