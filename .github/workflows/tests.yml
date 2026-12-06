@@ -198,6 +198,7 @@ jobs:
             test/cpr_audio_feedback_test.dart \
             test/cpr_metronome_test.dart \
             test/first_aid_responsive_test.dart \
+            test/first_aid_source_web_test.dart \
             test/browse/web_library_icons_test.dart \
             test/browse/web_ordinary_library_icon_test.dart
       - name: App tests
