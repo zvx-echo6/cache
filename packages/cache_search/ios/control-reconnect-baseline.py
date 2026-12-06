@@ -122,11 +122,38 @@ def verify_red(evidence, exit_code):
     print("Exact c6 production handoff reproduced the named Closed-versus-Accepted regression.")
 
 
+def verify_candidate(repo, prepared, evidence, target):
+    require(not prepared.is_relative_to(repo), "candidate test copy must be outside checkout")
+    require(target.name == "prns-ffi-host-tests-candidate", "candidate must use its isolated Cargo target")
+    source = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    require(not subprocess.check_output(["git", "-C", str(repo), "diff", "HEAD", "--", str(NATIVE)]), "native checkout differs from source commit")
+    paths = subprocess.check_output(["git", "-C", str(repo), "ls-files", "-z", "--", str(NATIVE)]).split(b"\0")
+    files = {}
+    for raw in paths:
+        if not raw or not raw.endswith(b".rs"):
+            continue
+        name = raw.decode()
+        original, copied = repo / name, prepared / name
+        require(original.is_file() and not original.is_symlink(), "invalid checkout source: " + name)
+        require(copied.is_file() and not copied.is_symlink(), "invalid prepared source: " + name)
+        require(copied.read_bytes() == original.read_bytes(), "candidate Rust source mismatch: " + name)
+        files[name] = sha(copied.read_bytes())
+    require(bool(files), "candidate source inventory was empty")
+    write_json(evidence, {
+        "testedSource": source, "cargoTargetDir": str(target),
+        "allPreparedRustSourcesMatchCheckout": True, "rustSourceHashes": files,
+        "sourceRootLockSha256": sha((repo / NATIVE / "Cargo.lock").read_bytes()),
+        "preparedRootLockSha256": sha((prepared / NATIVE / "Cargo.lock").read_bytes()),
+    })
+
+
 if __name__ == "__main__":
-    require(len(sys.argv) >= 2, "expected prepare or verify-red")
+    require(len(sys.argv) >= 2, "expected prepare, verify-red or verify-candidate")
     if sys.argv[1] == "prepare" and len(sys.argv) == 5:
         prepare(*(Path(value).resolve() for value in sys.argv[2:]))
     elif sys.argv[1] == "verify-red" and len(sys.argv) == 4:
         verify_red(Path(sys.argv[2]).resolve(), int(sys.argv[3]))
+    elif sys.argv[1] == "verify-candidate" and len(sys.argv) == 6:
+        verify_candidate(*(Path(value).resolve() for value in sys.argv[2:]))
     else:
-        raise SystemExit("usage: control-reconnect-baseline.py prepare <repo> <scratch> <evidence> | verify-red <evidence> <exit>")
+        raise SystemExit("usage: control-reconnect-baseline.py prepare <repo> <scratch> <evidence> | verify-red <evidence> <exit> | verify-candidate <repo> <prepared> <evidence> <target>")

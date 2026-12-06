@@ -277,7 +277,7 @@ jobs:
       - name: Validate Apple native data-path readiness on the Mac host
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          CARGO_TARGET_DIR: ${{ runner.temp }}/prns-ffi-host-tests
+          CARGO_TARGET_DIR: ${{ runner.temp }}/prns-ffi-host-tests-candidate
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
@@ -294,9 +294,11 @@ jobs:
           fi
           python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/control-reconnect-baseline.py" prepare \
             "$GITHUB_WORKSPACE" "$work/c6-baseline" "$RUNNER_TEMP/apple-control-c6-red"
+          printf '%s\n' "$RUNNER_TEMP/prns-ffi-host-tests-c6" > "$RUNNER_TEMP/apple-control-c6-red/target-dir.txt"
           cd "$work/c6-baseline/tested/packages/cache_search/native"
           set +e
           env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/prns-ffi-host-tests-c6" \
             cargo test --locked -p prns-ffi --lib \
             bluetooth_auto::macos::peripheral_write_tests::settled_listener_production_handoff_answers_same_subscription_hello_and_preserves_data \
             -- --exact --test-threads=1 --color=never > "$RUNNER_TEMP/apple-control-c6-red/test.log" 2>&1
@@ -308,6 +310,8 @@ jobs:
             "$RUNNER_TEMP/apple-control-c6-red" "$red_exit"
           python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/prepare-prns-ffi-host-tests.py" \
             "$work/packages/cache_search/native" "$GITHUB_WORKSPACE/packages/cache_search/native"
+          python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/control-reconnect-baseline.py" verify-candidate \
+            "$GITHUB_WORKSPACE" "$work" "$RUNNER_TEMP/apple-control-candidate-source.json" "$CARGO_TARGET_DIR"
           cd "$work/packages/cache_search/native"
           env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
             cargo test --locked -p prns-ffi --lib f5_data_readiness_tests \
@@ -361,6 +365,7 @@ jobs:
             ${{ runner.temp }}/apple-control-host-diagnostics.log
             ${{ runner.temp }}/prns-ffi-host-tests.log
             ${{ runner.temp }}/apple-control-c6-red/
+            ${{ runner.temp }}/apple-control-candidate-source.json
           retention-days: 2
       - name: Build the Rust core
         if: steps.out.outputs.cache-hit != 'true'

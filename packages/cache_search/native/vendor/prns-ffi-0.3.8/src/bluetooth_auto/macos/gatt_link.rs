@@ -515,6 +515,7 @@ fn spawn_settled_control(
 ) -> Arc<ControlTask> {
     match control {
         ControlPlane::Listener { peer_id, delegate, notifications, .. } => ControlTask::spawn(async move {
+            let delegate = delegate;
             while let Some(message) = incoming.recv().await {
                 let Some(reply) = settled.receive(message) else { continue; };
                 let mut encoded = [0; CONTROL_MAX_LEN];
