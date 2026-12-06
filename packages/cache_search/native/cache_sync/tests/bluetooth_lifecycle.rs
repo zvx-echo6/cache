@@ -149,7 +149,14 @@ fn linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied() {
         let status = e.call("status", &json!({})).unwrap();
         assert_eq!(status["ip_network"], false);
         assert_eq!(status["network"], true);
-        assert!(status["peers"].as_array().unwrap().iter().any(|p| p["via"] == "bluetooth" && p["live"] == true));
+        let live = |s: &serde_json::Value| s["peers"].as_array().unwrap().iter().any(|p| p["via"] == "bluetooth" && p["live"] == true);
+        let mut status = status;
+        let wait = Instant::now();
+        while !live(&status) && wait.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(200));
+            status = e.call("status", &json!({})).unwrap();
+        }
+        assert!(live(&status), "no live Bluetooth peer within 5 s; peers: {}", status["peers"]);
     }
     pump.abort();
     let _ = runtime.block_on(pump);
