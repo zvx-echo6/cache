@@ -5,9 +5,11 @@ import '../layout/adaptive.dart';
 /// Use the space assigned to the route. A narrow pane on a large monitor
 /// still needs the compact layout, just like a split-screen tablet.
 class FirstAidFrame extends StatelessWidget {
-  const FirstAidFrame({super.key, required this.builder});
+  const FirstAidFrame({super.key, required this.builder, this.desktopMaxWidth = kDesktopDetailMaxWidth});
 
   final Widget Function(BuildContext context, bool split) builder;
+
+  final double desktopMaxWidth;
 
   static bool fits(BuildContext context, double width, double height) {
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
@@ -19,7 +21,7 @@ class FirstAidFrame extends StatelessWidget {
     builder: (context, box) {
       final split = fits(context, box.maxWidth, box.maxHeight);
       return ContentWidth(
-        maxWidth: split ? kDesktopDetailMaxWidth : kContentMaxWidth,
+        maxWidth: split ? desktopMaxWidth : kContentMaxWidth,
         child: SizedBox.expand(
           child: Padding(
             padding: split ? const EdgeInsets.fromLTRB(24, 24, 24, 16) : EdgeInsets.zero,

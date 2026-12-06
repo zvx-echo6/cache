@@ -58,8 +58,10 @@ class FirstAidScreen extends StatelessWidget {
     final contentHeight = box.maxHeight - kToolbarHeight - MediaQuery.paddingOf(context).top;
     final wide = FirstAidFrame.fits(context, box.maxWidth, contentHeight);
     return Scaffold(
-      appBar: AppBar(title: Text(wide ? 'Cache' : 'First aid')),
-      body: FirstAidFrame(builder: (context, split) => split
+      appBar: AppBar(title: wide
+          ? const Row(mainAxisSize: MainAxisSize.min, children: [Icon(Icons.menu_book_outlined), SizedBox(width: 12), Text('Cache')])
+          : const Text('First aid')),
+      body: FirstAidFrame(desktopMaxWidth: 1760, builder: (context, split) => split
           ? _desktopHome(context)
           : _compactHome(context)),
     );
@@ -68,21 +70,23 @@ class FirstAidScreen extends StatelessWidget {
   Widget _desktopHome(BuildContext context) {
     final k = context.t;
     final type = Theme.of(context).textTheme;
-    final title = type.titleLarge?.copyWith(fontWeight: FontWeight.w700, fontSize: 26);
+    final broad = MediaQuery.sizeOf(context).width >= 1400;
+    final title = type.titleLarge?.copyWith(fontWeight: FontWeight.w700, fontSize: broad ? 36 : 26);
+    final section = type.headlineMedium?.copyWith(fontWeight: FontWeight.w700, fontSize: broad ? 40 : 30);
     final topics = firstAidGuides.where((g) => g.isEmergency && g.chokingAudience == null);
     final audiences = firstAidGuides.where((g) => g.chokingAudience != null);
 
     Widget topic(FirstAidGuide guide) => ListTile(
       key: ValueKey('first-aid-guide-${guide.title}'),
       contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 5),
-      minTileHeight: 66,
+      minTileHeight: broad ? 88 : 66,
       title: Text(guide.title, style: title),
       trailing: const Icon(Icons.arrow_forward),
       onTap: () => _openGuide(context, guide),
     );
 
     final index = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Semantics(header: true, child: Text('Emergency guides', style: type.headlineMedium?.copyWith(fontWeight: FontWeight.w700))),
+      Semantics(header: true, child: Text('Emergency guides', style: section)),
       const SizedBox(height: 18),
       const Divider(height: 1),
       for (final guide in topics.take(1)) topic(guide),
@@ -96,7 +100,7 @@ class FirstAidScreen extends StatelessWidget {
           TextButton(
             key: ValueKey('first-aid-guide-${guide.title}'),
             onPressed: () => _openGuide(context, guide),
-            child: Text(guide.chokingAudience!, style: const TextStyle(fontSize: 18, decoration: TextDecoration.underline)),
+            child: Text(guide.chokingAudience!, style: TextStyle(fontSize: broad ? 24 : 18, decoration: TextDecoration.underline)),
           ),
       ]),
       const Divider(height: 1),
@@ -106,7 +110,7 @@ class FirstAidScreen extends StatelessWidget {
     final tools = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       DecoratedBox(
         decoration: BoxDecoration(
-          color: Color.alphaBlend(k.primary.withValues(alpha: .12), k.surface),
+          color: Theme.of(context).colorScheme.secondaryContainer,
           borderRadius: BorderRadius.circular(kControlRadius),
         ),
         child: Padding(
@@ -116,12 +120,13 @@ class FirstAidScreen extends StatelessWidget {
             const SizedBox(height: 10),
             Text('CPR metronome', style: title),
             const SizedBox(height: 6),
-            Text('Pace chest compressions.', style: type.bodyLarge),
+            Text('Pace chest compressions.', style: type.bodyLarge?.copyWith(fontSize: broad ? 22 : 18)),
             const SizedBox(height: 18),
             FilledButton(
+              style: FilledButton.styleFrom(minimumSize: Size(broad ? 230 : 160, 52)),
               key: const ValueKey('first-aid-cpr'),
               onPressed: () => _openCpr(context),
-              child: const Text('Open metronome'),
+              child: const Text('Open metronome', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w600)),
             ),
           ]),
         ),
@@ -130,8 +135,8 @@ class FirstAidScreen extends StatelessWidget {
       ListTile(
         key: const ValueKey('tccc-cards'),
         contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-        title: Text('Casualty cards', style: type.titleLarge),
-        subtitle: const Text('Create or open a TCCC record.'),
+        title: Text('Casualty cards', style: title),
+        subtitle: Text('Create or open a TCCC record.', style: type.bodyLarge),
         trailing: const Icon(Icons.chevron_right),
         onTap: () => _openCards(context),
       ),
@@ -140,19 +145,19 @@ class FirstAidScreen extends StatelessWidget {
         ListTile(
           key: ValueKey('first-aid-guide-${guide.title}'),
           contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
-          title: Text(guide.title, style: type.titleLarge),
+          title: Text(guide.title, style: title),
           subtitle: Text(guide.subtitle),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => _openGuide(context, guide),
         ),
       ],
     ]);
-    return ListView(padding: const EdgeInsets.fromLTRB(8, 8, 8, 32), children: [
+    return ListView(padding: const EdgeInsets.fromLTRB(8, 14, 8, 32), children: [
       Semantics(header: true, child: Text('First aid', style: type.displayMedium?.copyWith(
-        fontFamily: 'Libre Baskerville', fontWeight: FontWeight.bold, color: k.text,
+        fontFamily: 'Libre Baskerville', fontSize: broad ? 76 : 52, fontWeight: FontWeight.bold, color: k.text,
       ))),
       const SizedBox(height: 12),
-      Align(alignment: Alignment.centerLeft, child: Container(width: 72, height: 4, color: k.accent)),
+      Align(alignment: Alignment.centerLeft, child: Container(width: 72, height: 4, color: Theme.of(context).colorScheme.secondary)),
       const SizedBox(height: 32),
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(flex: 3, child: index),
