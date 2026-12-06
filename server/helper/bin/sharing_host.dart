@@ -482,15 +482,19 @@ class SharingHost {
 
   List<String> _drainReal() => SyncCore.takeLog(libraryPath: libraryPath);
 
-  /// Each shared folder's files and bytes as last seen with nothing pending: what a change is measured against.
-  final Map<String, (int, int)> _settled = {};
+  /// Last settled totals and index revision. Older cores omit the revision; their totals remain the fallback.
+  final Map<String, (int, int, String?)> _settled = {};
 
   void _noteShareChanges() {
     final changed = <String>{};
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
-      final now = (((sh['files'] as num?) ?? 0).toInt(), ((sh['bytes'] as num?) ?? 0).toInt());
+      final now = (
+        ((sh['files'] as num?) ?? 0).toInt(),
+        ((sh['bytes'] as num?) ?? 0).toInt(),
+        sh['revision'] is String ? sh['revision'] as String : null,
+      );
       final before = _settled[id];
       // The first look only notes where the folder stands, even mid-sync, so what that sync brings is still a change when it
       // settles.
