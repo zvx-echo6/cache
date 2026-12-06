@@ -668,6 +668,68 @@ fn listener_welcome(control: Control) -> Control {
     reaction.reply.unwrap()
 }
 
+fn production_listener_link(
+    request: &WriteRequest<u8>,
+    profile: InboundProfile,
+    control: mpsc::Receiver<Control>,
+    data: GattInboundReceiver,
+) -> (super::gatt_link::GattLink, mpsc::Receiver<Control>, mpsc::Receiver<Box<[u8]>>) {
+    assert_eq!(profile.protocol(), PeerProtocol::Native);
+    super::gatt_link::GattLink::test_listener(control, data, request.peer_id.address())
+}
+
+#[tokio::test]
+async fn settled_listener_production_handoff_answers_same_subscription_hello_and_preserves_data() {
+    use prns_core::interfaces::bluetooth_auto::{fragments_of, BleLink, BleSink, BleSource, Psm};
+    let mut sessions = HashMap::new();
+    let (incoming, mut links) = mpsc::channel(1);
+    let subscription = NativeSubscription::new();
+    admit_write_batch(true, [Ok(subscribed_control(peer(1), hello(), &subscription))],
+        &mut sessions, 1, &incoming, production_listener_link).unwrap();
+    let (mut link, mut replies, mut outbound) = links.recv().await.unwrap();
+    let welcome = listener_welcome(link.control_recv().await.unwrap());
+    link.control_send(&welcome).await.unwrap();
+    assert_eq!(replies.recv().await, Some(welcome));
+    let control_sender = sessions[&peer(1)].control_tx.clone();
+    let notifications = sessions[&peer(1)].data_tx.notifications.clone();
+    let (mut source, mut sink) = link.into_data();
+    let mut reconnect = hello();
+    if let Control::Hello { capabilities, .. } = &mut reconnect { capabilities.l2cap = Psm::new(142); }
+
+    for _ in 0..24 {
+        admit_write_batch(true, [Ok(subscribed_control(peer(1), reconnect, &subscription))],
+            &mut sessions, 1, &incoming, production_listener_link)
+            .expect("a settled DATA connection must still answer a same-subscription HELLO");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), replies.recv()).await.unwrap(), Some(welcome));
+        assert!(control_sender.same_channel(&sessions[&peer(1)].control_tx));
+        assert!(Arc::ptr_eq(&notifications, &sessions[&peer(1)].data_tx.notifications));
+        assert!(!notifications.is_closed());
+        assert!(matches!(links.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "no replacement member");
+    }
+
+    sink.send_frame(b"still-owned-outbound").await.unwrap();
+    assert_eq!(outbound.recv().await.unwrap().as_ref(), b"still-owned-outbound");
+    let mut encoded = [0; 256];
+    let fragment = fragments_of(b"still-owned-inbound", 180).next().unwrap();
+    let len = fragment.encode(&mut encoded).unwrap();
+    admit_write_batch(true, [Ok(request(peer(1), WriteTarget::Data, &encoded[..len]))],
+        &mut sessions, 1, &incoming, production_listener_link).unwrap();
+    let mut frame = [0; 64];
+    let len = tokio::time::timeout(Duration::from_secs(1), source.recv_frame(&mut frame)).await.unwrap().unwrap();
+    assert_eq!(&frame[..len], b"still-owned-inbound");
+
+    // No executor turn: fill the actual 8-item admission queue, rather than
+    // manufacturing a closed receiver and calling that pressure.
+    for _ in 0..8 {
+        admit_write_batch(true, [Ok(subscribed_control(peer(1), hello(), &subscription))],
+            &mut sessions, 1, &incoming, production_listener_link).unwrap();
+    }
+    assert_eq!(admit_write_batch(true, [Ok(subscribed_control(peer(1), hello(), &subscription))],
+        &mut sessions, 1, &incoming, production_listener_link), Err(WriteError::InsufficientResources));
+    assert!(!notifications.is_closed());
+    assert!(control_sender.same_channel(&sessions[&peer(1)].control_tx));
+}
+
 async fn settled_listener_data(mut link: TestLink) -> GattInboundReceiver {
     listener_welcome(link.control.recv().await.unwrap());
     drop(link.control);

@@ -773,6 +773,7 @@ impl PeripheralDelegate {
         let gatt_mtu = unsafe { request.central.maximumUpdateValueLength() }
             .clamp(FRAGMENT_HEADER_LEN + 1, BLE_HW_MTU);
         GattLink {
+            greeting_exchange: Default::default(),
             peer_protocol: protocol,
             peer_identity,
             control: ControlPlane::Listener {

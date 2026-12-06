@@ -14,6 +14,7 @@ use prns_core::interfaces::bluetooth_auto::{BleLink, BleSink, BleSource};
 use super::bridge::{LinkCloseGuard, LinkSignal, WorkSignal};
 use super::outbound::{BoundedByteQueue, BoundedMessageQueue, OutboundQueueError};
 use super::AndroidBleError;
+use super::super::settled_control::{ControlTask, GreetingExchange};
 
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
 const GATT_REASSEMBLY_CAP: usize = 600;
@@ -21,6 +22,7 @@ const GATT_FRAGMENT_PAYLOAD: usize = 180;
 const MERGED_IN_DEPTH: usize = 16;
 
 pub struct AndroidBleLink {
+    pub(super) greeting_exchange: GreetingExchange,
     pub(super) conn_id: u32,
     pub(super) close_guard: Arc<LinkCloseGuard>,
     pub(super) address: BleAddress,
@@ -77,6 +79,7 @@ impl BleLink for AndroidBleLink {
             .await
             .map_err(queue_error)?;
         self.work.wake();
+        self.greeting_exchange.sent(*msg);
         #[cfg(feature="cache-diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,bytes=len as u64,inbound=false);
         Ok(())
@@ -91,6 +94,7 @@ impl BleLink for AndroidBleLink {
                 .await
                 .ok_or(AndroidBleError::Closed)?;
             if let Some(control) = Control::decode(&bytes) {
+                self.greeting_exchange.received(control);
                 #[cfg(feature="cache-diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=4u64,outcomeCode=0u64,reasonCode=0u64,bytes=bytes.len() as u64,inbound=true);
                 return Ok(control);
@@ -123,6 +127,22 @@ impl BleLink for AndroidBleLink {
 
     fn into_data(self) -> (AndroidBleSource, AndroidBleSink) {
         let (merged_tx, merged_rx) = channel::<Vec<u8>>(MERGED_IN_DEPTH);
+        let control_task = self.greeting_exchange.settled().map(|settled| {
+            let mut control_in = self.control_in;
+            let control_out = self.control_out;
+            let work = self.work.clone();
+            ControlTask::spawn(async move {
+                while let Some(bytes) = control_in.recv().await {
+                    let Some(control) = Control::decode(&bytes) else { continue; };
+                    if let Some(reply) = settled.receive(control) {
+                        let mut encoded = [0; CONTROL_MAX_LEN];
+                        let Some(len) = reply.encode(&mut encoded) else { continue; };
+                        if control_out.push(vec![encoded[..len].to_vec()]).await.is_err() { break; }
+                        work.wake();
+                    }
+                }
+            })
+        });
 
         if let Some(mut data_in) = self.data_in {
             let frames = merged_tx.clone();
@@ -160,12 +180,13 @@ impl BleLink for AndroidBleLink {
 
         drop(merged_tx);
         (
-            AndroidBleSource { inbound: merged_rx, _close_guard: self.close_guard.clone() },
+            AndroidBleSource { inbound: merged_rx, _control_task: control_task.clone(), _close_guard: self.close_guard.clone() },
             AndroidBleSink {
                 l2cap_out: self.l2cap_out,
                 gatt_out: self.data_out,
                 l2cap_up: self.l2cap_up,
                 work: self.work,
+                _control_task: control_task,
                 _close_guard: self.close_guard,
             },
         )
@@ -174,6 +195,7 @@ impl BleLink for AndroidBleLink {
 
 pub struct AndroidBleSource {
     inbound: Receiver<Vec<u8>>,
+    _control_task: Option<Arc<ControlTask>>,
     _close_guard: Arc<LinkCloseGuard>,
 }
 
@@ -189,6 +211,7 @@ impl BleSource for AndroidBleSource {
 }
 
 pub struct AndroidBleSink {
+    _control_task: Option<Arc<ControlTask>>,
     l2cap_out: Arc<BoundedByteQueue>,
     gatt_out: Arc<BoundedMessageQueue>,
     l2cap_up: Arc<LinkSignal>,
@@ -245,6 +268,7 @@ mod receive_tests {
         let bridge = super::super::AndroidBleBridge::new();
         let mut source = AndroidBleSource {
             inbound,
+            _control_task: None,
             _close_guard: Arc::new(LinkCloseGuard::new(&bridge.shared, 0, Arc::new(()))),
         };
         let mut small = [0xA5; 2];

@@ -1066,6 +1066,7 @@ impl BleBackend<{ MacosBleBackend::MAX_PEERS }> for MacosBleBackend {
             };
             DialTaskOutcome::Ready {
                 link: GattLink {
+                    greeting_exchange: Default::default(),
                     peer_protocol: chars.peer_protocol,
                     peer_identity: chars.peer_identity,
                     control: ControlPlane::Central {

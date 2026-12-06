@@ -281,12 +281,31 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
+          RUST_TEST_THREADS: '1'
         working-directory: packages/cache_search/native
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/prns-ffi-host-source.XXXXXX")
           trap 'rm -rf -- "$work"' EXIT
           git -C "$GITHUB_WORKSPACE" archive --format=tar HEAD | tar -xf - -C "$work"
+          baseline=c6e90383083cff3dd1c1cb99152631cfca4ad6db
+          if ! git -C "$GITHUB_WORKSPACE" cat-file -e "$baseline^{commit}"; then
+            git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$baseline"
+          fi
+          python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/control-reconnect-baseline.py" prepare \
+            "$GITHUB_WORKSPACE" "$work/c6-baseline" "$RUNNER_TEMP/apple-control-c6-red"
+          cd "$work/c6-baseline/tested/packages/cache_search/native"
+          set +e
+          env -u IPHONEOS_DEPLOYMENT_TARGET -u SDKROOT -u CC -u CXX -u CFLAGS -u CXXFLAGS \
+            cargo test --locked -p prns-ffi --lib \
+            bluetooth_auto::macos::peripheral_write_tests::settled_listener_production_handoff_answers_same_subscription_hello_and_preserves_data \
+            -- --exact --test-threads=1 --color=never > "$RUNNER_TEMP/apple-control-c6-red/test.log" 2>&1
+          red_exit=$?
+          set -e
+          printf '%s\n' "$red_exit" > "$RUNNER_TEMP/apple-control-c6-red/exit-code.txt"
+          cat "$RUNNER_TEMP/apple-control-c6-red/test.log"
+          python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/control-reconnect-baseline.py" verify-red \
+            "$RUNNER_TEMP/apple-control-c6-red" "$red_exit"
           python3 -I "$GITHUB_WORKSPACE/packages/cache_search/ios/prepare-prns-ffi-host-tests.py" \
             "$work/packages/cache_search/native" "$GITHUB_WORKSPACE/packages/cache_search/native"
           cd "$work/packages/cache_search/native"
@@ -322,6 +341,7 @@ jobs:
               "new_subscription_hello_restarts_settled_control_without_waiting_for_old_data",
               "fresh_subscription_replaces_blocked_welcome_and_current_callback_data_is_admitted",
               "a_request_tagged_with_retired_subscription_cannot_deliver_data_into_replacement",
+              "settled_listener_production_handoff_answers_same_subscription_hello_and_preserves_data",
           )
           for path in map(pathlib.Path, sys.argv[1:]):
               log = path.read_text()
@@ -340,6 +360,7 @@ jobs:
             ${{ runner.temp }}/apple-control-host-normal.log
             ${{ runner.temp }}/apple-control-host-diagnostics.log
             ${{ runner.temp }}/prns-ffi-host-tests.log
+            ${{ runner.temp }}/apple-control-c6-red/
           retention-days: 2
       - name: Build the Rust core
         if: steps.out.outputs.cache-hit != 'true'

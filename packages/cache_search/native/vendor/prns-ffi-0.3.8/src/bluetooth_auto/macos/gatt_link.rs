@@ -12,6 +12,7 @@ use prns_core::interfaces::bluetooth_auto::{
 use prns_core::interfaces::bluetooth_auto::{BleLink, BleSink, BleSource};
 
 use super::data_plane::DataPlane;
+use super::super::settled_control::{ControlTask, GreetingExchange, SettledControl};
 use super::super::listener_notify::{self, NotificationSession};
 use super::gatt_write::{GattWriteMode, GattWriteRequest, GattWriteTarget};
 use super::l2cap_lifecycle::{self, DataPlaneEnd, FailurePolicy, WriteHalf};
@@ -164,6 +165,14 @@ impl Drop for GattInboundReceiver {
 }
 
 pub(super) enum ControlPlane {
+    // Platform output only is substituted; tests still use the production BleLink
+    // negotiation, into_data, bounded CONTROL task and real DATA receive pipeline.
+    #[cfg(test)]
+    Harness {
+        control: tokio_mpsc::Sender<Control>,
+        data: tokio_mpsc::Sender<Box<[u8]>>,
+        notifications: Arc<NotificationSession>,
+    },
     Listener {
         peer_id: CoreBluetoothPeerId,
         delegate: SendPeripheralDelegate,
@@ -184,6 +193,8 @@ pub(super) enum ControlPlane {
 impl ControlPlane {
     const fn l2cap_failure_policy(&self) -> FailurePolicy {
         match self {
+            #[cfg(test)]
+            Self::Harness { .. } => FailurePolicy::EndInboundLink,
             Self::Central { .. } => FailurePolicy::RetainGattFloor,
             Self::Listener { .. } => FailurePolicy::EndInboundLink,
         }
@@ -191,6 +202,8 @@ impl ControlPlane {
 }
 
 enum GattWriter {
+    #[cfg(test)]
+    Harness(tokio_mpsc::Sender<Box<[u8]>>),
     Central {
         peer_id: CoreBluetoothPeerId,
         peripheral: SendPeripheral,
@@ -211,6 +224,8 @@ impl GattWriter {
     async fn send(&self, frame: &[u8]) -> Result<(), MacosBleError> {
         let mut buf = [0u8; FRAGMENT_HEADER_LEN + BLE_HW_MTU];
         match self {
+            #[cfg(test)]
+            Self::Harness(data) => data.send(Box::from(frame)).await.map_err(|_| MacosBleError::Closed),
             Self::Listener { peer_id, delegate, fragment_mtu, notifications } => {
                 listener_notify::send_ordered(
                     notifications, fragments_of(frame, *fragment_mtu), &mut buf,
@@ -304,6 +319,7 @@ impl GattDiagnosticOrigin {
 }
 
 pub struct GattLink {
+    pub(super) greeting_exchange: GreetingExchange,
     pub(super) peer_protocol: PeerProtocol,
     pub(super) peer_identity: Option<BleIdentity>,
     pub(super) control: ControlPlane,
@@ -313,6 +329,30 @@ pub struct GattLink {
     pub(super) l2cap_pending: Option<oneshot::Receiver<DataPlane>>,
     #[cfg(feature = "cache-diagnostics")]
     pub(super) diagnostic: GattDiagnosticOrigin,
+}
+
+#[cfg(test)]
+impl GattLink {
+    pub(super) fn test_listener(
+        control_rx: tokio_mpsc::Receiver<Control>,
+        data: GattInboundReceiver,
+        address: BleAddress,
+    ) -> (Self, tokio_mpsc::Receiver<Control>, tokio_mpsc::Receiver<Box<[u8]>>) {
+        let (control, replies) = tokio_mpsc::channel(1);
+        let (data_out, frames) = tokio_mpsc::channel(1);
+        (Self {
+            greeting_exchange: Default::default(),
+            peer_protocol: PeerProtocol::Native,
+            peer_identity: None,
+            control: ControlPlane::Harness { control, data: data_out, notifications: data.notifications.clone() },
+            control_rx,
+            address,
+            data_inbound_rx: Some(data),
+            l2cap_pending: None,
+            #[cfg(feature = "cache-diagnostics")]
+            diagnostic: Default::default(),
+        }, replies, frames)
+    }
 }
 
 impl BleLink for GattLink {
@@ -333,6 +373,8 @@ impl BleLink for GattLink {
         // retires, independently of the detached GATT/L2CAP merge and Fleet polling.
         // A central or an active listener (including L2CAP) is never inferred dead.
         let notifications = match &self.control {
+            #[cfg(test)]
+            ControlPlane::Harness { notifications, .. } => Some(notifications.clone()),
             ControlPlane::Listener { notifications, .. } => Some(notifications.clone()),
             ControlPlane::Central { .. } => None,
         };
@@ -373,63 +415,9 @@ impl BleLink for GattLink {
     async fn control_send(&mut self, msg: &Control) -> Result<(), MacosBleError> {
         #[cfg(feature = "cache-diagnostics")]
         self.diagnostic.follow_from_current();
-        let mut buf = [0u8; CONTROL_MAX_LEN];
-        let len = msg.encode(&mut buf).ok_or(MacosBleError::ControlTooLarge)?;
-        match &self.control {
-            ControlPlane::Listener {
-                peer_id, delegate, notifications, ..
-            } => {
-                let sent = listener_notify::send_control(notifications, &buf[..len], |bytes| {
-                    delegate.0.notify(
-                        *peer_id,
-                        notifications,
-                        ListenerCharacteristic::Control,
-                        bytes,
-                    )
-                })
-                .await
-                .is_ok();
-                #[cfg(feature="cache-diagnostics")]
-                tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=if sent{0u64}else{2u64},reasonCode=if sent{0u64}else{51u64},bytes=len as u64,inbound=false);
-                if sent {
-                    crate::diagnostic_log::debug!(
-                        "bluetooth: {:02x?} -> {msg:?}",
-                        self.address.octets()
-                    );
-                    Ok(())
-                } else {
-                    crate::diagnostic_log::warn!(
-                        "bluetooth: {:02x?} notify failed — control PDU did not reach the central, handshake will stall",
-                        self.address.octets()
-                    );
-                    Err(MacosBleError::NotifyFailed)
-                }
-            }
-            ControlPlane::Central {
-                peer_id,
-                peripheral,
-                characteristic,
-                central_delegate,
-                queue,
-                ..
-            } => {
-                central_write(
-                    *peer_id,
-                    peripheral,
-                    characteristic,
-                    central_delegate,
-                    queue,
-                    GattWriteMode::WithResponse,
-                    &buf[..len],
-                )
-                .await?;
-                crate::diagnostic_log::debug!(
-                    "bluetooth: {:02x?} -> {msg:?}",
-                    self.address.octets()
-                );
-                Ok(())
-            }
-        }
+        send_control(&self.control, msg, self.address).await?;
+        self.greeting_exchange.sent(*msg);
+        Ok(())
     }
 
     #[cfg_attr(feature="cache-diagnostics", tracing::instrument(target="cache::diagnostics", name="apple_control_recv", skip_all, fields(operationCode=4u64,selectedSessionId=self.diagnostic.selected_session_id,
@@ -438,6 +426,7 @@ impl BleLink for GattLink {
         #[cfg(feature = "cache-diagnostics")]
         self.diagnostic.follow_from_current();
         let control = self.control_rx.recv().await.ok_or(MacosBleError::Closed)?;
+        self.greeting_exchange.received(control);
         crate::diagnostic_log::debug!("bluetooth: {:02x?} <- {control:?}", self.address.octets());
         Ok(control)
     }
@@ -450,6 +439,8 @@ impl BleLink for GattLink {
             L2capPlan::Accept => {
                 let (tx, rx) = oneshot::channel::<DataPlane>();
                 match &self.control {
+                    #[cfg(test)]
+                    ControlPlane::Harness { .. } => drop(tx),
                     ControlPlane::Central {
                         peer_id,
                         peripheral_manager,
@@ -480,6 +471,10 @@ impl BleLink for GattLink {
     fn into_data(self) -> (GattSource, GattSink) {
         let (merged_tx, merged_rx) = tokio_mpsc::channel::<Box<[u8]>>(16);
         let l2cap_failure_policy = self.control.l2cap_failure_policy();
+        let gatt = gatt_writer(&self.control);
+        let control_task = self.greeting_exchange.settled().map(|settled| {
+            spawn_settled_control(self.control, self.control_rx, settled)
+        });
 
         let l2cap_lane = l2cap_lifecycle::start(
             self.data_inbound_rx,
@@ -495,13 +490,15 @@ impl BleLink for GattLink {
         drop(merged_tx);
         (
             GattSource {
+                _control_task: control_task.clone(),
                 inbound: merged_rx,
                 l2cap_end,
                 #[cfg(feature = "cache-diagnostics")]
                 diagnostic: self.diagnostic.clone(),
             },
             GattSink {
-                gatt: gatt_writer(&self.control),
+                gatt,
+                _control_task: control_task,
                 l2cap: None,
                 l2cap_pending,
                 #[cfg(feature = "cache-diagnostics")]
@@ -511,8 +508,112 @@ impl BleLink for GattLink {
     }
 }
 
+fn spawn_settled_control(
+    control: ControlPlane,
+    mut incoming: tokio_mpsc::Receiver<Control>,
+    settled: SettledControl,
+) -> Arc<ControlTask> {
+    match control {
+        ControlPlane::Listener { peer_id, delegate, notifications, .. } => ControlTask::spawn(async move {
+            while let Some(message) = incoming.recv().await {
+                let Some(reply) = settled.receive(message) else { continue; };
+                let mut encoded = [0; CONTROL_MAX_LEN];
+                let Some(len) = reply.encode(&mut encoded) else { continue; };
+                let notify_delegate = SendPeripheralDelegate(delegate.0.clone());
+                let notify_session = notifications.clone();
+                if listener_notify::send_control(&notifications, &encoded[..len], move |bytes| {
+                    // Capture the Send wrapper, not its non-Send Objective-C field.
+                    let delegate = &notify_delegate;
+                    delegate.0.notify(peer_id, &notify_session, ListenerCharacteristic::Control, bytes)
+                }).await.is_err() { break; }
+            }
+        }),
+        // A native central is the handshake dialer. Valid late Welcomes require no
+        // response, but its receiver must remain open rather than retiring DATA.
+        ControlPlane::Central { .. } => ControlTask::spawn(async move {
+            while let Some(message) = incoming.recv().await { let _ = settled.receive(message); }
+        }),
+        #[cfg(test)]
+        ControlPlane::Harness { control, notifications, .. } => ControlTask::spawn(async move {
+            while let Some(message) = incoming.recv().await {
+                if notifications.is_closed() { break; }
+                if let Some(reply) = settled.receive(message) {
+                    if control.send(reply).await.is_err() { break; }
+                }
+            }
+        }),
+    }
+}
+
+async fn send_control(control: &ControlPlane, msg: &Control, address: BleAddress) -> Result<(), MacosBleError> {
+        let mut buf = [0u8; CONTROL_MAX_LEN];
+        let len = msg.encode(&mut buf).ok_or(MacosBleError::ControlTooLarge)?;
+        match control {
+            #[cfg(test)]
+            ControlPlane::Harness { control, notifications, .. } => {
+                if notifications.is_closed() { return Err(MacosBleError::Closed); }
+                control.send(*msg).await.map_err(|_| MacosBleError::Closed)
+            },
+            ControlPlane::Listener {
+                peer_id, delegate, notifications, ..
+            } => {
+                let sent = listener_notify::send_control(notifications, &buf[..len], |bytes| {
+                    delegate.0.notify(
+                        *peer_id,
+                        notifications,
+                        ListenerCharacteristic::Control,
+                        bytes,
+                    )
+                })
+                .await
+                .is_ok();
+                #[cfg(feature="cache-diagnostics")]
+                tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=2u64,outcomeCode=if sent{0u64}else{2u64},reasonCode=if sent{0u64}else{51u64},bytes=len as u64,inbound=false);
+                if sent {
+                    crate::diagnostic_log::debug!(
+                        "bluetooth: {:02x?} -> {msg:?}",
+                        address.octets()
+                    );
+                    Ok(())
+                } else {
+                    crate::diagnostic_log::warn!(
+                        "bluetooth: {:02x?} notify failed — control PDU did not reach the central, handshake will stall",
+                        address.octets()
+                    );
+                    Err(MacosBleError::NotifyFailed)
+                }
+            }
+            ControlPlane::Central {
+                peer_id,
+                peripheral,
+                characteristic,
+                central_delegate,
+                queue,
+                ..
+            } => {
+                central_write(
+                    *peer_id,
+                    peripheral,
+                    characteristic,
+                    central_delegate,
+                    queue,
+                    GattWriteMode::WithResponse,
+                    &buf[..len],
+                )
+                .await?;
+                crate::diagnostic_log::debug!(
+                    "bluetooth: {:02x?} -> {msg:?}",
+                    address.octets()
+                );
+                Ok(())
+            }
+        }
+}
+
 fn gatt_writer(control: &ControlPlane) -> Option<GattWriter> {
     match control {
+        #[cfg(test)]
+        ControlPlane::Harness { data, .. } => Some(GattWriter::Harness(data.clone())),
         ControlPlane::Central {
             peer_id,
             peripheral,
@@ -556,6 +657,7 @@ fn gatt_writer(control: &ControlPlane) -> Option<GattWriter> {
 }
 
 pub struct GattSource {
+    _control_task: Option<Arc<ControlTask>>,
     inbound: tokio_mpsc::Receiver<Box<[u8]>>,
     l2cap_end: Option<oneshot::Receiver<DataPlaneEnd>>,
     #[cfg(feature = "cache-diagnostics")]
@@ -591,6 +693,7 @@ impl BleSource for GattSource {
 }
 
 pub struct GattSink {
+    _control_task: Option<Arc<ControlTask>>,
     gatt: Option<GattWriter>,
     l2cap: Option<WriteHalf>,
     l2cap_pending: Option<oneshot::Receiver<WriteHalf>>,
@@ -606,7 +709,7 @@ mod f5_data_readiness_tests {
 
     #[tokio::test]
     async fn a_native_sink_without_any_data_path_does_not_acknowledge_a_frame() {
-        let mut sink = GattSink {
+        let mut sink = GattSink { _control_task: None,
             gatt: None,
             l2cap: None,
             l2cap_pending: None,
@@ -625,7 +728,7 @@ mod f5_data_readiness_tests {
     #[tokio::test]
     async fn an_undelivered_l2cap_lane_does_not_acknowledge_a_frame() {
         let (delivery, pending) = oneshot::channel::<WriteHalf>();
-        let mut sink = GattSink {
+        let mut sink = GattSink { _control_task: None,
             gatt: None,
             l2cap: None,
             l2cap_pending: Some(pending),
@@ -723,7 +826,7 @@ mod source_lifecycle_tests {
             .send(Box::from([0x17; BLE_WIRE_FRAME_LEN]))
             .await
             .is_ok());
-        let mut source = GattSource {
+        let mut source = GattSource { _control_task: None,
             inbound,
             l2cap_end: None,
             #[cfg(feature = "cache-diagnostics")]
@@ -747,7 +850,7 @@ mod source_lifecycle_tests {
     async fn inbound_l2cap_end_closes_source_while_gatt_floor_is_still_open() {
         let (gatt_tx, gatt_rx) = tokio_mpsc::channel(1);
         let (end_tx, end_rx) = oneshot::channel();
-        let mut source = GattSource {
+        let mut source = GattSource { _control_task: None,
             inbound: gatt_rx,
             l2cap_end: Some(end_rx),
             #[cfg(feature = "cache-diagnostics")]
@@ -768,7 +871,7 @@ mod source_lifecycle_tests {
     async fn abandoned_l2cap_upgrade_keeps_the_gatt_floor_live() {
         let (gatt_tx, gatt_rx) = tokio_mpsc::channel(1);
         let (end_tx, end_rx) = oneshot::channel();
-        let mut source = GattSource {
+        let mut source = GattSource { _control_task: None,
             inbound: gatt_rx,
             l2cap_end: Some(end_rx),
             #[cfg(feature = "cache-diagnostics")]
@@ -997,7 +1100,7 @@ mod peripheral_write_tests {
             let (tx, inbound) = tokio_mpsc::channel(2);
             tx.send(Box::from(&[1, 2][..])).await.unwrap();
             tx.send(Box::from(&[3, 4][..])).await.unwrap();
-            let mut source = GattSource { inbound, l2cap_end: None, diagnostic };
+            let mut source = GattSource { _control_task: None, inbound, l2cap_end: None, diagnostic };
             let mut frame = [0; 2];
             assert_eq!(source.recv_frame(&mut frame).await.unwrap(), 2);
             assert_eq!(frame, [1, 2]);
