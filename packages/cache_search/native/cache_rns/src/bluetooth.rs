@@ -662,9 +662,9 @@ mod tests {
             assert!(windows.iter().all(|w| w.control == mode && w.end > w.start));
             if mode == 0 {
                 let fetched = result.expect("normal Medium file delivered");
-                // Approved change: Bluetooth windows are 64 chunks (64 KiB), after the 16-chunk start and the doubling ramp
-                // (16, then 32, then what is left to the 64-chunk grid) while no rate is measured.
-                let expected: Vec<(u64, u64)> = [(0, 16), (16, 48), (48, 64)].into_iter().chain((64..1280).step_by(64).map(|s| (s, s + 64))).collect();
+                // Bluetooth windows are 256 chunks (256 KiB), after the 16-chunk recovery bootstrap and the doubling ramp
+                // (128 from the 64-chunk ramp start, then what is left to the 256-chunk grid) while no rate is measured.
+                let expected: Vec<(u64, u64)> = [(0, 16), (16, 144), (144, 256)].into_iter().chain((256..1280).step_by(256).map(|s| (s, s + 256))).collect();
                 assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, expected.len() as u64));
                 assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
                 assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), expected);
@@ -708,22 +708,24 @@ mod tests {
             assert!(blobs::is_too_slow(&error), "it is Waiting (held back for speed), not a failure");
             let failure = failure.expect("typed origin");
             assert_eq!(failure.kind, blobs::WindowFailureKind::ElapsedBudget);
-            assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (64, 128, 64 * 1024));
+            assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (144, 256, 144 * 1024));
             assert!(start.elapsed() >= Duration::from_secs(3) && start.elapsed() < WINDOW_BUDGET, "ended by the stall, not the 60 s budget");
-            assert_eq!(verified, 64 * 1024, "the verified windows were reported");
+            assert_eq!(verified, 144 * 1024, "the verified windows were reported");
             assert!(!received.has(&hash).unwrap());
-            // (The middle windows depend on whether the earlier transfer's rate is still inside its 10 s look-back: 16+48, or 16+32+16.)
+            // (The middle windows depend on whether the earlier transfer's rate is still inside its 10 s look-back.)
             let asked: Vec<(u64, u64)> = server.windows.lock().unwrap().iter().map(|w| (w.start, w.end)).collect();
-            assert_eq!((asked.first().copied(), asked.last().copied()), (Some((0, 16)), Some((64, 128))));
+            assert_eq!((asked.first().copied(), asked.last().copied()), (Some((0, 16)), Some((144, 256))));
             assert!(asked.windows(2).all(|w| w[0].1 == w[1].0), "contiguous, nothing asked twice");
             // A later attempt resumes after the verified windows (none of them is asked again) and completes.
             server.mode.store(0, Ordering::SeqCst);
+            // The short stall was for the stall above; a 256 KiB window over the virtual link takes longer than it.
+            b.speeds().set_ble_stall(crate::speed::BLE_STALL);
             server.release.notify_one();
             server.windows.lock().unwrap().clear();
             b.speeds().note_probe(&ka.public(), 400);
             let fetched = blobs::fetch(&b, &ka.public(), &received, hash, Duration::from_secs(120), |_| {}).await.expect("resumed");
             assert_eq!((fetched.size, fetched.have, fetched.skipped), (1_289_645, 1_289_645, 1));
-            assert!(server.windows.lock().unwrap().iter().all(|w| w.start >= 64), "verified windows are not fetched again");
+            assert!(server.windows.lock().unwrap().iter().all(|w| w.start >= 144), "verified windows are not fetched again");
             assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
             b.speeds().set_ble_stall(crate::speed::BLE_STALL);
             println!("fixture=medium_gatt control=2 terminal=waiting_after_stall resumed_skipped={}", fetched.skipped);
@@ -744,7 +746,8 @@ mod tests {
             let fetched = blobs::fetch(&b, &ka.public(), &received, small_hash, Duration::from_secs(120), |_| {}).await.expect("slow but moving Bluetooth completes");
             assert_eq!((fetched.size, fetched.have), (150_000, 150_000));
             assert_eq!(received.get_bytes(&small_hash).unwrap(), small);
-            assert!(server.windows.lock().unwrap().len() >= 3);
+            // A 150 000-byte file is a 16-chunk bootstrap and one 256 KiB window (it was three 64 KiB windows).
+            assert!(server.windows.lock().unwrap().len() >= 2);
             b.speeds().set_window_budget(WINDOW_BUDGET);
         }
         let dir = tempfile::tempdir().unwrap();

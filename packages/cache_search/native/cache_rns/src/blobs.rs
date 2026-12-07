@@ -5,8 +5,8 @@
 //! [`Store::import_ranges`]. So verification, the store, and resume after a break are the store's own: a fetch asks only for
 //! the windows the store does not hold yet. The windows a device serves are whatever ranges the asker names.
 //!
-//! A window is 16 MiB (16,384 BLAKE3 chunks of 1 KiB) on a Fast link, 256 KiB on a Medium one and 64 KiB on a Bluetooth one; until
-//! a rate is measured a window starts at 16 chunks and doubles ([`ramp_chunks`]), never the whole remainder. A Slow link carries no file
+//! A window is 16 MiB (16,384 BLAKE3 chunks of 1 KiB) on a Fast link, 256 KiB on a Medium one and 256 KiB on a Bluetooth one; until
+//! a rate is measured a window starts at 64 chunks and doubles ([`ramp_chunks`]), never the whole remainder. A Slow link carries no file
 //! (design 2b, [`crate::speed`]). One window is one request and its answer on the link, so only one window is held in memory
 //! at a time, and a dropped link loses at most the window in flight. Both ends check the link's class: the asking end does not
 //! ask for what its class forbids, and the answering end refuses it with [`TOO_SLOW`] even when the asker does ask.
@@ -290,7 +290,7 @@ pub async fn fetch_diagnosed(
         // verify a small window, then stop at the original class-window/verified-range boundary.
         let len = if ble { len.min(BLE_WINDOW_CHUNKS) } else { len };
         let (mut len, already_held) = planned_window(&held.2, at, len, f.windows == 0);
-        // Until a rate is measured the window doubles from 16 chunks; it never jumps to the whole remainder.
+        // Until a rate is measured the window doubles from 64 chunks; it never jumps to the whole remainder.
         let mut ramped = false;
         if !already_held && speeds.rate(peer).is_none() {
             let ramp = ramp_chunks(f.windows);

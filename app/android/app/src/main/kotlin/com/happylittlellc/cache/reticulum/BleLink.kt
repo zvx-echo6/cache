@@ -140,6 +140,17 @@ class BleLink(
         @Volatile
         var clientGatt: BluetoothGatt? = null
 
+        // Connection-priority bookkeeping (see noteDataTraffic): bytes seen in the current burst, when data last moved, and
+        // whether CONNECTION_PRIORITY_HIGH is currently requested.
+        @Volatile
+        var burstBytes = 0
+
+        @Volatile
+        var lastDataAtMillis = 0L
+
+        @Volatile
+        var priorityHigh = false
+
         private var clientRetired = false
         private var clientConnected = false
         private var clientRequestedAtMillis: Long? = null
@@ -536,7 +547,41 @@ class BleLink(
         startControlOutPump()
         startDataOutPump()
         startDialPump()
+        startPriorityWatch()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startL2capOpenPump()
+    }
+
+    /**
+     * Data is moving on [link]: a burst of [PRIORITY_HIGH_BYTES] or more (a file window, not a request or an announce) asks the
+     * link's central for a short connection interval. Only the central role can ask; a peripheral keeps what its central chose.
+     * [startPriorityWatch] hands it back to BALANCED once the link has been quiet for [PRIORITY_IDLE_MS].
+     */
+    private fun noteDataTraffic(link: LinkState, bytes: Int) {
+        val now = nowMillis()
+        if (now - link.lastDataAtMillis > PRIORITY_BURST_GAP_MS) link.burstBytes = 0
+        link.lastDataAtMillis = now
+        link.burstBytes += bytes
+        if (!link.dialed || link.priorityHigh || link.burstBytes < PRIORITY_HIGH_BYTES) return
+        val gatt = link.clientGatt ?: return
+        link.priorityHigh = true
+        runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+    }
+
+    private fun startPriorityWatch() {
+        startWorker("priority-watch") {
+            while (running) {
+                Thread.sleep(PRIORITY_WATCH_MS)
+                val now = nowMillis()
+                for (link in links.values) {
+                    if (link.priorityHigh && now - link.lastDataAtMillis >= PRIORITY_IDLE_MS) {
+                        link.priorityHigh = false
+                        link.burstBytes = 0
+                        val gatt = link.clientGatt ?: continue
+                        runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+                    }
+                }
+            }
+        }
     }
 
     fun isRadioActive(): Boolean = running && radioActive &&
@@ -895,6 +940,7 @@ class BleLink(
                         direct.get(scratch, 0, n)
                         when (deliverData(link, scratch.copyOf(n))) {
                             OutboundAdmission.Accepted -> {
+                                noteDataTraffic(link, n)
                                 progressed = NativeBridge.nativeBleCommitDataOut(link.connId)
                                 if (!progressed) {
                                     Log.w(TAG, "data ownership commit failed[${link.connId}]")
@@ -1418,8 +1464,9 @@ class BleLink(
                 if (!running || !radioActive) {
                     return
                 }
-                current(gatt) ?: return
+                val notified = current(gatt) ?: return
                 val dataLane = characteristic.uuid == NATIVE_DATA || characteristic.uuid == COLUMBA_TX
+                if (dataLane) noteDataTraffic(notified, value.size)
                 Log.i(TAG, "dialer[$connId] notify ${if (dataLane) "DATA" else "CONTROL"} ${value.size}B")
                 if (deliverGattInbound(connId, dataLane, value) == NativeBridge.BLE_INGRESS_CLOSED) {
                     closeLink(connId)
@@ -1866,6 +1913,10 @@ class BleLink(
         private const val CLIENT_LINK_READY_TIMEOUT_MS = 8_000L
         private const val WORKER_SHUTDOWN_TIMEOUT_MS = 2_000L
         private const val GATT_BUSY_RETRY_MS = 4L
+        private const val PRIORITY_HIGH_BYTES = 8 * 1024
+        private const val PRIORITY_BURST_GAP_MS = 1_000L
+        private const val PRIORITY_IDLE_MS = 3_000L
+        private const val PRIORITY_WATCH_MS = 1_000L
         private const val ERROR_GATT_WRITE_REQUEST_BUSY = 201
         private const val SCAN_PERMISSION_DENIED = -1
         private const val ADVERTISE_PERMISSION_DENIED = -1
