@@ -588,8 +588,27 @@ class BleLink(
      * BLUETOOTH_CONNECT on Android 12+, which the app holds (it is declared and needed for GATT); if the check cannot be made
      * (no permission, no adapter) it answers true, so the priority stays BALANCED.
      */
-    @SuppressLint("MissingPermission")
     private fun bluetoothAudioConnected(): Boolean {
+        val now = nowMillis()
+        // This is called on every data notification (the GATT callback path): the platform answer is a Binder call, so it is
+        // asked at most every AUDIO_CACHE_MS, and the Rust side is told whenever the answer changes.
+        if (audioCheckedAtMillis != 0L && now - audioCheckedAtMillis < AUDIO_CACHE_MS) return audioConnectedCached
+        val connected = queryBluetoothAudioConnected()
+        audioCheckedAtMillis = now
+        if (connected != audioConnectedCached || !audioReported) {
+            audioConnectedCached = connected
+            audioReported = true
+            runCatching { NativeBridge.nativeBleSetBluetoothAudio(connected) }
+        }
+        return connected
+    }
+
+    @Volatile private var audioConnectedCached = false
+    @Volatile private var audioCheckedAtMillis = 0L
+    @Volatile private var audioReported = false
+
+    @SuppressLint("MissingPermission")
+    private fun queryBluetoothAudioConnected(): Boolean {
         val adapter = adapter ?: return true
         val profiles = ArrayList<Int>()
         profiles.add(BluetoothProfile.A2DP)
@@ -607,8 +626,11 @@ class BleLink(
             while (running) {
                 Thread.sleep(PRIORITY_WATCH_MS)
                 val now = nowMillis()
+                // Refreshes the cached audio state (and Rust's copy of it) while the radio runs, so a peripheral-only phone
+                // learns of headphones too; with audio connected no link stays at HIGH, whichever role started it.
+                val audio = bluetoothAudioConnected()
                 for (link in links.values) {
-                    if (link.priorityHigh && now - link.lastDataAtMillis >= PRIORITY_IDLE_MS) {
+                    if (link.priorityHigh && (audio || now - link.lastDataAtMillis >= PRIORITY_IDLE_MS)) {
                         link.priorityHigh = false
                         link.burstBytes = 0
                         val gatt = link.clientGatt ?: continue
@@ -1959,6 +1981,7 @@ class BleLink(
         private const val PRIORITY_BURST_GAP_MS = 1_000L
         private const val PRIORITY_IDLE_MS = 3_000L
         private const val PRIORITY_WATCH_MS = 1_000L
+        private const val AUDIO_CACHE_MS = 5_000L
         private const val ERROR_GATT_WRITE_REQUEST_BUSY = 201
         private const val SCAN_PERMISSION_DENIED = -1
         private const val ADVERTISE_PERMISSION_DENIED = -1

@@ -54,7 +54,7 @@ pub mod speed;
 pub mod nearby;
 mod link_supervisor;
 pub use nearby::{NearbyDevice, PairSelf, PairStatus};
-pub use speed::{Speed, Speeds};
+pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
 
 /// Cache's Reticulum destination name: `cache.sync.v1`.
 pub const APP_NAME: &str = "cache";
@@ -1641,6 +1641,7 @@ impl RnsNode {
                                 });
                                 let speed = speeds.serve_speed(&from);
                                 let state = state.clone();
+                                let serve_speeds = speeds.clone();
                                 let response=async move {
                                     if !handler.blobs_ready() {
                                         let _submitted=handle.respond_owned_bytes(token, blobs::not_ready()).is_some();
@@ -1673,6 +1674,12 @@ impl RnsNode {
                                     // through has a cap, and a bigger file is not served over it, whatever the asker thinks of it.
                                     let cap = asker_cap(&handle, &state, from).await;
                                     let reply = blobs::serve_window(&store, &data, speed, cap).await;
+                                    // Bluetooth airtime on the serving side: the wire has no shorter reply, so a window is paced instead.
+                                    // It is answered after the wait that leaves the link its duty for other Bluetooth use (headphones).
+                                    if reply.first() == Some(&blobs::OK) && serve_speeds.is_bluetooth(&from) {
+                                        let wait = serve_speeds.ble_serve_pace(&from, reply.len() as u64);
+                                        if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                                    }
                                     if let (Some((hash, _, _)), true) = (want, reply.first() == Some(&blobs::OVER_CAP)) {
                                         handler.refused_over_cap(from, hash);
                                     }

@@ -89,6 +89,9 @@ simple!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleL2capUp(co
 simple!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleSetMtu(conn_id: jint, mtu: jint) -> (), (), |b| {
     if let (Ok(id), Ok(mtu)) = (u32::try_from(conn_id), usize::try_from(mtu)) { b.set_gatt_mtu(id, mtu); }
 });
+simple!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleSetBluetoothAudio(connected: jboolean) -> (), (), |_b| {
+    cache_sync::set_device_bluetooth_audio(connected != 0);
+});
 simple!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleDisconnected(conn_id: jint) -> (), (), |b| {
     if let Ok(id) = u32::try_from(conn_id) { b.disconnected(id); }
 });
