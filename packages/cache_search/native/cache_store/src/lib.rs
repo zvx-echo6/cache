@@ -2,8 +2,8 @@
 //!
 //! Files are addressed by their BLAKE3 hash, the same ids as before. The store is built directly on `bao-tree`, so the verified
 //! pieces ("windows") it serves and accepts are byte for byte what iroh-blobs serves and accepts: an 8-byte little-endian size,
-//! then the BLAKE3 tree nodes and data of the asked chunk ranges in pre-order, in 16 KiB chunk groups. Nothing here depends on
-//! iroh; `iroh-blobs` is a dev-dependency used only by the cross-check tests.
+//! then the BLAKE3 tree nodes and data of the asked chunk ranges in pre-order, in 16 KiB chunk groups. Nothing here depends on the
+//! iroh crates; the old iroh-blobs file store is only read, once, to move it into this store (`old_store`).
 //!
 //! # Layout, under the directory given to [`Store::open`]
 //!
@@ -26,7 +26,7 @@
 //!
 //! # Outside views
 //!
-//! The iroh bridge (stage 3) serves files from a small iroh-blobs store that references this store's data files in place. So
+//! A view outside the store (the iroh bridge, now gone) once read this store's data files in place. So
 //! [`Options::lent`] names the hashes such a view reads: the store never deletes, moves out or rewrites their files, and
 //! [`Options::protect`] names hashes to keep from [`Store::gc`] (the ones being fetched).
 

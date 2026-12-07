@@ -40,7 +40,7 @@ cache_act = { path = "../cache_act" }
 cache_navigate = { path = "../cache_navigate" }
 # Video sources (PeerTube): instances, browse, offline downloads, citation links; wired in ext.rs and job.rs.
 cache_video = { path = "../cache_video" }
-# Sharing and sync between devices (iroh): cs_sync_open, cs_sync_call, cs_sync_close.
+# Sharing and sync between devices (Reticulum): cs_sync_open, cs_sync_call, cs_sync_close.
 # Compile the opt-in recorder capability; collection remains off until explicitly started.
 cache_sync = { path = "../cache_sync", features = ["diagnostics"] }
 # Road tiles by region (downloads, the stream cache for routes planned online, updates): cs_regions_*, and the navigate

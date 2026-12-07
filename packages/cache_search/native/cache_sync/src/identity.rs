@@ -1,4 +1,4 @@
-//! The device's identity: the iroh key pair kept as `identity.key` (the 32 secret-key bytes) in the sync folder. One
+//! The device's identity: the Ed25519 key pair kept as `identity.key` (the 32 secret-key bytes) in the sync folder. One
 //! implementation, used by the sync engine when it starts and by anything that needs the device's id without starting the
 //! endpoint (Cache on Linux's book builder).
 //!

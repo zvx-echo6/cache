@@ -1,6 +1,6 @@
 // The BLAKE3 hash type. Its text and binary forms are those of iroh-blobs' `Hash` (iroh-blobs 0.103.1, src/hash.rs,
 // Copyright n0, Inc., MIT OR Apache-2.0), so ids already stored in sync.json and index files, and ids sent in sync messages,
-// read the same on either side. No iroh code is used; the forms are re-implemented and cross-checked in tests/crosscheck.rs.
+// read the same on either side. No iroh code is used; the forms are re-implemented (and were cross-checked against iroh-blobs while that crate was a dev-dependency).
 
 use std::{cmp::Ordering, fmt, str::FromStr};
 

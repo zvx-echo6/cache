@@ -35,7 +35,7 @@ pub type SetFn = Arc<dyn Fn() -> HashSet<Hash> + Send + Sync>;
 pub struct Options {
     /// Hashes [`Store::gc`] must keep besides the tagged ones (the files being fetched). Called by `gc`; must not call the store.
     pub protect: Option<SetFn>,
-    /// Hashes whose files an outside view reads in place (the iroh bridge). `gc` keeps them, and the store never deletes, moves
+    /// Hashes whose files an outside view reads in place (none today; the iroh bridge was the one). `gc` keeps them, and the store never deletes, moves
     /// out or rewrites their data files. Called by `gc` and by [`ExportMode::Move`]; must not call the store.
     pub lent: Option<SetFn>,
     /// Complete data up to this size is kept inline in the index. Default [`INLINE_MAX`].

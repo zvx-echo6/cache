@@ -168,7 +168,7 @@ pub trait Transport: Send + Sync + 'static {
         Box::pin(async { Err(anyhow!("not carried on this network")) })
     }
     /// "Folder F is at counter N" (`body`) to a linked device, over Reticulum only: the device that gets it asks for a summary.
-    /// Fails at once where the network cannot carry it (iroh: no notices) or the device is not reachable.
+    /// Fails at once where the network cannot carry it or the device is not reachable.
     fn send_notice<'a>(&'a self, _peer: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<()>> {
         Box::pin(async { Err(anyhow!("not carried on this network")) })
     }
@@ -176,17 +176,17 @@ pub trait Transport: Send + Sync + 'static {
     fn reached_over_rns(&self, _peer: &str) -> bool {
         false
     }
-    /// The class of the link to a linked device, for what this device asks of it. iroh paths count as Fast.
+    /// The class of the link to a linked device, for what this device asks of it. A path nothing is known against counts as Fast.
     fn speed(&self, _peer: &str) -> Speed {
         Speed::Fast
     }
     /// Measures the link to a linked device now with a small request, and says whether a new link came up since the last call
-    /// (a held back item resumes on that when its class now allows it). Nothing over iroh.
+    /// (a held back item resumes on that when its class now allows it).
     fn measure(&self, _peer: &str) -> BoxFut<'_, bool> {
         Box::pin(async { false })
     }
     /// A number that changes when an interface of this device comes up or goes down (a held back item resumes on that). Nothing
-    /// over iroh.
+    /// where no Reticulum runs.
     fn interface_gen(&self) -> u64 {
         0
     }
@@ -202,7 +202,7 @@ pub trait Transport: Send + Sync + 'static {
         Box::pin(async { None })
     }
     /// Pairs with a short link code: finds a path to the Reticulum destination `dest_hex` (a routed path may take a while),
-    /// opens a link and sends `body` to its pairing path; the answer. Over Reticulum only: a short code carries no iroh address.
+    /// opens a link and sends `body` to its pairing path; the answer. Over Reticulum only.
     fn pair_short(&self, _dest_hex: &str, _body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(NO_REACH)) })
     }
@@ -214,7 +214,7 @@ pub trait Transport: Send + Sync + 'static {
     /// has any; elsewhere this does nothing.
     fn set_entry_points(&self, _entries: Vec<crate::entries::EntryPoint>) {}
     /// Whether a file of `size` is more than the entry point `peer` is reached through takes (its cap): the file waits for another way.
-    /// False where the device is not reached through an entry point (iroh, Wi-Fi, other Reticulum interfaces) or the entry has no cap.
+    /// False where the device is not reached through an entry point (Wi-Fi, other Reticulum interfaces) or the entry has no cap.
     fn over_cap(&self, _peer: &str, _size: u64) -> bool {
         false
     }
@@ -250,7 +250,7 @@ pub trait Transport: Send + Sync + 'static {
     /// Stops letting a device connect.
     fn disallow(&self, peer: &str);
     /// The devices this one used to be linked with and is not linked with now (ids): over Reticulum, one of them that asks is told
-    /// "not linked" instead of not being answered at all. The whole list each time. iroh has its own Gate and ignores it.
+    /// "not linked" instead of not being answered at all. The whole list each time.
     fn set_former(&self, _ids: &[String]) {}
     /// Fetches `hash` into `store` from any of `providers`. Dropping the stream ends the fetch; what arrived stays where the
     /// transport keeps partial data and resumes from there. When the stream ends without a failure the whole file is in `store`.

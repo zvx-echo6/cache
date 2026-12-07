@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
-description = "Reticulum for Cache (1.2 spike): a device's Reticulum node on Prns, with its identity derived from and vouched for by its iroh key"
+description = "Reticulum for Cache: a device's Reticulum node on Prns, with its identity derived from and vouched for by its device key"
 
 [features]
 # Default-off internal acceptance instrumentation, independent of diagnostics.
@@ -30,8 +30,6 @@ personal-rns = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hot
 prns-config = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1" }
 prns-ffi = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", optional = true }
 prns-interfaces-tokio = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", features = ["bluetooth-auto-runtime"], optional = true }
-# The same iroh as cache_sync, for the device key the Reticulum identity is derived from and vouched by.
-iroh = "=1.3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 anyhow = "1"
 blake3 = "1.8"
@@ -54,8 +52,6 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 libdbus-sys = { version = "=0.2.7", optional = true, features = ["vendored"] }
 
 [dev-dependencies]
-# Test-only (tests/interop.rs runs main's pre-6a window code beside the new one); dropped with iroh at step 6b.
-iroh-blobs = "=0.103.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 tempfile = "3"
 

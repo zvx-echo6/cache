@@ -154,7 +154,7 @@ impl Speed {
 
 /// The class a link's numbers give. `rate` is a measured rate in bytes a second, `first_hop_bps` the first-hop interface's
 /// nominal bitrate. A number that is not known says nothing; with none known the class is Fast (the class of a path nothing
-/// is known against: iroh's, and a link not yet measured).
+/// is known against: a link not yet measured).
 pub fn classify(rtt_ms: Option<u64>, rate: Option<f64>, first_hop_bps: Option<u64>) -> Speed {
     classify_link(rtt_ms, rate, first_hop_bps, false)
 }

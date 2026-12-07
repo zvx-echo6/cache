@@ -14,7 +14,7 @@ impl Blobs {
         Blobs(s)
     }
 
-    /// The store itself, for the iroh bridge and the move.
+    /// The store itself, for the move.
     pub fn raw(&self) -> &Store {
         &self.0
     }

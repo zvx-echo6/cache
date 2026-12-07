@@ -3,7 +3,7 @@ name = "cache_sync"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Peer-to-peer sharing and sync between Cache devices (iroh): identity, links by code, folder sync over Wi-Fi and the internet"
+description = "Peer-to-peer sharing and sync between Cache devices over Reticulum: identity, links by code, folder sync"
 
 [[bin]]
 # The desktop peer: the same engine as the app, driven from a terminal.
@@ -15,11 +15,6 @@ arc-swap = { version = "=1.9.3", optional = true, default-features = false }
 tracing = { version = "=0.1.44", optional = true, default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "=0.3.23", optional = true, default-features = false, features = ["registry"] }
 cache_store = { path = "../cache_store" }
-# Pinned to releases at least two weeks old; iroh-blobs 0.103 is the release built on iroh 1.x.
-iroh = "=1.3.0"
-iroh-blobs = "=0.103.1"
-iroh-mdns-address-lookup = "=0.6.0"
-iroh-mainline-address-lookup = "=0.6.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
 n0-future = "0.3"
 serde.workspace = true
@@ -29,9 +24,8 @@ data-encoding = "2.11"
 fs4 = "=1.1.0"
 blake3 = "1.8"
 rand = "0.9"
-url = "2"
 
-# Reticulum (1.2): a second network beside iroh, on Android, Linux and iOS.
+# Reticulum, the one network: Android, Linux and iOS.
 # The `rnode` feature of cache_rns stays off: it would pull in bluer and dbus.
 [target.'cfg(target_os = "linux")'.dependencies]
 cache_rns = { path = "../cache_rns" }
@@ -44,7 +38,7 @@ cache_rns = { path = "../cache_rns", features = ["bluetooth"] }
 
 [features]
 # Default-off internal acceptance instrumentation, independent of diagnostics.
-internal-acceptance = ["cache_rns/internal-acceptance", "iroh/internal-acceptance"]
+internal-acceptance = ["cache_rns/internal-acceptance"]
 diagnostics = ["dep:arc-swap", "dep:tracing", "dep:tracing-subscriber", "cache_rns/diagnostics"]
 # Enables the mobile bridge on a software-only host for carrier/lifecycle verification. Android includes it natively.
 bluetooth = ["cache_rns/bluetooth"]

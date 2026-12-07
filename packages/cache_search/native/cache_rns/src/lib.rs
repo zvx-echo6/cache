@@ -1,6 +1,6 @@
 //! Reticulum for Cache (1.2 spike, not shipped): one Reticulum node per device, on Prns.
 //!
-//! - **Identity.** A device's Reticulum identity is derived from its iroh secret key, so there is nothing new to keep or back
+//! - **Identity.** A device's Reticulum identity is derived from its device secret key, so there is nothing new to keep or back
 //!   up, and reinstalling with the same key gives the same Reticulum address.
 //! - **Empty announces.** A device's announce carries no app data: no name and no signature (owner, 2026-11-22). Each linked
 //!   device is stored with its Reticulum destination; hearing an announce only marks that destination reachable, and on what.
@@ -91,7 +91,7 @@ const ENTRY_POLL: Duration = Duration::from_secs(1);
 /// Legacy short-gap fixture value; production recovery no longer infers failure from announce silence.
 pub const REACHABLE_GAP: Duration = Duration::from_secs(95);
 
-/// The 64-byte Reticulum identity secret (X25519 then Ed25519, RNS's layout) for a device's iroh key.
+/// The 64-byte Reticulum identity secret (X25519 then Ed25519, RNS's layout) for a device's key.
 pub fn identity_secret_for(device: &SecretKey) -> [u8; 64] {
     let mut out = [0u8; 64];
     blake3::Hasher::new_derive_key(IDENTITY_CONTEXT)
@@ -178,7 +178,7 @@ fn parse_hello(body: &[u8]) -> Option<(PublicKey, [u8; 64])> {
     Some((key, sig))
 }
 
-/// The Reticulum identity hash of a device (derived from its iroh key).
+/// The Reticulum identity hash of a device (derived from its device key).
 pub fn identity_hash_for(device: &SecretKey) -> IdentityHash {
     personal_rns::identity::PrivateIdentityMaterial::from_bytes(identity_secret_for(device))
         .identity_hash()
@@ -374,7 +374,7 @@ pub trait Handler: Send + Sync + 'static {
 pub struct Config {
     pub device: SecretKey,
     pub interfaces: Vec<Iface>,
-    /// Linked devices, each with its Reticulum destination when known (given when linking, over iroh or by the link code).
+    /// Linked devices, each with its Reticulum destination when known (given when linking or by the link code).
     pub peers: Vec<(PublicKey, Option<DestinationHash>)>,
     /// The Wi-Fi auto discovery group: `None` is Prns's default group.
     pub wifi_group: Option<Vec<u8>>,
@@ -1467,8 +1467,7 @@ impl RnsNode {
                                 }
                                 #[cfg(feature="diagnostics")]
                                 if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
-                                // Otherwise no hello from a linked device, and not an open path: no answer at all, as the
-                                // iroh gate refuses the connection.
+                                // Otherwise no hello from a linked device, and not an open path: no answer at all.
                                 continue;
                             }
                             if let Asker::Linked(peer)=asker {

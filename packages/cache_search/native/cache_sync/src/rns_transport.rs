@@ -1063,7 +1063,7 @@ impl Handler for Serving {
                     if v.get("secret").is_some() {
                         return Ok(serve.clone().pair_short(body).await);
                     }
-                    // A hello with no secret is the old pairing with an iroh link code, which this Cache no longer takes.
+                    // A hello with no secret is the old pairing of a CACHE1- link code, which this Cache no longer takes.
                     refuse("This link code is from an older Cache; ask for a new one")
                 }
                 _ => bail!("unknown path"),

@@ -60,7 +60,7 @@ pub fn word_list() -> Vec<&'static str> {
 /// into the words, and checked elsewhere.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
-    /// The device's iroh public key.
+    /// The device's public key.
     pub device_key: [u8; 32],
     /// The device's Reticulum destination (opaque bytes).
     pub rns_dest: Vec<u8>,

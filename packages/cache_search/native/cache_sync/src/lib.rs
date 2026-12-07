@@ -2585,7 +2585,7 @@ impl Inner {
 
     /// What `peer` is doing with this device's files, for the status: what this device serves it (the windows it asks for, until
     /// [`SERVING_FOR`] after the last one), else what its last summary said it fetches (while that summary is fresh).
-    /// The class of the link to `peer` for what this device asks of it ([`Transport::speed`]; iroh paths are Fast). Tests only: a
+    /// The class of the link to `peer` for what this device asks of it ([`Transport::speed`]). Tests only: a
     /// device with `<dir>/ignore-class` acts as a build that does not check its own class (the answering end still does).
     fn class_of(&self, peer: &str) -> Speed {
         #[cfg(feature = "test-hooks")]
@@ -4476,7 +4476,7 @@ impl SyncEngine {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
         }
-        // An older (iroh-era) store is moved into the new one first, in the background; rounds and serving wait for it.
+        // An older (iroh-blobs) store is moved into the new one first, in the background; rounds and serving wait for it.
         let old_dir = cfg.dir.join("blobs");
         if Store::has_old_store(&old_dir) {
             say("store move: moving the file store to its new format");
@@ -5271,7 +5271,7 @@ impl SyncEngine {
                     "link_known": st.index.as_ref().map(|i| i.links).unwrap_or(false),
                     "unconfirmed": p.unconfirmed,
                     "fetching": inner.fetching_by(&p.id, st.index.as_ref(), st.index_received_at),
-                    // How the link to it is judged now (fast, medium or slow); iroh paths are fast.
+                    // How the link to it is judged now (fast, medium or slow).
                     "speed": inner.net.speed(&p.id).as_str(),
                 })
             })

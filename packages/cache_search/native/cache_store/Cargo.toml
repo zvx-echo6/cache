@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
-description = "Cache's own file store (step 6a): BLAKE3-addressed files with verified pieces, indexed in SQLite, replacing iroh-blobs"
+description = "Cache's own file store: BLAKE3-addressed files with verified pieces, indexed in SQLite"
 
 [dependencies]
 # The same tree, chunk groups and verified-piece encoding as iroh-blobs (MIT OR Apache-2.0); 0.16 is what cache_rns uses today.
@@ -30,7 +30,5 @@ test-hooks = []
 cache_store = { path = ".", features = ["test-hooks"] }
 tempfile = "3"
 serde_json.workspace = true
-# Test-only, dropped with iroh at step 6b: the cross-checks run the real iroh-blobs 0.103.1 beside this store.
-iroh-blobs = "=0.103.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 bytes = "1"
