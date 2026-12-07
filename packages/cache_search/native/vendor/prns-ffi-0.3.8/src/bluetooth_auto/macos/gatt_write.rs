@@ -7,8 +7,6 @@ use tokio::sync::oneshot;
 use super::{MacosBleError, SendCharacteristicRef};
 use prns_core::interfaces::bluetooth_auto::{BLE_HW_MTU, FRAGMENT_HEADER_LEN};
 
-const PORTABLE_GATT_FRAGMENT_MTU: usize = 180;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GattWriteMode {
     WithResponse,
@@ -96,7 +94,7 @@ impl GattWritePlan {
             GattWriteMode::WithResponse => with_response_mtu.min(without_response_mtu),
             GattWriteMode::WithoutResponse => without_response_mtu,
         };
-        let fragment_mtu = selected_mtu.min(PORTABLE_GATT_FRAGMENT_MTU).min(BLE_HW_MTU);
+        let fragment_mtu = selected_mtu.min(BLE_HW_MTU);
         if fragment_mtu <= FRAGMENT_HEADER_LEN {
             return Err(MacosBleError::InvalidWriteMtu);
         }

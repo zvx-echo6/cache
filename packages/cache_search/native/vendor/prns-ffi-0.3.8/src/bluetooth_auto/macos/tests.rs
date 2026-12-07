@@ -859,7 +859,7 @@ fn native_write_selects_acknowledged_atomic_fragments_when_both_modes_are_advert
     .unwrap();
 
     assert_eq!(plan.mode(), GattWriteMode::WithResponse);
-    assert_eq!(plan.fragment_mtu(), 180);
+    assert_eq!(plan.fragment_mtu(), 244);
 }
 
 #[test]

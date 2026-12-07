@@ -101,6 +101,9 @@ class BleLink(
     private val nextConnId = AtomicInteger(1)
     private val links = ConcurrentHashMap<Int, LinkState>()
     private val inboundByAddr = ConcurrentHashMap<String, Int>()
+    // The ATT MTU each physical connection negotiated (onMtuChanged, either role); sizes the GATT fragments Rust sends. Replayed once
+    // the link is up, dropped with the link.
+    private val attMtuByAddr = ConcurrentHashMap<String, Int>()
     private val columbaSubscribedCentrals = ConcurrentHashMap<String, BluetoothDevice>()
     private val devices = ConcurrentHashMap<String, BluetoothDevice>()
     private val workers = CopyOnWriteArraySet<Thread>()
@@ -263,6 +266,11 @@ class BleLink(
             }
         }
 
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            attMtuByAddr[device.address] = mtu
+            inboundByAddr[device.address]?.let { reportAttMtu(it, device.address) }
+        }
+
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
             Log.i(TAG, "server service added status=$status")
             val adapter = adapter ?: return
@@ -418,6 +426,8 @@ class BleLink(
                             Log.w(TAG, "listener[$connId] lifecycle admission rejected")
                             responseStatus = ATT_INSUFFICIENT_RESOURCES
                             closeLink(connId)
+                        } else {
+                            reportAttMtu(connId, device.address)
                         }
                     }
                 }
@@ -484,6 +494,10 @@ class BleLink(
         }
 
         return deliverGattInbound(existingConnId, true, value)
+    }
+
+    private fun reportAttMtu(connId: Int, address: String) {
+        attMtuByAddr[address]?.let { NativeBridge.nativeBleSetMtu(connId, it) }
     }
 
     private fun deliverGattInbound(connId: Int, dataLane: Boolean, value: ByteArray): Int {
@@ -1208,6 +1222,10 @@ class BleLink(
                     return
                 }
                 Log.i(TAG, "dialer[$connId] att mtu=$mtu status=$status")
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    attMtuByAddr[address] = mtu
+                    reportAttMtu(connId, address)
+                }
                 requestClientServices(gatt, link, "mtu changed")
             }
 
@@ -1434,6 +1452,8 @@ class BleLink(
                     if (!NativeBridge.nativeBleLinkUp(connId, direct, RSSI_NONE, true)) {
                         Log.w(TAG, "dialer[$connId] lifecycle admission rejected")
                         closeLink(connId)
+                    } else {
+                        reportAttMtu(connId, address)
                     }
                 }
             }
@@ -1543,6 +1563,7 @@ class BleLink(
             NativeBridge.nativeBleDisconnected(connId)
             return
         }
+        attMtuByAddr.remove(link.address)
         link.gattState.close()
         if (inboundByAddr.remove(link.address, connId)) {
             columbaSubscribedCentrals.remove(link.address)

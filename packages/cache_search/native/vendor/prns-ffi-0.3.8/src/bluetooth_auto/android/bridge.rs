@@ -1,6 +1,6 @@
 use portable_atomic::AtomicU64;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ pub enum AndroidBleIngressAdmission {
 
 pub(super) struct LinkSignal {
     pub(super) is_up: AtomicBool,
+    /// The ATT MTU the platform negotiated for this link (0 until it reports one); sizes GATT fragments.
+    pub(super) gatt_mtu: AtomicUsize,
     notify: Notify,
 }
 
@@ -563,6 +565,7 @@ impl AndroidBleBridge {
         let data_out = Arc::new(BoundedMessageQueue::with_count_limit(OUTBOUND_FRAME_DEPTH));
         let l2cap_up = Arc::new(LinkSignal {
             is_up: AtomicBool::new(false),
+            gatt_mtu: AtomicUsize::new(0),
             notify: Notify::new(),
         });
         let peer_identity = peer_identity.map(BleIdentity::new);
@@ -705,6 +708,14 @@ impl AndroidBleBridge {
         match queue {
             Some(queue) => queue.commit(),
             None => false,
+        }
+    }
+
+    /// The platform negotiated `mtu` as the ATT MTU of this link (Cache: onMtuChanged). Ignored for a link that is not up yet; the
+    /// platform layer repeats it once the link is up.
+    pub fn set_gatt_mtu(&self, conn_id: u32, mtu: usize) {
+        if let Some(signal) = self.out_signal(conn_id) {
+            signal.gatt_mtu.store(mtu, Ordering::Release);
         }
     }
 

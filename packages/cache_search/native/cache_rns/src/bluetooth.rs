@@ -819,3 +819,54 @@ mod supervision_tests {
         assert_eq!(sighting(&mut manager, 1_000 + DIAL_FAILED_RETRY_TTL_MS), vec![PolicyAction::Dial(BleAddress::new([9; 6]))]);
     }
 }
+
+/// GATT fragments are sized from the negotiated ATT MTU (Android reports it through `set_gatt_mtu`; Apple asks CoreBluetooth).
+#[cfg(test)]
+mod gatt_fragment_tests {
+    use personal_rns::interfaces::bluetooth_auto::{fragments_of, Reassembler, BLE_WIRE_FRAME_LEN, FRAGMENT_HEADER_LEN};
+    use prns_ffi::bluetooth_auto::android::{gatt_fragment_len, AndroidBleBridge};
+
+    #[test]
+    fn a_fragment_carries_what_one_att_write_carries_up_to_512() {
+        assert_eq!(gatt_fragment_len(185), 182);
+        assert_eq!(gatt_fragment_len(247), 244);
+        assert_eq!(gatt_fragment_len(23), 20);
+        assert_eq!(gatt_fragment_len(515), 512);
+        assert_eq!(gatt_fragment_len(517), 512);
+        assert_eq!(gatt_fragment_len(4096), 512);
+    }
+
+    #[test]
+    fn an_unknown_or_unusable_mtu_falls_back_to_180() {
+        for mtu in [0, 1, 3, 8] {
+            assert_eq!(gatt_fragment_len(mtu), 180, "mtu {mtu}");
+        }
+        // 3 bytes of ATT header plus a fragment header and one byte is the least that carries anything.
+        assert_eq!(gatt_fragment_len(3 + FRAGMENT_HEADER_LEN + 1), FRAGMENT_HEADER_LEN + 1);
+    }
+
+    #[test]
+    fn every_mtu_gives_a_fragment_that_fits_and_reassembles_a_whole_frame() {
+        let frame: Vec<u8> = (0..BLE_WIRE_FRAME_LEN).map(|i| i as u8).collect();
+        for mtu in [0, 23, 100, 185, 244, 517, 1000] {
+            let len = gatt_fragment_len(mtu);
+            assert!(len > FRAGMENT_HEADER_LEN && len <= 512);
+            if mtu >= 23 { assert!(len + 3 <= mtu, "one fragment fits one ATT write at mtu {mtu}"); }
+            let mut reassembler = Reassembler::<600>::new();
+            let mut out = None;
+            for fragment in fragments_of(&frame, len) {
+                let mut buf = [0u8; 512];
+                let n = fragment.encode(&mut buf).unwrap();
+                assert!(n <= len, "fragment of {n} bytes over the {len} limit");
+                let decoded = personal_rns::interfaces::bluetooth_auto::Fragment::decode(&buf[..n]).unwrap();
+                if let Some(done) = reassembler.absorb(&decoded) { out = Some(done.to_vec()); }
+            }
+            assert_eq!(out.as_deref(), Some(&frame[..]), "mtu {mtu}");
+        }
+    }
+
+    #[test]
+    fn reporting_an_mtu_for_a_link_that_is_not_up_is_harmless() {
+        AndroidBleBridge::new().set_gatt_mtu(7, 517);
+    }
+}
