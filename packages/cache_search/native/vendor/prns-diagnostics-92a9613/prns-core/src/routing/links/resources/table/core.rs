@@ -244,6 +244,8 @@ pub struct IncomingResourceState {
     pub inherited_eifr: Option<u64>,
     pub fast_rate_rounds: u8,
     pub very_slow_rate_rounds: u8,
+    /// Cache: this resource arrives over a `BluetoothPeer` link (the window floor and fast lift are held down).
+    pub on_bluetooth: bool,
 }
 
 impl IncomingResourceState {
@@ -295,6 +297,7 @@ impl Default for IncomingResourceState {
             inherited_eifr: None,
             fast_rate_rounds: 0,
             very_slow_rate_rounds: 0,
+            on_bluetooth: false,
         }
     }
 }
@@ -1358,6 +1361,7 @@ impl<C: ResourceTable<IncomingResourceState>> IncomingResources<C> {
                     inherited_eifr: None,
                     fast_rate_rounds: 0,
                     very_slow_rate_rounds: 0,
+                    on_bluetooth: false,
                 },
                 shape,
             )

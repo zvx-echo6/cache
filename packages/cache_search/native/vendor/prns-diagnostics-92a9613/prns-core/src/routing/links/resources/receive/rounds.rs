@@ -549,7 +549,8 @@ fn absorb_completed_round(state: &mut IncomingResourceState, arrived_at: Instant
 fn note_fast_rate_round(state: &mut IncomingResourceState, rate: u64) {
     if rate > RATE_FAST_BYTES_PER_SECOND && state.fast_rate_rounds < FAST_RATE_THRESHOLD {
         state.fast_rate_rounds += 1;
-        if state.fast_rate_rounds == FAST_RATE_THRESHOLD {
+        // Cache: a Bluetooth link keeps its own ceiling (its airtime is shared); it is not lifted to WINDOW_MAX.
+        if state.fast_rate_rounds == FAST_RATE_THRESHOLD && !state.on_bluetooth {
             state.window_max = WINDOW_MAX;
         }
     }
@@ -559,7 +560,10 @@ fn note_fast_rate_round(state: &mut IncomingResourceState, rate: u64) {
 fn grow_window_after_full_round(state: &mut IncomingResourceState) {
     if state.window < state.window_max {
         state.window += 1;
-        if state.window - state.window_min > WINDOW_FLEXIBILITY - 1 {
+        // Cache: on a Bluetooth link the floor stops at WINDOW_MIN_BLUETOOTH, so a lossy link resends few parts per round trip.
+        if state.window - state.window_min > WINDOW_FLEXIBILITY - 1
+            && !(state.on_bluetooth && state.window_min >= crate::routing::links::resources::WINDOW_MIN_BLUETOOTH)
+        {
             state.window_min += 1;
         }
     }
@@ -2150,5 +2154,45 @@ mod dynamics_tests {
         );
         assert_eq!(state.window_max, WINDOW_MAX_SLOW);
         assert_eq!(state.status, IncomingResourceStatus::Transferring);
+    }
+}
+
+#[cfg(test)]
+mod bluetooth_window_tests {
+    use super::*;
+    use crate::routing::links::resources::{WINDOW_MAX_BLUETOOTH, WINDOW_MIN_BLUETOOTH};
+
+    #[test]
+    fn a_bluetooth_window_ceiling_is_16_and_its_floor_stops_at_8() {
+        assert_eq!(WINDOW_MAX_BLUETOOTH, 16);
+        assert_eq!(WINDOW_MIN_BLUETOOTH, 8);
+        let mut state = IncomingResourceState { on_bluetooth: true, window_max: WINDOW_MAX_BLUETOOTH, ..Default::default() };
+        for _ in 0..100 {
+            grow_window_after_full_round(&mut state);
+            assert!(state.window_min <= WINDOW_MIN_BLUETOOTH);
+        }
+        assert_eq!((state.window, state.window_min), (WINDOW_MAX_BLUETOOTH, WINDOW_MIN_BLUETOOTH));
+        // A silent round narrows the window one part, never below the floor.
+        for _ in 0..100 {
+            shrink_window_after_silent_round(&mut state);
+        }
+        assert!(state.window >= WINDOW_MIN_BLUETOOTH && state.window <= WINDOW_MIN_BLUETOOTH + 1, "window {}", state.window);
+    }
+
+    #[test]
+    fn a_bluetooth_link_is_never_lifted_to_the_fast_ceiling_and_other_links_still_are() {
+        let mut ble = IncomingResourceState { on_bluetooth: true, window_max: WINDOW_MAX_BLUETOOTH, ..Default::default() };
+        let mut other = IncomingResourceState::default();
+        for _ in 0..FAST_RATE_THRESHOLD * 2 {
+            note_fast_rate_round(&mut ble, RATE_FAST_BYTES_PER_SECOND + 1);
+            note_fast_rate_round(&mut other, RATE_FAST_BYTES_PER_SECOND + 1);
+        }
+        assert_eq!(ble.window_max, WINDOW_MAX_BLUETOOTH);
+        assert_eq!(other.window_max, WINDOW_MAX);
+        // The floor of a link that is not Bluetooth still follows the window up past 8.
+        for _ in 0..100 {
+            grow_window_after_full_round(&mut other);
+        }
+        assert!(other.window_min > WINDOW_MIN_BLUETOOTH);
     }
 }

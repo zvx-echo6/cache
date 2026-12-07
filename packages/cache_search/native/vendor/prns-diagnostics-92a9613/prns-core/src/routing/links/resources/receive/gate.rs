@@ -539,6 +539,7 @@ impl<S: StorageLayout> EngineState<S> {
             state.inherited_eifr = inherited.1;
             if on_bluetooth {
                 state.window_max = crate::routing::links::resources::WINDOW_MAX_BLUETOOTH;
+                state.on_bluetooth = true;
             }
         }
         if total_segment_count > 1 && segment_index == 1 {
