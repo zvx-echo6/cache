@@ -287,7 +287,7 @@ class _EntryPointPageState extends State<EntryPointPage> {
           return SettingsPage(
             title: kCacheRelayName,
             children: [
-              const NoteText('Comes with Cache, so your devices can find each other over the internet. You can turn it off. It cannot be removed.'),
+              const NoteText("Comes with Cache so your devices can find each other over the internet. It's run by Cache. It passes your devices' encrypted traffic along and can't read it, but it does see their internet addresses and when they connect. You can turn it off. It cannot be removed."),
               _onCard(k, e),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
