@@ -27,17 +27,18 @@ void main() {
     expect(r.sync.calls, contains('set_policy'), reason: 'the network policy is applied at start');
     expect(File('${r.dir.path}/sharing.json').existsSync(), isTrue, reason: 'set up is remembered');
 
-    // On mobile data sharing keeps its network whatever the setting for downloads says.
+    // On mobile data sharing keeps its network whatever the setting for downloads says; with the setting off it is metered (notes and
+    // files up to 10 MB only), with it on everything goes.
     r.probe.kind = ConnectionKind.mobile;
     r.settings.setMobileForDownloads(true);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     r.sync.calls.clear();
     r.settings.setMobileForDownloads(false);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-    expect(r.sync.policies.last, {'network': true});
+    expect(r.sync.policies.last, {'network': true, 'metered': true});
     r.settings.setMobileForDownloads(true);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-    expect(r.sync.policies.last, {'network': true});
+    expect(r.sync.policies.last, {'network': true, 'metered': false});
 
     await tester.runAsync(() => r.sharing.link('CACHE1-TESTCODE'));
     await tester.pump();

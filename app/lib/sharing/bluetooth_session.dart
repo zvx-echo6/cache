@@ -11,15 +11,19 @@ class BluetoothSession {
   Future<BluetoothStatus>? _tail;
   bool _closed = false;
   int? _owned;
-  (bool, bool)? _lastPolicy;
+  (bool, bool, bool?)? _lastPolicy;
+  bool? _metered;
 
   Future<void> _policy(BluetoothCoreCall core, bool network, bool ip) async {
-    if (_lastPolicy == (network, ip)) return;
-    await core('set_policy', {'network': network, 'ip_network': ip});
-    _lastPolicy = (network, ip);
+    final metered = _metered;
+    if (_lastPolicy == (network, ip, metered)) return;
+    await core('set_policy', {'network': network, 'ip_network': ip, 'metered': ?metered});
+    _lastPolicy = (network, ip, metered);
   }
 
-  Future<BluetoothStatus> reconcile({required bool wanted, required bool ipAllowed, required BluetoothCoreCall core}) {
+  /// [metered]: mobile data with downloads on it not allowed, sent with the policy (left out when null).
+  Future<BluetoothStatus> reconcile({required bool wanted, required bool ipAllowed, bool? metered, required BluetoothCoreCall core}) {
+    _metered = metered;
     final previous = _tail;
     late final Future<BluetoothStatus> next;
     next = (previous == null ? _run(wanted, ipAllowed, core)
