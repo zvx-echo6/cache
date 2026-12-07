@@ -266,8 +266,10 @@ impl<S: StorageLayout> EngineState<S> {
                 ..
             } = overdue
             {
-                self.routing_table
-                    .mark_unresponsive_if_not_active_since(&mut route_evidence, requested_at);
+                if let Some(route_evidence) = route_evidence.as_mut() {
+                    self.routing_table
+                        .mark_unresponsive_if_not_active_since(route_evidence, requested_at);
+                }
                 settle(
                     sink,
                     command_id,

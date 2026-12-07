@@ -155,6 +155,16 @@ impl<S: StorageLayout> EngineState<S> {
                     if !announce.signature_is_valid() {
                         return IngestPacketOutcome::Ignored(IgnoreReason::ProofInvalid);
                     }
+                    // Cache patch: a verified announce held for the ingress burst limit is still heard on this interface (it is
+                    // released later, and the supervisor chooses links by what was heard).
+                    #[cfg(feature = "std")]
+                    crate::routing::links::establish::via::record_heard(
+                        &announce.destination,
+                        source_interface,
+                        received_hops,
+                        next_hop,
+                        is_path_response,
+                    );
                     self.interface_announce_limits
                         .record(source_interface, arrived_at);
                     let held = match self.held_announces.hold_with_limit(

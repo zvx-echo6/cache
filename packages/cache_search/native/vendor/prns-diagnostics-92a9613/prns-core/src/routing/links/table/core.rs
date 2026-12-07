@@ -46,7 +46,9 @@ impl core::fmt::Debug for LinkRole {
 pub enum LinkPhase {
     Pending {
         destination: DestinationHash,
-        route_evidence: RouteEvidenceHandle,
+        /// The route the link request was sent by, when the link follows the route (None: a Cache-armed request on another
+        /// interface, which must neither mark the route unresponsive nor refresh it).
+        route_evidence: Option<RouteEvidenceHandle>,
         expected_hops: u8,
         mode: LinkMode,
         initiator_secret: X25519SecretKey,
@@ -87,7 +89,7 @@ impl LinkPhase {
     pub fn vacant() -> Self {
         Self::Pending {
             destination: DestinationHash::new([0u8; 16]),
-            route_evidence: RouteEvidenceHandle::new(RouteEvidenceId::FIRST, 0),
+            route_evidence: None,
             expected_hops: 0,
             mode: LinkMode::Aes256Cbc,
             initiator_secret: X25519SecretKey::new([0u8; 32]),
@@ -169,7 +171,7 @@ impl core::fmt::Debug for LinkPhase {
 pub struct InitiatedLink {
     pub link_id: LinkId,
     pub destination: DestinationHash,
-    pub route_evidence: RouteEvidenceHandle,
+    pub route_evidence: Option<RouteEvidenceHandle>,
     pub expected_hops: u8,
     pub mode: LinkMode,
     pub initiator_secret: X25519SecretKey,
@@ -245,7 +247,7 @@ pub enum OverdueLink {
         link_id: LinkId,
         command_id: CommandId,
         destination: DestinationHash,
-        route_evidence: RouteEvidenceHandle,
+        route_evidence: Option<RouteEvidenceHandle>,
         requested_at: InstantMillis,
     },
     Responding {
@@ -505,7 +507,7 @@ impl<C: LinkTable> Links<C> {
                     resource_strategy: ResourceStrategy::default(),
                     last_resource_window: None,
                     last_resource_eifr: None,
-                    route_evidence: Some(route_evidence),
+                    route_evidence,
                     route_evidence_pending: false,
                     key,
                     role,
@@ -675,7 +677,7 @@ impl<C: LinkTable> Links<C> {
 
     pub(crate) fn route_evidence_ids(&self) -> impl Iterator<Item = RouteEvidenceId> + '_ {
         self.table.phases().iter().filter_map(|phase| match phase {
-            LinkPhase::Pending { route_evidence, .. } => Some(route_evidence.id),
+            LinkPhase::Pending { route_evidence, .. } => route_evidence.map(|handle| handle.id),
             LinkPhase::Active { route_evidence, .. } => route_evidence.map(|handle| handle.id),
             LinkPhase::Handshake { .. } => None,
         })
@@ -937,7 +939,7 @@ mod tests {
         InitiatedLink {
             link_id: link_id(id),
             destination: dest(id),
-            route_evidence: RouteEvidenceHandle::new(RouteEvidenceId::FIRST, 0),
+            route_evidence: Some(RouteEvidenceHandle::new(RouteEvidenceId::FIRST, 0)),
             expected_hops: 1,
             mode: LinkMode::Aes256Cbc,
             initiator_secret: secret(id),
@@ -1442,7 +1444,7 @@ mod tests {
             link_id: link_id(1),
             command_id: CommandId(1),
             destination: dest(1),
-            route_evidence: RouteEvidenceHandle::new(RouteEvidenceId::FIRST, 0),
+            route_evidence: Some(RouteEvidenceHandle::new(RouteEvidenceId::FIRST, 0)),
             requested_at: InstantMillis(1_000),
         }));
         assert!(popped.contains(&OverdueLink::Responding {

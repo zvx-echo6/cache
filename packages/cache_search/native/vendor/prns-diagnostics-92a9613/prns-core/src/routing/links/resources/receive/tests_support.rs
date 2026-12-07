@@ -138,10 +138,10 @@ pub(crate) fn active_engine_on<S: StorageLayout>(attached_interface: InterfaceId
         .track_initiated(InitiatedLink {
             link_id: link_id(),
             destination: RESPONDER_DESTINATION,
-            route_evidence: crate::routing::routes::RouteEvidenceHandle::new(
+            route_evidence: Some(crate::routing::routes::RouteEvidenceHandle::new(
                 crate::routing::routes::RouteEvidenceId::FIRST,
                 0,
-            ),
+            )),
             expected_hops: 1,
             mode: crate::routing::links::LinkMode::Aes256Cbc,
             initiator_secret: X25519SecretKey::new([0x33; 32]),

@@ -273,12 +273,18 @@ impl<S: StorageLayout> EngineState<S> {
         };
         #[cfg_attr(not(feature = "std"), allow(unused_mut))]
         let (mut hops, mut fire_on, mut next_hop) = (stored.hops, stored.receiving_interface, stored.next_hop);
-        // Cache patch: a link request armed for an interface goes out on it (see `via`).
+        // Cache patch: a link request armed for an interface goes out on it (see `via`). Not when the interface is not a direct
+        // peer's and nothing was heard on it (`path_on` has no answer): the route is used as it is.
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
+        let mut armed_override = false;
         #[cfg(feature = "std")]
         if let Some(interface) = via::take_via(&establish.destination) {
             if interface != fire_on {
-                (hops, next_hop) = via::path_on(&establish.destination, interface);
-                fire_on = interface;
+                if let Some((armed_hops, armed_next_hop)) = via::path_on(&establish.destination, interface) {
+                    (hops, next_hop) = (armed_hops, armed_next_hop);
+                    fire_on = interface;
+                    armed_override = true;
+                }
             }
         }
         let Some(route_evidence) = self
@@ -289,6 +295,9 @@ impl<S: StorageLayout> EngineState<S> {
                 rejection: WriteEstablishLinkRejection::RouteVanished,
             };
         };
+        // An armed request that overrides the route does not carry the route's evidence: if it fails, the working route is not
+        // marked unresponsive, and if it succeeds, another route is not refreshed by it.
+        let route_evidence = (!armed_override).then_some(route_evidence);
 
         let link_id = LinkId::derive(&establish.destination, &encryption_public, &signing_public);
 
@@ -500,18 +509,22 @@ impl<S: StorageLayout> EngineState<S> {
         self.links
             .activate_initiated(link_id, key, activation, times.activated_at)
             .map_err(|_| WriteLinkRttError::NotPending)?;
-        if activation.received_hops != expected_hops
-            && self
-                .routing_table
-                .resolve_route_evidence(&mut route_evidence)
-                .is_some()
-        {
-            self.routing_table
-                .rebalance_hops(&destination, activation.received_hops);
+        if let Some(route_evidence) = route_evidence.as_mut() {
+            if activation.received_hops != expected_hops
+                && self
+                    .routing_table
+                    .resolve_route_evidence(route_evidence)
+                    .is_some()
+            {
+                self.routing_table
+                    .rebalance_hops(&destination, activation.received_hops);
+            }
         }
         self.mark_interface_dirty(activation.attached_interface);
-        self.routing_table
-            .apply_route_evidence(&mut route_evidence, times.evidence_observed_at);
+        if let Some(route_evidence) = route_evidence.as_mut() {
+            self.routing_table
+                .apply_route_evidence(route_evidence, times.evidence_observed_at);
+        }
         Ok(written)
     }
 
