@@ -567,7 +567,7 @@ class BleLink(
 
     /**
      * Data is moving on [link]: a burst of [PRIORITY_HIGH_BYTES] or more (a file window, not a request or an announce) asks the
-     * link's central for a short connection interval. Only the central role can ask; a peripheral keeps what its central chose.
+     * link's central for a short connection interval, unless a Bluetooth audio device is connected ([bluetoothAudioConnected]). Only the central role can ask; a peripheral keeps what its central chose.
      * [startPriorityWatch] hands it back to BALANCED once the link has been quiet for [PRIORITY_IDLE_MS].
      */
     private fun noteDataTraffic(link: LinkState, bytes: Int) {
@@ -577,8 +577,29 @@ class BleLink(
         link.burstBytes += bytes
         if (!link.dialed || link.priorityHigh || link.burstBytes < PRIORITY_HIGH_BYTES) return
         val gatt = link.clientGatt ?: return
+        // A short connection interval takes airtime from headphones and other Bluetooth audio: stay on BALANCED while one is connected.
+        if (bluetoothAudioConnected()) return
         link.priorityHigh = true
         runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+    }
+
+    /**
+     * Whether a Bluetooth audio device (A2DP or headset profile, and LE Audio on Android 13+) is connected. Needs
+     * BLUETOOTH_CONNECT on Android 12+, which the app holds (it is declared and needed for GATT); if the check cannot be made
+     * (no permission, no adapter) it answers true, so the priority stays BALANCED.
+     */
+    @SuppressLint("MissingPermission")
+    private fun bluetoothAudioConnected(): Boolean {
+        val adapter = adapter ?: return true
+        val profiles = ArrayList<Int>()
+        profiles.add(BluetoothProfile.A2DP)
+        profiles.add(BluetoothProfile.HEADSET)
+        if (Build.VERSION.SDK_INT >= 33) profiles.add(BluetoothProfile.LE_AUDIO)
+        return try {
+            profiles.any { adapter.getProfileConnectionState(it) == BluetoothProfile.STATE_CONNECTED }
+        } catch (_: SecurityException) {
+            true
+        }
     }
 
     private fun startPriorityWatch() {
