@@ -5,7 +5,7 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use cache_sync::identity::{load_or_create, KEY_FILE};
-use iroh::{PublicKey, SecretKey, Signature};
+use cache_store::keys::{PublicKey, SecretKey, Signature};
 
 const MESSAGE: &[u8] = b"cache golden identity v1";
 

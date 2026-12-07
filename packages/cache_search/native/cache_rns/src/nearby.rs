@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use personal_rns::interfaces::InterfaceStatus;
 use personal_rns::prelude::*;
 use personal_rns::routing::links::channel::MessageType;

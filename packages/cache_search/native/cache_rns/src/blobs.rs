@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use cache_store::{ChunkNum, ChunkRanges, Hash, Status, Store};
-use iroh::PublicKey;
+use cache_store::keys::PublicKey;
 
 use crate::speed::{ble_gap, ramp_chunks, takes_too_long, Speed, WindowWatch, BLE_WINDOW_CHUNKS};
 use crate::RnsNode;

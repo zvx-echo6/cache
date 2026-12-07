@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use iroh::{PublicKey, SecretKey, Signature};
+use cache_store::keys::{PublicKey, SecretKey, Signature};
 use personal_rns::engine::LinkClosedReason;
 use personal_rns::interfaces::{ConnectionState, IfacContext, IfacSize, InterfaceId};
 use announce_policy::{Carrier, ReadyInterface, Schedule};

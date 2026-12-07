@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cache_rns::{destination_for, Asker, BoxFut, Config, Handler, Iface, RnsNode};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

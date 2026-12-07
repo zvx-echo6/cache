@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use cache_rns::speed::{classify, Speed, Speeds};
-use iroh::SecretKey;
+use cache_store::keys::SecretKey;
 
 #[test]
 fn the_thresholds_are_the_designs() {

@@ -10,7 +10,7 @@ use anyhow::Result;
 use cache_rns::blobs::{self, encode_want, fetch, is_too_slow, TOO_SLOW, WINDOW_CHUNKS};
 use cache_rns::{destination_for, Asker, BoxFut, Config, Handler, Iface, RnsNode, Speed};
 use cache_store::{Hash, Options, Store};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

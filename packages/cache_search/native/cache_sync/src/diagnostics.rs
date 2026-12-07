@@ -1725,7 +1725,7 @@ mod enabled {
                 android_bridge, AndroidBleIngressAdmission, AndroidSession,
             };
             use cache_rns::{Asker, Config, Handler, RnsNode};
-            use iroh::SecretKey;
+            use cache_store::keys::SecretKey;
             use std::time::Duration;
             struct Echo;
             impl Handler for Echo {
@@ -1738,7 +1738,7 @@ mod enabled {
                     assert!(matches!(who, Asker::Linked(_)));
                     Box::pin(async move { Ok(bytes) })
                 }
-                fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {}
+                fn notify(&self, _: cache_store::keys::PublicKey, _: Vec<u8>) {}
             }
             let _engine = EngineGuard::new();
             let begin = |id, generation| json!({"schemaVersion":1,"action":"start","streamId":id,"generation":generation,"maxRecords":4096,"maxBytes":4*1024*1024,"maxBatchBytes":131072,"maxMappings":512});

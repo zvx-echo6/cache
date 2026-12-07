@@ -8,7 +8,7 @@ use cache_rns::{
     check_vouch, destination_for, identity_hash_for, identity_secret_for, vouch, Asker, BoxFut,
     Config, Handler, Iface, RnsNode, Via,
 };
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 
 const BIG: usize = 8 * 1024 * 1024;
 

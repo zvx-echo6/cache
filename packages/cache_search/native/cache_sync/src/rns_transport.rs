@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use cache_rns::{blobs, Asker, BoxFut as RnsFut, Config as RnsConfig, Handler, Iface, RnsNode, Via};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use cache_store::{Hash, Store};
 use n0_future::Stream;
 use serde_json::{json, Value};
@@ -362,7 +362,7 @@ impl MultiTransport {
 
     async fn pair_rns(&self, node: &Arc<RnsNode>, to: &PairTarget, dest_hex: &str, hello: &[u8]) -> Result<Vec<u8>> {
         let dest = cache_rns::dest_from_hex(dest_hex).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
-        let key = to.iroh.id;
+        let key = PublicKey::from_bytes(to.iroh.id.as_bytes()).map_err(|e| anyhow!("bad device key: {e}"))?;
         // The destination is stored for the device (so the node asks for a path to it) before the request.
         self.peers.lock().unwrap().insert(key.to_string(), Some(dest_hex.to_string()));
         self.push_peers();
@@ -1323,7 +1323,7 @@ mod tests {
         let key = SecretKey::generate();
         let bridge = crate::bridge::Bridge::new(dir.path().join("iroh-view"), Arc::default(), Arc::default());
         let iroh = IrohTransport::bind(
-            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&key.to_bytes())),
             [], Arc::new(crate::GateState::default()), bridge,
         ).await.unwrap();
         let client = MultiTransport::new(iroh, []);
@@ -1471,7 +1471,7 @@ mod tests {
         }, Arc::new(Serving { serve: Arc::new(Lists) })).await.unwrap();
         let bridge = crate::bridge::Bridge::new(dir.path().join("iroh-view"), Arc::default(), Arc::default());
         let iroh = IrohTransport::bind(
-            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(ka.clone()),
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&ka.to_bytes())),
             [], Arc::new(crate::GateState::default()), bridge,
         ).await.unwrap();
         let client = MultiTransport::new(iroh, []);
@@ -1593,7 +1593,7 @@ mod measurement_owner_tests {
     async fn a_completed_refused_file_cannot_promote_a_historical_attachment() {
         async fn transport(dir:&std::path::Path,key:&SecretKey)->Arc<MultiTransport> {
             let bridge=crate::bridge::Bridge::new(dir.join("iroh-view"),Arc::default(),Arc::default());
-            let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
+            let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&key.to_bytes())),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
             MultiTransport::new(ip,[])
         }
         let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();let ka=SecretKey::generate();let kb=SecretKey::generate();
@@ -1632,7 +1632,7 @@ mod measurement_owner_tests {
     async fn a_completed_retired_node_measurement_cannot_reset_the_replacement() {
         let dir=tempfile::tempdir().unwrap();let key=SecretKey::generate();
         let bridge=crate::bridge::Bridge::new(dir.path().join("iroh-view"),Arc::default(),Arc::default());
-        let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
+        let ip=IrohTransport::bind(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&key.to_bytes())),[],Arc::new(crate::GateState::default()),bridge).await.unwrap();
         let client=MultiTransport::new(ip,[]);let store=Store::open(&dir.path().join("store"),Default::default()).unwrap();
         client.start_rns(key,&store,Arc::new(MeasurementAnswer{refuse:false}),vec![],false).await.unwrap();
         let old=client.node().unwrap();

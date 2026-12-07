@@ -17,7 +17,7 @@ use anyhow::Result;
 use cache_rns::{
     dest_hex, Asker, BoxFut, Config, EntryPoint, Handler, Iface, RnsNode, Via,
 };
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use personal_rns::prelude::*;
 
 /// A handler that counts what reaches the app: a request from a device that is not linked must never get here.

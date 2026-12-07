@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iroh::PublicKey;
+use cache_store::keys::PublicKey;
 
 /// Fast: a round trip time under this (and a measured rate over [`FAST_RATE`]).
 pub const FAST_RTT_MS: u64 = 300;
@@ -432,7 +432,7 @@ mod ble_tests {
     #[test]
     fn speeds_cap_both_ends_for_a_bluetooth_first_hop() {
         let speeds = Speeds::new();
-        let peer = iroh::SecretKey::generate().public();
+        let peer = cache_store::keys::SecretKey::generate().public();
         assert_eq!(speeds.ask_speed(&peer), Speed::Fast);
         speeds.set_opened_rtt(&peer, 20);
         speeds.set_accepted_rtt(&peer, 20);

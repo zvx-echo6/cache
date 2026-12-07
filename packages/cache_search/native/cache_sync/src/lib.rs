@@ -38,10 +38,11 @@ mod rns_transport;
 pub use cache_rns::bluetooth::{android_bridge, AndroidBleBridge, AndroidBleIngressAdmission, ANDROID_BLE_PEER_CAPACITY};
 
 use anyhow::{anyhow, bail, Context, Result};
+use cache_store::keys::{PublicKey, SecretKey, Signature};
 use index::{Action, Entry, Index, Ver};
 use iroh::{
     endpoint::{presets, VarInt},
-    Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, Signature,
+    Endpoint, EndpointAddr, RelayMode, RelayUrl,
 };
 use blobs::Blobs;
 use cache_store::{Hash, Options as StoreOptions, Store};
@@ -4614,7 +4615,7 @@ impl SyncEngine {
             write_saved(&cfg.dir.join("sync.json"), &saved)?;
         }
 
-        let mut b = Endpoint::builder(presets::Minimal).secret_key(secret.clone());
+        let mut b = Endpoint::builder(presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&secret.to_bytes()));
         b = if !cfg.relay {
             b.relay_mode(RelayMode::Disabled)
         } else if !cfg.relay_urls.is_empty() {

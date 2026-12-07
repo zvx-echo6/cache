@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use iroh::SecretKey;
+use cache_store::keys::SecretKey;
 use personal_rns::interfaces::bluetooth_auto::{BleIdentity, BlueZHost, Endpoint, LinkCapabilities, Psm, BLE_HW_MTU};
 use personal_rns::interfaces::{ConnectionState, InterfaceId, InterfaceKind, InterfaceStatus};
 use personal_rns::prelude::PrnsNodeHandle;
@@ -165,7 +165,7 @@ mod tests {
         fn request(&self, _: Asker, _: &str, _: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
             Box::pin(async { Err(anyhow!("no peer in this test")) })
         }
-        fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {}
+        fn notify(&self, _: cache_store::keys::PublicKey, _: Vec<u8>) {}
     }
 
     async fn node(key: &SecretKey) -> RnsNode {

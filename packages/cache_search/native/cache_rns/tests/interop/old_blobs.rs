@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use bao_tree::ChunkNum;
-use iroh::PublicKey;
+use cache_store::keys::PublicKey;
 use iroh_blobs::api::Store;
 use iroh_blobs::protocol::ChunkRanges;
 use iroh_blobs::Hash;

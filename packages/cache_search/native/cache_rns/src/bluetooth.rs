@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{anyhow, Result};
 #[cfg(all(feature="diagnostics",target_os="ios"))]
 use tracing::Instrument;
-use iroh::SecretKey;
+use cache_store::keys::SecretKey;
 use personal_rns::interfaces::bluetooth_auto::{AndroidHost, BleIdentity, Endpoint, LinkCapabilities, BLE_HW_MTU};
 use personal_rns::interfaces::InterfaceId;
 use personal_rns::prelude::PrnsNodeHandle;
@@ -250,7 +250,7 @@ mod tests {
         fn request(&self, _: Asker, _: &str, _: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
             Box::pin(async { panic!("no physical adapter is present") })
         }
-        fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {
+        fn notify(&self, _: cache_store::keys::PublicKey, _: Vec<u8>) {
             panic!("no physical adapter is present")
         }
     }
@@ -324,7 +324,7 @@ mod tests {
             assert!(matches!(who, Asker::Linked(_)));
             Box::pin(async move { Ok(bytes) })
         }
-        fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {}
+        fn notify(&self, _: cache_store::keys::PublicKey, _: Vec<u8>) {}
     }
 
     /// Exercises the pinned native bridge, not a mock policy or a physical Apple adapter.
@@ -539,7 +539,7 @@ mod tests {
         struct Server {
             store: Store,
             ask_speeds: Mutex<Option<Arc<Speeds>>>,
-            provider: iroh::PublicKey,
+            provider: cache_store::keys::PublicKey,
             mode: AtomicU8, // 0 normal, 1 provider refusal, 2 withhold, 3 corrupt proof
             windows: Mutex<Vec<Window>>,
             release: Arc<tokio::sync::Notify>,
@@ -574,7 +574,7 @@ mod tests {
                     Ok(reply)
                 })
             }
-            fn notify(&self, _: iroh::PublicKey, _: Vec<u8>) {}
+            fn notify(&self, _: cache_store::keys::PublicKey, _: Vec<u8>) {}
         }
 
         let (ka, kb) = (SecretKey::generate(), SecretKey::generate());

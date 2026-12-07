@@ -8,7 +8,7 @@ use anyhow::Result;
 use cache_rns::rnode::{RNodePort, Radio};
 use cache_rns::standin::Air;
 use cache_rns::{Asker, BoxFut, Config, Handler, Iface, RnsNode};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 
 #[derive(Default)]
 struct Echo {

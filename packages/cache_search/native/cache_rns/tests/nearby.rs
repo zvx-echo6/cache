@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use cache_rns::nearby::NAME_PATH;
 use cache_rns::{Asker, BoxFut, Config, Handler, Iface, PairSelf, RnsNode};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 
 struct Quiet;
 

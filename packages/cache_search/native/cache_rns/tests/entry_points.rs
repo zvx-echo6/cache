@@ -9,7 +9,7 @@ use anyhow::Result;
 use cache_rns::{
     destination_for, Asker, BoxFut, Config, EntryPoint, EntryState, Handler, Iface, RnsNode, RouteFrom, Via, DROP_REANNOUNCE_GAP,
 };
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use personal_rns::interfaces::{IfacContext, IfacSize};
 use personal_rns::prelude::*;
 

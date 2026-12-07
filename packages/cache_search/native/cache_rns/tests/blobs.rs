@@ -7,7 +7,7 @@ use anyhow::Result;
 use cache_rns::blobs::{fetch, WINDOW_CHUNKS};
 use cache_rns::{destination_for, Asker, BoxFut, Config, Handler, Iface, RnsNode};
 use cache_store::{ChunkNum, ChunkRanges, Hash, Options, Store};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 
 #[derive(Default)]
 struct Nothing { served_ends: Mutex<Vec<u64>> }

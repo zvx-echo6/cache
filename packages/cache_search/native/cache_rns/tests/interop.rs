@@ -16,7 +16,7 @@ use bao_tree::ChunkNum;
 use cache_rns::blobs as new_blobs;
 use cache_rns::{destination_for, Asker, BoxFut, Config, Handler, Iface, RnsNode};
 use cache_store::{ChunkRanges, Hash, Options, Store};
-use iroh::{PublicKey, SecretKey};
+use cache_store::keys::{PublicKey, SecretKey};
 use iroh_blobs::store::fs::FsStore;
 
 const W: u64 = new_blobs::WINDOW_CHUNKS;

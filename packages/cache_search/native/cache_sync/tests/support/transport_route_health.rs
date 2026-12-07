@@ -19,7 +19,7 @@ impl Serve for Answer {
 async fn transport(dir: &std::path::Path, key: &SecretKey) -> Arc<MultiTransport> {
     let bridge = crate::bridge::Bridge::new(dir.join("iroh-view"), Arc::default(), Arc::default());
     let iroh = IrohTransport::bind(
-        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(key.clone()),
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&key.to_bytes())),
         [], Arc::new(crate::GateState::default()), bridge,
     ).await.unwrap();
     MultiTransport::new(iroh, [])

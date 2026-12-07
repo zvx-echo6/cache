@@ -9,7 +9,7 @@
 //! (app/lib/sharing/identity_keep.dart), which restores the key before the engine opens.
 
 use anyhow::{anyhow, Context, Result};
-use iroh::SecretKey;
+use cache_store::keys::SecretKey;
 use std::io::ErrorKind;
 use std::path::Path;
 
