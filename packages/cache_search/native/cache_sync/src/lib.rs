@@ -56,6 +56,18 @@ use tokio::sync::Notify;
 use tracing::Instrument as _;
 use transport::{Ask, Delta, FetchEvent, Serve, Speed, Transport};
 
+/// The class a link counts as for what this device asks of it: on a metered connection (mobile data not allowed for downloads) no
+/// better than Medium, whatever its speed (Slow stays Slow).
+fn capped_class(class: Speed, metered: bool) -> Speed {
+    if metered && class == Speed::Fast { Speed::Medium } else { class }
+}
+
+/// A file of `size` in folder `share` goes over a link of `class`: a Medium link carries files up to 10 MiB and not the big kinds
+/// (`bulk`), a Slow link none as a window, a Fast link any.
+fn class_carries(class: Speed, bulk: &HashSet<String>, share: &str, size: u64) -> bool {
+    class.carries_file(size) && !(class == Speed::Medium && bulk.contains(share))
+}
+
 /// What a person is told where no network runs under the engine: Reticulum is off, or the platform has none yet.
 pub const NO_RETICULUM: &str = "Sync needs Reticulum, which is not running on this device";
 
@@ -327,6 +339,11 @@ pub struct Config {
     /// the open then fails, and the app's own start restores the key or makes the new one.
     #[serde(default = "t")]
     pub make_identity: bool,
+    /// Offer the entry point Cache ships with (`prns.cached.info` port 4242, open, on) once on this device: added to the list at the
+    /// first open that asks, then never again, whatever the person does with it ([`entries::offer_default`]). The app asks at every
+    /// open; tests leave it off.
+    #[serde(default)]
+    pub default_entry: bool,
 }
 
 fn default_bulk() -> Vec<String> {
@@ -912,6 +929,9 @@ struct Inner {
     /// quiet ([`Inner::quiet_peer`]): the timer round retries them.
     held_from: Mutex<HashMap<String, HashSet<(String, String)>>>,
     network: AtomicBool,
+    /// The phone is on mobile data and the person has not allowed it for downloads (`set_policy` `metered`): every link counts as
+    /// no faster than Medium, so only notes and files up to 10 MiB go and the big kinds wait for Wi-Fi ([`Inner::class_of`]).
+    metered: AtomicBool,
     reserve: AtomicU64,
     round: tokio::sync::Mutex<()>,
     stop: AtomicBool,
@@ -2592,14 +2612,14 @@ impl Inner {
         if self.dir.join("ignore-class").exists() {
             return Speed::Fast;
         }
-        self.net.speed(peer)
+        capped_class(self.net.speed(peer), self.metered.load(Ordering::Relaxed))
     }
 
     /// A file of `size` in folder `share` may be asked for over a link of class `class`: a Medium link carries files up to 10 MiB
     /// and not the big kinds ([`Config::bulk`]); a Slow link carries none as a window (a file of 8 KB or less
     /// comes inline with its entry and is then in the store already).
     fn class_allows(&self, class: Speed, share: &str, size: u64) -> bool {
-        class.carries_file(size) && !(class == Speed::Medium && self.bulk.contains(share))
+        class_carries(class, &self.bulk, share, size)
     }
 
     /// A file of `size` is more than the entry point `peer` is reached through takes (its cap). Tests only: a device with
@@ -4338,7 +4358,15 @@ impl SyncEngine {
         }
 
         // This device's entry points, from their file (the network is told after it starts).
-        let entry_list = entries::tidied(entries::load(&cfg.dir), now_ms());
+        let mut entry_list = entries::tidied(entries::load(&cfg.dir), now_ms());
+        if cfg.default_entry && entries::offer_default(&cfg.dir, &mut entry_list) {
+            entry_list = entries::tidied(entry_list, now_ms());
+            if let Err(e) = entries::save(&cfg.dir, &entry_list) {
+                // Not kept: offer it again at the next open.
+                let _ = std::fs::remove_file(cfg.dir.join(entries::DEFAULT_SEEDED_FILE));
+                say(&format!("The default entry point could not be saved: {e:#}"));
+            }
+        }
         let wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
         // Reticulum (Android, Linux and iOS), when asked: the saved links with the destination saved for each. Where it is off, or
         // the platform has none, the engine runs with a network that carries nothing and says why.
@@ -4396,6 +4424,7 @@ impl SyncEngine {
             asked_at: Mutex::new(HashMap::new()),
             held_from: Mutex::new(HashMap::new()),
             network: AtomicBool::new(true),
+            metered: AtomicBool::new(false),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -5101,7 +5130,7 @@ impl SyncEngine {
                         };
                         json!({
                             "id": r.id, "host": r.host, "port": r.port, "private": r.private, "network_name": r.network_name,
-                            "has_passphrase": r.passphrase.is_some(), "on": r.on, "cap_bytes": r.cap_bytes, "t": r.t, "dev": r.dev,
+                            "has_passphrase": r.passphrase.is_some(), "builtin": r.id == entries::DEFAULT_ID, "on": r.on, "cap_bytes": r.cap_bytes, "t": r.t, "dev": r.dev,
                             "status": state, "checked": checked,
                         })
                     })
@@ -5112,6 +5141,9 @@ impl SyncEngine {
                 // Adds an entry point (no `id`), or edits one (its `id`). Every field may be given; one left out stays as it was (a new
                 // entry: on, no name, no passphrase, the default cap). A passphrase left out keeps the one saved.
                 let id = s("id");
+                if id.as_deref() == Some(entries::DEFAULT_ID) && ["host", "port", "private", "network_name", "passphrase"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null())) {
+                    bail!("The Cache relay can be turned off, but its address cannot be changed.");
+                }
                 let me = inner.me.clone();
                 let id = inner.change_entries(|list| {
                     let have = match &id {
@@ -5184,6 +5216,11 @@ impl SyncEngine {
             "entry_point_remove" => {
                 // A removal is kept (60 days) so the devices that were away learn of it.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                // The one Cache ships with is turned off, not removed: a removal would be forgotten after 60 days and a device
+                // that still held it would bring it back.
+                if id == entries::DEFAULT_ID {
+                    bail!("The Cache relay can be turned off, but not removed.");
+                }
                 let me = inner.me.clone();
                 inner.change_entries(|list| {
                     let r = list.iter_mut().find(|r| r.id == id && !r.removed).ok_or_else(|| anyhow!("There is no such entry point."))?;
@@ -5225,6 +5262,12 @@ impl SyncEngine {
             "set_policy" => {
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
                     if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
+                }
+                if let Some(m) = args.get("metered").and_then(|v| v.as_bool()) {
+                    if inner.metered.swap(m, Ordering::Relaxed) != m {
+                        // What was held (or let through) for the old class is looked at again now.
+                        inner.note_network_change();
+                    }
                 }
                 if let Some(ip) = args.get("ip_network").and_then(|v| v.as_bool()) {
                     if inner.net.ip_allowed()!=ip {
@@ -5348,6 +5391,7 @@ impl SyncEngine {
             "name": saved.name,
             "network": inner.network.load(Ordering::Relaxed),
             "ip_network": inner.net.ip_allowed(),
+            "metered": inner.metered.load(Ordering::Relaxed),
             "reserve_bytes": inner.reserve.load(Ordering::Relaxed),
             "free_bytes": Inner::free_bytes(&inner.dir),
             "showing_code": showing_code,
@@ -5697,5 +5741,35 @@ mod former_tests {
         e.passphrase = Some("sekret-in-debug".into());
         assert!(!format!("{e:?}").contains("sekret-in-debug"));
         assert!(format!("{e:?}").contains("has_passphrase: true"));
+    }
+}
+
+#[cfg(test)]
+mod metered_tests {
+    use super::*;
+
+    const MB: u64 = 1_000_000;
+
+    fn bulk() -> HashSet<String> {
+        default_bulk().into_iter().collect()
+    }
+
+    /// Metered holds a 12 MB file and a maps-kind file (whatever the link), passes a 1 MB file and notes; unmetered passes all.
+    #[test]
+    fn metered_holds_big_files_and_big_kinds_and_passes_small_ones_and_notes() {
+        let b = bulk();
+        for link in [Speed::Fast, Speed::Medium] {
+            let c = capped_class(link, true);
+            assert_eq!(c, Speed::Medium, "a metered link counts as Medium");
+            assert!(!class_carries(c, &b, "notes", 12 * MB), "12 MB waits");
+            assert!(!class_carries(c, &b, "maps", MB), "a maps-kind file waits");
+            assert!(class_carries(c, &b, "notes", MB), "1 MB goes");
+            assert!(class_carries(c, &b, "notes", 0), "a note goes");
+        }
+        let c = capped_class(Speed::Fast, false);
+        assert_eq!(c, Speed::Fast);
+        assert!(class_carries(c, &b, "notes", 12 * MB) && class_carries(c, &b, "maps", 12 * MB) && class_carries(c, &b, "notes", MB));
+        // A slow link stays slow when metered.
+        assert_eq!(capped_class(Speed::Slow, true), Speed::Slow);
     }
 }

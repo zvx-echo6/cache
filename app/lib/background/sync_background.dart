@@ -11,7 +11,7 @@ import '../platform/battery.dart';
 import '../search/index_throttle.dart' show kHeatPause;
 import '../settings/app_settings.dart';
 import '../settings/data_policy.dart';
-import '../sharing/sharing_state.dart' show SyncCoreLike, SyncOpener, drainSyncLogToLog, openSyncCore;
+import '../sharing/sharing_state.dart' show SyncCoreLike, SyncOpener, drainSyncLogToLog, openSyncCore, reticulumMetered;
 import '../platform.dart' as plat;
 import '../weather/background.dart' show backgroundReady, runBackgroundUpdate;
 import 'background_lock.dart';
@@ -388,6 +388,8 @@ Future<String> syncBackgroundJob({
         // The stored entry points only: no Wi-Fi discovery, as the Wi-Fi multicast lock is held by the app and a round has none, so no
         // multicast runs without it. Bluetooth is not started here either.
         'reticulum': 'entries',
+        // The default entry point is offered here too (once, as in the app).
+        'default_entry': true,
         'dir': '$support${Platform.pathSeparator}sync',
         // one automatic round (the engine's first); the engine stops itself shortly after the budget if this run is cut off
         'interval_secs': 3600,
@@ -411,7 +413,7 @@ Future<String> syncBackgroundJob({
         return 'skipped: the engine did not open in time';
       }
       policySpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
-      await core.call('set_policy', {'network': true});
+      await core.call('set_policy', {'network': true, 'metered': reticulumMetered(facts.connection, facts.mobileData)});
       _syncEnd(policySpan, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
       _syncFailure(openingSpan, e);

@@ -19,6 +19,15 @@ pub const MAX_TOMBSTONES: usize = 500;
 /// The file cap an entry starts with: 50 MB.
 pub const DEFAULT_CAP_BYTES: u64 = 50 * 1024 * 1024;
 
+/// The entry point Cache ships with (owner decision, 2026-12-07): one fixed id on every device, so lists that merge never hold it twice.
+pub const DEFAULT_ID: &str = "0cac4e00000000000000000000000001";
+/// Its host, port and what the app calls it.
+pub const DEFAULT_HOST: &str = "prns.cached.info";
+pub const DEFAULT_PORT: u16 = 4242;
+/// Left in the sync folder once the default entry point was offered, so it is offered once: never added again, however the list
+/// changes after (a removal is forgotten after [`TOMBSTONE_MS`]).
+pub const DEFAULT_SEEDED_FILE: &str = "entry_points_default_seeded";
+
 fn yes() -> bool {
     true
 }
@@ -97,6 +106,12 @@ impl Record {
             t,
             dev: dev.into(),
         }
+    }
+
+    /// The entry point Cache ships with: on, open (no network name or passphrase), `t` 0 and no device, so it is the same record on
+    /// every device and any change a person makes to it (later) wins over it.
+    pub fn default_entry() -> Record {
+        Record::entry(DEFAULT_ID, DEFAULT_HOST, DEFAULT_PORT, 0, "")
     }
 
     /// The removal of the entry `id`.
@@ -261,6 +276,23 @@ pub fn version(list: &[Record]) -> String {
         h.update(&encode(r));
     }
     h.finalize().to_hex().to_string()
+}
+
+/// Offers the default entry point once: adds it to `list` unless this device was offered it before (the marker file in `dir`), the
+/// list already has a record with its id (live, off or removed), or has a live entry for the same host and port. The marker is
+/// written either way. True when `list` changed.
+pub fn offer_default(dir: &Path, list: &mut Vec<Record>) -> bool {
+    let marker = dir.join(DEFAULT_SEEDED_FILE);
+    if marker.exists() {
+        return false;
+    }
+    let have = list.iter().any(|r| r.id == DEFAULT_ID || (!r.removed && r.port == DEFAULT_PORT && r.host.eq_ignore_ascii_case(DEFAULT_HOST)));
+    if !have {
+        list.push(Record::default_entry());
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&marker, b"1");
+    !have
 }
 
 /// A fresh id: 16 random bytes in hex.

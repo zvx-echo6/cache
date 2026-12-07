@@ -442,8 +442,8 @@ A setting changes on the other device at once. Nothing restarts.
 Cache uses every way that's on to reach your other devices. On the same Wi-Fi or phone hotspot, your devices find each other with no
 internet needed. To reach them from anywhere, add an entry point.
 
-An entry point is a Reticulum server that someone runs, at an address and port. Cache comes with none and only uses ones you add. Every
-one that's on is used at the same time. Cache has no servers of its own; nothing goes through one.
+An entry point is a Reticulum server that someone runs, at an address and port. Cache comes with one, the Cache relay (prns.cached.info), and
+also uses ones you add. You can turn any of them off. Every one that's on is used at the same time.
 
 ![Ways to connect](shot:settings-ways-to-connect)
 

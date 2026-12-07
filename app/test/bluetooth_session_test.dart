@@ -254,7 +254,7 @@ void main() {
     expect(opening!['network'], false);
     await sharing.setBluetooth(true);
     expect(sharing.bluetoothStatus.active, true);
-    expect(sync.policies.last, {'network': true, 'ip_network': false});
+    expect(sync.policies.last, {'network': true, 'ip_network': true, 'metered': true}, reason: 'mobile data, downloads on it off');
     sharing.dispose();
     final flag = File('${dir.path}/sharing.json');
     final saved = jsonDecode(await flag.readAsString()) as Map<String, dynamic>;

@@ -26,6 +26,11 @@ import 'share_rules.dart' show kSettingsShareId;
 /// ([AppSettings.mobileForDownloads]) gates the large downloads only.
 bool reticulumNetworkAllowed(ConnectionKind kind) => kind != ConnectionKind.none;
 
+/// Sync over mobile data runs, but only notes and files up to 10 MB go (what Bluetooth carries); the big kinds (libraries, maps,
+/// models, videos) wait for Wi-Fi unless "Mobile data downloads" is on. True on mobile data with that setting off: the engine's
+/// `metered` policy.
+bool reticulumMetered(ConnectionKind kind, bool mobileForDownloads) => kind == ConnectionKind.mobile && !mobileForDownloads;
+
 /// The sync engine as the Sharing screen sees it: set up or not, its status (polled while anything watches), and the actions.
 /// Sharing starts only once the person sets it up; until then nothing is published or listened for.
 ///
@@ -789,6 +794,8 @@ class _PhoneDriver implements SharingDriver {
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),
+        // Cache comes with one entry point (prns.cached.info), offered once to a device that has not had it (the engine's `default_entry`).
+        'default_entry': true,
         // The engine keeps the same space free as Storage shows, so This device and Storage agree.
         'reserve_bytes': s._reserveBytes((await s.supportDir()).path),
         'exclude': {for (final k in kinds) ...k.notShared, for (final a in always) a.id: a.exclude},
@@ -1002,13 +1009,14 @@ class _PhoneDriver implements SharingDriver {
     if (_disposed) return;
     final kind = await policy.probe.current();
     final ok = reticulumNetworkAllowed(kind);
+    final metered = reticulumMetered(kind, policy.settings.mobileForDownloads);
     final core = _core;
     if (_disposed || core == null) return;
     final bluetooth = _bluetooth;
     if (bluetooth == null) {
-      await core.call('set_policy', {'network': ok});
+      await core.call('set_policy', {'network': ok, 'metered': metered});
     } else {
-      final state = await bluetooth.reconcile(wanted: s.bluetoothWanted, ipAllowed: ok, core: (m, a) => core.call(m, a));
+      final state = await bluetooth.reconcile(wanted: s.bluetoothWanted, ipAllowed: ok, metered: metered, core: (m, a) => core.call(m, a));
       if (_disposed) return;
       s.bluetoothStatus = state;
       s._changed();
@@ -1582,6 +1590,7 @@ class EntryPoint {
     this.capBytes = defaultCapBytes,
     this.state = 'connecting',
     this.checked,
+    this.builtin = false,
   });
 
   /// The biggest file that goes through an entry point unless the person says otherwise (50 MB).
@@ -1602,6 +1611,9 @@ class EntryPoint {
   /// When that was looked at (ms since the Unix epoch).
   final int? checked;
 
+  /// The Cache relay (prns.cached.info) that Cache comes with: it can be turned off, not removed or edited.
+  final bool builtin;
+
   static EntryPoint? from(Object? v) {
     if (v is! Map || v['id'] is! String || v['host'] is! String) return null;
     return EntryPoint(
@@ -1615,6 +1627,7 @@ class EntryPoint {
       capBytes: (v['cap_bytes'] as num?)?.toInt() ?? defaultCapBytes,
       state: (v['status'] as String?) ?? 'connecting',
       checked: (v['checked'] as num?)?.toInt(),
+      builtin: v['builtin'] == true,
     );
   }
 
