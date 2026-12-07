@@ -13,11 +13,12 @@ use crate::interfaces::{
 
 pub const BLE_BITRATE_GUESS_BPS: BitrateBps = BitrateBps::guess(700_000);
 
-// Cache: redial timers shortened so a lost peer is dialled again within seconds (upstream 8 s / 16 s / 5 s / 15 s); the
+// Cache: redial timers shortened so a lost peer is dialled again within seconds (upstream 8 s / 16 s / 5 s / 15 s; the failed-dial
+// retry is 5 s, not shorter, so retries do not add airtime against other Bluetooth use); the
 // retry for a dial still in flight stays at or above HANDSHAKE_TIMEOUT_MS so one dial is never doubled.
 pub const SUPPRESS_TTL_MS: u64 = 5_000;
 pub const DIAL_RETRY_TTL_MS: u64 = 10_000;
-pub const DIAL_FAILED_RETRY_TTL_MS: u64 = 3_000;
+pub const DIAL_FAILED_RETRY_TTL_MS: u64 = 5_000;
 pub const DIAL_PAUSE_MS: u64 = 5_000;
 pub const GROUP_MISMATCH_RETRY_TTL_MS: u64 = 60_000;
 pub const KEEPER_DUEL_WINDOW_MS: u64 = 5_000;

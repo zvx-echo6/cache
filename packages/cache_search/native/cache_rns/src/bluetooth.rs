@@ -803,7 +803,7 @@ mod supervision_tests {
     #[test]
     fn redial_timers_fit_a_thirty_second_recovery_bar() {
         // A lost peer is dialled again within a few seconds, never after a long backoff.
-        assert!(DIAL_FAILED_RETRY_TTL_MS <= 5_000);
+        assert_eq!(DIAL_FAILED_RETRY_TTL_MS, 5_000, "a failed dial is not retried faster than 5 s: shorter retries add airtime");
         assert!(SUPPRESS_TTL_MS <= 5_000);
         assert!(DIAL_PAUSE_MS <= 5_000);
         // A dial still in flight is not doubled: its retry waits out the whole handshake.
