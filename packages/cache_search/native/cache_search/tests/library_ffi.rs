@@ -16,6 +16,85 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
 
+/// A stand-in for rnsd, as cache_sync's own tests use it (tests/common/mod.rs there): a Prns transport node on loopback TCP that
+/// both engines connect to, so they find each other with Reticulum path requests. Started once, kept for the life of the process.
+mod rns_hub {
+    use personal_rns::prelude::*;
+    use std::time::Duration;
+
+    fn server(listen: u16) -> tokio::sync::oneshot::Sender<()> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    let destination = PreConfiguredDestination::Single {
+                        resource_strategy: ResourceStrategy::AcceptNone,
+                        maximum_request_bytes: Default::default(),
+                        app_name: "cache-test",
+                        aspects: &["standin"],
+                        identity: try_generate_identity_secret().unwrap(),
+                        announce_app_data: b"",
+                        proof: ProofStrategy::ProveAll,
+                        link_requests: LinkRequestPolicy::AcceptAll,
+                        ratchet: RatchetPolicy::NoRatchets,
+                        request_endpoints: ServeMyRequestEndpoints::No,
+                    };
+                    let mine = destination.destination_hash().unwrap();
+                    let node = PrnsNode::new(PrnsNodeRecipe {
+                        transport_identity: Some(try_generate_identity_secret().unwrap()),
+                        remote_control: RemoteControlService::Unavailable.into(),
+                        pre_configured_destinations: [destination],
+                        app_state: personal_rns::runtime::NoRemoteControlHostControls,
+                        storage: GrowableHeap,
+                        request_endpoints: request_endpoints![],
+                        on_event: |_event, _state| {},
+                        interfaces: |_node: &PrnsNodeHandle| {},
+                        persistence: NoPersistence,
+                    });
+                    let handle = node.handle();
+                    let server = TcpServer::bind(format!("127.0.0.1:{listen}")).await.unwrap();
+                    let _guard = handle.supervise(server);
+                    let h = handle.clone();
+                    tokio::task::spawn_local(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let _ = h
+                                .announce_now(AnnounceNow {
+                                    destination: mine,
+                                    target: AnnounceTarget::AllInterfaces,
+                                    app_data: AnnounceAppData::Data(Default::default()),
+                                })
+                                .await;
+                        }
+                    });
+                    ready_tx.send(()).unwrap();
+                    tokio::select! {
+                        _ = node.run() => {}
+                        _ = stop_rx => {}
+                    }
+                });
+            })
+            .unwrap();
+        ready_rx.recv().unwrap();
+        stop_tx
+    }
+
+    /// The address of the stand-in rnsd that every engine of the test process connects to.
+    pub fn hub() -> String {
+        static HUB: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        let port = *HUB.get_or_init(|| {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            std::mem::forget(server(port));
+            port
+        });
+        format!("127.0.0.1:{port}")
+    }
+}
+
 const DIMS: usize = 16;
 const BASE: u64 = 2000;
 const DUP_OFFSET: u64 = 2000; // ids 2001..=2010 are exact copies of ids 1..=10
@@ -1281,7 +1360,7 @@ fn a_library_index_built_on_one_device_is_used_on_another() {
     // The indexes folders sync, as the app sets them up (builds and the core's own notes stay; deletes stay; manifests last).
     let sync = |dir: &Path, name: &str| {
         let cfg: cache_sync::Config = serde_json::from_value(json!({
-            "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false, "interval_secs": 5,
+            "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": rns_hub::hub() }, "interval_secs": 5,
             "reserve_bytes": 0,
             "exclude": {"indexes": ["*/*/.build", ".local", "**/*-shm", "**/*-wal", "**/*-journal"]},
             "local_deletes": {"indexes": ["*/*/snap"]},
