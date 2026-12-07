@@ -193,6 +193,9 @@ pub trait Transport: Send + Sync + 'static {
     /// Tests only: the link to `peer` drops (the next request makes a new one).
     #[cfg(feature = "test-hooks")]
     fn test_relink(&self, _peer: &str) {}
+    /// Tests only: ranks the entry point `id` as `rank` (Wi-Fi 3, TCP 2, Bluetooth 1) in place of its kind's, so one of two rnsds on loopback is the better interface.
+    #[cfg(feature = "test-hooks")]
+    fn test_set_rank(&self, _id: &str, _rank: u8) {}
     /// Tests only: another network interface comes up on this device.
     #[cfg(feature = "test-hooks")]
     fn test_attach_iface(&self) {}

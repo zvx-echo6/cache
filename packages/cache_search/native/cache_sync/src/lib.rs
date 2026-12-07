@@ -4672,6 +4672,14 @@ impl SyncEngine {
                 Ok(json!({}))
             }
             #[cfg(feature = "test-hooks")]
+            "test_set_rank" => {
+                // The entry point `entry` counts as `rank` (Wi-Fi 3, TCP 2, Bluetooth 1) for which interface a link should be on.
+                let entry = s("entry").ok_or_else(|| anyhow!("entry is required"))?;
+                let rank = args.get("rank").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("rank is required"))?;
+                inner.net.test_set_rank(&entry, rank as u8);
+                Ok(json!({}))
+            }
+            #[cfg(feature = "test-hooks")]
             "test_attach_iface" => {
                 inner.net.test_attach_iface();
                 Ok(json!({}))

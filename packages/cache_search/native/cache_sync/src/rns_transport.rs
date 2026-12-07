@@ -578,6 +578,13 @@ impl Transport for MultiTransport {
     }
 
     #[cfg(feature = "test-hooks")]
+    fn test_set_rank(&self, id: &str, rank: u8) {
+        if let Some(n) = self.node() {
+            n.test_set_rank(id, rank);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
     fn test_attach_iface(&self) {
         if let Some(n) = self.node() {
             // Nothing listens there: the interface exists (and is trying to connect), which is all a test needs.
