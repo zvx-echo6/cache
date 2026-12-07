@@ -1364,6 +1364,50 @@ void main() {
       }
     });
 
+    test('a photo file that arrives after its entry is imported on the next pass, and the entry is not sent back out', () async {
+      const p = '5b1c0d2e-7a3f-4c11-8e45-0123456789ab';
+      final sender = _Rig(SyncKind.share, ownMedia: true);
+      final sj = await sender.journal();
+      await sender.nb.saveEntry(notebookId: sj.id, occurredAt: '2026-10-27T16:12:00-06:00', title: 'Ridge', body: first, photos: [const NbPhoto(id: p)]);
+      await sender.engine.run();
+      final path = sender.folder.text.keys.firstWhere((k) => k.endsWith('.md'));
+      expect(sender.folder.text[path], contains('cache-$p.jpg'));
+
+      final phone = _Rig(SyncKind.share, ownMedia: true);
+      final pj = await phone.journal();
+      NotebookSync engine() => phone.engine
+        ..storePhotoBytes = (id, bytes) async => (File('${phone.media!.path}/photos/$id.jpg')
+              ..createSync(recursive: true)
+              ..writeAsBytesSync(bytes));
+      // The entry's text is here; its photo file is not yet.
+      phone.folder.text[path] = sender.folder.text[path]!;
+      await engine().run();
+      var got = (await phone.nb.entries(pj.id)).single;
+      expect(got.title, 'Ridge');
+      expect(got.photos, isEmpty);
+      final sent = Map.of(phone.folder.text);
+
+      // Still nothing to import: a quiet pass changes nothing.
+      var rep = await engine().run();
+      expect([rep.read, rep.written], [0, 0]);
+
+      // The photo file arrives.
+      final jpg = Uint8List.fromList([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 255]);
+      phone.folder.bytes['photos/cache-$p.jpg'] = jpg;
+      rep = await engine().run();
+      expect(rep.read, 1);
+      expect(rep.written, 0, reason: 'the healed entry is not an edit to send');
+      got = (await phone.nb.entries(pj.id)).single;
+      expect(got.photos.map((x) => x.id), [p]);
+      expect(File('${phone.media!.path}/photos/$p.jpg').readAsBytesSync(), jpg);
+      expect(phone.folder.text, sent, reason: 'the entry file is not rewritten');
+
+      // And it stays quiet afterwards.
+      rep = await engine().run();
+      expect([rep.read, rep.written], [0, 0]);
+      expect(phone.folder.text, sent);
+    });
+
     test('a photo whose bytes are neither here nor in the folder is left out of the other version, and counted', () async {
       final a = _Rig(SyncKind.share, ownMedia: true);
       final j = await a.journal();

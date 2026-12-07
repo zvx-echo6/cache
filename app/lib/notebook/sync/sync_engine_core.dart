@@ -834,6 +834,34 @@ class NotebookSyncCore {
     return saved;
   }
 
+  /// Whether an entry that did not change by text still needs reading for a photo whose file was not here when the entry came: a
+  /// photo its file names that the entry does not hold yet, and whose file is here now (or is in the folder, and is stored now).
+  /// A photo field's photos are stored when they arrive; the entry holds them by id, so they need nothing more. Only photos that
+  /// are missing cost a read of the folder.
+  Future<bool> _photoArrived(EntryDoc d, NbEntry e) async {
+    final held = {for (final p in e.photos) p.id};
+    var attach = false;
+    for (final pid in [for (final p in d.photos) if (!held.contains(p)) p]) {
+      if (await (await notebook.photoFile(pid)).exists()) {
+        attach = true;
+        continue;
+      }
+      final bytes = await folder.readBytes('$_attachments/cache-$pid.jpg');
+      if (bytes == null) continue;
+      await storePhotoBytes(pid, bytes);
+      if (await (await notebook.photoFile(pid)).exists()) attach = true;
+    }
+    for (final v in e.values.values) {
+      if (v is! List) continue;
+      for (final pid in v.whereType<String>()) {
+        if (await (await notebook.photoFile(pid)).exists()) continue;
+        final bytes = await folder.readBytes('$_attachments/cache-$pid.jpg');
+        if (bytes != null) await storePhotoBytes(pid, bytes);
+      }
+    }
+    return attach;
+  }
+
   /// Writes a photo that came from the folder under its own id (the app stores it as a Notebook photo).
   Future<void> Function(String id, Uint8List bytes) storePhotoBytes = (id, bytes) async {};
 
@@ -970,6 +998,12 @@ class NotebookSyncCore {
           // The notebook was renamed here: its entries' files say so too, so the rename travels with the notebook's synced data.
           _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s?.extra ?? const []);
           r.written++;
+        } else if (kind == SyncKind.share && !cacheChanged && !fileChanged && f != null && await _photoArrived(f.doc, c.$2)) {
+          // The text came first and a photo file arrived after it (a share folder fills file by file): the entry's text has not
+          // changed, so it is read again here for the photo. Recorded at the rev it now has, so it is not sent back as an edit.
+          final saved = await _apply(id, f.doc, byName, text: f.text);
+          _rec(id, f.path, f.text, saved.rev);
+          r.read++;
         } else if (cacheChanged && fileChanged) {
           final m = merge3(s.base, text, f.text);
           if (m.clean) {
