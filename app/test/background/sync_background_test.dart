@@ -120,8 +120,8 @@ void main() {
       expect(syncSkipReason(const SyncFacts(syncRuns: true)), contains('another background sync'));
       expect(syncSkipReason(const SyncFacts(held: 'battery low (12%)')), 'held: battery low (12%)');
       expect(syncSkipReason(const SyncFacts(connection: ConnectionKind.none)), 'skipped: no network');
-      // the network-off rule is the downloads' rule: mobile data only when downloads may use it
-      expect(syncSkipReason(const SyncFacts(connection: ConnectionKind.mobile)), contains('mobile data'));
+      // mobile data with downloads not allowed no longer skips: the round runs metered (notes and files up to 10 MB)
+      expect(syncSkipReason(const SyncFacts(connection: ConnectionKind.mobile)), isNull, reason: 'run with metered');
       expect(syncSkipReason(const SyncFacts(connection: ConnectionKind.mobile, mobileData: true)), isNull);
       expect(syncSkipReason(const SyncFacts(connection: ConnectionKind.other)), isNull);
       // a phone that cannot be read must not be synced, whatever else is true
@@ -292,9 +292,23 @@ void main() {
       expect(opened!['reticulum'], 'entries', reason: 'the stored entry points, and no Wi-Fi discovery: no multicast runs without the lock, which only the app holds');
       expect(opened!['only'], {'indexes': <String>[]});
       expect(core.calls, contains('set_policy'));
+      expect(opened!['metered'], isFalse, reason: 'on Wi-Fi the engine starts unmetered');
       expect(core.closed, isTrue);
       expect(lock.runs(kSyncWork), isFalse);
       expect(lock.generation, 0);
+    });
+
+    test('on mobile data with downloads not allowed the round runs and the engine starts metered', () async {
+      appLeaves();
+      Map<String, Object?>? opened;
+      final core = RoundCore();
+      final out = await run(core, kind: ConnectionKind.mobile, opener: (c) async {
+        opened = c;
+        return core;
+      });
+      expect(out, contains('synced'));
+      expect(opened!['metered'], isTrue, reason: 'metered from the start, not after the first set_policy');
+      expect(core.calls, contains('set_policy'));
     });
 
     test('a background round never makes a new identity: a missing or bad key is left for the app\'s own start to restore', () async {
@@ -369,11 +383,12 @@ void main() {
       appLeaves();
       expect(await run(RoundCore(), opener: opener, battery: () async => const BatteryReading(percent: 9, charging: false)), 'held: battery low (9%)');
       expect(await run(RoundCore(), opener: opener, kind: ConnectionKind.none), 'skipped: no network');
-      expect(await run(RoundCore(), opener: opener, kind: ConnectionKind.mobile), contains('mobile data'));
       expect(opens, 0);
-      // ... and the same with mobile data allowed goes ahead
-      expect(await run(RoundCore(), opener: opener, kind: ConnectionKind.mobile, mobile: true), contains('synced'));
+      // mobile data with downloads not allowed goes ahead, metered; allowed, it goes ahead unmetered
+      expect(await run(RoundCore(), opener: opener, kind: ConnectionKind.mobile), contains('synced'));
       expect(opens, 1);
+      expect(await run(RoundCore(), opener: opener, kind: ConnectionKind.mobile, mobile: true), contains('synced'));
+      expect(opens, 2);
     });
 
     test('an engine that cannot open (another holds the folder) is a skipped run, never a failure, and lets go of the lock', () async {
@@ -424,12 +439,12 @@ void main() {
     });
     tearDown(() => backgroundScheduler = const WorkmanagerScheduler());
 
-    test('Android: hourly, on an unmetered network unless downloads may use mobile data, not on a low battery', () async {
+    test('Android: hourly, on any network (mobile data runs metered), not on a low battery', () async {
       await scheduleBackgroundSync(enabled: true, mobileData: false, android: true, ios: false);
       expect(sched.calls.single.$1, 'periodic');
       expect(sched.calls.single.$2, kSyncTask);
       expect(sched.calls.single.$3, const Duration(hours: 1));
-      expect(sched.calls.single.$4.networkType, NetworkType.unmetered);
+      expect(sched.calls.single.$4.networkType, NetworkType.connected);
       expect(sched.calls.single.$4.requiresBatteryNotLow, isTrue);
       expect(sched.calls.single.$4.requiresCharging, isNot(true));
       sched.calls.clear();

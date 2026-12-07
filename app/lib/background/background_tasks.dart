@@ -44,11 +44,10 @@ class BackgroundPresets {
   /// A light look (listing folders): only not on a low battery.
   static Constraints light() => Constraints(networkType: NetworkType.notRequired, requiresBatteryNotLow: true);
 
-  /// Sync with linked devices: a network (an unmetered one unless the person lets downloads use mobile data, so WorkManager does
-  /// not wake the job on a metered connection the job would refuse), and not on a low battery. Charging is not needed: a round
+  /// Sync with linked devices: any network (on mobile data with downloads not allowed the round runs metered: notes and files up to
+  /// 10 MB, the rest waits for Wi-Fi), and not on a low battery. Charging is not needed: a round
   /// is short and bounded; a long fetch waits for the next one.
-  static Constraints sync({required bool mobileData}) =>
-      Constraints(networkType: mobileData ? NetworkType.connected : NetworkType.unmetered, requiresBatteryNotLow: true);
+  static Constraints sync() => Constraints(networkType: NetworkType.connected, requiresBatteryNotLow: true);
 
   /// Sync's iPhone processing task: while charging, with a network.
   static Constraints syncCharging() => Constraints(networkType: NetworkType.connected, requiresCharging: true);

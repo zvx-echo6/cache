@@ -791,6 +791,8 @@ class _PhoneDriver implements SharingDriver {
         'name': s.deviceName,
         // No outgoing round starts before the current per-carrier policy has been applied.
         'network': false,
+        // On mobile data with downloads not allowed the engine starts metered, not after the first set_policy.
+        'metered': reticulumMetered(await policy.probe.current(), policy.settings.mobileForDownloads),
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),
@@ -843,8 +845,9 @@ class _PhoneDriver implements SharingDriver {
       await refreshItems();
       _net = policy.probe.changes.listen((_) async {
         try {
-          await _core?.call('network_changed');
+          // The policy (metered, network) first, so the engine looks at what changed with the new rule already in force.
           await _applyPolicy();
+          await _core?.call('network_changed');
         } catch (_) {}
       });
       // Switching mobile data for downloads on or off applies at once, mid-transfer too.

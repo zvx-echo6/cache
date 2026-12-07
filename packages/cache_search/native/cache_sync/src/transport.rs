@@ -227,6 +227,9 @@ pub trait Transport: Send + Sync + 'static {
     }
     /// Private local scheduling input; never included in a request or announce payload.
     fn announce_location(&self, _fix: Option<(f64, f64, f64, u64)>) {}
+    /// This device is on mobile data with downloads over it not allowed (or no longer is): a link that uses the cellular connection is
+    /// held to Medium while it is. Where no Reticulum runs there is nothing to hold.
+    fn set_metered(&self, _on: bool) {}
     /// Outbound IP permission is independent of whether a local carrier may keep syncing.
     fn ip_allowed(&self) -> bool { true }
     fn set_ip_allowed(&self, _on: bool) -> BoxFut<'_, Result<()>> {

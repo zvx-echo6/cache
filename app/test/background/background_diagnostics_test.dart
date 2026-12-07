@@ -87,20 +87,19 @@ void main(){
       const SyncFacts(readable:false,appOpen:true),const SyncFacts(appOpen:true,engineRuns:true),
       const SyncFacts(engineRuns:true,addRuns:true),const SyncFacts(addRuns:true,syncRuns:true),
       const SyncFacts(syncRuns:true,held:'PRIVATE_HELD'),const SyncFacts(held:'PRIVATE_HELD',connection:ConnectionKind.none),
-      const SyncFacts(connection:ConnectionKind.none),const SyncFacts(connection:ConnectionKind.mobile),
+      const SyncFacts(connection:ConnectionKind.none),
     ];
     final expected=<String>['skipped: sharing is not set up','skipped: no linked devices',
       'skipped: the shared folders cannot be read yet (the phone has not been unlocked since it started)',
       'skipped: Cache is open',"skipped: the app's own sync is running",'skipped: Add PDF is running',
-      'skipped: another background sync is running','held: PRIVATE_HELD','skipped: no network',
-      'skipped: on mobile data, which downloads may not use'];
+      'skipped: another background sync is running','held: PRIVATE_HELD','skipped: no network'];
     for(var i=0;i<facts.length;i++){
       var called=0;
       (DiagnosticOutcome,DiagnosticReason)? observed;
       final outcomes=[DiagnosticOutcome.skipped,DiagnosticOutcome.skipped,DiagnosticOutcome.skipped,DiagnosticOutcome.skipped,
-        DiagnosticOutcome.held,DiagnosticOutcome.held,DiagnosticOutcome.held,DiagnosticOutcome.held,DiagnosticOutcome.skipped,DiagnosticOutcome.held];
+        DiagnosticOutcome.held,DiagnosticOutcome.held,DiagnosticOutcome.held,DiagnosticOutcome.held,DiagnosticOutcome.skipped];
       final reasons=[DiagnosticReason.unavailable,DiagnosticReason.unavailable,DiagnosticReason.io,DiagnosticReason.lifecycle,
-        DiagnosticReason.policyHeld,DiagnosticReason.policyHeld,DiagnosticReason.policyHeld,DiagnosticReason.policyHeld,DiagnosticReason.offline,DiagnosticReason.policyHeld];
+        DiagnosticReason.policyHeld,DiagnosticReason.policyHeld,DiagnosticReason.policyHeld,DiagnosticReason.policyHeld,DiagnosticReason.offline];
       expect(syncSkipReason(facts[i],onDiagnosticSkip:(outcome,reason){
         called++;observed=(outcome,reason);throw StateError('observer');}),expected[i]);
       expect(called,1);expect(observed,(outcomes[i],reasons[i]));

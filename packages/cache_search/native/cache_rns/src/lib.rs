@@ -435,6 +435,10 @@ struct State {
     verified: HashMap<LinkId, ([u8; 32], IdentityHash)>,
     /// Our open link to each device.
     link_to: HashMap<[u8; 32], LinkId>,
+    /// This device is on mobile data and has not allowed it for downloads ([`RnsNode::set_metered`]): a link that goes out through an
+    /// entry point (the only kind that can use the cellular connection) counts as no faster than Medium. Wi-Fi, hotspot and
+    /// Bluetooth links are not affected.
+    metered: bool,
     /// Attachment provenance captured for the exact established link; never refreshed from an announce.
     link_via: HashMap<LinkId,Via>,
     /// The interface each link came up on (the `attached_interface` Prns reports for it): what the link supervisor judges a link by
@@ -1639,7 +1643,12 @@ impl RnsNode {
                                     Asker::Linked(p) => p,
                                     Asker::Unlinked => continue,
                                 });
-                                let speed = speeds.serve_speed(&from);
+                                // Over the cellular connection while this device is metered, the class is held to Medium (the link the
+                                // request came in on is the one that counts).
+                                let speed = {
+                                    let s = state.lock().unwrap();
+                                    metered_class(speeds.serve_speed(&from), s.metered, s.link_via.get(&token.link_id))
+                                };
                                 let state = state.clone();
                                 let response=async move {
                                     if !handler.blobs_ready() {
@@ -1847,6 +1856,21 @@ impl RnsNode {
     /// What this node knows of each linked device's link speed ([`speed`]).
     pub fn speeds(&self) -> Arc<Speeds> {
         self.speeds.clone()
+    }
+
+    /// Whether this device is on mobile data with downloads over it not allowed. Takes effect for the next window of every
+    /// transfer, in flight or not, and for what this device serves.
+    pub fn set_metered(&self, metered: bool) {
+        self.state.lock().unwrap().metered = metered;
+    }
+
+    /// The class for what this device asks of `peer` ([`Speeds::ask_speed`]), held to Medium while metered when the link in use
+    /// goes out through an entry point (the cellular connection). Read before each window of a file.
+    pub fn ask_speed(&self, peer: &PublicKey) -> Speed {
+        let class = self.speeds.ask_speed(peer);
+        let s = self.state.lock().unwrap();
+        let via = s.link_to.get(peer.as_bytes()).and_then(|l| s.link_via.get(l)).or_else(|| s.heard.get(peer.as_bytes()));
+        metered_class(class, s.metered, via)
     }
 
     pub fn destination(&self) -> DestinationHash {
@@ -2646,6 +2670,13 @@ async fn asker_cap(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, asker: Pu
         Some(Via::Entry(id)) => s.caps.get(&id).copied(),
         _ => None,
     }
+}
+
+/// The class a link counts as while this device is `metered` (on mobile data, downloads over it not allowed): a Fast link that goes
+/// out through an entry point (`via`, the only kind that can use the cellular connection) is held to Medium, so only notes and files up
+/// to 10 MiB go and the big kinds wait for Wi-Fi. A Wi-Fi, hotspot or Bluetooth link, and one not known, keep their class.
+pub(crate) fn metered_class(class: Speed, metered: bool, via: Option<&Via>) -> Speed {
+    if metered && class == Speed::Fast && matches!(via, Some(Via::Entry(_))) { Speed::Medium } else { class }
 }
 
 /// How a route is named in the log: an entry point by its address, Wi-Fi, or anything else.
@@ -3612,5 +3643,121 @@ mod route_follow_tests {
         apply_first_hop(&speeds, &peer, None, None);
         assert!(speeds.is_bluetooth(&peer));
         assert_eq!(speeds.ask_speed(&peer), speed::Speed::Medium);
+    }
+}
+
+/// The metered rule holds only the links that use mobile data (an entry point), not Wi-Fi, hotspot or Bluetooth ones.
+#[cfg(test)]
+mod metered_class_tests {
+    use super::*;
+
+    #[test]
+    fn metered_holds_an_entry_point_link_to_medium_and_leaves_local_links_alone() {
+        let entry = Via::Entry("e".into());
+        assert_eq!(metered_class(Speed::Fast, true, Some(&entry)), Speed::Medium);
+        for local in [Via::Wifi, Via::Bluetooth, Via::Other] {
+            assert_eq!(metered_class(Speed::Fast, true, Some(&local)), Speed::Fast, "{local:?} is not mobile data");
+        }
+        assert_eq!(metered_class(Speed::Fast, true, None), Speed::Fast, "no route known: not held");
+        assert_eq!(metered_class(Speed::Fast, false, Some(&entry)), Speed::Fast, "not metered");
+        assert_eq!(metered_class(Speed::Slow, true, Some(&entry)), Speed::Slow);
+        assert_eq!(metered_class(Speed::Medium, true, Some(&entry)), Speed::Medium);
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod metered_link_tests {
+    use super::*;
+    struct Quiet;
+    impl Handler for Quiet {
+        fn request(&self, _: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> { Box::pin(async move { Ok(body) }) }
+        fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    }
+    struct F { a: RnsNode, b: RnsNode, peer: PublicKey, source: cache_store::Store, sink: cache_store::Store, _d: (tempfile::TempDir, tempfile::TempDir) }
+    impl Drop for F { fn drop(&mut self) { self.a.stop(); self.b.stop(); } }
+    async fn fixture() -> F {
+        let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+        let d = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = cache_store::Store::open(&d.0.path().join("s"), cache_store::Options::default()).unwrap();
+        let sink = cache_store::Store::open(&d.1.path().join("s"), cache_store::Options::default()).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = |key: &SecretKey, other: &SecretKey, iface: Iface, store: cache_store::Store| Config {
+            device: key.clone(), interfaces: vec![iface], peers: vec![(other.public(), Some(destination_for(other).unwrap()))],
+            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false,
+        };
+        let a = RnsNode::start(config(&ka, &kb, Iface::TcpListen(format!("127.0.0.1:{port}")), source.clone()), Arc::new(Quiet)).await.unwrap();
+        let b = RnsNode::start(config(&kb, &ka, Iface::TcpConnect(format!("127.0.0.1:{port}")), sink.clone()), Arc::new(Quiet)).await.unwrap();
+        let f = F { a, b, peer: ka.public(), source, sink, _d: d };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(f.a.reachable(&kb.public()) && f.b.reachable(&f.peer)) {
+                f.a.announce().await.unwrap(); f.b.announce().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        // One small request makes the link both ways.
+        assert_eq!(f.b.request(&f.peer, "/cache/index", b"hi", Duration::from_secs(5)).await.unwrap(), b"hi");
+        f
+    }
+    /// Labels every link of `node` as coming in through the entry point `e` (a link to an rnsd over the internet, as on mobile data), or
+    /// as `via`.
+    fn label(node: &RnsNode, via: Via) {
+        let mut s = node.state.lock().unwrap();
+        let links: Vec<LinkId> = s.link_via.keys().copied().collect();
+        for l in links { s.link_via.insert(l, via.clone()); }
+    }
+    fn mb12() -> Vec<u8> { (0..12_000_000u32).map(|i| (i % 251) as u8).collect() }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn metered_caps_the_asked_class_of_an_entry_point_link_but_not_a_local_one() {
+        let f = fixture().await;
+        assert_eq!(f.b.ask_speed(&f.peer), Speed::Fast, "loopback, unmetered");
+        f.b.set_metered(true);
+        assert_eq!(f.b.ask_speed(&f.peer), Speed::Fast, "metered, but this link is not an entry point (a local one)");
+        label(&f.b, Via::Wifi);
+        assert_eq!(f.b.ask_speed(&f.peer), Speed::Fast, "a Wi-Fi link");
+        label(&f.b, Via::Entry("e".into()));
+        assert_eq!(f.b.ask_speed(&f.peer), Speed::Medium, "metered over an entry point");
+        f.b.set_metered(false);
+        assert_eq!(f.b.ask_speed(&f.peer), Speed::Fast, "unmetered again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn a_fetch_in_flight_goes_to_waiting_when_metered_turns_on_and_resumes_after() {
+        let f = fixture().await;
+        label(&f.b, Via::Entry("e".into()));
+        let data = mb12();
+        let hash = f.source.add_bytes(&data).unwrap().hash;
+        let flipped = std::sync::atomic::AtomicBool::new(false);
+        let err = blobs::fetch(&f.b, &f.peer, &f.sink, hash, Duration::from_secs(30), |p| {
+            if p.have > 0 && !flipped.swap(true, std::sync::atomic::Ordering::SeqCst) { f.b.set_metered(true); }
+        }).await.unwrap_err();
+        assert!(flipped.load(std::sync::atomic::Ordering::SeqCst), "the first window arrived before metered turned on");
+        assert!(blobs::is_too_slow(&err), "waiting, not failed: {err:#}");
+        // What verified stays; with metered off the fetch carries on from it.
+        f.b.set_metered(false);
+        let got = blobs::fetch(&f.b, &f.peer, &f.sink, hash, Duration::from_secs(60), |_| {}).await.unwrap();
+        assert_eq!(got.have, data.len() as u64);
+        assert!(got.skipped > 0, "resumed over the windows it held");
+        assert_eq!(f.sink.get_bytes(&hash).unwrap(), data);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn a_metered_server_refuses_a_12_mb_window_to_a_cellular_asker_and_serves_a_local_one() {
+        let f = fixture().await;
+        let data = mb12();
+        let hash = f.source.add_bytes(&data).unwrap().hash;
+        let want = blobs::encode_want(&hash, 0, 12_000_000u64.div_ceil(blobs::CHUNK));
+        let ask = || f.b.request(&f.peer, blobs::BLOB_PATH, &want, Duration::from_secs(30));
+        // Not metered: served.
+        assert_eq!(ask().await.unwrap()[0], 0);
+        f.a.set_metered(true);
+        // Metered, the asker's link is local (not an entry point): still served.
+        label(&f.a, Via::Wifi);
+        assert_eq!(ask().await.unwrap()[0], 0, "a local link is not held");
+        // Metered, the asker's link comes in through an entry point: refused the way a slow link is, so the asker shows Waiting.
+        label(&f.a, Via::Entry("e".into()));
+        assert_eq!(ask().await.unwrap(), vec![blobs::TOO_SLOW]);
+        f.a.set_metered(false);
+        assert_eq!(ask().await.unwrap()[0], 0);
     }
 }

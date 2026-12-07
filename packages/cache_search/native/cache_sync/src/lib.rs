@@ -56,12 +56,6 @@ use tokio::sync::Notify;
 use tracing::Instrument as _;
 use transport::{Ask, Delta, FetchEvent, Serve, Speed, Transport};
 
-/// The class a link counts as for what this device asks of it: on a metered connection (mobile data not allowed for downloads) no
-/// better than Medium, whatever its speed (Slow stays Slow).
-fn capped_class(class: Speed, metered: bool) -> Speed {
-    if metered && class == Speed::Fast { Speed::Medium } else { class }
-}
-
 /// A file of `size` in folder `share` goes over a link of `class`: a Medium link carries files up to 10 MiB and not the big kinds
 /// (`bulk`), a Slow link none as a window, a Fast link any.
 fn class_carries(class: Speed, bulk: &HashSet<String>, share: &str, size: u64) -> bool {
@@ -295,6 +289,10 @@ pub struct Config {
     /// system before it can close the engine; absent: no limit (the app's own engine).
     #[serde(default)]
     pub lifetime_secs: Option<u64>,
+    /// The device starts on mobile data with downloads over it not allowed (the person's "Mobile data downloads" is off): the same as
+    /// `set_policy` `metered` true, but in effect from the start (the app and the background run), not after the first `set_policy`.
+    #[serde(default)]
+    pub metered: bool,
     /// Run Reticulum (Android, Linux and iOS; ignored elsewhere): `true`, `false`, or `"entries"`. Off unless asked, and then nothing
     /// connects (links, sync and Nearby need it). With no
     /// `rns_interfaces`, it listens and finds devices on the local network (Wi-Fi auto) and connects to the entry points that
@@ -929,8 +927,9 @@ struct Inner {
     /// quiet ([`Inner::quiet_peer`]): the timer round retries them.
     held_from: Mutex<HashMap<String, HashSet<(String, String)>>>,
     network: AtomicBool,
-    /// The phone is on mobile data and the person has not allowed it for downloads (`set_policy` `metered`): every link counts as
-    /// no faster than Medium, so only notes and files up to 10 MiB go and the big kinds wait for Wi-Fi ([`Inner::class_of`]).
+    /// The phone is on mobile data and the person has not allowed it for downloads (`set_policy` `metered`, or [`Config::metered`]):
+    /// a link that uses mobile data counts as no faster than Medium, so only notes and files up to 10 MiB go and the big kinds wait
+    /// for Wi-Fi ([`Transport::set_metered`]; Wi-Fi, hotspot and Bluetooth links are not affected). Kept here for the status.
     metered: AtomicBool,
     reserve: AtomicU64,
     round: tokio::sync::Mutex<()>,
@@ -2612,7 +2611,9 @@ impl Inner {
         if self.dir.join("ignore-class").exists() {
             return Speed::Fast;
         }
-        capped_class(self.net.speed(peer), self.metered.load(Ordering::Relaxed))
+        // On mobile data with downloads not allowed ([`Transport::set_metered`]) the network layer has already held a link that
+        // uses the cellular connection to Medium; a Wi-Fi, hotspot or Bluetooth link keeps its own class.
+        self.net.speed(peer)
     }
 
     /// A file of `size` in folder `share` may be asked for over a link of class `class`: a Medium link carries files up to 10 MiB
@@ -3638,6 +3639,14 @@ impl Inner {
                             #[cfg(feature="diagnostics")]
                             diagnostic_verified_progress(&diagnostic_parent,&mut diagnostic_verified,*bytes,via.as_deref(),owned);
                             if owned {let ticket=self.contact_ticket(peer);self.apply_probe(peer,&ticket,transport::RouteProbe::Authenticated{via:via.clone(),at:*at,unix_ms:*at_ms,file_changed:false,promotion:None});}
+                            // A window has verified: the class of this link is read again. If it no longer carries this file (mobile data
+                            // turned on for a big kind), the fetch stops here and waits for Wi-Fi; what verified stays for the resume.
+                            if !self.class_allows(self.class_of(peer), &sh.id, entry.size) {
+                                if let Some(t)=self.run.lock().unwrap().transfer.as_mut(){if *bytes>t.done {t.done=*bytes;}}
+                                failed = Some("waiting for a link that carries it".to_string());
+                                too_slow = true;
+                                break;
+                            }
                             if let Some(t)=self.run.lock().unwrap().transfer.as_mut(){if *bytes>t.done {t.verified_at_ms=Some(*verified_at_ms);t.via=via.clone();t.progress_observed= *verified_at;}}
                         }
                         let verified=matches!(item,FetchEvent::Verified{..});
@@ -4424,7 +4433,7 @@ impl SyncEngine {
             asked_at: Mutex::new(HashMap::new()),
             held_from: Mutex::new(HashMap::new()),
             network: AtomicBool::new(true),
-            metered: AtomicBool::new(false),
+            metered: AtomicBool::new(cfg.metered),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -4493,6 +4502,8 @@ impl SyncEngine {
         });
         inner.save()?;
         steps.step("state saved");
+        // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
+        inner.net.set_metered(cfg.metered);
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         if let Some(m) = &multi {
             // After the store has opened: the node serves from it.
@@ -5264,6 +5275,8 @@ impl SyncEngine {
                     if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
                 }
                 if let Some(m) = args.get("metered").and_then(|v| v.as_bool()) {
+                    // The network layer is told first, so a `network_changed` or a round that follows sees the new class.
+                    inner.net.set_metered(m);
                     if inner.metered.swap(m, Ordering::Relaxed) != m {
                         // What was held (or let through) for the old class is looked at again now.
                         inner.note_network_change();
@@ -5754,22 +5767,17 @@ mod metered_tests {
         default_bulk().into_iter().collect()
     }
 
-    /// Metered holds a 12 MB file and a maps-kind file (whatever the link), passes a 1 MB file and notes; unmetered passes all.
+    /// What a Medium class (the class a metered, cellular link counts as; [`cache_rns`] holds the link to it) carries: a 12 MB file
+    /// and a maps-kind file wait, a 1 MB file and a note go; a Fast class passes all.
     #[test]
-    fn metered_holds_big_files_and_big_kinds_and_passes_small_ones_and_notes() {
+    fn medium_holds_big_files_and_big_kinds_and_passes_small_ones_and_notes() {
         let b = bulk();
-        for link in [Speed::Fast, Speed::Medium] {
-            let c = capped_class(link, true);
-            assert_eq!(c, Speed::Medium, "a metered link counts as Medium");
-            assert!(!class_carries(c, &b, "notes", 12 * MB), "12 MB waits");
-            assert!(!class_carries(c, &b, "maps", MB), "a maps-kind file waits");
-            assert!(class_carries(c, &b, "notes", MB), "1 MB goes");
-            assert!(class_carries(c, &b, "notes", 0), "a note goes");
-        }
-        let c = capped_class(Speed::Fast, false);
-        assert_eq!(c, Speed::Fast);
+        let c = Speed::Medium;
+        assert!(!class_carries(c, &b, "notes", 12 * MB), "12 MB waits");
+        assert!(!class_carries(c, &b, "maps", MB), "a maps-kind file waits");
+        assert!(class_carries(c, &b, "notes", MB), "1 MB goes");
+        assert!(class_carries(c, &b, "notes", 0), "a note goes");
+        let c = Speed::Fast;
         assert!(class_carries(c, &b, "notes", 12 * MB) && class_carries(c, &b, "maps", 12 * MB) && class_carries(c, &b, "notes", MB));
-        // A slow link stays slow when metered.
-        assert_eq!(capped_class(Speed::Slow, true), Speed::Slow);
     }
 }
