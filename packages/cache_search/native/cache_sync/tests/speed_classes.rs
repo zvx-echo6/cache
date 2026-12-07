@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const WAITING: &str = "Waiting for a faster connection";
+const WAITING: &str = "Waiting for Wi-Fi or a hotspot";
 
 // --- the stand-in link ---
 

@@ -239,7 +239,7 @@ void main() {
       sync.addEntry('a', 'rt.example.net', 4242, private: true, network: 'example-net', pass: true);
       sync.peers.add({'id': 'p3', 'name': "Partner's phone", 'linked': 1, 'last_seen': _now - 300000, 'via': 'reticulum', 'speed': 'slow', 'live': true, 'error': null, 'free_bytes': 48 << 30, 'link_known': true, 'link': {'mode': 'match'}});
       Map<String, Object?> w(String id, String share, String path, int size) =>
-          {'peer': 'p3', 'peer_name': "Partner's phone", 'share_id': id, 'share': share, 'path': path, 'what': 'file', 'size': size, 'reason': 'Waiting for a faster connection'};
+          {'peer': 'p3', 'peer_name': "Partner's phone", 'share_id': id, 'share': share, 'path': path, 'what': 'file', 'size': size, 'reason': 'Waiting for Wi-Fi or a hotspot'};
       sync.waiting.addAll([
         w('maps', 'Maps', 'store/streets.sqlite', 1288490189),
         w('notebooks', 'Notebooks', 'Journal/photo-0412.jpg', 4400000),

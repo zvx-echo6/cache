@@ -737,7 +737,7 @@ struct Serving {
 }
 
 /// What the status says an item that a link's class holds back is waiting for.
-const WAITING_FOR_FASTER: &str = "Waiting for a faster connection";
+const WAITING_FOR_FASTER: &str = "Waiting for Wi-Fi or a hotspot";
 /// What the status says a file waits for when the entry point its device is reached through takes no file that big (its cap).
 const WAITING_FOR_WIFI: &str = "Bigger files wait for Wi-Fi";
 

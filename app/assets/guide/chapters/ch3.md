@@ -356,7 +356,7 @@ Under "Linked devices", each device says how it is connected now:
 
 Tap a device to open its page:
 - "Status": how it is connected, and its free space, if it says. When it is not connected, when it was last seen;
-- "Waiting for a faster connection": what is held back, if anything (see below);
+- "Waiting for Wi-Fi or a hotspot": what is held back, if anything (see below);
 - "This link": whether settings go between the two. See Sharing and sync: settings between devices;
 - "Activity": what Sharing and sync has done lately;
 - "Rename" changes what this device calls it;
@@ -479,7 +479,7 @@ online. No one can read what you send.
 On a slow connection, Cache sends notes, places and other small items, and holds bigger files back. A held-back file is not lost: it
 waits and goes by itself the next time the devices are on the same Wi-Fi, or both use an entry point that allows files this big.
 
-To see what is waiting, open the device's page. "Waiting for a faster connection" lists it, for example "Region map" or "2 photos", with
+To see what is waiting, open the device's page. "Waiting for Wi-Fi or a hotspot" lists it, for example "Region map" or "2 photos", with
 its size.
 
 - If a transfer slows down part way, Cache stops it and keeps what has arrived. It goes on from there later.

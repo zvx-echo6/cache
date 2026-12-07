@@ -188,7 +188,7 @@ Map<String, Object?> _summary(Map<String, dynamic> s) {
         .where((v) => v['reason'] == 'Bigger files wait for Wi-Fi')
         .length,
     'waiting_faster_count': waiting
-        .where((v) => v['reason'] == 'Waiting for a faster connection')
+        .where((v) => v['reason'] == 'Waiting for Wi-Fi or a hotspot')
         .length,
     'notebooks_registered': notebook != null,
     'notebooks_files': _number(notebook?['files']),

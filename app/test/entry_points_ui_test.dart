@@ -372,7 +372,7 @@ void main() {
     });
 
     testWidgets('a device on a slow link: the page in mockup 5\'s order, with what waits grouped by kind', (tester) async {
-      final w = {'peer': 'p3', 'peer_name': "Partner's phone", 'reason': 'Waiting for a faster connection'};
+      final w = {'peer': 'p3', 'peer_name': "Partner's phone", 'reason': 'Waiting for Wi-Fi or a hotspot'};
       final sync = FakeSync()
         ..addEntry('a', 'rt.example.net', 4242)
         ..peers.add({'id': 'p3', 'name': "Partner's phone", 'linked': 1, 'last_seen': now - 300000, 'via': 'reticulum', 'speed': 'slow', 'live': true, 'error': null, 'free_bytes': 48 << 30})

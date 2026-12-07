@@ -1018,7 +1018,7 @@ List<({String label, int bytes})> waitingGroups(List<Map<String, dynamic>> items
   ];
 }
 
-/// "Waiting for a faster connection": what the engine holds back from a device until a faster link, one row per kind with its size.
+/// "Waiting for Wi-Fi or a hotspot": what the engine holds back from a device until a faster link, one row per kind with its size.
 class _Waiting extends StatelessWidget {
   const _Waiting({required this.items});
 
@@ -1031,7 +1031,7 @@ class _Waiting extends StatelessWidget {
       key: const ValueKey('device-waiting'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const GroupLabel('Waiting for a faster connection'),
+        const GroupLabel('Waiting for Wi-Fi or a hotspot'),
         SettingsGroup(
           rows: [
             for (final g in waitingGroups(items))
