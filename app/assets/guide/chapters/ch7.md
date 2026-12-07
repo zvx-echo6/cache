@@ -115,7 +115,7 @@ Sharing is off until you tap "Set up sharing" in ["Settings" > "Sharing and sync
 When it's on:
 - It links only your own devices, by a link code you copy across. A code works once, for 15 minutes.
 - Devices talk directly. Nothing goes through a Cache server.
-- If a direct link isn't possible, they use a relay ("Connected through a relay"). What they send is encrypted end to end, so the relay can't read it.
+- They connect over Reticulum: Bluetooth, the same Wi-Fi, or an internet entry point you add. What they send is encrypted end to end.
 - Devices look for each other on the local network and on the internet.
 - Only what you switch on under "Shared with linked devices" is shared: the kinds "Library", "Maps", "Models", "Notebooks" and "Videos", and inside each kind the items you leave on.
 - Chats and settings aren't shared by this. Keys aren't either, unless you switch them on for a device under its "Settings" section. Where you stopped in a video isn't shared either.

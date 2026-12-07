@@ -503,7 +503,7 @@ In ["Settings" > "Sharing and sync"](cache://settings/sharing):
 - "Paused: no network it may use": connect to Wi-Fi, or turn on "Mobile data downloads" in "Settings" > "Storage".
 - "Local network only": only devices on the same Wi-Fi are reachable now.
 - "Not reachable": the other device is off, asleep or offline. Open Cache on it.
-- "Connected through a relay" or "Connected directly": working.
+- "Connected directly": working.
 - "Works once, for 15 minutes": make a new code with "Show my link code" if it expired.
 
 If a device's files are bigger than your space, Cache fetches what fits and pauses. Free space and it carries on.
