@@ -451,8 +451,9 @@ fn actual_app_policy_enable_keeps_bluetooth_and_hot_entries_disable_revokes_old_
     assert!(cache_rns::bluetooth::android_bridge(first).is_some());
     assert_ne!(e.call("entry_points",&json!({})).unwrap()["entries"][0]["status"],"not_running","existing entry API attaches without node restart");
     e.call("set_policy",&json!({"ip_network":false})).unwrap();
-    let next=e.call("bluetooth_status",&json!({})).unwrap()["handle"].as_u64().unwrap();
-    assert_ne!(first,next);assert!(cache_rns::bluetooth::android_bridge(first).is_none());
+    // Losing IP detaches the entry points from the running node: no restart, so the Bluetooth session is the same one.
+    assert_eq!(e.call("bluetooth_status",&json!({})).unwrap()["handle"].as_u64(),Some(first),"denying IP must not drop Bluetooth");
+    assert!(cache_rns::bluetooth::android_bridge(first).is_some());
     assert_eq!(e.call("entry_points",&json!({})).unwrap()["entries"][0]["status"],"not_running");
     e.close();
 }

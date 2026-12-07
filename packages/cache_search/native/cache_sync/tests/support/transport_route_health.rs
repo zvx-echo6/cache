@@ -29,6 +29,13 @@ async fn wifi_ids(node: &RnsNode) -> Vec<personal_rns::interfaces::InterfaceId> 
     }).await.expect("configured Wi-Fi supervisor is actually attached")
 }
 
+/// Losing IP detaches the Wi-Fi supervisor from the running node, which takes a moment to show in the inventory.
+async fn wifi_gone(node: &Arc<RnsNode>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !node.test_wifi_auto_ids().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("the Wi-Fi supervisor is detached when IP is denied");
+}
+
 /// Exercises the same policy method the app calls, with actual PRNS interface inventory.
 /// No multicast-capable NIC is required to prove that the supervisor is restored once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -45,7 +52,7 @@ async fn enabling_ip_restores_configured_wifi_on_the_same_bluetooth_node() {
             client.set_ip_allowed(false).await.unwrap();
         }
         let local = client.node().unwrap();
-        assert!(local.test_wifi_auto_ids().is_empty());
+        wifi_gone(&local).await;
         #[cfg(all(any(target_os = "android", target_os = "ios", feature = "bluetooth"), not(all(target_os = "linux", feature = "linux-bluetooth"))))]
         let bluetooth = client.bluetooth_start().unwrap();
 
@@ -58,13 +65,11 @@ async fn enabling_ip_restores_configured_wifi_on_the_same_bluetooth_node() {
         #[cfg(all(any(target_os = "android", target_os = "ios", feature = "bluetooth"), not(all(target_os = "linux", feature = "linux-bluetooth"))))]
         assert_eq!(client.bluetooth_handle(), Some(bluetooth), "live Wi-Fi attach must retain the Bluetooth session");
 
-        // A second deny retires this whole IP-capable node. Its retained Arc cannot attach
-        // Wi-Fi after stop, and the next local-only node is eligible for another restoration.
+        // A second deny detaches Wi-Fi from the same node again (no restart), and the next enable restores it once more.
         client.set_ip_allowed(false).await.unwrap();
-        assert!(local.ensure_wifi_auto().is_err());
         let next = client.node().unwrap();
-        assert!(!Arc::ptr_eq(&local, &next));
-        assert!(next.test_wifi_auto_ids().is_empty());
+        assert!(Arc::ptr_eq(&local, &next), "losing IP does not start the node again");
+        wifi_gone(&next).await;
         client.set_ip_allowed(true).await.unwrap();
         assert!(Arc::ptr_eq(&next, &client.node().unwrap()));
         assert_eq!(wifi_ids(&next).await.len(), 1);
@@ -109,7 +114,9 @@ async fn denying_ip_fences_the_retained_node_before_a_busy_restart_gate_opens() 
     assert!(Arc::ptr_eq(&old, &client.rns.read().unwrap().as_ref().unwrap().node));
     drop(busy);
     deny.await.unwrap();
-    assert!(!Arc::ptr_eq(&old, &client.node().unwrap()));
+    let kept = client.node().expect("the IP-free node answers once IP is detached");
+    assert!(Arc::ptr_eq(&old, &kept), "losing IP does not start the node again");
+    wifi_gone(&kept).await;
     client.shutdown().await;
 }
 
@@ -137,10 +144,9 @@ async fn denial_rechecks_an_ip_node_published_while_it_waited_for_launch() {
     assert!(client.node().is_none());
     drop(busy);
     deny.await.unwrap();
-    assert!(old.ensure_wifi_auto().is_err(), "the late-published IP node must be stopped");
-    let local = client.node().unwrap();
-    assert!(!Arc::ptr_eq(&old, &local));
-    assert!(local.test_wifi_auto_ids().is_empty());
+    let local = client.node().expect("the late-published node has its IP interfaces detached");
+    assert!(Arc::ptr_eq(&old, &local), "losing IP does not start the node again");
+    wifi_gone(&local).await;
     client.shutdown().await;
 }
 

@@ -705,7 +705,15 @@ impl Transport for MultiTransport {
                 // Recheck after the gate: a launch may have published since denial, or shutdown
                 // may have taken the node. Retained start_args alone must never resurrect it.
                 let needs_restart=self.rns.read().unwrap().as_ref().is_some_and(|r|r.may_have_ip);
-                if needs_restart {self.restart_locked().await?;}
+                // The test block's TCP listeners and connections are not detached one by one: a node that has them starts again.
+                // Otherwise only the IP interfaces (Wi-Fi auto, entry points) leave the running node, which keeps its Bluetooth links.
+                let test_tcp=self.start_args.lock().unwrap().as_ref()
+                    .is_some_and(|a|a.interfaces.iter().any(|i|matches!(i,Iface::TcpListen(_)|Iface::TcpConnect(_))));
+                if needs_restart && test_tcp {self.restart_locked().await?;}
+                else if needs_restart {
+                    let node={let mut rns=self.rns.write().unwrap();rns.as_mut().map(|r|{r.may_have_ip=false;r.node.clone()})};
+                    if let Some(node)=node {node.detach_ip();}
+                }
             }
             Ok(())
         })
@@ -1320,6 +1328,63 @@ mod tests {
         let (body, via) = result.expect("the first request discovers a path without a timer or Sync now").unwrap();
         assert_eq!(body, b"the list");
         assert_eq!(via, "reticulum");
+    }
+
+    /// Losing IP permission takes the entry points off the running node and leaves the node (and a link over any other interface)
+    /// alone: the same node answers afterwards, and the entry point is attached again when IP returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn losing_ip_detaches_the_entry_points_without_restarting_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ka, kb, kc) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (port_entry, port_other) = (free(), free());
+        let server = |key: &SecretKey, port: u16| {
+            let cfg = RnsConfig {
+                device: key.clone(),
+                interfaces: vec![Iface::TcpListen(format!("127.0.0.1:{port}"))],
+                peers: vec![(ka.public(), Some(cache_rns::destination_for(&ka).unwrap()))],
+                wifi_group: None,
+                paths: vec![PATH_ENTRIES.into()],
+                open_paths: vec![],
+                max_bytes: MAX_INDEX as u64,
+                blobs: None,
+                pair_local_tcp: false,
+            };
+            async move { RnsNode::start(cfg, Arc::new(Serving { serve: Arc::new(Lists) })).await.unwrap() }
+        };
+        let (via_entry, via_other) = (server(&kb, port_entry).await, server(&kc, port_other).await);
+        let client = MultiTransport::new(ka.public().to_string(), []);
+        let store = Store::open(&dir.path().join("store"), cache_store::Options::default()).unwrap();
+        let entry = cache_rns::EntryPoint { id: "e1".into(), host: "127.0.0.1".into(), port: port_entry, network_name: None, passphrase: None, on: true };
+        client.start_rns(ka, &store, Arc::new(Unreached), vec![Iface::Entry(entry)], false).await.unwrap();
+        let node = client.node().unwrap();
+        // A second carrier the node does not count as IP (a stand-in for Bluetooth): attached by the test hook, not as an entry point.
+        node.attach_tcp_client(&format!("127.0.0.1:{port_other}"));
+        for (key, server) in [(&kb, &via_entry), (&kc, &via_other)] {
+            client.allow(&key.public().to_string());
+            let dest = server.destination();
+            assert!(client.learn_rns(&key.public().to_string(), &cache_rns::dest_hex(&dest), &hex(&cache_rns::vouch_destination(key, &dest))));
+        }
+        let closed = AtomicU32::new(0);
+        let (entry_peer, other_peer) = (kb.public().to_string(), kc.public().to_string());
+        for peer in [&entry_peer, &other_peer] {
+            let r = tokio::time::timeout(Duration::from_secs(20), client.ask(peer, Ask::Entries, &closed)).await.expect("linked before IP is lost").unwrap();
+            assert_eq!(r.0, b"the list");
+        }
+
+        client.set_ip_allowed(false).await.unwrap();
+        let now = client.node().expect("the node still answers with IP denied");
+        assert!(Arc::ptr_eq(&node, &now), "losing IP does not start the node again");
+        assert!(client.entry_status().is_empty(), "the entry point is detached");
+        let r = tokio::time::timeout(Duration::from_secs(20), client.ask(&other_peer, Ask::Entries, &closed)).await.expect("the other link carries on").unwrap();
+        assert_eq!(r.0, b"the list");
+
+        client.set_ip_allowed(true).await.unwrap();
+        assert!(Arc::ptr_eq(&node, &client.node().unwrap()), "regaining IP does not start the node again");
+        assert_eq!(client.entry_status().len(), 1, "the entry point is attached again");
+        node.stop();
+        via_entry.stop();
+        via_other.stop();
     }
 }
 

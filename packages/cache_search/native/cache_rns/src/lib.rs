@@ -1851,6 +1851,19 @@ impl RnsNode {
         Ok(())
     }
 
+    /// Takes the IP interfaces off the running node when IP permission is lost: Wi-Fi auto discovery (with its peers) and every entry
+    /// point are detached with their routes dropped, and the node, its identity and its other interfaces (Bluetooth) keep running.
+    /// [`RnsNode::ensure_wifi_auto`] and [`RnsNode::set_entry_points`] put them back when IP returns.
+    pub fn detach_ip(&self) {
+        if let Some(status) = self.wifi.lock().unwrap().take() {
+            status.disable();
+        }
+        for i in self.handle.interfaces().iter().filter(|i| i.id.kind() == Some(InterfaceKind::AutoWifi)) {
+            self.handle.forget_interface(i.id);
+        }
+        self.set_entry_points(&[]);
+    }
+
     /// Turns Wi-Fi auto discovery on or off (when attached).
     pub fn set_wifi_enabled(&self, on: bool) {
         if let Some(w) = self.wifi.lock().unwrap().as_ref() {
