@@ -391,7 +391,7 @@ void main() {
       expect(find.descendant(of: card, matching: find.textContaining('Last seen')), findsNothing, reason: 'connected: no last seen on the page');
       expect(find.textContaining('Also reachable'), findsNothing);
       expect(find.textContaining('adio'), findsNothing);
-      expect(find.text('WAITING FOR A FASTER CONNECTION'), findsOneWidget);
+      expect(find.text('WAITING FOR WI-FI OR A HOTSPOT'), findsOneWidget);
       expect(find.text('Region map'), findsOneWidget);
       expect(find.text('1.2 GB'), findsOneWidget);
       expect(find.text('2 photos'), findsOneWidget);
