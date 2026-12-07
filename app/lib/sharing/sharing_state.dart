@@ -44,7 +44,6 @@ class SharingState extends ChangeNotifier {
     this.deviceName = 'Cache device',
     SyncOpener? opener,
     int Function(String dir)? reserveBytes,
-    bool? phone,
     bool? reticulum,
     MulticastLock? multicast,
     BluetoothPlatform? bluetooth,
@@ -62,7 +61,6 @@ class SharingState extends ChangeNotifier {
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
        _every = every ?? ((d, run) => Timer.periodic(d, (_) => run())),
-       _phone = phone ?? (!kIsWeb && (Platform.isAndroid || Platform.isIOS)),
        // Reticulum runs on Android, Linux and iOS, not in a browser.
        _reticulum = reticulum ?? (!kIsWeb && (Platform.isAndroid || Platform.isLinux || Platform.isIOS)),
        // Android needs a multicast lock held while it runs; nothing else does.
@@ -137,10 +135,6 @@ class SharingState extends ChangeNotifier {
   /// Cache Server's `/api/core` in a browser (a test gives a fake): when set, the engine is the server's and this asks its sharing
   /// host. Null: the app runs the engine itself.
   final CoreTransport? _remote;
-
-  /// A phone (Android or iOS). The Mainline DHT is off there: its socket can fail and spin a CPU, burning the battery on a drive, and
-  /// linked devices are still found by mDNS, n0's lookup and the relay. Anywhere else (the server, the desktop) the engine's default (on) stands.
-  final bool _phone;
 
   /// The engine runs Reticulum's Wi-Fi discovery (the config key `reticulum`): Android, Linux and iOS. Peers found that way say `via: 'wifi'`.
   final bool _reticulum;
@@ -788,7 +782,6 @@ class _PhoneDriver implements SharingDriver {
         'name': s.deviceName,
         // No outgoing round starts before the current per-carrier policy has been applied.
         'network': false,
-        if (s._phone) 'dht': false,
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),

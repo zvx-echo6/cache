@@ -7,7 +7,7 @@ const internalAcceptanceEnabled = bool.fromEnvironment(
 );
 
 const _safeMax = 9007199254740991;
-const _kinds = {'bluetooth', 'iroh_ip', 'wifi_rns', 'entry_rns'};
+const _kinds = {'bluetooth', 'wifi_rns', 'entry_rns'};
 const _codes = {
   'not_compiled',
   'invalid_action',
@@ -251,8 +251,7 @@ class InternalFaultReply {
 enum InternalAppRoute {
   bluetooth,
   wifi,
-  ip,
-  relay,
+  entry,
   checking,
   idle,
   unreachable,
@@ -262,8 +261,7 @@ enum InternalAppRoute {
 String _routeLabel(InternalAppRoute route) => switch (route) {
   InternalAppRoute.bluetooth => 'Bluetooth',
   InternalAppRoute.wifi => 'Wi-Fi',
-  InternalAppRoute.ip => 'IP',
-  InternalAppRoute.relay => 'Relay',
+  InternalAppRoute.entry => 'Entry point',
   InternalAppRoute.checking => 'Checking',
   InternalAppRoute.idle => 'Idle',
   InternalAppRoute.unreachable => 'Unreachable',
@@ -271,7 +269,6 @@ String _routeLabel(InternalAppRoute route) => switch (route) {
 };
 String _kindLabel(String kind) => switch (kind) {
   'bluetooth' => 'Bluetooth',
-  'iroh_ip' => 'Iroh IP',
   'wifi_rns' => 'Wi-Fi RNS',
   'entry_rns' => 'Entry RNS',
   _ => 'Unavailable',

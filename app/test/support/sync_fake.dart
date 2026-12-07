@@ -44,7 +44,7 @@ class FakeSync implements SyncCoreLike {
   /// The items switched off, by share id, as `set_off` last left them.
   final off = <String, List<String>>{};
 
-  /// Makes a peer report how it is reached now: `via` is 'direct', 'relay' or 'wifi' (Reticulum's local discovery), and it was just seen.
+  /// Makes a peer report how it is reached now: `via` is 'direct' or 'wifi' (Reticulum's local discovery), and it was just seen.
   void reach(String peer, String via) {
     final p = peers.firstWhere((p) => p['id'] == peer);
     p['via'] = via;
@@ -108,7 +108,6 @@ class FakeSync implements SyncCoreLike {
         return {
           'id': id,
           'name': name,
-          'relay': 'https://relay.example',
           'network': true,
           'free_bytes': freeBytes,
           'reserve_bytes': reserveBytes,

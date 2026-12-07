@@ -293,6 +293,12 @@ Future<bool> _mobileDataAllowed() async {
   }
 }
 
+/// Background sync is off for now: it ran over iroh only, which is gone; every Cache connection is Reticulum. It comes back with the
+/// board step "Background sync over Reticulum". Until then a run does nothing (the scheduling stays, so nothing else changes). Tests
+/// of the round itself switch this on.
+bool backgroundSyncAvailable = false;
+bool _loggedBackgroundOff = false;
+
 /// The background sync job: decides (see [syncSkipReason]), holds the lock, opens the engine from the app's last settings, runs one
 /// bounded round, closes the engine and lets go. Returns how it ended, in a few words, for the one log line of the run.
 Future<String> syncBackgroundJob({
@@ -312,6 +318,15 @@ Future<String> syncBackgroundJob({
 }) async {
   final recorder = diagnosticRecorder(diagnostics);
   final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
+  if (!backgroundSyncAvailable) {
+    // TODO(board step "Background sync over Reticulum"): open the engine and run a round over Reticulum here.
+    if (!_loggedBackgroundOff) {
+      _loggedBackgroundOff = true;
+      logInfo('Background sync: not available until background sync over Reticulum is built; runs do nothing');
+    }
+    _syncEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+    return 'skipped: background sync is not available yet';
+  }
   final l = lock ?? BackgroundLock(Directory(syncBackgroundDir(support)));
   final config = readSyncConfig(support, diagnostics: () => recorder);
   final files = readSyncFiles(support, diagnostics: () => recorder);
@@ -370,7 +385,7 @@ Future<String> syncBackgroundJob({
       openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
       final opening = opener({
         ...config!,
-        // Iroh only here: the Wi-Fi multicast lock is held by the app, and a round has none, so no multicast runs without it.
+        // No Wi-Fi discovery here: the Wi-Fi multicast lock is held by the app, and a round has none, so no multicast runs without it.
         'reticulum': false,
         'dir': '$support${Platform.pathSeparator}sync',
         // one automatic round (the engine's first); the engine stops itself shortly after the budget if this run is cut off

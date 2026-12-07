@@ -88,11 +88,11 @@ void main() {
 
   test('candidate failure keeps healthy carrier until authoritative promotion on any route kind', () {
     const labels = <String, String>{
-      'bluetooth': 'Bluetooth', 'wifi': 'Same Wi-Fi', 'direct': 'Connected directly',
-      'relay': 'Connected through a relay', 'entry:gateway': 'Relay through relay.example.net',
+      'bluetooth': 'Bluetooth', 'wifi': 'Same Wi-Fi',
+      'entry:gateway': 'Relay through relay.example.net',
     };
     const transitions = [('bluetooth', 'wifi'), ('wifi', 'entry:gateway'),
-      ('entry:gateway', 'relay'), ('relay', 'direct'), ('direct', 'bluetooth')];
+      ('entry:gateway', 'bluetooth')];
     for (final (oldVia, promotedVia) in transitions) {
       final p = peer('connected')..['via'] = oldVia;
       String? host(String id) => id == 'gateway' ? 'relay.example.net' : null;

@@ -21,11 +21,9 @@ void main() {
   test('the words for each state', () {
     expect(_words({'last_seen': null, 'error': null}), 'Checking…', reason: 'not looked for yet');
     expect(_words({'last_seen': null, 'error': 'not reachable'}), 'Not reachable · Never connected since linking');
-    expect(_words({'last_seen': now - 5 * 60000, 'via': 'relay', 'error': null}), 'Connected through a relay · Last seen 5 min ago');
     expect(_words({'last_seen': now - 2 * 60000, 'via': 'direct', 'error': null}), 'Connected directly · Last seen 2 min ago');
     expect(_words({'last_seen': now - 3 * 3600000, 'error': 'not reachable'}), 'Not reachable · Last seen 3 h ago');
     // Kept from an earlier session, not looked for yet in this one: told as the past, not as a connection.
-    expect(_words({'last_seen': now - 3 * 3600000, 'via': 'relay', 'live': false, 'error': null}), 'Last seen 3 h ago via a relay');
     expect(_words({'last_seen': now - 3 * 3600000, 'via': 'direct', 'live': false, 'error': null}), 'Last seen 3 h ago via direct');
   });
 
@@ -34,7 +32,6 @@ void main() {
     final wifi = peerStatus({'last_seen': now, 'via': 'wifi', 'error': null});
     expect(wifi.first.tone, Tone.ok);
     expect(peerStatus({'last_seen': now, 'via': 'direct', 'error': null}).first.tone, Tone.ok);
-    expect(peerStatus({'last_seen': now, 'via': 'relay', 'error': null}).first.text, 'Connected through a relay');
     expect(peerStatus({'last_seen': now, 'via': 'direct', 'error': null}).first.text, 'Connected directly');
     // Kept from an earlier session: told as the past.
     expect(_words({'last_seen': now - 3 * 3600000, 'via': 'wifi', 'live': false, 'error': null}), 'Last seen 3 h ago via Wi-Fi');
@@ -108,14 +105,14 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a device seen 5 minutes ago through a relay says so on its row and page', (tester) async {
+  testWidgets('a device seen 5 minutes ago on the same Wi-Fi says so on its row and page', (tester) async {
     final (s, _, _) = await open(tester, [
-      {'id': 'p1', 'name': 'Tablet', 'linked': now - 20 * day, 'last_seen': now - 5 * 60000, 'via': 'relay', 'error': null},
+      {'id': 'p1', 'name': 'Tablet', 'linked': now - 20 * day, 'last_seen': now - 5 * 60000, 'via': 'wifi', 'error': null},
     ]);
-    expect(find.text('Connected through a relay · Last seen 5 min ago'), findsOneWidget);
+    expect(find.text('Same Wi-Fi · Last seen 5 min ago'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('peer-p1')));
     await tester.pumpAndSettle();
-    expect(find.text('Connected through a relay'), findsOneWidget);
+    expect(find.text('Same Wi-Fi'), findsOneWidget);
     expect(find.text('Last seen 5 min ago'), findsNothing, reason: 'connected: the page does not say when it was last seen');
     expect(find.byKey(const ValueKey('device-unlink-never')), findsNothing);
     s.dispose();

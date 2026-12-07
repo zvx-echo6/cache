@@ -825,7 +825,7 @@ void main() {
     await tester.runAsync(() => s.setShared(r.kind('models'), true));
     final seen = DateTime.now().millisecondsSinceEpoch - 1000;
     r.sync.peers.add({'id': 'p1', 'name': 'Desk', 'linked': 1,
-      'last_seen': seen, 'via': 'relay', 'live': true,
+      'last_seen': seen, 'via': 'wifi', 'live': true,
       'connection_state': 'checking', 'error': 'old work error'});
     r.sync.onSync = () {
       r.sync.peers.single.addAll({'last_seen': seen + 1000,

@@ -61,8 +61,8 @@ List<DiagnosticRecord> ends(DiagnosticRecorder r,DiagnosticSuboperation sub)=>
 void main(){
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
-  setUp(()=>dir=Directory.systemTemp.createTempSync('background-diagnostics'));
-  tearDown(()=>dir.deleteSync(recursive:true));
+  setUp((){dir=Directory.systemTemp.createTempSync('background-diagnostics');backgroundSyncAvailable=true;});
+  tearDown((){backgroundSyncAvailable=false;dir.deleteSync(recursive:true);});
   void configured(){
     File('${dir.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled':true}));
     final folder=Directory('${dir.path}/shared')..createSync();

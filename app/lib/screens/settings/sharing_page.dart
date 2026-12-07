@@ -325,9 +325,7 @@ class _SharingPageState extends State<SharingPage> {
         routes.add(switch (p['via']) {
           'bluetooth' => InternalAppRoute.bluetooth,
           'wifi' => InternalAppRoute.wifi,
-          'direct' => InternalAppRoute.ip,
-          'relay' => InternalAppRoute.relay,
-          final String via when SharingState.entryIdOfVia(via)?.isNotEmpty == true => InternalAppRoute.relay,
+          final String via when SharingState.entryIdOfVia(via)?.isNotEmpty == true => InternalAppRoute.entry,
           _ => InternalAppRoute.attachmentUnknown,
         });
       }
@@ -365,7 +363,6 @@ class _SharingPageState extends State<SharingPage> {
         }
         if (s.newDevice) _sawNewDevice = true;
         final st = s.status;
-        final relay = st['relay'] as String?;
         final online = st['network'] == true;
         final t = s.transfer;
         return SettingsPage(
@@ -379,7 +376,7 @@ class _SharingPageState extends State<SharingPage> {
                   icon: s.onServer ? Icons.dns : Icons.smartphone,
                   title: s.name,
                   status: [
-                    online ? Part(s.onServer ? thisServerWays(s.entriesOn, relay: relay != null, bluetooth: s.bluetoothWanted && s.bluetoothStatus.active) : thisDeviceWays(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled, ipAllowed: s.status['ip_network'] != false), s.onServer ? (relay != null ? Tone.ok : s.entriesOn == 0 ? Tone.warn : Tone.normal) : Tone.normal) : const Part('Paused: no network it may use', Tone.warn),
+                    online ? Part(s.onServer ? thisServerWays(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.active) : thisDeviceWays(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled, ipAllowed: s.status['ip_network'] != false), s.onServer ? (s.entriesOn == 0 ? Tone.warn : Tone.normal) : Tone.normal) : const Part('Paused: no network it may use', Tone.warn),
                     if (st['free_bytes'] is int) Part(' · ${formatBytes(st['free_bytes'] as int)} free'),
                   ],
                   statusLines: 2,
@@ -409,7 +406,7 @@ class _SharingPageState extends State<SharingPage> {
                 SettingsRow(
                   key: const ValueKey('ways-to-connect'),
                   title: 'Ways to connect',
-                  status: [Part(s.onServer ? thisServerWays(s.entriesOn, relay: relay != null, bluetooth: s.bluetoothWanted && s.bluetoothStatus.active) : waysSummary(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled))],
+                  status: [Part(s.onServer ? thisServerWays(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.active) : waysSummary(s.entriesOn, bluetooth: s.bluetoothWanted && s.bluetoothStatus.enabled))],
                   statusLines: 2,
                   onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => WaysToConnectPage(sharing: s))),
                 ),
@@ -498,7 +495,7 @@ class _SharingPageState extends State<SharingPage> {
 }
 
 /// How a linked device is reached now, from the engine's `via` and `speed` (step 3's class of the link).
-enum RouteKind { wifi, bluetooth, entry, slow, relay, direct }
+enum RouteKind { wifi, bluetooth, entry, slow, direct }
 
 /// The way [p] is reached, and, through an entry point, the host it comes in through ([entryHost] gives it for an id; null or an
 /// unknown id says "the internet"). Only what the engine knows: Wi-Fi, an entry point, or a link it judges slow (a slow link that is
@@ -510,7 +507,6 @@ enum RouteKind { wifi, bluetooth, entry, slow, relay, direct }
   if (entryId != null) return (kind: RouteKind.entry, host: entryHost?.call(entryId));
   if (via == 'wifi') return (kind: RouteKind.wifi, host: null);
   if (via == 'bluetooth') return (kind: RouteKind.bluetooth, host: null);
-  if (via == 'relay') return (kind: RouteKind.relay, host: null);
   if (p['speed'] == 'slow' && p['live'] != false) return (kind: RouteKind.slow, host: null);
   return (kind: RouteKind.direct, host: null);
 }
@@ -518,7 +514,7 @@ enum RouteKind { wifi, bluetooth, entry, slow, relay, direct }
 /// "Same Wi-Fi · Last seen just now", "Through rt.example.net · Last seen just now", "Connected, slow link: small items only · Last seen
 /// 5 min ago", "Connected directly · Last seen 2 min ago", "Not reachable · Last seen 3 h ago", "Not reachable · Never connected since
 /// linking". The time is kept across restarts, so before the first check of a session it is told as a fact of the past ("Last seen 3 h
-/// ago via a relay"), not as a connection.
+/// ago via Wi-Fi"), not as a connection.
 List<Part> peerStatus(Map<String, dynamic> p, {String? Function(String id)? entryHost}) {
   final err = p['error'] as String?;
   final seen = p['last_seen'] as int?;
@@ -542,11 +538,10 @@ List<Part> peerStatus(Map<String, dynamic> p, {String? Function(String id)? entr
   }
   if (seen == null) return const [Part('Checking…')];
   final knownVia = p['via'] == 'wifi' || p['via'] == 'bluetooth' ||
-      p['via'] == 'relay' || p['via'] == 'direct' || SharingState.entryIdOfVia(p['via'])?.isNotEmpty == true;
+      SharingState.entryIdOfVia(p['via'])?.isNotEmpty == true;
   if (connection == 'idle' || p['live'] == false) {
     if (connection != null && !knownVia) return [Part(lastSeen)];
     final how = switch (r.kind) {
-      RouteKind.relay => 'a relay',
       RouteKind.wifi => 'Wi-Fi',
       RouteKind.bluetooth => 'Bluetooth',
       RouteKind.entry => 'relay $through',
@@ -555,7 +550,6 @@ List<Part> peerStatus(Map<String, dynamic> p, {String? Function(String id)? entr
     return [Part('$lastSeen via $how')];
   }
   final now = connection == 'connected' && !knownVia ? 'Connected' : switch (r.kind) {
-    RouteKind.relay => 'Connected through a relay',
     RouteKind.wifi => 'Same Wi-Fi',
     RouteKind.bluetooth => 'Bluetooth',
     RouteKind.entry => 'Relay through $through',

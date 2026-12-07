@@ -15,12 +15,6 @@ void main() {
     expect(peerStatus(p).first.text, 'Bluetooth');
   });
 
-  test('a known slow relay keeps its connector label', () {
-    final p = peer()..['via'] = 'relay'..['speed'] = 'slow';
-    expect(peerRoute(p).kind, RouteKind.relay);
-    expect(peerStatus(p).first.text, 'Connected through a relay');
-  });
-
   test('a configured relay identifies its host in current and past states', () {
     final p = peer()..['via'] = 'entry:gateway'..['speed'] = 'slow';
     String? host(String id) => id == 'gateway' ? 'prns.cached.info' : null;

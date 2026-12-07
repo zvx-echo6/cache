@@ -96,7 +96,7 @@ void main() {
   void appLeaves({bool linked = true, bool folder = true, bool enabled = true}) {
     File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': enabled}));
     Directory('${support.path}/background').createSync(recursive: true);
-    File('${support.path}/background/sync-config.json').writeAsStringSync(jsonEncode({'dir': '/old/place/sync', 'name': 'Phone', 'dht': false, 'reticulum': true, 'only': {'indexes': <String>[]}}));
+    File('${support.path}/background/sync-config.json').writeAsStringSync(jsonEncode({'dir': '/old/place/sync', 'name': 'Phone', 'reticulum': true, 'only': {'indexes': <String>[]}}));
     final shared = Directory('${support.path}/models')..createSync();
     if (folder) File('${shared.path}/a.gguf').writeAsStringSync('x');
     Directory('${support.path}/sync').createSync();
@@ -249,6 +249,17 @@ void main() {
   });
 
   group('the job', () {
+    setUp(() => backgroundSyncAvailable = true);
+    tearDown(() => backgroundSyncAvailable = false);
+
+    test('with background sync not yet built over Reticulum, a run opens nothing and does nothing', () async {
+      backgroundSyncAvailable = false;
+      var opened = false;
+      final words = await syncBackgroundJob(support: support.path, lock: lock, opener: (_) async { opened = true; throw StateError('no'); });
+      expect(opened, isFalse);
+      expect(words, startsWith('skipped'));
+    });
+
     Future<String> run(SyncCoreLike core, {SyncOpener? opener, Duration budget = const Duration(minutes: 4), BatteryReader? battery, ConnectionKind kind = ConnectionKind.wifi, bool mobile = false, FakeTime? tm, Duration? openLimit, void Function()? drainLog}) {
       tm ??= FakeTime();
       return syncBackgroundJob(
@@ -278,7 +289,6 @@ void main() {
       expect(opened!['dir'], '${support.path}/sync', reason: 'this install\'s folder, wherever the app kept it last time');
       expect(opened!['interval_secs'], 3600, reason: 'one round, not one every 30 seconds');
       expect(opened!['lifetime_secs'], 240 + 90, reason: 'the engine ends itself if the run is cut off');
-      expect(opened!['dht'], false);
       expect(opened!['reticulum'], false, reason: 'no multicast runs without the lock, which only the app holds');
       expect(opened!['only'], {'indexes': <String>[]});
       expect(core.calls, contains('set_policy'));
@@ -462,7 +472,6 @@ void main() {
         policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
         supportDir: () async => support,
         kinds: const [],
-        phone: true,
         opener: (_) async => core,
       );
     });
@@ -474,7 +483,6 @@ void main() {
       expect(sharing.running, isTrue);
       expect(lock.engineRuns(kSyncWork), isTrue);
       final snap = jsonDecode(File('${support.path}/background/sync-config.json').readAsStringSync()) as Map;
-      expect(snap['dht'], false);
       expect(snap['dir'], '${support.path}/sync');
       expect(snap.containsKey('only') && snap.containsKey('off') && snap.containsKey('never_fetch'), isTrue);
       sharing.dispose();

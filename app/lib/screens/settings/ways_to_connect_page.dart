@@ -29,12 +29,12 @@ String thisDeviceWays(int entriesOn, {bool bluetooth = false, bool ipAllowed = t
 };
 
 /// The server may use Ethernet as well as Wi-Fi. Entry counts describe enabled settings, as on the phone.
-String thisServerWays(int entriesOn, {bool relay = false, bool bluetooth = false}) => bluetooth ? switch (entriesOn) {
-  0 => relay ? 'Online and Bluetooth' : 'Local network and Bluetooth',
+String thisServerWays(int entriesOn, {bool bluetooth = false}) => bluetooth ? switch (entriesOn) {
+  0 => 'Local network and Bluetooth',
   1 => 'Local network, Bluetooth and 1 entry point',
   _ => 'Local network, Bluetooth and $entriesOn entry points',
 } : switch (entriesOn) {
-  0 => relay ? 'Online' : 'Local network only',
+  0 => 'Local network only',
   1 => 'Local network and 1 entry point',
   _ => 'Local network and $entriesOn entry points',
 };

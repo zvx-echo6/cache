@@ -174,8 +174,6 @@ Map<String, Object?> _summary(Map<String, dynamic> s) {
             'wifi',
             'bluetooth',
             'reticulum',
-            'direct',
-            'relay',
           }),
         },
     ],
