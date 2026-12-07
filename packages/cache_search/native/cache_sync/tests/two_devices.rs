@@ -1,19 +1,21 @@
 //! Two engines on this machine, linked by code, keeping a folder the same (no relays, DHT, mDNS or lookup service: direct
 //! addresses from the link code only).
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str) -> SyncEngine {
-    engine_on(dir, name, None)
+    engine_on(dir, name)
 }
 
-/// With no way to look a device up, a restarted device is found again only at the port it had when linked.
-fn engine_on(dir: &Path, name: &str, port: Option<u16>) -> SyncEngine {
+fn engine_on(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "port": port,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
+        "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
@@ -45,13 +47,11 @@ fn two_devices_link_share_and_stay_the_same() {
     std::fs::write(fa.join(".hidden"), "never shared").unwrap();
 
     let a = engine(&da, "Desk");
-    // B takes any free port and keeps it for its restart below (a port picked beforehand could be taken meanwhile).
     let b = engine(&db, "Phone");
-    let b_port = b.port().expect("B listens on a port");
 
     // A stranger's key is refused: B tries to read A's file list before linking.
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
-    assert!(code.starts_with("CACHE1-"));
+    assert!(code.starts_with("CACHE-"));
     let linked = call(&b, "link", json!({"code": code}));
     assert_eq!(linked["name"], "Desk");
     // The code worked once; a second use is refused.
@@ -116,7 +116,7 @@ fn two_devices_link_share_and_stay_the_same() {
     std::env::remove_var("CACHE_SYNC_CUT_WRITE");
     b.close();
     assert!(std::fs::metadata(fb.join("maps/cut.bin")).unwrap().len() < whole.len() as u64, "the write was cut off");
-    let b = engine_on(&db, "Phone", Some(b_port));
+    let b = engine_on(&db, "Phone");
     call(&b, "sync_now", json!({}));
     wait("the whole file on B after the restart", 60, || std::fs::read(fb.join("maps/cut.bin")).map(|d| d == whole).unwrap_or(false));
     assert!(!writing.exists(), "nothing is left waiting to be written");

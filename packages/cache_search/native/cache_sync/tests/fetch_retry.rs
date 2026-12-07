@@ -48,7 +48,6 @@ fn a_quiet_device_retries_an_unfinished_fetch_on_the_timer_and_the_log_says_why_
     std::fs::create_dir_all(&fa).unwrap();
     std::fs::create_dir_all(&fb).unwrap();
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
     let a = eng(&da, "Desk", Some(port), None);
     let b = eng(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();

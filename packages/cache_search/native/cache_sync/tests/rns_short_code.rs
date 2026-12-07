@@ -15,8 +15,8 @@ fn peers(e: &cache_sync::SyncEngine) -> usize {
 /// A shower and an enterer on one loopback network.
 fn pair(tmp: &std::path::Path) -> (cache_sync::SyncEngine, cache_sync::SyncEngine, u16) {
     let port = free_port();
-    let a = engine(&tmp.join("a"), "Desk", Some(port), None, None);
-    let b = engine(&tmp.join("b"), "Phone", None, Some(port), None);
+    let a = engine(&tmp.join("a"), "Desk", Some(port), None);
+    let b = engine(&tmp.join("b"), "Phone", None, Some(port));
     (a, b, port)
 }
 
@@ -96,7 +96,7 @@ fn the_code_runs_out_after_fifteen_minutes() {
 fn a_code_works_once() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, port) = pair(tmp.path());
-    let c = engine(&tmp.path().join("c"), "Other", None, Some(port), None);
+    let c = engine(&tmp.path().join("c"), "Other", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     assert_eq!(call(&b, "link", json!({"code": code}))["name"], "Desk");
     let e = c.call("link", &json!({"code": code})).expect_err("the second use is refused");

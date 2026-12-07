@@ -4,7 +4,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Answer;
 impl Serve for Answer {
-    fn pair_hello(&self, _: &str, _: &[u8]) -> Vec<u8> { panic!("unexpected pairing") }
     fn pair_short(self: Arc<Self>, _: Vec<u8>) -> BoxFut<'static, Vec<u8>> { panic!("unexpected pairing") }
     fn answer(self: Arc<Self>, _: String, _: Ask) -> BoxFut<'static, Vec<u8>> {
         Box::pin(async { b"answer".to_vec() })
@@ -16,13 +15,8 @@ impl Serve for Answer {
     fn nearby_linked(&self, _: &str, _: &str, _: &str, _: &str) { panic!("unexpected pairing") }
 }
 
-async fn transport(dir: &std::path::Path, key: &SecretKey) -> Arc<MultiTransport> {
-    let bridge = crate::bridge::Bridge::new(dir.join("iroh-view"), Arc::default(), Arc::default());
-    let iroh = IrohTransport::bind(
-        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&key.to_bytes())),
-        [], Arc::new(crate::GateState::default()), bridge,
-    ).await.unwrap();
-    MultiTransport::new(iroh, [])
+async fn transport(_dir: &std::path::Path, key: &SecretKey) -> Arc<MultiTransport> {
+    MultiTransport::new(key.public().to_string(), [])
 }
 
 async fn wifi_ids(node: &RnsNode) -> Vec<personal_rns::interfaces::InterfaceId> {
@@ -247,8 +241,6 @@ async fn production_health_wrapper_retires_a_silent_cached_link_before_its_total
     client.allow(&peer_text);
     let destination = server.0.destination();
     assert!(client.learn_rns(&peer_text, &cache_rns::dest_hex(&destination), &hex(&cache_rns::vouch_destination(&kb, &destination))));
-    // Keep the unrelated iroh candidate deterministic; it has no endpoint in this fixture.
-    client.learn_contact(&peer_text, false);
     let node = client.node().unwrap();
     node.speeds().set_probe_every(Duration::from_secs(3600));
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -272,7 +264,7 @@ async fn production_health_wrapper_retires_a_silent_cached_link_before_its_total
         _ = tokio::time::sleep_until(started + Duration::from_secs(7)) => panic!("cached hello cleanup was preempted by an outer timeout"),
     }
     let result = tokio::time::timeout_at(started + Duration::from_secs(11), probe).await
-        .expect("RNS, refresh, and iroh fit the shared 10 s budget");
+        .expect("RNS and refresh fit the shared 10 s budget");
     assert!(matches!(result, crate::transport::RouteProbe::Unknown), "a silent response does not prove peer failure: {result:?}");
     assert!(node.link_id_to(&peer).is_none());
     relay.silent.store(false, Ordering::SeqCst);
@@ -309,7 +301,7 @@ fn f6_real_same_reticulum_case(force_test_epoch:bool,replace_link:bool)->bool{
     let (_engine_dir,e)=crate::route_health_tests::reproduction_engine_with_transport(client.clone());
     rt.block_on(async{
         client.start_rns(ka.clone(),e.inner.store.raw(),Arc::new(Answer),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
-        client.allow(&peer_text);let dest=server.node.destination();assert!(client.learn_rns(&peer_text,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(&kb,&dest))));client.learn_contact(&peer_text,false);
+        client.allow(&peer_text);let dest=server.node.destination();assert!(client.learn_rns(&peer_text,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(&kb,&dest))));
         client.set_probe_every(Duration::from_secs(3600));
         let node=client.node().unwrap();tokio::time::timeout(Duration::from_secs(10),async{while !node.reachable(&peer){server.node.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
         let reply=client.ask(&peer_text,Ask::Entries,&AtomicU32::new(0)).await.unwrap();assert_eq!(reply.0,b"answer");assert_eq!(client.last_via.lock().unwrap().1.get(&peer_text),Some(&Net::Reticulum));
@@ -415,8 +407,6 @@ async fn same_reticulum_contact_without_a_file_preserves_metadata_epoch() {
     client.allow(&peer_text);
     let destination = server.0.destination();
     assert!(client.learn_rns(&peer_text, &cache_rns::dest_hex(&destination), &hex(&cache_rns::vouch_destination(&kb, &destination))));
-    // Keep the unrelated iroh candidate deterministic; it has no endpoint in this fixture.
-    client.learn_contact(&peer_text, false);
     let node = client.node().unwrap();
     node.speeds().set_probe_every(Duration::from_secs(3600));
     tokio::time::timeout(Duration::from_secs(10), async {

@@ -8,8 +8,11 @@
 //! Hooks (files in a device's folder, read by the test-hooks build): `inject-removals.json` (the file list carries exactly these
 //! Removals) and `no-removed-field` (the device acts as build 54, which says nothing about unlinks).
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
+use cache_store::keys::SecretKey;
 use cache_sync::{Config, SyncEngine};
-use iroh::SecretKey;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -18,7 +21,7 @@ use std::{
 
 fn engine_on(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();

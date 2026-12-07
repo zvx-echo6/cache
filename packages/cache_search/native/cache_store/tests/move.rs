@@ -1,5 +1,5 @@
 //! The one-time move of an iroh-blobs 0.103.1 store, from the stores checked in under tests/data/ (made once by
-//! tests/gen_fixtures.rs). Nothing here needs iroh-blobs, so these tests survive its removal.
+//! tests/gen_fixtures.rs, since removed with the iroh-blobs crate it used; the fixtures stay). Nothing here needs iroh-blobs.
 
 use std::{
     fs,

@@ -1,5 +1,5 @@
-//! Two engines with Reticulum on over loopback TCP, linked with a short code over Reticulum only (the code has no iroh address;
-//! iroh has no relay or lookup): a file syncs, then a 150 MB file is cut off half way and resumes from the windows
+//! Two engines with Reticulum on over loopback TCP, linked with a short code over Reticulum: a file syncs, then a 150 MB file is cut off
+//! half way and resumes from the windows
 //! already verified.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
@@ -17,9 +17,8 @@ fn link_sync_cut_and_resume_over_reticulum() {
     std::fs::write(fa.join("notes.txt"), "first").unwrap();
 
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
-    let a = engine(&da, "Desk", Some(port), None, None);
-    let b = engine(&db, "Phone", None, Some(port), None);
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
 
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     let linked = call(&b, "link", json!({"code": code}));
@@ -33,7 +32,7 @@ fn link_sync_cut_and_resume_over_reticulum() {
     call(&b, "share_join", json!({"id": id, "path": fb}));
     call(&b, "sync_now", json!({}));
     wait("the file on B", 90, || fb.join("notes.txt").exists());
-    assert_eq!(via(&b, "Desk").as_deref(), Some("reticulum"), "Reticulum answered, not iroh");
+    assert_eq!(via(&b, "Desk").as_deref(), Some("reticulum"), "Reticulum answered");
 
     // 150 MB: cut off part way, then resumed.
     let big = random(150 * 1024 * 1024, 9);
@@ -54,7 +53,7 @@ fn link_sync_cut_and_resume_over_reticulum() {
     wait("the transfer to stop", 60, || call(&b, "status", json!({}))["transfer"].is_null());
     assert!(!fb.join("big.bin").exists());
 
-    let a = engine(&da, "Desk", Some(port), None, None);
+    let a = engine(&da, "Desk", Some(port), None);
     call(&b, "set_policy", json!({"network": true}));
     let mut first_after = None;
     let start = Instant::now();

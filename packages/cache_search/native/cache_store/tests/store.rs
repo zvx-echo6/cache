@@ -332,7 +332,7 @@ fn export_copy_reflink_and_move() {
     assert!(leftovers.is_empty());
 }
 
-/// Condition 1 of the plan review: the iroh bridge's view references the store's data files, so the store must not delete,
+/// An outside view (the iroh bridge, now gone) references the store's data files, so the store must not delete,
 /// move or rewrite a file the view reads. Here the view is a set of hashes the test controls.
 #[test]
 fn files_an_outside_view_reads_are_never_deleted_moved_or_rewritten() {

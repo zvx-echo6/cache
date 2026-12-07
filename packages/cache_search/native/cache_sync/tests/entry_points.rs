@@ -1,5 +1,4 @@
-//! Entry points in the engine (step 4, part 2): the four calls and the file they keep, the list between linked devices (over iroh
-//! and over Reticulum), start-up from the file, the background mode with no Wi-Fi auto, and a peer's `via` through an entry point.
+//! Entry points in the engine (step 4, part 2): the four calls and the file they keep, the list between linked devices (over Reticulum), start-up from the file, the background mode with no Wi-Fi auto, and a peer's `via` through an entry point.
 //! Stand-in rnsds (Prns transport nodes keyed with IFAC, on loopback) take the place of a real rnsd.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
@@ -14,11 +13,10 @@ const PASS1: &str = "pass-one-test-value-7f3a";
 const SECRET: &str = "sekret-pass-123-do-not-print";
 
 /// An engine with Reticulum as `reticulum` says (true, or "entries"), no interfaces of the test block but those the file or the
-/// calls give, and no iroh lookups.
+/// calls give.
 fn engine_entries(dir: &Path, name: &str, reticulum: Value) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "reticulum": reticulum, "rns_interfaces": {},
+        "dir": dir, "name": name, "interval_secs": 5, "reserve_bytes": 0, "reticulum": reticulum, "rns_interfaces": {},
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
@@ -77,9 +75,8 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<String> {
 fn pair_over_reticulum(tmp: &Path) -> (SyncEngine, SyncEngine, std::path::PathBuf, std::path::PathBuf) {
     let (da, db) = (tmp.join("a"), tmp.join("b"));
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
-    let a = engine(&da, "Desk", Some(port), None, None);
-    let b = engine(&db, "Phone", None, Some(port), None);
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     wait("both sides to hold the address", 20, || saved_peer(&da)["rns"]["dest"].is_string() && saved_peer(&db)["rns"]["dest"].is_string());
@@ -90,7 +87,7 @@ fn pair_over_reticulum(tmp: &Path) -> (SyncEngine, SyncEngine, std::path::PathBu
 fn the_calls_add_edit_switch_and_remove_and_the_file_follows() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("a");
-    let a = old_engine(&dir, "Desk", None);
+    let a = engine(&dir, "Desk", None, None);
     assert!(list(&a).is_empty());
 
     // What is refused, in plain words.
@@ -156,7 +153,7 @@ fn the_calls_add_edit_switch_and_remove_and_the_file_follows() {
     a.close();
 
     // The list is this device's own configuration: it is there after a restart.
-    let a = old_engine(&dir, "Desk", None);
+    let a = engine(&dir, "Desk", None, None);
     assert_eq!(list(&a).len(), 1);
     a.close();
 }
@@ -165,7 +162,7 @@ fn the_calls_add_edit_switch_and_remove_and_the_file_follows() {
 fn the_passphrase_never_appears_in_any_output_or_in_the_log() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("a");
-    let a = old_engine(&dir, "Desk", None);
+    let a = engine(&dir, "Desk", None, None);
     let seen = std::cell::RefCell::new(String::new());
     let note = |v: &Value| seen.borrow_mut().push_str(&v.to_string());
     let args = json!({"host": "rt.example.net", "port": 4965, "private": true, "network_name": "net-one", "passphrase": SECRET});
@@ -297,37 +294,12 @@ fn an_entry_added_on_one_device_reaches_the_other_over_reticulum_and_its_node_at
 }
 
 #[test]
-fn the_list_reaches_a_device_linked_over_iroh_too() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let a = old_engine(&da, "Desk", None);
-    let b = old_engine(&db, "Phone", None);
-    let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
-    assert!(code.starts_with("CACHE1-"));
-    call(&b, "link", json!({"code": code}));
-    let id = add(&a, "rt.example.net", 4965, Some("net-one"), Some(SECRET));
-    wait("the entry on B over iroh", 60, || {
-        call(&b, "sync_now", json!({}));
-        find(&b, &id).is_some()
-    });
-    assert_eq!(records(&db)[0]["passphrase"], SECRET);
-    assert!(call(&b, "test_asked", json!({}))["entries"].as_u64().unwrap() >= 1);
-    // The list is the same on both from here: nothing more is asked.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let asked = call(&b, "test_asked", json!({}))["entries"].as_u64().unwrap();
-    call(&b, "sync_now", json!({}));
-    std::thread::sleep(std::time::Duration::from_secs(8));
-    assert_eq!(call(&b, "test_asked", json!({}))["entries"].as_u64().unwrap(), asked, "equal lists: not asked again");
-    a.close();
-    b.close();
-}
-
-#[test]
 fn changes_made_on_both_devices_at_once_end_as_the_same_list() {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let a = old_engine(&da, "Desk", None);
-    let b = old_engine(&db, "Phone", None);
+    let port = free_port();
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     // One entry both have, then each edits it and adds one of its own while they are apart (nothing synced between).
@@ -371,8 +343,9 @@ fn changes_made_on_both_devices_at_once_end_as_the_same_list() {
 fn the_same_address_entered_on_two_devices_at_once_ends_as_one_entry_and_stays() {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let a = old_engine(&da, "Desk", None);
-    let b = old_engine(&db, "Phone", None);
+    let port = free_port();
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
     // Each enters the address while the devices are not linked (so neither can have the other's yet), B's a little later.
     let ida = add(&a, "rt.example.net", 4965, None, None);
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -418,8 +391,9 @@ fn the_same_address_entered_on_two_devices_at_once_ends_as_one_entry_and_stays()
 fn a_device_that_does_not_say_entries_v_is_not_asked_for_its_list() {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let a = old_engine(&da, "Desk", None);
-    let b = old_engine(&db, "Phone", None);
+    let port = free_port();
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     // A acts as a build from before entry points: its file list has no `entries_v`.
@@ -448,8 +422,9 @@ fn a_device_that_does_not_say_entries_v_is_not_asked_for_its_list() {
 fn only_a_linked_device_is_answered() {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let a = old_engine(&da, "Desk", None);
-    let b = old_engine(&db, "Phone", None);
+    let port = free_port();
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     let id = add(&a, "rt.example.net", 4965, Some("net-one"), Some(SECRET));
@@ -459,7 +434,7 @@ fn only_a_linked_device_is_answered() {
     assert_eq!(got["refused"], false);
     assert_eq!(got["list"].as_array().unwrap().iter().filter(|r| r["id"] == id).count(), 1);
     // A device that is not linked is refused, and is told nothing of what the list holds.
-    let stranger = iroh_like_id();
+    let stranger = device_key_like_id();
     let got = call(&a, "test_answer_entries", json!({"peer": stranger}));
     assert_eq!(got["refused"], true);
     assert!(!got.to_string().contains(SECRET) && !got.to_string().contains("rt.example.net"));
@@ -468,7 +443,7 @@ fn only_a_linked_device_is_answered() {
 }
 
 /// A device id that nobody linked: the text of a key.
-fn iroh_like_id() -> String {
+fn device_key_like_id() -> String {
     "0".repeat(64)
 }
 
@@ -478,7 +453,6 @@ fn a_peer_reached_through_an_entry_point_is_said_to_be_so_in_the_status() {
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
     let p1 = free_port();
     let _s1 = rnsd::server(p1, Some((NAME1, PASS1)));
-    rns_only_dirs(&[&da, &db]);
     // Neither device has any way to the other but the rnsd both entered: the same entry, in both files from the start.
     let id = "44444444444444444444444444444444";
     let record = json!([{"id": id, "host": "127.0.0.1", "port": p1, "private": true, "network_name": NAME1, "passphrase": PASS1, "on": true,

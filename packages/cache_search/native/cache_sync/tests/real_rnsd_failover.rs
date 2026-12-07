@@ -1,6 +1,5 @@
 //! Step 4 proof (b) against the real test rnsds on cache-build-1: failover between two entry points. Two linked engines each have
-//! entries for hub1 AND hub2 (both rnsds running, not joined), Reticulum in the "entries" mode (no Wi-Fi auto), and iroh given
-//! nothing to find the other with (no relay, DHT, mDNS or lookup, and the link code carries no iroh address). A 30 MB file starts
+//! entries for hub1 AND hub2 (both rnsds running, not joined), Reticulum in the "entries" mode (no Wi-Fi auto). A 30 MB file starts
 //! to sync; mid-sync hub1 is stopped (`~/rns4/run.sh stop hub1`, run by this test); the sync must carry on through hub2 and the
 //! file arrive whole.
 //!
@@ -73,7 +72,6 @@ fn proof_b_failover_from_hub1_to_hub2_mid_sync() {
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
     let (fa, fb) = (tmp.path().join("folder-a"), tmp.path().join("folder-b"));
     std::fs::create_dir_all(&fa).unwrap();
-    rns_only_dirs(&[&da, &db]);
     for d in [&da, &db] {
         std::fs::write(d.join("entry_points.json"), records().to_string()).unwrap();
     }

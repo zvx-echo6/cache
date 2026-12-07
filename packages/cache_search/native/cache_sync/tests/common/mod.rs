@@ -10,26 +10,14 @@ pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// An engine with Reticulum on and the given TCP block. iroh has no relay, DHT, mDNS or lookup: it can only reach a device
-/// whose address it was given (a link code's), so a code with that address taken out leaves Reticulum the only way.
-pub fn engine(dir: &Path, name: &str, listen: Option<u16>, connect: Option<u16>, iroh_port: Option<u16>) -> SyncEngine {
+/// An engine with Reticulum on and the given TCP block.
+pub fn engine(dir: &Path, name: &str, listen: Option<u16>, connect: Option<u16>) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "port": iroh_port, "reticulum": true,
+        "dir": dir, "name": name, "interval_secs": 5, "reserve_bytes": 0, "reticulum": true,
         "rns_interfaces": {
             "tcp_listen": listen.map(|p| format!("127.0.0.1:{p}")),
             "tcp_connect": connect.map(|p| format!("127.0.0.1:{p}")),
         },
-    }))
-    .unwrap();
-    SyncEngine::open(cfg).unwrap()
-}
-
-/// An engine with Reticulum off (as a build before 55 behaves), on a fixed iroh port.
-pub fn old_engine(dir: &Path, name: &str, iroh_port: Option<u16>) -> SyncEngine {
-    let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "port": iroh_port,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
@@ -163,15 +151,6 @@ pub fn brief(e: &SyncEngine) -> String {
     format!("peers={} log={}", st["peers"], st["log"].to_string().chars().take(1500).collect::<String>())
 }
 
-/// Makes both devices leave their iroh address out of a short code's pairing (iroh then cannot find the other device, so
-/// everything after the link can only go over Reticulum).
-pub fn rns_only_dirs(dirs: &[&Path]) {
-    for d in dirs {
-        std::fs::create_dir_all(d).unwrap();
-        std::fs::write(d.join("no-iroh-in-hello"), b"").unwrap();
-    }
-}
-
 /// Another stand-in for rnsd, as the entry-point tests use it: a Prns transport node that listens on `listen`, keyed with IFAC
 /// when `ifac` is given (network name, passphrase) and announcing a destination of its own every second (so bytes keep arriving
 /// on a client's connection, as on an rnsd with traffic). Dropping the returned sender stops it.
@@ -247,4 +226,17 @@ pub mod rnsd {
         ready_rx.recv().unwrap();
         stop_tx
     }
+}
+
+/// The address of a stand-in rnsd (a Prns transport node) that every engine of the test process connects to, started on first use
+/// and kept for the life of the process. Engines that only know each other through it find each other with Reticulum path requests,
+/// as devices do through an entry point.
+pub fn hub() -> String {
+    static HUB: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let port = *HUB.get_or_init(|| {
+        let port = free_port();
+        std::mem::forget(rnsd::server(port, None));
+        port
+    });
+    format!("127.0.0.1:{port}")
 }

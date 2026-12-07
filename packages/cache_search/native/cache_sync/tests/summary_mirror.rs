@@ -1,4 +1,4 @@
-//! Step 3 part 1 over Reticulum (loopback TCP, no iroh address anywhere): a device asks the other for a summary and, when only the
+//! Step 3 part 1 over Reticulum (loopback TCP): a device asks the other for a summary and, when only the
 //! counter moved, for the differences; it keeps a mirror of the other's view of each folder, and the merge runs against that
 //! exactly as it ran against a whole file list. The rule every test checks: after a round, the mirror equals what the other
 //! device would send as its whole list for this device (`test_view`), and the files end up as the whole comparison leaves them.
@@ -104,7 +104,6 @@ fn pair(files: &[(&str, &str)], extra_a: Value, extra_b: Value) -> Pair {
         std::fs::write(fa.join(n), t).unwrap();
     }
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
     let a = eng(&da, "Desk", Some(port), None, extra_a);
     let b = eng(&db, "Phone", None, Some(port), extra_b);
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
@@ -550,7 +549,6 @@ fn three_devices_one_away_through_several_changes_and_back_comes_back_by_differe
     std::fs::write(fa.join("two.txt"), "two").unwrap();
     // A listens; a transport node (what rnsd is on a real network) connects to it, and B and C connect to the node.
     let (port, port_mid) = (free_port(), free_port());
-    rns_only_dirs(&[&da, &db, &dc]);
     let a = eng(&da, "Desk", Some(port), None, json!({}));
     let _mid = node::transport(port_mid, port);
     let b = eng(&db, "Phone", None, Some(port_mid), json!({}));

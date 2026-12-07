@@ -1,5 +1,5 @@
 //! Nearby linking between engines with Reticulum on over loopback TCP (the test switch makes TCP count as local, as Wi-Fi does
-//! on a phone; iroh has no relay, DHT, mDNS or lookup, so everything after the pairing can only go over Reticulum).
+//! on a phone; everything after the pairing goes over Reticulum).
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;

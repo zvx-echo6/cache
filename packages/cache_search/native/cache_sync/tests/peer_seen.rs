@@ -1,13 +1,16 @@
 //! A linked device's last seen time and name: kept across a restart, and following a rename on the other device.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
-fn engine_on(dir: &Path, name: &str, port: Option<u16>) -> SyncEngine {
+fn engine_on(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 3600, "reserve_bytes": 0, "port": port,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
+        "interval_secs": 3600, "reserve_bytes": 0,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
@@ -52,9 +55,8 @@ fn wait_syncing(what: &str, secs: u64, e: &SyncEngine, other: &SyncEngine, mut o
 fn last_seen_survives_a_restart_and_a_rename_follows() {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let a = engine_on(&da, "Android device", None);
-    let b = engine_on(&db, "Phone", None);
-    let b_port = b.port().expect("B listens on a port");
+    let a = engine_on(&da, "Android device");
+    let b = engine_on(&db, "Phone");
 
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
@@ -71,7 +73,7 @@ fn last_seen_survives_a_restart_and_a_rename_follows() {
     // The round saves it just after it notes it; wait for the file before stopping.
     wait("the time in the saved file", 30, || std::fs::read_to_string(db.join("sync.json")).map(|t| t.contains("last_seen")).unwrap_or(false));
     b.close();
-    let b = engine_on(&db, "Phone", Some(b_port));
+    let b = engine_on(&db, "Phone");
     // What is saved is at most a minute behind what was shown (the write is throttled).
     assert!(peer(&b)["last_seen"].as_u64().is_some_and(|t| t + 60_000 >= seen), "last seen survives a restart");
     assert_eq!(peer(&b)["via"], "direct");
@@ -80,7 +82,7 @@ fn last_seen_survives_a_restart_and_a_rename_follows() {
     call(&a, "set_name", json!({"name": "Pixel nine"}));
     wait_syncing("B to take A's new name", 90, &b, &a, || peer(&b)["name"] == "Pixel nine");
     b.close();
-    let b = engine_on(&db, "Phone", Some(b_port));
+    let b = engine_on(&db, "Phone");
     assert_eq!(peer(&b)["name"], "Pixel nine", "the new name was saved");
     b.close();
     a.close();

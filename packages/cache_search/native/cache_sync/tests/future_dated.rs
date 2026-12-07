@@ -1,6 +1,9 @@
 //! A file dated in the future (written by a device with a wrong clock) still syncs once it has stopped changing, and a file
 //! that keeps being rewritten is held back whatever its date says.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{
@@ -10,7 +13,7 @@ use std::{
 
 fn engine(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();

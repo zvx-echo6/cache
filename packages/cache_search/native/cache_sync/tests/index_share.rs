@@ -2,13 +2,16 @@
 //! working files never travel, a device fetches only the sources it holds (`only`, replaced by `set_only`), a snapshot's
 //! manifest comes after the rest of it (`last`), and deleting a snapshot stays on the device that did it (`local_deletes`).
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str, only: Option<Value>) -> SyncEngine {
     let mut cfg = json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
         "exclude": {"indexes": ["**/.build", "**/*-shm", "**/*-journal", "**/*-wal"]},
         "local_deletes": {"indexes": ["*/*/snap"]},
@@ -128,10 +131,10 @@ fn indexes_travel_only_for_the_sources_a_device_holds() {
 }
 
 /// [only] null: fetches everything.
-fn engine_at(dir: &Path, name: &str, only: Value, port: Option<u16>) -> SyncEngine {
+fn engine_at(dir: &Path, name: &str, only: Value) -> SyncEngine {
     let mut cfg = json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false, "interval_secs": 5,
-        "reserve_bytes": 0, "port": port,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() }, "interval_secs": 5,
+        "reserve_bytes": 0,
         "exclude": {"indexes": ["*/*/.build", ".local", "**/*-shm", "**/*-wal", "**/*-journal"]},
         "local_deletes": {"indexes": ["*/*/snap"]},
         "last": {"indexes": ["*/*/snap/*/manifest.json"]},
@@ -153,9 +156,8 @@ fn a_snapshot_the_core_removed_is_not_fetched_back() {
     snapshot(&ia, "zim/Z2", "bad");
     write(&ia.join(".local/rejected.json"), "[]");
     std::fs::create_dir_all(&ib).unwrap();
-    let a = engine_at(&da, "Desk", json!(null), None);
-    let b = engine_at(&db, "Phone", json!(["zim/Z1"]), None);
-    let b_port = b.port().unwrap();
+    let a = engine_at(&da, "Desk", json!(null));
+    let b = engine_at(&db, "Phone", json!(["zim/Z1"]));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     call(&a, "share_add", json!({"id": "indexes", "name": "Search indexes", "path": ia}));
@@ -167,7 +169,7 @@ fn a_snapshot_the_core_removed_is_not_fetched_back() {
     // B's sync stops (the app is closed); its core finds the snapshot unusable and removes it; B starts again.
     b.close();
     std::fs::remove_dir_all(ib.join("zim/Z1/snap/bad")).unwrap();
-    let b = engine_at(&db, "Phone", json!(["zim/Z1"]), Some(b_port));
+    let b = engine_at(&db, "Phone", json!(["zim/Z1"]));
     rounds(&a, &b);
     rounds(&a, &b);
     assert!(!ib.join("zim/Z1/snap/bad").exists(), "not fetched back");
@@ -202,7 +204,7 @@ fn the_hidden_files_a_snapshot_needs_travel_and_no_others() {
     let open = |dir: &Path, name: &str| {
         SyncEngine::open(
             serde_json::from_value::<Config>(json!({
-                "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false, "interval_secs": 5,
+                "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() }, "interval_secs": 5,
                 "reserve_bytes": 0,
                 "hidden": {"indexes": ["*/*/snap/*/.managed.json", "*/*/snap/*/.tantivy-meta.lock"]},
             }))

@@ -1,13 +1,16 @@
 //! set_only while a sync round is part way through a rescan of the same share: the deletes it makes fetchable again must not be
 //! written back by that round (they were, now and then: index_share timed out at "Z1's b2 again on B", run 41408966024).
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str, only: Option<Value>) -> SyncEngine {
     let mut cfg = json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
         "local_deletes": {"indexes": ["*/*/snap"]},
     });

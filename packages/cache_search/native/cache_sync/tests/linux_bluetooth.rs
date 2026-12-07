@@ -25,7 +25,7 @@ fn linux_capability_reports_bluez_without_opening_a_radio() {
 }
 
 #[test]
-fn an_iroh_only_engine_does_not_claim_a_linux_bluetooth_adapter() {
+fn an_engine_without_reticulum_does_not_claim_a_linux_bluetooth_adapter() {
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path(), false);
     let status = e.call("bluetooth_status", &json!({})).unwrap();

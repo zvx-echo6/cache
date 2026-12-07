@@ -14,6 +14,9 @@
 //! must not take the removal in that round, or its notebook engine sees the file gone with no marker and writes it back. A
 //! share's deletions wait for a round in which every fetch from that share came.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{
@@ -23,7 +26,7 @@ use std::{
 
 fn engine(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();

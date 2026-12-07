@@ -1,6 +1,9 @@
 //! The file that holds the links and shares (`sync.json`): a damaged one never costs the links when a good copy exists, is
 //! never deleted or overwritten, and one that cannot be read at all stops the start instead of being saved over.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -9,7 +12,7 @@ const GARBAGE: &[u8] = b"{\"name\": \"Phone\", \"peers\": [{\"id";
 
 fn config(dir: &Path, name: &str) -> Config {
     serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap()

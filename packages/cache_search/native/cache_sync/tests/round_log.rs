@@ -41,7 +41,6 @@ fn idle_devices_say_no_round_and_a_change_says_its_notice_and_the_round_it_made(
     std::fs::create_dir_all(&fb).unwrap();
     put(&fa.join("first.txt"), b"one");
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
     let a = eng(&da, "Desk", Some(port), None);
     let b = eng(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();

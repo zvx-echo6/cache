@@ -183,7 +183,6 @@ fn pair_with(ids: &[&str], files: &[(&str, &str, &str)], extra_b: Value) -> T {
     let port = free_port();
     let delay = Arc::new(AtomicU64::new(1));
     let pport = proxy(port, delay.clone());
-    rns_only_dirs(&[&da, &db]);
     let a = eng(&da, "Desk", Some(port), None);
     let b = eng_with(&db, "Phone", None, Some(pport), extra_b);
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();

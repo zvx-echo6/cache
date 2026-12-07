@@ -7,13 +7,16 @@
 //! - a rename of a file that arrived moments ago (it keeps that file's time, so it is still settling) was listed as a delete
 //!   in one scan and as a new file only in the next, so the other device deleted first in any order.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();

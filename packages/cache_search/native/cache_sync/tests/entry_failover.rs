@@ -40,7 +40,6 @@ fn a_30_mb_sync_carries_on_through_the_other_entry_when_the_one_in_use_stops() {
     let (p1, p2) = (free_port(), free_port());
     let s1 = rnsd::server(p1, Some((NAME1, PASS1)));
     let s2 = rnsd::server(p2, Some((NAME2, PASS2)));
-    rns_only_dirs(&[&da, &db]);
     let rec = |id: &str, port: u16, name: &str, pass: &str| {
         json!({"id": id, "host": "127.0.0.1", "port": port, "private": true, "network_name": name, "passphrase": pass, "on": true,
                "cap_bytes": 50 * 1024 * 1024, "t": 1_790_000_000_000u64, "dev": "dev-x"})

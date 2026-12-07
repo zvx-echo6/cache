@@ -2,13 +2,16 @@
 //! each linked device (`share_items`), Sync now for one device, one shared folder or one item (`sync_now` with a scope), what
 //! this device calls a linked device (`set_peer_name`), and a linked device's free space in the status.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str, interval: u64, off: Option<Value>) -> SyncEngine {
     let mut cfg = json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": interval, "reserve_bytes": 0,
     });
     if let Some(o) = off {
@@ -201,7 +204,7 @@ fn a_gated_folder_offers_only_its_allowed_files_and_still_receives_everything() 
 
     // A's photos folder offers only shared.jpg from its start; B is not gated.
     let cfg_a = json!({
-        "dir": da, "name": "Desk", "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": da, "name": "Desk", "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0,
         "gate": {"nb": {"dir": "photos", "allow": ["photos/shared.jpg"]}},
     });

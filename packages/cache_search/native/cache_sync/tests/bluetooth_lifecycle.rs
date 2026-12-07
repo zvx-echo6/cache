@@ -30,7 +30,7 @@ fn mobile_callbacks_are_revoked_on_stop_and_engine_close() {
 }
 
 #[test]
-fn an_iroh_only_engine_does_not_create_a_bluetooth_session() {
+fn an_engine_without_reticulum_does_not_create_a_bluetooth_session() {
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path(), false);
     assert!(e.call("bluetooth_start", &json!({})).is_err());

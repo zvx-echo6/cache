@@ -1,5 +1,5 @@
-//! Reticulum AND iroh both usable (as on a phone): the unlinked device still drops the link after two refusals apart, even
-//! though the unlinking device is freshly installed and its iroh Gate says 409 "links reset" (7-day grace) to a key not linked.
+//! Over Reticulum, the unlinked device still drops the link after two refusals apart, even though the unlinking device is freshly
+//! installed (it has no history of its own, only the list of devices it unlinked).
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
@@ -12,14 +12,14 @@ fn peers(e: &cache_sync::SyncEngine) -> Vec<Value> {
 }
 
 #[test]
-fn unlinked_device_drops_the_link_with_iroh_and_reticulum_both_on() {
+fn unlinked_device_drops_the_link_over_reticulum() {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
-    let (pa, pb, rns_port) = (free_port(), free_port(), free_port());
+    let rns_port = free_port();
     std::fs::create_dir_all(&db).unwrap();
     std::fs::write(db.join("unlink-interval-ms"), "1500").unwrap();
-    let a = engine(&da, "Desk", Some(rns_port), None, Some(pa));
-    let b = engine(&db, "Phone", None, Some(rns_port), Some(pb));
+    let a = engine(&da, "Desk", Some(rns_port), None);
+    let b = engine(&db, "Phone", None, Some(rns_port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     wait("both sides to hold the address", 30, || saved_peer(&da)["rns"]["dest"].is_string() && saved_peer(&db)["rns"]["dest"].is_string());

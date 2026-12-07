@@ -2,8 +2,7 @@
 //! hops. A has an entry for hub1 only, B for hub2 only (hub2-chained is running, hub2 is stopped, so the two rnsds are joined and
 //! an announce crosses both). Each engine is held to its OWN entry: the `no-entries-v` hook makes it act as a build that does not
 //! say its entry list changed, so neither asks for the other's list and neither gets an entry on the other's rnsd. Reticulum is in
-//! the "entries" mode (no Wi-Fi auto), and iroh is given nothing (no relay, DHT, mDNS or lookup; no iroh address in the hello; the
-//! short link code carries none), so the only way to each other is the standard path request answered through the chain.
+//! the "entries" mode (no Wi-Fi auto), so the only way to each other is the standard path request answered through the chain.
 //!
 //! Asserts: the engines link (a short code, so a path request through the rnsds and no direct path: they share no rnsd), a small
 //! file syncs whole, the link is up, each side's `via` for the other is its own entry, and the hop count the node's routing table
@@ -78,7 +77,6 @@ fn proof_g_two_devices_through_the_chained_rnsds_are_more_than_one_hop_apart() {
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
     let (fa, fb) = (tmp.path().join("folder-a"), tmp.path().join("folder-b"));
     std::fs::create_dir_all(&fa).unwrap();
-    rns_only_dirs(&[&da, &db]);
     std::fs::write(da.join("entry_points.json"), json!([record(ID1, "HUB1")]).to_string()).unwrap();
     std::fs::write(db.join("entry_points.json"), json!([record(ID2, "HUB2")]).to_string()).unwrap();
     // Each device keeps its own entry list: it does not say its list changed, so the other never asks for it.
@@ -93,7 +91,7 @@ fn proof_g_two_devices_through_the_chained_rnsds_are_more_than_one_hop_apart() {
     stamp(&t0, &format!("A (hub1 only): {:?}  B (hub2-chained only): {:?}", entry_status(&a), entry_status(&b)));
 
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
-    assert!(code.starts_with("CACHE-") && !code.starts_with("CACHE1-"), "a short (Reticulum only) code: no iroh address, so no direct path");
+    assert!(code.starts_with("CACHE-") && !code.starts_with("CACHE1-"), "a short (Reticulum) code");
     assert_eq!(call(&b, "link", json!({"code": code}))["name"], "Desk");
     stamp(&t0, "linked over Reticulum through the chained rnsds");
 

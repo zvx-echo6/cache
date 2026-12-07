@@ -102,7 +102,6 @@ fn pair_with_cap(files: &[(&str, usize)], cap: u64) -> T {
     }
     let p1 = free_port();
     let rnsd = rnsd::server(p1, Some((NAME1, PASS1)));
-    rns_only_dirs(&[&da, &db]);
     let record = json!([{"id": ID, "host": "127.0.0.1", "port": p1, "private": true, "network_name": NAME1, "passphrase": PASS1, "on": true,
                          "cap_bytes": cap, "t": 1_790_000_000_000u64, "dev": "dev-x"}])
     .to_string();

@@ -3,13 +3,16 @@
 //! settings log with Match and Send mine), and secrets for one device (`set_secrets`, `take_secrets`): sent only to that
 //! device, only when asked, and never written to disk.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str, with: Value) -> SyncEngine {
     let cfg = json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0, "with": with,
     });
     SyncEngine::open(serde_json::from_value::<Config>(cfg).unwrap()).unwrap()

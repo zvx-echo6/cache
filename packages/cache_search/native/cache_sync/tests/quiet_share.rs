@@ -1,13 +1,16 @@
 //! A share the app lists in its own words (`quiet`: the notebooks) puts no line per file in the Activity: no "got <file>" naming
 //! a person's notebook file. Another share still says each file it gets.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 fn engine(dir: &Path, name: &str, quiet: &[&str]) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": 5, "reserve_bytes": 0, "quiet": quiet,
     }))
     .unwrap();

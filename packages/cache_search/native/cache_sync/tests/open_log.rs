@@ -18,7 +18,7 @@ fn an_open_says_its_steps_in_order_and_taking_them_clears_them() {
     for l in &lines {
         println!("{l}");
     }
-    let steps = ["started", "links loaded", "identity loaded", "endpoint bound", "blob store opened", "state saved", "done"];
+    let steps = ["started", "links loaded", "identity loaded", "network ready", "blob store opened", "state saved", "done"];
     assert_eq!(lines.len(), steps.len(), "{lines:?}");
     for (l, want) in lines.iter().zip(steps) {
         assert!(l.starts_with(&format!("sync open: {want} +")) && l.ends_with(" ms"), "{l}");

@@ -5,6 +5,9 @@
 //! (`store-share/<layer>/<device>.sqlite`, `regions-share/<device>.json`, `places-share/<build>/<device>.sqlite`) and a record of
 //! what it deleted. Real engines, the app's real patterns, and an old build's engine that still syncs the live files.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -28,8 +31,8 @@ fn app_patterns() -> Value {
 fn engine(dir: &Path, name: &str, exclude: bool) -> SyncEngine {
     let ex = if exclude { app_patterns() } else { json!({}) };
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "port": null, "exclude": ex,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
+        "interval_secs": 5, "reserve_bytes": 0, "exclude": ex,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()

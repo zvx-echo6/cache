@@ -25,7 +25,7 @@ fn the_thresholds_are_the_designs() {
     assert_eq!(classify(Some(20), None, Some(100_000)), Speed::Fast);
     assert_eq!(classify(Some(20), None, Some(10_000_000)), Speed::Fast);
     assert_eq!(classify(Some(1000), Some(5_000_000.0), Some(10_000_000)), Speed::Medium);
-    // Nothing known: the class of a path nothing is known against (iroh counts as fast).
+    // Nothing known: the class of a path nothing is known against (a path with no measurement counts as fast).
     assert_eq!(classify(None, None, None), Speed::Fast);
     assert_eq!(Speed::Slow.as_str(), "slow");
     assert_eq!(Speed::Medium.as_str(), "medium");

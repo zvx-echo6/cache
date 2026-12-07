@@ -1,60 +1,31 @@
-//! Link codes between build 54 and later builds: a device with Reticulum shows a short code, which build 54 rejects (accepted);
-//! a new build still reads a `CACHE1-` code from build 54 and links over iroh.
+//! Link codes after iroh was removed: a device with Reticulum shows a short code (never a `CACHE1-` one), and a `CACHE1-` code from
+//! an older Cache is refused with a plain message, not a crash.
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
 use common::*;
-use iroh::EndpointAddr;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-// Frozen from build-1.1.0-54 (cache_sync/src/lib.rs): the LinkCode struct, its encode and decode_code.
-#[derive(Debug, Serialize, Deserialize)]
-struct LinkCode {
-    a: EndpointAddr,
-    t: String,
-    n: String,
-}
-
-const CODE_PREFIX: &str = "CACHE1-";
-
-fn encode_code(c: &LinkCode) -> String {
-    format!("{CODE_PREFIX}{}", data_encoding::BASE32_NOPAD.encode(&serde_json::to_vec(c).unwrap()))
-}
-
-fn decode_code(s: &str) -> Result<LinkCode, String> {
-    let s: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
-    let Some(body) = s.strip_prefix(CODE_PREFIX) else { return Err("not a code".into()) };
-    let bytes = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).map_err(|_| "damaged".to_string())?;
-    serde_json::from_slice(&bytes).map_err(|_| "damaged".to_string())
-}
-
 #[test]
-fn build_54_rejects_a_short_code() {
-    // Accepted: a build before 55 cannot link by a short code (its links carry over through iroh).
+fn a_device_with_reticulum_shows_a_short_code() {
     let tmp = tempfile::tempdir().unwrap();
     let port = free_port();
-    let a = engine(&tmp.path().join("a"), "Desk", Some(port), None, None);
+    let a = engine(&tmp.path().join("a"), "Desk", Some(port), None);
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     assert!(code.starts_with("CACHE-") && !code.starts_with("CACHE1-"), "{code}");
-    assert!(decode_code(&code).is_err(), "build 54 does not read a short code");
     a.close();
 }
 
 #[test]
-fn a_new_build_reads_a_build_54_code_and_links_over_iroh() {
+fn a_cache1_code_from_an_older_cache_is_refused_plainly() {
     let tmp = tempfile::tempdir().unwrap();
     let port = free_port();
-    // The shower is a build before Reticulum; the reader is new, with Reticulum on.
-    let a = old_engine(&tmp.path().join("a"), "Desk", None);
-    let b = engine(&tmp.path().join("b"), "Phone", None, Some(port), None);
-    let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
-    // As build 54 writes it: the frozen struct, no `r`.
-    let old = encode_code(&decode_code(&code).unwrap());
-    assert!(!old.contains("R\""), "no r field");
-    let linked = call(&b, "link", json!({"code": old}));
-    assert_eq!(linked["name"], "Desk");
-    assert_eq!(call(&b, "status", json!({}))["peers"].as_array().unwrap().len(), 1);
-    a.close();
+    let b = engine(&tmp.path().join("b"), "Phone", None, Some(port));
+    // What an older Cache showed: CACHE1- and base32 of its address, token and name.
+    let old = format!("CACHE1-{}", data_encoding::BASE32_NOPAD.encode(br#"{"a":{"id":"00","addrs":[]},"t":"TOK","n":"Desk"}"#));
+    let err = b.call("link", &json!({"code": old})).unwrap_err();
+    assert_eq!(err.to_string(), "This link code is from an older Cache; ask for a new one");
+    assert_eq!(cache_sync::error_kind(&err), Some("link_code_older"));
+    assert_eq!(call(&b, "status", json!({}))["peers"].as_array().unwrap().len(), 0);
     b.close();
 }

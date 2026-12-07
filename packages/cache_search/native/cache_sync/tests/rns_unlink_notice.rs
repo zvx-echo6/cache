@@ -1,4 +1,4 @@
-//! Over Reticulum only (no iroh address anywhere), a device that was unlinked learns it: the device that unlinked it answers its
+//! Over Reticulum only, a device that was unlinked learns it: the device that unlinked it answers its
 //! signed hello "not linked", the asking side records a 403, and after two of them at least the interval apart (a hook shortens
 //! the ten minutes) it drops the link. A stranger (never linked) is never told, and a device kept 30 days is forgotten.
 #![cfg(any(target_os = "linux", target_os = "android"))]
@@ -31,10 +31,9 @@ fn linked() -> Pair {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
     std::fs::write(db.join("unlink-interval-ms"), "1500").unwrap();
-    let a = engine(&da, "Desk", Some(port), None, None);
-    let b = engine(&db, "Phone", None, Some(port), None);
+    let a = engine(&da, "Desk", Some(port), None);
+    let b = engine(&db, "Phone", None, Some(port));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     wait("both sides to hold the address", 30, || saved_peer(&da)["rns"]["dest"].is_string() && saved_peer(&db)["rns"]["dest"].is_string());
@@ -79,7 +78,7 @@ fn a_stranger_is_never_told_not_linked() {
     let mut v = saved(&p.da);
     v["peers"] = json!([]);
     std::fs::write(p.da.join("sync.json"), serde_json::to_vec(&v).unwrap()).unwrap();
-    let a = engine(&p.da, "Desk", Some(p.port), None, None);
+    let a = engine(&p.da, "Desk", Some(p.port), None);
     rounds(&p.b, 6);
     assert_eq!(peers(&p.b).len(), 1, "B keeps A: a device A never linked gets no answer at all, not 'not linked'");
     a.close();
@@ -96,7 +95,7 @@ fn a_former_device_is_forgotten_after_30_days_and_relinking_clears_it() {
     let mut v = saved(&p.da);
     v["former"][0]["t"] = json!(1_000);
     std::fs::write(p.da.join("sync.json"), serde_json::to_vec(&v).unwrap()).unwrap();
-    let a = engine(&p.da, "Desk", Some(p.port), None, None);
+    let a = engine(&p.da, "Desk", Some(p.port), None);
     rounds(&p.b, 6);
     assert_eq!(peers(&p.b).len(), 1, "B is not told after 30 days");
     // Linked again: the former entry is gone. (B's code to A.)

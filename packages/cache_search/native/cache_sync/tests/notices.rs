@@ -1,4 +1,4 @@
-//! Step 3 part 2 over Reticulum (loopback TCP, no iroh address anywhere): a device that changes a folder tells the linked devices
+//! Step 3 part 2 over Reticulum (loopback TCP): a device that changes a folder tells the linked devices
 //! that keep it ("folder F is at counter N", a notice); the one that gets it asks for a summary at once. A device that answers
 //! summaries and is reached over Reticulum has no timer round: it is asked when a notice makes it due, when it is reachable
 //! again, every safety interval (15 minutes; `safety_secs` here), and on Sync now. Any other device keeps today's timer round.
@@ -130,7 +130,6 @@ fn pair(files: &[(&str, &str)], hooks_a: &[&str], hooks_b: &[&str], ta: (u64, u6
         put(&fa.join(n), t.as_bytes());
     }
     let port = free_port();
-    rns_only_dirs(&[&da, &db]);
     for h in hooks_a {
         std::fs::write(da.join(h), b"").unwrap();
     }

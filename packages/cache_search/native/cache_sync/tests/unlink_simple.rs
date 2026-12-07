@@ -7,6 +7,9 @@
 //! `grace-ms` on the device that answers, `no-unlink-on-403` (the device acts as an older build, which never acts on a 403) and
 //! `hold-write` (a rewrite of sync.json is held part way, and says so with `hold-write.held`).
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{
@@ -14,10 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn engine_on(dir: &Path, name: &str, port: Option<u16>) -> SyncEngine {
+fn engine_on(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "port": port,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
+        "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
@@ -70,7 +73,6 @@ struct Pair {
     b: SyncEngine,
     a_id: String,
     b_id: String,
-    a_port: u16,
 }
 
 /// Two linked devices. A's grace is 1 ms (so it is a healthy A as soon as it starts), B's interval is 1.5 s unless `interval`
@@ -85,9 +87,8 @@ fn linked(interval: &str) -> Pair {
     std::fs::write(folder.join("note.txt"), "my note").unwrap();
     std::fs::write(da.join("grace-ms"), "1").unwrap();
     std::fs::write(db.join("unlink-interval-ms"), interval).unwrap();
-    let a = engine_on(&da, "Desk", None);
-    let a_port = a.port().unwrap();
-    let b = engine_on(&db, "Phone", None);
+    let a = engine_on(&da, "Desk");
+    let b = engine_on(&db, "Phone");
     call(&b, "share_add", json!({"path": folder, "name": "Mine"}));
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
@@ -96,7 +97,7 @@ fn linked(interval: &str) -> Pair {
         peers(&a).first().map(|p| p["unconfirmed"] == false).unwrap_or(false)
     });
     let (a_id, b_id) = (peers(&b)[0]["id"].as_str().unwrap().to_string(), peers(&a)[0]["id"].as_str().unwrap().to_string());
-    Pair { _tmp: tmp, da, db, folder, a, b, a_id, b_id, a_port }
+    Pair { _tmp: tmp, da, db, folder, a, b, a_id, b_id }
 }
 
 fn kept(p: &Pair) {
@@ -136,9 +137,9 @@ fn one_refusal_does_not_drop_the_link() {
 #[test]
 fn a_restart_of_the_other_device_does_not_drop_the_link() {
     let mut p = linked("1500");
-    let (da, port) = (p.da.clone(), p.a_port);
+    let da = p.da.clone();
     p.a.close();
-    p.a = engine_on(&da, "Desk", Some(port));
+    p.a = engine_on(&da, "Desk");
     // A healthy load: A still lists B, so it answers B; B keeps A well past the interval.
     wait("B reaching A again", 60, &[&p.a, &p.b], || {
         tick(&p.b);
@@ -155,7 +156,7 @@ fn a_restart_of_the_other_device_does_not_drop_the_link() {
 /// not list B); otherwise there is none and A starts with no links. Either way A does not know B, and answers 409 for the grace.
 fn damaged_links_file(bak: bool) {
     let mut p = linked("1500");
-    let (da, port) = (p.da.clone(), p.a_port);
+    let da = p.da.clone();
     p.a.close();
     // The copy before the link to B is the one A started with; take it from the file as it was at the first write.
     let mut old: Value = serde_json::from_slice(&std::fs::read(da.join("sync.json")).unwrap()).unwrap();
@@ -168,7 +169,7 @@ fn damaged_links_file(bak: bool) {
     // The grace here is eight seconds, counted from this start.
     std::fs::write(da.join("grace-ms"), "8000").unwrap();
     let began = Instant::now();
-    p.a = engine_on(&da, "Desk", Some(port));
+    p.a = engine_on(&da, "Desk");
     assert!(peers(&p.a).is_empty(), "A does not know B now");
     // Many rounds within the grace: A answers 409 "links reset", which B never takes for an unlink.
     while began.elapsed() < Duration::from_secs(5) {
@@ -200,15 +201,15 @@ fn a_device_that_started_with_no_links_after_damage_answers_409_for_the_grace() 
 #[test]
 fn the_grace_survives_a_restart() {
     let mut p = linked("1500");
-    let (da, port) = (p.da.clone(), p.a_port);
+    let da = p.da.clone();
     p.a.close();
     std::fs::write(da.join("sync.json"), b"{ damaged").unwrap();
     std::fs::remove_file(da.join("sync.json.bak")).ok();
     std::fs::write(da.join("grace-ms"), "600000").unwrap();
-    p.a = engine_on(&da, "Desk", Some(port));
+    p.a = engine_on(&da, "Desk");
     p.a.close();
     // The next start reads a good file (the recovery wrote one), and is still inside the grace.
-    p.a = engine_on(&da, "Desk", Some(port));
+    p.a = engine_on(&da, "Desk");
     b_keeps_a_for(&p.b, &p.a_id, 6);
     kept(&p);
     p.a.close();

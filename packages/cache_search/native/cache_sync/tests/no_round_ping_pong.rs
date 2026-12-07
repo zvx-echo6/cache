@@ -1,6 +1,9 @@
 //! Two linked, idle devices must not keep waking each other: a device that asks for the other's index may have changes, so the
 //! other compares soon, but at most once per round interval per asking device.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -9,7 +12,7 @@ const INTERVAL: u64 = 5;
 
 fn engine(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
         "interval_secs": INTERVAL, "reserve_bytes": 0,
     }))
     .unwrap();

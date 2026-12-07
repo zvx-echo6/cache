@@ -2,6 +2,9 @@
 //! fetched, not deleted. A device that synced such a folder with an earlier version keeps its copy, and so does the other
 //! device; and a library removed elsewhere goes with its index.
 
+#![cfg(any(target_os = "linux", target_os = "android"))]
+
+mod common;
 use cache_sync::{excluded, Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -16,11 +19,11 @@ fn app_patterns() -> Value {
     })
 }
 
-fn engine(dir: &Path, name: &str, port: Option<u16>, exclude: bool) -> SyncEngine {
+fn engine(dir: &Path, name: &str, exclude: bool) -> SyncEngine {
     let ex = if exclude { app_patterns() } else { json!({}) };
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
-        "interval_secs": 5, "reserve_bytes": 0, "port": port, "exclude": ex,
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub() },
+        "interval_secs": 5, "reserve_bytes": 0, "exclude": ex,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
@@ -28,11 +31,6 @@ fn engine(dir: &Path, name: &str, port: Option<u16>, exclude: bool) -> SyncEngin
 
 fn call(e: &SyncEngine, m: &str, a: Value) -> Value {
     e.call(m, &a).unwrap_or_else(|err| panic!("{m}: {err:#}"))
-}
-
-/// The port an engine was given (or chose): a device found again only by its address is opened again on it.
-fn port_of(e: &SyncEngine) -> u16 {
-    e.port().expect("the engine listens on a port")
 }
 
 /// Runs sync rounds on both until `ok` (files only count once they have settled, so this takes a few seconds).
@@ -139,8 +137,8 @@ fn region_caches_never_travel() {
     write(&rb.join("index/2026-10.tsv"), "B's index");
     write(&mb.join("tiles.sqlite"), "B's cache");
     // No restart in this test: any free port.
-    let a = engine(&da, "Desk", None, true);
-    let b = engine(&db, "Phone", None, true);
+    let a = engine(&da, "Desk", true);
+    let b = engine(&db, "Phone", true);
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     for (e, r, m) in [(&a, &ra, &ma), (&b, &rb, &mb)] {
@@ -186,10 +184,8 @@ fn a_library_index_never_travels() {
     std::fs::create_dir_all(&fb).unwrap();
 
     // 1.0.29: neither excludes anything, so A's index arrives on B with the library.
-    // Each takes any free port and keeps it for its restarts below (a port picked beforehand could be taken meanwhile).
-    let a = engine(&da, "Desk", None, false);
-    let b = engine(&db, "Phone", None, false);
-    let (pa, pb) = (Some(port_of(&a)), Some(port_of(&b)));
+    let a = engine(&da, "Desk", false);
+    let b = engine(&db, "Phone", false);
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     call(&a, "share_add", json!({"id": "libraries", "name": "Library (libraries)", "path": fa}));
@@ -201,7 +197,7 @@ fn a_library_index_never_travels() {
     // B is updated (it excludes `*/index`); A is not yet. Only one restarts at a time: with no lookup service a device is found
     // again only by one that still knows its address.
     b.close();
-    let b = engine(&db, "Phone", pb, true);
+    let b = engine(&db, "Phone", true);
     write(&fa.join("lib1/index/meta.json"), "index of A, rebuilt");
     write(&fa.join("lib1/index/seg2"), "more of A's index");
     write(&fa.join("lib1/shard/seg2.bin"), "segment two");
@@ -225,7 +221,7 @@ fn a_library_index_never_travels() {
 
     // Both updated: still nothing of either index travels, and the rest still does.
     a.close();
-    let a = engine(&da, "Desk", pa, true);
+    let a = engine(&da, "Desk", true);
     write(&fa.join("lib1/index/seg3"), "and more");
     write(&fa.join("lib1/shard/seg3.bin"), "segment three");
     std::thread::sleep(Duration::from_secs(6));
@@ -259,8 +255,8 @@ fn a_librarys_settings_file_arrives_unchanged() {
     write(&la.join("field/cache-library.json"), built);
     write(&la.join("my-books-x/copies.jsonl"), "{}\n");
     std::fs::create_dir_all(&lb).unwrap();
-    let a = engine(&da, "Desk", None, true);
-    let b = engine(&db, "Phone", None, true);
+    let a = engine(&da, "Desk", true);
+    let b = engine(&db, "Phone", true);
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
     call(&b, "link", json!({"code": code}));
     call(&a, "share_add", json!({"id": "libraries", "name": "Libraries", "path": la}));
