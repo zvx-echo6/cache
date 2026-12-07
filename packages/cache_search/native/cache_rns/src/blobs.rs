@@ -416,6 +416,12 @@ pub async fn fetch_diagnosed(
             .await
             .map_err(|e| { record_failure(failure, current, WindowFailureKind::StoreTask, since); anyhow!("{e}") })?
             .map_err(|e| { record_failure(failure, current, WindowFailureKind::Verification, since); anyhow!("the data did not verify against the hash: {e}") })?;
+        if size == 0 {
+            // An empty file: its size is learned as 0, which also means "not known yet" above, so without this the loop would
+            // keep asking for windows past the end of nothing. The first reply is the whole file.
+            f.windows += 1;
+            break;
+        }
         if changed {
             held = self::held(store, hash).await?;
             if held.1 {
