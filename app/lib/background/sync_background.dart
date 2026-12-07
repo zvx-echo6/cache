@@ -133,7 +133,8 @@ String? syncSkipReason(SyncFacts f,
   if (f.syncRuns) return skip('skipped: another background sync is running', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
   if (f.held != null) return skip('held: ${f.held}', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
   if (f.connection == ConnectionKind.none) return skip('skipped: no network', DiagnosticOutcome.skipped, DiagnosticReason.offline);
-  if (f.connection == ConnectionKind.mobile && !f.mobileData) return skip('skipped: on mobile data, which downloads may not use', DiagnosticOutcome.held, DiagnosticReason.policyHeld);
+  // On mobile data with downloads not allowed the round still runs, metered ([reticulumMetered]): notes and files up to 10 MB sync,
+  // the big kinds wait for Wi-Fi.
   return null;
 }
 
@@ -393,6 +394,8 @@ Future<String> syncBackgroundJob({
         'dir': '$support${Platform.pathSeparator}sync',
         // one automatic round (the engine's first); the engine stops itself shortly after the budget if this run is cut off
         'interval_secs': 3600,
+        // On mobile data with downloads not allowed the engine starts metered (notes and files up to 10 MB go, the rest waits for Wi-Fi).
+        'metered': reticulumMetered(facts.connection, facts.mobileData),
         'lifetime_secs': (budget + kSyncEngineGrace).inSeconds,
         // Never a new identity here: a key missing from the folder is brought back (or, when every copy is gone, made) by the app's
         // own start, which can reach the second copy beside the install marker (sharing/identity_keep.dart). The open fails and the
@@ -476,7 +479,7 @@ Future<void> scheduleBackgroundSync({required bool enabled, required bool mobile
       _syncEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
       return;
     }
-    if (a) await backgroundScheduler.periodic(kSyncTask, every: kSyncEvery, constraints: BackgroundPresets.sync(mobileData: mobileData));
+    if (a) await backgroundScheduler.periodic(kSyncTask, every: kSyncEvery, constraints: BackgroundPresets.sync());
     if (i) {
       await backgroundScheduler.periodic(kSyncRefreshTask, every: kSyncEvery, constraints: BackgroundPresets.network());
       await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(), delay: kSyncEvery);

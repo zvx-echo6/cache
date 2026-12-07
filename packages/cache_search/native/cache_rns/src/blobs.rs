@@ -280,7 +280,7 @@ pub async fn fetch_diagnosed(
             break;
         }
         let since = std::time::Instant::now();
-        let class = speeds.ask_speed(peer);
+        let class = node.ask_speed(peer);
         let ble = speeds.is_bluetooth(peer);
         let mut current = WindowFailure { ask_class: Some(class), start_chunk: at, verified_bytes: f.have, ..Default::default() };
         let Some(len) = class.window_chunks() else {

@@ -115,6 +115,8 @@ pub struct MultiTransport {
     id: String,
     /// Whether outbound IP work (Wi-Fi auto, entry points) is permitted ([`Transport::set_ip_allowed`]).
     ip_allowed: std::sync::atomic::AtomicBool,
+    /// Mobile data with downloads not allowed ([`Transport::set_metered`]): given to every node that starts.
+    metered: std::sync::atomic::AtomicBool,
     rns: RwLock<Option<Rns>>,
     restart_gate: tokio::sync::Mutex<()>,
     ip_policy_gate: tokio::sync::Mutex<()>,
@@ -195,7 +197,7 @@ impl MultiTransport {
     /// `peers`: the linked devices with the Reticulum destination saved for each.
     pub fn new(id: String, peers: impl IntoIterator<Item = (String, Option<String>)>) -> Arc<MultiTransport> {
         Arc::new(MultiTransport {
-            id, ip_allowed: std::sync::atomic::AtomicBool::new(true), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
+            id, ip_allowed: std::sync::atomic::AtomicBool::new(true), metered: std::sync::atomic::AtomicBool::new(false), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
             last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
@@ -235,6 +237,7 @@ impl MultiTransport {
         let dest = node.destination();
         node.set_former(&self.former_keys());
         node.set_entry_caps(&self.entry_caps.lock().unwrap());
+        node.set_metered(self.metered.load(Ordering::Relaxed));
         if let Some(ms) = Some(self.reach_gap_ms.load(Ordering::Relaxed)).filter(|ms| *ms > 0) {
             node.set_reach_gap(Duration::from_millis(ms));
         }
@@ -550,7 +553,7 @@ impl Transport for MultiTransport {
         if !self.reached_over_rns(peer) {
             return Speed::Fast;
         }
-        peer.parse::<PublicKey>().ok().zip(self.node()).map_or(Speed::Fast, |(k, n)| speed_of(n.speeds().ask_speed(&k)))
+        peer.parse::<PublicKey>().ok().zip(self.node()).map_or(Speed::Fast, |(k, n)| speed_of(n.ask_speed(&k)))
     }
 
     fn measure(&self, peer: &str) -> BoxFut<'_, bool> {
@@ -688,6 +691,13 @@ impl Transport for MultiTransport {
     }
 
     fn ip_allowed(&self) -> bool { self.ip_allowed.load(Ordering::Relaxed) }
+
+    fn set_metered(&self, on: bool) {
+        self.metered.store(on, Ordering::Relaxed);
+        if let Some(r) = self.rns.read().unwrap().as_ref() {
+            r.node.set_metered(on);
+        }
+    }
 
     fn set_ip_allowed(&self, on: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {

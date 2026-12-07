@@ -40,6 +40,17 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     expect(r.sync.policies.last, {'network': true, 'metered': false});
 
+    // A move between Wi-Fi and mobile data: the engine gets the policy (and so `metered`) before `network_changed`, so what it looks at
+    // again has the new rule already in force.
+    r.settings.setMobileForDownloads(false);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    r.sync.calls.clear();
+    r.probe.change(ConnectionKind.wifi);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    expect(r.sync.calls.indexOf('set_policy'), isNonNegative);
+    expect(r.sync.calls.indexOf('set_policy'), lessThan(r.sync.calls.indexOf('network_changed')), reason: 'policy first, then network_changed');
+    expect(r.sync.policies.last, {'network': true, 'metered': false});
+
     await tester.runAsync(() => r.sharing.link('CACHE1-TESTCODE'));
     await tester.pump();
     expect(find.text('Desk'), findsOneWidget);
