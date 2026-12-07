@@ -128,6 +128,10 @@ pub(crate) fn engine_with_responding_link() -> EngineState<TestStorageLayout> {
 }
 
 pub(crate) fn active_engine<S: StorageLayout>() -> EngineState<S> {
+    active_engine_on(lane())
+}
+
+pub(crate) fn active_engine_on<S: StorageLayout>(attached_interface: InterfaceId) -> EngineState<S> {
     let mut engine = EngineState::<S>::default();
     engine
         .links
@@ -156,7 +160,7 @@ pub(crate) fn active_engine<S: StorageLayout>() -> EngineState<S> {
                 received_hops: 1,
                 rtt: crate::units::RttMillis::new(250),
                 mtu: BROADCAST_MTU,
-                attached_interface: lane(),
+                attached_interface,
                 peer_signing: Ed25519PublicKey([0x99; 32]),
             },
             InstantMillis(1_000),
