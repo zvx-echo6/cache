@@ -355,3 +355,49 @@ async fn a_silently_dead_link_is_found_within_the_probe_time_of_a_network_change
     // 2 s to start the probe at the latest, 5 s to answer it, and the second the hello adds to its own timer.
     assert!(took < Duration::from_secs(10), "dropped within the probe time");
 }
+
+/// The better interface is there, and the device is heard on it, but the worse interface carried the freshest announce, so the
+/// node's route to the device leaves by the worse one (the freshest announce decides a route, even over more hops). Before Prns
+/// could be told which interface to open a link on, the link stayed on the worse one. Now the link request goes out on the better
+/// interface anyway and the link moves to it within 30 s, once, while the route still points at the worse one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_link_moves_to_a_better_interface_the_route_does_not_leave_by() {
+    let p = pair().await;
+    p.entries(false, true);
+    until("A hears B through e2", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e2")));
+    let before = (p.a.test_switches(), p.a.test_via_moves());
+
+    // B comes onto the better rnsd alone and announces there (rnsd one keeps it), then announces on the worse one: the newer
+    // announce, so A's route to B leaves by e2.
+    p.b.set_entry_points(&[entry("e1", p.ports[0], 0), entry("e2", p.ports[1], 1)]);
+    until("B is connected to e1", 40, || p.b.entry_status().iter().any(|(id, st, _)| id == "e1" && *st == cache_rns::EntryState::Connected)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(p.b.test_announce_on("e2").await, "B announces on e2");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // A comes onto the better rnsd: B was heard there (rnsd one answers A's path request with B's older announce).
+    let t = Instant::now();
+    p.a.set_entry_points(&[entry("e1", p.ports[0], 0), entry("e2", p.ports[1], 1)]);
+    let key = p.kb.public();
+    let mut route_at_move = None;
+    let end = Instant::now() + BOUND;
+    while p.a.test_link_via(&key) != Some(e("e1")) {
+        assert!(Instant::now() < end, "the link did not move to e1 within 30 s (route leaves by {:?})", p.a.test_route_entry(&key).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Keep the worse interface the freshest one: B announces on it again, as a device's periodic announce would.
+        if t.elapsed().as_secs() % 5 == 4 {
+            p.b.test_announce_on("e2").await;
+        }
+    }
+    let took = t.elapsed();
+    route_at_move.replace(p.a.test_route_entry(&key).await);
+    println!("VIA FAILBACK link moved to the better interface in {:.1} s, route leaves by {:?}", took.as_secs_f64(), route_at_move.as_ref().unwrap());
+    assert!(took < BOUND);
+    assert_eq!(p.a.test_via_moves() - before.1, 1, "the move was made over an interface the route did not leave by");
+    assert_eq!(p.a.request(&key, "/x", b"after", Duration::from_secs(20)).await.unwrap(), b"after");
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(p.a.test_link_via(&key), Some(e("e1")), "it stays");
+    assert_eq!(p.a.test_switches() - before.0, 1, "one move up, none after");
+}

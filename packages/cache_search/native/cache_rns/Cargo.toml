@@ -28,6 +28,7 @@ personal-rns = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hot
 # serial, udp, pipe and i2p are not used: Prns 0.3.8's config path does not compile without them (a feature-combination bug, worth reporting upstream).
 # Plans RNode interfaces from RNS-style entries (the only public way in to Prns's RNode over Bluetooth). Same tag.
 prns-config = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1" }
+prns-core = { path = "../vendor/prns-diagnostics-92a9613/prns-core" }
 prns-ffi = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", optional = true }
 prns-interfaces-tokio = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", features = ["bluetooth-auto-runtime"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }

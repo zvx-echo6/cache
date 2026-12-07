@@ -1,10 +1,11 @@
 //! Keeps each linked device's link on the best interface that can reach it.
 //!
-//! Prns pins a link to the interface it was established on and never moves it, and `establish_link` takes only a destination (it
-//! uses the route the node holds, and nothing names an interface). So a link changes interface only by a new link being made over
-//! the better route, checked, switched to, and the old one closed after it (make before break). The better route comes from
-//! announces: the freshest announce heard decides a route in Prns, and each device announces on an interface that comes up.
-//! This task watches for a route that leaves by a better interface than the link's own and makes that switch.
+//! Prns pins a link to the interface it was established on and never moves it, and `EstablishLink` takes only a destination (the
+//! link request leaves by the interface of the one route the node holds). So a link changes interface only by a new link being
+//! made over the better interface, checked, switched to, and the old one closed after it (make before break). The better interface
+//! is the route's when that is better; and when the freshest announce (which decides the route, even over more hops) came in on a
+//! worse interface, it is one the device was heard on within [`HEARD_FRESH`], named to Prns's `establish_via` (Cache's patch of
+//! the vendored prns-core) so the link request goes out on it whatever the route says.
 //!
 //! Best first: Wi-Fi (auto Wi-Fi and its peers), then TCP (an entry point to an rnsd, or any TCP link), then Bluetooth, then
 //! anything else (radio). Never to a worse interface while the link is healthy, and at least [`SWITCH_FLOOR`] on a link before it
@@ -449,16 +450,15 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
             continue;
         }
         let Some(route) = linker.handle.route(destination).await else { continue };
-        let better = online.contains(&route.interface) && rank_of(&linker.state.lock().unwrap(), route.interface) > rank;
-        if !better {
+        let Some((target, armed)) = better_interface(linker, &online, route.interface, destination, rank) else {
             working.lock().unwrap().remove(&peer);
             continue;
-        }
+        };
         let Ok(peer_key) = PublicKey::from_bytes(&peer) else { continue };
         busy.lock().unwrap().insert(peer);
         let (linker, working, busy) = (linker.clone(), working.clone(), busy.clone());
         tokio::spawn(async move {
-            let result = move_up(&linker, &peer_key, destination, link, rank).await;
+            let result = move_up(&linker, &peer_key, destination, link, rank, armed.then_some(target)).await;
             let mut w = working.lock().unwrap();
             match result {
                 Ok(()) => {
@@ -474,14 +474,49 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
     }
 }
 
-/// Makes a new link to `peer` over the route the node holds now, checks it with the signed hello, and moves the device's traffic to
-/// it; the link it leaves is closed once its requests are done. Nothing changes if the new link is not on a better interface than
-/// `old_rank`, or fails its hello, or the device's link is no longer `old`.
-async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash, old: LinkId, old_rank: u8) -> Result<()> {
-    let established = tokio::time::timeout(Duration::from_secs(10), linker.handle.establish_link_with_rtt(destination))
-        .await
-        .map_err(|_| anyhow!("no link over the better route in 10 s"))?
-        .map_err(|e| anyhow!("no link over the better route: {e:?}"))?;
+/// How recently a device must have been heard on an interface for a link to be made over it (cache_sync's `CONTACT_FRESH`).
+const HEARD_FRESH: Duration = Duration::from_secs(26);
+
+/// The best interface a device's link could move to, and whether the route has to be overridden to use it (`true`: the link request
+/// is sent out on that interface with Prns's `establish_via`, because the route leaves by another). Candidates are online interfaces
+/// ranked above the link's own: the route's, and any a verified announce from the device (or its path response) came in on within
+/// [`HEARD_FRESH`], even when that announce did not become the route (the freshest announce decides the route, and may be one that
+/// came in on a worse interface). The route's own interface wins a tie of rank, as it needs no override.
+fn better_interface(linker: &Linker, online: &HashSet<InterfaceId>, route_interface: InterfaceId, destination: DestinationHash, rank: u8) -> Option<(InterfaceId, bool)> {
+    let s = linker.state.lock().unwrap();
+    let mut best: Option<(u8, InterfaceId, bool)> = None;
+    let route_rank = rank_of(&s, route_interface);
+    if online.contains(&route_interface) && route_rank > rank {
+        best = Some((route_rank, route_interface, false));
+    }
+    for heard in prns_core::routing::links::establish::via::heard_on(&destination) {
+        if heard.at.elapsed() > HEARD_FRESH || !online.contains(&heard.interface) || heard.interface == route_interface {
+            continue;
+        }
+        let heard_rank = rank_of(&s, heard.interface);
+        if heard_rank > rank && best.is_none_or(|(r, _, _)| heard_rank > r) {
+            best = Some((heard_rank, heard.interface, true));
+        }
+    }
+    best.map(|(_, interface, armed)| (interface, armed))
+}
+
+/// Makes a new link to `peer` over the better interface (the route's, or the one named by `via`), checks it with the signed hello,
+/// and moves the device's traffic to it; the link it leaves is closed once its requests are done. Nothing changes if the new link is
+/// not on a better interface than `old_rank`, or fails its hello, or the device's link is no longer `old`.
+async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash, old: LinkId, old_rank: u8, via: Option<InterfaceId>) -> Result<()> {
+    // With `via` the link request goes out on that interface whatever the route is (Prns cache patch, `establish_via`).
+    if let Some(interface) = via {
+        prns_core::routing::links::establish::via::establish_via(&destination, interface);
+    }
+    let armed = via.is_some();
+    let established = tokio::time::timeout(Duration::from_secs(10), linker.handle.establish_link_with_rtt(destination)).await;
+    if armed {
+        prns_core::routing::links::establish::via::cancel_via(&destination);
+    }
+    let established = established
+        .map_err(|_| anyhow!("no link over the better interface in 10 s"))?
+        .map_err(|e| anyhow!("no link over the better interface: {e:?}"))?;
     let new = established.link_id;
     let mut owned = NewSetupLink {
         handle: linker.handle.clone(),
@@ -505,8 +540,9 @@ async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash
     let context = linker.setup_context(Arc::new(()));
     linker.handle.identify(new, linker.my_identity).await.map_err(|e| anyhow!("could not identify on the new link: {e:?}"))?;
     let rtt = context.hello(new, Duration::from_secs(5)).await?;
-    let first_hop = context.first_hop(destination).await;
-    let first_hop_bluetooth = context.first_hop_is_bluetooth(destination).await;
+    // The new link's own interface (the route may leave by another).
+    let first_hop = linker.handle.interface_timing_inventory().into_iter().find(|i| i.id == established.attached_interface).map(|i| i.bitrate.get());
+    let first_hop_bluetooth = Some(established.attached_interface.kind() == Some(InterfaceKind::BluetoothPeer));
     let (moved, handler) = {
         let mut s = linker.state.lock().unwrap();
         if !s.peers.contains(peer.as_bytes()) || s.link_to.get(peer.as_bytes()) != Some(&old) {
@@ -520,6 +556,7 @@ async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash
         #[cfg(feature = "test-hooks")]
         {
             s.switches += 1;
+            s.via_moves += u64::from(armed);
         }
         owned.committed = true;
         (note_route(&mut s, *peer.as_bytes(), &via), s.handler.clone())

@@ -1036,6 +1036,7 @@ dependencies = [
  "personal-rns",
  "postcard",
  "prns-config",
+ "prns-core",
  "prns-ffi",
  "prns-interfaces-tokio",
  "rand 0.10.3",

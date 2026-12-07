@@ -438,6 +438,9 @@ struct State {
     /// Tests only: how many times a device's link has moved to a better interface.
     #[cfg(feature = "test-hooks")]
     switches: u64,
+    /// Tests only: how many of those moves were made over an interface the route did not leave by.
+    #[cfg(feature = "test-hooks")]
+    via_moves: u64,
     /// Opaque per-link incarnation, retained while an admitted window still uses the link.
     contact_owners: HashMap<LinkId,Arc<()>>,
     /// When each linked device's announce was last heard.
@@ -2219,6 +2222,32 @@ impl RnsNode {
     #[cfg(feature = "test-hooks")]
     pub fn test_switches(&self) -> u64 {
         self.state.lock().unwrap().switches
+    }
+
+    /// Tests only: how many of those moves were made over an interface the route did not leave by (Prns's `establish_via`).
+    #[cfg(feature = "test-hooks")]
+    pub fn test_via_moves(&self) -> u64 {
+        self.state.lock().unwrap().via_moves
+    }
+
+    /// Tests only: announces this device on the entry point `id` alone (a new announce, which the devices that hear it take as
+    /// the freshest, so their route to this device leaves by that entry point).
+    #[cfg(feature = "test-hooks")]
+    pub async fn test_announce_on(&self, id: &str) -> bool {
+        let interface = self.state.lock().unwrap().iface_entry.iter().find(|(_, e)| e.as_str() == id).map(|(i, _)| *i);
+        let Some(interface) = interface else { return false };
+        self.handle
+            .announce_now(AnnounceNow { destination: self.me, target: AnnounceTarget::Interface(interface), app_data: AnnounceAppData::Data(Default::default()) })
+            .await
+            .is_ok()
+    }
+
+    /// Tests only: the entry point this device's route to `peer` leaves by.
+    #[cfg(feature = "test-hooks")]
+    pub async fn test_route_entry(&self, peer: &PublicKey) -> Option<String> {
+        let destination = *self.state.lock().unwrap().destination_of.get(peer.as_bytes())?;
+        let route = self.handle.route(destination).await?;
+        self.state.lock().unwrap().iface_entry.get(&route.interface).cloned()
     }
 
     /// Tests only: how many times a lost link has been tried again.
