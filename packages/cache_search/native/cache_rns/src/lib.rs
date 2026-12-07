@@ -399,6 +399,16 @@ pub struct Config {
 struct State {
     #[cfg(test)]
     setup_test: Option<Arc<SetupTest>>,
+    /// This node's scope in the process-wide tables of Prns's `establish::via` patch (heard announces, armed link requests).
+    scope: u64,
+    /// The attachment epoch of the interface each link came up on: a link on an interface that has since reconnected (same id, new
+    /// epoch) is on a dead socket ([`link_supervisor`]).
+    link_epoch: HashMap<LinkId, u64>,
+    /// Links whose closure was already reported to the handler ([`State::report_closed`]): one closure is reported once.
+    closed_reported: HashSet<LinkId>,
+    /// Devices whose tries to make a lost link ran out: an announce or path response from them, or an interface coming up, starts
+    /// them again ([`State::wake_gave_up`]).
+    gave_up: HashSet<[u8; 32]>,
     peers: HashSet<[u8; 32]>,
     #[cfg(feature="diagnostics")]
     diagnostic_links: HashMap<LinkId,u64>,
@@ -465,6 +475,9 @@ struct State {
     handler: Option<Arc<dyn Handler>>,
 }
 
+/// The last node scope handed out ([`RnsNode::start_with_schedule`]).
+static NODE_SCOPES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(feature="diagnostics")]
 static DIAGNOSTIC_LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature="diagnostics")]
@@ -479,6 +492,24 @@ fn diagnostic_link(state: &Mutex<State>, link: LinkId) -> Option<u64> {
 
 impl State {
     fn contact_owner(&mut self,link:LinkId)->Arc<()> {self.contact_owners.entry(link).or_insert_with(||Arc::new(())).clone()}
+    /// Whether the closure of `link` has not been reported yet (it is now marked reported, until the node's own close event for it).
+    fn report_closed(&mut self, link: LinkId) -> bool {
+        if self.closed_reported.len() > 1024 {
+            self.closed_reported.clear();
+        }
+        self.closed_reported.insert(link)
+    }
+    /// The tries to make a lost link ran out for these devices; each is tried again now (an announce, path response or interface
+    /// came that could make it reachable).
+    fn wake_gave_up(&mut self, only: Option<&[u8; 32]>) {
+        let due: Vec<[u8; 32]> = self.gave_up.iter().filter(|p| only.is_none_or(|o| o == *p)).copied().collect();
+        for peer in due {
+            self.gave_up.remove(&peer);
+            if self.peers.contains(&peer) && !self.link_to.contains_key(&peer) {
+                self.arm_relink(peer);
+            }
+        }
+    }
     fn forget_failed_link(&mut self, peer: &[u8; 32], failed: LinkId) {
         if self.link_to.get(peer) == Some(&failed) {
             self.link_to.remove(peer);
@@ -493,6 +524,7 @@ impl State {
     fn forget_closed_link(&mut self, link: LinkId) {
         self.link_via.remove(&link);
         self.link_iface.remove(&link);
+        self.link_epoch.remove(&link);
         self.inflight.remove(&link);
         self.contact_owners.remove(&link);
         #[cfg(feature="diagnostics")]
@@ -725,6 +757,11 @@ impl SetupContext {
         if !self.reachable(peer) {
             find_path(&self.handle, &self.state, &self.speeds, *peer.as_bytes(), destination).await;
         }
+        // An ordinary link attempt never uses a link request armed for a move ([`link_supervisor`]).
+        {
+            let scope = self.state.lock().unwrap().scope;
+            prns_core::routing::links::establish::via::cancel_all_via(scope, &destination);
+        }
         let established = self
             .handle
             .establish_link_with_rtt(destination)
@@ -738,11 +775,13 @@ impl SetupContext {
         let link=established.link_id;
         let mut owned=NewSetupLink {handle:self.handle.clone(),state:self.state.clone(),link,committed:false,
             #[cfg(test)] closes:self.closes.clone(),};
+        let epoch=epoch_of(&self.handle,established.attached_interface);
         {
             let mut state=self.state.lock().unwrap();
             let via=via_interface(&state,established.attached_interface);
             state.link_via.insert(link,via);
             state.link_iface.insert(link,established.attached_interface);
+            if let Some(e)=epoch {state.link_epoch.insert(link,e);}
         }
         #[cfg(test)]
         let setup_test={self.state.lock().unwrap().setup_test.clone()};
@@ -955,6 +994,8 @@ impl RnsNode {
 
     pub async fn start_with_schedule(cfg: Config, handler: Arc<dyn Handler>, schedule: Arc<Mutex<Schedule>>) -> Result<RnsNode> {
         let schedule_generation = schedule.lock().unwrap().new_node();
+        // This node's scope in the heard/armed tables of Prns's `establish::via` patch (a restart is a new scope).
+        let scope = NODE_SCOPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         #[cfg(feature="diagnostics")]
         let diagnostic_generation=DIAGNOSTIC_NODES.try_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Relaxed,|n|(n<((1u64<<53)-1)).then_some(n+1)).ok().map(|n|n+1).unwrap_or(0);
         let identity = Zeroizing::new(identity_secret_for(&cfg.device));
@@ -1066,6 +1107,8 @@ impl RnsNode {
             // Prns's futures are large: the default 2 MiB stack overflows in debug builds (found 2026-11-22), so give it margin.
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
+                // The engine runs on this thread: its heard-announce recording and armed link requests are this node's.
+                prns_core::routing::links::establish::via::enter_node(scope);
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1301,7 +1344,15 @@ impl RnsNode {
         );
         tasks.push(nearby.start_tick());
 
+        {
+            for (_, d) in cfg.peers.iter() {
+                if let Some(d) = d {
+                    prns_core::routing::links::establish::via::register(scope, d);
+                }
+            }
+        }
         let state = Arc::new(Mutex::new(State {
+            scope,
             handler: Some(handler.clone()),
             peers: cfg.peers.iter().map(|(p, _)| *p.as_bytes()).collect(),
             destination_of: cfg
@@ -1369,6 +1420,8 @@ impl RnsNode {
                                 // notices, cover it (and a round at that instant can ask before the link can be made).
                                 s.heard.insert(k, via);
                                 s.heard_iface.insert(k, iface);
+                                // An announce or path response from a device whose tries ran out starts them again.
+                                s.wake_gave_up(Some(&k));
                                 let now = std::time::Instant::now();
                                 // Production has no silence-only recovery: a six-hour refresh is normal.
                                 // Explicit test overrides retain the old short-gap fixture seam.
@@ -1403,10 +1456,14 @@ impl RnsNode {
                         Ev::PairAnnounce { destination, via, hops } => nearby.on_announce(destination, via, hops),
                         Ev::Pair { link, data } => nearby.on_message(link, &data),
                         Ev::Established { link, rtt_ms, attached_interface } => {
+                            let epoch = epoch_of(&handle, attached_interface);
                             let mut s = state.lock().unwrap();
                             let via=via_interface(&s,attached_interface);
                             s.link_via.entry(link).or_insert(via);
                             s.link_iface.entry(link).or_insert(attached_interface);
+                            if let Some(e) = epoch {
+                                s.link_epoch.entry(link).or_insert(e);
+                            }
                             s.link_info
                                 .entry(link)
                                 .and_modify(|i| i.1 = Some(rtt_ms))
@@ -1430,6 +1487,8 @@ impl RnsNode {
                                 .map(|(k, _)| *k)
                                 .or_else(|| s.verified.get(&link).map(|(k, _)| *k));
                             let info = s.link_info.remove(&link);
+                            // A closure the supervisor already reported (it closed the link itself) is not reported again.
+                            let already = s.closed_reported.remove(&link);
                             // The link this device was using closed (the other end, a timeout): it is made again at once, rather
                             // than when the next request finds it dead.
                             let lost = who.filter(|k| s.link_to.get(k) == Some(&link));
@@ -1443,7 +1502,7 @@ impl RnsNode {
                             if lost.is_some() {
                                 handler.links_lost();
                             }
-                            if let Some(k) = who.and_then(|k| PublicKey::from_bytes(&k).ok()) {
+                            if let Some(k) = who.and_then(|k| PublicKey::from_bytes(&k).ok()).filter(|_| !already) {
                                 handler.link_closed(k, reason, info.map(|(t, _)| t.elapsed().as_secs()), info.and_then(|(_, r)| r));
                             }
                         }
@@ -1800,6 +1859,7 @@ impl RnsNode {
         let gone:Vec<_>=registry.keys().filter(|key|!peers.iter().any(|(peer,_)|peer.as_bytes()==*key)).copied().collect();
         let retired:Vec<_>=gone.into_iter().filter_map(|key|registry.remove(&key)).collect();
         let mut s = self.state.lock().unwrap();
+        let before: Vec<DestinationHash> = s.destination_of.values().copied().collect();
         s.peers = peers.iter().map(|(p, _)| *p.as_bytes()).collect();
         let keep = s.peers.clone();
         // A destination already stored stays when the caller does not know it (None); a changed one is not heard yet.
@@ -1812,10 +1872,22 @@ impl RnsNode {
             }
         }
         s.destination_of.retain(|k, _| keep.contains(k));
+        {
+            // The heard table keeps only what this node's linked devices are: registered here, dropped when no longer.
+            use prns_core::routing::links::establish::via;
+            let now: Vec<DestinationHash> = s.destination_of.values().copied().collect();
+            for d in before.iter().filter(|d| !now.contains(d)) {
+                via::unregister(s.scope, d);
+            }
+            for d in &now {
+                via::register(s.scope, d);
+            }
+        }
         *self.peers_dest.lock().unwrap() = s.destination_of.values().copied().collect();
         s.heard.retain(|k, _| keep.contains(k));
         s.heard_iface.retain(|k, _| keep.contains(k));
         s.relink.retain(|k, _| keep.contains(k));
+        s.gave_up.retain(|k| keep.contains(k));
         s.last_route.retain(|k, _| keep.contains(k));
         // `verified` is kept: `verified_device` checks the peer list, and an unlinked device's open link must still be
         // recognised (to answer it "not linked") until `set_former` says whether it is remembered.
@@ -1968,8 +2040,21 @@ impl RnsNode {
         if let Some(status) = self.wifi.lock().unwrap().take() {
             status.disable();
         }
-        for i in self.handle.interfaces().iter().filter(|i| i.id.kind() == Some(InterfaceKind::AutoWifi)) {
-            self.handle.forget_interface(i.id);
+        // The links on the IP interfaces (Wi-Fi auto and its peers, the entry points) are closed now, not at the supervisor's next
+        // look: the permission is gone, so nothing may go on carrying traffic on them.
+        let ip: Vec<InterfaceId> = {
+            let s = self.state.lock().unwrap();
+            self.handle
+                .interfaces()
+                .iter()
+                .map(|i| i.id)
+                .filter(|id| matches!(id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::WifiPeer)) || s.iface_entry.contains_key(id))
+                .collect()
+        };
+        let lost: Vec<(InterfaceId, Option<u64>)> = ip.iter().map(|id| (*id, None)).collect();
+        link_supervisor::drop_links_on(&self.linker(), &lost, "closed on this device (IP was turned off)");
+        for id in ip.iter().filter(|id| id.kind() == Some(InterfaceKind::AutoWifi)) {
+            self.handle.forget_interface(*id);
         }
         self.set_entry_points(&[]);
     }
@@ -2222,6 +2307,12 @@ impl RnsNode {
     #[cfg(feature = "test-hooks")]
     pub fn test_wifi_auto_ids(&self) -> Vec<InterfaceId> {
         self.handle.interfaces().iter().filter(|i| i.id.kind()==Some(InterfaceKind::AutoWifi)).map(|i|i.id).collect()
+    }
+
+    /// Tests only: this node's scope in Prns's `establish::via` tables (heard announces, armed link requests).
+    #[cfg(feature = "test-hooks")]
+    pub fn test_scope(&self) -> u64 {
+        self.state.lock().unwrap().scope
     }
 
     /// Tests only: ranks the entry point `id` as `rank` (Wi-Fi is 3, TCP 2, Bluetooth 1) instead of its kind's, so two stand-in
@@ -2483,6 +2574,8 @@ impl RnsNode {
         }
         let flights:Vec<_>=self.link_setups.lock().unwrap().drain().map(|(_,flight)|flight).collect();
         for flight in flights {flight.retire();}
+        // What this node heard and armed is dropped with it.
+        prns_core::routing::links::establish::via::clear_node(self.state.lock().unwrap().scope);
         for t in &self.tasks {
             t.abort();
         }
@@ -2506,6 +2599,11 @@ fn diag_push(mut line: String) {
 #[cfg(feature = "test-hooks")]
 pub fn test_take_diag() -> Vec<String> {
     std::mem::take(&mut *DIAG.lock().unwrap())
+}
+
+/// The attachment epoch of `id` now: a new one means the interface reconnected (same id, new socket).
+fn epoch_of(handle: &PrnsNodeHandle, id: InterfaceId) -> Option<u64> {
+    handle.interface_inventory().into_iter().find(|i| i.snapshot.id == id).map(|i| i.attachment_epoch)
 }
 
 /// What `destination`'s route in the node's routing table comes in on (its next-hop interface: Prns `NodeIntrospection::route`).
@@ -2969,6 +3067,7 @@ fn detach_entry(handle: &PrnsNodeHandle, s: &mut State, id: &str) {
     slot.reattach = None;
     if let Some(iid) = slot.iid.take() {
         handle.forget_interface(iid);
+        prns_core::routing::links::establish::via::forget_interface(s.scope, iid);
         s.iface_entry.remove(&iid);
     }
     let me = Via::Entry(id.to_string());
@@ -3013,6 +3112,7 @@ fn drop_lost_entry(handle: &PrnsNodeHandle, s: &mut State, id: &str) -> Vec<([u8
     let Some(old) = slot.iid.take() else { return Vec::new() };
     let now = std::time::Instant::now();
     handle.forget_interface(old);
+    prns_core::routing::links::establish::via::forget_interface(s.scope, old);
     // Still not answering since the old connection was lost; a new connection (nothing seen on it yet) is attached in a moment.
     slot.t = Tracker { attached_at: Some(now), not_connected_since: Some(slot.t.not_connected_since.unwrap_or(now)), ..Default::default() };
     slot.reattach = Some((old, now));

@@ -4453,3 +4453,140 @@ fn a_repeated_entropy_draw_is_refused_as_a_duplicate_link() {
     ));
     assert_eq!(state.links.len(), 1, "the original establishment stands");
 }
+
+// Cache patch (`via`): a link request armed for another interface than its route's.
+
+fn armed_wifi_peer() -> InterfaceId {
+    InterfaceId::from_channel_tag(crate::interfaces::InterfaceKind::WifiPeer, b"armed-wifi-peer")
+}
+
+fn armed_tcp() -> InterfaceId {
+    InterfaceId::from_channel_tag(crate::interfaces::InterfaceKind::TcpClient, b"armed-tcp")
+}
+
+fn armed_interfaces(extra: InterfaceId) -> [InterfaceDescriptor; 2] {
+    [routable_descriptor(arrival()), routable_descriptor(extra)]
+}
+
+#[test]
+fn an_armed_link_request_overrides_the_route_and_does_not_carry_its_evidence() {
+    via::enter_node(8101);
+    let wifi = armed_wifi_peer();
+    let mut state = neighbor_with_a_route();
+    let mut buf = [0u8; BROADCAST_MTU];
+    via::establish_via(8101, &peer_destination(), wifi);
+    let interfaces = armed_interfaces(wifi);
+    let dispatch = state
+        .write_commanded_link_request(
+            CommandId(7),
+            &establish(),
+            InstantMillis(1_000),
+            vector_establish_entropy(),
+            AttachedInterfaces::new(&interfaces),
+            &mut buf,
+        )
+        .dispatched();
+    assert_eq!(dispatch.fire_on, wifi, "a direct peer interface needs nothing heard on it");
+    assert!(
+        matches!(
+            state.links.phase_for(&dispatch.link_id),
+            Some(LinkPhase::Pending { route_evidence: None, .. })
+        ),
+        "the armed request does not hold the stored route's evidence"
+    );
+    // It fails: the route that works is not marked unresponsive.
+    let _ = state.fire_due_link_deadlines(
+        InstantMillis(13_001),
+        AttachedInterfaces::new(&interfaces),
+        &mut |bytes: &mut [u8]| bytes.fill(0xE1),
+        &mut |_| {},
+    );
+    assert_ne!(
+        state
+            .routing_table
+            .existing_route_for(&peer_destination(), AttachedInterfaces::new(&interfaces))
+            .unwrap()
+            .responsiveness,
+        RouteResponsiveness::Unresponsive,
+        "a failed armed attempt leaves the working route alone"
+    );
+    via::clear_node(8101);
+}
+
+#[test]
+fn an_armed_link_request_that_succeeds_does_not_refresh_the_other_route() {
+    via::enter_node(8102);
+    let wifi = armed_wifi_peer();
+    let mut initiator = neighbor_with_a_route();
+    let mut request = [0u8; BROADCAST_MTU];
+    via::establish_via(8102, &peer_destination(), wifi);
+    let interfaces = armed_interfaces(wifi);
+    let dispatch = initiator
+        .write_commanded_link_request(
+            CommandId(7),
+            &establish(),
+            InstantMillis(1_000),
+            vector_establish_entropy(),
+            AttachedInterfaces::new(&interfaces),
+            &mut request,
+        )
+        .dispatched();
+    assert_eq!(dispatch.fire_on, wifi);
+    let mut responder = personal_node_announcer();
+    let (proofs, _, _) = reactions_of(&mut responder, &request[..dispatch.wire_bytes], 1_100, 0x99);
+    let _ = reactions_of(&mut initiator, &proofs[0], 1_250, 0xA5);
+    let row = initiator.routing_table.path_row(&peer_destination()).unwrap();
+    assert_ne!(row.last_route_activity_at, InstantMillis(1_250), "the armed link's proof is not an observation of the other route");
+    via::clear_node(8102);
+}
+
+#[test]
+fn an_armed_link_request_for_a_tcp_interface_with_nothing_heard_is_not_overridden() {
+    via::enter_node(8103);
+    let tcp = armed_tcp();
+    let mut state = neighbor_with_a_route();
+    let mut buf = [0u8; BROADCAST_MTU];
+    via::establish_via(8103, &peer_destination(), tcp);
+    let interfaces = armed_interfaces(tcp);
+    let dispatch = state
+        .write_commanded_link_request(
+            CommandId(7),
+            &establish(),
+            InstantMillis(1_000),
+            vector_establish_entropy(),
+            AttachedInterfaces::new(&interfaces),
+            &mut buf,
+        )
+        .dispatched();
+    assert_eq!(dispatch.fire_on, arrival(), "no heard entry on a TCP interface: the route's interface is used");
+    assert!(
+        matches!(
+            state.links.phase_for(&dispatch.link_id),
+            Some(LinkPhase::Pending { route_evidence: Some(_), .. })
+        ),
+        "and the request is an ordinary one"
+    );
+    via::clear_node(8103);
+}
+
+#[test]
+fn an_arming_of_another_node_scope_is_not_used() {
+    via::enter_node(8104);
+    let wifi = armed_wifi_peer();
+    let mut state = neighbor_with_a_route();
+    let mut buf = [0u8; BROADCAST_MTU];
+    via::establish_via(8199, &peer_destination(), wifi);
+    let interfaces = armed_interfaces(wifi);
+    let dispatch = state
+        .write_commanded_link_request(
+            CommandId(7),
+            &establish(),
+            InstantMillis(1_000),
+            vector_establish_entropy(),
+            AttachedInterfaces::new(&interfaces),
+            &mut buf,
+        )
+        .dispatched();
+    assert_eq!(dispatch.fire_on, arrival());
+    via::clear_node(8199);
+}

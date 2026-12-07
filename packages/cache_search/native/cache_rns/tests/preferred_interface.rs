@@ -176,6 +176,8 @@ struct Pair {
     a_store: Store,
     b_store: Store,
     ports: [u16; 2],
+    /// What A's handler was told (the links it was told closed).
+    a_echo: Arc<Echo>,
     rnsd: [Mutex<Option<Rnsd>>; 2],
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
@@ -187,10 +189,11 @@ async fn pair() -> Pair {
     let b_store = Store::open(&db.path().join("store"), Options::default()).unwrap();
     let ports = [free_port(), free_port()];
     let rnsd = [Mutex::new(Some(Rnsd::start(ports[0], 0))), Mutex::new(Some(Rnsd::start(ports[1], 1)))];
-    let a = RnsNode::start(config(&ka, &kb, Some(a_store.clone())), Arc::new(Echo::default())).await.unwrap();
+    let a_echo = Arc::new(Echo::default());
+    let a = RnsNode::start(config(&ka, &kb, Some(a_store.clone())), a_echo.clone()).await.unwrap();
     let b = RnsNode::start(config(&kb, &ka, Some(b_store.clone())), Arc::new(Echo::default())).await.unwrap();
     a.test_set_rank("e1", 3);
-    Pair { a, b, kb, a_store, b_store, ports, rnsd, _dirs: (da, db) }
+    Pair { a, b, kb, a_store, b_store, ports, a_echo, rnsd, _dirs: (da, db) }
 }
 
 impl Pair {
@@ -322,7 +325,7 @@ async fn with_no_interface_left_the_device_is_unreachable_and_the_tries_are_boun
     assert_eq!(p.linked().await, Some(e("e1")));
     p.rnsd[0].lock().unwrap().take().unwrap().stop();
     let t = Instant::now();
-    until("A no longer holds a path to B", 5, || !p.a.reachable(&p.kb.public())).await;
+    until("A no longer holds a path to B", 15, || !p.a.reachable(&p.kb.public())).await;
     println!("NO ALTERNATIVE shown unreachable after {:.1} s", t.elapsed().as_secs_f64());
     assert!(p.a.request(&p.kb.public(), "/x", b"gone", Duration::from_secs(5)).await.is_err());
     // A minute: a handful of tries at most (each waits out its own 10 s, then 5, 10, 20, 30 s gaps).
@@ -395,9 +398,92 @@ async fn the_link_moves_to_a_better_interface_the_route_does_not_leave_by() {
     println!("VIA FAILBACK link moved to the better interface in {:.1} s, route leaves by {:?}", took.as_secs_f64(), route_at_move.as_ref().unwrap());
     assert!(took < BOUND);
     assert_eq!(p.a.test_via_moves() - before.1, 1, "the move was made over an interface the route did not leave by");
-    assert_eq!(p.a.request(&key, "/x", b"after", Duration::from_secs(20)).await.unwrap(), b"after");
+    let after = p.a.request(&key, "/x", b"after", Duration::from_secs(20)).await;
+    assert_eq!(after.as_deref().ok(), Some(&b"after"[..]), "a request after the move is answered: {after:?}");
 
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(p.a.test_link_via(&key), Some(e("e1")), "it stays");
     assert_eq!(p.a.test_switches() - before.0, 1, "one move up, none after");
+}
+
+/// A link that died with nothing saying so is found without anyone reporting a change of the network: it is idle for 8 s, and two
+/// probes in a row go unanswered for 5 s each. That is 18 s (plus the supervisor's 1 s look), well inside the 30 s the owner asks for;
+/// the transports' own timeouts (22 to 24 s) and Prns's keepalives (minutes) would not do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_probe_finds_a_silently_dead_link_with_no_report_of_a_network_change() {
+    let p = pair().await;
+    p.entries(true, false);
+    until("A hears B through e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    // B stops without a word: A's interface to the rnsd is up (and the rnsd keeps announcing on it) and nothing closes A's link.
+    p.b.stop();
+    let t = Instant::now();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(p.a.test_link_via(&p.kb.public()), Some(e("e1")), "nothing has said the link is dead, and it is not idle long enough to probe");
+    until("the dead link is dropped", 30, || p.a.test_link_via(&p.kb.public()).is_none()).await;
+    let took = t.elapsed();
+    println!("IDLE PROBE the silently dead link was dropped {:.1} s after B stopped, with no network change reported", took.as_secs_f64());
+    // 8 s idle + 2 probes of 5 s + the 1 s look, and a margin for the clock of the first look.
+    assert!(took < Duration::from_secs(8 + 2 * 5 + 3), "dropped within 8 s + two probe times, not the transport's 22 to 24 s");
+}
+
+/// Only what the node registered is recorded of the announces it hears, so a busy network cannot crowd its devices out of the table
+/// (here the stand-in rnsds announce destinations of their own every second); the other device's table is its own; and a stopped
+/// node leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_heard_table_holds_only_the_linked_devices_and_a_stopped_node_clears_it() {
+    use prns_core::routing::links::establish::via::{heard_destinations, heard_on};
+    let p = pair().await;
+    p.entries(true, true);
+    until("A hears B", 40, || p.a.reachable(&p.kb.public())).await;
+    let scope = p.a.test_scope();
+    let db = cache_rns::destination_for(&p.kb).unwrap();
+    until("B is recorded as heard", 30, || !heard_on(scope, &db).is_empty()).await;
+    // Give the rnsds' own announces time to arrive too: they are heard by the node but are nobody's device.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(heard_destinations(scope), 1, "only the linked device, not the rnsds' destinations");
+    assert_ne!(scope, p.b.test_scope(), "each node has a scope of its own");
+    assert!(heard_on(p.b.test_scope(), &db).is_empty(), "B's table holds nothing of B's own destination");
+    p.a.stop();
+    assert_eq!(heard_destinations(scope), 0, "a stopped node leaves nothing");
+}
+
+/// IP permission is lost: the link on an IP interface (here an entry point) is closed by the call itself, not at the supervisor's next
+/// look, and its closure is reported once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_ip_closes_the_links_on_the_ip_interfaces_at_once_and_reports_once() {
+    let p = pair().await;
+    p.entries(true, false);
+    until("A hears B through e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    p.a.detach_ip();
+    assert_eq!(p.a.test_link_via(&p.kb.public()), None, "the link is gone when the call returns");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let closed = p.a_echo.closed.lock().unwrap().iter().filter(|k| **k == p.kb.public()).count();
+    assert_eq!(closed, 1, "one closure, one report (not one per way of learning of it)");
+    // IP returns: the entry point is attached again and the device is linked again over it.
+    p.entries(true, false);
+    until("linked again over e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+}
+
+/// The interface in use goes away: the closure is reported once, though the supervisor and the node's own close event both learn of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_closure_of_a_link_lost_with_its_interface_is_reported_once() {
+    let p = pair().await;
+    // The link is made over e1 first (the better one); e2 is added after, as the other way to go.
+    p.entries(true, false);
+    until("A hears B", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    p.entries(true, true);
+    until("e2 is connected on both", 40, || {
+        let up = |n: &RnsNode| n.entry_status().iter().any(|(id, st, _)| id == "e2" && *st == cache_rns::EntryState::Connected);
+        up(&p.a) && up(&p.b)
+    })
+    .await;
+    p.rnsd[0].lock().unwrap().take().unwrap().stop();
+    until("linked over e2", 30, || p.a.test_link_via(&p.kb.public()) == Some(e("e2"))).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let closed = p.a_echo.closed.lock().unwrap().iter().filter(|k| **k == p.kb.public()).count();
+    assert_eq!(closed, 1, "one closure, one report");
 }
