@@ -687,7 +687,7 @@ impl SetupContext {
                 anyhow!("no Reticulum destination stored for this device")
             })?;
         if !self.reachable(peer) {
-            find_path(&self.handle, &self.state, *peer.as_bytes(), destination).await;
+            find_path(&self.handle, &self.state, &self.speeds, *peer.as_bytes(), destination).await;
         }
         let established = self
             .handle
@@ -744,8 +744,7 @@ impl SetupContext {
             if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link setup deadline".into())));}
             if let Some(current)=s.link_to.get(peer.as_bytes()).copied() {return Ok(current);}
             // Bookkeeping belongs to this publication, never a retired setup racing L2.
-            if let Some(hop)=first_hop {self.speeds.set_first_hop(peer,Some(hop));}
-            if let Some(bluetooth)=first_hop_bluetooth {self.speeds.set_first_hop_bluetooth(peer,bluetooth);}
+            apply_first_hop(&self.speeds,peer,first_hop,first_hop_bluetooth);
             self.speeds.set_opened_rtt(peer,rtt);
             s.link_to.insert(*peer.as_bytes(), link);
             s.link_info.entry(link).or_insert((std::time::Instant::now(), None));
@@ -759,15 +758,13 @@ impl SetupContext {
 
     /// The nominal bitrate (bits a second) of the interface the route to `destination` leaves by, when Prns knows it.
     async fn first_hop(&self, destination: DestinationHash) -> Option<u64> {
-        let route = self.handle.route(destination).await?;
-        self.handle.interface_timing_inventory().into_iter().find(|i| i.id == route.interface).map(|i| i.bitrate.get())
+        first_hop(&self.handle, destination).await
     }
 
     /// Whether the route to `destination` leaves by a Bluetooth peer interface (Prns's interface kind, not a name anyone typed), when
     /// there is a route. Bluetooth is never Fast ([`speed::classify_link`]).
     async fn first_hop_is_bluetooth(&self, destination: DestinationHash) -> Option<bool> {
-        let route = self.handle.route(destination).await?;
-        Some(route.interface.kind() == Some(InterfaceKind::BluetoothPeer))
+        first_hop_is_bluetooth(&self.handle, destination).await
     }
 
     /// The first message on a link: who we are (device key), signed over the identity the link proved. Its answer carries the
@@ -1274,6 +1271,8 @@ impl RnsNode {
                             }
                             // An announce proves nothing about who sent it (it is empty): it only says a stored
                             // destination can be reached, and on what.
+                            // The state lock is held in this block only (a guard may not live across the awaits below).
+                            let (hit, again, moved) = {
                             let mut s = state.lock().unwrap();
                             let hit = s
                                 .destination_of
@@ -1297,7 +1296,12 @@ impl RnsNode {
                                     again = Some(k);
                                 }
                             }
-                            drop(s);
+                            (hit, again, moved)
+                            };
+                            // The route moved to another interface: the link's class follows it (first hop and Bluetooth flag, in place).
+                            if let (Some(_), Some(k)) = (&moved, hit) {
+                                let _ = tokio::time::timeout(Duration::from_secs(2), follow_route(&handle, &speeds, k, destination)).await;
+                            }
                             if let Some(((now, was), k)) = moved.zip(hit).and_then(|(m, k)| Some((m, PublicKey::from_bytes(&k).ok()?))) {
                                 // Prns's event does not say whether this announce answered a path request.
                                 handler.route_moved(k, &now, &was, RouteFrom::Announce);
@@ -1577,6 +1581,7 @@ impl RnsNode {
             let handle = handle.clone();
             let state = state.clone();
             let schedule = schedule.clone();
+            let speeds = speeds.clone();
             let path_every_ms = path_every_ms.clone();
             tasks.push(tokio::spawn(async move {
                 // At most one new probe per opportunity; a slow destination cannot block a
@@ -1595,10 +1600,10 @@ impl RnsNode {
                     };
                     if let Some((destination, version)) = selected {
                         let peer = state.lock().unwrap().destination_of.iter().find(|(_, d)| **d == destination).map(|(k, _)| *k);
-                        let (handle, state, schedule) = (handle.clone(), state.clone(), schedule.clone());
+                        let (handle, state, schedule, speeds) = (handle.clone(), state.clone(), schedule.clone(), speeds.clone());
                         work.spawn(async move {
                             let success = match peer {
-                                Some(k) => find_path(&handle, &state, k, destination).await,
+                                Some(k) => find_path(&handle, &state, &speeds, k, destination).await,
                                 None => false,
                             };
                             schedule.lock().unwrap().probed(destination, version, std::time::Instant::now(), success);
@@ -1752,7 +1757,7 @@ impl RnsNode {
         if self.reachable(peer) {
             return true;
         }
-        find_path(&self.handle, &self.state, *peer.as_bytes(), destination).await
+        find_path(&self.handle, &self.state, &self.speeds, *peer.as_bytes(), destination).await
     }
 
     /// Sends a standard path request for a destination that is not a stored device (the destination a short link code names)
@@ -2401,6 +2406,38 @@ fn route_label(s: &State, via: &Via) -> String {
     }
 }
 
+/// The nominal bitrate (bits a second) of the interface the route to `destination` leaves by, when Prns knows it.
+async fn first_hop(handle: &PrnsNodeHandle, destination: DestinationHash) -> Option<u64> {
+    let route = handle.route(destination).await?;
+    handle.interface_timing_inventory().into_iter().find(|i| i.id == route.interface).map(|i| i.bitrate.get())
+}
+
+/// Whether the route to `destination` leaves by a Bluetooth peer interface (Prns's interface kind, not a name anyone typed), when
+/// there is a route. Bluetooth is never Fast ([`speed::classify_link`]).
+async fn first_hop_is_bluetooth(handle: &PrnsNodeHandle, destination: DestinationHash) -> Option<bool> {
+    let route = handle.route(destination).await?;
+    Some(route.interface.kind() == Some(InterfaceKind::BluetoothPeer))
+}
+
+/// Records what the route's first hop says on `peer`'s speed state: what a link opened over it and a route that moved both do.
+/// A hop not known (no route) leaves what was there.
+fn apply_first_hop(speeds: &Speeds, peer: &PublicKey, first_hop: Option<u64>, bluetooth: Option<bool>) {
+    if let Some(hop) = first_hop {
+        speeds.set_first_hop(peer, Some(hop));
+    }
+    if let Some(bluetooth) = bluetooth {
+        speeds.set_first_hop_bluetooth(peer, bluetooth);
+    }
+}
+
+/// The route to `peer` moved to another interface: its first hop and Bluetooth flag are read again, in place, so the class follows
+/// the route (Bluetooth is Medium and paced; Wi-Fi or TCP is classed by measurement), without closing the link.
+async fn follow_route(handle: &PrnsNodeHandle, speeds: &Speeds, peer: [u8; 32], destination: DestinationHash) {
+    let Ok(peer) = PublicKey::from_bytes(&peer) else { return };
+    let (hop, bluetooth) = (first_hop(handle, destination).await, first_hop_is_bluetooth(handle, destination).await);
+    apply_first_hop(speeds, &peer, hop, bluetooth);
+}
+
 /// Records where `peer`'s route goes through and returns `(now, was)` when that is a different place than the last one recorded
 /// (never for the first route learned, and never for an unchanged one).
 fn note_route(s: &mut State, peer: [u8; 32], via: &Via) -> Option<(String, String)> {
@@ -2418,6 +2455,7 @@ fn note_route(s: &mut State, peer: [u8; 32], via: &Via) -> Option<(String, Strin
 async fn find_path(
     handle: &PrnsNodeHandle,
     state: &Arc<Mutex<State>>,
+    speeds: &Speeds,
     peer: [u8; 32],
     destination: DestinationHash,
 ) -> bool {
@@ -2455,17 +2493,21 @@ async fn find_path(
             // the route is read from the routing table. An announce heard meanwhile (or before) has set the better answer: only
             // "not known" and "anything else" give way to it.
             let via = route_via(handle, state, destination).await.unwrap_or(Via::Other);
-            let mut s = state.lock().unwrap();
-            let mut moved = None;
-            match s.heard.get(&peer) {
-                None | Some(Via::Other) => {
-                    moved = note_route(&mut s, peer, &via);
-                    s.heard.insert(peer, via);
+            let (moved, handler) = {
+                let mut s = state.lock().unwrap();
+                let mut moved = None;
+                match s.heard.get(&peer) {
+                    None | Some(Via::Other) => {
+                        moved = note_route(&mut s, peer, &via);
+                        s.heard.insert(peer, via);
+                    }
+                    Some(_) => {}
                 }
-                Some(_) => {}
+                (moved, s.handler.clone())
+            };
+            if moved.is_some() {
+                follow_route(handle, speeds, peer, destination).await;
             }
-            let handler = s.handler.clone();
-            drop(s);
             if let (Some((now, was)), Some(h), Ok(k)) = (moved, handler, PublicKey::from_bytes(&peer)) {
                 h.route_moved(k, &now, &was, RouteFrom::PathResponse);
             }
@@ -3266,3 +3308,55 @@ impl SetupTest {
 #[cfg(test)]
 #[path="../tests/support/setup_ownership.rs"]
 mod setup_ownership_tests;
+
+/// The class follows the route: what a moved route does to a peer's speed state ([`follow_route`] reads the new first hop and hands
+/// it to [`apply_first_hop`]).
+#[cfg(test)]
+mod route_follow_tests {
+    use super::*;
+
+    fn linked() -> (Arc<Speeds>, PublicKey) {
+        let speeds = Speeds::new();
+        let peer = SecretKey::from_bytes(&[9; 32]).public();
+        speeds.set_opened_rtt(&peer, 20);
+        speeds.set_accepted_rtt(&peer, 20);
+        (speeds, peer)
+    }
+
+    #[test]
+    fn a_route_moving_from_bluetooth_to_wifi_lifts_the_bluetooth_cap() {
+        let (speeds, peer) = linked();
+        apply_first_hop(&speeds, &peer, Some(1_000_000), Some(true));
+        assert!(speeds.is_bluetooth(&peer));
+        assert_eq!(speeds.ask_speed(&peer), speed::Speed::Medium, "Bluetooth is Medium");
+        assert_eq!(speeds.serve_speed(&peer), speed::Speed::Medium);
+        // The route moves to Wi-Fi: not Bluetooth now, and a quick link is classed Fast again.
+        apply_first_hop(&speeds, &peer, Some(100_000_000), Some(false));
+        assert!(!speeds.is_bluetooth(&peer), "the Bluetooth flag is lifted");
+        assert_eq!(speeds.ask_speed(&peer), speed::Speed::Fast);
+        assert_eq!(speeds.serve_speed(&peer), speed::Speed::Fast);
+        // Off Bluetooth the class is by measurement: a measured 5 KB/s is Slow (on Bluetooth it never was).
+        speeds.note_transfer(&peer, 600 * 1024, Duration::from_secs(120));
+        assert_eq!(speeds.ask_speed(&peer), speed::Speed::Slow);
+    }
+
+    #[test]
+    fn a_route_moving_from_wifi_to_bluetooth_applies_the_bluetooth_cap() {
+        let (speeds, peer) = linked();
+        apply_first_hop(&speeds, &peer, Some(100_000_000), Some(false));
+        assert_eq!(speeds.ask_speed(&peer), speed::Speed::Fast);
+        apply_first_hop(&speeds, &peer, Some(1_000_000), Some(true));
+        assert!(speeds.is_bluetooth(&peer));
+        assert_eq!(speeds.ask_speed(&peer), speed::Speed::Medium);
+        assert_eq!(speeds.serve_speed(&peer), speed::Speed::Medium);
+    }
+
+    #[test]
+    fn a_route_not_known_leaves_the_class_as_it_was() {
+        let (speeds, peer) = linked();
+        apply_first_hop(&speeds, &peer, Some(1_000_000), Some(true));
+        apply_first_hop(&speeds, &peer, None, None);
+        assert!(speeds.is_bluetooth(&peer));
+        assert_eq!(speeds.ask_speed(&peer), speed::Speed::Medium);
+    }
+}
