@@ -38,7 +38,6 @@ void main() {
           supportDir: () async => r.dir,
           kinds: const [],
           deviceName: 'Test phone',
-          phone: true,
           reticulum: true,
           opener: (_) async => sync,
         );

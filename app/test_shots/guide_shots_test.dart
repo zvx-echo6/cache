@@ -402,7 +402,6 @@ void main() {
       supportDir: () async => r.dir,
       kinds: const [],
       deviceName: 'Android device',
-      phone: true,
       reticulum: true,
       opener: (_) async => r.sync,
     );

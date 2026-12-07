@@ -62,7 +62,7 @@ void main() {
         final sync = FakeSync();
         prepare(sync);
         final ks = kinds?.call(r.dir) ?? const <DataKind>[];
-        final sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: ks, deviceName: 'Test phone', phone: true, reticulum: true, opener: (_) async => sync);
+        final sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: ks, deviceName: 'Test phone', reticulum: true, opener: (_) async => sync);
         await tester.runAsync(() async {
           await sharing.setUp();
           for (final k in ks) {
