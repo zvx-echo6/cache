@@ -789,6 +789,8 @@ class _PhoneDriver implements SharingDriver {
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),
+        // Cache comes with one entry point (prns.cached.info), offered once to a device that has not had it (the engine's `default_entry`).
+        'default_entry': true,
         // The engine keeps the same space free as Storage shows, so This device and Storage agree.
         'reserve_bytes': s._reserveBytes((await s.supportDir()).path),
         'exclude': {for (final k in kinds) ...k.notShared, for (final a in always) a.id: a.exclude},
@@ -1582,6 +1584,7 @@ class EntryPoint {
     this.capBytes = defaultCapBytes,
     this.state = 'connecting',
     this.checked,
+    this.builtin = false,
   });
 
   /// The biggest file that goes through an entry point unless the person says otherwise (50 MB).
@@ -1602,6 +1605,9 @@ class EntryPoint {
   /// When that was looked at (ms since the Unix epoch).
   final int? checked;
 
+  /// The Cache relay (prns.cached.info) that Cache comes with: it can be turned off, not removed or edited.
+  final bool builtin;
+
   static EntryPoint? from(Object? v) {
     if (v is! Map || v['id'] is! String || v['host'] is! String) return null;
     return EntryPoint(
@@ -1615,6 +1621,7 @@ class EntryPoint {
       capBytes: (v['cap_bytes'] as num?)?.toInt() ?? defaultCapBytes,
       state: (v['status'] as String?) ?? 'connecting',
       checked: (v['checked'] as num?)?.toInt(),
+      builtin: v['builtin'] == true,
     );
   }
 

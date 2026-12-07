@@ -225,6 +225,26 @@ class _EntryPointPageState extends State<EntryPointPage> {
     child: child,
   );
 
+  /// The "Use this entry point" switch, which acts at once.
+  Widget _onCard(CacheTokens k, EntryPoint e) => _card(
+    k,
+    Row(
+      children: [
+        const Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Use this entry point', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+              SizedBox(height: 2),
+              _Sub('Off keeps these settings'),
+            ],
+          ),
+        ),
+        Switch(key: const ValueKey('entry-on'), value: e.on, onChanged: _busy ? null : (v) => _run(() => s.entryPointOn(e.id, v))),
+      ],
+    ),
+  );
+
   /// The status card: where the entry point stands, and for how many of this person's devices it is the way.
   Widget _status(CacheTokens k, EntryPoint e) {
     final word = entryStateWord(e);
@@ -262,6 +282,20 @@ class _EntryPointPageState extends State<EntryPointPage> {
         if (!_adding && e == null) {
           return const SettingsPage(title: 'Entry point', children: [NoteText('This entry point is no longer in your list.')]);
         }
+        if (e != null && e.builtin) {
+          // The one Cache comes with: its address is fixed and it is not removed; the person can turn it off.
+          return SettingsPage(
+            title: kCacheRelayName,
+            children: [
+              const NoteText('Comes with Cache, so your devices can find each other over the internet. You can turn it off. It cannot be removed.'),
+              _onCard(k, e),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [const GroupLabel('Status'), _status(k, e)],
+              ),
+            ],
+          );
+        }
         return SettingsPage(
           title: _adding ? 'Add an entry point' : e!.host,
           children: [
@@ -270,25 +304,7 @@ class _EntryPointPageState extends State<EntryPointPage> {
                   ? 'The address and port of a Reticulum node you run or trust. Private ones also need a network name and passphrase.'
                   : 'Added on all your linked devices.',
             ),
-            if (!_adding)
-              _card(
-                k,
-                Row(
-                  children: [
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('Use this entry point', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-                          SizedBox(height: 2),
-                          _Sub('Off keeps these settings'),
-                        ],
-                      ),
-                    ),
-                    Switch(key: const ValueKey('entry-on'), value: e!.on, onChanged: _busy ? null : (v) => _run(() => s.entryPointOn(e.id, v))),
-                  ],
-                ),
-              ),
+            if (!_adding) _onCard(k, e!),
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

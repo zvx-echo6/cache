@@ -39,6 +39,9 @@ String thisServerWays(int entriesOn, {bool bluetooth = false}) => bluetooth ? sw
   _ => 'Local network and $entriesOn entry points',
 };
 
+/// What the entry point Cache comes with is called in the list and on its page.
+const String kCacheRelayName = 'Cache relay (prns.cached.info)';
+
 /// "Checked just now", "Checked 2 min ago".
 String checkedText(int? ms) {
   if (ms == null) return 'Checked just now';
@@ -176,7 +179,7 @@ class _WaysToConnectPageState extends State<WaysToConnectPage> {
               style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52)),
               onPressed: _add,
             ),
-            const NoteText('Cache comes with none and only uses ones you add. They sync to your other linked devices. Nothing goes through our servers.'),
+            const NoteText('Cache comes with one entry point, the Cache relay, and also uses ones you add. You can turn any of them off. They sync to your other linked devices.'),
           ],
         );
       },
@@ -209,7 +212,7 @@ class _EntryRow extends StatelessWidget {
     return SettingsRow(
       key: ValueKey('entry-${e.id}'),
       icon: Icons.public,
-      title: e.host,
+      title: e.builtin ? kCacheRelayName : e.host,
       dim: off,
       status: [
         if (e.private) const Part('Private', Tone.normal, Icons.lock_outline),

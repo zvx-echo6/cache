@@ -50,7 +50,7 @@ void main() {
       expect(find.text('No entry points yet'), findsOneWidget);
       expect(find.text('For now your devices connect only over Wi-Fi.'), findsOneWidget);
       expect(find.text('Add an entry point'), findsOneWidget);
-      expect(find.text('Cache comes with none and only uses ones you add. They sync to your other linked devices. Nothing goes through our servers.'), findsOneWidget);
+      expect(find.text('Cache comes with one entry point, the Cache relay, and also uses ones you add. You can turn any of them off. They sync to your other linked devices.'), findsOneWidget);
     });
 
     testWidgets('each entry point says private, its port and where it stands', (tester) async {
@@ -85,6 +85,30 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('entry-switch-a')));
       await settle(tester);
       expect(sync.argsOf['entry_point_on']!.last, {'id': 'a', 'on': true});
+    });
+
+    testWidgets('the Cache relay shows as a row with its own switch, listed like any entry point', (tester) async {
+      final sync = FakeSync()..addEntry('relay', 'prns.cached.info', 4242, builtin: true);
+      await open(tester, sync, (s) => WaysToConnectPage(sharing: s));
+      expect(find.text('Cache relay (prns.cached.info)'), findsOneWidget);
+      expect(find.text('No entry points yet'), findsNothing);
+      expect(find.textContaining('Port 4242'), findsOneWidget);
+      expect(tester.widget<Switch>(find.byKey(const ValueKey('entry-switch-relay'))).value, isTrue);
+      await tester.tap(find.byKey(const ValueKey('entry-switch-relay')));
+      await settle(tester);
+      expect(sync.argsOf['entry_point_on']!.last, {'id': 'relay', 'on': false});
+      expect(tester.widget<Switch>(find.byKey(const ValueKey('entry-switch-relay'))).value, isFalse);
+      expect(find.textContaining('Off'), findsOneWidget);
+      // Its page: the switch and the status, no form and no Remove.
+      await tester.tap(find.byKey(const ValueKey('entry-relay')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('entry-on')), findsOneWidget);
+      expect(find.byKey(const ValueKey('entry-status')), findsOneWidget);
+      expect(find.byKey(const ValueKey('entry-remove')), findsNothing);
+      expect(find.byKey(const ValueKey('entry-host')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('entry-on')));
+      await settle(tester);
+      expect(sync.argsOf['entry_point_on']!.last, {'id': 'relay', 'on': true});
     });
 
     testWidgets('the row opens the page, and Add an entry point opens the form', (tester) async {

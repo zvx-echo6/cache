@@ -69,10 +69,10 @@ class FakeSync implements SyncCoreLike {
   }
 
   /// Adds an entry point as the engine lists one.
-  Map<String, Object?> addEntry(String id, String host, int port, {bool private = false, String? network, bool pass = false, bool on = true, String status = 'connected', int cap = 50 << 20}) {
+  Map<String, Object?> addEntry(String id, String host, int port, {bool private = false, String? network, bool pass = false, bool on = true, String status = 'connected', int cap = 50 << 20, bool builtin = false}) {
     final e = <String, Object?>{
       'id': id, 'host': host, 'port': port, 'private': private, 'network_name': network, 'has_passphrase': pass, 'on': on,
-      'cap_bytes': cap, 't': 1, 'dev': 'me', 'status': on ? status : 'off', 'checked': DateTime.now().millisecondsSinceEpoch,
+      'cap_bytes': cap, 'builtin': builtin, 't': 1, 'dev': 'me', 'status': on ? status : 'off', 'checked': DateTime.now().millisecondsSinceEpoch,
     };
     entries.add(e);
     return e;

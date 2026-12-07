@@ -327,6 +327,11 @@ pub struct Config {
     /// the open then fails, and the app's own start restores the key or makes the new one.
     #[serde(default = "t")]
     pub make_identity: bool,
+    /// Offer the entry point Cache ships with (`prns.cached.info` port 4242, open, on) once on this device: added to the list at the
+    /// first open that asks, then never again, whatever the person does with it ([`entries::offer_default`]). The app asks at every
+    /// open; tests leave it off.
+    #[serde(default)]
+    pub default_entry: bool,
 }
 
 fn default_bulk() -> Vec<String> {
@@ -4338,7 +4343,15 @@ impl SyncEngine {
         }
 
         // This device's entry points, from their file (the network is told after it starts).
-        let entry_list = entries::tidied(entries::load(&cfg.dir), now_ms());
+        let mut entry_list = entries::tidied(entries::load(&cfg.dir), now_ms());
+        if cfg.default_entry && entries::offer_default(&cfg.dir, &mut entry_list) {
+            entry_list = entries::tidied(entry_list, now_ms());
+            if let Err(e) = entries::save(&cfg.dir, &entry_list) {
+                // Not kept: offer it again at the next open.
+                let _ = std::fs::remove_file(cfg.dir.join(entries::DEFAULT_SEEDED_FILE));
+                say(&format!("The default entry point could not be saved: {e:#}"));
+            }
+        }
         let wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
         // Reticulum (Android, Linux and iOS), when asked: the saved links with the destination saved for each. Where it is off, or
         // the platform has none, the engine runs with a network that carries nothing and says why.
@@ -5101,7 +5114,7 @@ impl SyncEngine {
                         };
                         json!({
                             "id": r.id, "host": r.host, "port": r.port, "private": r.private, "network_name": r.network_name,
-                            "has_passphrase": r.passphrase.is_some(), "on": r.on, "cap_bytes": r.cap_bytes, "t": r.t, "dev": r.dev,
+                            "has_passphrase": r.passphrase.is_some(), "builtin": r.id == entries::DEFAULT_ID, "on": r.on, "cap_bytes": r.cap_bytes, "t": r.t, "dev": r.dev,
                             "status": state, "checked": checked,
                         })
                     })
@@ -5112,6 +5125,9 @@ impl SyncEngine {
                 // Adds an entry point (no `id`), or edits one (its `id`). Every field may be given; one left out stays as it was (a new
                 // entry: on, no name, no passphrase, the default cap). A passphrase left out keeps the one saved.
                 let id = s("id");
+                if id.as_deref() == Some(entries::DEFAULT_ID) && ["host", "port", "private", "network_name", "passphrase"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null())) {
+                    bail!("The Cache relay can be turned off, but its address cannot be changed.");
+                }
                 let me = inner.me.clone();
                 let id = inner.change_entries(|list| {
                     let have = match &id {
@@ -5184,6 +5200,11 @@ impl SyncEngine {
             "entry_point_remove" => {
                 // A removal is kept (60 days) so the devices that were away learn of it.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                // The one Cache ships with is turned off, not removed: a removal would be forgotten after 60 days and a device
+                // that still held it would bring it back.
+                if id == entries::DEFAULT_ID {
+                    bail!("The Cache relay can be turned off, but not removed.");
+                }
                 let me = inner.me.clone();
                 inner.change_entries(|list| {
                     let r = list.iter_mut().find(|r| r.id == id && !r.removed).ok_or_else(|| anyhow!("There is no such entry point."))?;
