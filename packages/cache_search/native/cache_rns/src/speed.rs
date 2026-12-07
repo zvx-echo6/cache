@@ -43,6 +43,19 @@ pub const MEDIUM_MAX_FILE: u64 = 10 * 1024 * 1024;
 pub const FAST_WINDOW_CHUNKS: u64 = 16 * 1024;
 /// A 256 KiB window stays below 20s at the Medium 20KB/s floor.
 pub const MEDIUM_WINDOW_CHUNKS: u64 = 256;
+/// The window of a file on a Bluetooth link: 64 KiB (64 chunks of 1 KiB). Bluetooth carries well under 20 KB/s in practice, so a
+/// window stays small enough to finish, and to be verified and kept, in seconds, not minutes.
+pub const BLE_WINDOW_CHUNKS: u64 = 64;
+/// The first window of any link whose rate is not known yet, and the start of the doubling ramp: 16 chunks of 1 KiB.
+pub const RAMP_START_CHUNKS: u64 = 16;
+/// A file transfer over Bluetooth goes to waiting only when no window has verified for this long. There is no rate floor and no
+/// window budget on Bluetooth: a slow link that keeps moving carries on.
+pub const BLE_STALL: Duration = Duration::from_secs(120);
+/// The share of a Bluetooth link's time that file windows may use: after each window the file waits for as long as the window
+/// took times (1 - duty) / duty, so 0.5 is a wait as long as the window took. Cache's other traffic gets the rest.
+pub const BLE_FILE_DUTY: f64 = 0.5;
+/// The least wait between two file windows on a Bluetooth link, whether or not a rate is known.
+pub const BLE_MIN_GAP: Duration = Duration::from_millis(250);
 
 /// How many windows in a row under the class floor cancel a transfer to waiting.
 pub const SLOW_WINDOWS: u32 = 2;
@@ -56,6 +69,11 @@ pub struct WindowWatch {
 }
 
 impl WindowWatch {
+    /// A window made small by the ramp says nothing of the class: the count of slow windows starts again.
+    pub fn reset(&mut self) {
+        self.slow = 0;
+    }
+
     /// A window of `bytes` that took `took` was fetched in class `class`. True when the transfer should be cancelled to waiting.
     pub fn done(&mut self, class: Speed, bytes: u64, took: Duration) -> bool {
         let Some(floor) = class.floor() else { return false };
@@ -138,7 +156,17 @@ impl Speed {
 /// nominal bitrate. A number that is not known says nothing; with none known the class is Fast (the class of a path nothing
 /// is known against: iroh's, and a link not yet measured).
 pub fn classify(rtt_ms: Option<u64>, rate: Option<f64>, first_hop_bps: Option<u64>) -> Speed {
-    let mut c = Speed::Fast;
+    classify_link(rtt_ms, rate, first_hop_bps, false)
+}
+
+/// [`classify`] for a link whose first hop is `bluetooth` (a Bluetooth peer interface, as Prns names the interface kind) or not.
+/// A Bluetooth link is never Fast, and its measured rate never makes it Slow: Bluetooth is slow but steady, so what it carries
+/// is paced and watched for a stall instead ([`BLE_STALL`]), not cancelled for a rate. Its round trip time and nominal bitrate
+/// still count.
+pub fn classify_link(rtt_ms: Option<u64>, rate: Option<f64>, first_hop_bps: Option<u64>, bluetooth: bool) -> Speed {
+    let rate = if bluetooth { None } else { rate };
+    let mut c = if bluetooth { Speed::Medium } else { Speed::Fast };
+
     if let Some(r) = rtt_ms {
         c = c.min(if r < FAST_RTT_MS {
             Speed::Fast
@@ -175,6 +203,8 @@ struct PeerSpeed {
     accepted_at: Option<Instant>,
     /// The nominal bitrate of the interface the route leaves by.
     hop: Option<u64>,
+    /// The route's first hop is a Bluetooth peer interface.
+    bluetooth: bool,
     /// Transfers (when they ended, bytes, how long they took), newest last.
     transfers: VecDeque<(Instant, u64, Duration)>,
     /// The other device refused something as too slow: Slow until this device measures again.
@@ -208,11 +238,12 @@ pub struct Speeds {
     peers: Mutex<HashMap<[u8; 32], PeerSpeed>>,
     probe_every: Mutex<Duration>,
     window_budget: Mutex<Duration>,
+    ble_stall: Mutex<Duration>,
 }
 
 impl Speeds {
     pub fn new() -> Arc<Speeds> {
-        Arc::new(Speeds { peers: Mutex::new(HashMap::new()), probe_every: Mutex::new(PROBE_EVERY), window_budget: Mutex::new(WINDOW_BUDGET) })
+        Arc::new(Speeds { peers: Mutex::new(HashMap::new()), probe_every: Mutex::new(PROBE_EVERY), window_budget: Mutex::new(WINDOW_BUDGET), ble_stall: Mutex::new(BLE_STALL) })
     }
 
     fn with<R>(&self, peer: &PublicKey, f: impl FnOnce(&mut PeerSpeed) -> R) -> R {
@@ -256,6 +287,16 @@ impl Speeds {
         self.with(peer, |p| p.hop = bps);
     }
 
+    /// Whether the interface the route to `peer` leaves by is a Bluetooth peer. Bluetooth is never Fast ([`classify_link`]).
+    pub fn set_first_hop_bluetooth(&self, peer: &PublicKey, bluetooth: bool) {
+        self.with(peer, |p| p.bluetooth = bluetooth);
+    }
+
+    /// Whether the route to `peer` leaves by a Bluetooth peer interface.
+    pub fn is_bluetooth(&self, peer: &PublicKey) -> bool {
+        self.with(peer, |p| p.bluetooth)
+    }
+
     /// The time a small request took on an idle link: the newer measurement of its round trip time.
     pub fn note_probe(&self, peer: &PublicKey, ms: u64) {
         self.with(peer, |p| {
@@ -289,7 +330,7 @@ impl Speeds {
     /// hop, and the measured rate; Slow while `peer` has refused as too slow.
     pub fn ask_speed(&self, peer: &PublicKey) -> Speed {
         self.with(peer, |p| {
-            let s = classify(p.rtt.or(p.accepted), p.rate(), p.hop);
+            let s = classify_link(p.rtt.or(p.accepted), p.rate(), p.hop, p.bluetooth);
             if p.refused {
                 Speed::Slow
             } else {
@@ -308,7 +349,7 @@ impl Speeds {
                 (Some(a), Some(at), Some(r), Some(rt)) => Some(if rt > at { r } else { a }),
                 (a, _, r, _) => a.or(r),
             };
-            classify(rtt, None, p.hop)
+            classify_link(rtt, None, p.hop, p.bluetooth)
         })
     }
 
@@ -338,6 +379,16 @@ impl Speeds {
         *self.window_budget.lock().unwrap() = d;
     }
 
+    /// How long a Bluetooth file transfer may go with no window verified before it waits ([`BLE_STALL`] unless a test changed it).
+    pub fn ble_stall(&self) -> Duration {
+        *self.ble_stall.lock().unwrap()
+    }
+
+    /// Tests make the stall short.
+    pub fn set_ble_stall(&self, d: Duration) {
+        *self.ble_stall.lock().unwrap() = d;
+    }
+
     /// The link to `peer` has gone without a measurement for [`Speeds::set_probe_every`]: a small request should come first.
     pub fn probe_due(&self, peer: &PublicKey) -> bool {
         let every = *self.probe_every.lock().unwrap();
@@ -347,5 +398,72 @@ impl Speeds {
     /// How long a link may go without a measurement (tests make it short).
     pub fn set_probe_every(&self, d: Duration) {
         *self.probe_every.lock().unwrap() = d;
+    }
+}
+
+/// How long a file transfer over Bluetooth waits after a window that took `took`, so the file uses at most [`BLE_FILE_DUTY`] of the
+/// link: `took` x (1 - duty) / duty, and never less than [`BLE_MIN_GAP`] (which is all there is before any window has been timed).
+pub fn ble_gap(took: Option<Duration>) -> Duration {
+    let paced = took.map_or(Duration::ZERO, |t| t.mul_f64((1.0 - BLE_FILE_DUTY) / BLE_FILE_DUTY));
+    paced.max(BLE_MIN_GAP)
+}
+
+/// The window, in chunks, a file asks for while no rate is measured yet: [`RAMP_START_CHUNKS`], doubling with each window
+/// already fetched in this transfer (`fetched`), so the next window never jumps to the whole remainder before a rate is known.
+pub fn ramp_chunks(fetched: u64) -> u64 {
+    RAMP_START_CHUNKS << fetched.min(40)
+}
+
+#[cfg(test)]
+mod ble_tests {
+    use super::*;
+
+    #[test]
+    fn classify_caps_bluetooth_at_medium_and_ignores_its_rate() {
+        assert_eq!(classify(Some(20), Some(5_000_000.0), None), Speed::Fast);
+        assert_eq!(classify_link(Some(20), Some(5_000_000.0), None, true), Speed::Medium);
+        assert_eq!(classify_link(None, None, None, true), Speed::Medium);
+        // A slow rate does not reclassify Bluetooth as Slow; a long round trip time still does.
+        assert_eq!(classify_link(Some(400), Some(5_000.0), None, true), Speed::Medium);
+        assert_eq!(classify_link(Some(2_000), None, None, true), Speed::Slow);
+        assert_eq!(classify_link(Some(400), Some(5_000.0), None, false), Speed::Slow);
+    }
+
+    #[test]
+    fn speeds_cap_both_ends_for_a_bluetooth_first_hop() {
+        let speeds = Speeds::new();
+        let peer = iroh::SecretKey::generate().public();
+        assert_eq!(speeds.ask_speed(&peer), Speed::Fast);
+        speeds.set_opened_rtt(&peer, 20);
+        speeds.set_accepted_rtt(&peer, 20);
+        assert_eq!(speeds.ask_speed(&peer), Speed::Fast);
+        speeds.set_first_hop_bluetooth(&peer, true);
+        assert!(speeds.is_bluetooth(&peer));
+        assert_eq!(speeds.ask_speed(&peer), Speed::Medium);
+        assert_eq!(speeds.serve_speed(&peer), Speed::Medium);
+        // A measured rate of 5 KB/s does not make a Bluetooth link Slow.
+        speeds.note_transfer(&peer, 600 * 1024, Duration::from_secs(120));
+        assert_eq!(speeds.ask_speed(&peer), Speed::Medium);
+        speeds.set_first_hop_bluetooth(&peer, false);
+        assert_eq!(speeds.ask_speed(&peer), Speed::Slow);
+    }
+
+    #[test]
+    fn ble_window_is_64_chunks_and_pacing_is_half_duty() {
+        assert_eq!(BLE_WINDOW_CHUNKS * 1024, 64 * 1024);
+        assert_eq!(BLE_STALL, Duration::from_secs(120));
+        // Before any window is timed: the minimum gap.
+        assert_eq!(ble_gap(None), BLE_MIN_GAP);
+        // A quick window still waits the minimum.
+        assert_eq!(ble_gap(Some(Duration::from_millis(40))), BLE_MIN_GAP);
+        // At 50% duty the wait is as long as the window took.
+        assert_eq!(ble_gap(Some(Duration::from_secs(8))), Duration::from_secs(8));
+        assert_eq!(ble_gap(Some(Duration::from_millis(900))), Duration::from_millis(900));
+    }
+
+    #[test]
+    fn the_ramp_doubles_from_16_chunks_and_never_starts_at_the_whole_remainder() {
+        assert_eq!([0, 1, 2, 3, 4].map(ramp_chunks), [16, 32, 64, 128, 256]);
+        assert!(ramp_chunks(0) < FAST_WINDOW_CHUNKS);
     }
 }

@@ -189,7 +189,8 @@ async fn a_medium_link_carries_small_files_in_256_kib_windows_and_nothing_big() 
     let small = random(5 * 1024 * 1024, 5);
     let hs = l.a_store.add_bytes(&small).unwrap().hash;
     let f = fetch(&l.b, &l.ka, &l.b_store, hs, Duration::from_secs(120), |_| {}).await.unwrap();
-    assert_eq!((f.size, f.windows), (5 * 1024 * 1024, 21), "recovery bootstrap then aligned 256 KiB windows");
+    // Count changed by the approved ramp (16 chunks, doubling while no rate is measured).
+    assert_eq!((f.size, f.windows), (5 * 1024 * 1024, 24), "recovery bootstrap then aligned 256 KiB windows");
     assert!(l.b_store.get_bytes(&hs).unwrap() == small);
     // 20 MiB is more than a medium link carries: not fetched.
     let big = random(20 * 1024 * 1024, 6);
@@ -213,7 +214,8 @@ async fn a_fast_link_is_as_it_was() {
     let data = random(20 * 1024 * 1024 + 77, 8);
     let hash = l.a_store.add_bytes(&data).unwrap().hash;
     let f = fetch(&l.b, &l.ka, &l.b_store, hash, Duration::from_secs(120), |_| {}).await.unwrap();
-    assert_eq!(f.windows, 3, "recovery bootstrap then aligned 16 MiB windows");
+    // Count changed by the approved ramp (16 chunks, doubling while no rate is measured), then the 16 MiB class window.
+    assert_eq!(f.windows, 12, "the ramp, then aligned 16 MiB windows");
     assert!(l.b_store.get_bytes(&hash).unwrap() == data);
     let _ = Hash::new(b"");
 }

@@ -557,8 +557,9 @@ mod tests {
                 println!("fixture=medium_gatt window={event:?}");
                 self.windows.lock().unwrap().push(event);
                 let store = self.store.clone();
-                if mode == 2 {
-                    // Keep a valid resource response pending beyond the unchanged budget.
+                if mode == 2 && start >= 64 {
+                    // Approved Bluetooth change (no rate-floor or budget cancel; 120 s stall to Waiting): the first 64 chunks are
+                    // served and verified, then a valid response is kept pending until the (test-shortened) stall ends the transfer.
                     let release = self.release.clone();
                     return Box::pin(async move {
                         release.notified().await;
@@ -584,6 +585,9 @@ mod tests {
             x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8
         }).collect();
         let hash = source.add_bytes(&bytes).unwrap().hash;
+        // A small file for the slow-but-moving phase.
+        let small: Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let small_hash = source.add_bytes(&small).unwrap().hash;
         let server = Arc::new(Server {
             store: source, ask_speeds: Mutex::new(None), provider: ka.public(),
             mode: AtomicU8::new(0), windows: Mutex::new(Vec::new()), release: Arc::new(tokio::sync::Notify::new()),
@@ -633,13 +637,15 @@ mod tests {
         }
         // Control the measured class, not the transport timeout or window budget.
         // The carrier remains the ordinary unthrottled virtual GATT fixture.
-        for mode in [0, 1, 3, 2] {
+        // Mode 2 (a withheld window) is its own phase below: on Bluetooth it ends in Waiting after the stall, not at the budget.
+        for mode in [0, 1, 3] {
             b.request(&ka.public(), "/proof", b"ok", Duration::from_secs(20)).await.unwrap();
             b.speeds().note_probe(&ka.public(), 400);
             a.speeds().note_probe(&kb.public(), 400);
             server.mode.store(mode, Ordering::SeqCst);
             server.windows.lock().unwrap().clear();
             assert_eq!(b.speeds().ask_speed(&ka.public()), Speed::Medium);
+            assert!(b.speeds().is_bluetooth(&ka.public()), "the route's first hop is a Bluetooth peer interface");
             assert_eq!(a.speeds().serve_speed(&kb.public()), Speed::Medium);
             assert_eq!(b.speeds().window_budget(), WINDOW_BUDGET);
             let dir = tempfile::tempdir().unwrap();
@@ -656,9 +662,13 @@ mod tests {
             assert!(windows.iter().all(|w| w.control == mode && w.end > w.start));
             if mode == 0 {
                 let fetched = result.expect("normal Medium file delivered");
-                assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, 6));
+                // Approved change: Bluetooth windows are 64 chunks (64 KiB), after the 16-chunk start and the doubling ramp
+                // (16, then 32, then what is left to the 64-chunk grid) while no rate is measured.
+                let expected: Vec<(u64, u64)> = [(0, 16), (16, 48), (48, 64)].into_iter().chain((64..1280).step_by(64).map(|s| (s, s + 64))).collect();
+                assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, expected.len() as u64));
                 assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
-                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), [(0,16),(16,256),(256,512),(512,768),(768,1024),(1024,1280)]);
+                assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), expected);
+                assert!(start.elapsed() >= crate::speed::BLE_MIN_GAP * (expected.len() as u32 - 1), "file windows are paced");
                 assert!(windows.iter().all(|w| w.ask == Speed::Medium && w.serve == Speed::Medium));
                 println!("fixture=medium_gatt control=0 terminal=verified elapsed_ms={} verified_bytes={verified}", start.elapsed().as_millis());
             } else {
@@ -667,24 +677,75 @@ mod tests {
                 let failure = failure.expect("the original failure must retain its typed origin");
                 assert_eq!(failure.kind, match mode {
                     1 => blobs::WindowFailureKind::ProviderRefusal,
-                    2 => blobs::WindowFailureKind::ElapsedBudget,
                     3 => blobs::WindowFailureKind::Verification,
                     _ => unreachable!(),
                 });
                 assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (0, 16, 0));
-                if mode == 2 {
-                    assert!(matches!(failure.phase, blobs::RequestPhase::NativeRequest | blobs::RequestPhase::ResponseDeadline));
-                }
                 println!("fixture=medium_gatt diagnostic={failure:?}");
                 assert_eq!(verified, 0);
                 assert!(!received.has(&hash).unwrap());
                 if mode == 1 { assert_eq!(windows.len(), 2, "one relink then typed refusal"); }
-                if mode == 2 {
-                    assert_eq!(windows.len(), 1);
-                    assert!(start.elapsed() >= WINDOW_BUDGET);
-                }
                 println!("fixture=medium_gatt control={mode} terminal={} elapsed_ms={} verified_bytes={verified}", if mode == 3 { "verification_failure" } else { "typed_too_slow" }, start.elapsed().as_millis());
             }
+        }
+        // Approved change (Bluetooth: no rate-floor or budget cancel; 120 s stall to Waiting). A window withheld after 64 verified
+        // chunks ends the transfer as Waiting (a TooSlow, not a failure) once nothing has verified for the stall, shortened here;
+        // the verified windows stay in the store, and a later attempt resumes after them.
+        {
+            b.request(&ka.public(), "/proof", b"ok", Duration::from_secs(20)).await.unwrap();
+            b.speeds().note_probe(&ka.public(), 400);
+            a.speeds().note_probe(&kb.public(), 400);
+            b.speeds().set_ble_stall(Duration::from_secs(3));
+            server.mode.store(2, Ordering::SeqCst);
+            server.windows.lock().unwrap().clear();
+            let dir = tempfile::tempdir().unwrap();
+            let received = Store::open(&dir.path().join("store"), Options::default()).unwrap();
+            let start = Instant::now();
+            let mut verified = 0;
+            let mut failure = None;
+            let result = blobs::fetch_diagnosed(&b, &ka.public(), &received, hash, Duration::from_secs(120), |f| verified = f.have, &mut failure).await;
+            let error = result.expect_err("a stalled Bluetooth transfer stops");
+            assert!(blobs::is_too_slow(&error), "it is Waiting (held back for speed), not a failure");
+            let failure = failure.expect("typed origin");
+            assert_eq!(failure.kind, blobs::WindowFailureKind::ElapsedBudget);
+            assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (64, 128, 64 * 1024));
+            assert!(start.elapsed() >= Duration::from_secs(3) && start.elapsed() < WINDOW_BUDGET, "ended by the stall, not the 60 s budget");
+            assert_eq!(verified, 64 * 1024, "the verified windows were reported");
+            assert!(!received.has(&hash).unwrap());
+            // (The middle windows depend on whether the earlier transfer's rate is still inside its 10 s look-back: 16+48, or 16+32+16.)
+            let asked: Vec<(u64, u64)> = server.windows.lock().unwrap().iter().map(|w| (w.start, w.end)).collect();
+            assert_eq!((asked.first().copied(), asked.last().copied()), (Some((0, 16)), Some((64, 128))));
+            assert!(asked.windows(2).all(|w| w[0].1 == w[1].0), "contiguous, nothing asked twice");
+            // A later attempt resumes after the verified windows (none of them is asked again) and completes.
+            server.mode.store(0, Ordering::SeqCst);
+            server.release.notify_one();
+            server.windows.lock().unwrap().clear();
+            b.speeds().note_probe(&ka.public(), 400);
+            let fetched = blobs::fetch(&b, &ka.public(), &received, hash, Duration::from_secs(120), |_| {}).await.expect("resumed");
+            assert_eq!((fetched.size, fetched.have, fetched.skipped), (1_289_645, 1_289_645, 1));
+            assert!(server.windows.lock().unwrap().iter().all(|w| w.start >= 64), "verified windows are not fetched again");
+            assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
+            b.speeds().set_ble_stall(crate::speed::BLE_STALL);
+            println!("fixture=medium_gatt control=2 terminal=waiting_after_stall resumed_skipped={}", fetched.skipped);
+        }
+        // Approved change: on Bluetooth a slow but moving link (5 KB/s measured) carries on and completes. Without it the measured
+        // rate would make the link Slow, and a one second window budget would have refused every window.
+        {
+            b.request(&ka.public(), "/proof", b"ok", Duration::from_secs(20)).await.unwrap();
+            b.speeds().note_probe(&ka.public(), 400);
+            b.speeds().note_transfer(&ka.public(), 6 * 1024 * 1024, Duration::from_secs(1200));
+            b.speeds().set_window_budget(Duration::from_secs(1));
+            server.mode.store(0, Ordering::SeqCst);
+            server.windows.lock().unwrap().clear();
+            assert!(b.speeds().rate(&ka.public()).is_some_and(|r| r < 8_000.0));
+            assert_eq!(b.speeds().ask_speed(&ka.public()), Speed::Medium, "a slow rate does not make Bluetooth Slow");
+            let dir = tempfile::tempdir().unwrap();
+            let received = Store::open(&dir.path().join("store"), Options::default()).unwrap();
+            let fetched = blobs::fetch(&b, &ka.public(), &received, small_hash, Duration::from_secs(120), |_| {}).await.expect("slow but moving Bluetooth completes");
+            assert_eq!((fetched.size, fetched.have), (150_000, 150_000));
+            assert_eq!(received.get_bytes(&small_hash).unwrap(), small);
+            assert!(server.windows.lock().unwrap().len() >= 3);
+            b.speeds().set_window_budget(WINDOW_BUDGET);
         }
         let dir = tempfile::tempdir().unwrap();
         let received = Store::open(&dir.path().join("store"), Options::default()).unwrap();

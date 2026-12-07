@@ -5,7 +5,8 @@
 //! [`Store::import_ranges`]. So verification, the store, and resume after a break are the store's own: a fetch asks only for
 //! the windows the store does not hold yet. The windows a device serves are whatever ranges the asker names.
 //!
-//! A window is 16 MiB (16,384 BLAKE3 chunks of 1 KiB) on a Fast link and 256 KiB on a Medium one; a Slow link carries no file
+//! A window is 16 MiB (16,384 BLAKE3 chunks of 1 KiB) on a Fast link, 256 KiB on a Medium one and 64 KiB on a Bluetooth one; until
+//! a rate is measured a window starts at 16 chunks and doubles ([`ramp_chunks`]), never the whole remainder. A Slow link carries no file
 //! (design 2b, [`crate::speed`]). One window is one request and its answer on the link, so only one window is held in memory
 //! at a time, and a dropped link loses at most the window in flight. Both ends check the link's class: the asking end does not
 //! ask for what its class forbids, and the answering end refuses it with [`TOO_SLOW`] even when the asker does ask.
@@ -16,7 +17,7 @@ use anyhow::{anyhow, bail, Result};
 use cache_store::{ChunkNum, ChunkRanges, Hash, Status, Store};
 use iroh::PublicKey;
 
-use crate::speed::{takes_too_long, Speed, WindowWatch};
+use crate::speed::{ble_gap, ramp_chunks, takes_too_long, Speed, WindowWatch, BLE_WINDOW_CHUNKS};
 use crate::RnsNode;
 
 /// The request path for a window of a blob.
@@ -267,6 +268,9 @@ pub async fn fetch_diagnosed(
     // The next chunk wanted.
     let mut at = 0u64;
     let mut watch = WindowWatch::default();
+    // Bluetooth: no rate floor and no window budget; the transfer waits only when no window has verified for the stall time, and
+    // is paced to leave the link room for Cache's other traffic ([`crate::speed::BLE_FILE_DUTY`]).
+    let mut stall_clock = std::time::Instant::now();
     let mut rate_bytes=0u64;let mut rate_elapsed=Duration::ZERO;
     // The answering end may hold an old round trip time for this link: one refusal is taken for that and the link is made again.
     let mut relinked = false;
@@ -276,6 +280,7 @@ pub async fn fetch_diagnosed(
         }
         let since = std::time::Instant::now();
         let class = speeds.ask_speed(peer);
+        let ble = speeds.is_bluetooth(peer);
         let mut current = WindowFailure { ask_class: Some(class), start_chunk: at, verified_bytes: f.have, ..Default::default() };
         let Some(len) = class.window_chunks() else {
             record_failure(failure, current, WindowFailureKind::LocalClass, since);
@@ -283,7 +288,17 @@ pub async fn fetch_diagnosed(
         };
         // Skip verified ranges independently of the recovery bootstrap. Missing ranges first
         // verify a small window, then stop at the original class-window/verified-range boundary.
-        let (len, already_held) = planned_window(&held.2, at, len, f.windows == 0);
+        let len = if ble { len.min(BLE_WINDOW_CHUNKS) } else { len };
+        let (mut len, already_held) = planned_window(&held.2, at, len, f.windows == 0);
+        // Until a rate is measured the window doubles from 16 chunks; it never jumps to the whole remainder.
+        let mut ramped = false;
+        if !already_held && speeds.rate(peer).is_none() {
+            let ramp = ramp_chunks(f.windows);
+            if ramp < len {
+                len = ramp;
+                ramped = true;
+            }
+        }
         current.end_chunk = at + len;
         if f.size > 0 && !class.carries_file(f.size) {
             record_failure(failure, current, WindowFailureKind::LocalSize, since);
@@ -304,15 +319,26 @@ pub async fn fetch_diagnosed(
         // measured so far is not started, and one that is not done by then is given up. Either way the file waits for a faster
         // link, and the windows already verified stay in the store.
         let budget = speeds.window_budget();
-        if speeds.rate(peer).is_some_and(|r| takes_too_long(len.min(f.size.div_ceil(CHUNK).saturating_sub(at).max(1)) * CHUNK, r, budget)) {
+        if !ble && speeds.rate(peer).is_some_and(|r| takes_too_long(len.min(f.size.div_ceil(CHUNK).saturating_sub(at).max(1)) * CHUNK, r, budget)) {
             record_failure(failure, current, WindowFailureKind::RateBudget, since);
             return Err(too_slow("finishing the next window would take over a minute at this speed"));
         }
         #[cfg(feature="diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=14u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,requestedStartChunk=at,requestedEndChunk=at+len,localSpeedClassCode=diagnostic_speed(class));
         let asked = std::time::Instant::now();
-        let response = match node.request_diagnosed(peer, BLOB_PATH, &encode_want(&hash, at, at + len), window_timeout.min(budget), &mut current.phase).await {
+        let ble_stall = speeds.ble_stall();
+        let request_timeout = if ble { window_timeout.min(ble_stall.saturating_sub(stall_clock.elapsed()).max(Duration::from_secs(1))) } else { window_timeout.min(budget) };
+        let response = match node.request_diagnosed(peer, BLOB_PATH, &encode_want(&hash, at, at + len), request_timeout, &mut current.phase).await {
             Ok(r) => r,
+            Err(e) if ble => {
+                if stall_clock.elapsed() >= ble_stall {
+                    // Nothing verified for the stall time: the file waits (for Wi-Fi or a hotspot) and what verified stays stored.
+                    record_failure(failure, current, WindowFailureKind::ElapsedBudget, since);
+                    return Err(too_slow("no window has verified over Bluetooth for two minutes"));
+                }
+                record_failure(failure, current, WindowFailureKind::Request, since);
+                return Err(e);
+            }
             Err(_) if asked.elapsed() >= budget => {
                 // Not done in the budget: at best the window's size over the budget, which the rate now says (and a probe cannot).
                 record_failure(failure, current, WindowFailureKind::ElapsedBudget, since);
@@ -324,6 +350,7 @@ pub async fn fetch_diagnosed(
                 return Err(e);
             },
         };
+        let took = asked.elapsed();
         let reply_at=tokio::time::Instant::now();
         let reply_wall_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let used_link = response.link;
@@ -357,10 +384,16 @@ pub async fn fetch_diagnosed(
         }
         // Preserve the existing minimum rate sample even though recovery/Medium windows
         // are smaller; measuring only individual windows would disable Medium rate learning.
-        rate_bytes=rate_bytes.saturating_add(reply.len() as u64);rate_elapsed+=asked.elapsed();
+        // A window made small by the ramp is round trip, not rate: it would make a fast link with a long round trip read slow.
+        if !ramped {rate_bytes=rate_bytes.saturating_add(reply.len() as u64);rate_elapsed+=asked.elapsed();}
         if rate_bytes>=crate::speed::MIN_RATE_BYTES {speeds.note_transfer(peer,rate_bytes,rate_elapsed);rate_bytes=0;rate_elapsed=Duration::ZERO;}
         // Two windows in a row under the floor of the class they were asked in: cancel to waiting (after this one is stored).
-        let slow_for_class = watch.done(class, reply.len() as u64, asked.elapsed());
+        // A window made small by the ramp is dominated by the round trip, not the rate: it is not judged against the class floor.
+        if ramped {
+            watch.reset();
+        }
+        let slow_for_class = !ble && !ramped && watch.done(class, reply.len() as u64, asked.elapsed());
+
         let bao = &reply[1..];
         if bao.len() < 8 {
             record_failure(failure, current, WindowFailureKind::MalformedReply, since);
@@ -391,6 +424,11 @@ pub async fn fetch_diagnosed(
         #[cfg(feature="diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=15u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,verifiedBytes=f.have,windowCount=f.windows,requestedStartChunk=current.start_chunk,requestedEndChunk=current.end_chunk);
         progress(&f);
+        stall_clock = std::time::Instant::now();
+        if ble && at * CHUNK < f.size {
+            tokio::time::sleep(ble_gap(Some(took))).await;
+            stall_clock = std::time::Instant::now();
+        }
         if slow_for_class && f.have < f.size {
             current.verified_bytes = f.have;
             record_failure(failure, current, WindowFailureKind::RateFloor, since);

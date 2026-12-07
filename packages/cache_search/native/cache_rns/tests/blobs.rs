@@ -93,7 +93,8 @@ async fn fetch_verified_and_resume() {
     let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(60), |f| seen.push(f.have)).await.unwrap();
     assert_eq!(f.size, data.len() as u64);
     assert_eq!(f.skipped, 1, "the window already held is not fetched again");
-    assert_eq!(f.windows, 3, "one recovery bootstrap, the rest of its aligned window, and the tail");
+    // Count changed by the approved ramp (16 chunks, doubling while no rate is measured, never the whole remainder).
+    assert_eq!(f.windows, 12, "the ramp's ten windows (16 chunks doubling), the rest of the aligned window, and the tail");
     assert_eq!(seen.last().copied(), Some(data.len() as u64));
     let got = p.b_store.get_bytes(&hash).unwrap();
     assert!(got == data, "the fetched file is byte for byte the original");
@@ -132,11 +133,45 @@ async fn sparse_resume_keeps_verified_window_out_of_requested_ranges() {
     p.b_store.import_ranges(&hash, &middle, &encoded).unwrap();
     let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(60), |_| {}).await.unwrap();
     let ends = p.a_handler.served_ends.lock().unwrap().clone();
-    let expected: Vec<u64> = [16 * 1024, WINDOW_CHUNKS * 1024, 3 * WINDOW_CHUNKS * 1024]
+    // List changed by the approved ramp: 16 chunks, doubling, up to the aligned window boundary, then skip the middle and the tail.
+    let expected: Vec<u64> = [16384u64, 49152, 114688, 245760, 507904, 1032192, 2080768, 4177920, 8372224, 16760832, WINDOW_CHUNKS * 1024, 3 * WINDOW_CHUNKS * 1024]
         .into_iter().flat_map(|end| [end, end]).collect();
     assert_eq!(ends, expected, "bootstrap, remainder to the original boundary, skip the verified middle, then tail");
-    assert_eq!((f.skipped, f.windows), (1, 3));
+    assert_eq!((f.skipped, f.windows), (1, 12));
     let got = p.b_store.get_bytes(&hash).unwrap();
     assert_eq!(Hash::new(&got), hash);
     assert!(got == data, "all requested Bao ranges reconstruct the exact original bytes");
+}
+
+// A link whose rate is not measured yet starts at 16 chunks and doubles; it never asks for the whole remainder in one window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_rate_ramps_from_16_chunks_and_never_asks_the_whole_remainder() {
+    let p = pair().await;
+    let data = random(4 * 1024 * 1024 + 321, 5);
+    let hash = p.a_store.add_bytes(&data).unwrap().hash;
+    let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(60), |_| {}).await.unwrap();
+    let mut ends = p.a_handler.served_ends.lock().unwrap().clone();
+    ends.dedup();
+    assert_eq!(&ends[..3], &[16 * 1024, 48 * 1024, 112 * 1024], "16 chunks, then 32, then 64: each window double the one before, from the first");
+    let lens: Vec<u64> = std::iter::once(ends[0]).chain(ends.windows(2).map(|w| w[1] - w[0])).collect();
+    assert!(lens.windows(2).take(5).all(|w| w[1] <= 2 * w[0]), "no window more than double the one before, while the rate is unknown: {lens:?}");
+    assert!(f.windows > 3, "the old three-window plan (bootstrap, whole remainder, tail) is gone");
+    assert_eq!(f.have, data.len() as u64);
+    assert!(p.b_store.get_bytes(&hash).unwrap() == data);
+}
+
+// After the ramp a Fast link still reaches its 16 MiB class window, and a 20 MB file is not refused as too big or too slow: ramp-sized
+// windows are not judged against the class floor and do not count toward the measured rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fast_link_reaches_its_class_window_and_carries_a_20_mb_file() {
+    let p = pair().await;
+    let data = random(20 * 1000 * 1000, 9);
+    let hash = p.a_store.add_bytes(&data).unwrap().hash;
+    let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(120), |_| {}).await.expect("not refused");
+    assert_eq!(f.have, data.len() as u64);
+    assert_eq!(p.b.speeds().ask_speed(&p.a_key), cache_rns::Speed::Fast);
+    let mut ends = p.a_handler.served_ends.lock().unwrap().clone();
+    ends.dedup();
+    assert!(ends.contains(&(WINDOW_CHUNKS * 1024)), "a window ended on the 16 MiB class boundary: {ends:?}");
+    assert!(p.b_store.get_bytes(&hash).unwrap() == data);
 }

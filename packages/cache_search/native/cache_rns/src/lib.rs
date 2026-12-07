@@ -729,6 +729,7 @@ impl SetupContext {
         tracing::info!(target:"cache::diagnostics",operationCode=10u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
         let rtt = self.hello(link, timeout).await?;
         let first_hop=self.first_hop(destination).await;
+        let first_hop_bluetooth=self.first_hop_is_bluetooth(destination).await;
         // A delayed poll must not publish a ready result after the immutable setup deadline.
         if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link setup deadline".into())));}
         let registry=self.registry.upgrade().ok_or_else(||anyhow!("link setup retired"))?;
@@ -744,6 +745,7 @@ impl SetupContext {
             if let Some(current)=s.link_to.get(peer.as_bytes()).copied() {return Ok(current);}
             // Bookkeeping belongs to this publication, never a retired setup racing L2.
             if let Some(hop)=first_hop {self.speeds.set_first_hop(peer,Some(hop));}
+            if let Some(bluetooth)=first_hop_bluetooth {self.speeds.set_first_hop_bluetooth(peer,bluetooth);}
             self.speeds.set_opened_rtt(peer,rtt);
             s.link_to.insert(*peer.as_bytes(), link);
             s.link_info.entry(link).or_insert((std::time::Instant::now(), None));
@@ -759,6 +761,13 @@ impl SetupContext {
     async fn first_hop(&self, destination: DestinationHash) -> Option<u64> {
         let route = self.handle.route(destination).await?;
         self.handle.interface_timing_inventory().into_iter().find(|i| i.id == route.interface).map(|i| i.bitrate.get())
+    }
+
+    /// Whether the route to `destination` leaves by a Bluetooth peer interface (Prns's interface kind, not a name anyone typed), when
+    /// there is a route. Bluetooth is never Fast ([`speed::classify_link`]).
+    async fn first_hop_is_bluetooth(&self, destination: DestinationHash) -> Option<bool> {
+        let route = self.handle.route(destination).await?;
+        Some(route.interface.kind() == Some(InterfaceKind::BluetoothPeer))
     }
 
     /// The first message on a link: who we are (device key), signed over the identity the link proved. Its answer carries the

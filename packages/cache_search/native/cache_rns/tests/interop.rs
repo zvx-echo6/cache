@@ -194,7 +194,8 @@ async fn a_partial_resumed_across_the_two() {
     let w0 = raw_window(&r.new_node, &r.old_key, &h, 0).await;
     s1.import_ranges(&h, &window(0), &w0).unwrap();
     let f = new_blobs::fetch(&r.old_node, &r.new_key, &s1, h, T, |_| {}).await.unwrap();
-    assert_eq!((f.skipped, f.windows), (1, 3), "held window skipped; bootstrap, aligned remainder and tail fetched");
+    // Count changed by the approved ramp (16 chunks, doubling while no rate is measured).
+    assert_eq!((f.skipped, f.windows), (1, 12), "held window skipped; bootstrap, aligned remainder and tail fetched");
     assert!(s1.get_bytes(&h).unwrap() == data, "new store: first from old, rest from new");
 
     // 2. A new store: window 0 from the new node, the rest from the old node.
@@ -202,7 +203,8 @@ async fn a_partial_resumed_across_the_two() {
     let w0 = raw_window(&r.old_node, &r.new_key, &h, 0).await;
     s2.import_ranges(&h, &window(0), &w0).unwrap();
     let f = new_blobs::fetch(&r.new_node, &r.old_key, &s2, h, T, |_| {}).await.unwrap();
-    assert_eq!((f.skipped, f.windows), (1, 3));
+    // Count changed by the approved ramp (same as above).
+    assert_eq!((f.skipped, f.windows), (1, 12));
     assert!(s2.get_bytes(&h).unwrap() == data, "new store: first from new, rest from old");
 
     // 3. An old store: window 0 from the new node, the rest from the old node.

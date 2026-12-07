@@ -447,7 +447,8 @@ fn the_sender_sees_the_other_device_fetching_through_the_windows_it_serves() {
     let f = fetching(t.a());
     assert_eq!(f["share"], "fam");
     assert_eq!(f["size"], BIG as u64);
-    assert!(f["done"].as_u64().unwrap() >= 16 * 1024 * 1024, "at least the first window was served: {f}");
+    // Threshold changed by the approved ramp: the first window is 16 KiB (16 chunks, doubling while no rate is measured), no longer 16 MiB.
+    assert!(f["done"].as_u64().unwrap() >= 16 * 1024, "at least the first window was served: {f}");
     assert!(f.get("path").is_none(), "the path is not shared");
     assert_eq!(call(t.a(), "status", json!({}))["transfer"], Value::Null, "A itself fetches nothing");
     // B finishes: the windows stop, and some 10 seconds after the last one A says so (no round on A in between).
