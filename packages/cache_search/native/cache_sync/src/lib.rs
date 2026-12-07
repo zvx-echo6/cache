@@ -1137,6 +1137,12 @@ struct Inner {
     resume_trial: Mutex<HashSet<String>>,
     /// Per device: the node's interface count of changes when the watcher last looked.
     resume_gen: Mutex<HashMap<String, u64>>,
+    /// Per device: the count of changes of the usable network ([`Inner::note_network_change`]) when the watcher last looked.
+    resume_net_gen: Mutex<HashMap<String, u64>>,
+    /// Counts changes of the network this device may use (Wi-Fi or data up or down: the policy, `network_changed`).
+    net_gen: AtomicU64,
+    /// Wakes the resume watcher when the network changes.
+    resume_wake: Notify,
     /// Tests only: when (ms since 1970) a round was started by the resume watcher.
     #[cfg(feature = "test-hooks")]
     resume_fires: Mutex<Vec<(u64, &'static str, u32)>>,
@@ -1647,6 +1653,13 @@ impl Inner {
         self.launch_route_check(epoch,deadline,false);
     }
     /// Independent of serialized file work. Deadline includes policy/network-change admission.
+    /// The network this device may use changed (Wi-Fi or mobile data up or down, or the app reports a change): what waits for a
+    /// faster connection is tried again now.
+    fn note_network_change(&self) {
+        self.net_gen.fetch_add(1, Ordering::Relaxed);
+        self.resume_wake.notify_one();
+    }
+
     fn recheck_routes(self:&Arc<Self>,connector_change:bool) {
         let deadline=tokio::time::Instant::now()+Duration::from_secs(28);
         let epoch=self.prepare_route_check(connector_change);
@@ -1680,9 +1693,12 @@ impl Inner {
                         // Sample the current verified-byte clock AFTER candidate auth, not a stale
                         // boolean captured before up to10s of network work.
                         let stalled=Box::new(move||{
-                            let Some(inner)=owner.upgrade() else{return false;};
-                            let run=inner.run.lock().unwrap();
-                            run.transfer.as_ref().is_some_and(|t|t.provider_ids.contains(&provider)&&t.progress_observed.elapsed()>=STALL)
+                            let Some(inner)=owner.upgrade() else{return transport::FileHold::default();};
+                            let stalled={let run=inner.run.lock().unwrap();
+                                run.transfer.as_ref().is_some_and(|t|t.provider_ids.contains(&provider)&&t.progress_observed.elapsed()>=STALL)};
+                            // A file of this device in waiting (held back for the link's speed) or stalled: IP is preferred for it.
+                            let waiting=stalled||inner.waiting.lock().unwrap().keys().any(|(p,_,path)|p==&provider&&!path.is_empty());
+                            transport::FileHold{stalled,waiting}
                         });
                         let mut result=tokio::time::timeout_at(deadline,this.net.probe_route_with(&peer,stalled)).await.unwrap_or(transport::RouteProbe::Unknown);
                         if tokio::time::Instant::now()>deadline && !result.succeeded(){result=transport::RouteProbe::Unknown;}
@@ -2553,7 +2569,8 @@ impl Inner {
         let mut measurement_epoch = self.run.lock().unwrap().connector.clone();
         let mut measurement_gen = self.net.interface_gen();
         loop {
-            tokio::time::sleep(self.resume_check).await;
+            // A change of the network this device may use (Wi-Fi or data up or down) wakes the watcher at once.
+            tokio::select! { _ = tokio::time::sleep(self.resume_check) => {}, _ = self.resume_wake.notified() => {} }
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -2563,6 +2580,7 @@ impl Inner {
             }
             let epoch = self.run.lock().unwrap().connector.clone();
             let iface_gen = self.net.interface_gen();
+            let net_gen = self.net_gen.load(Ordering::Relaxed);
             if !Arc::ptr_eq(&measurement_epoch, &epoch) || measurement_gen != iface_gen {
                 // Results from the retired connector/interface cannot reset a
                 // current peer's backoff. Dropping JoinSet cancels its owned work.
@@ -2575,6 +2593,7 @@ impl Inner {
                 held.entry(peer.clone()).or_default().push((share.clone(), path.clone(), *size));
             }
             self.resume_since.lock().unwrap().retain(|p, _| held.contains_key(p));
+            self.resume_net_gen.lock().unwrap().retain(|p, _| held.contains_key(p));
             measurements.retain(|p, _| held.contains_key(p));
             // Nothing held from a device any more (it all came, or went): its backoff is over.
             let gone: Vec<String> = self.resume_cancels.lock().unwrap().keys().chain(self.resume_trial.lock().unwrap().iter()).filter(|p| !held.contains_key(*p)).cloned().collect();
@@ -2603,7 +2622,10 @@ impl Inner {
                 };
                 // An interface of this device came up or went down since the watcher last looked: the path may be faster.
                 let iface_changed = self.resume_gen.lock().unwrap().insert(peer.clone(), iface_gen).is_some_and(|g| g != iface_gen);
-                let fresh = new_link || iface_changed;
+                // The network this device may use changed (Wi-Fi or mobile data up or down, or the app said so): a waiting file is
+                // tried again now, and its backoff is over.
+                let net_changed = self.resume_net_gen.lock().unwrap().insert(peer.clone(), net_gen).is_some_and(|g| g != net_gen);
+                let fresh = new_link || iface_changed || net_changed;
                 if fresh {
                     // A new link or a change of interface ends the backoff at once, so a real speed-up is caught right away.
                     self.end_backoff(&peer);
@@ -2618,7 +2640,7 @@ impl Inner {
                     self.resume_since.lock().unwrap().remove(&peer);
                     self.resume_trial.lock().unwrap().insert(peer.clone());
                     #[cfg(feature = "test-hooks")]
-                    self.resume_fires.lock().unwrap().push((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64), if new_link { "new link" } else if iface_changed { "interface" } else { "hold" }, self.resume_cancels.lock().unwrap().get(&peer).copied().unwrap_or(0)));
+                    self.resume_fires.lock().unwrap().push((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64), if new_link { "new link" } else if iface_changed || net_changed { "interface" } else { "hold" }, self.resume_cancels.lock().unwrap().get(&peer).copied().unwrap_or(0)));
                     self.due.lock().unwrap().insert(peer.clone());
                     self.due_why.lock().unwrap().insert(peer.clone(), format!("faster connection to {}", self.peer_name(&peer)));
                     self.wake_due.notify_one();
@@ -4749,6 +4771,9 @@ impl SyncEngine {
             resume_cancels: Mutex::new(HashMap::new()),
             resume_trial: Mutex::new(HashSet::new()),
             resume_gen: Mutex::new(HashMap::new()),
+            resume_net_gen: Mutex::new(HashMap::new()),
+            net_gen: AtomicU64::new(0),
+            resume_wake: Notify::new(),
             #[cfg(feature = "test-hooks")]
             resume_fires: Mutex::new(Vec::new()),
             bulk: cfg.bulk.iter().cloned().collect(),
@@ -5569,10 +5594,11 @@ impl SyncEngine {
             }
             "set_policy" => {
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
-                    if inner.network.swap(n,Ordering::Relaxed)!=n {inner.recheck_routes(true);}
+                    if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
                 }
                 if let Some(ip) = args.get("ip_network").and_then(|v| v.as_bool()) {
                     if inner.net.ip_allowed()!=ip {
+                        inner.note_network_change();
                         let deadline=tokio::time::Instant::now()+Duration::from_secs(28);
                         let epoch=inner.prepare_route_check(true);
                         self.rt.block_on(inner.net.set_ip_allowed(ip))?;
@@ -5587,6 +5613,7 @@ impl SyncEngine {
             }
             "network_changed" => {
                 // The phone moved between Wi-Fi and mobile data: find new paths at once.
+                inner.note_network_change();
                 inner.recheck_routes(true);
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))

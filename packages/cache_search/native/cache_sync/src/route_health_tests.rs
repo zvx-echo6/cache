@@ -785,3 +785,42 @@ fn deadline_observer_identity_witness() {
         assert!(observed_finished,"the deadline observer must report completion of its admitted attempt, not the later periodic slot");
     });e.close();
 }
+
+/// Approved Bluetooth change: a Bluetooth link reads Medium, which carries files up to 10 MiB, and never the big kinds (`bulk`).
+#[test]
+fn a_bluetooth_class_carries_photos_but_refuses_bulk_folders() {
+    let c=Arc::new(Control::default());
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c));
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"bulk":["library","libraries","models","maps","regions","videos"]})).unwrap());
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();
+    let ble=transport::Speed::Medium;
+    assert!(e.inner.class_allows(ble,"photos",1024*1024),"a 1 MB photo goes over Bluetooth");
+    assert!(e.inner.class_allows(ble,"photos",10*1024*1024),"up to 10 MiB");
+    assert!(!e.inner.class_allows(ble,"photos",10*1024*1024+1),"not more than 10 MiB");
+    for folder in ["library","libraries","models","maps","regions","videos"] {assert!(!e.inner.class_allows(ble,folder,1024),"{folder} never goes over Bluetooth");}
+    assert!(e.inner.class_allows(transport::Speed::Fast,"maps",1<<30),"Wi-Fi carries them");
+    e.close();
+}
+
+/// Approved change D: a change of the usable network wakes the resume watcher and ends the backoff, though the hold is long and the
+/// node's own interfaces did not change.
+#[test]
+fn a_network_change_wakes_resume_and_ends_the_backoff() {
+    let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);
+    let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":600000,"resume_backoff_max_ms":600000})).unwrap());
+    CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
+    e.rt.block_on(async {
+        let _round=e.inner.round.lock().await;
+        e.inner.waiting.lock().unwrap().insert(("peer".into(),"share".into(),"photo.jpg".into()),1);
+        e.inner.resume_cancels.lock().unwrap().insert("peer".into(),3);
+        e.inner.network.store(true,Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!e.inner.resume_trial.lock().unwrap().contains("peer"),"the long hold keeps it waiting");
+        assert_eq!(e.inner.resume_cancels.lock().unwrap().get("peer"),Some(&3));
+        e.inner.note_network_change();
+        tokio::time::timeout(Duration::from_secs(2),async {while !e.inner.resume_trial.lock().unwrap().contains("peer") {tokio::task::yield_now().await;}}).await.expect("a network change starts the retry at once");
+        assert!(!e.inner.resume_cancels.lock().unwrap().contains_key("peer"),"and ends the backoff");
+        e.inner.network.store(false,Ordering::Relaxed);
+    });e.close();
+}
