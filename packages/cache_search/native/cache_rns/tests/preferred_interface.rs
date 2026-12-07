@@ -1,0 +1,403 @@
+//! Links follow the best interface available, and move when one is lost or a better one comes. Two devices reach each other through
+//! stand-in rnsds (Prns transport nodes on loopback); one rnsd is made the "better" interface by a test-only rank on its entry point
+//! (a real device's better interface is Wi-Fi, which loopback cannot be). Timings are real clocks, with the owner's 30 s bound.
+//!
+//! Needs `--features test-hooks`.
+#![cfg(feature = "test-hooks")]
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use cache_rns::blobs::fetch;
+use cache_rns::{destination_for, Asker, BoxFut, Config, EntryPoint, Handler, RnsNode, Via};
+use cache_store::keys::{PublicKey, SecretKey};
+use cache_store::{Options, Store};
+use personal_rns::interfaces::{IfacContext, IfacSize};
+use personal_rns::prelude::*;
+
+/// What the owner asks: a link is on another interface within this long, both ways.
+const BOUND: Duration = Duration::from_secs(30);
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[derive(Default)]
+struct Echo {
+    closed: Mutex<Vec<PublicKey>>,
+}
+impl Handler for Echo {
+    fn request(&self, _: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+        Box::pin(async move { Ok(body) })
+    }
+    fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    fn link_closed(&self, peer: PublicKey, _: &str, _: Option<u64>, _: Option<u64>) {
+        self.closed.lock().unwrap().push(peer);
+    }
+}
+
+/// A stand-in rnsd: a Prns transport node with an IFAC-keyed TCP server that announces a destination of its own every second (so
+/// bytes keep arriving on a client's connection). Stopped by `stop` or by dropping it.
+struct Rnsd {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+const NAMES: [(&str, &str); 2] = [("cache-test-one", "pass-one-test-value"), ("cache-test-two", "pass-two-test-value")];
+
+impl Rnsd {
+    fn start(port: u16, which: usize) -> Rnsd {
+        let (name, pass) = NAMES[which];
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    let destination = PreConfiguredDestination::Single {
+                        resource_strategy: ResourceStrategy::AcceptNone,
+                        maximum_request_bytes: Default::default(),
+                        app_name: "cache-test",
+                        aspects: &["standin"],
+                        identity: try_generate_identity_secret().unwrap(),
+                        announce_app_data: b"",
+                        proof: ProofStrategy::ProveAll,
+                        link_requests: LinkRequestPolicy::AcceptAll,
+                        ratchet: RatchetPolicy::NoRatchets,
+                        request_endpoints: ServeMyRequestEndpoints::No,
+                    };
+                    let mine = destination.destination_hash().unwrap();
+                    let node = PrnsNode::new(PrnsNodeRecipe {
+                        transport_identity: Some(try_generate_identity_secret().unwrap()),
+                        remote_control: RemoteControlService::Unavailable.into(),
+                        pre_configured_destinations: [destination],
+                        app_state: personal_rns::runtime::NoRemoteControlHostControls,
+                        storage: GrowableHeap,
+                        request_endpoints: request_endpoints![],
+                        on_event: |_event, _state| {},
+                        interfaces: |_: &PrnsNodeHandle| {},
+                        persistence: NoPersistence,
+                    });
+                    let handle = node.handle();
+                    let server = TcpServer::bind(format!("127.0.0.1:{port}")).await.unwrap();
+                    let ctx = IfacContext::derive(Some(name), Some(pass), IfacSize::WIDE).unwrap();
+                    let _guard = handle.supervise_with_ifac_name(server, ctx, Some(name.to_string()));
+                    let h = handle.clone();
+                    tokio::task::spawn_local(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let _ = h
+                                .announce_now(AnnounceNow {
+                                    destination: mine,
+                                    target: AnnounceTarget::AllInterfaces,
+                                    app_data: AnnounceAppData::Data(Default::default()),
+                                })
+                                .await;
+                        }
+                    });
+                    ready_tx.send(()).unwrap();
+                    tokio::select! {
+                        _ = node.run() => {}
+                        _ = stop_rx => {}
+                    }
+                });
+            })
+            .unwrap();
+        ready_rx.recv().unwrap();
+        Rnsd { stop: Some(stop_tx) }
+    }
+
+    fn stop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+    }
+}
+
+fn entry(id: &str, port: u16, which: usize) -> EntryPoint {
+    let (name, pass) = NAMES[which];
+    EntryPoint {
+        id: id.to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        network_name: Some(name.to_string()),
+        passphrase: Some(Zeroizing::new(pass.to_string())),
+        on: true,
+    }
+}
+
+fn config(device: &SecretKey, other: &SecretKey, blobs: Option<Store>) -> Config {
+    Config {
+        device: device.clone(),
+        interfaces: vec![],
+        peers: vec![(other.public(), Some(destination_for(other).unwrap()))],
+        wifi_group: None,
+        paths: vec!["/x".to_string()],
+        open_paths: vec![],
+        max_bytes: 64 * 1024 * 1024,
+        blobs,
+        pair_local_tcp: false,
+    }
+}
+
+async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "{what} within {secs} s");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn random(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut v = Vec::with_capacity(n + 8);
+    while v.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v.truncate(n);
+    v
+}
+
+fn e(id: &str) -> Via {
+    Via::Entry(id.to_string())
+}
+
+/// Two devices, each on the given rnsds as entry points (`e1` is on the first, `e2` on the second), A ranking `e1` the better.
+/// B holds a store with a file when `file_mb` is given.
+struct Pair {
+    a: RnsNode,
+    b: RnsNode,
+    kb: SecretKey,
+    a_store: Store,
+    b_store: Store,
+    ports: [u16; 2],
+    rnsd: [Mutex<Option<Rnsd>>; 2],
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+async fn pair() -> Pair {
+    let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a_store = Store::open(&da.path().join("store"), Options::default()).unwrap();
+    let b_store = Store::open(&db.path().join("store"), Options::default()).unwrap();
+    let ports = [free_port(), free_port()];
+    let rnsd = [Mutex::new(Some(Rnsd::start(ports[0], 0))), Mutex::new(Some(Rnsd::start(ports[1], 1)))];
+    let a = RnsNode::start(config(&ka, &kb, Some(a_store.clone())), Arc::new(Echo::default())).await.unwrap();
+    let b = RnsNode::start(config(&kb, &ka, Some(b_store.clone())), Arc::new(Echo::default())).await.unwrap();
+    a.test_set_rank("e1", 3);
+    Pair { a, b, kb, a_store, b_store, ports, rnsd, _dirs: (da, db) }
+}
+
+impl Pair {
+    /// Both devices' entry points: `e1` (the better) and `e2` as listed.
+    fn entries(&self, one: bool, two: bool) {
+        let mut list = Vec::new();
+        if one {
+            list.push(entry("e1", self.ports[0], 0));
+        }
+        if two {
+            list.push(entry("e2", self.ports[1], 1));
+        }
+        self.a.set_entry_points(&list);
+        self.b.set_entry_points(&list);
+    }
+
+    /// A makes a link to B (a request on it) and says what it is on.
+    async fn linked(&self) -> Option<Via> {
+        self.a.request(&self.kb.public(), "/x", b"hi", Duration::from_secs(20)).await.ok()?;
+        self.a.test_link_via(&self.kb.public())
+    }
+}
+
+/// Transfer a 6 MB file from B to A, the way Cache's fetch loop does (a failed fetch is asked again and resumes), and return when it
+/// was whole.
+async fn fetch_whole(p: &Pair, hash: cache_store::Hash, size: u64, mut on_progress: impl FnMut(u64)) -> Instant {
+    let end = Instant::now() + Duration::from_secs(150);
+    loop {
+        assert!(Instant::now() < end, "the file did not arrive in 150 s");
+        let r = fetch(&p.a, &p.kb.public(), &p.a_store, hash, Duration::from_secs(60), |f| on_progress(f.have)).await;
+        if r.is_ok() {
+            assert_eq!(p.a_store.get_bytes(&hash).unwrap().len() as u64, size);
+            return Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A better interface comes while the link is on a worse one: the link moves to it within 30 s, once, and stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_link_moves_to_a_better_interface_when_one_comes() {
+    let p = pair().await;
+    // Only the worse rnsd at first; the link is made over it.
+    p.entries(false, true);
+    until("A hears B through e2", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e2")));
+    let before = p.a.test_switches();
+
+    // The better one comes (on both devices, as Wi-Fi coming up would).
+    let t = Instant::now();
+    p.entries(true, true);
+    until("the link moves to e1", 30, || p.a.test_link_via(&p.kb.public()) == Some(e("e1"))).await;
+    let took = t.elapsed();
+    println!("FAILBACK link moved to the better interface in {:.1} s", took.as_secs_f64());
+    assert!(took < BOUND);
+    assert_eq!(p.a.request(&p.kb.public(), "/x", b"after", Duration::from_secs(20)).await.unwrap(), b"after");
+
+    // No flapping: it stays, and has moved once.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(p.a.test_link_via(&p.kb.public()), Some(e("e1")));
+    assert_eq!(p.a.test_switches() - before, 1, "one move up, none after");
+}
+
+/// The interface a transfer is on is lost mid-transfer: the file arrives whole over the other interface, and the device is linked
+/// again over it, each within 30 s of the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_carries_on_over_the_other_interface_when_the_one_in_use_is_lost() {
+    let p = Arc::new(pair().await);
+    // The better interface first: the link is made over it. Then the worse one is added; the link stays where it is.
+    p.entries(true, false);
+    until("A hears B through e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    p.entries(true, true);
+    until("e2 is connected on both", 40, || {
+        let up = |n: &RnsNode| n.entry_status().iter().any(|(id, st, _)| id == "e2" && *st == cache_rns::EntryState::Connected);
+        up(&p.a) && up(&p.b)
+    })
+    .await;
+    assert_eq!(p.a.test_link_via(&p.kb.public()), Some(e("e1")), "adding the worse interface does not move the link");
+
+    let size = 8 * 1024 * 1024;
+    let data = random(size, 5);
+    let hash = p.b_store.add_bytes(&data).unwrap().hash;
+    drop(data);
+    let stopped: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let relinked: Arc<Mutex<Option<Instant>>> = Arc::default();
+    {
+        let (p, stopped, relinked) = (p.clone(), stopped.clone(), relinked.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if stopped.lock().unwrap().is_some() && p.a.test_link_via(&p.kb.public()) == Some(e("e2")) {
+                    *relinked.lock().unwrap() = Some(Instant::now());
+                    break;
+                }
+            }
+        });
+    }
+    let on_progress = {
+        let (p, stopped) = (p.clone(), stopped.clone());
+        move |have: u64| {
+            let mut s = stopped.lock().unwrap();
+            if s.is_none() && have >= 1024 * 1024 {
+                // The better rnsd stops: the interface in use is lost.
+                *s = Some(Instant::now());
+                p.rnsd[0].lock().unwrap().take().unwrap().stop();
+            }
+        }
+    };
+    let done = fetch_whole(&p, hash, size as u64, on_progress).await;
+    let stopped = stopped.lock().unwrap().expect("the transfer was still going when the interface was lost");
+    let to_done = done.duration_since(stopped);
+    // The watcher polls fast; give it a moment if the transfer was done first.
+    until("the relink was seen", 5, || relinked.lock().unwrap().is_some()).await;
+    let to_link = relinked.lock().unwrap().unwrap().duration_since(stopped);
+    println!("FAILOVER re-linked over the other interface in {:.1} s; the 8 MB file whole {:.1} s after the loss", to_link.as_secs_f64(), to_done.as_secs_f64());
+    assert!(to_link < BOUND, "re-linked within 30 s");
+    assert!(to_done < BOUND, "the file whole within 30 s of the loss");
+    assert!(p.a_store.get_bytes(&hash).unwrap() == random(size, 5), "byte for byte the original");
+    assert_eq!(p.a.test_link_via(&p.kb.public()), Some(e("e2")));
+}
+
+/// The only interface is lost: the device shows as not reachable, and the tries to link it again are few (not a busy loop).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_interface_left_the_device_is_unreachable_and_the_tries_are_bounded() {
+    let p = pair().await;
+    p.entries(true, false);
+    until("A hears B through e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    p.rnsd[0].lock().unwrap().take().unwrap().stop();
+    let t = Instant::now();
+    until("A no longer holds a path to B", 5, || !p.a.reachable(&p.kb.public())).await;
+    println!("NO ALTERNATIVE shown unreachable after {:.1} s", t.elapsed().as_secs_f64());
+    assert!(p.a.request(&p.kb.public(), "/x", b"gone", Duration::from_secs(5)).await.is_err());
+    // A minute: a handful of tries at most (each waits out its own 10 s, then 5, 10, 20, 30 s gaps).
+    let before = p.a.test_relink_attempts();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let tries = p.a.test_relink_attempts();
+    println!("NO ALTERNATIVE {tries} tries in the loss and the minute after (first {before} in the first moments)");
+    assert!(tries >= 1, "it did try");
+    assert!(tries <= 6, "bounded: {tries} tries");
+    assert!(!p.a.reachable(&p.kb.public()));
+}
+
+/// A link that died with nothing saying so (the other device went away without its rnsd telling this one) is found when the network
+/// changes: the probe sent within 2 s gets no answer in 5 s, and the link is dropped, long before Prns's own keepalive would say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silently_dead_link_is_found_within_the_probe_time_of_a_network_change() {
+    let p = pair().await;
+    p.entries(true, false);
+    until("A hears B through e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    // B stops without a word: A's interface to the rnsd is up and nothing closes A's link.
+    p.b.stop();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(p.a.test_link_via(&p.kb.public()), Some(e("e1")), "nothing has said the link is dead");
+    let t = Instant::now();
+    p.a.network_changed();
+    until("the dead link is dropped", 20, || p.a.test_link_via(&p.kb.public()).is_none()).await;
+    let took = t.elapsed();
+    println!("PROBE the silently dead link was dropped {:.1} s after the network change", took.as_secs_f64());
+    // 2 s to start the probe at the latest, 5 s to answer it, and the second the hello adds to its own timer.
+    assert!(took < Duration::from_secs(10), "dropped within the probe time");
+}
+
+/// The better interface is there, and the device is heard on it, but the worse interface carried the freshest announce, so the
+/// node's route to the device leaves by the worse one (the freshest announce decides a route, even over more hops). Before Prns
+/// could be told which interface to open a link on, the link stayed on the worse one. Now the link request goes out on the better
+/// interface anyway and the link moves to it within 30 s, once, while the route still points at the worse one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_link_moves_to_a_better_interface_the_route_does_not_leave_by() {
+    let p = pair().await;
+    p.entries(false, true);
+    until("A hears B through e2", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e2")));
+    let before = (p.a.test_switches(), p.a.test_via_moves());
+
+    // B comes onto the better rnsd alone and announces there (rnsd one keeps it), then announces on the worse one: the newer
+    // announce, so A's route to B leaves by e2.
+    p.b.set_entry_points(&[entry("e1", p.ports[0], 0), entry("e2", p.ports[1], 1)]);
+    until("B is connected to e1", 40, || p.b.entry_status().iter().any(|(id, st, _)| id == "e1" && *st == cache_rns::EntryState::Connected)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(p.b.test_announce_on("e2").await, "B announces on e2");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // A comes onto the better rnsd: B was heard there (rnsd one answers A's path request with B's older announce).
+    let t = Instant::now();
+    p.a.set_entry_points(&[entry("e1", p.ports[0], 0), entry("e2", p.ports[1], 1)]);
+    let key = p.kb.public();
+    let mut route_at_move = None;
+    let end = Instant::now() + BOUND;
+    while p.a.test_link_via(&key) != Some(e("e1")) {
+        assert!(Instant::now() < end, "the link did not move to e1 within 30 s (route leaves by {:?})", p.a.test_route_entry(&key).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Keep the worse interface the freshest one: B announces on it again, as a device's periodic announce would.
+        if t.elapsed().as_secs() % 5 == 4 {
+            p.b.test_announce_on("e2").await;
+        }
+    }
+    let took = t.elapsed();
+    route_at_move.replace(p.a.test_route_entry(&key).await);
+    println!("VIA FAILBACK link moved to the better interface in {:.1} s, route leaves by {:?}", took.as_secs_f64(), route_at_move.as_ref().unwrap());
+    assert!(took < BOUND);
+    assert_eq!(p.a.test_via_moves() - before.1, 1, "the move was made over an interface the route did not leave by");
+    assert_eq!(p.a.request(&key, "/x", b"after", Duration::from_secs(20)).await.unwrap(), b"after");
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(p.a.test_link_via(&key), Some(e("e1")), "it stays");
+    assert_eq!(p.a.test_switches() - before.0, 1, "one move up, none after");
+}

@@ -52,6 +52,7 @@ pub mod standin;
 pub mod pair_core;
 pub mod speed;
 pub mod nearby;
+mod link_supervisor;
 pub use nearby::{NearbyDevice, PairSelf, PairStatus};
 pub use speed::{Speed, Speeds};
 
@@ -354,6 +355,9 @@ pub trait Handler: Send + Sync + 'static {
     /// A link to or from a linked device closed: why (`reason`), how long it had been open, and the round trip time measured
     /// when it opened (when known). Called from the node's event task: do not block. Prns's event carries nothing more.
     fn link_closed(&self, _peer: PublicKey, _reason: &str, _open_secs: Option<u64>, _rtt_ms: Option<u64>) {}
+    /// A link was lost (an interface went, or a link closed or failed a check): what waits for a link may try again now. Called from
+    /// the node's own tasks: do not block.
+    fn links_lost(&self) {}
     /// The route to a linked device now goes through a different interface or entry point than before (`now` and `was` read like
     /// "host:port", "Wi-Fi" or "other"), learned from `from`. Called once per change, never for the first route learned, from the
     /// node's event task or a path request: do not block.
@@ -404,6 +408,17 @@ struct State {
     destination_of: HashMap<[u8; 32], DestinationHash>,
     /// Linked devices whose announce has been heard, and how.
     heard: HashMap<[u8; 32], Via>,
+    /// The interface each linked device's announce was last heard on: what is forgotten with that interface when it goes.
+    heard_iface: HashMap<[u8; 32], InterfaceId>,
+    /// Devices whose link was lost and is being made again, and how that stands ([`link_supervisor`]).
+    relink: HashMap<[u8; 32], link_supervisor::Relink>,
+    /// Wakes the link supervisor ahead of its next look.
+    sup_wake: Arc<tokio::sync::Notify>,
+    /// A change of the network was reported: every live link is probed at the supervisor's next look ([`RnsNode::network_changed`]).
+    probe_links: bool,
+    /// Tests only: how many times a lost link has been tried again.
+    #[cfg(feature = "test-hooks")]
+    relink_attempts: u64,
     /// Link -> the identity the other end proved on it.
     identity_on_link: HashMap<LinkId, IdentityHash>,
     /// Link -> the linked device whose hello checked out on it, and the identity that hello was for.
@@ -412,6 +427,20 @@ struct State {
     link_to: HashMap<[u8; 32], LinkId>,
     /// Attachment provenance captured for the exact established link; never refreshed from an announce.
     link_via: HashMap<LinkId,Via>,
+    /// The interface each link came up on (the `attached_interface` Prns reports for it): what the link supervisor judges a link by
+    /// ([`link_supervisor`]). Prns pins a link to it; the link never moves, a new one is made.
+    link_iface: HashMap<LinkId, InterfaceId>,
+    /// Requests in flight per link: the link a device moved away from is closed once they are done.
+    inflight: HashMap<LinkId, usize>,
+    /// Tests only: an entry point's preference as this number instead of its kind's ([`RnsNode::test_set_rank`]), by entry id.
+    #[cfg(feature = "test-hooks")]
+    rank_override: HashMap<String, u8>,
+    /// Tests only: how many times a device's link has moved to a better interface.
+    #[cfg(feature = "test-hooks")]
+    switches: u64,
+    /// Tests only: how many of those moves were made over an interface the route did not leave by.
+    #[cfg(feature = "test-hooks")]
+    via_moves: u64,
     /// Opaque per-link incarnation, retained while an admitted window still uses the link.
     contact_owners: HashMap<LinkId,Arc<()>>,
     /// When each linked device's announce was last heard.
@@ -456,8 +485,15 @@ impl State {
             self.down.insert(*peer, Arc::new(()));
         }
     }
+    /// A device's link is lost: it is made again now (unless that is already going on), and the supervisor is woken to do it.
+    fn arm_relink(&mut self, peer: [u8; 32]) {
+        self.relink.entry(peer).and_modify(|r| r.rearm()).or_insert_with(link_supervisor::Relink::new);
+        self.sup_wake.notify_one();
+    }
     fn forget_closed_link(&mut self, link: LinkId) {
         self.link_via.remove(&link);
+        self.link_iface.remove(&link);
+        self.inflight.remove(&link);
         self.contact_owners.remove(&link);
         #[cfg(feature="diagnostics")]
         self.diagnostic_links.remove(&link);
@@ -706,6 +742,7 @@ impl SetupContext {
             let mut state=self.state.lock().unwrap();
             let via=via_interface(&state,established.attached_interface);
             state.link_via.insert(link,via);
+            state.link_iface.insert(link,established.attached_interface);
         }
         #[cfg(test)]
         let setup_test={self.state.lock().unwrap().setup_test.clone()};
@@ -821,6 +858,51 @@ impl SetupContext {
         }
     }
 
+}
+
+/// What making a link to a linked device needs. The node makes one for each call; the link supervisor task (which cannot hold the
+/// node) keeps one.
+#[derive(Clone)]
+struct Linker {
+    handle:PrnsNodeHandle,state:Arc<Mutex<State>>,speeds:Arc<Speeds>,device:SecretKey,my_identity:IdentityHash,
+    link_setups:Arc<SetupRegistry>,active:Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature="diagnostics")] diagnostic_generation:u64,
+    #[cfg(test)] closes:Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Linker {
+    fn setup_context(&self,token:Arc<()>)->SetupContext {
+        SetupContext {handle:self.handle.clone(),state:self.state.clone(),speeds:self.speeds.clone(),device:self.device.clone(),my_identity:self.my_identity,
+            registry:Arc::downgrade(&self.link_setups),token,active:self.active.clone(),
+            #[cfg(feature="diagnostics")] diagnostic_generation:self.diagnostic_generation,
+            #[cfg(test)] closes:self.closes.clone(),}
+    }
+
+    /// Every waiter polls one node-owned construction future. Dropping a short probe drops
+    /// only its wait; another caller can finish the same authentication and fixed deadline.
+    async fn link_to(&self,peer:&PublicKey,timeout:Duration)->Result<LinkId>{
+        let flight={
+            let mut registry=self.link_setups.lock().unwrap();
+            if !self.active.load(std::sync::atomic::Ordering::Acquire){bail!("Reticulum stopped");}
+            {let state=self.state.lock().unwrap();
+                if !state.peers.contains(peer.as_bytes()){bail!("not a linked device");}
+                if let Some(link)=state.link_to.get(peer.as_bytes()){return Ok(*link);}
+            }
+            let flight=registry.entry(*peer.as_bytes()).or_insert_with(||{
+                let token=Arc::new(());let context=self.setup_context(token.clone());let peer=*peer;
+                let deadline=tokio::time::Instant::now()+timeout;
+                SharedSetup::new(token,Box::pin(async move {
+                    tokio::time::timeout_at(deadline,context.make_link(&peer,timeout,deadline)).await
+                        .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("link setup deadline".into()))))
+                }))
+            }).clone();
+            flight.users.fetch_add(1,std::sync::atomic::Ordering::AcqRel);flight
+        };
+        let _waiter=SetupWaiter {registry:Arc::downgrade(&self.link_setups),peer:*peer.as_bytes(),flight:flight.clone()};
+        let result=std::future::poll_fn(|cx|flight.poll(cx)).await;
+        let mut registry=self.link_setups.lock().unwrap();
+        if registry.get(peer.as_bytes()).is_some_and(|current|Arc::ptr_eq(current,&flight)){registry.remove(peer.as_bytes());}
+        result
+    }
 }
 
 pub struct RnsNode {
@@ -1286,6 +1368,7 @@ impl RnsNode {
                                 // A device heard for the first time is not "again": the round every device makes at its start, and the
                                 // notices, cover it (and a round at that instant can ask before the link can be made).
                                 s.heard.insert(k, via);
+                                s.heard_iface.insert(k, iface);
                                 let now = std::time::Instant::now();
                                 // Production has no silence-only recovery: a six-hour refresh is normal.
                                 // Explicit test overrides retain the old short-gap fixture seam.
@@ -1323,6 +1406,7 @@ impl RnsNode {
                             let mut s = state.lock().unwrap();
                             let via=via_interface(&s,attached_interface);
                             s.link_via.entry(link).or_insert(via);
+                            s.link_iface.entry(link).or_insert(attached_interface);
                             s.link_info
                                 .entry(link)
                                 .and_modify(|i| i.1 = Some(rtt_ms))
@@ -1346,8 +1430,19 @@ impl RnsNode {
                                 .map(|(k, _)| *k)
                                 .or_else(|| s.verified.get(&link).map(|(k, _)| *k));
                             let info = s.link_info.remove(&link);
+                            // The link this device was using closed (the other end, a timeout): it is made again at once, rather
+                            // than when the next request finds it dead.
+                            let lost = who.filter(|k| s.link_to.get(k) == Some(&link));
+                            if let Some(k) = lost {
+                                s.link_to.remove(&k);
+                                s.down.insert(k, Arc::new(()));
+                                s.arm_relink(k);
+                            }
                             s.forget_closed_link(link);
                             drop(s);
+                            if lost.is_some() {
+                                handler.links_lost();
+                            }
                             if let Some(k) = who.and_then(|k| PublicKey::from_bytes(&k).ok()) {
                                 handler.link_closed(k, reason, info.map(|(t, _)| t.elapsed().as_secs()), info.and_then(|(_, r)| r));
                             }
@@ -1640,7 +1735,7 @@ impl RnsNode {
             tasks.push(tokio::spawn(entry_monitor(handle, state, me, schedule.clone(), schedule_generation, rnode_ids.clone())));
         }
 
-        Ok(RnsNode {
+        let mut node = RnsNode {
             #[cfg(feature="diagnostics")]
             diagnostic_generation,
             handle,
@@ -1671,7 +1766,11 @@ impl RnsNode {
             tasks,
             connector_active:Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stop: Mutex::new(Some(stop_tx)),
-        })
+        };
+        // Keeps each device's link on the best interface ([`link_supervisor`]).
+        let linker = node.linker();
+        node.tasks.push(tokio::spawn(link_supervisor::run(linker, me, node.schedule.clone(), schedule_generation)));
+        Ok(node)
     }
 
     /// Actual bound addresses of explicit TCP listeners, including the port
@@ -1715,6 +1814,8 @@ impl RnsNode {
         s.destination_of.retain(|k, _| keep.contains(k));
         *self.peers_dest.lock().unwrap() = s.destination_of.values().copied().collect();
         s.heard.retain(|k, _| keep.contains(k));
+        s.heard_iface.retain(|k, _| keep.contains(k));
+        s.relink.retain(|k, _| keep.contains(k));
         s.last_route.retain(|k, _| keep.contains(k));
         // `verified` is kept: `verified_device` checks the peer list, and an unlinked device's open link must still be
         // recognised (to answer it "not linked") until `set_former` says whether it is remembered.
@@ -1783,6 +1884,15 @@ impl RnsNode {
         let mut schedule = self.schedule.lock().unwrap();
         if schedule.is_node(self.schedule_generation) { schedule.wake(std::time::Instant::now()); }
         Ok(())
+    }
+
+    /// The network this device uses changed (the app's network-change path): within 2 s every live link is probed with the signed hello
+    /// (5 s to answer), and one that does not answer is treated as lost, as after the loss of an interface. Prns's keepalives are not
+    /// shortened: a silently dead link would otherwise be found after minutes.
+    pub fn network_changed(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.probe_links = true;
+        s.sup_wake.notify_one();
     }
 
     /// Makes the entry points the ones listed, by id, on the running node (it is never restarted): a new entry that is on, or
@@ -1875,39 +1985,17 @@ impl RnsNode {
         }
     }
 
-    fn setup_context(&self,token:Arc<()>)->SetupContext {
-        SetupContext {handle:self.handle.clone(),state:self.state.clone(),speeds:self.speeds.clone(),device:self.device.clone(),my_identity:self.my_identity,
-            registry:Arc::downgrade(&self.link_setups),token,active:self.connector_active.clone(),
+    /// What making a link needs, as the node holds it (the supervisor task holds the same).
+    fn linker(&self)->Linker {
+        Linker {handle:self.handle.clone(),state:self.state.clone(),speeds:self.speeds.clone(),device:self.device.clone(),my_identity:self.my_identity,
+            link_setups:self.link_setups.clone(),active:self.connector_active.clone(),
             #[cfg(feature="diagnostics")] diagnostic_generation:self.diagnostic_generation,
             #[cfg(test)] closes:self.setup_closes.clone(),}
     }
 
-    /// Every waiter polls one node-owned construction future. Dropping a short probe drops
-    /// only its wait; another caller can finish the same authentication and fixed deadline.
-    async fn link_to(&self,peer:&PublicKey,timeout:Duration)->Result<LinkId>{
-        let flight={
-            let mut registry=self.link_setups.lock().unwrap();
-            if !self.connector_active.load(std::sync::atomic::Ordering::Acquire){bail!("Reticulum stopped");}
-            {let state=self.state.lock().unwrap();
-                if !state.peers.contains(peer.as_bytes()){bail!("not a linked device");}
-                if let Some(link)=state.link_to.get(peer.as_bytes()){return Ok(*link);}
-            }
-            let flight=registry.entry(*peer.as_bytes()).or_insert_with(||{
-                let token=Arc::new(());let context=self.setup_context(token.clone());let peer=*peer;
-                let deadline=tokio::time::Instant::now()+timeout;
-                SharedSetup::new(token,Box::pin(async move {
-                    tokio::time::timeout_at(deadline,context.make_link(&peer,timeout,deadline)).await
-                        .unwrap_or_else(|_|Err(anyhow::Error::new(ContactDeadline("link setup deadline".into()))))
-                }))
-            }).clone();
-            flight.users.fetch_add(1,std::sync::atomic::Ordering::AcqRel);flight
-        };
-        let _waiter=SetupWaiter {registry:Arc::downgrade(&self.link_setups),peer:*peer.as_bytes(),flight:flight.clone()};
-        let result=std::future::poll_fn(|cx|flight.poll(cx)).await;
-        let mut registry=self.link_setups.lock().unwrap();
-        if registry.get(peer.as_bytes()).is_some_and(|current|Arc::ptr_eq(current,&flight)){registry.remove(peer.as_bytes());}
-        result
-    }
+    fn setup_context(&self,token:Arc<()>)->SetupContext {self.linker().setup_context(token)}
+
+    async fn link_to(&self,peer:&PublicKey,timeout:Duration)->Result<LinkId>{self.linker().link_to(peer,timeout).await}
 
     async fn hello(&self,link:LinkId,timeout:Duration)->Result<u64>{
         self.setup_context(Arc::new(())).hello(link,timeout).await
@@ -2136,6 +2224,58 @@ impl RnsNode {
         self.handle.interfaces().iter().filter(|i| i.id.kind()==Some(InterfaceKind::AutoWifi)).map(|i|i.id).collect()
     }
 
+    /// Tests only: ranks the entry point `id` as `rank` (Wi-Fi is 3, TCP 2, Bluetooth 1) instead of its kind's, so two stand-in
+    /// rnsds on loopback can be a better and a worse interface.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_set_rank(&self, id: &str, rank: u8) {
+        self.state.lock().unwrap().rank_override.insert(id.to_string(), rank);
+    }
+
+    /// Tests only: how many times a device's link has moved to a better interface.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_switches(&self) -> u64 {
+        self.state.lock().unwrap().switches
+    }
+
+    /// Tests only: how many of those moves were made over an interface the route did not leave by (Prns's `establish_via`).
+    #[cfg(feature = "test-hooks")]
+    pub fn test_via_moves(&self) -> u64 {
+        self.state.lock().unwrap().via_moves
+    }
+
+    /// Tests only: announces this device on the entry point `id` alone (a new announce, which the devices that hear it take as
+    /// the freshest, so their route to this device leaves by that entry point).
+    #[cfg(feature = "test-hooks")]
+    pub async fn test_announce_on(&self, id: &str) -> bool {
+        let interface = self.state.lock().unwrap().iface_entry.iter().find(|(_, e)| e.as_str() == id).map(|(i, _)| *i);
+        let Some(interface) = interface else { return false };
+        self.handle
+            .announce_now(AnnounceNow { destination: self.me, target: AnnounceTarget::Interface(interface), app_data: AnnounceAppData::Data(Default::default()) })
+            .await
+            .is_ok()
+    }
+
+    /// Tests only: the entry point this device's route to `peer` leaves by.
+    #[cfg(feature = "test-hooks")]
+    pub async fn test_route_entry(&self, peer: &PublicKey) -> Option<String> {
+        let destination = *self.state.lock().unwrap().destination_of.get(peer.as_bytes())?;
+        let route = self.handle.route(destination).await?;
+        self.state.lock().unwrap().iface_entry.get(&route.interface).cloned()
+    }
+
+    /// Tests only: how many times a lost link has been tried again.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_relink_attempts(&self) -> u64 {
+        self.state.lock().unwrap().relink_attempts
+    }
+
+    /// Tests only: what the link this device has open to `peer` is on (where the link came up, not where the route is now).
+    #[cfg(feature = "test-hooks")]
+    pub fn test_link_via(&self, peer: &PublicKey) -> Option<Via> {
+        let s = self.state.lock().unwrap();
+        s.link_via.get(s.link_to.get(peer.as_bytes())?).cloned()
+    }
+
     /// The link this device has open to `peer` (one it opened), as Prns numbers it: for telling whether a link was kept or made
     /// again.
     pub fn link_id_to(&self, peer: &PublicKey) -> Option<impl std::fmt::Debug + PartialEq + Clone> {
@@ -2183,6 +2323,8 @@ impl RnsNode {
         if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
         let (receipt_via,receipt_owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
+        // Counted while the request is on the link: a link the device is moving away from stays open for it.
+        let _inflight = link_supervisor::Inflight::new(&self.state, link);
         let r = tokio::time::timeout(
             timeout + Duration::from_secs(1),
             self.handle.request_with_response_timeout(

@@ -92,6 +92,14 @@ impl<S: StorageLayout> EngineState<S> {
             return wake;
         };
         let source = owed.source_interface;
+        #[cfg(feature = "std")]
+        crate::routing::links::establish::via::record_heard(
+            &announce.destination,
+            source,
+            owed.received_hops,
+            owed.next_hop,
+            owed.is_path_response,
+        );
         self.interface_announce_limits
             .record(source, owed.arrived_at);
         let arrival = AnnounceArrival {

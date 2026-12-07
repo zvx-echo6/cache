@@ -578,6 +578,13 @@ impl Transport for MultiTransport {
     }
 
     #[cfg(feature = "test-hooks")]
+    fn test_set_rank(&self, id: &str, rank: u8) {
+        if let Some(n) = self.node() {
+            n.test_set_rank(id, rank);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
     fn test_attach_iface(&self) {
         if let Some(n) = self.node() {
             // Nothing listens there: the interface exists (and is trying to connect), which is all a test needs.
@@ -859,7 +866,7 @@ impl Transport for MultiTransport {
         {let mut routes=self.last_via.lock().unwrap();routes.0=Arc::new(());}
         self.rns_files.lock().unwrap().clear();
         Box::pin(async move {
-            if let Some(n) = self.node() {let _=n.announce().await;}
+            if let Some(n) = self.node() {n.network_changed();let _=n.announce().await;}
         })
     }
 
@@ -1115,6 +1122,10 @@ impl Handler for Serving {
 
     fn link_closed(&self, peer: PublicKey, reason: &str, open_secs: Option<u64>, rtt_ms: Option<u64>) {
         self.serve.link_closed(&peer.to_string(), reason, open_secs, rtt_ms);
+    }
+
+    fn links_lost(&self) {
+        self.serve.links_lost();
     }
 
     fn route_moved(&self, peer: PublicKey, now: &str, was: &str, from: cache_rns::RouteFrom) {

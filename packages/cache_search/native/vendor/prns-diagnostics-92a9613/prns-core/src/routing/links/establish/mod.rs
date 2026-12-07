@@ -271,8 +271,16 @@ impl<S: StorageLayout> EngineState<S> {
                 rejection: WriteEstablishLinkRejection::RouteVanished,
             };
         };
-        let hops = stored.hops;
-        let fire_on = stored.receiving_interface;
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
+        let (mut hops, mut fire_on, mut next_hop) = (stored.hops, stored.receiving_interface, stored.next_hop);
+        // Cache patch: a link request armed for an interface goes out on it (see `via`).
+        #[cfg(feature = "std")]
+        if let Some(interface) = via::take_via(&establish.destination) {
+            if interface != fire_on {
+                (hops, next_hop) = via::path_on(&establish.destination, interface);
+                fire_on = interface;
+            }
+        }
         let Some(route_evidence) = self
             .routing_table
             .route_evidence_handle_for(&establish.destination)
@@ -284,7 +292,7 @@ impl<S: StorageLayout> EngineState<S> {
 
         let link_id = LinkId::derive(&establish.destination, &encryption_public, &signing_public);
 
-        let via = match stored.next_hop {
+        let via = match next_hop {
             NextHop::Via(next) => Some(next),
             NextHop::Direct => None,
         };
@@ -511,6 +519,9 @@ impl<S: StorageLayout> EngineState<S> {
         self.links.pop_overdue(now)
     }
 }
+
+#[cfg(feature = "std")]
+pub mod via;
 
 #[cfg(test)]
 mod tests;

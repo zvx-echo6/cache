@@ -193,6 +193,9 @@ pub trait Transport: Send + Sync + 'static {
     /// Tests only: the link to `peer` drops (the next request makes a new one).
     #[cfg(feature = "test-hooks")]
     fn test_relink(&self, _peer: &str) {}
+    /// Tests only: ranks the entry point `id` as `rank` (Wi-Fi 3, TCP 2, Bluetooth 1) in place of its kind's, so one of two rnsds on loopback is the better interface.
+    #[cfg(feature = "test-hooks")]
+    fn test_set_rank(&self, _id: &str, _rank: u8) {}
     /// Tests only: another network interface comes up on this device.
     #[cfg(feature = "test-hooks")]
     fn test_attach_iface(&self) {}
@@ -329,6 +332,8 @@ pub trait Serve: Send + Sync + 'static {
     fn link_closed(&self, _peer: &str, _reason: &str, _open_secs: Option<u64>, _rtt_ms: Option<u64>) {}
     /// A linked device's route over Reticulum now goes through another entry point or interface (`from`: what taught it).
     fn route_moved(&self, _peer: &str, _now: &str, _was: &str, _from: &str) {}
+    /// A Reticulum link was lost (an interface went, or a link closed or failed a check): what waits for a link may try again now.
+    fn links_lost(&self) {}
     /// A linked device says a folder changed (`body`: [`crate::delta::Notice`]); the answer to send back.
     fn notice(&self, _peer: &str, _body: &[u8]) -> Vec<u8> {
         b"ok".to_vec()
