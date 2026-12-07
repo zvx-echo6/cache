@@ -17,7 +17,7 @@ use anyhow::{anyhow, bail, Result};
 use cache_store::{ChunkNum, ChunkRanges, Hash, Status, Store};
 use cache_store::keys::PublicKey;
 
-use crate::speed::{ble_gap, ramp_chunks, takes_too_long, Speed, WindowWatch, BLE_WINDOW_CHUNKS};
+use crate::speed::{ble_gap, ble_window_chunks, ramp_chunks, takes_too_long, Speed, WindowWatch, BLE_WINDOW_CHUNKS};
 use crate::RnsNode;
 
 /// The request path for a window of a blob.
@@ -271,6 +271,7 @@ pub async fn fetch_diagnosed(
     // Bluetooth: no rate floor and no window budget; the transfer waits only when no window has verified for the stall time, and
     // is paced to leave the link room for Cache's other traffic ([`crate::speed::BLE_FILE_DUTY`]).
     let mut stall_clock = std::time::Instant::now();
+    let mut ble_rate: Option<f64> = None;
     let mut rate_bytes=0u64;let mut rate_elapsed=Duration::ZERO;
     // The answering end may hold an old round trip time for this link: one refusal is taken for that and the link is made again.
     let mut relinked = false;
@@ -288,7 +289,8 @@ pub async fn fetch_diagnosed(
         };
         // Skip verified ranges independently of the recovery bootstrap. Missing ranges first
         // verify a small window, then stop at the original class-window/verified-range boundary.
-        let len = if ble { len.min(BLE_WINDOW_CHUNKS) } else { len };
+        // Bluetooth: never more than BLE_WINDOW_CHUNKS, and sized so one window is about 8 s of airtime at the rate of the last window.
+        let len = if ble { len.min(BLE_WINDOW_CHUNKS).min(ble_window_chunks(ble_rate)) } else { len };
         let (mut len, already_held) = planned_window(&held.2, at, len, f.windows == 0);
         // Until a rate is measured the window doubles from 64 chunks; it never jumps to the whole remainder.
         let mut ramped = false;
@@ -351,6 +353,9 @@ pub async fn fetch_diagnosed(
             },
         };
         let took = asked.elapsed();
+        if ble && response.body.len() > 1 {
+            ble_rate = Some(response.body.len() as f64 / took.as_secs_f64().max(0.001));
+        }
         let reply_at=tokio::time::Instant::now();
         let reply_wall_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let used_link = response.link;

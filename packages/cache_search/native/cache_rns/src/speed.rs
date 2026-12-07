@@ -43,9 +43,14 @@ pub const MEDIUM_MAX_FILE: u64 = 10 * 1024 * 1024;
 pub const FAST_WINDOW_CHUNKS: u64 = 16 * 1024;
 /// A 256 KiB window stays below 20s at the Medium 20KB/s floor.
 pub const MEDIUM_WINDOW_CHUNKS: u64 = 256;
-/// The window of a file on a Bluetooth link: 256 KiB (256 chunks of 1 KiB). A window is verified and kept as a whole, and a
-/// dropped link loses at most the window in flight; [`BLE_STALL`] (not the window) bounds how long a slow link may go unverified.
-pub const BLE_WINDOW_CHUNKS: u64 = 256;
+/// The most a file asks for in one window on a Bluetooth link: 64 KiB (64 chunks of 1 KiB). Inside a window the link is busy
+/// back to back (pacing is only between windows), so the window is also sized from the measured rate ([`ble_window_chunks`]).
+pub const BLE_WINDOW_CHUNKS: u64 = 64;
+/// The least a Bluetooth window asks for (also the size before any rate is measured): 16 chunks.
+pub const BLE_MIN_WINDOW_CHUNKS: u64 = 16;
+/// One Bluetooth window should be about this much airtime at the measured rate, so other Bluetooth use (headphones) is not
+/// starved for longer than this inside a window.
+pub const BLE_WINDOW_AIRTIME: Duration = Duration::from_secs(8);
 /// The first window of any link whose rate is not known yet, and the start of the doubling ramp: 64 chunks of 1 KiB.
 pub const RAMP_START_CHUNKS: u64 = 64;
 /// A file transfer over Bluetooth goes to waiting only when no window has verified for this long. There is no rate floor and no
@@ -409,6 +414,15 @@ pub fn ble_gap(took: Option<Duration>) -> Duration {
     paced.max(BLE_MIN_GAP)
 }
 
+/// The window, in chunks, a file asks for on a Bluetooth link: as many chunks as take about [`BLE_WINDOW_AIRTIME`] at `rate`
+/// (bytes a second, from the last window), at least [`BLE_MIN_WINDOW_CHUNKS`] and at most [`BLE_WINDOW_CHUNKS`]. With no rate
+/// yet, the least.
+pub fn ble_window_chunks(rate: Option<f64>) -> u64 {
+    let Some(r) = rate.filter(|r| r.is_finite() && *r > 0.0) else { return BLE_MIN_WINDOW_CHUNKS };
+    let chunks = (r * BLE_WINDOW_AIRTIME.as_secs_f64() / 1024.0).floor() as u64;
+    chunks.clamp(BLE_MIN_WINDOW_CHUNKS, BLE_WINDOW_CHUNKS)
+}
+
 /// The window, in chunks, a file asks for while no rate is measured yet: [`RAMP_START_CHUNKS`], doubling with each window
 /// already fetched in this transfer (`fetched`), so the next window never jumps to the whole remainder before a rate is known.
 pub fn ramp_chunks(fetched: u64) -> u64 {
@@ -450,8 +464,8 @@ mod ble_tests {
     }
 
     #[test]
-    fn ble_window_is_256_chunks_and_pacing_is_80_percent_duty() {
-        assert_eq!(BLE_WINDOW_CHUNKS * 1024, 256 * 1024);
+    fn ble_window_is_at_most_64_chunks_and_pacing_is_80_percent_duty() {
+        assert_eq!(BLE_WINDOW_CHUNKS * 1024, 64 * 1024);
         assert_eq!(BLE_STALL, Duration::from_secs(120));
         assert_eq!(BLE_FILE_DUTY, 0.8);
         assert_eq!(BLE_MIN_GAP, Duration::from_millis(50));
@@ -463,6 +477,27 @@ mod ble_tests {
         // At 80% duty the wait is a quarter of what the window took.
         assert_eq!(ble_gap(Some(Duration::from_secs(8))), Duration::from_secs(2));
         assert_eq!(ble_gap(Some(Duration::from_millis(900))), Duration::from_millis(225));
+    }
+
+    #[test]
+    fn a_ble_window_is_bounded_to_about_eight_seconds_of_airtime() {
+        assert_eq!(ble_window_chunks(None), 16);
+        assert_eq!(ble_window_chunks(Some(0.0)), 16);
+        assert_eq!(ble_window_chunks(Some(f64::NAN)), 16);
+        // 5 KB/s, 10 KB/s: 40 and 80 chunks of airtime-worth, the latter capped at 64.
+        assert_eq!(ble_window_chunks(Some(5_000.0)), 39);
+        assert_eq!(ble_window_chunks(Some(10_000.0)), 64);
+        assert_eq!(ble_window_chunks(Some(1_000_000.0)), 64);
+        // Slower than the floor still asks the minimum.
+        assert_eq!(ble_window_chunks(Some(1_000.0)), 16);
+        // Wherever the window is above the minimum, its airtime at that rate is within the bound.
+        for rate in (1..2000).map(|k| k as f64 * 50.0) {
+            let chunks = ble_window_chunks(Some(rate));
+            assert!((BLE_MIN_WINDOW_CHUNKS..=BLE_WINDOW_CHUNKS).contains(&chunks));
+            if chunks > BLE_MIN_WINDOW_CHUNKS {
+                assert!(chunks as f64 * 1024.0 / rate <= BLE_WINDOW_AIRTIME.as_secs_f64() + 1e-9, "{rate}: {chunks}");
+            }
+        }
     }
 
     #[test]
@@ -480,7 +515,7 @@ mod ble_tests {
         assert_eq!(RAMP_START_CHUNKS, 64);
         assert_eq!([0, 1, 2, 3, 4].map(ramp_chunks), [64, 128, 256, 512, 1024]);
         assert!(ramp_chunks(0) < FAST_WINDOW_CHUNKS);
-        // A Bluetooth file reaches its full window after two doublings of the ramp.
-        assert_eq!(ramp_chunks(2), BLE_WINDOW_CHUNKS);
+        // The ramp start is also the full Bluetooth window.
+        assert_eq!(ramp_chunks(0), BLE_WINDOW_CHUNKS);
     }
 }
