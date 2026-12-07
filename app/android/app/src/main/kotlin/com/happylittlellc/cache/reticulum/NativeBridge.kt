@@ -34,6 +34,8 @@ interface BleBridge {
     fun nativeBleL2capUp(connId: Int)
     /** The ATT MTU the platform negotiated for the link; sizes GATT fragments. Default no-op for test fakes. */
     fun nativeBleSetMtu(connId: Int, mtu: Int) {}
+    /** Whether a Bluetooth audio device is connected on this phone: Rust then lowers file duty and window size. Default no-op for test fakes. */
+    fun nativeBleSetBluetoothAudio(connected: Boolean) {}
     fun nativeBleDisconnected(connId: Int)
     fun nativeBleNextClose(): Int
     fun nativeBleNextDial(buffer: ByteBuffer): Boolean
@@ -69,6 +71,7 @@ class NativeBridge(@JvmField val handle: Long) : BleBridge {
     override external fun nativeBleCommitDataOut(connId: Int): Boolean
     override external fun nativeBleL2capUp(connId: Int)
     override external fun nativeBleSetMtu(connId: Int, mtu: Int)
+    override external fun nativeBleSetBluetoothAudio(connected: Boolean)
     override external fun nativeBleDisconnected(connId: Int)
     override external fun nativeBleNextClose(): Int
     override external fun nativeBleNextDial(buffer: ByteBuffer): Boolean

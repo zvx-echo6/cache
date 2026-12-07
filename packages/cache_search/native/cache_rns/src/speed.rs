@@ -14,6 +14,7 @@
 //! Policy only: nothing here is on the wire except the refusal byte of [`crate::blobs`] and the refusal text below.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,21 @@ pub const BLE_STALL: Duration = Duration::from_secs(120);
 pub const BLE_FILE_DUTY: f64 = 0.8;
 /// The least wait between two file windows on a Bluetooth link, whether or not a rate is known.
 pub const BLE_MIN_GAP: Duration = Duration::from_millis(50);
+/// The share of a Bluetooth link's time file windows may use while this phone has Bluetooth audio (headphones) connected: wait
+/// as long as the window took. With it the window is the least ([`BLE_MIN_WINDOW_CHUNKS`]), whatever the rate.
+pub const BLE_AUDIO_DUTY: f64 = 0.5;
+/// The rate (bytes a second) the serving end of a Bluetooth link assumes while it has measured none for that link: the Medium
+/// floor. It sees no rate of its own on a link it only serves, so a window is charged as if it took this long.
+pub const BLE_SERVE_ASSUMED_RATE: f64 = MEDIUM_RATE;
+
+/// Whether this phone has Bluetooth audio connected, as the platform layer last said ([`set_device_bluetooth_audio`]). It is a
+/// fact about the device, not about one link, so it is one flag for the process; [`Speeds::bt_audio`] reads it.
+static DEVICE_BT_AUDIO: AtomicBool = AtomicBool::new(false);
+
+/// The platform layer (Android's BleLink over JNI) says whether Bluetooth audio is connected on this phone.
+pub fn set_device_bluetooth_audio(connected: bool) {
+    DEVICE_BT_AUDIO.store(connected, Ordering::Relaxed);
+}
 
 /// How many windows in a row under the class floor cancel a transfer to waiting.
 pub const SLOW_WINDOWS: u32 = 2;
@@ -222,6 +238,9 @@ struct PeerSpeed {
     /// This device closed the link itself to make a new one (so the answering end learns the current round trip time): the
     /// next link to come up is not news.
     own_relink: Option<Instant>,
+    /// The serving end: when the Bluetooth airtime of the windows already answered to this device (and the wait that goes with it)
+    /// is used up; a window asked for sooner is answered after that.
+    serve_free_at: Option<Instant>,
 }
 
 impl PeerSpeed {
@@ -245,11 +264,15 @@ pub struct Speeds {
     probe_every: Mutex<Duration>,
     window_budget: Mutex<Duration>,
     ble_stall: Mutex<Duration>,
+    /// Bluetooth audio connected, for this node (tests set it; production sets the process-wide flag, [`set_device_bluetooth_audio`]).
+    audio: AtomicBool,
+    /// The rate the serving end assumes for a link it has measured none for ([`BLE_SERVE_ASSUMED_RATE`] unless a test changed it).
+    serve_assumed_rate: Mutex<f64>,
 }
 
 impl Speeds {
     pub fn new() -> Arc<Speeds> {
-        Arc::new(Speeds { peers: Mutex::new(HashMap::new()), probe_every: Mutex::new(PROBE_EVERY), window_budget: Mutex::new(WINDOW_BUDGET), ble_stall: Mutex::new(BLE_STALL) })
+        Arc::new(Speeds { peers: Mutex::new(HashMap::new()), probe_every: Mutex::new(PROBE_EVERY), window_budget: Mutex::new(WINDOW_BUDGET), ble_stall: Mutex::new(BLE_STALL), audio: AtomicBool::new(false), serve_assumed_rate: Mutex::new(BLE_SERVE_ASSUMED_RATE) })
     }
 
     fn with<R>(&self, peer: &PublicKey, f: impl FnOnce(&mut PeerSpeed) -> R) -> R {
@@ -395,6 +418,47 @@ impl Speeds {
         *self.ble_stall.lock().unwrap() = d;
     }
 
+    /// Whether Bluetooth audio is connected on this phone: file windows then use [`BLE_AUDIO_DUTY`] and the least window, both
+    /// fetching and serving.
+    pub fn bt_audio(&self) -> bool {
+        self.audio.load(Ordering::Relaxed) || DEVICE_BT_AUDIO.load(Ordering::Relaxed)
+    }
+
+    /// Tests set Bluetooth audio for one node (production uses [`set_device_bluetooth_audio`]).
+    pub fn set_bt_audio(&self, on: bool) {
+        self.audio.store(on, Ordering::Relaxed);
+    }
+
+    /// Tests change the rate the serving end assumes for an unmeasured link.
+    pub fn set_ble_serve_assumed_rate(&self, bytes_per_sec: f64) {
+        *self.serve_assumed_rate.lock().unwrap() = bytes_per_sec;
+    }
+
+    /// The largest window, in chunks, this end serves over Bluetooth to `peer` as one window of about [`BLE_WINDOW_AIRTIME`] at
+    /// the link's measured rate (the least with audio connected, or with no rate yet). A bigger ask is still answered whole, since
+    /// the wire has no shorter reply; [`Speeds::ble_serve_pace`] charges it its airtime instead.
+    pub fn ble_serve_cap_chunks(&self, peer: &PublicKey) -> u64 {
+        ble_window_chunks_for(self.rate(peer), self.bt_audio())
+    }
+
+    /// The serving end of a Bluetooth link is about to answer a window of `bytes` to `peer`: how long to wait first, so the
+    /// windows answered leave the link its share ([`ble_duty`]) for other Bluetooth use. The window is charged its airtime at the
+    /// link's measured rate (or [`BLE_SERVE_ASSUMED_RATE`]), and the airtime divided by the duty is booked as used. An asker that
+    /// already paces itself the same way finds the booking over and waits nothing here.
+    pub fn ble_serve_pace(&self, peer: &PublicKey, bytes: u64) -> Duration {
+        let audio = self.bt_audio();
+        let assumed = *self.serve_assumed_rate.lock().unwrap();
+        self.with(peer, |p| {
+            let now = Instant::now();
+            let rate = p.rate().filter(|r| r.is_finite() && *r > 0.0).unwrap_or(assumed);
+            let start = p.serve_free_at.filter(|t| *t > now).unwrap_or(now);
+            let airtime = Duration::from_secs_f64(bytes as f64 / rate.max(1.0));
+            let booked = airtime.mul_f64(1.0 / ble_duty(audio)).max(airtime + BLE_MIN_GAP);
+            p.serve_free_at = Some(start + booked);
+            start - now
+        })
+    }
+
     /// The link to `peer` has gone without a measurement for [`Speeds::set_probe_every`]: a small request should come first.
     pub fn probe_due(&self, peer: &PublicKey) -> bool {
         let every = *self.probe_every.lock().unwrap();
@@ -410,8 +474,24 @@ impl Speeds {
 /// How long a file transfer over Bluetooth waits after a window that took `took`, so the file uses at most [`BLE_FILE_DUTY`] of the
 /// link: `took` x (1 - duty) / duty, and never less than [`BLE_MIN_GAP`] (which is all there is before any window has been timed).
 pub fn ble_gap(took: Option<Duration>) -> Duration {
-    let paced = took.map_or(Duration::ZERO, |t| t.mul_f64((1.0 - BLE_FILE_DUTY) / BLE_FILE_DUTY));
+    ble_gap_for(took, false)
+}
+
+/// The share of a Bluetooth link's time file windows may use: [`BLE_FILE_DUTY`], or [`BLE_AUDIO_DUTY`] with Bluetooth audio connected.
+pub fn ble_duty(audio: bool) -> f64 {
+    if audio { BLE_AUDIO_DUTY } else { BLE_FILE_DUTY }
+}
+
+/// [`ble_gap`] at the duty that applies: lower while Bluetooth audio is connected on this phone.
+pub fn ble_gap_for(took: Option<Duration>, audio: bool) -> Duration {
+    let d = ble_duty(audio);
+    let paced = took.map_or(Duration::ZERO, |t| t.mul_f64((1.0 - d) / d));
     paced.max(BLE_MIN_GAP)
+}
+
+/// [`ble_window_chunks`] with Bluetooth audio taken into account: with audio connected, always the least window.
+pub fn ble_window_chunks_for(rate: Option<f64>, audio: bool) -> u64 {
+    if audio { BLE_MIN_WINDOW_CHUNKS } else { ble_window_chunks(rate) }
 }
 
 /// The window, in chunks, a file asks for on a Bluetooth link: as many chunks as take about [`BLE_WINDOW_AIRTIME`] at `rate`
@@ -517,5 +597,69 @@ mod ble_tests {
         assert!(ramp_chunks(0) < FAST_WINDOW_CHUNKS);
         // The ramp start is also the full Bluetooth window.
         assert_eq!(ramp_chunks(0), BLE_WINDOW_CHUNKS);
+    }
+
+    #[test]
+    fn bluetooth_audio_halves_the_duty_and_takes_the_least_window() {
+        assert_eq!(BLE_AUDIO_DUTY, 0.5);
+        assert_eq!(ble_gap_for(Some(Duration::from_secs(8)), false), ble_gap(Some(Duration::from_secs(8))));
+        assert_eq!(ble_gap_for(Some(Duration::from_secs(8)), true), Duration::from_secs(8));
+        assert_eq!(ble_gap_for(None, true), BLE_MIN_GAP);
+        for took in [Duration::from_millis(400), Duration::from_secs(3), Duration::from_secs(30)] {
+            let gap = ble_gap_for(Some(took), true);
+            assert!(took.as_secs_f64() / (took + gap).as_secs_f64() <= BLE_AUDIO_DUTY + 1e-9);
+        }
+        for rate in [None, Some(1_000.0), Some(10_000.0), Some(1_000_000.0)] {
+            assert_eq!(ble_window_chunks_for(rate, true), BLE_MIN_WINDOW_CHUNKS);
+            assert_eq!(ble_window_chunks_for(rate, false), ble_window_chunks(rate));
+        }
+        let speeds = Speeds::new();
+        assert!(!speeds.bt_audio());
+        speeds.set_bt_audio(true);
+        assert!(speeds.bt_audio());
+        let peer = cache_store::keys::SecretKey::generate().public();
+        assert_eq!(speeds.ble_serve_cap_chunks(&peer), BLE_MIN_WINDOW_CHUNKS);
+        speeds.set_bt_audio(false);
+        assert_eq!(speeds.ble_serve_cap_chunks(&peer), BLE_MIN_WINDOW_CHUNKS, "no measured rate: the least");
+        speeds.note_transfer(&peer, 6 * 1024 * 1024, Duration::from_secs(60)); // about 100 KB/s
+        assert_eq!(speeds.ble_serve_cap_chunks(&peer), BLE_WINDOW_CHUNKS);
+        speeds.set_bt_audio(true);
+        assert_eq!(speeds.ble_serve_cap_chunks(&peer), BLE_MIN_WINDOW_CHUNKS);
+    }
+
+    #[test]
+    fn the_serving_end_books_airtime_at_the_duty() {
+        let peer = cache_store::keys::SecretKey::generate().public();
+        let other = cache_store::keys::SecretKey::generate().public();
+        let speeds = Speeds::new();
+        speeds.set_ble_serve_assumed_rate(10_000.0);
+        // 40,000 bytes at 10 kB/s is 4 s of airtime: booked 5 s at the 0.8 duty.
+        assert_eq!(speeds.ble_serve_pace(&peer, 40_000), Duration::ZERO, "the first window goes at once");
+        let wait = speeds.ble_serve_pace(&peer, 40_000);
+        assert!(wait <= Duration::from_secs(5) && wait > Duration::from_millis(4_900), "{wait:?}");
+        // The third waits for both bookings.
+        let wait = speeds.ble_serve_pace(&peer, 40_000);
+        assert!(wait <= Duration::from_secs(10) && wait > Duration::from_millis(9_900), "{wait:?}");
+        // Another device has its own booking.
+        assert_eq!(speeds.ble_serve_pace(&other, 40_000), Duration::ZERO);
+        // With audio the booking is 8 s.
+        let audio = Speeds::new();
+        audio.set_ble_serve_assumed_rate(10_000.0);
+        audio.set_bt_audio(true);
+        audio.ble_serve_pace(&peer, 40_000);
+        let wait = audio.ble_serve_pace(&peer, 40_000);
+        assert!(wait <= Duration::from_secs(8) && wait > Duration::from_millis(7_900), "{wait:?}");
+        // A measured rate replaces the assumed one: 6 MiB in 60 s is about 105 kB/s, so 40,000 bytes books about 0.48 s.
+        let fast = Speeds::new();
+        fast.set_ble_serve_assumed_rate(10_000.0);
+        fast.note_transfer(&peer, 6 * 1024 * 1024, Duration::from_secs(60));
+        fast.ble_serve_pace(&peer, 40_000);
+        let wait = fast.ble_serve_pace(&peer, 40_000);
+        assert!(wait < Duration::from_secs(1), "{wait:?}");
+        // The serving share never exceeds the duty: bookings tile with no overlap.
+        let paced = Speeds::new();
+        paced.set_ble_serve_assumed_rate(1_000.0);
+        let total: Duration = (0..5).map(|_| paced.ble_serve_pace(&peer, 1_000)).max().unwrap();
+        assert!(total.as_secs_f64() >= 4.0 * 1.25 - 0.1, "{total:?}");
     }
 }

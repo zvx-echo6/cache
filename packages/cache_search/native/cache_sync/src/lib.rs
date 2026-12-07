@@ -33,6 +33,7 @@ pub mod test_round_trace;
 mod rns_transport;
 #[cfg(target_os = "android")]
 pub use cache_rns::bluetooth::{android_bridge, AndroidBleBridge, AndroidBleIngressAdmission, ANDROID_BLE_PEER_CAPACITY};
+pub use cache_rns::set_device_bluetooth_audio;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cache_store::keys::{PublicKey, SecretKey, Signature};

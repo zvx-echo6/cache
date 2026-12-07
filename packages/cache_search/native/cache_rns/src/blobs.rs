@@ -17,7 +17,7 @@ use anyhow::{anyhow, bail, Result};
 use cache_store::{ChunkNum, ChunkRanges, Hash, Status, Store};
 use cache_store::keys::PublicKey;
 
-use crate::speed::{ble_gap, ble_window_chunks, ramp_chunks, takes_too_long, Speed, WindowWatch, BLE_WINDOW_CHUNKS};
+use crate::speed::{ble_gap_for, ble_window_chunks_for, ramp_chunks, takes_too_long, Speed, WindowWatch, BLE_WINDOW_CHUNKS};
 use crate::RnsNode;
 
 /// The request path for a window of a blob.
@@ -26,7 +26,7 @@ pub const BLOB_PATH: &str = "/cache/blob/window";
 pub const WINDOW_CHUNKS: u64 = 16 * 1024;
 pub(crate) const CHUNK: u64 = 1024;
 
-const OK: u8 = 0;
+pub(crate) const OK: u8 = 0;
 const MISSING: u8 = 1;
 const REFUSED: u8 = 2;
 /// The file store is not ready to serve yet (being moved to a new format): the asker tries again later.
@@ -290,7 +290,7 @@ pub async fn fetch_diagnosed(
         // Skip verified ranges independently of the recovery bootstrap. Missing ranges first
         // verify a small window, then stop at the original class-window/verified-range boundary.
         // Bluetooth: never more than BLE_WINDOW_CHUNKS, and sized so one window is about 8 s of airtime at the rate of the last window.
-        let len = if ble { len.min(BLE_WINDOW_CHUNKS).min(ble_window_chunks(ble_rate)) } else { len };
+        let len = if ble { len.min(BLE_WINDOW_CHUNKS).min(ble_window_chunks_for(ble_rate, speeds.bt_audio())) } else { len };
         let (mut len, already_held) = planned_window(&held.2, at, len, f.windows == 0);
         // Until a rate is measured the window doubles from 64 chunks; it never jumps to the whole remainder.
         let mut ramped = false;
@@ -437,7 +437,7 @@ pub async fn fetch_diagnosed(
         progress(&f);
         stall_clock = std::time::Instant::now();
         if ble && at * CHUNK < f.size {
-            tokio::time::sleep(ble_gap(Some(took))).await;
+            tokio::time::sleep(ble_gap_for(Some(took), speeds.bt_audio())).await;
             stall_clock = std::time::Instant::now();
         }
         if slow_for_class && f.have < f.size {

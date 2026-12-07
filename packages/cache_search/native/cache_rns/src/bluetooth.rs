@@ -519,6 +519,97 @@ mod tests {
         assert_eq!(blake3::hash(&reply), blake3::hash(&bytes));
         assert_eq!(reply, bytes);
     }
+    /// Lane J: the serving end of a Bluetooth link paces the windows it answers (the wire has no shorter reply, so it waits), at
+    /// the duty that applies, and a phone with Bluetooth audio waits longer. Real blob server, real virtual GATT link.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_serving_cap_holds_over_a_virtual_gatt_link() {
+        use crate::blobs;
+        use cache_store::{Options, Store};
+
+        let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
+        let dir = tempfile::tempdir().unwrap();
+        let source = Store::open(&dir.path().join("store"), Options::default()).unwrap();
+        let mut x = 7u64;
+        let file: Vec<u8> = (0..200_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+        let hash = source.add_bytes(&file).unwrap().hash;
+        let config = |key: &SecretKey, other: &SecretKey, blobs: Option<Store>| Config {
+            device: key.clone(), interfaces: vec![],
+            peers: vec![(other.public(), Some(crate::destination_for(other).unwrap()))], wifi_group: None,
+            paths: vec!["/proof".into()], open_paths: vec![], max_bytes: 2 * 1024 * 1024, blobs, pair_local_tcp: false,
+        };
+        let a = RnsNode::start(config(&ka, &kb, Some(source)), Arc::new(Echo)).await.unwrap();
+        let b = RnsNode::start(config(&kb, &ka, None), Arc::new(Echo)).await.unwrap();
+        let sa = AndroidSession::attach(&a, &ka).unwrap();
+        let sb = AndroidSession::attach(&b, &kb).unwrap();
+        let ab = android_bridge(sa.handle()).unwrap();
+        let bb = android_bridge(sb.handle()).unwrap();
+        let start = Instant::now();
+        while ab.radio_state() == 0 || bb.radio_state() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "virtual radio enabled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ab.set_psm(0); bb.set_psm(0);
+        assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+        assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
+        let pump = tokio::spawn(async move {
+            let mut bytes = vec![0; 4096];
+            loop {
+                for (from, to) in [(&ab, &bb), (&bb, &ab)] {
+                    let n = from.control_out(1, &mut bytes);
+                    if n > 0 && to.control_in(1, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
+                        assert!(from.commit_control_out(1));
+                    }
+                    let n = from.data_out(1, &mut bytes);
+                    if n > 0 && to.data_in(1, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
+                        assert!(from.commit_data_out(1));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let start = Instant::now();
+        while !a.reachable(&kb.public()) || !b.reachable(&ka.public()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "virtual GATT discovery");
+            a.announce().await.unwrap(); b.announce().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        b.request(&ka.public(), "/proof", b"ok", Duration::from_secs(20)).await.unwrap();
+        a.request(&kb.public(), "/proof", b"ok", Duration::from_secs(20)).await.unwrap();
+        b.speeds().note_probe(&ka.public(), 400);
+        a.speeds().note_probe(&kb.public(), 400);
+        assert!(a.speeds().is_bluetooth(&kb.public()), "the serving end sees a Bluetooth peer first hop");
+        // 16 KiB a second: a 16-chunk window is about a second of airtime, so its booking (at the 0.8 duty) is about 1.3 s.
+        a.speeds().set_ble_serve_assumed_rate(16_384.0);
+        assert_eq!(a.speeds().ble_serve_cap_chunks(&kb.public()), crate::speed::BLE_MIN_WINDOW_CHUNKS, "no measured rate yet: the least window");
+        let window = |i: u64| blobs::encode_want(&hash, i * 16, (i + 1) * 16);
+        let provider = ka.public();
+        let ask = |i: u64| {
+            let (b, body, provider) = (&b, window(i), provider.clone());
+            async move {
+                let r = b.request(&provider, blobs::BLOB_PATH, &body, Duration::from_secs(30)).await.expect("window served");
+                assert_eq!(r.first(), Some(&0), "served, not refused");
+                Instant::now()
+            }
+        };
+        let t1 = ask(0).await;
+        let t2 = ask(1).await;
+        let t3 = ask(2).await;
+        assert!(t2 - t1 >= Duration::from_millis(1000), "second window held back: {:?}", t2 - t1);
+        assert!(t3 - t2 >= Duration::from_millis(1000), "third window held back: {:?}", t3 - t2);
+        assert!(t3 - t1 < Duration::from_secs(10));
+        // Bluetooth audio on the serving phone: duty 0.5, so the booking is about 2.1 s.
+        a.speeds().set_bt_audio(true);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let t4 = ask(3).await;
+        let t5 = ask(4).await;
+        assert!(t5 - t4 >= Duration::from_millis(1800), "with audio the wait is longer: {:?}", t5 - t4);
+        pump.abort();
+        let _ = pump.await;
+        drop((sa, sb));
+        a.stop();
+        b.stop();
+    }
+
     /// Synthetic size/class control, not a reproduction of a physical Apple adapter.
     /// Observe requests in a test Handler (no built-in blob store on the node), then
     /// use the real blob server and verifier. No production observation hook is added.
