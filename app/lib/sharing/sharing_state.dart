@@ -22,6 +22,10 @@ import 'sync_diagnostics.dart';
 import 'install_marker.dart';
 import 'share_rules.dart' show kSettingsShareId;
 
+/// Whether sync and Reticulum may use IP on this connection: any connection but none. The mobile data setting for downloads
+/// ([AppSettings.mobileForDownloads]) gates the large downloads only.
+bool reticulumNetworkAllowed(ConnectionKind kind) => kind != ConnectionKind.none;
+
 /// The sync engine as the Sharing screen sees it: set up or not, its status (polled while anything watches), and the actions.
 /// Sharing starts only once the person sets it up; until then nothing is published or listened for.
 ///
@@ -982,7 +986,8 @@ class _PhoneDriver implements SharingDriver {
     _applyPolicy().catchError((_) {});
   }
 
-  /// Sync uses the network the way downloads do: Wi-Fi and other connections always, mobile data only when downloads may use it.
+  /// Sync and Reticulum use any connection there is (Wi-Fi, Ethernet, mobile data, other); the mobile data setting for downloads
+  /// does not gate them.
   Future<void> _applyPolicy() {
     final previous = _policyTail;
     late final Future<void> next;
@@ -996,7 +1001,7 @@ class _PhoneDriver implements SharingDriver {
   Future<void> _applyCurrentPolicy() async {
     if (_disposed) return;
     final kind = await policy.probe.current();
-    final ok = kind != ConnectionKind.none && !(kind == ConnectionKind.mobile && !policy.settings.mobileForDownloads);
+    final ok = reticulumNetworkAllowed(kind);
     final core = _core;
     if (_disposed || core == null) return;
     final bluetooth = _bluetooth;

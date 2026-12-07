@@ -24,17 +24,17 @@ void main() {
     await tester.pump();
     expect(find.text('Test phone'), findsOneWidget);
     expect(find.text('Show my link code'), findsOneWidget);
-    expect(r.sync.calls, contains('set_policy'), reason: 'the mobile-data rule is applied at start');
+    expect(r.sync.calls, contains('set_policy'), reason: 'the network policy is applied at start');
     expect(File('${r.dir.path}/sharing.json').existsSync(), isTrue, reason: 'set up is remembered');
 
-    // Mobile data for downloads switched off on mobile data: the engine is told at once.
+    // On mobile data sharing keeps its network whatever the setting for downloads says.
     r.probe.kind = ConnectionKind.mobile;
     r.settings.setMobileForDownloads(true);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     r.sync.calls.clear();
     r.settings.setMobileForDownloads(false);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
-    expect(r.sync.policies.last, {'network': false});
+    expect(r.sync.policies.last, {'network': true});
     r.settings.setMobileForDownloads(true);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     expect(r.sync.policies.last, {'network': true});
