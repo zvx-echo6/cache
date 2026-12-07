@@ -1693,12 +1693,9 @@ impl Inner {
                         // Sample the current verified-byte clock AFTER candidate auth, not a stale
                         // boolean captured before up to10s of network work.
                         let stalled=Box::new(move||{
-                            let Some(inner)=owner.upgrade() else{return transport::FileHold::default();};
-                            let stalled={let run=inner.run.lock().unwrap();
-                                run.transfer.as_ref().is_some_and(|t|t.provider_ids.contains(&provider)&&t.progress_observed.elapsed()>=STALL)};
-                            // A file of this device in waiting (held back for the link's speed) or stalled: IP is preferred for it.
-                            let waiting=stalled||inner.waiting.lock().unwrap().keys().any(|(p,_,path)|p==&provider&&!path.is_empty());
-                            transport::FileHold{stalled,waiting}
+                            let Some(inner)=owner.upgrade() else{return false;};
+                            let run=inner.run.lock().unwrap();
+                            run.transfer.as_ref().is_some_and(|t|t.provider_ids.contains(&provider)&&t.progress_observed.elapsed()>=STALL)
                         });
                         let mut result=tokio::time::timeout_at(deadline,this.net.probe_route_with(&peer,stalled)).await.unwrap_or(transport::RouteProbe::Unknown);
                         if tokio::time::Instant::now()>deadline && !result.succeeded(){result=transport::RouteProbe::Unknown;}

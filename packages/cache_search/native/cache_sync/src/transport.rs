@@ -160,15 +160,6 @@ impl PartialEq for ProbePromotion {fn eq(&self,other:&Self)->bool {
 }}
 impl Eq for ProbePromotion {}
 
-/// What the engine knows of the files it is fetching from one device, read when a route probe is decided.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FileHold {
-    /// A transfer from the device has verified nothing for [`crate::STALL`].
-    pub stalled: bool,
-    /// The device has a file in waiting (held back for the link's speed or an entry point's cap).
-    pub waiting: bool,
-}
-
 /// A bounded authenticated check. Unknown includes deadlines and local admission failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteProbe { Connected(Option<String>), Authenticated {via:Option<String>,at:tokio::time::Instant,unix_ms:u64,file_changed:bool,promotion:Option<ProbePromotion>}, Failed, Unknown, Idle }
@@ -208,7 +199,7 @@ pub trait Transport: Send + Sync + 'static {
     fn probe_route<'a>(&'a self, _peer:&'a str)->BoxFut<'a,RouteProbe> {
         Box::pin(async { RouteProbe::Unknown })
     }
-    fn probe_route_with<'a>(&'a self,peer:&'a str,_file_hold:Box<dyn Fn()->FileHold+Send+Sync+'a>)->BoxFut<'a,RouteProbe>{self.probe_route(peer)}
+    fn probe_route_with<'a>(&'a self,peer:&'a str,_file_stalled:Box<dyn Fn()->bool+Send+Sync+'a>)->BoxFut<'a,RouteProbe>{self.probe_route(peer)}
     fn accept_probe(&self,_peer:&str,_result:&RouteProbe)->bool{true}
     fn learn_contact(&self,_peer:&str,_supported:bool) {}
     /// Sends a pairing hello to the device at `to` (from its link code); its answer.

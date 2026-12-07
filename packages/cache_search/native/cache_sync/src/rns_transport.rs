@@ -87,14 +87,8 @@ struct MobileBluetooth {
 
 /// Separate authenticated contact from the affinity used to schedule bulk files.
 fn choose_probe(current:Option<Net>,rns_speed:Option<Speed>,file_stalled:bool,a:crate::transport::RouteProbe,b:crate::transport::RouteProbe)->(crate::transport::RouteProbe,Option<Net>){
-    choose_probe_for(current,rns_speed,file_stalled,false,a,b)
-}
-
-/// [`choose_probe`], knowing whether the device has a file waiting. IP is preferred for a device with a file in waiting or stalled
-/// even when the Reticulum class reads Fast: a Bluetooth retry must not keep a photo off the Wi-Fi that is back.
-fn choose_probe_for(current:Option<Net>,rns_speed:Option<Speed>,file_stalled:bool,file_waiting:bool,a:crate::transport::RouteProbe,b:crate::transport::RouteProbe)->(crate::transport::RouteProbe,Option<Net>){
     use crate::transport::RouteProbe;
-    let pick_ip=b.succeeded() && (!a.succeeded() || rns_speed.is_some_and(|speed|speed<Speed::Fast) || current==Some(Net::Iroh) || file_waiting);
+    let pick_ip=b.succeeded() && (!a.succeeded() || rns_speed.is_some_and(|speed|speed<Speed::Fast) || current==Some(Net::Iroh));
     if pick_ip {let changed=current!=Some(Net::Iroh);return (b.file_change(changed),changed.then_some(Net::Iroh));}
     if a.succeeded(){
         let promote=current!=Some(Net::Iroh)||matches!(b,RouteProbe::Failed)||file_stalled;
@@ -389,8 +383,8 @@ impl Transport for MultiTransport {
         let targets={let mut targets=targets;if let Some(gate)=self.bluetooth.lock().unwrap().session.as_ref().and_then(|s|s.internal_target()){targets.push(gate);}targets};
         targets}
     fn learn_contact(&self,peer:&str,supported:bool){self.iroh.learn_contact(peer,supported);}
-    fn probe_route<'a>(&'a self,peer:&'a str)->BoxFut<'a,crate::transport::RouteProbe>{self.probe_route_with(peer,Box::new(crate::transport::FileHold::default))}
-    fn probe_route_with<'a>(&'a self,peer:&'a str,file_hold:Box<dyn Fn()->crate::transport::FileHold+Send+Sync+'a>)->BoxFut<'a,crate::transport::RouteProbe> {
+    fn probe_route<'a>(&'a self,peer:&'a str)->BoxFut<'a,crate::transport::RouteProbe>{self.probe_route_with(peer,Box::new(||false))}
+    fn probe_route_with<'a>(&'a self,peer:&'a str,file_stalled:Box<dyn Fn()->bool+Send+Sync+'a>)->BoxFut<'a,crate::transport::RouteProbe> {
         use crate::transport::RouteProbe;
         // Capture the owning source before the first await, including recording OFF.
         #[cfg(feature="diagnostics")]
@@ -421,8 +415,8 @@ impl Transport for MultiTransport {
             }
             let current=self.last_via.lock().unwrap().1.get(peer).copied();
             let rns_speed=peer.parse::<PublicKey>().ok().zip(self.node()).map(|(key,node)|speed_of(node.speeds().ask_speed(&key)));
-            let hold=file_hold();
-            let (result,promote)=choose_probe_for(current,rns_speed,hold.stalled,hold.waiting,a,b);
+            let file_stalled=file_stalled();
+            let (result,promote)=choose_probe(current,rns_speed,file_stalled,a,b);
             match (promote,rns_owner) {
                 (Some(Net::Iroh),_)=>result.propose(true,epoch),
                 (Some(Net::Reticulum),Some(owner))=>result.propose_rns(owner,epoch),
@@ -1679,22 +1673,5 @@ mod contact_affinity_tests {
         assert_eq!(promote,Some(Net::Iroh));
         let (contact,promote)=choose_probe(Some(Net::Reticulum),Some(Speed::Medium),false,proof("bluetooth"),RouteProbe::Failed);
         assert_eq!(promote,None);assert!(matches!(contact,RouteProbe::Authenticated{via:Some(via),..} if via=="bluetooth"));
-    }
-}
-
-#[cfg(test)]
-mod waiting_file_tests {
-    use super::*;
-    use crate::transport::RouteProbe;
-    fn proof(via:&str)->RouteProbe{RouteProbe::observed(Some(via.into()))}
-    /// Approved change C: a device with a file in waiting goes to IP when IP answers, even when its Reticulum class reads Fast.
-    #[test]
-    fn a_waiting_file_prefers_ip_even_when_the_rns_class_reads_fast() {
-        let (_,promote)=choose_probe_for(Some(Net::Reticulum),Some(Speed::Fast),false,false,proof("bluetooth"),proof("direct"));
-        assert_eq!(promote,None,"nothing waiting: a Fast Reticulum route keeps the file");
-        let (contact,promote)=choose_probe_for(Some(Net::Reticulum),Some(Speed::Fast),false,true,proof("bluetooth"),proof("direct"));
-        assert_eq!(promote,Some(Net::Iroh));assert!(contact.succeeded());
-        let (_,promote)=choose_probe_for(Some(Net::Reticulum),Some(Speed::Fast),false,true,proof("bluetooth"),RouteProbe::Failed);
-        assert_eq!(promote,None,"IP must have answered");
     }
 }
