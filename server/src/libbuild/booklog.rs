@@ -34,7 +34,7 @@ use cache_shelves::store::{now_ms, read_logs, LogWriter, LOG_DIR};
 use cache_shelves::view::{view_value, write_view};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The folder of Cache on Linux's sync identity, `<data>/sync`: `identity.key` (the device's iroh key pair) lives here, and so will
+/// The folder of Cache on Linux's sync identity, `<data>/sync`: `identity.key` (the device's key pair) lives here, and so will
 /// anything else sync keeps for this device. It is the one place; the Bookshelves log and any later sync use the same identity.
 pub const SYNC_DIR: &str = "sync";
 

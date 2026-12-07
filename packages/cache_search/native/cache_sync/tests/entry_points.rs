@@ -458,6 +458,8 @@ fn a_peer_reached_through_an_entry_point_is_said_to_be_so_in_the_status() {
     let record = json!([{"id": id, "host": "127.0.0.1", "port": p1, "private": true, "network_name": NAME1, "passphrase": PASS1, "on": true,
                          "cap_bytes": 52428800, "t": 1_790_000_000_000u64, "dev": "dev-x"}])
     .to_string();
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
     std::fs::write(da.join("entry_points.json"), &record).unwrap();
     std::fs::write(db.join("entry_points.json"), &record).unwrap();
     let a = engine_entries(&da, "Desk", json!(true));

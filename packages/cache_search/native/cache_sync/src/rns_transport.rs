@@ -604,8 +604,9 @@ impl Transport for MultiTransport {
         Box::pin(async move {
             let node = self.node().ok_or_else(|| anyhow!(NO_REACH))?;
             let dest = cache_rns::dest_from_hex(&dest_hex).ok_or_else(|| anyhow!(NO_REACH))?;
-            // A standard path request, answered through however many transport nodes lie between.
-            if !node.find_path_dest(dest, SHORT_PATH_WAIT).await {
+            // A standard path request, answered through however many transport nodes lie between. Only when the node holds no route
+            // yet: a repeated request for the same destination (a second try at the code) is not answered at once.
+            if node.route_via(dest).await.is_none() && !node.find_path_dest(dest, SHORT_PATH_WAIT).await {
                 bail!(NO_REACH);
             }
             node.request_unlinked(dest, PATH_PAIR, &body, Duration::from_secs(30)).await.map_err(|_| anyhow!(NO_REACH))

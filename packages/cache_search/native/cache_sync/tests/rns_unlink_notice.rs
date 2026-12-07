@@ -31,6 +31,7 @@ fn linked() -> Pair {
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
     let port = free_port();
+    std::fs::create_dir_all(&db).unwrap();
     std::fs::write(db.join("unlink-interval-ms"), "1500").unwrap();
     let a = engine(&da, "Desk", Some(port), None);
     let b = engine(&db, "Phone", None, Some(port));

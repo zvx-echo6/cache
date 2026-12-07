@@ -66,7 +66,7 @@ fn last_seen_survives_a_restart_and_a_rename_follows() {
 
     call(&b, "sync_now", json!({}));
     wait("B to reach A", 30, || peer(&b)["last_seen"].is_u64());
-    assert_eq!(peer(&b)["via"], "direct");
+    assert_eq!(peer(&b)["via"], "reticulum");
 
     // B restarts: the time is still there before the first round says anything.
     let seen = peer(&b)["last_seen"].as_u64().unwrap();
@@ -76,7 +76,7 @@ fn last_seen_survives_a_restart_and_a_rename_follows() {
     let b = engine_on(&db, "Phone");
     // What is saved is at most a minute behind what was shown (the write is throttled).
     assert!(peer(&b)["last_seen"].as_u64().is_some_and(|t| t + 60_000 >= seen), "last seen survives a restart");
-    assert_eq!(peer(&b)["via"], "direct");
+    assert_eq!(peer(&b)["via"], "reticulum");
 
     // A is renamed; B takes the new name on its next round.
     call(&a, "set_name", json!({"name": "Pixel nine"}));

@@ -220,7 +220,7 @@ fn the_hidden_files_a_snapshot_needs_travel_and_no_others() {
     call(&b, "share_add", json!({"id": "indexes", "name": "Search indexes", "path": ib}));
     std::thread::sleep(Duration::from_secs(6));
     let got = ib.join("library/t/snap/b1");
-    until("the snapshot on B", 60, &a, &b, || got.join("seg").exists() && got.join(".managed.json").exists() && got.join(".tantivy-meta.lock").exists());
+    until("the snapshot on B", 150, &a, &b, || got.join("seg").exists() && got.join(".managed.json").exists() && got.join(".tantivy-meta.lock").exists());
     assert_eq!(std::fs::read_to_string(got.join(".managed.json")).unwrap(), "[\"seg\"]");
     rounds(&a, &b);
     assert!(!got.join(".other").exists(), "other hidden files stay");

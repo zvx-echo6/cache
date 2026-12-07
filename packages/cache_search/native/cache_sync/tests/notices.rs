@@ -129,6 +129,8 @@ fn pair(files: &[(&str, &str)], hooks_a: &[&str], hooks_b: &[&str], ta: (u64, u6
     for (n, t) in files {
         put(&fa.join(n), t.as_bytes());
     }
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
     let port = free_port();
     for h in hooks_a {
         std::fs::write(da.join(h), b"").unwrap();

@@ -19,7 +19,7 @@ const PASS2: &str = "pass-two-test-value-9c1d";
 
 fn engine_entries(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, 
         "interval_secs": 5, "reserve_bytes": 0, "reticulum": "entries",
     }))
     .unwrap();
@@ -45,6 +45,9 @@ fn a_30_mb_sync_carries_on_through_the_other_entry_when_the_one_in_use_stops() {
                "cap_bytes": 50 * 1024 * 1024, "t": 1_790_000_000_000u64, "dev": "dev-x"})
     };
     let records = json!([rec(ID1, p1, NAME1, PASS1), rec(ID2, p2, NAME2, PASS2)]).to_string();
+    for d in [&da, &db] {
+        std::fs::create_dir_all(d).unwrap();
+    }
     for d in [&da, &db] {
         std::fs::write(d.join("entry_points.json"), &records).unwrap();
     }

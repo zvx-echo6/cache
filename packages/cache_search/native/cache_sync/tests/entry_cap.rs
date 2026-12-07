@@ -24,7 +24,7 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn engine_entries(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+        "dir": dir, "name": name, 
         "interval_secs": 3600, "reserve_bytes": 0, "reticulum": true, "rns_interfaces": {},
         // B's watcher, made quick: it looks every 100 ms and waits 600 ms before a retry.
         "resume_check_ms": 100, "resume_hold_ms": 600, "resume_backoff_max_ms": 3000,
@@ -105,6 +105,8 @@ fn pair_with_cap(files: &[(&str, usize)], cap: u64) -> T {
     let record = json!([{"id": ID, "host": "127.0.0.1", "port": p1, "private": true, "network_name": NAME1, "passphrase": PASS1, "on": true,
                          "cap_bytes": cap, "t": 1_790_000_000_000u64, "dev": "dev-x"}])
     .to_string();
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
     std::fs::write(da.join("entry_points.json"), &record).unwrap();
     std::fs::write(db.join("entry_points.json"), &record).unwrap();
     let a = engine_entries(&da, "Desk");
