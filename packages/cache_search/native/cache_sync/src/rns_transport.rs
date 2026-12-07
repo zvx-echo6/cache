@@ -851,7 +851,7 @@ impl Transport for MultiTransport {
         {let mut routes=self.last_via.lock().unwrap();routes.0=Arc::new(());}
         self.rns_files.lock().unwrap().clear();
         Box::pin(async move {
-            if let Some(n) = self.node() {let _=n.announce().await;}
+            if let Some(n) = self.node() {n.network_changed();let _=n.announce().await;}
         })
     }
 

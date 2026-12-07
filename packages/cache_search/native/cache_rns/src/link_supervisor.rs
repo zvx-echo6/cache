@@ -111,16 +111,116 @@ fn is_supervisor(id: InterfaceId) -> bool {
     matches!(id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer))
 }
 
+/// How long a live link is given to answer a probe (the signed hello), and how long a Bluetooth link that has requests on it is given
+/// (the hello waits behind the data on a slow link).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT_BUSY_BLUETOOTH: Duration = Duration::from_secs(15);
+/// At least this long between two rounds of probing every link.
+const PROBE_FLOOR: Duration = Duration::from_secs(2);
+
+/// What recovering from a lost link does, shared by the supervisor and the probes it starts.
+#[derive(Clone)]
+struct Recovery {
+    linker: Linker,
+    me: DestinationHash,
+    schedule: Arc<Mutex<Schedule>>,
+    schedule_generation: u64,
+    /// When the node last announced because a link was lost (the floor between two).
+    last_announce: Arc<Mutex<Option<std::time::Instant>>>,
+}
+
+impl Recovery {
+    /// The node announces on each interface that is up, best last (the freshest announce a device hears is then on the best
+    /// interface), unless it did less than [`LOSS_ANNOUNCE_FLOOR`] ago. The 30 s gap of the entry monitor's own announce does not apply.
+    async fn announce_remaining(&self) {
+        let now = std::time::Instant::now();
+        {
+            let mut last = self.last_announce.lock().unwrap();
+            if last.is_some_and(|t| now.duration_since(t) < LOSS_ANNOUNCE_FLOOR) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let online: Vec<InterfaceId> = self
+            .linker
+            .handle
+            .interfaces()
+            .iter()
+            .filter(|i| matches!(i.connection, ConnectionState::Connected | ConnectionState::Degraded) && !is_supervisor(i.id))
+            .map(|i| i.id)
+            .collect();
+        let mut ids: Vec<(u8, InterfaceId)> = {
+            let s = self.linker.state.lock().unwrap();
+            online.iter().map(|i| (rank_of(&s, *i), *i)).collect()
+        };
+        ids.sort();
+        for (_, id) in ids {
+            let accepted = self
+                .linker
+                .handle
+                .announce_now(AnnounceNow { destination: self.me, target: AnnounceTarget::Interface(id), app_data: AnnounceAppData::Data(Default::default()) })
+                .await
+                .is_ok();
+            let mut policy = self.schedule.lock().unwrap();
+            if policy.is_node(self.schedule_generation) {
+                policy.announced(id, std::time::Instant::now(), accepted, rand::random());
+            }
+        }
+    }
+
+    /// Each device is asked for a path now.
+    fn find_paths(&self, devices: HashMap<[u8; 32], DestinationHash>) {
+        for (peer, destination) in devices {
+            let (handle, state, speeds) = (self.linker.handle.clone(), self.linker.state.clone(), self.linker.speeds.clone());
+            tokio::spawn(async move {
+                find_path(&handle, &state, &speeds, peer, destination).await;
+            });
+        }
+    }
+
+    /// `link` to `peer` did not answer a probe: it is closed and dropped from the device's entry, what was heard of the device is
+    /// forgotten, and the device is linked again as after the loss of an interface.
+    async fn link_failed(&self, peer: [u8; 32], link: LinkId) {
+        let (current, destination, handler, info) = {
+            let mut s = self.linker.state.lock().unwrap();
+            let current = s.link_to.get(&peer) == Some(&link);
+            let info = if current { s.link_info.remove(&link) } else { None };
+            if current {
+                s.forget_failed_link(&peer, link);
+                s.heard.remove(&peer);
+                s.heard_iface.remove(&peer);
+                s.arm_relink(peer);
+            }
+            (current, s.destination_of.get(&peer).copied(), s.handler.clone(), info)
+        };
+        let _ = self.linker.handle.close_link(link);
+        if !current {
+            return;
+        }
+        if let Some(h) = handler {
+            if let Ok(device) = PublicKey::from_bytes(&peer) {
+                h.link_closed(device, "closed on this device (it did not answer a check)", info.map(|(t, _)| t.elapsed().as_secs()), info.and_then(|(_, r)| r));
+            }
+            h.links_lost();
+        }
+        self.announce_remaining().await;
+        self.find_paths(destination.map(|d| (peer, d)).into_iter().collect());
+    }
+}
+
 pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64) {
     let mut tick = tokio::time::interval(SUP_POLL);
     // The devices a move is being made for now, and how the last tries went.
     let working: Arc<Mutex<HashMap<[u8; 32], Attempt>>> = Arc::default();
     let busy: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
+    let probing: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
     let wake = linker.state.lock().unwrap().sup_wake.clone();
+    let recovery = Recovery { linker: linker.clone(), me, schedule: schedule.clone(), schedule_generation, last_announce: Arc::default() };
     // The interfaces that were online when last looked at.
     let mut before: Option<HashSet<InterfaceId>> = None;
-    let mut last_loss_announce: Option<std::time::Instant> = None;
     let mut nudges: Vec<std::time::Instant> = Vec::new();
+    let mut probe_wanted = false;
+    let mut last_probe: Option<std::time::Instant> = None;
     loop {
         tokio::select! { _ = tick.tick() => {}, _ = wake.notified() => {} }
         if !schedule.lock().unwrap().is_node(schedule_generation) {
@@ -136,16 +236,25 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
         if let Some(was) = &before {
             let lost: Vec<InterfaceId> = was.difference(&online).copied().collect();
             if !lost.is_empty() {
-                interface_lost(&linker, me, &schedule, schedule_generation, &lost, &present, &online, &mut last_loss_announce).await;
+                interface_lost(&recovery, &lost, &present).await;
             }
             if online.difference(was).any(|i| !is_supervisor(*i)) {
                 let now = std::time::Instant::now();
                 nudges = NUDGES.iter().map(|d| now + *d).collect();
             }
+            // Any change of the interfaces: the links that are left are checked.
+            probe_wanted |= !lost.is_empty() || online.difference(was).any(|i| !is_supervisor(*i));
         }
         before = Some(online);
-        relink_pass(&linker);
+        // A change of the network reported by the app ([`RnsNode::network_changed`]).
+        probe_wanted |= std::mem::take(&mut linker.state.lock().unwrap().probe_links);
         let now = std::time::Instant::now();
+        if probe_wanted && last_probe.is_none_or(|t| now.duration_since(t) >= PROBE_FLOOR) {
+            probe_wanted = false;
+            last_probe = Some(now);
+            probe_links(&recovery, &probing);
+        }
+        relink_pass(&linker);
         if nudges.iter().any(|t| *t <= now) {
             nudges.retain(|t| *t > now);
             nudge_paths(&linker);
@@ -154,21 +263,42 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
     }
 }
 
+/// Every link a device has is checked with the signed hello, each in its own task; a link that does not answer is lost
+/// ([`Recovery::link_failed`]). Prns's keepalives are left as they are (they are long, to spare the battery); this is for a change
+/// of the network, when a link may have died without anything saying so.
+fn probe_links(recovery: &Recovery, probing: &Arc<Mutex<HashSet<[u8; 32]>>>) {
+    let links: Vec<([u8; 32], LinkId, Duration)> = {
+        let s = recovery.linker.state.lock().unwrap();
+        s.link_to
+            .iter()
+            .map(|(peer, link)| {
+                let busy_bluetooth = s.link_iface.get(link).is_some_and(|i| rank_of(&s, *i) <= 1) && s.inflight.get(link).is_some_and(|n| *n > 0);
+                (*peer, *link, if busy_bluetooth { PROBE_TIMEOUT_BUSY_BLUETOOTH } else { PROBE_TIMEOUT })
+            })
+            .collect()
+    };
+    for (peer, link, timeout) in links {
+        if !probing.lock().unwrap().insert(peer) {
+            continue;
+        }
+        let (recovery, probing) = (recovery.clone(), probing.clone());
+        tokio::spawn(async move {
+            let context = recovery.linker.setup_context(Arc::new(()));
+            // A device that answers "not linked" is there; only a link that does not answer is lost.
+            if context.hello(link, timeout).await.is_err_and(|e| !is_not_linked(&e)) {
+                recovery.link_failed(peer, link).await;
+            }
+            probing.lock().unwrap().remove(&peer);
+        });
+    }
+}
+
 /// Interfaces went away: within a tick the links on them are closed, what was heard only through them is forgotten (so the next link
 /// makes a path request, and Prns's routes through a departed Wi-Fi or Bluetooth peer, which it would keep warm for five minutes,
-/// are dropped), the node announces on the interfaces left (best last, so the freshest announce a device hears is on the best
-/// interface), the affected devices are asked for a path, and each is made a link again by [`relink_pass`].
-#[allow(clippy::too_many_arguments)]
-async fn interface_lost(
-    linker: &Linker,
-    me: DestinationHash,
-    schedule: &Arc<Mutex<Schedule>>,
-    schedule_generation: u64,
-    lost: &[InterfaceId],
-    present: &HashSet<InterfaceId>,
-    online: &HashSet<InterfaceId>,
-    last_loss_announce: &mut Option<std::time::Instant>,
-) {
+/// are dropped), the node announces on the interfaces left, the affected devices are asked for a path, and each is made a link again
+/// by [`relink_pass`].
+async fn interface_lost(recovery: &Recovery, lost: &[InterfaceId], present: &HashSet<InterfaceId>) {
+    let linker = &recovery.linker;
     let (closing, affected, forget, handler, ended) = {
         let mut s = linker.state.lock().unwrap();
         let on_lost: Vec<LinkId> = s.link_iface.iter().filter(|(_, i)| lost.contains(i)).map(|(l, _)| *l).collect();
@@ -216,35 +346,12 @@ async fn interface_lost(
         }
         h.links_lost();
     }
-    let now = std::time::Instant::now();
     // Only when a device was affected: an interface that drops with no linked device on it keeps the entry monitor's once-in-30-s announce.
-    if !affected.is_empty() && last_loss_announce.is_none_or(|t| now.duration_since(t) >= LOSS_ANNOUNCE_FLOOR) {
-        *last_loss_announce = Some(now);
-        let mut ids: Vec<(u8, InterfaceId)> = {
-            let s = linker.state.lock().unwrap();
-            online.iter().filter(|i| !is_supervisor(**i)).map(|i| (rank_of(&s, *i), *i)).collect()
-        };
-        ids.sort();
-        for (_, id) in ids {
-            let accepted = linker
-                .handle
-                .announce_now(AnnounceNow { destination: me, target: AnnounceTarget::Interface(id), app_data: AnnounceAppData::Data(Default::default()) })
-                .await
-                .is_ok();
-            let mut policy = schedule.lock().unwrap();
-            if policy.is_node(schedule_generation) {
-                policy.announced(id, std::time::Instant::now(), accepted, rand::random());
-            }
-        }
+    if !affected.is_empty() {
+        recovery.announce_remaining().await;
     }
-    for (peer, destination) in affected {
-        let (handle, state, speeds) = (linker.handle.clone(), linker.state.clone(), linker.speeds.clone());
-        tokio::spawn(async move {
-            find_path(&handle, &state, &speeds, peer, destination).await;
-        });
-    }
+    recovery.find_paths(affected);
 }
-
 /// Starts the tries for each lost link that is due, one at a time per device; each is the node's ordinary link making (a path request
 /// when the device is not heard, then the route's interface), and a failed one is tried again after the next gap.
 fn relink_pass(linker: &Linker) {

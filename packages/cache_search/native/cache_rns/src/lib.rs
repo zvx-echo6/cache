@@ -414,6 +414,8 @@ struct State {
     relink: HashMap<[u8; 32], link_supervisor::Relink>,
     /// Wakes the link supervisor ahead of its next look.
     sup_wake: Arc<tokio::sync::Notify>,
+    /// A change of the network was reported: every live link is probed at the supervisor's next look ([`RnsNode::network_changed`]).
+    probe_links: bool,
     /// Tests only: how many times a lost link has been tried again.
     #[cfg(feature = "test-hooks")]
     relink_attempts: u64,
@@ -1879,6 +1881,15 @@ impl RnsNode {
         let mut schedule = self.schedule.lock().unwrap();
         if schedule.is_node(self.schedule_generation) { schedule.wake(std::time::Instant::now()); }
         Ok(())
+    }
+
+    /// The network this device uses changed (the app's network-change path): within 2 s every live link is probed with the signed hello
+    /// (5 s to answer), and one that does not answer is treated as lost, as after the loss of an interface. Prns's keepalives are not
+    /// shortened: a silently dead link would otherwise be found after minutes.
+    pub fn network_changed(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.probe_links = true;
+        s.sup_wake.notify_one();
     }
 
     /// Makes the entry points the ones listed, by id, on the running node (it is never restarted): a new entry that is on, or
