@@ -662,9 +662,9 @@ mod tests {
             assert!(windows.iter().all(|w| w.control == mode && w.end > w.start));
             if mode == 0 {
                 let fetched = result.expect("normal Medium file delivered");
-                // Approved change: Bluetooth windows are 64 chunks (64 KiB), after the 16-chunk start and the doubling ramp
-                // (16, then 32, then what is left to the 64-chunk grid) while no rate is measured.
-                let expected: Vec<(u64, u64)> = [(0, 16), (16, 48), (48, 64)].into_iter().chain((64..1280).step_by(64).map(|s| (s, s + 64))).collect();
+                // Bluetooth windows are 256 chunks (256 KiB), after the 16-chunk recovery bootstrap and the doubling ramp
+                // (128 from the 64-chunk ramp start, then what is left to the 256-chunk grid) while no rate is measured.
+                let expected: Vec<(u64, u64)> = [(0, 16), (16, 144), (144, 256)].into_iter().chain((256..1280).step_by(256).map(|s| (s, s + 256))).collect();
                 assert_eq!((fetched.size, fetched.have, fetched.windows), (1_289_645, 1_289_645, expected.len() as u64));
                 assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
                 assert_eq!(windows.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(), expected);
@@ -708,22 +708,24 @@ mod tests {
             assert!(blobs::is_too_slow(&error), "it is Waiting (held back for speed), not a failure");
             let failure = failure.expect("typed origin");
             assert_eq!(failure.kind, blobs::WindowFailureKind::ElapsedBudget);
-            assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (64, 128, 64 * 1024));
+            assert_eq!((failure.start_chunk, failure.end_chunk, failure.verified_bytes), (144, 256, 144 * 1024));
             assert!(start.elapsed() >= Duration::from_secs(3) && start.elapsed() < WINDOW_BUDGET, "ended by the stall, not the 60 s budget");
-            assert_eq!(verified, 64 * 1024, "the verified windows were reported");
+            assert_eq!(verified, 144 * 1024, "the verified windows were reported");
             assert!(!received.has(&hash).unwrap());
-            // (The middle windows depend on whether the earlier transfer's rate is still inside its 10 s look-back: 16+48, or 16+32+16.)
+            // (The middle windows depend on whether the earlier transfer's rate is still inside its 10 s look-back.)
             let asked: Vec<(u64, u64)> = server.windows.lock().unwrap().iter().map(|w| (w.start, w.end)).collect();
-            assert_eq!((asked.first().copied(), asked.last().copied()), (Some((0, 16)), Some((64, 128))));
+            assert_eq!((asked.first().copied(), asked.last().copied()), (Some((0, 16)), Some((144, 256))));
             assert!(asked.windows(2).all(|w| w[0].1 == w[1].0), "contiguous, nothing asked twice");
             // A later attempt resumes after the verified windows (none of them is asked again) and completes.
             server.mode.store(0, Ordering::SeqCst);
+            // The short stall was for the stall above; a 256 KiB window over the virtual link takes longer than it.
+            b.speeds().set_ble_stall(crate::speed::BLE_STALL);
             server.release.notify_one();
             server.windows.lock().unwrap().clear();
             b.speeds().note_probe(&ka.public(), 400);
             let fetched = blobs::fetch(&b, &ka.public(), &received, hash, Duration::from_secs(120), |_| {}).await.expect("resumed");
             assert_eq!((fetched.size, fetched.have, fetched.skipped), (1_289_645, 1_289_645, 1));
-            assert!(server.windows.lock().unwrap().iter().all(|w| w.start >= 64), "verified windows are not fetched again");
+            assert!(server.windows.lock().unwrap().iter().all(|w| w.start >= 144), "verified windows are not fetched again");
             assert_eq!(received.get_bytes(&hash).unwrap(), bytes);
             b.speeds().set_ble_stall(crate::speed::BLE_STALL);
             println!("fixture=medium_gatt control=2 terminal=waiting_after_stall resumed_skipped={}", fetched.skipped);
@@ -744,7 +746,8 @@ mod tests {
             let fetched = blobs::fetch(&b, &ka.public(), &received, small_hash, Duration::from_secs(120), |_| {}).await.expect("slow but moving Bluetooth completes");
             assert_eq!((fetched.size, fetched.have), (150_000, 150_000));
             assert_eq!(received.get_bytes(&small_hash).unwrap(), small);
-            assert!(server.windows.lock().unwrap().len() >= 3);
+            // A 150 000-byte file is a 16-chunk bootstrap and one 256 KiB window (it was three 64 KiB windows).
+            assert!(server.windows.lock().unwrap().len() >= 2);
             b.speeds().set_window_budget(WINDOW_BUDGET);
         }
         let dir = tempfile::tempdir().unwrap();
@@ -767,4 +770,103 @@ mod tests {
         drop((sa, sb)); a.stop(); b.stop();
     }
 
+}
+
+/// Bluetooth supervision timers fit Cache's 30 s recovery bar. They live in Prns's vendored connection policy (policy.rs); the
+/// dead-link signal itself is the platform's GATT disconnect (Prns has no application keepalive).
+#[cfg(test)]
+mod supervision_tests {
+    use personal_rns::interfaces::bluetooth_auto::{
+        AndroidHost, BleAddress, BleIdentity, ConnectionPolicy, Endpoint, LinkCapabilities, LocalPeer, PolicyAction, PolicyInput,
+        BLE_HW_MTU, DIAL_FAILED_RETRY_TTL_MS, DIAL_PAUSE_MS, DIAL_RETRY_TTL_MS, HANDSHAKE_TIMEOUT_MS, SUPPRESS_TTL_MS,
+    };
+    use personal_rns::interfaces::DiscoveryGroupSet;
+
+    fn policy() -> ConnectionPolicy<2, 8> {
+        let mut manager = ConnectionPolicy::<2, 8>::new(LocalPeer {
+            identity: BleIdentity::new([1; 16]),
+            endpoint: Endpoint::Android(AndroidHost::Android),
+            capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
+            discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+        });
+        manager.start(&mut |_| {});
+        manager
+    }
+
+    fn sighting(manager: &mut ConnectionPolicy<2, 8>, now_ms: u64) -> Vec<PolicyAction> {
+        let mut actions = Vec::new();
+        manager.handle(PolicyInput::Sighting { address: BleAddress::new([9; 6]), now_ms }, &mut |a| actions.push(a));
+        actions
+    }
+
+    #[test]
+    fn redial_timers_fit_a_thirty_second_recovery_bar() {
+        // A lost peer is dialled again within a few seconds, never after a long backoff.
+        assert!(DIAL_FAILED_RETRY_TTL_MS <= 5_000);
+        assert!(SUPPRESS_TTL_MS <= 5_000);
+        assert!(DIAL_PAUSE_MS <= 5_000);
+        // A dial still in flight is not doubled: its retry waits out the whole handshake.
+        assert!((HANDSHAKE_TIMEOUT_MS..=10_000).contains(&DIAL_RETRY_TTL_MS));
+    }
+
+    #[test]
+    fn a_failed_dial_is_retried_on_the_first_sighting_after_the_short_backoff() {
+        let mut manager = policy();
+        assert_eq!(sighting(&mut manager, 0), vec![PolicyAction::Dial(BleAddress::new([9; 6]))]);
+        manager.handle(PolicyInput::DialFailed { address: BleAddress::new([9; 6]), now_ms: 1_000 }, &mut |_| {});
+        // Scanning keeps sighting the peer: nothing inside the backoff, a redial as soon as it ends.
+        assert!(sighting(&mut manager, 1_000 + DIAL_FAILED_RETRY_TTL_MS - 1).is_empty());
+        assert_eq!(sighting(&mut manager, 1_000 + DIAL_FAILED_RETRY_TTL_MS), vec![PolicyAction::Dial(BleAddress::new([9; 6]))]);
+    }
+}
+
+/// GATT fragments are sized from the negotiated ATT MTU (Android reports it through `set_gatt_mtu`; Apple asks CoreBluetooth).
+#[cfg(test)]
+mod gatt_fragment_tests {
+    use personal_rns::interfaces::bluetooth_auto::{fragments_of, Reassembler, BLE_WIRE_FRAME_LEN, FRAGMENT_HEADER_LEN};
+    use prns_ffi::bluetooth_auto::android::{gatt_fragment_len, AndroidBleBridge};
+
+    #[test]
+    fn a_fragment_carries_what_one_att_write_carries_up_to_512() {
+        assert_eq!(gatt_fragment_len(185), 182);
+        assert_eq!(gatt_fragment_len(247), 244);
+        assert_eq!(gatt_fragment_len(23), 20);
+        assert_eq!(gatt_fragment_len(515), 512);
+        assert_eq!(gatt_fragment_len(517), 512);
+        assert_eq!(gatt_fragment_len(4096), 512);
+    }
+
+    #[test]
+    fn an_unknown_or_unusable_mtu_falls_back_to_180() {
+        for mtu in [0, 1, 3, 8] {
+            assert_eq!(gatt_fragment_len(mtu), 180, "mtu {mtu}");
+        }
+        // 3 bytes of ATT header plus a fragment header and one byte is the least that carries anything.
+        assert_eq!(gatt_fragment_len(3 + FRAGMENT_HEADER_LEN + 1), FRAGMENT_HEADER_LEN + 1);
+    }
+
+    #[test]
+    fn every_mtu_gives_a_fragment_that_fits_and_reassembles_a_whole_frame() {
+        let frame: Vec<u8> = (0..BLE_WIRE_FRAME_LEN).map(|i| i as u8).collect();
+        for mtu in [0, 23, 100, 185, 244, 517, 1000] {
+            let len = gatt_fragment_len(mtu);
+            assert!(len > FRAGMENT_HEADER_LEN && len <= 512);
+            if mtu >= 23 { assert!(len + 3 <= mtu, "one fragment fits one ATT write at mtu {mtu}"); }
+            let mut reassembler = Reassembler::<600>::new();
+            let mut out = None;
+            for fragment in fragments_of(&frame, len) {
+                let mut buf = [0u8; 512];
+                let n = fragment.encode(&mut buf).unwrap();
+                assert!(n <= len, "fragment of {n} bytes over the {len} limit");
+                let decoded = personal_rns::interfaces::bluetooth_auto::Fragment::decode(&buf[..n]).unwrap();
+                if let Some(done) = reassembler.absorb(&decoded) { out = Some(done.to_vec()); }
+            }
+            assert_eq!(out.as_deref(), Some(&frame[..]), "mtu {mtu}");
+        }
+    }
+
+    #[test]
+    fn reporting_an_mtu_for_a_link_that_is_not_up_is_harmless() {
+        AndroidBleBridge::new().set_gatt_mtu(7, 517);
+    }
 }

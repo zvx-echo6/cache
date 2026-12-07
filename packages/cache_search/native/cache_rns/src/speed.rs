@@ -43,19 +43,20 @@ pub const MEDIUM_MAX_FILE: u64 = 10 * 1024 * 1024;
 pub const FAST_WINDOW_CHUNKS: u64 = 16 * 1024;
 /// A 256 KiB window stays below 20s at the Medium 20KB/s floor.
 pub const MEDIUM_WINDOW_CHUNKS: u64 = 256;
-/// The window of a file on a Bluetooth link: 64 KiB (64 chunks of 1 KiB). Bluetooth carries well under 20 KB/s in practice, so a
-/// window stays small enough to finish, and to be verified and kept, in seconds, not minutes.
-pub const BLE_WINDOW_CHUNKS: u64 = 64;
-/// The first window of any link whose rate is not known yet, and the start of the doubling ramp: 16 chunks of 1 KiB.
-pub const RAMP_START_CHUNKS: u64 = 16;
+/// The window of a file on a Bluetooth link: 256 KiB (256 chunks of 1 KiB). A window is verified and kept as a whole, and a
+/// dropped link loses at most the window in flight; [`BLE_STALL`] (not the window) bounds how long a slow link may go unverified.
+pub const BLE_WINDOW_CHUNKS: u64 = 256;
+/// The first window of any link whose rate is not known yet, and the start of the doubling ramp: 64 chunks of 1 KiB.
+pub const RAMP_START_CHUNKS: u64 = 64;
 /// A file transfer over Bluetooth goes to waiting only when no window has verified for this long. There is no rate floor and no
 /// window budget on Bluetooth: a slow link that keeps moving carries on.
 pub const BLE_STALL: Duration = Duration::from_secs(120);
 /// The share of a Bluetooth link's time that file windows may use: after each window the file waits for as long as the window
-/// took times (1 - duty) / duty, so 0.5 is a wait as long as the window took. Cache's other traffic gets the rest.
-pub const BLE_FILE_DUTY: f64 = 0.5;
+/// took times (1 - duty) / duty, so 0.8 is a wait a quarter as long as the window took. Cache's other traffic (and other Bluetooth
+/// use, such as headphones) gets the rest.
+pub const BLE_FILE_DUTY: f64 = 0.8;
 /// The least wait between two file windows on a Bluetooth link, whether or not a rate is known.
-pub const BLE_MIN_GAP: Duration = Duration::from_millis(250);
+pub const BLE_MIN_GAP: Duration = Duration::from_millis(50);
 
 /// How many windows in a row under the class floor cancel a transfer to waiting.
 pub const SLOW_WINDOWS: u32 = 2;
@@ -449,21 +450,37 @@ mod ble_tests {
     }
 
     #[test]
-    fn ble_window_is_64_chunks_and_pacing_is_half_duty() {
-        assert_eq!(BLE_WINDOW_CHUNKS * 1024, 64 * 1024);
+    fn ble_window_is_256_chunks_and_pacing_is_80_percent_duty() {
+        assert_eq!(BLE_WINDOW_CHUNKS * 1024, 256 * 1024);
         assert_eq!(BLE_STALL, Duration::from_secs(120));
+        assert_eq!(BLE_FILE_DUTY, 0.8);
+        assert_eq!(BLE_MIN_GAP, Duration::from_millis(50));
         // Before any window is timed: the minimum gap.
         assert_eq!(ble_gap(None), BLE_MIN_GAP);
         // A quick window still waits the minimum.
         assert_eq!(ble_gap(Some(Duration::from_millis(40))), BLE_MIN_GAP);
-        // At 50% duty the wait is as long as the window took.
-        assert_eq!(ble_gap(Some(Duration::from_secs(8))), Duration::from_secs(8));
-        assert_eq!(ble_gap(Some(Duration::from_millis(900))), Duration::from_millis(900));
+        assert_eq!(ble_gap(Some(Duration::from_millis(100))), BLE_MIN_GAP);
+        // At 80% duty the wait is a quarter of what the window took.
+        assert_eq!(ble_gap(Some(Duration::from_secs(8))), Duration::from_secs(2));
+        assert_eq!(ble_gap(Some(Duration::from_millis(900))), Duration::from_millis(225));
     }
 
     #[test]
-    fn the_ramp_doubles_from_16_chunks_and_never_starts_at_the_whole_remainder() {
-        assert_eq!([0, 1, 2, 3, 4].map(ramp_chunks), [16, 32, 64, 128, 256]);
+    fn ble_file_traffic_leaves_a_fifth_of_the_link_to_other_use() {
+        // The wait after a window never lets the file use more than BLE_FILE_DUTY of the link's time.
+        for took in [Duration::from_millis(400), Duration::from_secs(3), Duration::from_secs(30)] {
+            let gap = ble_gap(Some(took));
+            let share = took.as_secs_f64() / (took + gap).as_secs_f64();
+            assert!(share <= BLE_FILE_DUTY + 1e-9, "{took:?}: file share {share}");
+        }
+    }
+
+    #[test]
+    fn the_ramp_doubles_from_64_chunks_and_never_starts_at_the_whole_remainder() {
+        assert_eq!(RAMP_START_CHUNKS, 64);
+        assert_eq!([0, 1, 2, 3, 4].map(ramp_chunks), [64, 128, 256, 512, 1024]);
         assert!(ramp_chunks(0) < FAST_WINDOW_CHUNKS);
+        // A Bluetooth file reaches its full window after two doublings of the ramp.
+        assert_eq!(ramp_chunks(2), BLE_WINDOW_CHUNKS);
     }
 }

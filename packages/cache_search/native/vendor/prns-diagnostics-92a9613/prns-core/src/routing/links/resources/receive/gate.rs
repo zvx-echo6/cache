@@ -497,6 +497,12 @@ impl<S: StorageLayout> EngineState<S> {
             ),
             _ => (None, None),
         };
+        // Cache: a Bluetooth link starts with a wider ceiling than the reference's slow-link one.
+        let on_bluetooth = matches!(
+            self.links.active_view(&link_id),
+            ActiveLinkLookup::Active(link)
+                if link.attached_interface.kind() == Some(crate::interfaces::InterfaceKind::BluetoothPeer)
+        );
         let index = match self
             .incoming_resources
             .accept(link_id, original_hash, accepted)
@@ -531,6 +537,9 @@ impl<S: StorageLayout> EngineState<S> {
                 state.window = window;
             }
             state.inherited_eifr = inherited.1;
+            if on_bluetooth {
+                state.window_max = crate::routing::links::resources::WINDOW_MAX_BLUETOOTH;
+            }
         }
         if total_segment_count > 1 && segment_index == 1 {
             self.incoming_assemblies.begin(
@@ -1906,5 +1915,37 @@ mod tests {
         let ignored = feed(&mut receiver, &tampered, 2_100);
         assert!(ignored.frames.is_empty());
         assert!(receiver.pending_resource_offers.is_empty());
+    }
+
+    #[test]
+    fn a_resource_on_a_bluetooth_peer_link_gets_the_wider_window_ceiling() {
+        use crate::interfaces::{InterfaceId, InterfaceKind};
+        use crate::routing::links::resources::{WINDOW_MAX, WINDOW_MAX_BLUETOOTH, WINDOW_MAX_SLOW};
+
+        assert!(WINDOW_MAX_SLOW < WINDOW_MAX_BLUETOOTH && WINDOW_MAX_BLUETOOTH < WINDOW_MAX);
+        let ble = InterfaceId::new([13, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ble.kind(), Some(InterfaceKind::BluetoothPeer));
+        for (interface, expected) in [(ble, WINDOW_MAX_BLUETOOTH), (lane(), WINDOW_MAX_SLOW)] {
+            let mut receiver = active_engine_on::<TestStorageLayout>(interface);
+            accept_everything(&mut receiver);
+            let capture = feed_on(
+                &mut receiver,
+                &advertisement_frame(&four_part_payload(), None),
+                interface,
+                2_000,
+            );
+            let (_, frame) = &capture.frames[0];
+            let (_, payload) = WirePacketHeader::parse(frame).unwrap();
+            let mut sealed = payload.to_vec();
+            let opened = link_key().open_in_place(&mut sealed).unwrap();
+            let request = parse_part_request_plaintext(opened).unwrap();
+            let index = receiver
+                .incoming_resources
+                .lookup(&link_id(), &request.hash)
+                .expect("the transfer is registered");
+            let state = receiver.incoming_resources.state(index);
+            assert_eq!(state.window_max, expected);
+            assert_eq!(state.window, crate::routing::links::resources::WINDOW_START, "the start of the window is unchanged");
+        }
     }
 }

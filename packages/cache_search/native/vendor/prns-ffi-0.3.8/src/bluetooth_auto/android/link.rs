@@ -18,7 +18,20 @@ use super::super::settled_control::{ControlTask, GreetingExchange};
 
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
 const GATT_REASSEMBLY_CAP: usize = 600;
-const GATT_FRAGMENT_PAYLOAD: usize = 180;
+/// Fragment size used while the platform has not reported an ATT MTU (the size every link used before it was negotiated).
+const GATT_FRAGMENT_FALLBACK: usize = 180;
+/// The largest GATT fragment: what the platform pump's buffer holds.
+const GATT_FRAGMENT_MAX: usize = 512;
+
+/// The size of one GATT fragment (header included) on a link whose negotiated ATT MTU is `att_mtu`: the most one ATT write or
+/// notification carries (`att_mtu` - 3), at most [`GATT_FRAGMENT_MAX`]. Falls back to [`GATT_FRAGMENT_FALLBACK`] when the MTU is not
+/// known (0) or too small to carry a fragment header and a byte.
+pub fn gatt_fragment_len(att_mtu: usize) -> usize {
+    match att_mtu.checked_sub(3) {
+        Some(carry) if carry > FRAGMENT_HEADER_LEN => carry.min(GATT_FRAGMENT_MAX),
+        _ => GATT_FRAGMENT_FALLBACK,
+    }
+}
 const MERGED_IN_DEPTH: usize = 16;
 
 pub struct AndroidBleLink {
@@ -233,9 +246,10 @@ impl BleSink for AndroidBleSink {
                 .await
                 .map_err(queue_error)?;
         } else {
-            let mut buf = [0u8; FRAGMENT_HEADER_LEN + GATT_FRAGMENT_PAYLOAD];
-            let mut messages = Vec::with_capacity(frame.len().div_ceil(GATT_FRAGMENT_PAYLOAD));
-            for fragment in fragments_of(frame, GATT_FRAGMENT_PAYLOAD) {
+            let fragment_len = gatt_fragment_len(self.l2cap_up.gatt_mtu.load(Ordering::Acquire));
+            let mut buf = [0u8; GATT_FRAGMENT_MAX];
+            let mut messages = Vec::with_capacity(frame.len().div_ceil(fragment_len - FRAGMENT_HEADER_LEN));
+            for fragment in fragments_of(frame, fragment_len) {
                 let len = fragment
                     .encode(&mut buf)
                     .ok_or(AndroidBleError::FrameTooLarge)?;

@@ -32,6 +32,8 @@ interface BleBridge {
     fun nativeBleDataOut(connId: Int, buffer: ByteBuffer): Int
     fun nativeBleCommitDataOut(connId: Int): Boolean
     fun nativeBleL2capUp(connId: Int)
+    /** The ATT MTU the platform negotiated for the link; sizes GATT fragments. Default no-op for test fakes. */
+    fun nativeBleSetMtu(connId: Int, mtu: Int) {}
     fun nativeBleDisconnected(connId: Int)
     fun nativeBleNextClose(): Int
     fun nativeBleNextDial(buffer: ByteBuffer): Boolean
@@ -66,6 +68,7 @@ class NativeBridge(@JvmField val handle: Long) : BleBridge {
     override external fun nativeBleDataOut(connId: Int, buffer: ByteBuffer): Int
     override external fun nativeBleCommitDataOut(connId: Int): Boolean
     override external fun nativeBleL2capUp(connId: Int)
+    override external fun nativeBleSetMtu(connId: Int, mtu: Int)
     override external fun nativeBleDisconnected(connId: Int)
     override external fun nativeBleNextClose(): Int
     override external fun nativeBleNextDial(buffer: ByteBuffer): Boolean

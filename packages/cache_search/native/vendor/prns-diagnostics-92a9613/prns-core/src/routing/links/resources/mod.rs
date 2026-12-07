@@ -51,6 +51,11 @@ pub const WINDOW_MIN: usize = 2;
 /// RNS 1.4.2 `Resource.WINDOW_MAX_SLOW`. The ceiling a window grows toward until the link proves fast enough to lift it to [`WINDOW_MAX`].
 pub const WINDOW_MAX_SLOW: usize = 10;
 
+/// Cache: the window ceiling of a resource received over a `BluetoothPeer` link, in place of [`WINDOW_MAX_SLOW`] (10 parts, about 4.6 KB
+/// per round trip, which a Bluetooth link of a few KB/s never lifts out of: [`RATE_FAST_BYTES_PER_SECOND`] is 6.25 KB/s). Still
+/// below [`WINDOW_MAX`]; the fast-link lift to [`WINDOW_MAX`] and the very-slow drop work as before.
+pub const WINDOW_MAX_BLUETOOTH: usize = 32;
+
 /// RNS 1.4.2 `Resource.WINDOW_FLEXIBILITY`. How far the window may run ahead of its floor before the floor follows it up.
 pub const WINDOW_FLEXIBILITY: usize = 4;
 
