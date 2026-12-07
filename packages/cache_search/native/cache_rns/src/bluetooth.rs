@@ -771,3 +771,51 @@ mod tests {
     }
 
 }
+
+/// Bluetooth supervision timers fit Cache's 30 s recovery bar. They live in Prns's vendored connection policy (policy.rs); the
+/// dead-link signal itself is the platform's GATT disconnect (Prns has no application keepalive).
+#[cfg(test)]
+mod supervision_tests {
+    use personal_rns::interfaces::bluetooth_auto::{
+        AndroidHost, BleAddress, BleIdentity, ConnectionPolicy, Endpoint, LinkCapabilities, LocalPeer, PolicyAction, PolicyInput,
+        BLE_HW_MTU, DIAL_FAILED_RETRY_TTL_MS, DIAL_PAUSE_MS, DIAL_RETRY_TTL_MS, HANDSHAKE_TIMEOUT_MS, SUPPRESS_TTL_MS,
+    };
+    use personal_rns::interfaces::DiscoveryGroupSet;
+
+    fn policy() -> ConnectionPolicy<2, 8> {
+        let mut manager = ConnectionPolicy::<2, 8>::new(LocalPeer {
+            identity: BleIdentity::new([1; 16]),
+            endpoint: Endpoint::Android(AndroidHost::Android),
+            capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
+            discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+        });
+        manager.start(&mut |_| {});
+        manager
+    }
+
+    fn sighting(manager: &mut ConnectionPolicy<2, 8>, now_ms: u64) -> Vec<PolicyAction> {
+        let mut actions = Vec::new();
+        manager.handle(PolicyInput::Sighting { address: BleAddress::new([9; 6]), now_ms }, &mut |a| actions.push(a));
+        actions
+    }
+
+    #[test]
+    fn redial_timers_fit_a_thirty_second_recovery_bar() {
+        // A lost peer is dialled again within a few seconds, never after a long backoff.
+        assert!(DIAL_FAILED_RETRY_TTL_MS <= 5_000);
+        assert!(SUPPRESS_TTL_MS <= 5_000);
+        assert!(DIAL_PAUSE_MS <= 5_000);
+        // A dial still in flight is not doubled: its retry waits out the whole handshake.
+        assert!((HANDSHAKE_TIMEOUT_MS..=10_000).contains(&DIAL_RETRY_TTL_MS));
+    }
+
+    #[test]
+    fn a_failed_dial_is_retried_on_the_first_sighting_after_the_short_backoff() {
+        let mut manager = policy();
+        assert_eq!(sighting(&mut manager, 0), vec![PolicyAction::Dial(BleAddress::new([9; 6]))]);
+        manager.handle(PolicyInput::DialFailed { address: BleAddress::new([9; 6]), now_ms: 1_000 }, &mut |_| {});
+        // Scanning keeps sighting the peer: nothing inside the backoff, a redial as soon as it ends.
+        assert!(sighting(&mut manager, 1_000 + DIAL_FAILED_RETRY_TTL_MS - 1).is_empty());
+        assert_eq!(sighting(&mut manager, 1_000 + DIAL_FAILED_RETRY_TTL_MS), vec![PolicyAction::Dial(BleAddress::new([9; 6]))]);
+    }
+}
