@@ -385,8 +385,9 @@ Future<String> syncBackgroundJob({
       openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
       final opening = opener({
         ...config!,
-        // No Wi-Fi discovery here: the Wi-Fi multicast lock is held by the app, and a round has none, so no multicast runs without it.
-        'reticulum': false,
+        // The stored entry points only: no Wi-Fi discovery, as the Wi-Fi multicast lock is held by the app and a round has none, so no
+        // multicast runs without it. Bluetooth is not started here either.
+        'reticulum': 'entries',
         'dir': '$support${Platform.pathSeparator}sync',
         // one automatic round (the engine's first); the engine stops itself shortly after the budget if this run is cut off
         'interval_secs': 3600,

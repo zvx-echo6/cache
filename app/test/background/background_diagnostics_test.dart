@@ -141,7 +141,7 @@ void main(){
       await job(core,lock:lock,diagnostics:()=>recorder,opener:(c)async{config=c;return core;},
         battery:()async{batteries++;return null;},connection:()async{connections++;return ConnectionKind.wifi;});
       expect((batteries,connections,core.closes),(1,1,1));expect(core.calls,['set_policy','status','status']);
-      expect(config!['reticulum'],isFalse);expect(config!['make_identity'],isFalse);
+      expect(config!['reticulum'],'entries');expect(config!['make_identity'],isFalse);
       expect(config!['interval_secs'],3600);expect(lock.runs(kSyncWork),isFalse);traces.add(List.of(lock.trace));
       if(recorder!=null){
         expect(ends(recorder,DiagnosticSuboperation.syncBackgroundOpen).single.outcome,DiagnosticOutcome.succeeded);

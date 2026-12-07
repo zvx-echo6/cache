@@ -289,7 +289,7 @@ void main() {
       expect(opened!['dir'], '${support.path}/sync', reason: 'this install\'s folder, wherever the app kept it last time');
       expect(opened!['interval_secs'], 3600, reason: 'one round, not one every 30 seconds');
       expect(opened!['lifetime_secs'], 240 + 90, reason: 'the engine ends itself if the run is cut off');
-      expect(opened!['reticulum'], false, reason: 'no multicast runs without the lock, which only the app holds');
+      expect(opened!['reticulum'], 'entries', reason: 'the stored entry points, and no Wi-Fi discovery: no multicast runs without the lock, which only the app holds');
       expect(opened!['only'], {'indexes': <String>[]});
       expect(core.calls, contains('set_policy'));
       expect(core.closed, isTrue);
