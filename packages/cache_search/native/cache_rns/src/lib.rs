@@ -355,6 +355,9 @@ pub trait Handler: Send + Sync + 'static {
     /// A link to or from a linked device closed: why (`reason`), how long it had been open, and the round trip time measured
     /// when it opened (when known). Called from the node's event task: do not block. Prns's event carries nothing more.
     fn link_closed(&self, _peer: PublicKey, _reason: &str, _open_secs: Option<u64>, _rtt_ms: Option<u64>) {}
+    /// A link was lost (an interface went, or a link closed or failed a check): what waits for a link may try again now. Called from
+    /// the node's own tasks: do not block.
+    fn links_lost(&self) {}
     /// The route to a linked device now goes through a different interface or entry point than before (`now` and `was` read like
     /// "host:port", "Wi-Fi" or "other"), learned from `from`. Called once per change, never for the first route learned, from the
     /// node's event task or a path request: do not block.
@@ -405,6 +408,15 @@ struct State {
     destination_of: HashMap<[u8; 32], DestinationHash>,
     /// Linked devices whose announce has been heard, and how.
     heard: HashMap<[u8; 32], Via>,
+    /// The interface each linked device's announce was last heard on: what is forgotten with that interface when it goes.
+    heard_iface: HashMap<[u8; 32], InterfaceId>,
+    /// Devices whose link was lost and is being made again, and how that stands ([`link_supervisor`]).
+    relink: HashMap<[u8; 32], link_supervisor::Relink>,
+    /// Wakes the link supervisor ahead of its next look.
+    sup_wake: Arc<tokio::sync::Notify>,
+    /// Tests only: how many times a lost link has been tried again.
+    #[cfg(feature = "test-hooks")]
+    relink_attempts: u64,
     /// Link -> the identity the other end proved on it.
     identity_on_link: HashMap<LinkId, IdentityHash>,
     /// Link -> the linked device whose hello checked out on it, and the identity that hello was for.
@@ -467,6 +479,11 @@ impl State {
             self.link_to.remove(peer);
             self.down.insert(*peer, Arc::new(()));
         }
+    }
+    /// A device's link is lost: it is made again now (unless that is already going on), and the supervisor is woken to do it.
+    fn arm_relink(&mut self, peer: [u8; 32]) {
+        self.relink.entry(peer).and_modify(|r| r.rearm()).or_insert_with(link_supervisor::Relink::new);
+        self.sup_wake.notify_one();
     }
     fn forget_closed_link(&mut self, link: LinkId) {
         self.link_via.remove(&link);
@@ -1346,6 +1363,7 @@ impl RnsNode {
                                 // A device heard for the first time is not "again": the round every device makes at its start, and the
                                 // notices, cover it (and a round at that instant can ask before the link can be made).
                                 s.heard.insert(k, via);
+                                s.heard_iface.insert(k, iface);
                                 let now = std::time::Instant::now();
                                 // Production has no silence-only recovery: a six-hour refresh is normal.
                                 // Explicit test overrides retain the old short-gap fixture seam.
@@ -1407,8 +1425,19 @@ impl RnsNode {
                                 .map(|(k, _)| *k)
                                 .or_else(|| s.verified.get(&link).map(|(k, _)| *k));
                             let info = s.link_info.remove(&link);
+                            // The link this device was using closed (the other end, a timeout): it is made again at once, rather
+                            // than when the next request finds it dead.
+                            let lost = who.filter(|k| s.link_to.get(k) == Some(&link));
+                            if let Some(k) = lost {
+                                s.link_to.remove(&k);
+                                s.down.insert(k, Arc::new(()));
+                                s.arm_relink(k);
+                            }
                             s.forget_closed_link(link);
                             drop(s);
+                            if lost.is_some() {
+                                handler.links_lost();
+                            }
                             if let Some(k) = who.and_then(|k| PublicKey::from_bytes(&k).ok()) {
                                 handler.link_closed(k, reason, info.map(|(t, _)| t.elapsed().as_secs()), info.and_then(|(_, r)| r));
                             }
@@ -1735,7 +1764,7 @@ impl RnsNode {
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
-        node.tasks.push(tokio::spawn(link_supervisor::run(linker, node.schedule.clone(), schedule_generation)));
+        node.tasks.push(tokio::spawn(link_supervisor::run(linker, me, node.schedule.clone(), schedule_generation)));
         Ok(node)
     }
 
@@ -1780,6 +1809,8 @@ impl RnsNode {
         s.destination_of.retain(|k, _| keep.contains(k));
         *self.peers_dest.lock().unwrap() = s.destination_of.values().copied().collect();
         s.heard.retain(|k, _| keep.contains(k));
+        s.heard_iface.retain(|k, _| keep.contains(k));
+        s.relink.retain(|k, _| keep.contains(k));
         s.last_route.retain(|k, _| keep.contains(k));
         // `verified` is kept: `verified_device` checks the peer list, and an unlinked device's open link must still be
         // recognised (to answer it "not linked") until `set_former` says whether it is remembered.
@@ -2177,6 +2208,12 @@ impl RnsNode {
     #[cfg(feature = "test-hooks")]
     pub fn test_switches(&self) -> u64 {
         self.state.lock().unwrap().switches
+    }
+
+    /// Tests only: how many times a lost link has been tried again.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_relink_attempts(&self) -> u64 {
+        self.state.lock().unwrap().relink_attempts
     }
 
     /// Tests only: what the link this device has open to `peer` is on (where the link came up, not where the route is now).

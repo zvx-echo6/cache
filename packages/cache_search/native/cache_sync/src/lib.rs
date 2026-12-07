@@ -4070,6 +4070,11 @@ impl Serve for Inner {
         say(&route_moved_line(&self.peer_name(peer), now, was, from));
     }
 
+    /// A link was lost: what waits for one is tried again now, as for a change of the network.
+    fn links_lost(&self) {
+        self.note_network_change();
+    }
+
     fn notice(&self, peer: &str, body: &[u8]) -> Vec<u8> {
         // The network lets only a linked device's notice through; the engine checks again, since a notice starts a round.
         if !self.saved.lock().unwrap().peers.iter().any(|p| p.id == peer) {
