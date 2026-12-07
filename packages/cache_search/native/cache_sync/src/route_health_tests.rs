@@ -1,10 +1,10 @@
 //! Deterministic transport controls around the production engine, never a second engine implementation.
 use super::*;
-use crate::transport::{Ask,BoxFut,BoxStream,FetchEvent,PairTarget};
+use crate::transport::{Ask,BoxFut,BoxStream,FetchEvent};
 use std::cell::RefCell;
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
-struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,fast_calls:AtomicU64,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
+struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
     measure_hold:AtomicBool,measure_calls:AtomicU64,measure_completed:AtomicU64,measure_active:AtomicU64,measure_fresh:AtomicBool,interface_gen:AtomicU64,measure_release:tokio::sync::Notify,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
@@ -42,18 +42,14 @@ impl Transport for Network {
 
     fn id(&self)->String{self.base.id()}
     fn ask<'a>(&'a self,_:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
-        self.control.whole_calls.fetch_add(1,Ordering::Relaxed);Box::pin(async move {if self.control.hold.load(Ordering::Relaxed){std::future::pending::<()>().await;}bail!("whole request on slow route must not be used")})
-    }
-    fn ask_fast<'a>(&'a self,_:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
-        self.control.fast_calls.fetch_add(1,Ordering::Relaxed);
-        Box::pin(async move {if self.control.fast.load(Ordering::Relaxed){Ok((if self.control.malformed.load(Ordering::Relaxed){b"not json".to_vec()}else{br#"{"name":"peer","shares":[]}"#.to_vec()},"direct".into()))}else{bail!("fast route failed")}})
+        self.control.whole_calls.fetch_add(1,Ordering::Relaxed);Box::pin(async move {if self.control.hold.load(Ordering::Relaxed){std::future::pending::<()>().await;}
+            if self.control.fast.load(Ordering::Relaxed){return Ok((if self.control.malformed.load(Ordering::Relaxed){b"not json".to_vec()}else{br#"{"name":"peer","shares":[]}"#.to_vec()},"direct".into()));}
+            bail!("whole request on slow route must not be used")})
     }
     fn ask_delta<'a>(&'a self,_:&'a str,_:transport::Delta,_:Vec<u8>,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>>{Box::pin(async{Err(anyhow::Error::new(transport::TooSlow))})}
     fn speed(&self,_:&str)->transport::Speed{if self.control.window_source.lock().unwrap().is_some(){return transport::Speed::Medium;}
-        if self.control.hold.load(Ordering::Relaxed){transport::Speed::Fast}else{transport::Speed::Slow}}
+        if self.control.hold.load(Ordering::Relaxed)||self.control.fast.load(Ordering::Relaxed){transport::Speed::Fast}else{transport::Speed::Slow}}
     fn ip_allowed(&self)->bool{self.control.ip.load(Ordering::Relaxed)}
-    fn pair(&self,to:PairTarget,hello:Vec<u8>)->BoxFut<'_,Result<Vec<u8>>>{self.base.pair(to,hello)}
-    fn link_addr(&self)->BoxFut<'_,(EndpointAddr,Option<String>)>{self.base.link_addr()}
     fn allow(&self,p:&str){self.base.allow(p)}
     fn disallow(&self,p:&str){self.base.disallow(p)}
     fn fetch<'a>(&'a self,store:&'a Store,hash:Hash,providers:Vec<String>)->BoxFut<'a,Result<BoxStream<FetchEvent>>>{
@@ -115,30 +111,13 @@ impl Transport for Network {
         self.base.fetch(store,hash,providers)
     }
     fn network_change(&self)->BoxFut<'_,()>{Box::pin(async{})}
-    fn addresses(&self)->(Option<String>,Vec<String>){self.base.addresses()}
-    fn port(&self)->Option<u16>{self.base.port()}
     fn shutdown(&self)->BoxFut<'_,()>{self.base.shutdown()}
 }
 fn engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine) {
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(control));
-    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600})).unwrap());
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);(dir,e)
 }
-#[test]
-fn slow_summary_failure_uses_healthy_fast_alternative_without_full_slow_index() {
-    let c=Arc::new(Control::default());c.ip.store(true,Ordering::Relaxed);c.fast.store(true,Ordering::Relaxed);
-    let (_dir,e)=engine(c.clone());e.inner.summary_peers.lock().unwrap().insert("peer".into());
-    let result=e.rt.block_on(e.inner.fetch_remote("peer",&AtomicU32::new(0)));
-    assert!(result.is_ok(),"a failed slow summary must not hide a healthy fast alternative: {result:?}");
-    assert_eq!(result.unwrap().1,"direct");assert_eq!(c.fast_calls.load(Ordering::Relaxed),1);assert_eq!(c.whole_calls.load(Ordering::Relaxed),0);e.close();
-}
-#[test]
-fn denied_fast_alternative_preserves_slow_policy_without_full_index() {
-    let c=Arc::new(Control::default());let (_dir,e)=engine(c.clone());e.inner.summary_peers.lock().unwrap().insert("peer".into());
-    assert!(e.rt.block_on(e.inner.fetch_remote("peer",&AtomicU32::new(0))).is_err());
-    assert_eq!(c.fast_calls.load(Ordering::Relaxed),0);assert_eq!(c.whole_calls.load(Ordering::Relaxed),0);e.close();
-}
-
 #[test]
 fn authenticated_inbound_contact_fences_old_probe_failure_and_unknown_route_stays_unknown() {
     let (_dir,e)=engine(Arc::new(Control::default()));
@@ -220,49 +199,12 @@ fn actual_check_deadline_keeps_unknown_instead_of_fabricating_unreachable() {
 }
 
 #[test]
-fn all_attempts_must_definitively_fail_before_unreachable() {
-    use transport::RouteProbe::*;
-    assert_eq!(transport::RouteProbe::completed(Failed,Failed),Failed);
-    assert_eq!(transport::RouteProbe::completed(Failed,Idle),Failed);
-    assert_eq!(transport::RouteProbe::completed(Failed,Unknown),Unknown);
-    assert_eq!(transport::RouteProbe::completed(Unknown,Failed),Unknown);
-    assert_eq!(transport::RouteProbe::completed(Idle,Idle),Idle);
-    assert_eq!(transport::RouteProbe::completed(Failed,Connected(Some("bluetooth".into()))),Connected(Some("bluetooth".into())));
-    assert_eq!(transport::RouteProbe::completed(Connected(None),Unknown),Connected(None));
-}
-
-#[test]
 fn no_permitted_network_does_not_run_health_probes() {
     let c=Arc::new(Control::default());c.probe_result.store(1,Ordering::Relaxed);
     let (_dir,e)=engine(c.clone());add_peer(&e.inner,"peer","peer",false);
     e.inner.recheck_routes(true);
     assert_eq!(c.probe_calls.load(Ordering::Relaxed),0);
     assert_eq!(e.inner.run.lock().unwrap().peers["peer"].connection_state,ConnectionState::Idle);e.close();
-}
-
-#[test]
-fn real_iroh_probe_uses_existing_authenticated_service_without_index_or_secret_application() {
-    fn open()->(tempfile::TempDir,SyncEngine){
-        let dir=tempfile::tempdir().unwrap();
-        let e=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600})).unwrap()).unwrap();
-        e.inner.network.store(false,Ordering::Relaxed);(dir,e)
-    }
-    let (_ad,a)=open();let (_bd,b)=open();
-    let aid=a.inner.me.clone();let bid=b.inner.me.clone();
-    add_peer(&a.inner,&bid,"B",false);
-    let address=b.rt.block_on(b.inner.net.link_addr()).0;
-    a.inner.net.learn_iroh(address);
-    let denied=a.rt.block_on(async{tokio::time::timeout(Duration::from_secs(10),a.inner.net.probe_route(&bid)).await});
-    assert!(!denied.as_ref().is_ok_and(|r|r.succeeded()),"unknown caller cannot get authenticated contact: {denied:?}");
-    add_peer(&b.inner,&aid,"A",false);
-    let result=a.rt.block_on(async{tokio::time::timeout(Duration::from_secs(10),a.inner.net.probe_route(&bid)).await});
-    assert!(result.as_ref().is_ok_and(|r|r.succeeded()),"{result:?}");
-    let run=b.inner.run.lock().unwrap();let st=&run.peers[&aid];assert_eq!(st.connection_state,ConnectionState::Idle);assert!(st.last_seen.is_none());assert!(st.inbound_seen.is_some());drop(run);
-    assert_eq!(a.inner.asked_full.load(Ordering::Relaxed),0);assert_eq!(b.inner.asked_full.load(Ordering::Relaxed),0);
-    b.inner.remove_peer(&aid).unwrap();
-    let former=a.rt.block_on(async{tokio::time::timeout(Duration::from_secs(10),a.inner.net.probe_route(&bid)).await});
-    assert!(!former.as_ref().is_ok_and(|r|r.succeeded()),"a former caller must fail current saved-peer auth: {former:?}");
-    a.close();b.close();
 }
 
 #[test]
@@ -324,7 +266,7 @@ fn connector_change_cancels_followup_metadata_and_rejects_old_admission() {
 
 fn paused_engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine){
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(control));
-    let cfg=serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600})).unwrap();
+    let cfg=serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600})).unwrap();
     let opened=SyncEngine::open_using(cfg,||Ok(tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?));
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);(dir,e)
 }
@@ -495,7 +437,7 @@ fn proof_expiry_is_not_serialized_behind_a_pending_auth_attempt(){
 #[test]
 fn actual_app_policy_enable_keeps_bluetooth_and_hot_entries_disable_revokes_old_node(){
     let dir=tempfile::tempdir().unwrap();
-    let e=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":true,"rns_interfaces":{},"interval_secs":600})).unwrap()).unwrap();
+    let e=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":true,"rns_interfaces":{},"interval_secs":600})).unwrap()).unwrap();
     e.call("set_policy",&json!({"ip_network":false})).unwrap();
     let first=e.call("bluetooth_start",&json!({})).unwrap()["handle"].as_u64().unwrap();
     assert!(cache_rns::bluetooth::android_bridge(first).is_some());
@@ -607,7 +549,7 @@ pub(super) fn reproduction_engine_with_transport(net:Arc<dyn Transport>)->(tempf
 fn retry_hold_includes_measurement_setup_at_every_backoff_step() {
     let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);c.measure_hold.store(true,Ordering::Relaxed);
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
-    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
     e.rt.block_on(async {
         let _round=e.inner.round.lock().await;
@@ -640,7 +582,7 @@ fn retry_hold_includes_measurement_setup_at_every_backoff_step() {
 fn retry_hold_expires_while_the_original_measurement_stays_pending() {
     let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);c.measure_hold.store(true,Ordering::Relaxed);
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
-    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
     e.rt.block_on(async {
         let _round=e.inner.round.lock().await;
@@ -678,7 +620,7 @@ fn retry_hold_expires_while_the_original_measurement_stays_pending() {
 fn pending_measurement_preserves_disallowed_class_and_fresh_route_resets() {
     let c=Arc::new(Control::default());c.measure_hold.store(true,Ordering::Relaxed);
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
-    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":100,"resume_backoff_max_ms":300})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
     e.rt.block_on(async {
         let _round=e.inner.round.lock().await;
@@ -791,7 +733,7 @@ fn deadline_observer_identity_witness() {
 fn a_bluetooth_class_carries_photos_but_refuses_bulk_folders() {
     let c=Arc::new(Control::default());
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c));
-    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"bulk":["library","libraries","models","maps","regions","videos"]})).unwrap());
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600,"bulk":["library","libraries","models","maps","regions","videos"]})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();
     let ble=transport::Speed::Medium;
     assert!(e.inner.class_allows(ble,"photos",1024*1024),"a 1 MB photo goes over Bluetooth");
@@ -808,7 +750,7 @@ fn a_bluetooth_class_carries_photos_but_refuses_bulk_folders() {
 fn a_network_change_wakes_resume_and_ends_the_backoff() {
     let c=Arc::new(Control::default());c.hold.store(true,Ordering::Relaxed);
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(c.clone()));
-    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"relay":false,"dht":false,"mdns":false,"lookup":false,"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":600000,"resume_backoff_max_ms":600000})).unwrap());
+    let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600,"resume_check_ms":50,"resume_hold_ms":600000,"resume_backoff_max_ms":600000})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);add_peer(&e.inner,"peer","peer",false);
     e.rt.block_on(async {
         let _round=e.inner.round.lock().await;

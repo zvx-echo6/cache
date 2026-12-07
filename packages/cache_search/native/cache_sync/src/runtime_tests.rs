@@ -1,6 +1,6 @@
 //! Exercises the synchronous FFI-facing API with an adapter that prepares asynchronously, like CoreBluetooth.
 use super::*;
-use crate::transport::{Ask, BoxFut, BoxStream, FetchEvent, PairTarget};
+use crate::transport::{Ask, BoxFut, BoxStream, FetchEvent};
 use std::cell::Cell;
 
 thread_local! {
@@ -38,16 +38,12 @@ impl Transport for AsyncBluetooth {
     fn ask<'a>(&'a self, peer: &'a str, ask: Ask, closed: &'a AtomicU32) -> BoxFut<'a, Result<(Vec<u8>, String)>> {
         self.net.ask(peer, ask, closed)
     }
-    fn pair(&self, to: PairTarget, hello: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> { self.net.pair(to, hello) }
-    fn link_addr(&self) -> BoxFut<'_, (EndpointAddr, Option<String>)> { self.net.link_addr() }
     fn allow(&self, peer: &str) { self.net.allow(peer); }
     fn disallow(&self, peer: &str) { self.net.disallow(peer); }
     fn fetch<'a>(&'a self, store: &'a Store, hash: Hash, providers: Vec<String>) -> BoxFut<'a, Result<BoxStream<FetchEvent>>> {
         self.net.fetch(store, hash, providers)
     }
     fn network_change(&self) -> BoxFut<'_, ()> { self.net.network_change() }
-    fn addresses(&self) -> (Option<String>, Vec<String>) { self.net.addresses() }
-    fn port(&self) -> Option<u16> { self.net.port() }
     fn shutdown(&self) -> BoxFut<'_, ()> {
         Box::pin(async move {
             self.bluetooth_stop();

@@ -49,7 +49,7 @@ mod tests {
     }
     #[test]
     fn one_gate_cannot_be_rearmed_or_replaced_and_terminal_receipt_survives_status(){
-        let control=Control::default();let a=FaultGate::new(Kind::Bluetooth).unwrap();let b=FaultGate::new(Kind::IrohIp).unwrap();
+        let control=Control::default();let a=FaultGate::new(Kind::Bluetooth).unwrap();let b=FaultGate::new(Kind::WifiRns).unwrap();
         let targets=vec![a.clone(),b.clone()];
         let first=control.call(&json!({"action":"arm","targetAlias":a.alias(),"durationMs":1000,"afterBytes":100}),targets.clone());
         assert_eq!(first["active"]["state"],"waiting");

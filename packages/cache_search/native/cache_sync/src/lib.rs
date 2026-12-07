@@ -1,22 +1,20 @@
-//! Sharing and sync between Cache devices, peer to peer over iroh.
+//! Sharing and sync between Cache devices, peer to peer over Reticulum.
 //!
-//! A device has an identity (an iroh key pair kept in its sync folder). Two devices link once: one shows a link code (a QR code in
-//! the app), the other reads it, and from then on each knows the other's key; connections from any key that is not linked are
-//! refused before any protocol runs. A device shares folders; a linked device sees them offered and joins the ones it wants into a
-//! folder of its own. From then on the two keep that folder the same: each sends the other its index (file, hash, size, version)
-//! and fetches what is newer, as BLAKE3-verified chunks (iroh-blobs), from every linked device that has it, so a third device
-//! adds a third source. An interrupted transfer resumes from the verified chunks already stored. Files are kept in place (the store
-//! references them rather than copying), so sharing a folder does not double its size.
+//! A device has an identity (an Ed25519 key pair kept in its sync folder). Two devices link once: one shows a link code (a QR code
+//! in the app), the other reads it, and from then on each knows the other's key; requests from any key that is not linked are
+//! refused. A device shares folders; a linked device sees them offered and joins the ones it wants into a folder of its own. From
+//! then on the two keep that folder the same: each sends the other its index (file, hash, size, version) and fetches what is newer,
+//! as BLAKE3-verified windows, from every linked device that has it, so a third device adds a third source. An interrupted transfer
+//! resumes from the verified windows already stored. Files are kept in place (the store references them rather than copying), so
+//! sharing a folder does not double its size.
 //!
-//! Devices find each other on the local network (mDNS), through the Mainline DHT, and through n0's lookup service; traffic goes
-//! direct where it can (hole punching) and through a relay where it cannot. Relays and lookups see keys and addresses, never
-//! content (everything is end-to-end encrypted by QUIC). Each of these can be switched off or pointed at one's own servers.
+//! Every connection is Reticulum (Android, Linux and iOS): over Wi-Fi or Bluetooth, or through the entry points a person adds.
+//! Other platforms have no network under the engine yet; it runs and says so ([`NO_RETICULUM`]).
 //!
 //! The engine runs on its own Tokio runtime; [`SyncEngine::call`] is the whole interface (JSON in, JSON out), the same one the C
 //! ABI (`cs_sync_*` in cache_search) and the `cache-sync` desktop binary use.
 
 pub mod blobs;
-pub mod bridge;
 pub mod delta;
 mod diagnostics;
 pub mod entries;
@@ -29,7 +27,6 @@ mod internal_fault;
 mod runtime_tests;
 #[cfg(test)]
 mod route_health_tests;
-mod ip_policy;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod test_round_trace;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
@@ -40,33 +37,27 @@ pub use cache_rns::bluetooth::{android_bridge, AndroidBleBridge, AndroidBleIngre
 use anyhow::{anyhow, bail, Context, Result};
 use cache_store::keys::{PublicKey, SecretKey, Signature};
 use index::{Action, Entry, Index, Ver};
-use iroh::{
-    endpoint::{presets, VarInt},
-    Endpoint, EndpointAddr, RelayMode, RelayUrl,
-};
 use blobs::Blobs;
 use cache_store::{Hash, Options as StoreOptions, Store};
-use n0_future::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use n0_future::StreamExt;
 use tokio::sync::Notify;
 #[cfg(feature="diagnostics")]
 use tracing::Instrument as _;
-use transport::{Ask, Delta, FetchEvent, IrohTransport, PairTarget, Serve, Speed, Transport};
+use transport::{Ask, Delta, FetchEvent, Serve, Speed, Transport};
 
-/// Linking: open to any key, but only with the one-time code a device is showing.
-pub const PAIR_ALPN: &[u8] = b"cache/pair/1";
-/// The index exchange between linked devices.
-pub const SYNC_ALPN: &[u8] = b"cache/sync/1";
+/// What a person is told where no network runs under the engine: Reticulum is off, or the platform has none yet.
+pub const NO_RETICULUM: &str = "Sync needs Reticulum, which is not running on this device";
 
 /// A transfer with no new data for this long is dropped and retried in the next round (from its verified chunks).
 const STALL: Duration = Duration::from_secs(20);
@@ -217,22 +208,6 @@ pub struct Config {
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
-    /// Find devices on the local network.
-    #[serde(default = "t")]
-    pub mdns: bool,
-    /// Publish to and look up in the Mainline DHT.
-    #[serde(default = "t")]
-    pub dht: bool,
-    /// Publish to and look up in a lookup service: n0's by default, or `lookup_url` (an iroh-dns-server).
-    #[serde(default = "t")]
-    pub lookup: bool,
-    #[serde(default)]
-    pub lookup_url: Option<String>,
-    /// Relays: n0's public ones by default, the listed ones instead when given, none when `relay` is false.
-    #[serde(default = "t")]
-    pub relay: bool,
-    #[serde(default)]
-    pub relay_urls: Vec<String>,
     /// Never fill the disk past this many free bytes; transfers pause with the reason instead.
     #[serde(default)]
     pub reserve_bytes: Option<u64>,
@@ -244,9 +219,6 @@ pub struct Config {
     /// 900 (15 minutes).
     #[serde(default)]
     pub safety_secs: Option<u64>,
-    /// Bind to this port (tests and fixed firewall rules); 0 or absent picks one.
-    #[serde(default)]
-    pub port: Option<u16>,
     /// What never syncs in a shared folder, by share id: things each device builds or caches for itself (a library's search index,
     /// a viewed-tile cache, SQLite's shared-memory files). Each pattern is a path of segments: `*` within a segment matches any run
     /// of characters (`*` alone is any one segment, `*-shm` any name ending so), and a `**` segment any number of segments
@@ -311,7 +283,8 @@ pub struct Config {
     /// system before it can close the engine; absent: no limit (the app's own engine).
     #[serde(default)]
     pub lifetime_secs: Option<u64>,
-    /// Run Reticulum beside iroh (Android, Linux and iOS; ignored elsewhere): `true`, `false`, or `"entries"`. Off unless asked: with no
+    /// Run Reticulum (Android, Linux and iOS; ignored elsewhere): `true`, `false`, or `"entries"`. Off unless asked, and then nothing
+    /// connects (links, sync and Nearby need it). With no
     /// `rns_interfaces`, it listens and finds devices on the local network (Wi-Fi auto) and connects to the entry points that
     /// are on. `"entries"` is Reticulum with the entry points only and no Wi-Fi auto (what the background-sync service runs,
     /// which holds no multicast lock).
@@ -418,12 +391,6 @@ struct RnsProof {
     sig: String,
 }
 
-/// The Reticulum part of a link code.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RnsCode {
-    /// The destination, 32 hex characters.
-    d: String,
-}
 
 /// Whether `rel` (a path in a shared folder) is one of `patterns` or inside one (see [`Config::exclude`]).
 pub fn excluded(patterns: &[String], rel: &str) -> bool {
@@ -904,94 +871,6 @@ impl Run {
     }
 }
 
-/// Whether `e`, or anything it wraps, is a connection closed by the other device with code 403 (its Gate: "not linked").
-///
-/// Why not the error's text: the other device's Gate closes the connection only after the handshake (iroh endpoint/connection.rs
-/// `conn.close(error_code, &reason)` in conn_from_noq_conn), and this side's connect() finishes before that close arrives. Where
-/// the close is then met decides what the error says. At connect or open_bi it is `ConnectionError::ApplicationClosed`, whose text
-/// is "closed by peer: not linked (code 403)" (noq-proto connection/mod.rs ConnectionError). On a slower machine it is met at
-/// write_all or read_to_end instead, as `WriteError::ConnectionLost` (noq send_stream.rs) or `ReadToEndError::Read(ReadError::
-/// ConnectionLost)` (noq recv_stream.rs), whose text is only "connection lost" / "read error: connection lost": the reason is in
-/// the error's source, not in its text. The close code is the same in every case, so it is what is looked for.
-///
-/// What it cannot see, and why that cannot stick: iroh's `ConnectingError::HandshakeFailure` ("Failure finalizing the handshake",
-/// connection.rs conn_from_noq_conn) carries no 403. But it is raised only when the connection has no ALPN or peer certificate AND
-/// no close reason (iroh: "if the authentication error raced with a connection error, the connection error wins"). A close by the
-/// other device's Gate always sets the close reason (noq connection.rs `close_reason`: "when the connection is closed ... is always
-/// true"), and the handshake data is read from the crypto session, which a close does not clear. So a Gate close can never come out
-/// as a HandshakeFailure: it is met at connect, open_bi, write or read, each of which this finds. A HandshakeFailure can only be a
-/// peer whose handshake gave no ALPN or certificate; it is not the Gate's verdict, is never taken for one, and unlinks nothing.
-fn closed_403(e: &(dyn std::error::Error + 'static)) -> bool {
-    closed_code(e) == Some(403)
-}
-
-/// The code of the close by the other device that `e`, or anything it wraps, is (see [`closed_403`] for why by code).
-fn closed_code(e: &(dyn std::error::Error + 'static)) -> Option<u32> {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(x) = cur {
-        if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) = x.downcast_ref::<iroh::endpoint::ConnectionError>() {
-            return [403u32, 409, 503].into_iter().find(|n| c.error_code == VarInt::from_u32(*n));
-        }
-        cur = x.source();
-    }
-    None
-}
-
-/// What a device's Gate knows besides who is linked: whether it may say "not linked" at all.
-#[derive(Debug, Default)]
-struct GateState {
-    /// The links file has been read and the device is up. Before that the Gate does not know who is linked.
-    ready: AtomicBool,
-    /// How many writes of `sync.json` are running now.
-    writing: AtomicUsize,
-    /// Until when (ms since 1970) the links are not to be trusted to be complete: after a recovery of the links file (or a fresh
-    /// start). 0: they are.
-    grace_until: AtomicU64,
-}
-
-/// What the Gate answers a key that is not linked, by close code. Only [`Refusal::NotLinked`] is ever taken by the other device
-/// for an unlink; the others are never.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    /// 403 "not linked": the links come from a healthy file and this key is not in them.
-    NotLinked,
-    /// 409 "links reset": the links were recovered or just made, so this may be a device that was linked and is forgotten.
-    LinksReset,
-    /// 503 "busy": the links are not loaded yet, or the file is being rewritten; try again later.
-    Busy,
-}
-
-impl Refusal {
-    fn code(self) -> u32 {
-        match self {
-            Refusal::NotLinked => 403,
-            Refusal::LinksReset => 409,
-            Refusal::Busy => 503,
-        }
-    }
-    fn reason(self) -> &'static [u8] {
-        match self {
-            Refusal::NotLinked => b"not linked",
-            Refusal::LinksReset => b"links reset",
-            Refusal::Busy => b"busy",
-        }
-    }
-}
-
-impl GateState {
-    /// The answer to a key that is not linked. "Not linked" only when the links are loaded, no rewrite of them is running, and
-    /// they did not come from a recovery lately: a device that lost its links must never tell the others they were unlinked.
-    fn refusal(&self, now: u64) -> Refusal {
-        if !self.ready.load(Ordering::SeqCst) || self.writing.load(Ordering::SeqCst) > 0 {
-            Refusal::Busy
-        } else if now < self.grace_until.load(Ordering::SeqCst) {
-            Refusal::LinksReset
-        } else {
-            Refusal::NotLinked
-        }
-    }
-}
-
 /// What one linked device last sent of its secrets: their digest, and the secrets until the app takes them.
 type Received = (String, Option<BTreeMap<String, String>>);
 
@@ -1000,19 +879,16 @@ struct Inner {
     diagnostic_generation: u64,
     dir: PathBuf,
     me: String,
-    /// The network: iroh today, Reticulum beside it in 1.2 ([`transport`]).
+    /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
     saved: Mutex<Saved>,
-    /// What the Gate needs besides `allowed` ([`GateState`]).
-    gate: Arc<GateState>,
     /// Devices whose Gate refused the last check-in with 403 "not linked", and when the first of those was (see
     /// [`Inner::refused_by`]). In memory only: a restart starts the count again, which can only keep a link longer.
     refused: Mutex<HashMap<String, Instant>>,
     /// The unlinks refused as older than their link (target, by, time), so the line is said once ([`Inner::apply_removals`]).
     refused_removals: Mutex<std::collections::HashSet<(String, String, u64)>>,
     /// The code being shown, and until when.
-    pairing: Mutex<Option<(String, Instant)>>,
     /// The short code being shown (only one code is live at a time: showing one ends the other kind).
     short: Mutex<Option<ShortCode>>,
     /// Tests only: how far the short code's clock is moved on.
@@ -1199,31 +1075,14 @@ impl Drop for FolderGuard {
     }
 }
 
-/// The code a device shows for linking: its address, a one-time token, and its name.
-#[derive(Debug, Serialize, Deserialize)]
-struct LinkCode {
-    a: EndpointAddr,
-    t: String,
-    n: String,
-    /// The Reticulum destination (absent from codes of builds before 55, which ignore it when it is there).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    r: Option<RnsCode>,
-}
-
-const CODE_PREFIX: &str = "CACHE1-";
-
-fn encode_code(c: &LinkCode) -> Result<String> {
-    Ok(format!("{CODE_PREFIX}{}", data_encoding::BASE32_NOPAD.encode(&serde_json::to_vec(c)?)))
-}
-
 /// Why a link code cannot be read. The text is what the person may be shown; [`LinkCodeError::kind`] is the stable name the app
 /// tells the cases apart by (the answer's `kind`, never the text).
 #[derive(Debug, PartialEq, Eq)]
 pub enum LinkCodeError {
     /// Not a Cache link code at all.
     NotACode,
-    /// A `CACHE1-` code whose body cannot be read.
-    Damaged,
+    /// A `CACHE1-` code: made by a Cache that linked over iroh, which this Cache no longer speaks.
+    Older,
     /// `CACHE<n>-` with n above 1: made by a newer Cache.
     Newer,
 }
@@ -1232,7 +1091,7 @@ impl LinkCodeError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::NotACode => "link_code_not_a_code",
-            Self::Damaged => "link_code_damaged",
+            Self::Older => "link_code_older",
             Self::Newer => "link_code_newer",
         }
     }
@@ -1242,7 +1101,7 @@ impl std::fmt::Display for LinkCodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotACode => "this is not a Cache link code",
-            Self::Damaged => "the link code is damaged",
+            Self::Older => "This link code is from an older Cache; ask for a new one",
             Self::Newer => "this link code is from a newer version of Cache",
         })
     }
@@ -1253,14 +1112,6 @@ impl std::error::Error for LinkCodeError {}
 /// The kind of a failure that is a [`LinkCodeError`], for the answer to the app.
 pub fn error_kind(e: &anyhow::Error) -> Option<&'static str> {
     e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind)
-}
-
-/// What a link code holds: an old `CACHE1-` code (the other device's iroh address, a token and its name), or a short one (its
-/// Reticulum destination and a one-time secret).
-#[derive(Debug)]
-enum Code {
-    Old(LinkCode),
-    Short { dest: [u8; 16], secret: [u8; 5] },
 }
 
 /// The short code's prefix, and how long its base32 body is (21 bytes: the 16 byte destination, the 5 byte secret).
@@ -1276,11 +1127,15 @@ fn encode_short(dest: &[u8; 16], secret: &[u8; 5]) -> String {
     format!("{SHORT_PREFIX}-{}", groups.join("-"))
 }
 
-/// Reads either kind of code. Case, spaces and dashes do not matter; the short prefix may come with or without its dash.
-fn decode_any(s: &str) -> Result<Code> {
+/// Reads a short code: its Reticulum destination and its one-time secret. Case, spaces and dashes do not matter; the prefix may
+/// come with or without its dash. A `CACHE1-` code is an older Cache's, a higher number a newer one's.
+fn decode_any(s: &str) -> Result<([u8; 16], [u8; 5])> {
     let s: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
-    if s.starts_with(CODE_PREFIX) || made_by_newer(&s) {
-        return Ok(Code::Old(decode_code(&s)?));
+    if s.starts_with("CACHE1-") {
+        return Err(LinkCodeError::Older.into());
+    }
+    if made_by_newer(&s) {
+        return Err(LinkCodeError::Newer.into());
     }
     let Some(rest) = s.strip_prefix(SHORT_PREFIX) else { return Err(LinkCodeError::NotACode.into()) };
     let body: String = rest.chars().filter(|c| *c != '-').collect();
@@ -1291,7 +1146,7 @@ fn decode_any(s: &str) -> Result<Code> {
     let (Ok(dest), Ok(secret)) = (<[u8; 16]>::try_from(&raw[..16]), <[u8; 5]>::try_from(&raw[16..])) else {
         return Err(LinkCodeError::NotACode.into());
     };
-    Ok(Code::Short { dest, secret })
+    Ok((dest, secret))
 }
 
 /// Equal bytes, taking the same time whatever they hold.
@@ -1317,23 +1172,12 @@ struct ShortPair {
     hello: ShortHello,
 }
 
-/// What each side tells the other in a short code's pairing: who it is, where iroh finds it, and its Reticulum destination.
+/// What each side tells the other in a short code's pairing: who it is and its Reticulum destination.
 #[derive(Serialize, Deserialize)]
 struct ShortHello {
     key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    iroh: Option<EndpointAddr>,
     name: String,
     rns: RnsProof,
-}
-
-fn decode_code(s: &str) -> Result<LinkCode> {
-    let s: String = s.trim().chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
-    let Some(body) = s.strip_prefix(CODE_PREFIX) else {
-        return Err(if made_by_newer(&s) { LinkCodeError::Newer } else { LinkCodeError::NotACode }.into());
-    };
-    let bytes = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).map_err(|_| LinkCodeError::Damaged)?;
-    Ok(serde_json::from_slice(&bytes).map_err(|_| LinkCodeError::Damaged)?)
 }
 
 /// `CACHE<n>-` (already upper-cased) with n above 1: a code from a later format. A number too big to read is later too.
@@ -1785,15 +1629,6 @@ impl Inner {
     /// never older than what a later save wrote (two saves at once would share the temporary file and could land out of order).
     fn save(&self) -> Result<()> {
         let s = self.saved.lock().unwrap();
-        // The Gate does not say "not linked" while the file is being rewritten.
-        struct Writing<'a>(&'a AtomicUsize);
-        impl Drop for Writing<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.gate.writing.fetch_add(1, Ordering::SeqCst);
-        let _w = Writing(&self.gate.writing);
         write_saved(&self.saved_path(), &s)
     }
 
@@ -2826,36 +2661,17 @@ impl Inner {
                 #[cfg(feature = "test-hooks")]
                 Err(e) if format!("{e:#}").starts_with("test: killed") => return Err(e),
                 // Not the whole list over a slow link, which is what a failed summary would fall back to.
-                Err(e) if self.class_of(peer) == Speed::Slow => {
-                    if self.net.ip_allowed() {
-                        if let Ok(answer)=self.fetch_fast_index(peer,closed).await {return Ok(answer);}
-                    }
-                    return Err(e);
-                },
+                Err(e) if self.class_of(peer) == Speed::Slow => return Err(e),
                 Err(_) => {}
             }
         }
         if self.class_of(peer) == Speed::Slow {
             // A device that cannot give a summary, over a slow link: its whole list waits for a faster one.
-            if self.net.ip_allowed() {
-                if let Ok(answer)=self.fetch_fast_index(peer,closed).await {return Ok(answer);}
-            }
             return Err(anyhow::Error::new(Waiting));
         }
         let (idx, via) = self.fetch_index(peer, closed).await?;
         self.take_full(peer, &idx);
         Ok((idx, via))
-    }
-
-    /// Full metadata over an explicitly fast alternative only; never bypass RNS Slow limits.
-    async fn fetch_fast_index(&self,peer:&str,closed:&AtomicU32)->Result<(RemoteIndex,String)> {
-        let (bytes,via)=self.net.ask_fast(peer,Ask::Index,closed).await?;
-        self.contact(peer,Some(via.clone()));
-        self.asked_full.fetch_add(1,Ordering::Relaxed);
-        let index:RemoteIndex=serde_json::from_slice(&bytes).context("the file list from the device is not valid")?;
-        self.net.learn_contact(peer,index.contact);
-        self.take_full(peer,&index);
-        Ok((index,via))
     }
 
     /// A whole file list was taken from `peer`: what it says of summaries is noted, and each folder's list becomes its mirror.
@@ -2887,7 +2703,6 @@ impl Inner {
         self.contact(peer,Some(via.clone()));
         self.asked_summary.fetch_add(1, Ordering::Relaxed);
         let mut sum: RemoteIndex = serde_json::from_slice(&bytes).context("the summary from the device is not valid")?;
-        self.net.learn_contact(peer,sum.contact);
         if !sum.summary {
             bail!("the device did not send a summary");
         }
@@ -3549,7 +3364,6 @@ impl Inner {
         self.contact(peer,Some(via.clone()));
         self.asked_full.fetch_add(1, Ordering::Relaxed);
         let index:RemoteIndex=serde_json::from_slice(&bytes).context("the file list from the device is not valid")?;
-        self.net.learn_contact(peer,index.contact);
         Ok((index,via))
     }
 
@@ -4100,54 +3914,6 @@ fn write_saved(p: &Path, v: &Saved) -> Result<()> {
     Ok(())
 }
 
-/// How long after a recovery of the links file (or a fresh start) the Gate says "links reset" instead of "not linked": the same
-/// time a link may wait to be confirmed ([`CONFIRM_WINDOW`]); `<dir>/grace-ms` makes it shorter in tests.
-fn links_grace(dir: &Path) -> Duration {
-    #[cfg(feature = "test-hooks")]
-    if let Some(ms) = std::fs::read_to_string(dir.join("grace-ms")).ok().and_then(|v| v.trim().parse().ok()) {
-        return Duration::from_millis(ms);
-    }
-    let _ = dir;
-    CONFIRM_WINDOW
-}
-
-/// Until when (ms since 1970) this start's links are not to be trusted to be complete, 0 for never. `recovered`: this start used
-/// the last good copy of the links, recreated them empty, or is a fresh start. That is written to `<dir>/links-recovered-at` (and
-/// flushed) before the Gate answers anyone, so the grace goes on across restarts; a start from a healthy file only reads it.
-fn links_grace_until(dir: &Path, recovered: bool) -> Result<u64> {
-    use std::io::Write as _;
-    let marker = dir.join("links-recovered-at");
-    let at = if recovered {
-        let now = now_ms();
-        let tmp = dir.join("links-recovered-at.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(now.to_string().as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &marker)?;
-        now
-    } else {
-        // A marker that cannot be read is no marker (a healthy file is what the links come from).
-        std::fs::read_to_string(&marker).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0)
-    };
-    if at == 0 {
-        return Ok(0);
-    }
-    Ok(at.saturating_add(links_grace(dir).as_millis() as u64))
-}
-
-#[derive(Serialize, Deserialize)]
-struct PairHello {
-    token: String,
-    name: String,
-    /// The device key of the sender, for a pairing over Reticulum (over iroh the connection proves it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-    /// The sender's Reticulum destination and signature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rns: Option<RnsProof>,
-}
-
 /// The Reticulum interfaces to start with: the test block's (or Wi-Fi auto, unless the mode is `"entries"`), and every entry point that
 /// is on (this device's, and the test block's own).
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
@@ -4175,36 +3941,6 @@ impl Serve for Inner {
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
     fn authenticated_contact(&self,peer:&str,via:Option<String>){self.inbound_contact(peer,via,Instant::now());}
     fn authenticated_contact_at(&self,peer:&str,via:Option<String>,observed:Instant){self.inbound_contact(peer,via,observed);}
-    fn pair_hello(&self, peer: &str, bytes: &[u8]) -> Vec<u8> {
-        let hello: Option<PairHello> = serde_json::from_slice(bytes).ok();
-        let ok = {
-            let mut p = self.pairing.lock().unwrap();
-            match (&*p, &hello) {
-                (Some((tok, until)), Some(h)) if *tok == h.token && Instant::now() < *until => {
-                    *p = None; // one use
-                    true
-                }
-                _ => false,
-            }
-        };
-        let reply = if let (true, Some(h)) = (ok, hello) {
-            // Not confirmed until the other device comes back: this answer may never reach it.
-            add_peer(self, peer, &h.name, true);
-            if let Some(r) = &h.rns {
-                self.learn_rns(peer, r);
-            }
-            self.note(format!("Linked with {}", h.name));
-            self.wake.notify_one();
-            let mut reply = json!({"ok": true, "name": self.saved.lock().unwrap().name});
-            if let Some((dest, sig)) = self.rns_info() {
-                reply["rns"] = json!({"dest": dest, "sig": sig});
-            }
-            reply
-        } else {
-            json!({"ok": false, "error": "that code is not being shown any more"})
-        };
-        reply.to_string().into_bytes()
-    }
 
     fn pair_short(self: Arc<Self>, body: Vec<u8>) -> transport::BoxFut<'static, Vec<u8>> {
         Box::pin(async move {
@@ -4237,18 +3973,13 @@ impl Serve for Inner {
                 *live = None; // one use
             }
             let h = req.hello;
-            if let Some(a) = h.iroh.clone() {
-                self.net.learn_iroh(a);
-            }
             // Not confirmed until the other device comes back: this answer may never reach it.
             add_peer(&self, &h.key, &h.name, true);
             self.learn_rns(&h.key, &h.rns);
             self.note(format!("Linked with {}", h.name));
             self.wake.notify_one();
             let Some((dest, sig)) = self.rns_info() else { return refuse("Reticulum is not running here") };
-            let net = self.net.clone();
-            let iroh = self.hello_iroh(net.link_addr().await.0);
-            let hello = ShortHello { key: self.me.clone(), iroh, name: self.saved.lock().unwrap().name.clone(), rns: RnsProof { dest, sig } };
+            let hello = ShortHello { key: self.me.clone(), name: self.saved.lock().unwrap().name.clone(), rns: RnsProof { dest, sig } };
             json!({"ok": true, "hello": hello}).to_string().into_bytes()
         })
     }
@@ -4420,16 +4151,6 @@ impl Serve for Inner {
 }
 
 impl Inner {
-    /// The iroh address this device puts in a short code's hello. With `<dir>/no-iroh-in-hello` present (test hook) it gives none,
-    /// so the other device can only reach it over Reticulum.
-    fn hello_iroh(&self, addr: EndpointAddr) -> Option<EndpointAddr> {
-        #[cfg(feature = "test-hooks")]
-        if self.dir.join("no-iroh-in-hello").exists() {
-            return None;
-        }
-        Some(addr)
-    }
-
     /// The clock a short code runs on (tests move it on).
     fn code_now(&self) -> u64 {
         now_ms() + self.code_skew_ms.load(Ordering::Relaxed)
@@ -4600,11 +4321,7 @@ impl SyncEngine {
     async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64) -> Result<Arc<Inner>> {
         std::fs::create_dir_all(&cfg.dir)?;
         // Read before anything is written: if the links cannot be read now, nothing here may be changed.
-        let fresh = !cfg.dir.join("sync.json").exists();
         let (mut saved, saved_note) = load_saved(&cfg.dir.join("sync.json"))?;
-        // Whether the links can be trusted to be complete, for what the Gate may say to a key that is not linked.
-        let gate = Arc::new(GateState::default());
-        gate.grace_until.store(links_grace_until(&cfg.dir, fresh || saved_note.is_some())?, Ordering::SeqCst);
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
@@ -4615,66 +4332,29 @@ impl SyncEngine {
             write_saved(&cfg.dir.join("sync.json"), &saved)?;
         }
 
-        let mut b = Endpoint::builder(presets::Minimal).secret_key(iroh::SecretKey::from_bytes(&secret.to_bytes()));
-        b = if !cfg.relay {
-            b.relay_mode(RelayMode::Disabled)
-        } else if !cfg.relay_urls.is_empty() {
-            let urls: Vec<RelayUrl> = cfg.relay_urls.iter().filter_map(|u| u.parse().ok()).collect();
-            b.relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter(urls)))
-        } else {
-            b.relay_mode(RelayMode::Default)
-        };
-        if cfg.lookup {
-            match cfg.lookup_url.as_deref().and_then(|u| u.parse::<url::Url>().ok()) {
-                Some(u) => {
-                    b = b
-                        .address_lookup(iroh::address_lookup::PkarrPublisher::builder(u.clone()))
-                        .address_lookup(iroh::address_lookup::PkarrResolver::builder(u));
-                }
-                None => {
-                    b = b
-                        .address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns())
-                        .address_lookup(iroh::address_lookup::PkarrResolver::n0_dns())
-                        .address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns());
-                }
-            }
-        }
-        if cfg.dht {
-            b = b.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
-        }
-        if cfg.mdns {
-            b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
-        }
-        if let Some(port) = cfg.port.filter(|p| *p != 0) {
-            b = b.bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port))).map_err(|e| anyhow!("{e}"))?;
-        }
         // This device's entry points, from their file (the network is told after it starts).
         let entry_list = entries::tidied(entries::load(&cfg.dir), now_ms());
         let wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
-        // Hashes whose files in the store the iroh bridge reads (see `bridge`): the store never deletes or moves those.
-        let lent: Arc<Mutex<HashSet<Hash>>> = Arc::default();
-        let bridge = bridge::Bridge::new(cfg.dir.join("blobs-iroh-view"), wanted.clone(), lent.clone());
-        let iroh_net = IrohTransport::bind(b, saved.peers.iter().map(|p| p.id.clone()), gate.clone(), bridge).await?;
-        // Reticulum beside iroh (Android, Linux and iOS), when asked: the saved links with the destination saved for each.
+        // Reticulum (Android, Linux and iOS), when asked: the saved links with the destination saved for each. Where it is off, or
+        // the platform has none, the engine runs with a network that carries nothing and says why.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         let multi = (cfg.reticulum != Reticulum::Off).then(|| {
-            rns_transport::MultiTransport::new(iroh_net.clone(), saved.peers.iter().map(|p| (p.id.clone(), p.rns.as_ref().map(|r| r.dest.clone()))))
+            rns_transport::MultiTransport::new(secret.public().to_string(), saved.peers.iter().map(|p| (p.id.clone(), p.rns.as_ref().map(|r| r.dest.clone()))))
         });
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         let net: Arc<dyn Transport> = match &multi {
             Some(m) => m.clone(),
-            None => iroh_net.clone(),
+            None => Arc::new(transport::NoNetwork::new(secret.public().to_string())),
         };
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
-        let net: Arc<dyn Transport> = iroh_net.clone();
+        let net: Arc<dyn Transport> = Arc::new(transport::NoNetwork::new(secret.public().to_string()));
         #[cfg(test)]
         let net = runtime_tests::inject(net);
-        steps.step("endpoint bound");
+        steps.step("network ready");
 
-        let (w2, l2) = (wanted.clone(), lent.clone());
+        let w2 = wanted.clone();
         let opts = StoreOptions {
             protect: Some(Arc::new(move || w2.lock().unwrap().clone())),
-            lent: Some(Arc::new(move || l2.lock().unwrap().clone())),
             ..StoreOptions::default()
         };
         let store_dir = cfg.dir.join("store");
@@ -4693,10 +4373,8 @@ impl SyncEngine {
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
-            gate: gate.clone(),
             refused: Mutex::new(HashMap::new()),
             refused_removals: Mutex::new(Default::default()),
-            pairing: Mutex::new(None),
             short: Mutex::new(None),
             code_skew_ms: AtomicU64::new(0),
             run: Mutex::new(Run::default()),
@@ -4781,11 +4459,9 @@ impl SyncEngine {
         });
         inner.save()?;
         steps.step("state saved");
-        // From here the links are loaded and written: the Gate may answer "not linked" (when the grace allows it).
-        gate.ready.store(true, Ordering::SeqCst);
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         if let Some(m) = &multi {
-            // After the store has opened: the node serves from it. Without Reticulum the device carries on over iroh alone.
+            // After the store has opened: the node serves from it.
             let ifaces = rns_ifaces(&cfg, &inner.entries.lock().unwrap().iter().filter(|r| !r.removed).map(|r| r.point()).collect::<Vec<_>>());
             let pair_local_tcp = cfg.rns_interfaces.as_ref().is_some_and(|t| t.pair_local_tcp);
             inner.push_former();
@@ -4800,12 +4476,12 @@ impl SyncEngine {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
         }
-        // An older (iroh-blobs) store is moved into the new one first, in the background; rounds and serving wait for it.
+        // An older (iroh-era) store is moved into the new one first, in the background; rounds and serving wait for it.
         let old_dir = cfg.dir.join("blobs");
         if Store::has_old_store(&old_dir) {
             say("store move: moving the file store to its new format");
             inner.note("Moving the file store to its new format");
-            let (inner2, iroh2) = (inner.clone(), iroh_net.clone());
+            let inner2 = inner.clone();
             tokio::spawn(async move {
                 let (store, i3) = (inner2.store.raw().clone(), inner2.clone());
                 let moved = tokio::task::spawn_blocking(move || {
@@ -4836,12 +4512,10 @@ impl SyncEngine {
                 }
                 *inner2.store_move.lock().unwrap() = None;
                 inner2.store_ready.store(true, Ordering::SeqCst);
-                iroh2.serve(inner2.store.raw(), inner2.clone());
                 inner2.wake.notify_one();
             });
         } else {
             inner.store_ready.store(true, Ordering::SeqCst);
-            iroh_net.serve(inner.store.raw(), inner.clone());
         }
         inner.note("Started");
         if let Some(n) = saved_note {
@@ -4855,7 +4529,7 @@ impl SyncEngine {
     fn link_short(&self, dest: [u8; 16], secret: [u8; 5]) -> Result<Value> {
         let inner = &self.inner;
         let dest_hex = dest_hex_of(&dest);
-        let Some((my_dest, my_sig)) = inner.rns_info() else { bail!(transport::NO_REACH) };
+        let Some((my_dest, my_sig)) = inner.rns_info() else { bail!("{NO_RETICULUM}") };
         if my_dest == dest_hex {
             bail!("that is this device's own code");
         }
@@ -4863,12 +4537,10 @@ impl SyncEngine {
         let net = inner.net.clone();
         let me = net.id();
         let to = dest_hex.clone();
-        let inner2 = inner.clone();
         let reply: Result<Value> = self.rt.block_on(async move {
-            let iroh = inner2.hello_iroh(net.link_addr().await.0);
             let body = ShortPair {
                 secret: data_encoding::BASE32_NOPAD.encode(&secret),
-                hello: ShortHello { key: me, iroh, name, rns: RnsProof { dest: my_dest, sig: my_sig } },
+                hello: ShortHello { key: me, name, rns: RnsProof { dest: my_dest, sig: my_sig } },
             };
             let bytes = net.pair_short(&to, serde_json::to_vec(&body)?).await?;
             Ok(serde_json::from_slice(&bytes)?)
@@ -4884,9 +4556,6 @@ impl SyncEngine {
         }
         if hello.key == inner.me {
             bail!("that is this device's own code");
-        }
-        if let Some(a) = hello.iroh.clone() {
-            inner.net.learn_iroh(a);
         }
         add_peer(inner, &hello.key, &hello.name, false);
         inner.learn_rns(&hello.key, &hello.rns);
@@ -4941,12 +4610,11 @@ impl SyncEngine {
                 Ok(json!({"ok": true}))
             }
             "link_code" if inner.rns_info().is_some() => {
-                // The short code: this device's Reticulum destination and a one-time secret. Where iroh finds this device, its
+                // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.
                 let (dest, _) = inner.rns_info().ok_or_else(|| anyhow!("Reticulum is not running"))?;
                 let dest = rns_dest_bytes(&dest).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
                 let secret: [u8; 5] = rand::Rng::random(&mut rand::rng());
-                *inner.pairing.lock().unwrap() = None;
                 *inner.short.lock().unwrap() = Some(ShortCode { secret, expires_ms: inner.code_now() + LINK_WINDOW.as_millis() as u64, strikes: 0 });
                 Ok(json!({"code": encode_short(&dest, &secret), "valid_secs": LINK_WINDOW.as_secs()}))
             }
@@ -5034,59 +4702,10 @@ impl SyncEngine {
                 let reply = self.rt.block_on(async move { Serve::pair_short(inner2, body).await });
                 Ok(serde_json::from_slice(&reply)?)
             }
-            "link_code" => {
-                *inner.short.lock().unwrap() = None;
-                let tok = token();
-                *inner.pairing.lock().unwrap() = Some((tok.clone(), Instant::now() + LINK_WINDOW));
-                let net = inner.net.clone();
-                let (addr, rns) = self.rt.block_on(async move { net.link_addr().await });
-                let code = encode_code(&LinkCode { a: addr, t: tok, n: inner.saved.lock().unwrap().name.clone(), r: rns.filter(|_| inner.rns_info().is_some()).map(|d| RnsCode { d }) })?;
-                Ok(json!({"code": code, "valid_secs": LINK_WINDOW.as_secs()}))
-            }
+            "link_code" => bail!("{NO_RETICULUM}"),
             "link" => {
-                let code = match decode_any(&s("code").ok_or_else(|| anyhow!("code is required"))?)? {
-                    Code::Old(c) => c,
-                    Code::Short { dest, secret } => return self.link_short(dest, secret),
-                };
-                if code.a.id.to_string() == inner.net.id() {
-                    bail!("that is this device's own code");
-                }
-                let name = inner.saved.lock().unwrap().name.clone();
-                let net = inner.net.clone();
-                let inner2 = inner.clone();
-                let peer = code.a.id;
-                // Allowed before connecting: the reply comes back on our own connection, and from now on it may connect to us.
-                inner.net.allow(&peer.to_string());
-                let reply: Result<Value> = self.rt.block_on(async move {
-                    let rns = inner2.rns_info().map(|(dest, sig)| RnsProof { dest, sig });
-                    let hello = PairHello { token: code.t, name, key: Some(net.id()), rns };
-                    let bytes = net.pair(PairTarget { iroh: code.a, rns: code.r.map(|r| r.d) }, serde_json::to_vec(&hello)?).await?;
-                    Ok(serde_json::from_slice(&bytes)?)
-                });
-                let reply = match reply {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if !inner.saved.lock().unwrap().peers.iter().any(|p| p.id == peer.to_string()) {
-                            inner.net.disallow(&peer.to_string());
-                        }
-                        return Err(e);
-                    }
-                };
-                if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-                    // Only if the device was not linked already: a refused second try must not lock out a device that is.
-                    if !inner.saved.lock().unwrap().peers.iter().any(|p| p.id == peer.to_string()) {
-                        inner.net.disallow(&peer.to_string());
-                    }
-                    bail!("{}", reply.get("error").and_then(|v| v.as_str()).unwrap_or("the other device refused the link"));
-                }
-                let pname = reply.get("name").and_then(|v| v.as_str()).unwrap_or(&code.n).to_string();
-                add_peer(inner, &peer.to_string(), &pname, false);
-                if let Some(r) = reply.get("rns").and_then(|v| serde_json::from_value::<RnsProof>(v.clone()).ok()) {
-                    inner.learn_rns(&peer.to_string(), &r);
-                }
-                inner.note(format!("Linked with {pname}"));
-                inner.wake.notify_one();
-                Ok(json!({"ok": true, "peer": peer.to_string(), "name": pname}))
+                let (dest, secret) = decode_any(&s("code").ok_or_else(|| anyhow!("code is required"))?)?;
+                self.link_short(dest, secret)
             }
             // Nearby linking (Android, Linux and iOS, with Reticulum on): the app drives it with these five calls and polls the
             // list and the state while its link-code page is open.
@@ -5707,20 +5326,18 @@ impl SyncEngine {
                 })
             })
             .collect();
-        let (relay, direct) = inner.net.addresses();
+        let showing_code = {
+            let now = inner.code_now();
+            inner.short.lock().unwrap().as_ref().filter(|c| c.expires_ms > now).map(|c| (c.expires_ms - now) / 1000)
+        };
         json!({
             "id": inner.me,
             "name": saved.name,
-            "relay": relay,
-            "direct": direct,
             "network": inner.network.load(Ordering::Relaxed),
             "ip_network": inner.net.ip_allowed(),
             "reserve_bytes": inner.reserve.load(Ordering::Relaxed),
             "free_bytes": Inner::free_bytes(&inner.dir),
-            "showing_code": inner.pairing.lock().unwrap().as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now()).as_secs()).or_else(|| {
-                let now = inner.code_now();
-                inner.short.lock().unwrap().as_ref().filter(|c| c.expires_ms > now).map(|c| (c.expires_ms - now) / 1000)
-            }),
+            "showing_code": showing_code,
             "peers": peers,
             "shares": shares,
             "offers": offers,
@@ -5732,12 +5349,6 @@ impl SyncEngine {
             "last_round": run.last_round,
             "log": run.log.iter().rev().take(50).map(|(t, m)| json!({"at": t, "text": m})).collect::<Vec<_>>(),
         })
-    }
-
-    /// The UDP port this device listens on (IPv4): the one `port` named, or the one the system gave when `port` was 0 or
-    /// absent. A device found again only by its address (no lookup service) is opened again on it.
-    pub fn port(&self) -> Option<u16> {
-        self.inner.net.port()
     }
 
     /// Stops the rounds, closes connections and flushes the store.
@@ -5933,87 +5544,11 @@ mod peer_tests {
 }
 
 #[cfg(test)]
-mod gate_close_tests {
-    use super::*;
-    use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, ReadToEndError, WriteError};
-
-    fn gate_close(code: u32) -> ConnectionError {
-        ConnectionError::ApplicationClosed(ApplicationClose { error_code: VarInt::from_u32(code), reason: (&b"not linked"[..]).into() })
-    }
-
-    /// What the earlier check looked at: the error's text, as `anyhow!("{e:#}")` makes it.
-    fn old_text_check<E: std::error::Error>(e: &E) -> bool {
-        format!("{e:#}").to_lowercase().contains("not linked")
-    }
-
-    #[test]
-    fn a_403_met_while_writing_or_reading_is_found_by_its_code_not_its_text() {
-        // Met at connect or open_bi: the text carries the reason, and the code is found too.
-        let at_connect = gate_close(403);
-        assert!(old_text_check(&at_connect));
-        assert!(closed_403(&at_connect));
-        // Met while writing the message: the text says only "connection lost"; the old check misses it, the code is found.
-        let at_write = WriteError::ConnectionLost(gate_close(403));
-        assert!(!old_text_check(&at_write), "{at_write:#}");
-        assert!(closed_403(&at_write));
-        // Met while reading the answer.
-        let at_read = ReadToEndError::Read(ReadError::ConnectionLost(gate_close(403)));
-        assert!(!old_text_check(&at_read), "{at_read:#}");
-        assert!(closed_403(&at_read));
-        // Any other close is not taken for the Gate's.
-        assert!(!closed_403(&WriteError::ConnectionLost(gate_close(7))));
-        assert!(!closed_403(&ReadToEndError::Read(ReadError::ConnectionLost(ConnectionError::TimedOut))));
-        assert!(!closed_403(&WriteError::ClosedStream));
-    }
-}
-
-#[cfg(test)]
-mod gate_refusal_tests {
-    use super::*;
-
-    fn state(ready: bool, writing: usize, grace_until: u64) -> GateState {
-        let s = GateState::default();
-        s.ready.store(ready, Ordering::SeqCst);
-        s.writing.store(writing, Ordering::SeqCst);
-        s.grace_until.store(grace_until, Ordering::SeqCst);
-        s
-    }
-
-    #[test]
-    fn not_linked_is_said_only_from_loaded_links_not_being_rewritten_and_not_in_the_grace() {
-        assert_eq!(state(true, 0, 0).refusal(1_000), Refusal::NotLinked);
-        // Before the links are loaded, or while sync.json is rewritten: a retryable refusal, never 403.
-        assert_eq!(state(false, 0, 0).refusal(1_000), Refusal::Busy);
-        assert_eq!(state(true, 1, 0).refusal(1_000), Refusal::Busy);
-        // In the grace after a recovery or a fresh start: 409, never 403; and 403 again once it has passed.
-        assert_eq!(state(true, 0, 5_000).refusal(1_000), Refusal::LinksReset);
-        assert_eq!(state(true, 0, 5_000).refusal(5_000), Refusal::NotLinked);
-        assert_eq!(state(false, 0, 5_000).refusal(1_000), Refusal::Busy);
-        assert_eq!(Refusal::NotLinked.code(), 403);
-        assert_ne!(Refusal::LinksReset.code(), 403);
-        assert_ne!(Refusal::Busy.code(), 403);
-    }
-
-    #[test]
-    fn the_grace_is_written_before_it_is_used_and_a_healthy_start_only_reads_it() {
-        let d = tempfile::tempdir().unwrap();
-        // A healthy start with no marker: no grace.
-        assert_eq!(links_grace_until(d.path(), false).unwrap(), 0);
-        // A recovery: the marker is written, and the grace runs from now.
-        let until = links_grace_until(d.path(), true).unwrap();
-        assert!(until >= now_ms() + CONFIRM_WINDOW.as_millis() as u64 - 5_000);
-        assert!(d.path().join("links-recovered-at").exists());
-        // A later healthy start reads it back: the same grace.
-        assert_eq!(links_grace_until(d.path(), false).unwrap() / 1000, until / 1000);
-    }
-}
-
-#[cfg(test)]
 mod link_code_tests {
     use super::*;
 
     fn kind(s: &str) -> Option<&'static str> {
-        decode_code(s).err().as_ref().and_then(error_kind)
+        decode_any(s).err().as_ref().and_then(error_kind)
     }
 
     #[test]
@@ -6021,27 +5556,23 @@ mod link_code_tests {
         for s in ["CACHE2-ABCDEF", "cache3-abcdef", "  CACHE12-\nAB CD ", "CACHE2-", "CACHE99999999999999999999999-X"] {
             assert_eq!(kind(s), Some("link_code_newer"), "{s}");
         }
-        assert_eq!(decode_code("CACHE2-ABC").unwrap_err().to_string(), "this link code is from a newer version of Cache");
+        assert_eq!(decode_any("CACHE2-ABC").unwrap_err().to_string(), "this link code is from a newer version of Cache");
+    }
+
+    #[test]
+    fn a_cache1_code_is_from_an_older_cache() {
+        for s in ["CACHE1-", "CACHE1-!!!!", "cache1-TESTCODE", "  CACHE1-\nAB CD "] {
+            assert_eq!(kind(s), Some("link_code_older"), "{s}");
+        }
+        assert_eq!(decode_any("CACHE1-ABC").unwrap_err().to_string(), "This link code is from an older Cache; ask for a new one");
     }
 
     #[test]
     fn the_other_cases_keep_their_kinds() {
-        assert_eq!(kind("CACHE1-"), Some("link_code_damaged"));
-        assert_eq!(kind("CACHE1-!!!!"), Some("link_code_damaged"));
-        assert_eq!(kind("cache1-TESTCODE"), Some("link_code_damaged"));
         for s in ["HELLO", "", "CACHE-ABC", "CACHE0-ABC", "CACHEX-ABC", "CACHE2ABC"] {
             assert_eq!(kind(s), Some("link_code_not_a_code"), "{s}");
         }
-        assert_eq!(decode_code("HELLO").unwrap_err().to_string(), "this is not a Cache link code");
-    }
-
-    #[test]
-    fn a_real_code_still_decodes() {
-        let c = LinkCode { a: EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public()), t: "TOK".into(), n: "Desk".into(), r: None };
-        let code = encode_code(&c).unwrap();
-        assert!(code.starts_with("CACHE1-"));
-        let back = decode_code(&format!("  {} ", code.to_lowercase())).unwrap();
-        assert_eq!((back.t, back.n, back.a.id), ("TOK".to_string(), "Desk".to_string(), c.a.id));
+        assert_eq!(decode_any("HELLO").unwrap_err().to_string(), "this is not a Cache link code");
     }
 }
 
@@ -6057,10 +5588,7 @@ mod short_code_tests {
         assert_eq!(code.matches('-').count(), 9);
         assert_eq!(code.replace('-', "").len(), "CACHE".len() + SHORT_LEN);
         for s in [code.clone(), code.to_lowercase(), format!("  {} ", code.replace('-', " ")), code.replace("CACHE-", "CACHE"), code.replace('-', "")] {
-            match decode_any(&s).unwrap() {
-                Code::Short { dest: d, secret: k } => assert_eq!((d, k), (dest, secret), "{s}"),
-                c => panic!("{s}: {c:?}"),
-            }
+            assert_eq!(decode_any(&s).unwrap(), (dest, secret), "{s}");
         }
     }
 
@@ -6070,15 +5598,6 @@ mod short_code_tests {
         for s in [code[..code.len() - 1].to_string(), format!("{code}A"), format!("CACHE-1{}", &code[7..]), "CACHE-".to_string(), "CACHE-!!!!".to_string()] {
             assert_eq!(decode_any(&s).err().as_ref().and_then(error_kind), Some("link_code_not_a_code"), "{s}");
         }
-    }
-
-    #[test]
-    fn old_and_newer_codes_are_still_told_apart() {
-        let c = LinkCode { a: EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public()), t: "TOK".into(), n: "Desk".into(), r: None };
-        assert!(matches!(decode_any(&encode_code(&c).unwrap()).unwrap(), Code::Old(_)));
-        assert_eq!(decode_any("CACHE2-ABC").err().as_ref().and_then(error_kind), Some("link_code_newer"));
-        assert_eq!(decode_any("CACHE1-!!!").err().as_ref().and_then(error_kind), Some("link_code_damaged"));
-        assert_eq!(decode_any("HELLO").err().as_ref().and_then(error_kind), Some("link_code_not_a_code"));
     }
 
     #[test]

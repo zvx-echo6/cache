@@ -7,8 +7,8 @@ const MAX_SAFE:u64=(1u64<<53)-1;
 static NEXT:AtomicU64=AtomicU64::new(1);
 fn next()->Option<u64>{NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|(n<MAX_SAFE).then_some(n+1)).ok()}
 #[derive(Clone,Copy,Debug)]
-pub enum Kind {Bluetooth,IrohIp,WifiRns,EntryRns}
-impl Kind {fn name(self)->&'static str {match self{Self::Bluetooth=>"bluetooth",Self::IrohIp=>"iroh_ip",Self::WifiRns=>"wifi_rns",Self::EntryRns=>"entry_rns"}}}
+pub enum Kind {Bluetooth,WifiRns,EntryRns}
+impl Kind {fn name(self)->&'static str {match self{Self::Bluetooth=>"bluetooth",Self::WifiRns=>"wifi_rns",Self::EntryRns=>"entry_rns"}}}
 #[derive(Clone)]
 pub struct Receipt {pub id:u64,pub target:u64,pub state:&'static str,requested:u64,after:u64,observed:u64,wait_until:u64,duration:u64,armed:Option<u64>,expires:Option<u64>,ended:Option<u64>,tx:u64,rx:u64,clock:u64,anchor:u64,seen:u64}
 impl Receipt {
