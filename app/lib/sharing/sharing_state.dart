@@ -812,7 +812,7 @@ class _PhoneDriver implements SharingDriver {
       // Android hears multicast only while the lock is held; a lock that can't be taken leaves Wi-Fi discovery quiet, not sharing stopped.
       if (s._reticulum && s._multicast != null) {
         _holdsMulticast = true;
-        await s._multicast!.acquire();
+        if (!await s._multicast!.acquire()) logInfo('Sharing: the multicast lock was not held; Wi-Fi discovery will be quiet');
       }
       _core = await s._opener(config);
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
@@ -1060,7 +1060,9 @@ class _PhoneDriver implements SharingDriver {
     try {
       s.entries = EntryPoint.listFrom(await c.call('entry_points'));
       s._changed();
-    } catch (_) {}
+    } catch (e, st) {
+      logError('Sharing: the entry point list could not be refreshed', error: e, stack: st);
+    }
   }
 
   int _ticks = 0;

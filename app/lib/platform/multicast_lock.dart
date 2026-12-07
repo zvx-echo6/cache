@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 
+import 'app_log.dart';
+
 /// The Android Wi-Fi multicast lock (MainActivity, "co.cache/multicast"). Android drops multicast packets unless an app holds
 /// one, and Reticulum's local discovery listens for them: the lock is taken just before the sharing engine opens and let go when
 /// it stops. Only Android has it; elsewhere nothing makes one.
@@ -14,7 +16,8 @@ class MulticastLock {
       return await _channel.invokeMethod<bool>('acquire') ?? false;
     } on MissingPluginException {
       return false;
-    } on PlatformException {
+    } on PlatformException catch (e, st) {
+      logError('Multicast lock could not be taken; Wi-Fi discovery will be quiet', error: e, stack: st);
       return false;
     }
   }
