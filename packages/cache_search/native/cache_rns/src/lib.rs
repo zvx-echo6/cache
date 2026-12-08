@@ -55,7 +55,7 @@ pub mod pair_core;
 pub mod speed;
 pub mod nearby;
 mod link_supervisor;
-pub use nearby::{NearbyDevice, PairSelf, PairStatus};
+pub use nearby::{InviteInfo, InviteReady, NearbyDevice, PairSelf, PairStatus};
 pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
 
 /// Cache's Reticulum destination name: `cache.sync.v1`.
@@ -340,6 +340,10 @@ pub const GROUP_SNAPSHOT_PATH: &str = "/cache/group/snapshot";
 /// The most a snapshot body may be.
 pub const MAX_SNAPSHOT: usize = 40 * 1024;
 
+/// How many heard `cache.sync.v1` destinations are kept, and for how long.
+const HEARD_SYNC_MAX: usize = 256;
+const HEARD_SYNC_TTL: Duration = Duration::from_secs(60 * 60);
+
 /// How long a path request for an LXMF recipient may take, and how long one opportunistic packet waits for its receipt.
 const LXMF_PATH_WAIT: Duration = Duration::from_secs(8);
 const LXMF_SEND_WAIT: Duration = Duration::from_secs(60);
@@ -434,6 +438,9 @@ pub trait Handler: Send + Sync + 'static {
     /// Both people confirmed a Nearby link and the other device's signature over its destination checked out: keep it
     /// (device key, name, Reticulum destination, and the device key's signature over it).
     fn pair_linked(&self, _peer: PublicKey, _name: String, _destination: DestinationHash, _sig: Vec<u8>) {}
+    /// A Nearby group invite's exchange finished (nothing is linked): both devices hold the same three words and key. Called from the
+    /// node's tasks: do not block.
+    fn group_invite_ready(&self, _ready: InviteReady) {}
 }
 
 pub struct Config {
@@ -468,6 +475,9 @@ struct MemberInfo {
 
 #[derive(Default)]
 struct State {
+    /// The `cache.sync.v1` destinations heard announced lately (validated announces), with when: what a group invite code's
+    /// destination prefix is resolved against. Bounded ([`HEARD_SYNC_MAX`]); the oldest goes first.
+    heard_sync: HashMap<[u8; 16], std::time::Instant>,
     /// The group members, by device key.
     members: HashMap<[u8; 32], MemberInfo>,
     /// Each member's `lxmf.delivery` hash (an LXMF message's source) back to its device key.
@@ -749,6 +759,10 @@ enum Ev {
         destination: DestinationHash,
         via: Via,
         hops: u8,
+    },
+    /// A validated announce of some device's `cache.sync.v1` destination.
+    SyncAnnounce {
+        destination: DestinationHash,
     },
     Pair {
         link: LinkId,
@@ -1396,6 +1410,11 @@ impl RnsNode {
                             nearby::PAIR_ASPECTS,
                         )
                         .is_ok_and(|d| d == obs.destination);
+                        let is_sync = personal_rns::routing::announce::derive_single_destination_hash(&obs.announced_identity, APP_NAME, ASPECTS)
+                            .is_ok_and(|d| d == obs.destination);
+                        if is_sync {
+                            let _ = observer_tx.send(Ev::SyncAnnounce { destination: obs.destination });
+                        }
                         if is_pair {
                             let _ = observer_tx.send(Ev::PairAnnounce {
                                 destination: obs.destination,
@@ -1624,6 +1643,19 @@ impl RnsNode {
                                 .insert(link, identity);
                         }
                         Ev::PairAnnounce { destination, via, hops } => nearby.on_announce(destination, via, hops),
+                        Ev::SyncAnnounce { destination } => {
+                            if destination != me {
+                                let mut s = state.lock().unwrap();
+                                let now = std::time::Instant::now();
+                                s.heard_sync.retain(|_, t| now.duration_since(*t) < HEARD_SYNC_TTL);
+                                if s.heard_sync.len() >= HEARD_SYNC_MAX && !s.heard_sync.contains_key(destination.as_bytes()) {
+                                    if let Some(old) = s.heard_sync.iter().min_by_key(|(_, t)| **t).map(|(d, _)| *d) {
+                                        s.heard_sync.remove(&old);
+                                    }
+                                }
+                                s.heard_sync.insert(*destination.as_bytes(), now);
+                            }
+                        }
                         Ev::Pair { link, data } => nearby.on_message(link, &data),
                         Ev::Lxmf { data } => {
                             if let Some((id, rid, dev, payload)) = read_lxmf(&state, lxmf_dest, &data) {
@@ -2165,6 +2197,36 @@ impl RnsNode {
             return true;
         }
         find_path(&self.handle, &self.state, &self.speeds, *peer.as_bytes(), destination).await
+    }
+
+    /// The `cache.sync.v1` destinations heard announced lately whose hash starts with `prefix` (a group invite code's destination
+    /// prefix), newest first. Only validated announces count, so each hash is really of a `cache.sync.v1` destination.
+    pub fn heard_sync(&self, prefix: &[u8]) -> Vec<DestinationHash> {
+        let s = self.state.lock().unwrap();
+        let now = std::time::Instant::now();
+        let mut v: Vec<([u8; 16], std::time::Instant)> =
+            s.heard_sync.iter().filter(|(d, t)| d.starts_with(prefix) && now.duration_since(**t) < HEARD_SYNC_TTL).map(|(d, t)| (*d, *t)).collect();
+        v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        v.into_iter().map(|(d, _)| DestinationHash::new(d)).collect()
+    }
+
+    /// Announces this device (the sync destination and `lxmf.delivery`, empty app data) now on every interface that is up: every
+    /// announce site, entry points and local carriers alike. Used while a group invite code is live, so a joiner can hear it. Not
+    /// bound by the routine schedule's spacing.
+    pub async fn announce_everywhere(&self) -> (usize, usize) {
+        let (mut tried, mut accepted) = (0, 0);
+        let up = |c: ConnectionState| matches!(c, ConnectionState::Connected | ConnectionState::Degraded);
+        for snap in self.handle.interfaces() {
+            // The supervisors announce on each of their peers, which are listed themselves.
+            if !up(snap.connection) || matches!(snap.id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer)) {
+                continue;
+            }
+            tried += 1;
+            if announce_both(&self.handle, self.me, self.lxmf_dest, AnnounceTarget::Interface(snap.id)).await {
+                accepted += 1;
+            }
+        }
+        (tried, accepted)
     }
 
     /// Sends a standard path request for a destination that is not a stored device (the destination a short link code names)
@@ -2944,6 +3006,12 @@ impl RnsNode {
     /// Nearby linking: Link was tapped on the device `id` of [`RnsNode::pair_list`].
     pub async fn pair_link(&self, id: &str, me: PairSelf) -> Result<()> {
         self.nearby.link(id, me).await
+    }
+
+    /// A group invite over Nearby: the same exchange as [`RnsNode::pair_link`], carrying `info`; the handler is told when both
+    /// devices have the words ([`Handler::group_invite_ready`]).
+    pub async fn pair_invite(&self, id: &str, me: PairSelf, info: InviteInfo) -> Result<()> {
+        self.nearby.invite(id, me, info).await
     }
 
     /// Nearby linking: where it stands.
