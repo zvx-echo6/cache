@@ -19,6 +19,25 @@ pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 /// One device of the groups this one is in: its id, its public Reticulum identity and the groups (ids) it is in.
 pub type GroupMemberRow = (String, [u8; 64], Vec<[u8; 16]>);
 
+/// A Nearby group invite whose exchange finished: both devices hold the same three words and the same key.
+#[derive(Clone, Debug)]
+pub struct GroupInviteReady {
+    /// This device is the inviter.
+    pub inviter: bool,
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub members: u32,
+    /// The inviting device's name.
+    pub from: String,
+    pub words: [String; 3],
+    /// The other device: its device key (text form), its `cache.sync.v1` destination (hex) and its name.
+    pub peer: String,
+    pub peer_dest: String,
+    pub peer_name: String,
+    pub key: [u8; 32],
+}
+
 /// The three things one linked device asks another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
@@ -273,6 +292,23 @@ pub trait Transport: Send + Sync + 'static {
     fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
     }
+    /// The `cache.sync.v1` destinations (hex) heard announced lately whose hash starts with `prefix`, newest first.
+    fn group_heard(&self, _prefix: &[u8]) -> Vec<String> {
+        Vec::new()
+    }
+    /// Announces this device now on every announce site, saying on how many interfaces it was tried and accepted (while a group invite code is live, so a joiner can hear it).
+    fn group_announce(&self) -> BoxFut<'_, (usize, usize)> {
+        Box::pin(async { (0, 0) })
+    }
+    /// A request on an open path to a device that is not linked, at a destination (hex) learned from a code or an invite: finds a
+    /// path, opens a link and asks. Over Reticulum only.
+    fn group_open_request(&self, _dest_hex: &str, _path: &str, _body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!(NO_REACH)) })
+    }
+    /// A group invite over Nearby: the exchange with the listed device `id` (the engine hears of its end through the Serve side).
+    fn nearby_invite(&self, _id: String, _name: String, _kind: Option<String>, _info: serde_json::Value) -> BoxFut<'_, Result<()>> {
+        Box::pin(async { Err(anyhow!("Nearby linking needs Reticulum, which is not running on this device")) })
+    }
     /// Lets a device connect (linked, or about to be).
     fn allow(&self, peer: &str);
     /// Stops letting a device connect.
@@ -382,6 +418,8 @@ pub trait Serve: Send + Sync + 'static {
     fn group_lxmf(self: Arc<Self>, _message_id: [u8; 32], _from: String, _payload: Vec<u8>) {}
     /// A Nearby link both people confirmed, with the other device's destination and signature (hex): keep it.
     fn nearby_linked(&self, peer: &str, name: &str, dest: &str, sig: &str);
+    /// A Nearby group invite's exchange finished on this device.
+    fn group_invite_ready(&self, _ready: GroupInviteReady) {}
 }
 
 

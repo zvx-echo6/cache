@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::entries::EntryPoint;
 use crate::transport::{Ask, BoxFut, BoxStream, Delta, EntryStatus, FetchEvent, Serve, Speed, TooSlow, Transport, NO_REACH};
-use crate::groups::{PATH_GROUP_ADD, PATH_GROUP_IDENTITY, PATH_GROUP_NOTICE};
+use crate::groups::{PATH_GROUP_ADD, PATH_GROUP_IDENTITY, PATH_GROUP_JOIN, PATH_GROUP_NOTICE};
 use crate::MAX_INDEX;
 #[cfg(feature="diagnostics")]
 use tracing::Instrument;
@@ -230,8 +230,8 @@ impl MultiTransport {
                 .chain(self.entries.lock().unwrap().iter().filter(|e| e.on && ip_at_launch).cloned().map(Iface::Entry)).collect(),
             peers: self.peer_list(),
             wifi_group: None,
-            paths: vec![PATH_INDEX.into(), PATH_SECRETS.into(), PATH_PAIR.into(), PATH_SUMMARY.into(), PATH_DIFF.into(), PATH_NOTICE.into(), PATH_ENTRIES.into(), PATH_GROUP_IDENTITY.into(), PATH_GROUP_ADD.into(), PATH_GROUP_NOTICE.into(), cache_rns::GROUP_ROSTER_PATH.into()],
-            open_paths: vec![PATH_PAIR.into()],
+            paths: vec![PATH_INDEX.into(), PATH_SECRETS.into(), PATH_PAIR.into(), PATH_SUMMARY.into(), PATH_DIFF.into(), PATH_NOTICE.into(), PATH_ENTRIES.into(), PATH_GROUP_IDENTITY.into(), PATH_GROUP_ADD.into(), PATH_GROUP_NOTICE.into(), PATH_GROUP_JOIN.into(), cache_rns::GROUP_ROSTER_PATH.into()],
+            open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
             blobs: Some(a.blobs.clone()),
             pair_local_tcp: a.pair_local_tcp, members: self.member_rows(),
@@ -633,6 +633,44 @@ impl Transport for MultiTransport {
                 bail!(NO_REACH);
             }
             node.request_unlinked(dest, PATH_PAIR, &body, Duration::from_secs(30)).await.map_err(|_| anyhow!(NO_REACH))
+        })
+    }
+
+    fn group_heard(&self, prefix: &[u8]) -> Vec<String> {
+        self.node().map(|n| n.heard_sync(prefix).into_iter().map(|d| cache_rns::dest_hex(&d)).collect()).unwrap_or_default()
+    }
+
+    fn group_announce(&self) -> BoxFut<'_, (usize, usize)> {
+        Box::pin(async move {
+            match self.node() {
+                Some(n) => n.announce_everywhere().await,
+                None => (0, 0),
+            }
+        })
+    }
+
+    fn group_open_request(&self, dest_hex: &str, path: &str, body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> {
+        let (dest_hex, path) = (dest_hex.to_string(), path.to_string());
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!(NO_REACH))?;
+            let dest = cache_rns::dest_from_hex(&dest_hex).ok_or_else(|| anyhow!(NO_REACH))?;
+            if node.route_via(dest).await.is_none() && !node.find_path_dest(dest, SHORT_PATH_WAIT).await {
+                bail!(NO_REACH);
+            }
+            let reply = node.request_unlinked(dest, &path, &body, Duration::from_secs(30)).await.map_err(|_| anyhow!(NO_REACH))?;
+            // The other end's handler said no: its error comes back as the reply's text.
+            if let Some(why) = reply.strip_prefix(b"error: ") {
+                bail!("{}", String::from_utf8_lossy(why));
+            }
+            Ok(reply)
+        })
+    }
+
+    fn nearby_invite(&self, id: String, name: String, kind: Option<String>, info: Value) -> BoxFut<'_, Result<()>> {
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!("Nearby linking needs Reticulum, which is not running on this device"))?;
+            let info: cache_rns::InviteInfo = serde_json::from_value(info)?;
+            node.pair_invite(&id, cache_rns::PairSelf { name, kind }, info).await
         })
     }
 
@@ -1123,6 +1161,14 @@ impl Handler for Serving {
                     let Asker::Linked(peer) = asker else { bail!("not a linked device") };
                     Ok(serve.notice(&peer.to_string(), &body))
                 }
+                PATH_GROUP_JOIN => {
+                    // An open path: the joiner is not linked and is not yet a member. The engine checks the code or the invite.
+                    let peer = match asker {
+                        Asker::Linked(p) | Asker::Member(p) => p.to_string(),
+                        Asker::Unlinked => String::new(),
+                    };
+                    serve.clone().group_request(peer, false, path, body).await
+                }
                 PATH_GROUP_IDENTITY | PATH_GROUP_ADD | PATH_GROUP_NOTICE | cache_rns::GROUP_ROSTER_PATH => {
                     // A linked device, or a member of a group that is not linked (the node lets only these through, and members only
                     // on the group paths; the identity and add paths are for linked devices alone, which the engine checks).
@@ -1214,6 +1260,22 @@ impl Handler for Serving {
 
     fn pair_linked(&self, peer: PublicKey, name: String, destination: cache_rns::DestinationHash, sig: Vec<u8>) {
         self.serve.nearby_linked(&peer.to_string(), &name, &cache_rns::dest_hex(&destination), &hex(&sig));
+    }
+
+    fn group_invite_ready(&self, r: cache_rns::InviteReady) {
+        self.serve.group_invite_ready(crate::transport::GroupInviteReady {
+            inviter: r.inviter,
+            id: r.info.id,
+            group: r.info.group,
+            name: r.info.name,
+            members: r.info.members,
+            from: r.info.from,
+            words: r.words,
+            peer: r.peer.to_string(),
+            peer_dest: cache_rns::dest_hex(&r.peer_dest),
+            peer_name: r.peer_name,
+            key: r.key,
+        });
     }
 }
 

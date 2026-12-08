@@ -3990,6 +3990,9 @@ impl Serve for Inner {
     fn group_lxmf(self: Arc<Self>, message_id: [u8; 32], from: String, payload: Vec<u8>) {
         self.groups_lxmf(message_id, &from, &payload);
     }
+    fn group_invite_ready(&self, ready: transport::GroupInviteReady) {
+        self.invite_ready(ready);
+    }
     fn authenticated_contact(&self,peer:&str,via:Option<String>){self.inbound_contact(peer,via,Instant::now());}
     fn authenticated_contact_at(&self,peer:&str,via:Option<String>,observed:Instant){self.inbound_contact(peer,via,observed);}
 
@@ -4689,9 +4692,9 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
-            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" => groups::call(self, method, args),
+            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" => groups::call(self, method, args),
             #[cfg(feature = "test-hooks")]
-            "test_group_fetch" | "test_group_raw" | "test_group_chain" => groups::call(self, method, args),
+            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {
                 // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.
