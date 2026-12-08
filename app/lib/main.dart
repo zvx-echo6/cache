@@ -112,6 +112,7 @@ import 'settings/hub.dart';
 import 'settings/storage_usage.dart';
 import 'settings/token_store_open.dart';
 import 'settings/web_search_setup.dart';
+import 'platform/connection_keep.dart';
 import 'sharing/link_inbox.dart';
 import 'nav/open_maps.dart';
 import 'sharing/share_items.dart';
@@ -736,6 +737,18 @@ class _CacheAppState extends State<CacheApp> {
   bool? _syncScheduledFor, _syncMobile;
   bool _sharingReadByBackground = false;
 
+  /// The Android service that keeps Reticulum connected while Cache is in the background: on while sharing runs with a linked device.
+  final ConnectionKeep _connectionKeep = ConnectionKeep();
+
+  void _onSharingForConnection() {
+    unawaited(_connectionKeep.apply(connectionKeepWanted(
+      android: plat.isAndroid,
+      reticulum: sharing.reticulumOn,
+      sharingRunning: sharing.running && !sharing.onServer,
+      linkedDevices: sharing.peers.length,
+    )));
+  }
+
   /// Background sync is scheduled while sharing is set up (and its network rule follows "mobile data for downloads").
   void _onSharingForBackground() {
     if (!_sharingReadByBackground) return; // what sharing.json says is not read yet: not 'off'
@@ -1114,6 +1127,8 @@ class _CacheAppState extends State<CacheApp> {
         unawaited(weather.updateIfDue(kBackgroundEvery));
         _foregroundUpdates.front();
         if (!plat.isWeb) unawaited(connections.syncAll());
+        // Reticulum is not stopped in the back; where the system took its sockets (iOS), its links are looked at now.
+        if (!plat.isWeb) unawaited(sharing.onFront());
         if (!plat.isWeb) unawaited(_backToFront());
         // iOS can take the map tile server's socket away while the app is in the back: the core starts a new one if so.
         if (!plat.isWeb) unawaited(maps.engine.recheckServer());
@@ -1378,6 +1393,7 @@ class _CacheAppState extends State<CacheApp> {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
       sharing.addListener(_onSharingForRecording);
+      sharing.addListener(_onSharingForConnection);
       settings.addListener(_onSharingForBackground);
       Future.wait([settingsRead, supportRead]).then((_) => sharing.init()).whenComplete(() {
         _sharingReadByBackground = true;
@@ -1600,6 +1616,8 @@ class _CacheAppState extends State<CacheApp> {
   void dispose() {
     _recordingOwnerAlive = false;
     sharing.removeListener(_onSharingForRecording);
+    sharing.removeListener(_onSharingForConnection);
+    unawaited(_connectionKeep.apply(false));
     if (widget.recording == null) _recording.dispose();
     WidgetsBinding.instance.removeObserver(_noRoutePushes);
     _backupSweeper.stop();

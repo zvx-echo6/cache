@@ -20,6 +20,9 @@ import io.flutter.embedding.engine.FlutterEngine
 import com.happylittlellc.cache.car.GeoView
 import com.happylittlellc.cache.car.NavIntent
 import com.happylittlellc.cache.car.SharedEngine
+import com.happylittlellc.cache.connection.ConnectionKeepChannel
+import com.happylittlellc.cache.connection.ConnectionKeepService
+import com.happylittlellc.cache.connection.MulticastHold
 import com.happylittlellc.cache.fgs.FgsAddArm
 import com.happylittlellc.cache.reticulum.BlePlugin
 import io.flutter.plugin.common.MethodChannel
@@ -266,6 +269,8 @@ class MainActivity : FlutterActivity() {
                 }
             }
         FgsAddArm.attach(this, flutterEngine.dartExecutor.binaryMessenger)
+        // not detached with the screen: the service outlives it, and Dart still has to be able to stop it (application context only)
+        ConnectionKeepChannel.attach(this, flutterEngine.dartExecutor.binaryMessenger)
         // The Wi-Fi multicast lock: Android drops multicast packets unless an app holds one, and Reticulum's local discovery
         // (sharing_state.dart) needs them. Taken just before the sharing engine opens and let go when it stops.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/multicast")
@@ -369,27 +374,14 @@ class MainActivity : FlutterActivity() {
         SharedEngine.activityEnded()
     }
 
-    private var multicastLock: WifiManager.MulticastLock? = null
+    private fun acquireMulticast() = MulticastHold.acquire(this)
 
-    private fun acquireMulticast() {
-        val held = multicastLock
-        if (held != null && held.isHeld) return
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val lock = wifi.createMulticastLock("cache-rns")
-        lock.setReferenceCounted(false)
-        lock.acquire()
-        multicastLock = lock
-    }
+    private fun releaseMulticast() = MulticastHold.release()
 
-    private fun releaseMulticast() {
-        val held = multicastLock
-        if (held != null && held.isHeld) held.release()
-        multicastLock = null
-    }
-
-    // A backstop: the lock never outlives the screen that took it.
+    // A backstop: the lock never outlives the screen that took it, unless the connection service keeps Reticulum running
+    // without the screen (MulticastHold is the process's, so Dart's release still reaches it).
     override fun onDestroy() {
-        releaseMulticast()
+        if (!ConnectionKeepService.running) releaseMulticast()
         super.onDestroy()
     }
 

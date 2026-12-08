@@ -24,6 +24,13 @@
          fallback is specialUse: this permission becomes FOREGROUND_SERVICE_SPECIAL_USE, the type below becomes specialUse, and a
          PROPERTY_SPECIAL_USE_FGS_SUBTYPE property is added to the service. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <!-- Keeping Reticulum connected to linked devices while Cache is in the background: a foreground service of type connectedDevice
+         (ConnectionKeepService; startForeground reads the type from the service entry below, so these two lines are the whole switch).
+         Android 14 and later also needs one of the connectedDevice prerequisite permissions: CHANGE_WIFI_MULTICAST_STATE (declared
+         below, granted at install) meets it with no Bluetooth permission, so no specialUse fallback is needed. If the owner prefers
+         dataSync (already declared in Play): set the service's foregroundServiceType to dataSync and this permission to
+         FOREGROUND_SERVICE_DATA_SYNC (already present above), nothing else. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- Hearing other devices on the same Wi-Fi (Reticulum's local discovery) needs a multicast lock; see MainActivity "co.cache/multicast". -->
@@ -75,6 +82,10 @@
             android:name=".fgs.FgsAddService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".connection.ConnectionKeepService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <!-- Android Auto is declared in src/car/AndroidManifest.xml, merged into every build
              (build.gradle.kts): Android Auto is always on. -->
         <!-- Don't delete the meta-data below.

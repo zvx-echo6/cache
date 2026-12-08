@@ -226,6 +226,18 @@ class SharingState extends ChangeNotifier {
   bool get running => _driver.running;
   bool get starting => _driver.starting;
 
+  /// Whether this platform runs Reticulum (not a browser).
+  bool get reticulumOn => _reticulum;
+
+  /// Cache came back to the front: the engine is told to look at its links now (the same call a change of network makes). Nothing
+  /// is stopped when Cache goes to the back; where the system takes the sockets away meanwhile (iOS), this brings them back at once.
+  Future<void> onFront() async {
+    if (!running || onServer) return;
+    try {
+      await _driver.callQuiet('network_changed');
+    } catch (_) {}
+  }
+
   void _changed() => notifyListeners();
 
   /// The items switched off, by kind id ([ShareItem.key]s), kept in sharing.json beside "enabled" (the server's, in a browser). A
