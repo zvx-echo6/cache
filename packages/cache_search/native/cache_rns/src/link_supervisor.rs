@@ -578,6 +578,13 @@ pub(crate) fn drop_links_on(linker: &Linker, lost: &[(InterfaceId, Option<u64>)]
 async fn interface_lost(recovery: &Recovery, lost: &[(InterfaceId, u64)], present: &HashSet<InterfaceId>) {
     let linker = &recovery.linker;
     let epochs: Vec<(InterfaceId, Option<u64>)> = lost.iter().map(|(i, e)| (*i, Some(*e))).collect();
+    {
+        let s = linker.state.lock().unwrap();
+        let labels: Vec<String> = lost.iter().map(|(i, _)| iface_label(&s, *i)).collect();
+        let (links, handler) = (s.link_iface.iter().filter(|(l, i)| link_is_lost(s.link_epoch.get(*l).copied(), **i, &epochs)).count(), s.handler.clone());
+        drop(s);
+        link_event(&handler, None, "interface lost", &format!("{}, {links} link(s) on it closed", labels.join(", ")));
+    }
     let affected = drop_links_on(linker, &epochs, "closed on this device (its interface went away)");
     let forget: Vec<InterfaceId> = {
         let s = linker.state.lock().unwrap();
@@ -621,10 +628,25 @@ fn relink_pass(linker: &Linker) {
             {
                 linker.state.lock().unwrap().relink_attempts += 1;
             }
-            let made = match PublicKey::from_bytes(&peer) {
-                Ok(key) => linker.link_to(&key, Duration::from_secs(10)).await.is_ok(),
-                Err(_) => false,
+            let (tries, handler) = {
+                let s = linker.state.lock().unwrap();
+                (s.relink.get(&peer).map_or(0, |r| r.tries) + 1, s.handler.clone())
             };
+            link_event(&handler, Some(&peer), "relink to", &format!("attempt {tries}"));
+            let outcome = match PublicKey::from_bytes(&peer) {
+                Ok(key) => linker.link_to(&key, Duration::from_secs(10)).await.map_err(|e| e.to_string()),
+                Err(_) => Err("not a device key".to_string()),
+            };
+            let made = outcome.is_ok();
+            {
+                let s = linker.state.lock().unwrap();
+                let tail = match &outcome {
+                    Ok(link) => format!("made on {}", s.link_iface.get(link).map_or("an unknown interface".to_string(), |i| iface_label(&s, *i))),
+                    Err(e) => format!("failed ({e})"),
+                };
+                drop(s);
+                link_event(&handler, Some(&peer), "relink to", &tail);
+            }
             let mut s = linker.state.lock().unwrap();
             if made {
                 s.relink.remove(&peer);
@@ -743,6 +765,15 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
             continue;
         };
         let Ok(peer_key) = PublicKey::from_bytes(&peer) else { continue };
+        {
+            let s = linker.state.lock().unwrap();
+            let from = s.link_iface.get(&link).map_or("an unknown interface".to_string(), |i| iface_label(&s, *i));
+            let how = if armed { "named to the link request, route overridden" } else { "by the route" };
+            let tail = format!("trying {from} -> {}, {how}", iface_label(&s, target));
+            let handler = s.handler.clone();
+            drop(s);
+            link_event(&handler, Some(&peer), "move up to", &tail);
+        }
         busy.lock().unwrap().insert(peer);
         let (linker, working, busy) = (linker.clone(), working.clone(), busy.clone());
         tokio::spawn(async move {
@@ -753,6 +784,13 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
                     w.remove(peer_key.as_bytes());
                 }
                 Err(e) => {
+                    let handler = linker.state.lock().unwrap().handler.clone();
+                    let tail = if e.is::<NotBetter>() {
+                        "not better, staying on the current link (the new link came up on an interface no better than the old one)".to_string()
+                    } else {
+                        format!("failed ({e})")
+                    };
+                    link_event(&handler, Some(peer_key.as_bytes()), "move up to", &tail);
                     let failures = w.get(peer_key.as_bytes()).map_or(0, |a| a.failures) + 1;
                     let hold = if e.is::<NotBetter>() { NOT_BETTER_HOLD } else { Duration::ZERO };
                     w.insert(*peer_key.as_bytes(), Attempt { at: std::time::Instant::now(), failures, hold });
@@ -767,7 +805,7 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
 /// for its path ([`reask_gap`], 10 to 15 s at first), so that an answer is still good at the next look and through a move's own
 /// backoff, and short of the minute a failed move waits: a path response an rnsd cached for a device that has gone is therefore
 /// acted on at most once in a long while ([`upgrade_gap`]), and never twice from one response.
-const HEARD_FRESH: Duration = Duration::from_secs(45);
+pub(crate) const HEARD_FRESH: Duration = Duration::from_secs(45);
 
 /// The best interface a device's link could move to, and whether the route has to be overridden to use it (`true`: the link request
 /// is sent out on that interface with Prns's `establish_via`, because the route leaves by another). Candidates are online interfaces
@@ -856,6 +894,7 @@ async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash
     // The new link's own interface (the route may leave by another).
     let first_hop = linker.handle.interface_timing_inventory().into_iter().find(|i| i.id == established.attached_interface).map(|i| i.bitrate.get());
     let first_hop_bluetooth = Some(established.attached_interface.kind() == Some(InterfaceKind::BluetoothPeer));
+    let moved_text;
     let (moved, handler) = {
         let mut s = linker.state.lock().unwrap();
         if !s.peers.contains(peer.as_bytes()) || s.link_to.get(peer.as_bytes()) != Some(&old) {
@@ -866,6 +905,11 @@ async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash
         s.link_to.insert(*peer.as_bytes(), new);
         s.link_info.insert(new, (std::time::Instant::now(), Some(rtt)));
         s.heard.insert(*peer.as_bytes(), via.clone());
+        // The move is the route Cache follows now: later announces on a worse interface do not take it back.
+        s.heard_iface.insert(*peer.as_bytes(), established.attached_interface);
+        s.heard_at.insert(*peer.as_bytes(), std::time::Instant::now());
+        let (from_label, to_label) = (s.link_iface.get(&old).map_or("an unknown interface".to_string(), |i| iface_label(&s, *i)), iface_label(&s, established.attached_interface));
+        moved_text = format!("moved from {from_label} to {to_label}, rtt {rtt} ms");
         #[cfg(feature = "test-hooks")]
         {
             s.switches += 1;
@@ -874,6 +918,7 @@ async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash
         owned.committed = true;
         (note_route(&mut s, *peer.as_bytes(), &via), s.handler.clone())
     };
+    link_event(&handler, Some(peer.as_bytes()), "move up to", &moved_text);
     if let (Some((now, was)), Some(h)) = (moved, handler) {
         h.route_moved(*peer, &now, &was, RouteFrom::PathResponse);
     }

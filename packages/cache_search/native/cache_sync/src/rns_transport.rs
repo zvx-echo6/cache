@@ -604,6 +604,11 @@ impl Transport for MultiTransport {
         })
     }
 
+    fn current_via(&self, peer: &str) -> Option<String> {
+        let (k, n) = peer.parse::<PublicKey>().ok().zip(self.node())?;
+        n.link_via_now(&k).map(|v| receipt_via(Some(&v)))
+    }
+
     fn reached_over_rns(&self, peer: &str) -> bool {
         let reached = self.last_via.lock().unwrap().1.get(peer) == Some(&Net::Reticulum);
         reached && peer.parse::<PublicKey>().ok().zip(self.node()).is_some_and(|(k, n)| n.reachable(&k))
@@ -1138,6 +1143,10 @@ impl Handler for Serving {
         self.serve.links_lost();
     }
 
+    fn link_event(&self, peer: Option<PublicKey>, head: &str, tail: &str) {
+        self.serve.link_event(peer.map(|p| p.to_string()).as_deref(), head, tail);
+    }
+
     fn route_moved(&self, peer: PublicKey, now: &str, was: &str, from: cache_rns::RouteFrom) {
         self.serve.route_moved(&peer.to_string(), now, was, from.text());
     }
@@ -1162,6 +1171,14 @@ mod route_health_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_words_for_a_links_interface() {
+        assert_eq!(receipt_via(Some(&Via::Bluetooth)), "bluetooth");
+        assert_eq!(receipt_via(Some(&Via::Wifi)), "wifi");
+        assert_eq!(receipt_via(Some(&Via::Entry("e1".into()))), "entry:e1");
+        assert_eq!(receipt_via(Some(&Via::Other)), "reticulum");
+    }
 
     #[test]
     fn file_failure_log_has_only_fixed_codes_and_counts() {
