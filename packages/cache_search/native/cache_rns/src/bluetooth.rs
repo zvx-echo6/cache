@@ -870,7 +870,8 @@ mod tests {
 mod supervision_tests {
     use personal_rns::interfaces::bluetooth_auto::{
         AndroidHost, BleAddress, BleIdentity, ConnectionPolicy, Endpoint, LinkCapabilities, LocalPeer, PolicyAction, PolicyInput,
-        BLE_HW_MTU, DIAL_FAILED_RETRY_TTL_MS, DIAL_PAUSE_MS, DIAL_RETRY_TTL_MS, HANDSHAKE_TIMEOUT_MS, SUPPRESS_TTL_MS,
+        BLE_HW_MTU, DIAL_FAILED_RETRY_TTL_MS, DIAL_PAUSE_MS, DIAL_RETRY_TTL_MS, DUPLICATE_RETRY_TTL_MS, HANDSHAKE_TIMEOUT_MS, SUPPRESS_TTL_MS,
+        EstablishedPeer, EstablishedTransport, Origin,
     };
     use personal_rns::interfaces::DiscoveryGroupSet;
 
@@ -889,6 +890,55 @@ mod supervision_tests {
         let mut actions = Vec::new();
         manager.handle(PolicyInput::Sighting { address: BleAddress::new([9; 6]), now_ms }, &mut |a| actions.push(a));
         actions
+    }
+
+    fn addr(byte: u8) -> BleAddress {
+        BleAddress::new([byte; 6])
+    }
+
+    fn settle(manager: &mut ConnectionPolicy<2, 8>, address: u8, origin: Origin, now_ms: u64) -> Vec<PolicyAction> {
+        let mut actions = Vec::new();
+        let established = EstablishedPeer {
+            identity: BleIdentity::new([2; 16]),
+            transport: EstablishedTransport::Native {
+                endpoint: Endpoint::Android(AndroidHost::Android),
+                capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
+            },
+            peer_rssi: None,
+        };
+        manager.handle(PolicyInput::Settled { address: addr(address), origin, established, now_ms }, &mut |a| actions.push(a));
+        actions
+    }
+
+    fn sight(manager: &mut ConnectionPolicy<2, 8>, address: u8, now_ms: u64) -> Vec<PolicyAction> {
+        let mut actions = Vec::new();
+        manager.handle(PolicyInput::Sighting { address: addr(address), now_ms }, &mut |a| actions.push(a));
+        actions
+    }
+
+    #[test]
+    fn a_peer_already_held_is_not_dialled_again_and_a_closed_duplicate_backs_off_a_minute() {
+        let mut manager = policy();
+        // Peer 2 is held over an inbound link at address 20; its advertising address is 21.
+        settle(&mut manager, 20, Origin::Accepted, 0);
+        // The advertisement cannot be recognised yet: one dial, which settles as a duplicate and is closed.
+        assert_eq!(sight(&mut manager, 21, 10_000), vec![PolicyAction::Dial(addr(21))]);
+        assert_eq!(settle(&mut manager, 21, Origin::Dialed, 10_100), vec![PolicyAction::Reject { address: addr(21), dialed: true }]);
+        // That address is never dialled again while the link to that peer stands, however long the scan keeps seeing it.
+        for step in 1..=30u64 {
+            assert!(sight(&mut manager, 21, 10_100 + step * 10_000).is_empty(), "redialled a held peer at step {step}");
+        }
+        // A rotated advertising address costs one dial, then waits out the duplicate backoff.
+        assert_eq!(sight(&mut manager, 22, 400_000), vec![PolicyAction::Dial(addr(22))]);
+        assert_eq!(settle(&mut manager, 22, Origin::Dialed, 400_100), vec![PolicyAction::Reject { address: addr(22), dialed: true }]);
+        assert!(sight(&mut manager, 23, 400_200).len() <= 1);
+        assert!(DUPLICATE_RETRY_TTL_MS >= 60_000);
+        // A closed inbound duplicate also backs the address off for the full minute.
+        assert_eq!(settle(&mut manager, 24, Origin::Accepted, 500_000), vec![PolicyAction::Reject { address: addr(24), dialed: false }]);
+        assert!(sight(&mut manager, 24, 500_000 + DUPLICATE_RETRY_TTL_MS - 1).is_empty());
+        // Once the link to the peer is gone the address is dialled again.
+        manager.handle(PolicyInput::Closed { identity: BleIdentity::new([2; 16]), address: addr(20) }, &mut |_| {});
+        assert_eq!(sight(&mut manager, 21, 700_000), vec![PolicyAction::Dial(addr(21))]);
     }
 
     #[test]
