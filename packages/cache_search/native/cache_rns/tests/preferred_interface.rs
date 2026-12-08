@@ -26,13 +26,22 @@ fn free_port() -> u16 {
 #[derive(Default)]
 struct Echo {
     closed: Mutex<Vec<PublicKey>>,
+    /// Why each of those was told closed.
+    reasons: Mutex<Vec<String>>,
 }
 impl Handler for Echo {
     fn request(&self, _: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
-        Box::pin(async move { Ok(body) })
+        Box::pin(async move {
+            // A request that takes a long time to answer (a long transfer in miniature).
+            if body == b"slow" {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+            Ok(body)
+        })
     }
     fn notify(&self, _: PublicKey, _: Vec<u8>) {}
-    fn link_closed(&self, peer: PublicKey, _: &str, _: Option<u64>, _: Option<u64>) {
+    fn link_closed(&self, peer: PublicKey, reason: &str, _: Option<u64>, _: Option<u64>) {
+        self.reasons.lock().unwrap().push(reason.to_string());
         self.closed.lock().unwrap().push(peer);
     }
 }
@@ -486,4 +495,104 @@ async fn the_closure_of_a_link_lost_with_its_interface_is_reported_once() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let closed = p.a_echo.closed.lock().unwrap().iter().filter(|k| **k == p.kb.public()).count();
     assert_eq!(closed, 1, "one closure, one report");
+}
+
+/// The link is on the worse interface; the better one comes, the device was heard on it only by an older announce an rnsd keeps (so
+/// only a path request finds it), the worse interface carries the freshest announce, and the first two path requests the supervisor
+/// makes get no answer. It asks again, and the third lands: the link is on the better interface within 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failback_through_an_entry_with_the_first_two_path_responses_lost_still_moves_within_30_s() {
+    let p = pair().await;
+    p.entries(false, true);
+    until("A hears B through e2", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e2")));
+    let before = (p.a.test_switches(), p.a.test_supervisor_asks());
+
+    p.b.set_entry_points(&[entry("e1", p.ports[0], 0), entry("e2", p.ports[1], 1)]);
+    until("B is connected to e1", 40, || p.b.entry_status().iter().any(|(id, st, _)| id == "e1" && *st == cache_rns::EntryState::Connected)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(p.b.test_announce_on("e2").await, "B announces on e2");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    p.a.test_lose_supervisor_responses(2);
+    let t = Instant::now();
+    p.a.set_entry_points(&[entry("e1", p.ports[0], 0), entry("e2", p.ports[1], 1)]);
+    let key = p.kb.public();
+    let end = Instant::now() + BOUND;
+    let mut last_announce = 0;
+    while p.a.test_link_via(&key) != Some(e("e1")) {
+        assert!(
+            Instant::now() < end,
+            "the link did not move to e1 within 30 s ({} asks made, route leaves by {:?})",
+            p.a.test_supervisor_asks() - before.1,
+            p.a.test_route_entry(&key).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Keep the worse interface the freshest one: B announces on it again, as a device's periodic announce would.
+        if t.elapsed().as_secs() / 5 > last_announce {
+            last_announce = t.elapsed().as_secs() / 5;
+            p.b.test_announce_on("e2").await;
+        }
+    }
+    let took = t.elapsed();
+    let asks = p.a.test_supervisor_asks() - before.1;
+    println!("LOST PATH RESPONSES link moved to the better interface in {:.1} s after {asks} asks (the responses to the first 2 lost)", took.as_secs_f64());
+    assert!(took < BOUND);
+    assert!(asks >= 3, "the two lost asks and the one that was answered: {asks}");
+    assert_eq!(p.a.test_switches() - before.0, 1, "one move up");
+    assert_eq!(p.a.request(&key, "/x", b"after", Duration::from_secs(20)).await.unwrap(), b"after");
+}
+
+/// An idle linked device is probed at a steady, slow rate, and a link with a request on it is never probed: not while the request
+/// is out (a long one), and not for the 8 s after it ends (its answer was traffic).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_link_is_probed_steadily_and_a_link_with_a_long_request_on_it_never() {
+    let p = pair().await;
+    p.entries(true, false);
+    until("A hears B through e1", 40, || p.a.reachable(&p.kb.public())).await;
+    assert_eq!(p.linked().await, Some(e("e1")));
+    let key = p.kb.public();
+    let link = p.a.link_id_to(&key);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let before = p.a.test_probes_sent();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let idle = p.a.test_probes_sent() - before;
+    println!("IDLE PROBES one idle linked device, 60 s: {idle} probes ({:.1} s apart)", 60.0 / idle.max(1) as f64);
+    assert!((5..=8).contains(&idle), "one probe about every 8 to 10 s of idleness: {idle}");
+    assert_eq!(p.a.link_id_to(&key), link, "the answered probes kept the one link");
+
+    // A long request (15 s: the answer is slow): the link is not probed while it is on it, nor closed.
+    let before = p.a.test_probes_sent();
+    let started = Instant::now();
+    let answer = p.a.request(&key, "/x", b"slow", Duration::from_secs(40)).await;
+    let answer = answer.unwrap_or_else(|e| panic!("the long request failed after {:?}: {e} (links closed: {:?}, probes {})", started.elapsed(), p.a_echo.reasons.lock().unwrap(), p.a.test_probes_sent() - before));
+    assert_eq!(answer, b"slow");
+    let during = p.a.test_probes_sent() - before;
+    println!("BUSY PROBES a link with a 15 s request on it: {during} probes");
+    assert_eq!(during, 0, "a link with a request on it is never probed");
+    assert_eq!(p.a.link_id_to(&key), link, "and never closed");
+    // The end of the request was traffic: the next probe is 8 s on, not at once.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(p.a.test_probes_sent() - before, 0, "no probe within 5 s of the answer");
+}
+
+/// IP permission is lost: the interfaces are forgotten before the links on them are dropped (dropping a link arms its relink), so no
+/// relink finds an IP interface to go out over, and no link is made over one afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_ip_forgets_the_interfaces_before_the_links_are_dropped_and_no_link_is_made_over_them() {
+    let p = pair().await;
+    p.entries(true, true);
+    until("A hears B", 40, || p.a.reachable(&p.kb.public())).await;
+    let key = p.kb.public();
+    assert!(matches!(p.linked().await, Some(Via::Entry(_))));
+    p.a.detach_ip();
+    assert_eq!(p.a.test_detach_steps(), vec!["forget_interfaces", "entry_points_cleared", "links_dropped"]);
+    // The relink tries run (5 s, 10 s, ...): none may end on a link over a revoked entry point.
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        assert!(!matches!(p.a.test_link_via(&key), Some(Via::Entry(_))), "a link was made over a revoked interface");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(p.a.test_relink_attempts() >= 1, "the relink did try");
 }

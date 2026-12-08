@@ -175,3 +175,22 @@ async fn a_fast_link_reaches_its_class_window_and_carries_a_20_mb_file() {
     assert!(ends.contains(&(WINDOW_CHUNKS * 1024)), "a window ended on the 16 MiB class boundary: {ends:?}");
     assert!(p.b_store.get_bytes(&hash).unwrap() == data);
 }
+
+/// An empty file is fetched end to end like any other: it completes at once, with the route, reply time and owner of the one reply
+/// that carried it set (the zero-byte path used to skip them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_blob_completes_at_once_with_its_reply_fields_set() {
+    let p = pair().await;
+    let hash = p.a_store.add_bytes(&[]).unwrap().hash;
+    let t = Instant::now();
+    let f = fetch(&p.b, &p.a_key, &p.b_store, hash, Duration::from_secs(20), |_| {}).await.unwrap();
+    let took = t.elapsed();
+    println!("EMPTY BLOB fetched in {:.3} s", took.as_secs_f64());
+    assert!(took < Duration::from_secs(2), "an empty blob completes in under 2 s, took {took:?}");
+    assert_eq!((f.size, f.have), (0, 0));
+    assert!(f.via.is_some(), "the route the reply came by is set");
+    assert!(f.reply_at.is_some(), "the reply time is set");
+    assert!(f.reply_wall_ms.is_some_and(|ms| ms > 0), "the reply wall time is set");
+    assert!(f.reply_owner.is_some(), "the link owner is set");
+    assert_eq!(p.b_store.get_bytes(&hash).unwrap().len(), 0);
+}

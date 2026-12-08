@@ -405,7 +405,26 @@ struct State {
     /// epoch) is on a dead socket ([`link_supervisor`]).
     link_epoch: HashMap<LinkId, u64>,
     /// Links whose closure was already reported to the handler ([`State::report_closed`]): one closure is reported once.
-    closed_reported: HashSet<LinkId>,
+    closed_reported: link_supervisor::ClosedLog,
+    /// When each link last carried anything this end could see of its own (a request sent or answered, one arriving, a notice):
+    /// the idle probe's sign of life ([`link_supervisor`]). Pruned when the link closes.
+    link_active: HashMap<LinkId, std::time::Instant>,
+    /// One link establishment at a time per destination (a move up, a relink, a request's link): an arming for a move is only ever
+    /// seen by the attempt that made it ([`State::establish_lock`]).
+    establish_locks: HashMap<[u8; 16], Arc<tokio::sync::Mutex<()>>>,
+    /// Tests only: how many probes (signed hellos) the supervisor has sent.
+    #[cfg(feature = "test-hooks")]
+    probes_sent: u64,
+    /// Tests only: how many path requests the supervisor has made to find a better interface for a linked device.
+    #[cfg(feature = "test-hooks")]
+    supervisor_asks: u64,
+    /// Tests only: while the supervisor has made no more asks than this, what was heard of a device on a better interface is
+    /// ignored (the responses of those asks were lost on the way).
+    #[cfg(feature = "test-hooks")]
+    lose_responses_until: Option<u64>,
+    /// Tests only: the steps of [`RnsNode::detach_ip`], in the order they were made.
+    #[cfg(feature = "test-hooks")]
+    detach_steps: Vec<&'static str>,
     /// Devices whose tries to make a lost link ran out: an announce or path response from them, or an interface coming up, starts
     /// them again ([`State::wake_gave_up`]).
     gave_up: HashSet<[u8; 32]>,
@@ -498,10 +517,23 @@ impl State {
     fn contact_owner(&mut self,link:LinkId)->Arc<()> {self.contact_owners.entry(link).or_insert_with(||Arc::new(())).clone()}
     /// Whether the closure of `link` has not been reported yet (it is now marked reported, until the node's own close event for it).
     fn report_closed(&mut self, link: LinkId) -> bool {
-        if self.closed_reported.len() > 1024 {
-            self.closed_reported.clear();
-        }
         self.closed_reported.insert(link)
+    }
+    /// The lock that serialises making links to `destination`: held from the arming of a move (or its clearing, for an ordinary
+    /// attempt) until the link request has been answered or has failed.
+    fn establish_lock(&mut self, destination: &DestinationHash) -> Arc<tokio::sync::Mutex<()>> {
+        if self.establish_locks.len() > 64 {
+            self.establish_locks.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        self.establish_locks.entry(*destination.as_bytes()).or_default().clone()
+    }
+    /// `link` carried something just now.
+    fn touch_link(&mut self, link: LinkId) {
+        let now = std::time::Instant::now();
+        if self.link_active.len() > 2048 {
+            self.link_active.retain(|_, t| now.duration_since(*t) < Duration::from_secs(120));
+        }
+        self.link_active.insert(link, now);
     }
     /// The tries to make a lost link ran out for these devices; each is tried again now (an announce, path response or interface
     /// came that could make it reachable).
@@ -515,6 +547,9 @@ impl State {
         }
     }
     fn forget_failed_link(&mut self, peer: &[u8; 32], failed: LinkId) {
+        // The link is closed by whoever calls this: its attachment epoch is of no use any more (the node's own close event, if it
+        // comes, prunes the rest).
+        self.link_epoch.remove(&failed);
         if self.link_to.get(peer) == Some(&failed) {
             self.link_to.remove(peer);
             self.down.insert(*peer, Arc::new(()));
@@ -529,6 +564,7 @@ impl State {
         self.link_via.remove(&link);
         self.link_iface.remove(&link);
         self.link_epoch.remove(&link);
+        self.link_active.remove(&link);
         self.inflight.remove(&link);
         self.contact_owners.remove(&link);
         #[cfg(feature="diagnostics")]
@@ -761,15 +797,18 @@ impl SetupContext {
         if !self.reachable(peer) {
             find_path(&self.handle, &self.state, &self.speeds, *peer.as_bytes(), destination).await;
         }
-        // An ordinary link attempt never uses a link request armed for a move ([`link_supervisor`]).
-        {
-            let scope = self.state.lock().unwrap().scope;
-            prns_core::routing::links::establish::via::cancel_all_via(scope, &destination);
+        // An ordinary link attempt never uses a link request armed for a move ([`link_supervisor`]): it clears any arming and sends its
+        // own request under the destination's lock, which a move holds from arming to the end of its request, so neither is ever
+        // between the other's two steps.
+        let establish_lock = self.state.lock().unwrap().establish_lock(&destination);
+        let established = {
+            let _one_at_a_time = establish_lock.lock().await;
+            {
+                let scope = self.state.lock().unwrap().scope;
+                prns_core::routing::links::establish::via::cancel_all_via(scope, &destination);
+            }
+            self.handle.establish_link_with_rtt(destination).await
         }
-        let established = self
-            .handle
-            .establish_link_with_rtt(destination)
-            .await
             .map_err(|e| {
                 #[cfg(feature="diagnostics")]
                 tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=65u64,requestFailureCode=establish_failure_code(&e));
@@ -1522,6 +1561,8 @@ impl RnsNode {
                                 nearby.on_request(token, destination, path, data);
                                 continue;
                             }
+                            // A request arriving is a sign the link is alive (the idle probe leaves it alone).
+                            state.lock().unwrap().touch_link(token.link_id);
                             let Some(name) = paths
                                 .iter()
                                 .find(|(h, _)| *h == path)
@@ -1651,7 +1692,11 @@ impl RnsNode {
                                 };
                                 let state = state.clone();
                                 let serve_speeds = speeds.clone();
+                                // Counted on the link while it is served: a serving link is never probed, and a link the device
+                                // moves away from stays open until the transfer is done.
+                                let serving = link_supervisor::Inflight::new(&state, token.link_id);
                                 let response=async move {
+                                    let _serving = serving;
                                     if !handler.blobs_ready() {
                                         let _submitted=handle.respond_owned_bytes(token, blobs::not_ready()).is_some();
                                         #[cfg(feature="diagnostics")]
@@ -1712,7 +1757,9 @@ impl RnsNode {
                                 Asker::Linked(p) => speeds.serve_speed(&p),
                                 Asker::Unlinked => Speed::Fast,
                             };
+                            let serving = link_supervisor::Inflight::new(&state, token.link_id);
                             let response=async move {
+                                let _serving = serving;
                                 let reply = match handler.request_at(asker, speed, &name, data).await {
                                     Ok(r) => r,
                                     Err(e) => format!("error: {e}").into_bytes(),
@@ -1728,6 +1775,7 @@ impl RnsNode {
                             tokio::spawn(response);
                         }
                         Ev::Notify { link, data, observed } => {
+                            state.lock().unwrap().touch_link(link);
                             let from = {
                                 let s = state.lock().unwrap();
                                 let id = s.identity_on_link.get(&link).copied();
@@ -2082,12 +2130,20 @@ impl RnsNode {
                 .filter(|id| matches!(id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::WifiPeer)) || s.iface_entry.contains_key(id))
                 .collect()
         };
+        // The interfaces go first, then the links on them: dropping a link arms its relink, and a relink must find no IP interface left
+        // to go out over.
         let lost: Vec<(InterfaceId, Option<u64>)> = ip.iter().map(|id| (*id, None)).collect();
-        link_supervisor::drop_links_on(&self.linker(), &lost, "closed on this device (IP was turned off)");
         for id in ip.iter().filter(|id| id.kind() == Some(InterfaceKind::AutoWifi)) {
             self.handle.forget_interface(*id);
         }
+        #[cfg(feature = "test-hooks")]
+        self.state.lock().unwrap().detach_steps.push("forget_interfaces");
         self.set_entry_points(&[]);
+        #[cfg(feature = "test-hooks")]
+        self.state.lock().unwrap().detach_steps.push("entry_points_cleared");
+        link_supervisor::drop_links_on(&self.linker(), &lost, "closed on this device (IP was turned off)");
+        #[cfg(feature = "test-hooks")]
+        self.state.lock().unwrap().detach_steps.push("links_dropped");
     }
 
     /// Turns Wi-Fi auto discovery on or off (when attached).
@@ -2383,6 +2439,39 @@ impl RnsNode {
         let destination = *self.state.lock().unwrap().destination_of.get(peer.as_bytes())?;
         let route = self.handle.route(destination).await?;
         self.state.lock().unwrap().iface_entry.get(&route.interface).cloned()
+    }
+
+    /// Tests only: how many probes (signed hellos) the link supervisor has sent.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_probes_sent(&self) -> u64 {
+        self.state.lock().unwrap().probes_sent
+    }
+
+    /// Tests only: how many path requests the supervisor has made to find a better interface for a linked device (the ones dropped
+    /// by [`RnsNode::test_drop_supervisor_asks`] included).
+    #[cfg(feature = "test-hooks")]
+    pub fn test_supervisor_asks(&self) -> u64 {
+        self.state.lock().unwrap().supervisor_asks
+    }
+
+    /// Tests only: the responses to the next `n` such path requests are lost on the way: until the supervisor has made `n` more asks,
+    /// whatever was heard of a device on a better interface (announces included) is ignored by it, as if it had not arrived.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_lose_supervisor_responses(&self, n: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.lose_responses_until = Some(s.supervisor_asks + n);
+    }
+
+    /// Tests only: the steps [`RnsNode::detach_ip`] made, in order.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_detach_steps(&self) -> Vec<&'static str> {
+        self.state.lock().unwrap().detach_steps.clone()
+    }
+
+    /// Tests only: how many links the node keeps an attachment epoch for.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_link_epochs(&self) -> usize {
+        self.state.lock().unwrap().link_epoch.len()
     }
 
     /// Tests only: how many times a lost link has been tried again.

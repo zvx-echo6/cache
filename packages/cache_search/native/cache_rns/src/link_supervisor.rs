@@ -12,6 +12,7 @@
 //! may be replaced, so the two ends cannot flap.
 
 use super::*;
+use std::collections::VecDeque;
 
 /// How often the supervisor looks.
 const SUP_POLL: Duration = Duration::from_secs(1);
@@ -44,6 +45,47 @@ pub(crate) fn rank_of(s: &State, interface: InterfaceId) -> u8 {
     kind_rank(interface.kind())
 }
 
+/// How many closed links are remembered as already reported.
+const CLOSED_KEEP: usize = 1024;
+
+/// The links whose closure was reported, newest last: a bounded record that drops its oldest entry when full (never all at once, so
+/// a closure reported a moment ago is not reported again because the record filled up).
+#[derive(Default)]
+pub(crate) struct ClosedLog {
+    seen: HashSet<LinkId>,
+    order: VecDeque<LinkId>,
+}
+
+impl ClosedLog {
+    /// Marks `link` reported; `false` when it already was.
+    pub(crate) fn insert(&mut self, link: LinkId) -> bool {
+        if !self.seen.insert(link) {
+            return false;
+        }
+        self.order.push_back(link);
+        while self.order.len() > CLOSED_KEEP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    /// Takes the mark off `link` (the node's own close event for it came); whether it was there.
+    pub(crate) fn remove(&mut self, link: &LinkId) -> bool {
+        let was = self.seen.remove(link);
+        if was {
+            self.order.retain(|l| l != link);
+        }
+        was
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.seen.len()
+    }
+}
+
 /// Counts a request on a link while it lasts (see [`State::inflight`]).
 pub(crate) struct Inflight {
     state: Arc<Mutex<State>>,
@@ -52,7 +94,11 @@ pub(crate) struct Inflight {
 
 impl Inflight {
     pub(crate) fn new(state: &Arc<Mutex<State>>, link: LinkId) -> Inflight {
-        *state.lock().unwrap().inflight.entry(link).or_insert(0) += 1;
+        {
+            let mut s = state.lock().unwrap();
+            *s.inflight.entry(link).or_insert(0) += 1;
+            s.touch_link(link);
+        }
         Inflight { state: state.clone(), link }
     }
 }
@@ -60,6 +106,10 @@ impl Inflight {
 impl Drop for Inflight {
     fn drop(&mut self) {
         let mut s = self.state.lock().unwrap();
+        // The end of a request (its answer arrived, or it was served) is traffic on the link too.
+        if s.link_active.contains_key(&self.link) || s.inflight.contains_key(&self.link) {
+            s.touch_link(self.link);
+        }
         if let Some(n) = s.inflight.get_mut(&self.link) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -76,6 +126,28 @@ type LinkInfo = (std::time::Instant, Option<u64>);
 struct Attempt {
     at: std::time::Instant,
     failures: u32,
+    /// The least gap before the next try, whatever the failures say (a link that came up no better than the one it was to replace).
+    hold: Duration,
+}
+
+/// After a move whose new link came up on an interface no better than the old one (a route that flapped back while the link was
+/// made), the device's upgrades wait at least this long, so a flapping route cannot cost a link at every turn.
+const NOT_BETTER_HOLD: Duration = Duration::from_secs(60);
+
+/// The new link of a move was not on a better interface than the old: the old one was kept.
+#[derive(Debug)]
+struct NotBetter;
+impl std::fmt::Display for NotBetter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the new link is not on a better interface")
+    }
+}
+impl std::error::Error for NotBetter {}
+
+/// The gap after a failed try before another: [`SWITCH_RETRY`] doubled for each failure in a row, to a minute, and never less than
+/// the attempt's hold.
+fn upgrade_gap(a: &Attempt) -> Duration {
+    (SWITCH_RETRY * 2u32.saturating_pow(a.failures.min(4))).min(Duration::from_secs(60)).max(a.hold)
 }
 
 /// The gaps between the tries to make a lost link again, in seconds: the first is at once, then these, the last repeating. After
@@ -87,8 +159,29 @@ const RELINK_TRIES: u32 = 8;
 /// rnsd) is announced on at most this often, as the entry monitor's own announces are.
 const LOSS_ANNOUNCE_FLOOR: Duration = Duration::from_secs(5);
 const ENTRY_ANNOUNCE_FLOOR: Duration = Duration::from_secs(30);
-/// After a better interface comes, the paths of the devices still on a worse one are asked for again after these.
-const NUDGES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
+/// After a better interface comes, the paths of the devices still on a worse one are asked for after this ([`reask_pass`]) ...
+const REASK_FIRST: Duration = Duration::from_secs(2);
+
+/// Where a device's asks for a path on a better interface stand: when the next is due, and how many have been made since the
+/// device's link was last on the best interface (or the better one came).
+struct Reask {
+    next_at: std::time::Instant,
+    asks: u32,
+}
+
+/// ... and then again for as long as the link sits on a worse interface than one that is online: the first two follow after 10 s (a
+/// lost response, or an rnsd that answered with the worse interface's announce, must not cost more than a gap), the next three after
+/// 15 s, then 30 s and a minute at most. A failed move (a path response cached for a device that has gone, a link that did not verify)
+/// stretches the gap the same way: `failures` is the number in a row. Never closer than 10 s, so a device is never asked often.
+fn reask_gap(asks: u32, failures: u32) -> Duration {
+    let by_asks = match asks {
+        0..=2 => 10,
+        3..=5 => 15,
+        n => (15u64 << (n - 5).min(2)).min(60),
+    };
+    let by_failures = if failures == 0 { 0 } else { (15u64 << failures.min(2)).min(60) };
+    Duration::from_secs(by_asks.max(by_failures))
+}
 
 /// A lost link being made again.
 pub(crate) struct Relink {
@@ -119,6 +212,15 @@ fn is_supervisor(id: InterfaceId) -> bool {
 /// (the hello waits behind the data on a slow link).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT_BUSY_BLUETOOTH: Duration = Duration::from_secs(15);
+/// The most a probe is given however slow the link measured: past it the 30 s the owner asks for cannot be kept anyway.
+const PROBE_TIMEOUT_MAX: Duration = Duration::from_secs(30);
+
+/// How long a probe is given: 5 s, or four times the link's measured round trip time when that is more, and 15 s on a Bluetooth link
+/// that has requests on it (the hello waits behind the data on a slow link); 30 s at the most.
+pub(crate) fn probe_timeout(rtt_ms: Option<u64>, busy_bluetooth: bool) -> Duration {
+    let base = PROBE_TIMEOUT.max(Duration::from_millis(rtt_ms.unwrap_or(0).saturating_mul(4)));
+    (if busy_bluetooth { base.max(PROBE_TIMEOUT_BUSY_BLUETOOTH) } else { base }).min(PROBE_TIMEOUT_MAX)
+}
 /// At least this long between two rounds of probing every link.
 const PROBE_FLOOR: Duration = Duration::from_secs(2);
 /// A live link with no sign of inbound traffic for this long is probed on its own (the transports notice a dead peer only after 20 to
@@ -127,8 +229,13 @@ const PROBE_FLOOR: Duration = Duration::from_secs(2);
 pub(crate) const IDLE_PROBE_AFTER: Duration = Duration::from_secs(8);
 const IDLE_PROBE_MISSES: u32 = 2;
 
-/// When each link last showed it was alive (a probe answered, or traffic arriving on its interface): [`idle_probe_pass`].
-type AliveMap = Arc<Mutex<HashMap<LinkId, std::time::Instant>>>;
+/// When a link last showed it was alive (a probe answered, traffic of its own, or bytes arriving on its own interface) and the round
+/// trip time of its last answered probe: [`idle_probe_pass`].
+struct Alive {
+    at: std::time::Instant,
+    rtt_ms: Option<u64>,
+}
+type AliveMap = Arc<Mutex<HashMap<LinkId, Alive>>>;
 
 /// What recovering from a lost link does, shared by the supervisor and the probes it starts.
 #[derive(Clone)]
@@ -241,7 +348,10 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
     // The interfaces that were online when last looked at, each with the epoch of its attachment (an entry point that reconnected
     // between two looks is the same id on a new socket: the links on the old one are lost).
     let mut before: Option<HashSet<(InterfaceId, u64)>> = None;
-    let mut nudges: Vec<std::time::Instant> = Vec::new();
+    // When the asks for a better interface's path start for the devices not yet asking (a better interface just came), and where each
+    // device's asks stand.
+    let mut reask_start = std::time::Instant::now();
+    let mut reasks: HashMap<[u8; 32], Reask> = HashMap::new();
     let mut probe_wanted = false;
     let mut last_probe: Option<std::time::Instant> = None;
     loop {
@@ -270,8 +380,8 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
             }
             let came = online.difference(was).any(|(i, _)| !is_supervisor(*i));
             if came {
-                let now = std::time::Instant::now();
-                nudges = NUDGES.iter().map(|d| now + *d).collect();
+                reask_start = std::time::Instant::now() + REASK_FIRST;
+                reasks.clear();
                 // A device whose tries ran out may be reachable over what came.
                 linker.state.lock().unwrap().wake_gave_up(None);
             }
@@ -289,10 +399,7 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
         }
         idle_probe_pass(&recovery, &probing, &alive, &rx_moved);
         relink_pass(&linker);
-        if nudges.iter().any(|t| *t <= now) {
-            nudges.retain(|t| *t > now);
-            nudge_paths(&linker);
-        }
+        reask_pass(&linker, &working, &mut reasks, reask_start);
         upgrade_pass(&linker, &working, &busy).await;
     }
 }
@@ -303,29 +410,33 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
 fn probe_links(recovery: &Recovery, probing: &Arc<Mutex<HashSet<[u8; 32]>>>, alive: &AliveMap) {
     let links = {
         let s = recovery.linker.state.lock().unwrap();
-        probe_targets(&s, |_| true)
+        let seen = alive.lock().unwrap();
+        probe_targets(&s, &seen, |_| true)
     };
     spawn_probes(recovery, probing, alive, links, 1);
 }
 
-/// Each link with its peer and the time its probe is given: [`PROBE_TIMEOUT`], or [`PROBE_TIMEOUT_BUSY_BLUETOOTH`] on a Bluetooth link
-/// that has requests on it. Only the links `pick` takes.
-fn probe_targets(s: &State, pick: impl Fn(&LinkId) -> bool) -> Vec<([u8; 32], LinkId, Duration)> {
+/// Each link with its peer and the time its probe is given ([`probe_timeout`]: from the link's measured round trip time, longer on a
+/// Bluetooth link that has requests on it). Only the links `pick` takes.
+fn probe_targets(s: &State, alive: &HashMap<LinkId, Alive>, pick: impl Fn(&LinkId) -> bool) -> Vec<([u8; 32], LinkId, Duration)> {
     s.link_to
         .iter()
         .filter(|(_, link)| pick(link))
         .map(|(peer, link)| {
             let busy_bluetooth = s.link_iface.get(link).is_some_and(|i| rank_of(s, *i) <= 1) && s.inflight.get(link).is_some_and(|n| *n > 0);
-            (*peer, *link, if busy_bluetooth { PROBE_TIMEOUT_BUSY_BLUETOOTH } else { PROBE_TIMEOUT })
+            let rtt = alive.get(link).and_then(|a| a.rtt_ms).or_else(|| s.link_info.get(link).and_then(|(_, r)| *r));
+            (*peer, *link, probe_timeout(rtt, busy_bluetooth))
         })
         .collect()
 }
 
 /// Each link with no sign of life for [`IDLE_PROBE_AFTER`] is probed (kept per link, one small hello): the transports find a dead peer
 /// only after 20 to 24 s, which is most of the 30 s the owner asks for, and Prns's keepalives are minutes apart. A sign of life is a
-/// probe answered, or bytes arriving on the link's interface: on a Wi-Fi or Bluetooth peer's own interface that is the device itself,
-/// and on a shared interface (a TCP link to an rnsd) it counts only while a request is on the link (a transfer in progress), since
-/// other devices' traffic says nothing of this one. Two probes in a row without an answer are a loss ([`Recovery::link_failed`]).
+/// probe answered; a request sent or answered on the link, one arriving on it, or a notice (the link's own traffic, noted in
+/// [`State::link_active`]: Prns keeps no counters per link, so this is what Cache can see of one); or bytes arriving on a Wi-Fi or
+/// Bluetooth peer's own interface, which is the device itself (a shared interface, a TCP link to an rnsd, says nothing of this one).
+/// A link with a request on it, one it sent or one it is serving, is never probed: the transfer is the proof, and its own timeout
+/// finds a dead link. Two probes in a row without an answer are a loss ([`Recovery::link_failed`]).
 fn idle_probe_pass(recovery: &Recovery, probing: &Arc<Mutex<HashSet<[u8; 32]>>>, alive: &AliveMap, rx_moved: &HashSet<InterfaceId>) {
     let now = std::time::Instant::now();
     let links = {
@@ -333,13 +444,16 @@ fn idle_probe_pass(recovery: &Recovery, probing: &Arc<Mutex<HashSet<[u8; 32]>>>,
         let mut seen = alive.lock().unwrap();
         seen.retain(|link, _| s.link_to.values().any(|l| l == link));
         for link in s.link_to.values() {
-            let at = seen.entry(*link).or_insert(now);
+            let entry = seen.entry(*link).or_insert(Alive { at: now, rtt_ms: None });
+            if let Some(t) = s.link_active.get(link).filter(|t| **t > entry.at) {
+                entry.at = *t;
+            }
             let busy = s.inflight.get(link).is_some_and(|n| *n > 0);
-            if s.link_iface.get(link).is_some_and(|i| rx_moved.contains(i) && (is_direct_peer(*i) || busy)) {
-                *at = now;
+            if busy || s.link_iface.get(link).is_some_and(|i| rx_moved.contains(i) && is_direct_peer(*i)) {
+                entry.at = now;
             }
         }
-        probe_targets(&s, |link| seen.get(link).is_some_and(|at| now.duration_since(*at) >= IDLE_PROBE_AFTER))
+        probe_targets(&s, &seen, |link| seen.get(link).is_some_and(|a| now.duration_since(a.at) >= IDLE_PROBE_AFTER))
     };
     spawn_probes(recovery, probing, alive, links, IDLE_PROBE_MISSES);
 }
@@ -359,10 +473,18 @@ fn spawn_probes(recovery: &Recovery, probing: &Arc<Mutex<HashSet<[u8; 32]>>>, al
         tokio::spawn(async move {
             let context = recovery.linker.setup_context(Arc::new(()));
             let mut answered = false;
+            let mut rtt = None;
             for _ in 0..attempts {
+                #[cfg(feature = "test-hooks")]
+                {
+                    recovery.linker.state.lock().unwrap().probes_sent += 1;
+                }
                 // A device that answers "not linked" is there; only a link that does not answer is lost.
                 answered = match context.hello(link, timeout).await {
-                    Ok(_) => true,
+                    Ok(r) => {
+                        rtt = Some(r);
+                        true
+                    }
                     Err(e) => is_not_linked(&e),
                 };
                 if answered {
@@ -370,7 +492,10 @@ fn spawn_probes(recovery: &Recovery, probing: &Arc<Mutex<HashSet<[u8; 32]>>>, al
                 }
             }
             if answered {
-                alive.lock().unwrap().insert(link, std::time::Instant::now());
+                let mut seen = alive.lock().unwrap();
+                let entry = seen.entry(link).or_insert(Alive { at: std::time::Instant::now(), rtt_ms: None });
+                entry.at = std::time::Instant::now();
+                entry.rtt_ms = rtt.or(entry.rtt_ms);
             } else {
                 recovery.link_failed(peer, link).await;
             }
@@ -523,19 +648,59 @@ fn relink_pass(linker: &Linker) {
     }
 }
 
-/// A better interface than some device's link is on came a moment ago: that device is asked for a path again, so its answer (heard on
-/// the new interface) can move the route there. Devices already on the best interface are not asked.
-fn nudge_paths(linker: &Linker) {
-    let ask: Vec<([u8; 32], DestinationHash)> = {
+/// A device whose link is on a worse interface than one that is online is asked for its path again, and again for as long as that
+/// stays so ([`reask_gap`]), so that an answer heard on the better interface (a path response from an rnsd, or from a nearer node)
+/// can move the route, and the link, there. One response landing in one short window is not relied on: an rnsd may answer with the
+/// worse interface's announce, a response may be lost, and the announces nearby devices make every few seconds keep the route on the
+/// worse interface. A device already heard on a better interface within [`HEARD_FRESH`] is not asked (the move is on its way).
+/// Devices already on the best interface are not asked. The asks are the node's ordinary path request ([`find_path`]), which is one
+/// request per device at a time.
+fn reask_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Attempt>>>, reasks: &mut HashMap<[u8; 32], Reask>, start: std::time::Instant) {
+    let now = std::time::Instant::now();
+    let candidates: Vec<([u8; 32], DestinationHash, bool)> = {
         let s = linker.state.lock().unwrap();
-        let best = linker.handle.interfaces().iter().filter(|i| matches!(i.connection, ConnectionState::Connected | ConnectionState::Degraded) && !is_supervisor(i.id)).map(|i| rank_of(&s, i.id)).max();
+        let online: HashSet<InterfaceId> = linker
+            .handle
+            .interfaces()
+            .iter()
+            .filter(|i| matches!(i.connection, ConnectionState::Connected | ConnectionState::Degraded) && !is_supervisor(i.id))
+            .map(|i| i.id)
+            .collect();
+        let best = online.iter().map(|i| rank_of(&s, *i)).max();
+        #[cfg(feature = "test-hooks")]
+        let lost = s.lose_responses_until.is_some_and(|n| s.supervisor_asks <= n);
+        #[cfg(not(feature = "test-hooks"))]
+        let lost = false;
         s.link_to
             .iter()
-            .filter(|(_, link)| s.link_iface.get(*link).is_some_and(|i| Some(rank_of(&s, *i)) < best))
-            .filter_map(|(peer, _)| s.destination_of.get(peer).map(|d| (*peer, *d)))
+            .filter_map(|(peer, link)| {
+                let rank = rank_of(&s, *s.link_iface.get(link)?);
+                if Some(rank) >= best {
+                    return None;
+                }
+                let destination = *s.destination_of.get(peer)?;
+                let heard_better = !lost
+                    && prns_core::routing::links::establish::via::heard_on(s.scope, &destination)
+                    .iter()
+                    .any(|h| h.at.elapsed() <= HEARD_FRESH && online.contains(&h.interface) && rank_of(&s, h.interface) > rank);
+                Some((*peer, destination, heard_better))
+            })
             .collect()
     };
-    for (peer, destination) in ask {
+    reasks.retain(|peer, _| candidates.iter().any(|(p, _, _)| p == peer));
+    for (peer, destination, heard_better) in candidates {
+        let r = reasks.entry(peer).or_insert(Reask { next_at: start.max(now), asks: 0 });
+        if heard_better || r.next_at > now {
+            continue;
+        }
+        let failures = working.lock().unwrap().get(&peer).map_or(0, |a| a.failures);
+        r.asks += 1;
+        r.next_at = now + reask_gap(r.asks, failures);
+        #[cfg(feature = "test-hooks")]
+        {
+            let mut s = linker.state.lock().unwrap();
+            s.supervisor_asks += 1;
+        }
         let (handle, state, speeds) = (linker.handle.clone(), linker.state.clone(), linker.speeds.clone());
         tokio::spawn(async move {
             find_path(&handle, &state, &speeds, peer, destination).await;
@@ -569,7 +734,7 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
         if busy.lock().unwrap().contains(&peer) {
             continue;
         }
-        if working.lock().unwrap().get(&peer).is_some_and(|a| now.duration_since(a.at) < (SWITCH_RETRY * 2u32.saturating_pow(a.failures.min(4))).min(Duration::from_secs(60))) {
+        if working.lock().unwrap().get(&peer).is_some_and(|a| now.duration_since(a.at) < upgrade_gap(a)) {
             continue;
         }
         let Some(route) = linker.handle.route(destination).await else { continue };
@@ -587,9 +752,10 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
                 Ok(()) => {
                     w.remove(peer_key.as_bytes());
                 }
-                Err(_) => {
+                Err(e) => {
                     let failures = w.get(peer_key.as_bytes()).map_or(0, |a| a.failures) + 1;
-                    w.insert(*peer_key.as_bytes(), Attempt { at: std::time::Instant::now(), failures });
+                    let hold = if e.is::<NotBetter>() { NOT_BETTER_HOLD } else { Duration::ZERO };
+                    w.insert(*peer_key.as_bytes(), Attempt { at: std::time::Instant::now(), failures, hold });
                 }
             }
             busy.lock().unwrap().remove(peer_key.as_bytes());
@@ -597,8 +763,11 @@ async fn upgrade_pass(linker: &Linker, working: &Arc<Mutex<HashMap<[u8; 32], Att
     }
 }
 
-/// How recently a device must have been heard on an interface for a link to be made over it (cache_sync's `CONTACT_FRESH`).
-const HEARD_FRESH: Duration = Duration::from_secs(26);
+/// How recently a device must have been heard on an interface for a link to be made over it. Longer than the gap between the asks
+/// for its path ([`reask_gap`], 10 to 15 s at first), so that an answer is still good at the next look and through a move's own
+/// backoff, and short of the minute a failed move waits: a path response an rnsd cached for a device that has gone is therefore
+/// acted on at most once in a long while ([`upgrade_gap`]), and never twice from one response.
+const HEARD_FRESH: Duration = Duration::from_secs(45);
 
 /// The best interface a device's link could move to, and whether the route has to be overridden to use it (`true`: the link request
 /// is sent out on that interface with Prns's `establish_via`, because the route leaves by another). Candidates are online interfaces
@@ -608,12 +777,16 @@ const HEARD_FRESH: Duration = Duration::from_secs(26);
 fn better_interface(linker: &Linker, online: &HashSet<InterfaceId>, route_interface: InterfaceId, destination: DestinationHash, rank: u8) -> Option<(InterfaceId, bool)> {
     let s = linker.state.lock().unwrap();
     let mut best: Option<(u8, InterfaceId, bool)> = None;
+    #[cfg(feature = "test-hooks")]
+    let lost = s.lose_responses_until.is_some_and(|n| s.supervisor_asks <= n);
+    #[cfg(not(feature = "test-hooks"))]
+    let lost = false;
     let route_rank = rank_of(&s, route_interface);
-    if online.contains(&route_interface) && route_rank > rank {
+    if !lost && online.contains(&route_interface) && route_rank > rank {
         best = Some((route_rank, route_interface, false));
     }
     for heard in prns_core::routing::links::establish::via::heard_on(s.scope, &destination) {
-        if heard.at.elapsed() > HEARD_FRESH || !online.contains(&heard.interface) || heard.interface == route_interface {
+        if lost || heard.at.elapsed() > HEARD_FRESH || !online.contains(&heard.interface) || heard.interface == route_interface {
             continue;
         }
         let heard_rank = rank_of(&s, heard.interface);
@@ -630,12 +803,26 @@ fn better_interface(linker: &Linker, online: &HashSet<InterfaceId>, route_interf
 async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash, old: LinkId, old_rank: u8, via: Option<InterfaceId>) -> Result<()> {
     // With `via` the link request goes out on that interface whatever the route is (Prns cache patch, `establish_via`). The arming
     // has a token and is disarmed by it alone, so a later move's arming is never taken away by this one ending.
-    let scope = linker.state.lock().unwrap().scope;
-    let token = via.map(|interface| prns_core::routing::links::establish::via::establish_via(scope, &destination, interface));
-    let established = tokio::time::timeout(Duration::from_secs(10), linker.handle.establish_link_with_rtt(destination)).await;
-    if let Some(token) = token {
-        prns_core::routing::links::establish::via::cancel_via(scope, &destination, token);
-    }
+    // One link request per destination at a time ([`State::establish_lock`]): an ordinary attempt (a relink, a request's link) clears the
+    // arming and sends its own request under the same lock, so it can neither take this arming nor have its request sent out on the
+    // interface named here, and this request is never one that was cleared in between.
+    let (scope, establish_lock) = {
+        let mut s = linker.state.lock().unwrap();
+        (s.scope, s.establish_lock(&destination))
+    };
+    let (token, established) = {
+        let _one_at_a_time = tokio::time::timeout(Duration::from_secs(10), establish_lock.lock())
+            .await
+            .map_err(|_| anyhow!("another link to the device was being made for 10 s"))?;
+        let token = via.map(|interface| prns_core::routing::links::establish::via::establish_via(scope, &destination, interface));
+        let established = tokio::time::timeout(Duration::from_secs(10), linker.handle.establish_link_with_rtt(destination)).await;
+        if let Some(token) = token {
+            prns_core::routing::links::establish::via::cancel_via(scope, &destination, token);
+        }
+        (token, established)
+    };
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = token;
     let established = established
         .map_err(|_| anyhow!("no link over the better interface in 10 s"))?
         .map_err(|e| anyhow!("no link over the better interface: {e:?}"))?;
@@ -653,7 +840,7 @@ async fn move_up(linker: &Linker, peer: &PublicKey, destination: DestinationHash
         let mut s = linker.state.lock().unwrap();
         if rank_of(&s, established.attached_interface) <= old_rank {
             // The route moved back to a worse interface while the link was made: keep the old link.
-            bail!("the new link is not on a better interface");
+            return Err(anyhow::Error::new(NotBetter));
         }
         let via = via_interface(&s, established.attached_interface);
         s.link_via.insert(new, via.clone());
@@ -745,6 +932,148 @@ mod tests {
             s.report_closed(LinkId::new(b));
         }
         assert!(s.closed_reported.len() <= 1100);
+    }
+
+    fn link_n(i: u32) -> LinkId {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&i.to_le_bytes());
+        LinkId::new(b)
+    }
+
+    /// The record of reported closures drops its oldest one when full, never everything at once: a closure reported a moment ago is
+    /// not reported again because 1024 others came after some older one.
+    #[test]
+    fn the_record_of_reported_closures_forgets_only_the_oldest() {
+        let mut s = State::default();
+        for i in 0..1500u32 {
+            assert!(s.report_closed(link_n(i)));
+        }
+        assert_eq!(s.closed_reported.len(), CLOSED_KEEP);
+        // The newest 1024 are still known: reporting them again is refused (it would have been allowed after a wholesale clear).
+        for i in (1500 - CLOSED_KEEP as u32)..1500 {
+            assert!(!s.report_closed(link_n(i)), "link {i} was reported again");
+        }
+        // The oldest were forgotten one by one.
+        assert!(s.report_closed(link_n(0)));
+        assert_eq!(s.closed_reported.len(), CLOSED_KEEP);
+        // The node's own close event takes a mark off.
+        assert!(s.closed_reported.remove(&link_n(1499)));
+        assert!(!s.closed_reported.remove(&link_n(1499)));
+        assert!(s.report_closed(link_n(1499)));
+    }
+
+    /// A link closed by the supervisor (a probe that failed, an interface lost) drops its attachment epoch with it, and the node's own
+    /// close event drops the rest, so neither grows with the links made over a long run.
+    #[test]
+    fn a_closed_link_leaves_no_epoch_or_activity_behind() {
+        let mut s = State::default();
+        let (peer, a, b) = ([1u8; 32], link_n(1), link_n(2));
+        s.link_to.insert(peer, a);
+        s.link_epoch.insert(a, 3);
+        s.link_epoch.insert(b, 4);
+        s.touch_link(a);
+        s.touch_link(b);
+        s.forget_failed_link(&peer, a);
+        assert!(!s.link_epoch.contains_key(&a), "the failed link's epoch is gone");
+        s.forget_closed_link(a);
+        s.forget_closed_link(b);
+        assert!(s.link_epoch.is_empty() && s.link_active.is_empty());
+        // Many links over a long run: nothing accumulates once each has closed.
+        for i in 0..5000u32 {
+            let l = link_n(i);
+            s.link_epoch.insert(l, 1);
+            s.touch_link(l);
+            s.forget_closed_link(l);
+        }
+        assert!(s.link_epoch.is_empty() && s.link_active.is_empty());
+    }
+
+    /// A probe is given 5 s, or four times the measured round trip time when that is more, 15 s on a Bluetooth link with a request on
+    /// it, and 30 s at the most.
+    #[test]
+    fn a_probe_is_given_four_round_trips_and_at_least_five_seconds() {
+        assert_eq!(probe_timeout(None, false), Duration::from_secs(5));
+        assert_eq!(probe_timeout(Some(40), false), Duration::from_secs(5));
+        assert_eq!(probe_timeout(Some(1250), false), Duration::from_secs(5));
+        assert_eq!(probe_timeout(Some(2000), false), Duration::from_secs(8));
+        assert_eq!(probe_timeout(Some(2000), true), Duration::from_secs(15));
+        assert_eq!(probe_timeout(Some(5000), true), Duration::from_secs(20));
+        assert_eq!(probe_timeout(Some(60_000), false), Duration::from_secs(30));
+    }
+
+    /// The asks for a better interface's path: none closer than 10 s, the first two gaps 10 s (a lost response costs a gap), then
+    /// 15 s, then backing off to a minute and no further; failed moves stretch it the same way.
+    #[test]
+    fn the_asks_for_a_better_path_are_10_to_15_s_apart_and_back_off_to_a_minute() {
+        let gaps: Vec<u64> = (1..=10).map(|n| reask_gap(n, 0).as_secs()).collect();
+        assert_eq!(gaps, vec![10, 10, 15, 15, 15, 30, 60, 60, 60, 60]);
+        assert!((0..40).all(|n| (10..=60).contains(&reask_gap(n, 0).as_secs())));
+        assert_eq!(reask_gap(1, 1).as_secs(), 30, "one failed move: 30 s");
+        assert_eq!(reask_gap(1, 2).as_secs(), 60);
+        assert_eq!(reask_gap(1, 9).as_secs(), 60, "a minute at most");
+        // Longer than the gap: an answer is still good at the next look.
+        assert!(HEARD_FRESH > Duration::from_secs(15) * 2, "HEARD_FRESH covers two ask gaps");
+        assert!(HEARD_FRESH < Duration::from_secs(60), "and is short of the minute a failed move waits");
+    }
+
+    /// A move whose new link came up no better than the old one holds that device's upgrades for at least a minute; an ordinary
+    /// failure backs off 10 s, 20 s, 40 s and a minute.
+    #[test]
+    fn a_new_link_no_better_than_the_old_holds_the_devices_upgrades_for_a_minute() {
+        let at = std::time::Instant::now();
+        let plain = |failures| Attempt { at, failures, hold: Duration::ZERO };
+        let secs: Vec<u64> = (1..=6).map(|f| upgrade_gap(&plain(f)).as_secs()).collect();
+        assert_eq!(secs, vec![10, 20, 40, 60, 60, 60]);
+        let flapped = Attempt { at, failures: 1, hold: NOT_BETTER_HOLD };
+        assert!(upgrade_gap(&flapped) >= Duration::from_secs(60), "a flap holds the upgrades for a minute");
+        assert!(NOT_BETTER_HOLD >= Duration::from_secs(60));
+        // The error that carries it is told apart from any other.
+        let e = anyhow::Error::new(NotBetter);
+        assert!(e.is::<NotBetter>() && !anyhow!("no link").is::<NotBetter>());
+    }
+
+    /// One link request per destination at a time: an arming a move made is never cleared by an ordinary attempt between its arming
+    /// and its request. The two sides below are the two critical sections as the node runs them (the move arms, then sends; the
+    /// ordinary attempt clears, then sends), each under the destination's lock, 300 times over on several threads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_arming_is_only_ever_seen_by_the_attempt_that_made_it() {
+        use prns_core::routing::links::establish::via;
+        let scope = 90_001;
+        let destination = DestinationHash::new([7; 16]);
+        let other = DestinationHash::new([8; 16]);
+        let better = iface(InterfaceKind::TcpClient, "armed-for");
+        let state = Arc::new(Mutex::new(State::default()));
+        let lock = state.lock().unwrap().establish_lock(&destination);
+        assert!(Arc::ptr_eq(&lock, &state.lock().unwrap().establish_lock(&destination)), "one lock per destination");
+        assert!(!Arc::ptr_eq(&lock, &state.lock().unwrap().establish_lock(&other)), "another destination has its own");
+        let crossed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..300 {
+            let (state_a, crossed) = (state.clone(), crossed.clone());
+            tasks.push(tokio::spawn(async move {
+                let lock = state_a.lock().unwrap().establish_lock(&destination);
+                let _one = lock.lock().await;
+                let token = via::establish_via(scope, &destination, better);
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_micros(200)).await;
+                // The arming must still be there when the request is sent.
+                if !via::cancel_via(scope, &destination, token) {
+                    crossed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                let lock = state.lock().unwrap().establish_lock(&destination);
+                let _one = lock.lock().await;
+                via::cancel_all_via(scope, &destination);
+                tokio::task::yield_now().await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(crossed.load(std::sync::atomic::Ordering::SeqCst), 0, "no attempt cleared another's arming");
+        via::clear_node(scope);
     }
 
     /// After the tries ran out, an announce (or path response) or an interface coming up starts them again; a device that is
