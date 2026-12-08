@@ -21,6 +21,9 @@ pub const DIAL_RETRY_TTL_MS: u64 = 10_000;
 pub const DIAL_FAILED_RETRY_TTL_MS: u64 = 5_000;
 pub const DIAL_PAUSE_MS: u64 = 5_000;
 pub const GROUP_MISMATCH_RETRY_TTL_MS: u64 = 60_000;
+// Cache: a link closed as a duplicate of one already held to the same peer is not dialled again for a minute (was the 5 s suppress
+// backoff, which re-dialled and re-closed the same peer every few seconds and spent airtime for nothing).
+pub const DUPLICATE_RETRY_TTL_MS: u64 = 60_000;
 pub const KEEPER_DUEL_WINDOW_MS: u64 = 5_000;
 /// Total connection greeting budget; adapters enforce it with their runtime's monotonic clock.
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
@@ -104,6 +107,7 @@ enum BackoffKind {
     Suppressed,
     FailedDial,
     GroupMismatch,
+    Duplicate,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +124,7 @@ impl Backoff {
             BackoffKind::Suppressed => SUPPRESS_TTL_MS,
             BackoffKind::FailedDial => DIAL_FAILED_RETRY_TTL_MS,
             BackoffKind::GroupMismatch => GROUP_MISMATCH_RETRY_TTL_MS,
+            BackoffKind::Duplicate => DUPLICATE_RETRY_TTL_MS,
         }
     }
 
@@ -134,6 +139,9 @@ pub struct ConnectionPolicy<const MAX_PEERS: usize, const DIAL_TRACK: usize> {
     local_capabilities: super::handshake::LinkCapabilities,
     settled: [Option<SettledSlot>; MAX_PEERS],
     backoff: [Option<Backoff>; DIAL_TRACK],
+    // Cache: scan addresses we dialled, with the identity that answered. A peer's advertising address is not its connection address
+    // (and rotates), so the settled-address check alone cannot tell that a sighting is a peer we already hold a link to.
+    aliases: [Option<(BleAddress, BleIdentity)>; DIAL_TRACK],
     advertising: bool,
     scanning: bool,
     dial_pause_until_ms: u64,
@@ -149,6 +157,7 @@ impl<const MAX_PEERS: usize, const DIAL_TRACK: usize> ConnectionPolicy<MAX_PEERS
             local_capabilities: local.capabilities,
             settled: [None; MAX_PEERS],
             backoff: [None; DIAL_TRACK],
+            aliases: [None; DIAL_TRACK],
             advertising: false,
             scanning: false,
             dial_pause_until_ms: 0,
@@ -209,6 +218,7 @@ impl<const MAX_PEERS: usize, const DIAL_TRACK: usize> ConnectionPolicy<MAX_PEERS
         let dialable = self.settled_count() < MAX_PEERS
             && now_ms >= self.dial_pause_until_ms
             && self.find_settled_by_address(address).is_none()
+            && !self.sighting_is_settled_peer(address)
             && self.backoff_ready(address, now_ms);
         #[cfg(feature="cache-diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=2u64,phaseCode=5u64,outcomeCode=if dialable {0u64}else{5u64},reasonCode=if self.settled_count()>=MAX_PEERS {31u64}else{0u64});
@@ -228,10 +238,11 @@ impl<const MAX_PEERS: usize, const DIAL_TRACK: usize> ConnectionPolicy<MAX_PEERS
     ) {
         self.handshaking = self.handshaking.saturating_sub(1);
         let dialed = matches!(origin, Origin::Dialed);
+        let identity = established.identity;
         if dialed {
             self.clear_backoff(address);
+            self.learn_alias(address, identity);
         }
-        let identity = established.identity;
         let role = role_for(origin);
         let (plan, can_upgrade) = match established.transport {
             EstablishedTransport::Native {
@@ -285,7 +296,7 @@ impl<const MAX_PEERS: usize, const DIAL_TRACK: usize> ConnectionPolicy<MAX_PEERS
                 now_ms.saturating_sub(incumbent.settled_at_ms) < KEEPER_DUEL_WINDOW_MS;
             let challenger_wins = keeper && !incumbent.keeper && incumbent_recent;
             if !challenger_wins {
-                self.upsert_backoff(address, BackoffKind::Suppressed, now_ms);
+                self.upsert_backoff(address, BackoffKind::Duplicate, now_ms);
                 if dialed {
                     self.dial_pause_until_ms = now_ms.saturating_add(DIAL_PAUSE_MS);
                 }
@@ -412,6 +423,32 @@ impl<const MAX_PEERS: usize, const DIAL_TRACK: usize> ConnectionPolicy<MAX_PEERS
         self.settled
             .iter()
             .position(|slot| slot.is_some_and(|peer| peer.identity == identity))
+    }
+
+    fn sighting_is_settled_peer(&self, address: BleAddress) -> bool {
+        self.aliases.iter().flatten().any(|(alias, identity)| {
+            *alias == address && self.find_settled_by_identity(*identity).is_some()
+        })
+    }
+
+    fn learn_alias(&mut self, address: BleAddress, identity: BleIdentity) {
+        if let Some(entry) = self
+            .aliases
+            .iter_mut()
+            .find(|entry| entry.is_some_and(|(alias, _)| alias == address))
+        {
+            *entry = Some((address, identity));
+            return;
+        }
+        if let Some(entry) = self.aliases.iter_mut().find(|entry| entry.is_none()) {
+            *entry = Some((address, identity));
+            return;
+        }
+        // Full: forget the oldest.
+        self.aliases.rotate_left(1);
+        if let Some(last) = self.aliases.last_mut() {
+            *last = Some((address, identity));
+        }
     }
 
     fn find_settled_by_address(&self, address: BleAddress) -> Option<usize> {

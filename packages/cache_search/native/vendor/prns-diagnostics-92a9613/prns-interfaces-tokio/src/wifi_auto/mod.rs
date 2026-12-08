@@ -2691,7 +2691,9 @@ fn gateway_for(routes: &HashMap<u32, IpAddr>, index: u32) -> Option<IpAddr> {
     routes.get(&index).copied()
 }
 
-#[cfg(not(target_os = "ios"))]
+// Cache: netdev reads /sys/class/net for every interface; an Android app is denied that (SELinux), and this runs each rebind cycle.
+// Android and iOS report the inventory as unavailable; interface discovery there goes through getifaddrs (if-addrs).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn platform_gateway_inventory() -> GatewayInventory {
     Ok(netdev::get_interfaces()
         .iter()
@@ -2699,7 +2701,7 @@ fn platform_gateway_inventory() -> GatewayInventory {
         .collect())
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 fn platform_gateway_inventory() -> GatewayInventory {
     Err(GatewayInventoryUnavailable)
 }
@@ -2855,7 +2857,7 @@ async fn next_discovery_snapshot(
 }
 
 /// Prefer an IPv4 default gateway, then IPv6; a hosted AP with no default route is skipped.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn gateway_addr(iface: &netdev::Interface) -> Option<IpAddr> {
     let gateway = iface.gateway.as_ref()?;
     gateway
@@ -2979,6 +2981,13 @@ mod tests {
 
     const TEST_DISCOVERY_CAPACITY: NonZeroU8 = NonZeroU8::new(8).unwrap();
     const TEST_FRAME_CAP: usize = 2_048;
+
+    // Runs only on the Android and iOS targets: the inventory must not touch sysfs (netdev) there.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[test]
+    fn gateway_inventory_is_unavailable_without_sysfs_on_mobile() {
+        assert!(platform_gateway_inventory().is_err());
+    }
 
     fn data_report(
         received: usize,

@@ -3653,7 +3653,7 @@ impl Inner {
                             // A window has verified: the class of this link is read again. If it no longer carries this file (mobile data
                             // turned on for a big kind), the fetch stops here and waits for Wi-Fi; what verified stays for the resume.
                             if !self.class_allows(self.class_of(peer), &sh.id, entry.size) {
-                                if let Some(t)=self.run.lock().unwrap().transfer.as_mut(){if *bytes>t.done {t.done=*bytes;}}
+                                if let Some(t)=self.run.lock().unwrap().transfer.as_mut(){if *bytes > t.done { t.done = *bytes; }}
                                 failed = Some("waiting for a link that carries it".to_string());
                                 too_slow = true;
                                 break;
