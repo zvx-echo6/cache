@@ -1,6 +1,8 @@
 //! The bundle: what one beat sends to one member, and the table of the newest record per member that it is built from.
 
-use crate::position::{unix_time, Position, PositionError, POSITION_LEN};
+use crate::position::{cell, distance_m, unix_time, Position, PositionError, MOVE_M, POSITION_LEN};
+use crate::store::Precision;
+use std::cmp::Reverse;
 use cache_store::keys::PublicKey;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -22,6 +24,13 @@ pub const FUTURE_S: u64 = 60;
 pub const RESEND_BEATS: u32 = 3;
 /// A record counts as news (worth a send of its own) for this many beats after it is learned, counting the beat it arrived in.
 pub const NEWS_BEATS: u32 = 3;
+/// Flag bit (low nibble of the first byte) of a whole-table snapshot frame; a bundle has none.
+pub const SNAPSHOT_FLAG: u8 = 0x01;
+/// The most records one snapshot frame holds (36,015 bytes with the header).
+pub const MAX_SNAPSHOT_RECORDS: usize = 2000;
+/// Rings of the "near the target" rank, in metres: a record whose fix is closer than 1.6 km to the target ranks first, then 3.2, 6.4 and
+/// 12.8 km; anything farther, without a fix, or with no known position for the target shares the last ring.
+pub const RING_M: [f64; 4] = [1600.0, 3200.0, 6400.0, 12_800.0];
 
 /// A member's tag on the wire: the first 4 bytes of blake3 of the device key.
 pub type MemberTag = [u8; 4];
@@ -85,16 +94,25 @@ pub fn encode(h: &Header, records: &[Record]) -> Result<Vec<u8>, BundleError> {
 
 /// Reads a payload; anything malformed is an error and nothing from it is used.
 pub fn decode(b: &[u8]) -> Result<(Header, Vec<Record>), BundleError> {
+    read(b, 0, MAX_PAYLOAD)
+}
+
+/// Reads a snapshot frame (see [`Table::snapshot`]): the 15-byte header with [`SNAPSHOT_FLAG`] set, then 1 to 2,000 records.
+pub fn decode_snapshot(b: &[u8]) -> Result<(Header, Vec<Record>), BundleError> {
+    read(b, SNAPSHOT_FLAG, HEADER_LEN + MAX_SNAPSHOT_RECORDS * RECORD_LEN)
+}
+
+fn read(b: &[u8], flags: u8, max_len: usize) -> Result<(Header, Vec<Record>), BundleError> {
     if b.len() < HEADER_LEN {
         return Err(BundleError::TooShort);
     }
-    if b.len() > MAX_PAYLOAD || !(b.len() - HEADER_LEN).is_multiple_of(RECORD_LEN) {
+    if b.len() > max_len || !(b.len() - HEADER_LEN).is_multiple_of(RECORD_LEN) {
         return Err(BundleError::BadLength);
     }
     if b[0] >> 4 != VERSION {
         return Err(BundleError::BadVersion);
     }
-    if b[0] & 0x0f != 0 {
+    if b[0] & 0x0f != flags {
         return Err(BundleError::BadFlags);
     }
     let n = (b.len() - HEADER_LEN) / RECORD_LEN;
@@ -115,9 +133,14 @@ pub fn decode(b: &[u8]) -> Result<(Header, Vec<Record>), BundleError> {
     Ok((h, out))
 }
 
+/// How a record ranks in a bundle (smaller first): rest not news, not moving, ring, newest, tag.
+type RankKey = (bool, bool, usize, Reverse<u32>, MemberTag);
+
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     pos: Position,
+    /// The record this one replaced, kept to tell whether the member is moving.
+    prev: Option<Position>,
     /// The beat number in which this record was last replaced by a newer one.
     learned: u32,
 }
@@ -177,8 +200,12 @@ impl Table {
                 Some(e) => pos.t > e.pos.t || (pos.t == e.pos.t && pos.hops < e.pos.hops),
             };
             if better {
-                let learned = if self.entries.get(&r.tag).is_some_and(|e| e.pos.t == pos.t) { self.entries[&r.tag].learned } else { self.beat };
-                self.entries.insert(r.tag, Entry { pos, learned });
+                let (learned, prev) = match self.entries.get(&r.tag) {
+                    Some(e) if e.pos.t == pos.t => (e.learned, e.prev),
+                    Some(e) => (self.beat, Some(e.pos)),
+                    None => (self.beat, None),
+                };
+                self.entries.insert(r.tag, Entry { pos, prev, learned });
                 taken += 1;
             }
         }
@@ -205,19 +232,56 @@ impl Table {
         self.get(tag).map(|p| now.saturating_sub(unix_time(p.t)) >= MAX_AGE_S)
     }
 
-    /// The records for one bundle to `target`, at most 14: `own` first (if any), then news newest first, then the rest newest first.
+    /// Whether the member is moving: its last two records, both sharing a fix and at most 30 minutes apart, differ by more than 100 m
+    /// (Approximate: by a grid cell). The newer one must itself be at most 30 minutes old, which `bundle_for` already requires.
+    fn is_moving(e: &Entry) -> bool {
+        let Some(prev) = e.prev else { return false };
+        let (Some(a), Some(b)) = (prev.fix(), e.pos.fix()) else { return false };
+        if e.pos.t.saturating_sub(prev.t) as u64 > MAX_AGE_S {
+            return false;
+        }
+        if prev.precision == Precision::Approx || e.pos.precision == Precision::Approx {
+            cell(a.0, a.1) != cell(b.0, b.1)
+        } else {
+            distance_m(a, b) > MOVE_M
+        }
+    }
+
+    /// Whether the member is moving, by the rule of `bundle_for`'s first rank.
+    pub fn moving(&self, tag: &MemberTag) -> bool {
+        self.entries.get(tag).is_some_and(Self::is_moving)
+    }
+
+    /// The ring (0 nearest) of a record's fix around the target's last known position; the last ring when either is unknown.
+    fn ring(target_at: Option<(i32, i32)>, e: &Entry) -> usize {
+        match (target_at, e.pos.fix()) {
+            (Some(t), Some(p)) => {
+                let d = distance_m(t, p);
+                RING_M.iter().position(|&r| d < r).unwrap_or(RING_M.len())
+            }
+            _ => RING_M.len(),
+        }
+    }
+
+    /// The records for one bundle to `target`, at most 14: `own` first (if any), then news, then the rest.
     ///
-    /// News is a record learned within the last NEWS_BEATS beats. A record is left out if it is older than 30 minutes, has reached 8
-    /// hops, is the target's own, or the same or a newer one was sent to this target within the last 3 beats. What is returned is
-    /// counted as sent to `target`.
+    /// News is a record learned within the last NEWS_BEATS beats. Within news, and within the rest, records are ranked by
+    /// 1. members moving (see [`Table::moving`]) before members standing still;
+    /// 2. then nearer to the target's own last known position first, in rings of 1.6, 3.2, 6.4 and 12.8 km (no known position for
+    ///    the target, or no fix in the record: the last ring);
+    /// 3. then newest first (ties by tag).
+    ///
+    /// A record is left out if it is older than 30 minutes, has reached 8 hops, is the target's own, or the same or a newer one was
+    /// sent to this target within the last 3 beats. What is returned is counted as sent to `target`.
     pub fn bundle_for(&mut self, target: &MemberTag, own: Option<&Position>, now: u64) -> Vec<Record> {
         let mut out = Vec::with_capacity(MAX_RECORDS);
         if let Some(p) = own {
             out.push(Record { tag: self.own, pos: *p });
         }
         let beat = self.beat;
-        let mut news = Vec::new();
-        let mut rest = Vec::new();
+        let target_at = self.entries.get(target).and_then(|e| e.pos.fix());
+        // (is news, not moving, ring, newest first, tag)
+        let mut ranked: Vec<(RankKey, Record)> = Vec::new();
         for (tag, e) in &self.entries {
             if tag == target || e.pos.hops >= MAX_HOPS || now.saturating_sub(unix_time(e.pos.t)) > MAX_AGE_S {
                 continue;
@@ -225,16 +289,54 @@ impl Table {
             if self.sent.get(&(*target, *tag)).is_some_and(|&(b, t)| beat - b < RESEND_BEATS && t >= e.pos.t) {
                 continue;
             }
-            let rec = Record { tag: *tag, pos: e.pos };
-            if beat - e.learned < NEWS_BEATS { news.push(rec) } else { rest.push(rec) }
+            let key = (beat - e.learned >= NEWS_BEATS, !Self::is_moving(e), Self::ring(target_at, e), Reverse(e.pos.t), *tag);
+            ranked.push((key, Record { tag: *tag, pos: e.pos }));
         }
-        news.sort_by(|a, b| b.pos.t.cmp(&a.pos.t).then(a.tag.cmp(&b.tag)));
-        rest.sort_by(|a, b| b.pos.t.cmp(&a.pos.t).then(a.tag.cmp(&b.tag)));
-        out.extend(news.into_iter().chain(rest).take(MAX_RECORDS - out.len()));
+        ranked.sort_by_key(|a| a.0);
+        out.extend(ranked.into_iter().map(|(_, r)| r).take(MAX_RECORDS - out.len()));
         for r in out.iter().filter(|r| r.tag != self.own) {
             self.sent.insert((*target, r.tag), (beat, r.pos.t));
         }
         out
+    }
+
+    /// Every record that can be passed on, as one frame for a whole-table swap over an open link (carried as a Resource by the
+    /// caller): the 15-byte header (`h` with [`SNAPSHOT_FLAG`] set in place of its flags) and then up to 2,000 records of 18 bytes,
+    /// `own` first, the rest newest first. Passable means the same as for a bundle (at most 30 minutes old, below 8 hops), without
+    /// the resend rule. `None` if there is nothing to send. Sending it does not count as "sent" for the bundle rule.
+    pub fn snapshot(&self, h: &Header, own: Option<&Position>, now: u64) -> Option<Vec<u8>> {
+        let mut recs: Vec<Record> = own.map(|p| Record { tag: self.own, pos: *p }).into_iter().collect();
+        let mut rest: Vec<Record> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.pos.hops < MAX_HOPS && now.saturating_sub(unix_time(e.pos.t)) <= MAX_AGE_S)
+            .map(|(tag, e)| Record { tag: *tag, pos: e.pos })
+            .collect();
+        rest.sort_by(|a, b| b.pos.t.cmp(&a.pos.t).then(a.tag.cmp(&b.tag)));
+        recs.extend(rest);
+        recs.truncate(MAX_SNAPSHOT_RECORDS);
+        if recs.is_empty() {
+            return None;
+        }
+        let mut v = Vec::with_capacity(HEADER_LEN + recs.len() * RECORD_LEN);
+        v.push(VERSION << 4 | SNAPSHOT_FLAG);
+        v.extend_from_slice(&h.group);
+        v.extend_from_slice(&h.roster_version.to_be_bytes());
+        v.extend_from_slice(&h.epoch.to_be_bytes());
+        for r in &recs {
+            v.extend_from_slice(&r.tag);
+            v.extend_from_slice(&r.pos.to_bytes());
+        }
+        Some(v)
+    }
+
+    /// Takes a snapshot frame received at `now`: every record gets the same checks and the same hop raise as in [`Table::ingest`]. Returns
+    /// the header (the caller checks the group, roster version and epoch against its own, as for a bundle) and how many records
+    /// replaced or added one. A malformed frame is an error and nothing from it is used.
+    pub fn ingest_snapshot(&mut self, bytes: &[u8], now: u64) -> Result<(Header, usize), BundleError> {
+        let (h, recs) = decode_snapshot(bytes)?;
+        let taken = self.ingest(&recs, now);
+        Ok((h, taken))
     }
 
     /// Whether any record held is news (learned within the last NEWS_BEATS beats).
@@ -246,7 +348,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::position::EPOCH_2026;
+    use crate::position::{snap, EPOCH_2026};
     use crate::store::Precision;
 
     const NOW: u64 = EPOCH_2026 + 10_000;
@@ -431,5 +533,215 @@ mod tests {
         assert_eq!(b.len(), 14);
         assert_eq!(b[0].tag, tg(0));
         assert!(encode(&hdr(), &b).is_ok());
+    }
+    // ---- capacity: priorities and snapshots ----
+
+    const L: i32 = 436_000_000;
+    const LON: i32 = -1_162_000_000;
+    /// 1e-7 degrees of latitude per 100 m, about.
+    const M100: i32 = 8_983;
+
+    fn at(n: u8, t: u32, lat: i32, lon: i32) -> Record {
+        Record { tag: tg(n), pos: Position::sharing(lat, lon, t, 3, Precision::Exact) }
+    }
+    fn order(v: &[Record]) -> Vec<u8> {
+        v.iter().map(|r| r.tag[0]).collect()
+    }
+
+    #[test]
+    fn moving_means_over_100_m_or_a_grid_cell_within_30_minutes() {
+        let now_rel = (NOW - EPOCH_2026) as u32;
+        let still = |first: Record, second: Record| {
+            let mut t = table();
+            t.ingest(&[first], NOW);
+            t.ingest(&[second], NOW);
+            t.moving(&tg(1))
+        };
+        assert!(still(at(1, now_rel - 100, L, LON), at(1, now_rel, L + M100 * 102 / 100, LON)));
+        assert!(!still(at(1, now_rel - 100, L, LON), at(1, now_rel, L + M100 * 97 / 100, LON)));
+        // Only one record: not moving. A first record that is itself a pause notice or too far back does not count.
+        let mut t = table();
+        t.ingest(&[at(1, now_rel, L, LON)], NOW);
+        assert!(!t.moving(&tg(1)) && !t.moving(&tg(9)));
+        let paused = Record { tag: tg(1), pos: Position::paused(now_rel - 100, EPOCH_2026 + 99_999) };
+        assert!(!still(paused, at(1, now_rel, L + 10 * M100, LON)));
+        assert!(!still(at(1, now_rel - 1990, L, LON), at(1, now_rel - 10, L + 10 * M100, LON)));
+        assert!(still(at(1, now_rel - 1700, L, LON), at(1, now_rel - 10, L + 10 * M100, LON)));
+        // Approximate: a change of grid cell, not 100 m.
+        let (clat, clon) = snap(L, LON);
+        let ap = |lat, lon, t| Record { tag: tg(1), pos: Position::sharing(lat, lon, t, 3, Precision::Approx) };
+        assert!(!still(ap(clat, clon, now_rel - 100), ap(clat + 1000, clon + 1000, now_rel)));
+        assert!(still(ap(clat, clon, now_rel - 100), ap(clat + 200_000, clon, now_rel)));
+        // A record that arrives twice (equal t, fewer hops) does not make the member look still.
+        let mut t = table();
+        t.ingest(&[at(1, now_rel - 100, L, LON), at(1, now_rel, L + 10 * M100, LON)], NOW);
+        t.ingest(&[at(1, now_rel, L + 10 * M100, LON)], NOW);
+        assert!(t.moving(&tg(1)));
+    }
+
+    #[test]
+    fn bundles_rank_moving_then_near_then_newest_inside_news_and_inside_the_rest() {
+        let now_rel = (NOW - EPOCH_2026) as u32;
+        let far = L + 9_000_000; // about 100 km north
+        let build = |aged: bool| {
+            let mut t = table();
+            // The target (30) is at (L, LON). Members 1..=5 have an earlier record, then a current one.
+            let mut firsts = vec![at(30, now_rel - 5, L, LON)];
+            let seconds = [
+                at(1, now_rel - 10, L + 1000, LON),      // still, near, newest of the still ones
+                at(2, now_rel - 9, far + M100 * 3, LON), // moving, far
+                at(3, now_rel - 20, L + 5000 + M100 * 3, LON), // moving, near
+                at(4, now_rel - 8, far, LON),            // still, far, newest overall
+                at(5, now_rel - 30, L + 2000, LON),      // still, near, older than 1
+            ];
+            let prev = [L + 1000, far, L + 5000, far, L + 2000];
+            for (i, s) in seconds.iter().enumerate() {
+                firsts.push(at(s.tag[0], now_rel - 700 - i as u32, prev[i], LON));
+            }
+            t.ingest(&firsts, NOW);
+            if aged {
+                for _ in 0..3 {
+                    t.next_beat();
+                }
+            }
+            t.ingest(&seconds, NOW);
+            t
+        };
+        // All news: moving near, moving far, then still near newest first (1, 5), then still far (4).
+        let mut t = build(false);
+        assert_eq!(order(&t.bundle_for(&tg(30), None, NOW)), vec![3, 2, 1, 5, 4]);
+        // Same ranking in the rest.
+        let mut t = build(true);
+        t.next_beat();
+        t.next_beat();
+        t.next_beat();
+        assert_eq!(order(&t.bundle_for(&tg(30), None, NOW)), vec![3, 2, 1, 5, 4]);
+        // News still goes before the rest, however the rest ranks: a moving, near member learned long ago comes after a still,
+        // far one learned now.
+        let mut t = table();
+        t.ingest(&[at(30, now_rel - 5, L, LON), at(6, now_rel - 700, L, LON)], NOW);
+        t.ingest(&[at(6, now_rel - 100, L + 10 * M100, LON)], NOW);
+        for _ in 0..3 {
+            t.next_beat();
+        }
+        t.ingest(&[at(4, now_rel - 8, far, LON)], NOW);
+        assert_eq!(order(&t.bundle_for(&tg(30), None, NOW)), vec![4, 6]);
+        // With no known position for the target, near does not matter: moving first, then newest.
+        let mut t = build(false);
+        t.set_roster((0..=40).filter(|&n| n != 30).map(tg).chain([tg(31)]));
+        assert_eq!(order(&t.bundle_for(&tg(31), None, NOW)), vec![2, 3, 4, 1, 5]);
+        // Own record is still first and counts toward the 14.
+        let mut t = build(false);
+        let own = Position::sharing(1, 1, now_rel, 1, Precision::Exact);
+        assert_eq!(order(&t.bundle_for(&tg(30), Some(&own), NOW)), vec![0, 3, 2, 1, 5, 4]);
+    }
+
+    #[test]
+    fn the_resend_rule_still_applies_to_moving_members() {
+        let now_rel = (NOW - EPOCH_2026) as u32;
+        let mut t = table();
+        t.ingest(&[at(1, now_rel - 100, L, LON)], NOW);
+        t.ingest(&[at(1, now_rel - 50, L + 10 * M100, LON)], NOW);
+        assert!(t.moving(&tg(1)));
+        assert_eq!(t.bundle_for(&tg(30), None, NOW).len(), 1);
+        t.next_beat();
+        assert!(t.bundle_for(&tg(30), None, NOW).is_empty());
+        t.ingest(&[at(1, now_rel - 5, L + 20 * M100, LON)], NOW);
+        assert_eq!(t.bundle_for(&tg(30), None, NOW).len(), 1);
+    }
+
+    fn big(n: u32) -> MemberTag {
+        (n + 1).to_be_bytes()
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_and_is_checked_like_a_bundle() {
+        let now_rel = (NOW - EPOCH_2026) as u32;
+        let mut a = table();
+        a.ingest(&[rec(1, now_rel - 50, 0), rec(2, now_rel - 10, 0), rec(3, now_rel - 1801, 0), rec(4, now_rel, 7), rec(5, now_rel - 900, 2)], NOW);
+        // Held hops: 1, 1, 1, 8 (too many), 3. Member 3 is too old.
+        let own = Position::sharing(7, 7, now_rel, 1, Precision::Exact);
+        let bytes = a.snapshot(&hdr(), Some(&own), NOW).unwrap();
+        assert_eq!(bytes.len(), HEADER_LEN + 4 * RECORD_LEN);
+        assert_eq!(bytes[0], 0x11);
+        let (h, recs) = decode_snapshot(&bytes).unwrap();
+        assert_eq!((h.group, h.roster_version, h.epoch, h.flags), (hdr().group, hdr().roster_version, hdr().epoch, SNAPSHOT_FLAG));
+        assert_eq!(order(&recs), vec![0, 2, 1, 5]); // own first, then newest first
+        // Another member takes it in: the same checks as a bundle, and the hop count rises by one.
+        let mut b = Table::new(tg(2), (0..=40).map(tg));
+        assert_eq!(b.ingest_snapshot(&bytes, NOW).unwrap().1, 3); // its own record (2) is dropped
+        assert_eq!(b.get(&tg(0)).unwrap().hops, 1);
+        assert_eq!(b.get(&tg(1)).unwrap().hops, 2);
+        assert_eq!(b.get(&tg(5)).unwrap().hops, 4);
+        assert!(b.get(&tg(2)).is_none() && b.get(&tg(3)).is_none() && b.get(&tg(4)).is_none());
+        assert_eq!(b.ingest_snapshot(&bytes, NOW).unwrap().1, 0); // nothing newer the second time
+        // Not in the roster, and ahead of the clock: dropped.
+        let mut c = Table::new(tg(2), (0..=3).map(tg));
+        let mut ahead = a.clone();
+        ahead.ingest(&[rec(3, now_rel + 60, 0)], NOW);
+        let bytes2 = ahead.snapshot(&hdr(), None, NOW + 120).unwrap();
+        assert_eq!(c.ingest_snapshot(&bytes2, NOW).unwrap().1, 2); // 1 and 3 in (3 is exactly 60 s ahead); 2 is its own, 5 is not in this roster
+        assert!(c.get(&tg(5)).is_none() && c.get(&tg(3)).is_some());
+        let mut ahead = a.clone();
+        ahead.ingest(&[rec(3, now_rel + 61, 0)], NOW + 1);
+        let bytes3 = ahead.snapshot(&hdr(), None, NOW + 1).unwrap();
+        let mut c = Table::new(tg(2), (0..=3).map(tg));
+        assert_eq!(c.ingest_snapshot(&bytes3, NOW).unwrap().1, 1); // 3 is 61 s ahead: dropped
+        assert!(c.get(&tg(3)).is_none());
+        // Sending a snapshot does not use up the bundle rule.
+        let mut a2 = a.clone();
+        assert!(a2.snapshot(&hdr(), None, NOW).is_some());
+        assert_eq!(a2.bundle_for(&tg(30), None, NOW).len(), 3);
+        // Nothing passable: no frame.
+        assert!(table().snapshot(&hdr(), None, NOW).is_none());
+    }
+
+    #[test]
+    fn a_snapshot_and_a_bundle_are_not_mistaken_for_each_other() {
+        let now_rel = (NOW - EPOCH_2026) as u32;
+        let mut a = table();
+        a.ingest(&[rec(1, now_rel - 50, 0), rec(2, now_rel - 10, 0)], NOW);
+        let snap = a.snapshot(&hdr(), None, NOW).unwrap();
+        let bundle = encode(&hdr(), &[rec(1, 5, 0)]).unwrap();
+        assert_eq!(decode(&snap), Err(BundleError::BadFlags));
+        assert_eq!(decode_snapshot(&bundle), Err(BundleError::BadFlags));
+        let mut t = table();
+        assert_eq!(t.ingest_snapshot(&bundle, NOW).unwrap_err(), BundleError::BadFlags);
+        // Malformed frames are errors and nothing from them is used.
+        assert_eq!(t.ingest_snapshot(&[], NOW).unwrap_err(), BundleError::TooShort);
+        assert_eq!(t.ingest_snapshot(&snap[..HEADER_LEN], NOW).unwrap_err(), BundleError::Empty);
+        assert_eq!(t.ingest_snapshot(&snap[..snap.len() - 1], NOW).unwrap_err(), BundleError::BadLength);
+        let mut bad = snap.clone();
+        bad[0] = 0x21;
+        assert_eq!(t.ingest_snapshot(&bad, NOW).unwrap_err(), BundleError::BadVersion);
+        let mut bad = snap.clone();
+        bad[HEADER_LEN + 4 + 12] |= 0x80;
+        assert_eq!(t.ingest_snapshot(&bad, NOW).unwrap_err(), BundleError::Record(PositionError::ReservedBit));
+        assert!(t.get(&tg(1)).is_none() && t.get(&tg(2)).is_none());
+        for i in 0..300u32 {
+            let junk: Vec<u8> = (0..i * 7 % 700).map(|j| (i.wrapping_mul(31).wrapping_add(j * 17)) as u8).collect();
+            let _ = decode_snapshot(&junk);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_holds_at_most_2000_records() {
+        let now_rel = (NOW - EPOCH_2026) as u32;
+        let mut t = Table::new(big(0), (0..2100).map(big));
+        let recs: Vec<Record> = (1..2100u32).map(|n| Record { tag: big(n), pos: Position::sharing(n as i32, 1, now_rel - 1 - (n % 1500), 1, Precision::Exact) }).collect();
+        t.ingest(&recs, NOW);
+        let own = Position::sharing(1, 1, now_rel, 1, Precision::Exact);
+        let bytes = t.snapshot(&hdr(), Some(&own), NOW).unwrap();
+        assert_eq!(bytes.len(), HEADER_LEN + MAX_SNAPSHOT_RECORDS * RECORD_LEN);
+        assert_eq!(bytes.len(), 36_015);
+        let (_, back) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(back.len(), 2000);
+        assert_eq!(back[0].tag, big(0)); // own stays
+        assert!(back[1..].windows(2).all(|w| w[0].pos.t >= w[1].pos.t)); // the newest are kept
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(&[0u8; RECORD_LEN]);
+        assert_eq!(decode_snapshot(&longer), Err(BundleError::BadLength));
+        let mut other = Table::new(big(5), (0..2100).map(big));
+        assert_eq!(other.ingest_snapshot(&bytes, NOW).unwrap().1, 1999); // all but its own
     }
 }
