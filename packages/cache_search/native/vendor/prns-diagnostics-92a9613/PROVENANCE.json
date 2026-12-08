@@ -263,5 +263,26 @@
       }
     ],
     "test_target": "cache_rns/tests/linux_bluetooth_health.rs includes the exact production linux_health.rs, so its radio-free regressions run in the locked consumer graph."
+  },
+  "lane_m_followup": {
+    "base_cache": "12093acf",
+    "scope": "BLE connect-then-close loop: a peer already held is not dialled again (scan-address alias of a settled identity) and a closed duplicate backs the address off 60 s (DUPLICATE_RETRY_TTL_MS, was 5 s); Android/iOS no longer read /sys/class/net for the gateway inventory (netdev), interface discovery stays on getifaddrs. No wire change.",
+    "files": [
+      {
+        "path": "prns-core/src/interfaces/bluetooth_auto/mod.rs",
+        "base_cache_sha256": "8c56559cd039fdd72978298fcbcf418e8de3b513b4aba3f42bda1a4e87889ec9",
+        "current_sha256": "ad188d91e47d0d15867833388078007f71792694621ccc739ac041ea2180a879"
+      },
+      {
+        "path": "prns-core/src/interfaces/bluetooth_auto/policy.rs",
+        "base_cache_sha256": "f8808ceb3866ce3c4b6bbf7cbb10e6d244eac25d8cf156a6111a391815fb1b92",
+        "current_sha256": "748c7ab88836cb08d1ae4750b02b11ea99fcbd94d66cb54b63762425b51a4ceb"
+      },
+      {
+        "path": "prns-interfaces-tokio/src/wifi_auto/mod.rs",
+        "base_cache_sha256": "4eea7025e0bd77d50f0c857efee12d157d5bc58d12439530352847633bc71c8e",
+        "current_sha256": "0fb8d9a5ae45a3865367baa609adb935ff171f709152eeeb18143f0a2c226baa"
+      }
+    ]
   }
 }
