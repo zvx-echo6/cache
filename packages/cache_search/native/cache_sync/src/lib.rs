@@ -115,6 +115,16 @@ fn link_closed_line(name: &str, reason: &str, open_secs: Option<u64>, rtt_ms: Op
     format!("reticulum link to {name} closed: {reason}{after}{rtt}")
 }
 
+/// The cache.log line for a link that opened, a move up or relink that was tried, or an interface that went (cache_rns says what).
+/// With a device: `reticulum link to Pixel: opened on Wi-Fi, rtt 40 ms, opened by this device`; without one:
+/// `reticulum interface lost: Bluetooth, 1 link(s) on it closed`.
+fn link_event_line(name: Option<&str>, head: &str, tail: &str) -> String {
+    match name {
+        Some(n) => format!("reticulum {head} {n}: {tail}"),
+        None => format!("reticulum {head}: {tail}"),
+    }
+}
+
 /// The cache.log line for a linked device's route that moved to another entry point or interface. `from` is what taught it
 /// (cache_rns says "an announce" or "a path response"; Prns's announce event does not tell the two apart, so a heard announce
 /// is always "an announce").
@@ -4096,6 +4106,10 @@ impl Serve for Inner {
         say(&link_closed_line(&self.peer_name(peer), reason, open_secs, rtt_ms));
     }
 
+    fn link_event(&self, peer: Option<&str>, head: &str, tail: &str) {
+        say(&link_event_line(peer.map(|p| self.peer_name(p)).as_deref(), head, tail));
+    }
+
     fn route_moved(&self, peer: &str, now: &str, was: &str, from: &str) {
         say(&route_moved_line(&self.peer_name(peer), now, was, from));
     }
@@ -5332,7 +5346,7 @@ impl SyncEngine {
                 }
                 let free = st.index.as_ref().and_then(|i| i.free_bytes);
                 json!({
-                    "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": if st.connection_state==ConnectionState::Idle {st.via.clone().or(p.via.clone())} else {st.via.clone()}, "live": st.connection_state==ConnectionState::Connected && st.last_seen.is_some(), "error": st.error,
+                    "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": inner.net.current_via(&p.id).or_else(|| if st.connection_state==ConnectionState::Idle {st.via.clone().or(p.via.clone())} else {st.via.clone()}), "live": st.connection_state==ConnectionState::Connected && st.last_seen.is_some(), "error": st.error,
                     "connection_state":st.connection_state,
                     "last_inbound_ms":st.inbound_seen,"inbound_via":st.inbound_via,
                     "recovery_late":st.recovery_late,"recovery_elapsed_ms":st.recovery_elapsed_ms,
@@ -5702,6 +5716,19 @@ mod former_tests {
             route_moved_line("Pixel", "Wi-Fi", "other", "a path response"),
             "reticulum route to Pixel now through Wi-Fi (was other), from a path response"
         );
+    }
+
+    #[test]
+    fn the_link_event_lines_say_the_device_or_nothing() {
+        assert_eq!(
+            link_event_line(Some("Pixel"), "link to", "opened on Bluetooth, rtt 240 ms, opened by the other device"),
+            "reticulum link to Pixel: opened on Bluetooth, rtt 240 ms, opened by the other device"
+        );
+        assert_eq!(
+            link_event_line(Some("iPhone"), "move up to", "moved from Bluetooth to prns.cached.info:4242, rtt 80 ms"),
+            "reticulum move up to iPhone: moved from Bluetooth to prns.cached.info:4242, rtt 80 ms"
+        );
+        assert_eq!(link_event_line(None, "interface lost", "Bluetooth, 1 link(s) on it closed"), "reticulum interface lost: Bluetooth, 1 link(s) on it closed");
     }
 
     #[test]

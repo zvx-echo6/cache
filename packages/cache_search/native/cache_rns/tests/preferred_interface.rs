@@ -28,6 +28,9 @@ struct Echo {
     closed: Mutex<Vec<PublicKey>>,
     /// Why each of those was told closed.
     reasons: Mutex<Vec<String>>,
+    /// Every link event told, as "head | tail", and every route move told, as the entry address it moved to.
+    events: Mutex<Vec<String>>,
+    moves: Mutex<Vec<String>>,
 }
 impl Handler for Echo {
     fn request(&self, _: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
@@ -40,6 +43,12 @@ impl Handler for Echo {
         })
     }
     fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    fn link_event(&self, _: Option<PublicKey>, head: &str, tail: &str) {
+        self.events.lock().unwrap().push(format!("{head} | {tail}"));
+    }
+    fn route_moved(&self, _: PublicKey, now: &str, _: &str, _: cache_rns::RouteFrom) {
+        self.moves.lock().unwrap().push(now.to_string());
+    }
     fn link_closed(&self, peer: PublicKey, reason: &str, _: Option<u64>, _: Option<u64>) {
         self.reasons.lock().unwrap().push(reason.to_string());
         self.closed.lock().unwrap().push(peer);
@@ -595,4 +604,68 @@ async fn losing_ip_forgets_the_interfaces_before_the_links_are_dropped_and_no_li
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(p.a.test_relink_attempts() >= 1, "the relink did try");
+}
+
+/// Every link open, move up, relink and lost interface is told to the handler (the app logs them), and the via of the device is the
+/// interface of its open link, before and after the move up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_opens_and_move_ups_are_told_and_the_via_is_the_open_links() {
+    let p = pair().await;
+    let key = p.kb.public();
+    let (addr1, addr2) = (format!("127.0.0.1:{}", p.ports[0]), format!("127.0.0.1:{}", p.ports[1]));
+    p.entries(false, true);
+    until("A hears B through e2", 40, || p.a.reachable(&key)).await;
+    assert_eq!(p.linked().await, Some(e("e2")));
+    assert_eq!(p.a.link_via_now(&key), Some(e("e2")));
+    let opened = format!("link to | opened on {addr2}, rtt");
+    assert!(p.a_echo.events.lock().unwrap().iter().any(|l| l.starts_with(&opened) && l.ends_with("opened by this device")), "open told: {:?}", p.a_echo.events.lock().unwrap());
+
+    p.entries(true, true);
+    until("the link moves to e1", 30, || p.a.link_via_now(&key) == Some(e("e1"))).await;
+    let events = p.a_echo.events.lock().unwrap().clone();
+    println!("EVENTS {events:#?}");
+    assert!(events.iter().any(|l| l.starts_with(&format!("move up to | trying {addr2} -> {addr1}"))), "trying told: {events:?}");
+    assert!(events.iter().any(|l| l.starts_with(&format!("move up to | moved from {addr2} to {addr1}, rtt"))), "moved told: {events:?}");
+
+    // The better rnsd is lost: the interface and the relink are told.
+    p.entries(false, true);
+    until("the link is on e2 again", 30, || p.a.link_via_now(&key) == Some(e("e2"))).await;
+    let events = p.a_echo.events.lock().unwrap().clone();
+    assert!(events.iter().any(|l| l.starts_with("interface lost | ") && l.contains(&addr1)), "interface lost told: {events:?}");
+    assert!(events.iter().any(|l| l.starts_with("relink to | attempt 1")), "relink told: {events:?}");
+    assert!(events.iter().any(|l| l.starts_with(&format!("relink to | made on {addr2}"))), "relink result told: {events:?}");
+}
+
+/// An announce on a lower-ranked interface does not replace a fresh route on a higher-ranked one; the lower route takes over at once
+/// when the higher interface goes away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_announce_on_a_lower_interface_does_not_replace_a_fresh_route_and_losing_the_better_falls_to_it_at_once() {
+    let p = pair().await;
+    let key = p.kb.public();
+    let (addr1, addr2) = (format!("127.0.0.1:{}", p.ports[0]), format!("127.0.0.1:{}", p.ports[1]));
+    // e1 stands for the relay (rank 3 here), e2 for Bluetooth (rank 1).
+    p.a.test_set_rank("e2", 1);
+    p.entries(true, true);
+    until("A hears B", 40, || p.a.reachable(&key)).await;
+    assert!(p.b.test_announce_on("e2").await);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(p.b.test_announce_on("e1").await);
+    until("the route is e1", 10, || p.a.via(&key) == Some(e("e1"))).await;
+    p.a_echo.moves.lock().unwrap().clear();
+
+    // BLE announces, four times in six seconds, as on the phones.
+    for _ in 0..4 {
+        assert!(p.b.test_announce_on("e2").await);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(p.a.via(&key), Some(e("e1")), "a BLE announce replaced the fresh relay route");
+    }
+    println!("PRNS TABLE after the BLE announces: route leaves by {:?}; Cache holds {:?}", p.a.test_route_entry(&key).await, p.a.via(&key));
+    assert!(!p.a_echo.moves.lock().unwrap().iter().any(|m| *m == addr2), "no route move to BLE was told: {:?}", p.a_echo.moves.lock().unwrap());
+
+    // The relay interface goes away: the BLE route takes over at once.
+    let t = Instant::now();
+    p.a.set_entry_points(&[entry("e2", p.ports[1], 1)]);
+    until("the route falls to e2", 10, || p.a.via(&key) == Some(e("e2"))).await;
+    println!("FALL TO LOWER route took over {:.1} s after the better interface was lost (from {addr1})", t.elapsed().as_secs_f64());
+    assert!(t.elapsed() < Duration::from_secs(10));
 }

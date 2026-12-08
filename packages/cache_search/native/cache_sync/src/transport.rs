@@ -176,6 +176,11 @@ pub trait Transport: Send + Sync + 'static {
     fn reached_over_rns(&self, _peer: &str) -> bool {
         false
     }
+    /// What the open link to a linked device is on, as the status says it ("wifi", "bluetooth", "entry:<id>", "reticulum"); `None`
+    /// when no link is open (the status then falls back to the last contact proof).
+    fn current_via(&self, _peer: &str) -> Option<String> {
+        None
+    }
     /// The class of the link to a linked device, for what this device asks of it. A path nothing is known against counts as Fast.
     fn speed(&self, _peer: &str) -> Speed {
         Speed::Fast
@@ -333,6 +338,9 @@ pub trait Serve: Send + Sync + 'static {
     fn asked(&self, peer: &str);
     /// A Reticulum link to or from a linked device closed (cache_rns says why): the app's log says it.
     fn link_closed(&self, _peer: &str, _reason: &str, _open_secs: Option<u64>, _rtt_ms: Option<u64>) {}
+    /// A link opened, a move up or relink was tried, or an interface went (cache_rns): the app's log says it. The line is
+    /// `reticulum {head} {name}: {tail}`.
+    fn link_event(&self, _peer: Option<&str>, _head: &str, _tail: &str) {}
     /// A linked device's route over Reticulum now goes through another entry point or interface (`from`: what taught it).
     fn route_moved(&self, _peer: &str, _now: &str, _was: &str, _from: &str) {}
     /// A Reticulum link was lost (an interface went, or a link closed or failed a check): what waits for a link may try again now.

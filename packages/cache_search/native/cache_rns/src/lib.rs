@@ -358,6 +358,10 @@ pub trait Handler: Send + Sync + 'static {
     /// A link was lost (an interface went, or a link closed or failed a check): what waits for a link may try again now. Called from
     /// the node's own tasks: do not block.
     fn links_lost(&self) {}
+    /// A link was opened, a move up to a better interface was tried, a link was made again, or an interface went (cache.log, same
+    /// path as [`Handler::link_closed`]). `head` and `tail` make the line `reticulum {head} {name}: {tail}` (no name: `reticulum
+    /// {head}: {tail}`); `peer` is the linked device it is about. Called from the node's own tasks: do not block.
+    fn link_event(&self, _peer: Option<PublicKey>, _head: &str, _tail: &str) {}
     /// The route to a linked device now goes through a different interface or entry point than before (`now` and `was` read like
     /// "host:port", "Wi-Fi" or "other"), learned from `from`. Called once per change, never for the first route learned, from the
     /// node's event task or a path request: do not block.
@@ -439,6 +443,8 @@ struct State {
     heard: HashMap<[u8; 32], Via>,
     /// The interface each linked device's announce was last heard on: what is forgotten with that interface when it goes.
     heard_iface: HashMap<[u8; 32], InterfaceId>,
+    /// When `heard_iface` was last heard from: a route held on a better interface is held only while this is within HEARD_FRESH.
+    heard_at: HashMap<[u8; 32], std::time::Instant>,
     /// Devices whose link was lost and is being made again, and how that stands ([`link_supervisor`]).
     relink: HashMap<[u8; 32], link_supervisor::Relink>,
     /// Wakes the link supervisor ahead of its next look.
@@ -488,6 +494,9 @@ struct State {
     entries: HashMap<String, Slot>,
     /// The interface of each attached entry point, back to its id.
     iface_entry: HashMap<InterfaceId, String>,
+    /// The address of an entry point's interface that went (detached or lost), by interface, so the line that says it went can name
+    /// it. Bounded: cleared when it holds more than 64.
+    gone_iface: HashMap<InterfaceId, String>,
     /// The most a file may be to go through each entry point (bytes), by entry id ([`RnsNode::set_entry_caps`]). An entry with no
     /// number here has no cap.
     caps: HashMap<String, u64>,
@@ -853,6 +862,7 @@ impl SetupContext {
         if tokio::time::Instant::now()>=deadline {return Err(anyhow::Error::new(ContactDeadline("link setup deadline".into())));}
         let registry=self.registry.upgrade().ok_or_else(||anyhow!("link setup retired"))?;
         let registry=registry.lock().unwrap();
+        let opened:Option<(String,Option<Arc<dyn Handler>>)>;
         if !self.active.load(std::sync::atomic::Ordering::Acquire)
             || !registry.get(peer.as_bytes()).is_some_and(|flight|Arc::ptr_eq(&flight.token,&self.token)) {
             bail!("link setup retired");
@@ -868,8 +878,12 @@ impl SetupContext {
             s.link_to.insert(*peer.as_bytes(), link);
             s.link_info.entry(link).or_insert((std::time::Instant::now(), None));
             owned.committed=true;
+            opened=Some((iface_label(&s,established.attached_interface),s.handler.clone()));
         }
         drop(registry);
+        if let Some((label,handler))=opened {
+            link_event(&handler,Some(peer.as_bytes()),"link to",&format!("opened on {label}, rtt {rtt} ms, opened by this device"));
+        }
         #[cfg(feature="diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=9u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64);
         Ok(link)
@@ -1448,6 +1462,12 @@ impl RnsNode {
                             // An announce proves nothing about who sent it (it is empty): it only says a stored
                             // destination can be reached, and on what.
                             // The state lock is held in this block only (a guard may not live across the awaits below).
+                            let online_ifaces: HashSet<InterfaceId> = handle
+                                .interfaces()
+                                .iter()
+                                .filter(|i| matches!(i.connection, ConnectionState::Connected | ConnectionState::Degraded))
+                                .map(|i| i.id)
+                                .collect();
                             let (hit, again, moved) = {
                             let mut s = state.lock().unwrap();
                             let hit = s
@@ -1458,11 +1478,17 @@ impl RnsNode {
                             let mut again = None;
                             let mut moved = None;
                             if let Some(k) = hit {
-                                moved = note_route(&mut s, k, &via);
-                                // A device heard for the first time is not "again": the round every device makes at its start, and the
-                                // notices, cover it (and a round at that instant can ask before the link can be made).
-                                s.heard.insert(k, via);
-                                s.heard_iface.insert(k, iface);
+                                // An announce on a lower-ranked interface does not replace a route on a higher-ranked one that is
+                                // still up and was heard within HEARD_FRESH (Prns's table is last-announce-wins; Cache's view is not).
+                                let held = outranked_by_route(&s, &k, iface, &online_ifaces);
+                                if !held {
+                                    moved = note_route(&mut s, k, &via);
+                                    // A device heard for the first time is not "again": the round every device makes at its start, and
+                                    // the notices, cover it (and a round at that instant can ask before the link can be made).
+                                    s.heard.insert(k, via);
+                                    s.heard_iface.insert(k, iface);
+                                    s.heard_at.insert(k, std::time::Instant::now());
+                                }
                                 // An announce or path response from a device whose tries ran out starts them again.
                                 s.wake_gave_up(Some(&k));
                                 let now = std::time::Instant::now();
@@ -1599,6 +1625,7 @@ impl RnsNode {
                                 // The one exception: a device that used to be linked and whose hello is signed correctly
                                 // is told "not linked" (so it can learn it was unlinked).
                                 let mut _verdict=ProviderVerdict::MissingIdentity;
+                                let mut opened_in: Option<([u8; 32], String, Option<u64>)> = None;
                                 let reply = identity.and_then(|id| {
                                     let Some((device,sig))=parse_hello(&data) else { _verdict=ProviderVerdict::MalformedHello; return None; };
                                     let mut s = state.lock().unwrap();
@@ -1608,7 +1635,11 @@ impl RnsNode {
                                     }
                                     if s.peers.contains(device.as_bytes()) {
                                         _verdict=ProviderVerdict::CurrentPeerAccepted;
-                                        s.verified.insert(token.link_id, (*device.as_bytes(), id));
+                                        let first = s.verified.insert(token.link_id, (*device.as_bytes(), id)).is_none();
+                                        if first {
+                                            let label = s.link_iface.get(&token.link_id).map_or("an unknown interface".to_string(), |i| iface_label(&s, *i));
+                                            opened_in = Some((*device.as_bytes(), label, s.link_info.get(&token.link_id).and_then(|i| i.1)));
+                                        }
                                         // The round trip time this link came up with is this end's measure of the device's link.
                                         if let Some((up, Some(ms))) = s.link_info.get(&token.link_id).copied() {
                                             speeds.set_accepted_rtt_at(&device, ms, up);
@@ -1622,6 +1653,10 @@ impl RnsNode {
                                         None
                                     }
                                 });
+                                if let Some((device, label, rtt)) = opened_in {
+                                    let rtt = rtt.map_or(String::new(), |r| format!(", rtt {r} ms"));
+                                    link_event(&Some(handler.clone()), Some(&device), "link to", &format!("opened on {label}{rtt}, opened by the other device"));
+                                }
                                 #[cfg(feature="diagnostics")]
                                 if observe_provider { request_diagnostics::provider(11,_verdict,diagnostic_link_token); }
                                 if matches!(_verdict,ProviderVerdict::CurrentPeerAccepted) {
@@ -2020,6 +2055,12 @@ impl RnsNode {
     /// What `peer`'s route comes in on (its first hop's interface): [`Via::Wifi`] only for Wi-Fi auto interfaces.
     pub fn via(&self, peer: &PublicKey) -> Option<Via> {
         self.state.lock().unwrap().heard.get(peer.as_bytes()).cloned()
+    }
+
+    /// What the interface of the link this device has open to `peer` is: the link it opened, else one the device opened to us that
+    /// checked out. `None` when no link is open. This is the path in use, which the status shows ahead of the last contact proof.
+    pub fn link_via_now(&self, peer: &PublicKey) -> Option<Via> {
+        current_link_via(&self.state.lock().unwrap(), peer.as_bytes())
     }
 
     /// What the node's own route to `destination` comes in on, from its routing table (the first hop's interface): the entry point
@@ -2775,6 +2816,30 @@ pub(crate) fn metered_class(class: Speed, metered: bool, via: Option<&Via>) -> S
     if metered && class == Speed::Fast && matches!(via, Some(Via::Entry(_))) { Speed::Medium } else { class }
 }
 
+/// The interface of the link open to `peer`: the one this device opened ([`State::link_to`]), else one the device opened to us whose
+/// hello checked out; `None` when there is none.
+fn current_link_via(s: &State, peer: &[u8; 32]) -> Option<Via> {
+    if let Some(v) = s.link_to.get(peer).and_then(|l| s.link_via.get(l)) {
+        return Some(v.clone());
+    }
+    s.verified.iter().filter(|(_, (d, _))| d == peer).find_map(|(l, _)| s.link_via.get(l).cloned())
+}
+
+/// The interface `interface` as the log names it: an entry point by its address, Wi-Fi, Bluetooth, or "other".
+pub(crate) fn iface_label(s: &State, interface: InterfaceId) -> String {
+    match (via_interface(s, interface), s.gone_iface.get(&interface)) {
+        (Via::Other, Some(addr)) => addr.clone(),
+        (via, _) => route_label(s, &via),
+    }
+}
+
+/// Tells the handler (if any) about a link event; never call with the state lock held.
+pub(crate) fn link_event(handler: &Option<Arc<dyn Handler>>, peer: Option<&[u8; 32]>, head: &str, tail: &str) {
+    if let Some(h) = handler {
+        h.link_event(peer.and_then(|p| PublicKey::from_bytes(p).ok()), head, tail);
+    }
+}
+
 /// How a route is named in the log: an entry point by its address, Wi-Fi, or anything else.
 fn route_label(s: &State, via: &Via) -> String {
     match via {
@@ -2815,6 +2880,17 @@ async fn follow_route(handle: &PrnsNodeHandle, speeds: &Speeds, peer: [u8; 32], 
     let Ok(peer) = PublicKey::from_bytes(&peer) else { return };
     let (hop, bluetooth) = (first_hop(handle, destination).await, first_hop_is_bluetooth(handle, destination).await);
     apply_first_hop(speeds, &peer, hop, bluetooth);
+}
+
+/// Whether an announce for `peer` that came in on `iface` must not replace the route Cache holds: that route is on an interface of
+/// a higher rank ([`link_supervisor::rank_of`]) that is still online and was heard within [`link_supervisor::HEARD_FRESH`]. A
+/// higher or equal rank replaces it; so does anything once that interface is gone or has been silent.
+fn outranked_by_route(s: &State, peer: &[u8; 32], iface: InterfaceId, online: &HashSet<InterfaceId>) -> bool {
+    let (Some(held), Some(at)) = (s.heard_iface.get(peer), s.heard_at.get(peer)) else { return false };
+    *held != iface
+        && online.contains(held)
+        && at.elapsed() <= link_supervisor::HEARD_FRESH
+        && link_supervisor::rank_of(s, iface) < link_supervisor::rank_of(s, *held)
 }
 
 /// Records where `peer`'s route goes through and returns `(now, was)` when that is a different place than the last one recorded
@@ -3195,6 +3271,8 @@ fn detach_entry(handle: &PrnsNodeHandle, s: &mut State, id: &str) {
     if let Some(iid) = slot.iid.take() {
         handle.forget_interface(iid);
         prns_core::routing::links::establish::via::forget_interface(s.scope, iid);
+        if s.gone_iface.len() > 64 { s.gone_iface.clear(); }
+        s.gone_iface.insert(iid, slot.wire.addr.clone());
         s.iface_entry.remove(&iid);
     }
     let me = Via::Entry(id.to_string());
@@ -3243,6 +3321,8 @@ fn drop_lost_entry(handle: &PrnsNodeHandle, s: &mut State, id: &str) -> Vec<([u8
     // Still not answering since the old connection was lost; a new connection (nothing seen on it yet) is attached in a moment.
     slot.t = Tracker { attached_at: Some(now), not_connected_since: Some(slot.t.not_connected_since.unwrap_or(now)), ..Default::default() };
     slot.reattach = Some((old, now));
+    if s.gone_iface.len() > 64 { s.gone_iface.clear(); }
+    s.gone_iface.insert(old, slot.wire.addr.clone());
     s.iface_entry.remove(&old);
     s.heard.retain(|_, v| *v != me);
     lost.into_iter().filter_map(|k| s.destination_of.get(&k).map(|d| (k, *d))).collect()
@@ -3330,6 +3410,60 @@ mod failure_hint_tests {
 #[cfg(test)]
 #[path = "../../vendor/prns-ffi-0.3.8/src/bluetooth_auto/listener_notify.rs"]
 mod listener_notify_tests;
+
+#[cfg(test)]
+mod link_via_now_tests {
+    use super::*;
+
+    #[test]
+    fn the_via_is_the_open_links_interface_bluetooth_then_the_entry_after_a_move_up() {
+        let peer = [7; 32];
+        let (ble, relay) = (LinkId::new([1; 16]), LinkId::new([2; 16]));
+        let mut s = State::default();
+        assert_eq!(current_link_via(&s, &peer), None, "no link, no via");
+        s.link_to.insert(peer, ble);
+        s.link_via.insert(ble, Via::Bluetooth);
+        assert_eq!(current_link_via(&s, &peer), Some(Via::Bluetooth));
+        // The move up: the device's link is now the one on the entry point.
+        s.link_via.insert(relay, Via::Entry("e1".into()));
+        s.link_to.insert(peer, relay);
+        assert_eq!(current_link_via(&s, &peer), Some(Via::Entry("e1".into())));
+        s.link_to.remove(&peer);
+        assert_eq!(current_link_via(&s, &peer), None);
+    }
+
+    #[test]
+    fn a_link_the_other_device_opened_counts_once_its_hello_checked_out() {
+        let peer = [7; 32];
+        let inbound = LinkId::new([3; 16]);
+        let mut s = State::default();
+        s.link_via.insert(inbound, Via::Wifi);
+        assert_eq!(current_link_via(&s, &peer), None, "an unverified link is nobody's");
+        s.verified.insert(inbound, (peer, IdentityHash::new([4; 16])));
+        assert_eq!(current_link_via(&s, &peer), Some(Via::Wifi));
+        assert_eq!(current_link_via(&s, &[8; 32]), None);
+    }
+
+    #[test]
+    fn a_lower_ranked_announce_is_held_only_while_the_better_interface_is_up_and_fresh() {
+        let peer = [7; 32];
+        let (wifi, ble) = (InterfaceId::from_channel_tag(InterfaceKind::AutoWifi, b"w"), InterfaceId::from_channel_tag(InterfaceKind::BluetoothPeer, b"b"));
+        let mut s = State::default();
+        let both: HashSet<InterfaceId> = [wifi, ble].into_iter().collect();
+        assert!(!outranked_by_route(&s, &peer, ble, &both), "no route yet");
+        s.heard_iface.insert(peer, wifi);
+        s.heard_at.insert(peer, std::time::Instant::now());
+        assert!(outranked_by_route(&s, &peer, ble, &both), "BLE does not replace a fresh Wi-Fi route");
+        assert!(!outranked_by_route(&s, &peer, wifi, &both), "the same interface refreshes it");
+        s.heard_iface.insert(peer, ble);
+        assert!(!outranked_by_route(&s, &peer, wifi, &both), "a better one replaces a worse one");
+        s.heard_iface.insert(peer, wifi);
+        let only_ble: HashSet<InterfaceId> = [ble].into_iter().collect();
+        assert!(!outranked_by_route(&s, &peer, ble, &only_ble), "the better interface is gone: the lower route takes over");
+        s.heard_at.insert(peer, std::time::Instant::now() - link_supervisor::HEARD_FRESH - Duration::from_secs(1));
+        assert!(!outranked_by_route(&s, &peer, ble, &both), "a stale route is replaced");
+    }
+}
 
 #[cfg(test)]
 mod link_incarnation_tests {
