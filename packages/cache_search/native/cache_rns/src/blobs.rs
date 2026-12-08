@@ -419,6 +419,7 @@ pub async fn fetch_diagnosed(
         if size == 0 {
             // An empty file: its size is learned as 0, which also means "not known yet" above, so without this the loop would
             // keep asking for windows past the end of nothing. The first reply is the whole file.
+            f.via=used_via;f.reply_at=Some(reply_at);f.reply_wall_ms=Some(reply_wall_ms);f.reply_owner=Some(used_owner);
             f.windows += 1;
             break;
         }
