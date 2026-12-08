@@ -25,6 +25,7 @@ use personal_rns::interfaces::{ConnectionState, IfacContext, IfacSize, Interface
 use announce_policy::{Carrier, ReadyInterface, Schedule};
 pub mod announce_policy;
 use personal_rns::identity::IdentityHash;
+use personal_rns::identity::{PrivateIdentityMaterial, PublicIdentityMaterial};
 use personal_rns::prelude::*;
 /// The wiping string an [`EntryPoint`]'s passphrase is held in.
 pub use personal_rns::prelude::Zeroizing;
@@ -60,6 +61,9 @@ pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
 /// Cache's Reticulum destination name: `cache.sync.v1`.
 pub const APP_NAME: &str = "cache";
 pub const ASPECTS: &[&str] = &["sync", "v1"];
+/// LXMF's delivery destination name (`lxmf.delivery`), registered on the device's identity next to `cache.sync.v1`.
+pub const LXMF_APP_NAME: &str = "lxmf";
+pub const LXMF_ASPECTS: &[&str] = &["delivery"];
 /// The Channel message type for notifications (below 0xf000, which RNS reserves).
 pub const NOTIFY_TYPE: MessageType = MessageType(0x0C01);
 
@@ -300,8 +304,40 @@ impl Iface {
 pub enum Asker {
     /// A linked device, proven by its identity on the link.
     Linked(PublicKey),
+    /// A device that is not linked but is in some group's roster ([`RnsNode::set_members`]), proven by its hello like a linked
+    /// device. It may use only the `/cache/group/` paths ([`GROUP_PATH_PREFIX`]); blob windows are not served to it yet.
+    Member(PublicKey),
     /// Not a linked device (only seen on open paths).
     Unlinked,
+}
+
+/// A group's id, as a roster names it.
+pub type GroupId = [u8; 16];
+/// A member's Reticulum public identity (X25519 then Ed25519 public keys, 64 bytes): what an LXMF message is addressed to
+/// and verified against.
+pub type Rid = [u8; 64];
+/// One device of a group roster: its device key, its Reticulum identity and the groups it is in.
+pub type MemberRow = (PublicKey, Rid, Vec<GroupId>);
+/// The request paths a [`Asker::Member`] may use, all of them under this prefix. The caller lists them in [`Config::paths`].
+pub const GROUP_PATH_PREFIX: &str = "/cache/group/";
+/// A group roster, asked of a member or linked device (the handler answers with the signed roster; a long one travels as a
+/// Resource, as any long reply does).
+pub const GROUP_ROSTER_PATH: &str = "/cache/group/roster";
+/// The table swap between two members over an open link ([`RnsNode::send_snapshot`]): the body is the sender's table (up to
+/// [`MAX_SNAPSHOT`] bytes) and the answer is the receiver's.
+pub const GROUP_SNAPSHOT_PATH: &str = "/cache/group/snapshot";
+/// The most a snapshot body may be.
+pub const MAX_SNAPSHOT: usize = 40 * 1024;
+
+/// How long a path request for an LXMF recipient may take, and how long one opportunistic packet waits for its receipt.
+const LXMF_PATH_WAIT: Duration = Duration::from_secs(8);
+const LXMF_SEND_WAIT: Duration = Duration::from_secs(60);
+
+/// A delivered opportunistic LXMF message: its id and the round trip time of the delivery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LxmfReceipt {
+    pub message_id: [u8; 32],
+    pub rtt_ms: u64,
 }
 
 /// What taught the node a route that moved ([`Handler::route_moved`]). Prns's announce event does not say whether an announce
@@ -349,6 +385,10 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
     fn notify(&self, from: PublicKey, body: Vec<u8>);
+    /// An LXMF message from a member arrived, its signature checked against the identity the roster lists for it, carrying a
+    /// `cache.v1` payload: the sender's identity, its device key and the payload bytes. Messages from anyone else, with a bad
+    /// signature or without a Cache payload never get here. Called from the node's event task: do not block.
+    fn lxmf(&self, _from_rid: Rid, _from_dev: PublicKey, _payload: Vec<u8>) {}
     /// A linked device recovered: an announce followed an observed closed link/failed request,
     /// or an authenticated request superseded an earlier failure. Silence alone is not failure. Called
     /// from the node's event task: do not block.
@@ -398,10 +438,26 @@ pub struct Config {
     /// For tests only, off in production: pairing announces are only ever sent on, and listed from, local Wi-Fi/LAN
     /// interfaces; with this on, TCP interfaces count as local so a loopback test can run.
     pub pair_local_tcp: bool,
+    /// The devices of the groups this device is in, linked or not ([`RnsNode::set_members`]): who may use the group paths without
+    /// being linked, and whose LXMF messages are read.
+    pub members: Vec<MemberRow>,
+}
+
+/// What the node keeps of one group member.
+#[derive(Clone)]
+struct MemberInfo {
+    rid: Rid,
+    groups: Vec<GroupId>,
 }
 
 #[derive(Default)]
 struct State {
+    /// The group members, by device key.
+    members: HashMap<[u8; 32], MemberInfo>,
+    /// Each member's `lxmf.delivery` hash (an LXMF message's source) back to its device key.
+    member_by_delivery: HashMap<[u8; 16], [u8; 32]>,
+    /// Link -> the member (not linked) whose hello checked out on it, and the identity that hello was for.
+    verified_members: HashMap<LinkId, ([u8; 32], IdentityHash)>,
     #[cfg(test)]
     setup_test: Option<Arc<SetupTest>>,
     /// This node's scope in the process-wide tables of Prns's `establish::via` patch (heard announces, armed link requests).
@@ -580,6 +636,7 @@ impl State {
         #[cfg(feature="diagnostics")]
         self.diagnostic_links.remove(&link);
         self.identity_on_link.remove(&link);
+        self.verified_members.remove(&link);
         if let Some((peer, _)) = self.verified.remove(&link) {
             // This inbound link may close after a newer outbound link was installed.
             if self.link_to.get(&peer).is_none_or(|current| *current == link) {
@@ -596,7 +653,7 @@ impl State {
 #[repr(u64)]
 enum ProviderVerdict {
     MissingIdentity=1, MalformedHello=2, InvalidSignature=3, CurrentPeerAccepted=4,
-    FormerPeerNotLinked=5, UnknownPeerSilentDrop=6, UnlinkedRequestSilentDrop=7, FormerRequestNotLinked=8,
+    FormerPeerNotLinked=5, UnknownPeerSilentDrop=6, UnlinkedRequestSilentDrop=7, FormerRequestNotLinked=8, MemberAccepted=9,
 }
 
 /// The exact link used by a successful request, kept inside Rust for result-owned cleanup.
@@ -679,6 +736,10 @@ enum Ev {
     },
     Pair {
         link: LinkId,
+        data: Vec<u8>,
+    },
+    /// A single packet to this device's `lxmf.delivery` destination, decrypted by the node.
+    Lxmf {
         data: Vec<u8>,
     },
 }
@@ -1010,6 +1071,8 @@ pub struct RnsNode {
     #[cfg(test)]
     automatic_close_submissions: std::sync::atomic::AtomicUsize,
     me: DestinationHash,
+    /// This device's `lxmf.delivery` destination.
+    lxmf_dest: DestinationHash,
     my_identity: IdentityHash,
     device: SecretKey,
     tcp_listeners: Vec<std::net::SocketAddr>,
@@ -1078,7 +1141,24 @@ impl RnsNode {
             .map_err(|e| anyhow!("bad destination name: {e:?}"))?;
         // The pairing pool (Nearby linking): random identities, never derived from the device key, each a destination
         // `cache.pair.v1` with empty announce data. Prns registers destinations only at start, so they are made here.
-        let mut destinations = vec![destination];
+        // `lxmf.delivery` on the same identity (owner decision 2026-12-08: never announced on a schedule; it answers path requests,
+        // which is how a sender learns the route and the identity to encrypt to). Single packets only: no direct links, no Resources.
+        let lxmf_destination = PreConfiguredDestination::Single {
+            resource_strategy: ResourceStrategy::AcceptNone,
+            maximum_request_bytes: Default::default(),
+            app_name: LXMF_APP_NAME,
+            aspects: LXMF_ASPECTS,
+            identity: Zeroizing::new(identity_secret_for(&cfg.device)),
+            announce_app_data: b"",
+            proof: ProofStrategy::ProveAll,
+            link_requests: LinkRequestPolicy::AcceptNone,
+            ratchet: RatchetPolicy::NoRatchets,
+            request_endpoints: ServeMyRequestEndpoints::No,
+        };
+        let lxmf_dest = lxmf_destination
+            .destination_hash()
+            .map_err(|e| anyhow!("bad lxmf destination name: {e:?}"))?;
+        let mut destinations = vec![destination, lxmf_destination];
         let mut pool: Vec<DestinationHash> = Vec::new();
         for _ in 0..nearby::POOL_SIZE {
             let mut secret = [0u8; 64];
@@ -1273,6 +1353,8 @@ impl RnsNode {
                                     link: link_id,
                                     data: data.to_vec(),
                                 },
+                                PrnsEvent::Message(Message::Delivered(personal_rns::routing::delivery::Delivery::Single(d)))
+                                    if d.destination == lxmf_dest => Ev::Lxmf { data: d.plaintext.to_vec() },
                                 _ => return,
                             };
                             let _ = tx.send(ev);
@@ -1413,6 +1495,8 @@ impl RnsNode {
             scope,
             handler: Some(handler.clone()),
             peers: cfg.peers.iter().map(|(p, _)| *p.as_bytes()).collect(),
+            members: member_table(&cfg.members).0,
+            member_by_delivery: member_table(&cfg.members).1,
             destination_of: cfg
                 .peers
                 .iter()
@@ -1525,6 +1609,11 @@ impl RnsNode {
                         }
                         Ev::PairAnnounce { destination, via, hops } => nearby.on_announce(destination, via, hops),
                         Ev::Pair { link, data } => nearby.on_message(link, &data),
+                        Ev::Lxmf { data } => {
+                            if let Some((rid, dev, payload)) = read_lxmf(&state, lxmf_dest, &data) {
+                                handler.lxmf(rid, dev, payload);
+                            }
+                        }
                         Ev::Established { link, rtt_ms, attached_interface } => {
                             let epoch = epoch_of(&handle, attached_interface);
                             let mut s = state.lock().unwrap();
@@ -1649,6 +1738,11 @@ impl RnsNode {
                                     } else if s.former.contains(device.as_bytes()) {
                                         _verdict=ProviderVerdict::FormerPeerNotLinked;
                                         Some(NOT_LINKED)
+                                    } else if s.members.contains_key(device.as_bytes()) {
+                                        // Not linked, but in a group roster: the hello is answered, and the link may use the group paths only.
+                                        _verdict=ProviderVerdict::MemberAccepted;
+                                        s.verified_members.insert(token.link_id, (*device.as_bytes(), id));
+                                        Some(&b"ok"[..])
                                     } else {
                                         _verdict=ProviderVerdict::UnknownPeerSilentDrop;
                                         None
@@ -1683,8 +1777,16 @@ impl RnsNode {
                                 let s = state.lock().unwrap();
                                 verified_device(&s, &token.link_id, identity)
                                     .map(Asker::Linked)
+                                    .or_else(|| verified_member(&s, &token.link_id, identity).map(Asker::Member))
                                     .unwrap_or(Asker::Unlinked)
                             };
+                            // A member may use the group paths only (blob windows of a group's items are not served yet): anything else is refused
+                            // in silence, as an unlinked device is, except the paths marked open.
+                            if matches!(asker, Asker::Member(_)) && !name.starts_with(GROUP_PATH_PREFIX) && !open.contains(&name) {
+                                #[cfg(feature="diagnostics")]
+                                if observe_provider { request_diagnostics::provider(12,ProviderVerdict::UnlinkedRequestSilentDrop,diagnostic_link_token); request_diagnostics::provider_done(12,diagnostic_link_token); }
+                                continue;
+                            }
                             if asker == Asker::Unlinked && !open.contains(&name) {
                                 // A device whose hello verified on this link but that has since been unlinked is told
                                 // "not linked" (its link predates the unlink, so no new hello will come).
@@ -1718,7 +1820,7 @@ impl RnsNode {
                                 let handle = handle.clone();
                                 let (handler, from) = (handler.clone(), match asker {
                                     Asker::Linked(p) => p,
-                                    Asker::Unlinked => continue,
+                                    Asker::Member(_) | Asker::Unlinked => continue,
                                 });
                                 // Over the cellular connection while this device is metered, the class is held to Medium (the link the
                                 // request came in on is the one that counts).
@@ -1791,7 +1893,8 @@ impl RnsNode {
                             let handle = handle.clone();
                             let speed = match asker {
                                 Asker::Linked(p) => speeds.serve_speed(&p),
-                                Asker::Unlinked => Speed::Fast,
+                                Asker::Member(_) | Asker::Unlinked => Speed::Fast,
+
                             };
                             let serving = link_supervisor::Inflight::new(&state, token.link_id);
                             let response=async move {
@@ -1901,6 +2004,7 @@ impl RnsNode {
             #[cfg(test)]
             automatic_close_submissions: std::sync::atomic::AtomicUsize::new(0),
             me,
+            lxmf_dest,
             my_identity,
             device: cfg.device.clone(),
             wifi: wifi_status,
@@ -2626,6 +2730,127 @@ impl RnsNode {
     }
 
 
+    /// This device's `lxmf.delivery` destination (registered next to `cache.sync.v1`, never announced on a schedule).
+    pub fn lxmf_destination(&self) -> DestinationHash {
+        self.lxmf_dest
+    }
+
+    /// Replaces the group members: each device's key, its Reticulum identity and the groups it is in. A listed device that is not
+    /// linked may use the `/cache/group/` request paths ([`Asker::Member`]), and an LXMF message from one is read
+    /// ([`Handler::lxmf`]).
+    pub fn set_members(&self, members: &[MemberRow]) {
+        let (table, by_delivery) = member_table(members);
+        let mut s = self.state.lock().unwrap();
+        s.members = table;
+        s.member_by_delivery = by_delivery;
+        // A hello that checked out for a device that has left every roster no longer counts.
+        let keep: HashSet<[u8; 32]> = s.members.keys().copied().collect();
+        s.verified_members.retain(|_, (d, _)| keep.contains(d));
+    }
+
+    /// The groups a device is a member of, as last given to [`RnsNode::set_members`].
+    pub fn member_groups(&self, member: &PublicKey) -> Vec<GroupId> {
+        self.state.lock().unwrap().members.get(member.as_bytes()).map(|m| m.groups.clone()).unwrap_or_default()
+    }
+
+    /// Sends a Cache message to the device with identity `to_rid` as one opportunistic LXMF packet: packed and signed by this
+    /// device, at most [`lxmf::MAX_OPPORTUNISTIC_PAYLOAD`] bytes, no link. A path to the recipient's `lxmf.delivery` destination is
+    /// asked for when there is none. Returns once the recipient's delivery receipt arrives (a receipt proves the packet reached its
+    /// node, not that the node accepted the message: a message from a device the recipient does not list is dropped there).
+    pub async fn send_lxmf(&self, to_rid: &Rid, payload: &[u8]) -> Result<LxmfReceipt> {
+        if payload.len() > lxmf::MAX_OPPORTUNISTIC_PAYLOAD {
+            bail!("the message is {} bytes; one packet carries at most {}", payload.len(), lxmf::MAX_OPPORTUNISTIC_PAYLOAD);
+        }
+        let to = PublicIdentityMaterial::from_bytes(*to_rid);
+        let dest = lxmf::delivery_hash(&to);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let me = PrivateIdentityMaterial::from_bytes(identity_secret_for(&self.device));
+        let packed = lxmf::pack_cache(&me, dest, timestamp, payload);
+        self.send_lxmf_packed(to_rid, &packed).await
+    }
+
+    /// [`RnsNode::send_lxmf`] for a message already packed ([`lxmf::pack_cache`]): the opportunistic form of `packed` goes out in one
+    /// packet to the `lxmf.delivery` destination of `to_rid`. (For a caller that packs its own, and for tests of what a receiver
+    /// refuses.)
+    pub async fn send_lxmf_packed(&self, to_rid: &Rid, packed: &lxmf::Packed) -> Result<LxmfReceipt> {
+        use personal_rns::engine::{SendSinglePacketFailure as F, SendSinglePacketRejection as R};
+        let dest = DestinationHash::new(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*to_rid)));
+        let data = packed.opportunistic();
+        let mut asked = false;
+        loop {
+            let sent = tokio::time::timeout(LXMF_SEND_WAIT, self.handle.send_single_packet(dest, data)).await;
+            match sent {
+                Ok(Ok(receipt)) => return Ok(LxmfReceipt { message_id: packed.message_id, rtt_ms: receipt.rtt.millis() }),
+                // No route yet: a path request is answered by the recipient with an announce of the destination, which also teaches
+                // this node the identity the packet is encrypted to. Asked once.
+                Ok(Err(personal_rns::SendError::Failed(F::Rejected(R::NoRouteToDestination)))) if !asked => {
+                    asked = true;
+                    match tokio::time::timeout(LXMF_PATH_WAIT, self.handle.request_path(dest)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => bail!("no path to the recipient: {e:?}"),
+                        Err(_) => bail!("no path to the recipient: no answer in time"),
+                    }
+                }
+                Ok(Err(e)) => bail!("not delivered: {e:?}"),
+                Err(_) => bail!("not delivered: no receipt in time"),
+            }
+        }
+    }
+
+    /// Asks a group member (a device that may not be linked) on `path`: a link to its `cache.sync.v1` destination, its identity, a
+    /// hello it answers as a member, then the request. The reply may be long (a Resource). `member` must be in the table given to
+    /// [`RnsNode::set_members`].
+    pub async fn request_member(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        let rid = self
+            .state
+            .lock()
+            .unwrap()
+            .members
+            .get(member.as_bytes())
+            .map(|m| m.rid)
+            .ok_or_else(|| anyhow!("not a group member"))?;
+        let identity_hash = PublicIdentityMaterial::from_bytes(rid).identity_hash();
+        let destination = personal_rns::routing::announce::derive_single_destination_hash(&identity_hash, APP_NAME, ASPECTS)
+            .map_err(|e| anyhow!("bad destination name: {e:?}"))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let work = async {
+            // The member's announce may not have been heard: a path request is answered with one.
+            let _ = self.handle.request_path(destination).await;
+            let link = self.handle.establish_link(destination).await.map_err(|e| anyhow!("not reachable: {e:?}"))?;
+            let out = async {
+                self.handle.identify(link, self.my_identity).await.map_err(|e| anyhow!("could not identify: {e:?}"))?;
+                let hello = self
+                    .handle
+                    .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
+                    .await
+                    .map_err(|e| anyhow!("no hello answer: {e:?}"))?;
+                if unpack_bin(hello.0)? != b"ok" {
+                    bail!("the other device does not list this device as a member");
+                }
+                let (reply, _) = self
+                    .handle
+                    .request_with_response_timeout(link, RequestPathHash::of(path), body, exact(timeout))
+                    .await
+                    .map_err(|e| anyhow!("the request failed: {e:?}"))?;
+                unpack_bin(reply)
+            }
+            .await;
+            let _ = self.handle.close_link(link);
+            out
+        };
+        tokio::time::timeout_at(deadline, work).await.map_err(|_| anyhow!("timed out"))?
+    }
+
+    /// The table swap between two members (G4b): sends `snapshot` (an opaque blob of at most [`MAX_SNAPSHOT`] bytes, a Resource on
+    /// the link as any body over one packet is) to `member` on [`GROUP_SNAPSHOT_PATH`] and returns the member's own table, which
+    /// its handler answers with. The engine makes and reads the bytes; this only carries them.
+    pub async fn send_snapshot(&self, member: &PublicKey, snapshot: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        if snapshot.len() > MAX_SNAPSHOT {
+            bail!("a snapshot is at most {MAX_SNAPSHOT} bytes");
+        }
+        self.request_member(member, GROUP_SNAPSHOT_PATH, snapshot, timeout).await
+    }
+
     /// Asks a device that is not linked yet (pairing), at a destination it gave out of band (the link code).
     pub async fn request_unlinked(
         &self,
@@ -2985,6 +3210,43 @@ fn verified_device(s: &State, link: &LinkId, identity: Option<IdentityHash>) -> 
         return None;
     }
     PublicKey::from_bytes(device).ok()
+}
+
+/// The member table and its `lxmf.delivery` index, from the rows a caller gives.
+type MemberTables = (HashMap<[u8; 32], MemberInfo>, HashMap<[u8; 16], [u8; 32]>);
+
+fn member_table(rows: &[MemberRow]) -> MemberTables {
+    let mut table = HashMap::new();
+    let mut by_delivery = HashMap::new();
+    for (dev, rid, groups) in rows {
+        by_delivery.insert(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*rid)), *dev.as_bytes());
+        table.insert(*dev.as_bytes(), MemberInfo { rid: *rid, groups: groups.clone() });
+    }
+    (table, by_delivery)
+}
+
+/// The member (not linked) whose hello checked out on `link`, if it still does: the identity on the link is the one the hello was
+/// for, and the device is still a member and still not linked.
+fn verified_member(s: &State, link: &LinkId, identity: Option<IdentityHash>) -> Option<PublicKey> {
+    let (device, hello_id) = s.verified_members.get(link)?;
+    if identity != Some(*hello_id) || s.peers.contains(device) || !s.members.contains_key(device) {
+        return None;
+    }
+    PublicKey::from_bytes(device).ok()
+}
+
+/// An LXMF packet's data (the destination hash is in the packet header, not in the data): the sender's identity, device key and
+/// Cache payload, when the sender is a listed member, the signature checks out and the message is a `cache.v1` one.
+fn read_lxmf(state: &Mutex<State>, dest: DestinationHash, data: &[u8]) -> Option<(Rid, PublicKey, Vec<u8>)> {
+    let source: [u8; lxmf::HASH_LEN] = data.get(..lxmf::HASH_LEN)?.try_into().ok()?;
+    let (dev, rid) = {
+        let s = state.lock().unwrap();
+        let dev = *s.member_by_delivery.get(&source)?;
+        (dev, s.members.get(&dev)?.rid)
+    };
+    let message = lxmf::unpack_opportunistic(dest.as_bytes(), data, &PublicIdentityMaterial::from_bytes(rid)).ok()?;
+    let payload = message.cache_payload()?.to_vec();
+    Some((rid, PublicKey::from_bytes(&dev).ok()?, payload))
 }
 
 /// True when the hello on `link` verified a device that is no longer linked but is in the former set.
@@ -3554,7 +3816,7 @@ mod repair_integration_tests {
         Config { device:key.clone(), interfaces:vec![iface],
             peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
             wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],
-            max_bytes:1024*1024,blobs:None,pair_local_tcp:false }
+            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new()}
     }
     #[tokio::test(flavor="multi_thread",worker_threads=4)]
     async fn failed_old_request_does_not_forget_authenticated_replacement() {
@@ -3643,7 +3905,7 @@ mod blob_link_ownership_tests {
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config=|key:&SecretKey,other:&SecretKey,iface:Iface,store:cache_store::Store| Config {
             device:key.clone(),interfaces:vec![iface],peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
-            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp:false,
+            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(),
         };
         let a=RnsNode::start(config(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),source.clone()),provider.clone()).await.unwrap();
         let b=RnsNode::start(config(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}")),sink.clone()),provider.clone()).await.unwrap();
@@ -3768,7 +4030,7 @@ mod route_receipt_tests {
         let akey=SecretKey::generate();let bkey=SecretKey::generate();
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let handler=Arc::new(Echo{admitted:tokio::sync::Notify::new(),release:Arc::new(tokio::sync::Notify::new()),contacts:std::sync::atomic::AtomicU64::new(0)});
-        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp:false};
+        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new()};
         let a=RnsNode::start(cfg(&akey,&bkey,Iface::TcpListen(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let b=RnsNode::start(cfg(&bkey,&akey,Iface::TcpConnect(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let result=async {
@@ -3914,7 +4176,7 @@ mod metered_link_tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = |key: &SecretKey, other: &SecretKey, iface: Iface, store: cache_store::Store| Config {
             device: key.clone(), interfaces: vec![iface], peers: vec![(other.public(), Some(destination_for(other).unwrap()))],
-            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false,
+            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(),
         };
         let a = RnsNode::start(config(&ka, &kb, Iface::TcpListen(format!("127.0.0.1:{port}")), source.clone()), Arc::new(Quiet)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka, Iface::TcpConnect(format!("127.0.0.1:{port}")), sink.clone()), Arc::new(Quiet)).await.unwrap();

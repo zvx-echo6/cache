@@ -171,7 +171,7 @@ mod tests {
     async fn node(key: &SecretKey) -> RnsNode {
         RnsNode::start(Config {
             device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
-            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(),
         }, Arc::new(NoRequests)).await.unwrap()
     }
 
