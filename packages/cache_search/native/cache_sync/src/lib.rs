@@ -29,6 +29,7 @@ mod runtime_tests;
 mod route_health_tests;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod test_round_trace;
+mod groups;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
 #[cfg(target_os = "android")]
@@ -905,6 +906,10 @@ struct Inner {
     diagnostic_generation: u64,
     dir: PathBuf,
     me: String,
+    /// This device's key: signs rosters and vouches for its Reticulum identity ([`groups`]).
+    device: SecretKey,
+    /// The groups this device is in ([`groups`]).
+    groups: groups::Groups,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -3979,6 +3984,12 @@ fn rns_ifaces(cfg: &Config, entries: &[entries::EntryPoint]) -> Vec<cache_rns::I
 impl Serve for Inner {
     fn connector_changed(self:Arc<Self>,observed:Instant){let mut pending=self.connector_pending.lock().unwrap();*pending=Some(pending.map_or(observed,|old|old.min(observed)));drop(pending);self.connector_wake.notify_one();}
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
+    fn group_request(self: Arc<Self>, peer: String, linked: bool, path: String, body: Vec<u8>) -> transport::BoxFut<'static, Result<Vec<u8>>> {
+        Box::pin(async move { self.groups_serve(&peer, linked, &path, &body).await })
+    }
+    fn group_lxmf(self: Arc<Self>, message_id: [u8; 32], from: String, payload: Vec<u8>) {
+        self.groups_lxmf(message_id, &from, &payload);
+    }
     fn authenticated_contact(&self,peer:&str,via:Option<String>){self.inbound_contact(peer,via,Instant::now());}
     fn authenticated_contact_at(&self,peer:&str,via:Option<String>,observed:Instant){self.inbound_contact(peer,via,observed);}
 
@@ -4343,6 +4354,8 @@ impl SyncEngine {
                 };
             }
         });
+        let groups_start = inner.clone();
+        rt.spawn(async move { groups_start.groups_fetch_all().await });
         let inner5 = inner.clone();
         rt.spawn(async move { inner5.notice_loop().await });
         let inner6 = inner.clone();
@@ -4422,11 +4435,14 @@ impl SyncEngine {
         let store = Blobs::new(raw);
         steps.step("blob store opened");
 
+        let (groups_state, groups_note) = groups::Groups::open(&cfg.dir);
         let inner = Arc::new(Inner {
             #[cfg(feature = "diagnostics")]
             diagnostic_generation: _diagnostic_generation,
             dir: cfg.dir.clone(),
             me: net.id(),
+            device: secret.clone(),
+            groups: groups_state,
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -4516,6 +4532,10 @@ impl SyncEngine {
             store_move: Mutex::new(None),
         });
         inner.save()?;
+        if let Some(n) = groups_note {
+            inner.note(n);
+        }
+        inner.groups_members_changed();
         steps.step("state saved");
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
@@ -4669,6 +4689,9 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
+            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" => groups::call(self, method, args),
+            #[cfg(feature = "test-hooks")]
+            "test_group_fetch" | "test_group_raw" | "test_group_chain" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {
                 // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.

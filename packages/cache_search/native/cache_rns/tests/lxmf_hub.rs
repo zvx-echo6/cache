@@ -55,14 +55,9 @@ fn hub() -> String {
                         on_event: |_event, _state| {},
                         interfaces: |_: &PrnsNodeHandle| {},
                         persistence: NoPersistence,
-                    })
-                    // An rnsd on a default interface does not search for a destination it has never heard announced; one set to
-                    // `gateway` or `access_point` mode does (RNS `DISCOVER_PATHS_FOR`). A device that is never announced on a schedule is
-                    // found only through the second kind.
-                    .with_protocol_policy(personal_rns::engine::EngineProtocolPolicy {
-                        recursive_path_request_default: personal_rns::engine::RecursivePathRequestDefault::Enabled,
-                        ..Default::default()
                     });
+                    // The hub is as an rnsd on a default interface: it does not search for a destination it has never heard announced
+                    // (path requests are not forwarded), so a device is found only because it announces both of its destinations.
                     let handle = node.handle();
                     let server = TcpServer::bind(format!("127.0.0.1:{port}")).await.unwrap();
                     let _guard = handle.supervise(server);
@@ -178,7 +173,7 @@ async fn members_pair() -> (Dev, Dev) {
     let (ka, kb) = (SecretKey::generate(), SecretKey::generate());
     let a = start(ka.clone(), &[], vec![row(&kb)]).await;
     let b = start(kb.clone(), &[], vec![row(&ka)]).await;
-    // Only `cache.sync.v1` is ever announced (a member's route is found by a path request, like an LXMF recipient's).
+    // `cache.sync.v1` and `lxmf.delivery` are both announced, which is how the hub (it does not forward path requests) knows both.
     let _ = a.node.announce().await;
     let _ = b.node.announce().await;
     (a, b)
@@ -306,3 +301,16 @@ async fn an_unknown_device_is_refused_on_the_group_paths() {
     assert_eq!(a.rec.asked(GROUP_ROSTER_PATH) + a.rec.asked(GROUP_SNAPSHOT_PATH), 0, "the handler never saw C");
 }
 
+
+/// The hub does not forward path requests (an rnsd's default), so a device's `lxmf.delivery` can be found only because the device
+/// announced it: B finds A's path, and an opportunistic message is delivered and acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lxmf_delivery_is_found_through_a_hub_that_does_not_forward_path_requests() {
+    let (a, b) = members_pair().await;
+    let dest = a.node.lxmf_destination();
+    assert!(b.node.find_path_dest(dest, Duration::from_secs(20)).await, "B finds a path to A's lxmf.delivery");
+    let receipt = b.node.send_lxmf(&rid_of(&a.key), b"found by its announce").await.expect("delivered with a receipt");
+    assert_eq!(receipt.message_id.len(), 32);
+    until("A hears B", 10, || !a.rec.lxmf.lock().unwrap().is_empty()).await;
+    assert_eq!(a.rec.lxmf.lock().unwrap()[0].2, b"found by its announce");
+}
