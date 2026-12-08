@@ -1,7 +1,8 @@
 //! The beat: how long it is, when this device sends inside it, who gets the bundle, and what goes in it. No clock and no network:
 //! every time is a parameter.
 
-use crate::bundle::{MemberTag, Record, Table};
+use crate::bundle::{MemberTag, Record, Table, MAX_AGE_S};
+use std::collections::HashMap;
 use crate::position::{own_record, Fix, LastSent, Position};
 use crate::roster::GroupId;
 use crate::store::{Precision, ShareState};
@@ -13,6 +14,8 @@ pub const MAX_BEAT_MS: u64 = 900_000;
 pub const FREE_MEMBERS: usize = 40;
 pub const JITTER_MS: i64 = 500;
 pub const MAX_FANOUT: usize = 3;
+/// While a link stays open, its table swap repeats at most once every this many beats.
+pub const SWAP_BEATS: u32 = 10;
 
 /// How fast the link is, from the Reticulum layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,12 +111,36 @@ pub struct Inputs<'a> {
 pub struct Beat {
     pub last: Option<LastSent>,
     cursor: usize,
+    /// Beats run so far.
+    beats: u32,
+    /// Per peer with an open link: the beat of the last swap, and the Unix time of the last question about it.
+    swaps: HashMap<MemberTag, (u32, u64)>,
 }
 
 impl Beat {
     /// `seed` starts the round-robin somewhere different on each device (for example from the slot hash).
     pub fn new(seed: u64) -> Self {
-        Self { last: None, cursor: seed as usize }
+        Self { last: None, cursor: seed as usize, beats: 0, swaps: HashMap::new() }
+    }
+
+    /// Whether to swap whole position tables with `peer` now, over a link that is open: yes on the first ask after the link opens,
+    /// then at most once every 10 beats while it stays open. Asking counts as swapping when the answer is yes. The caller asks
+    /// once per beat (or at the link open) for each open link, and calls [`Beat::link_closed`] when one closes; if a peer has not been
+    /// asked about for 30 minutes the link is taken to have been reopened.
+    pub fn swap_due(&mut self, peer: &MemberTag, now: u64) -> bool {
+        let beats = self.beats;
+        let due = match self.swaps.get(peer) {
+            None => true,
+            Some(&(last, asked)) => now.saturating_sub(asked) > MAX_AGE_S || beats.saturating_sub(last) >= SWAP_BEATS,
+        };
+        let last = if due { beats } else { self.swaps[peer].0 };
+        self.swaps.insert(*peer, (last, now));
+        due
+    }
+
+    /// The link to `peer` closed: the next open swaps at once.
+    pub fn link_closed(&mut self, peer: &MemberTag) {
+        self.swaps.remove(peer);
     }
 
     /// One beat at `now` (Unix seconds). Returns the bundles to send, each with its target; the caller frames them with a
@@ -125,6 +152,7 @@ impl Beat {
     pub fn run(&mut self, table: &mut Table, i: &Inputs) -> Vec<(MemberTag, Vec<Record>)> {
         let Inputs { share, fix, precision, one_hop, pick, now } = *i;
         table.next_beat();
+        self.beats = self.beats.wrapping_add(1);
         if share == ShareState::Off {
             return Vec::new();
         }
@@ -154,7 +182,7 @@ impl Beat {
 mod tests {
     use super::*;
     use crate::bundle::{decode, encode, Header};
-    use crate::position::EPOCH_2026;
+    use crate::position::{distance_m, EPOCH_2026};
     use cache_store::keys::SecretKey;
 
     #[test]
@@ -297,6 +325,41 @@ mod tests {
         assert_eq!(decode(&encode(&h, &out[0].1).unwrap()).unwrap().1, out[0].1);
     }
 
+    #[test]
+    fn swaps_happen_on_link_open_then_every_10_beats() {
+        let mut t = Table::new(tg(0), (0..5).map(tg));
+        let mut b = Beat::new(0);
+        let (p1, p2) = (tg(1), tg(2));
+        let mut now = NOW;
+        assert!(b.swap_due(&p1, now)); // link open
+        assert!(!b.swap_due(&p1, now)); // asking again in the same beat is no
+        let mut due_at = Vec::new();
+        for beat in 1..=35 {
+            now += 60;
+            b.run(&mut t, &inp(ShareState::Off, None, now));
+            if b.swap_due(&p1, now) {
+                due_at.push(beat);
+            }
+            if beat == 5 {
+                assert!(b.swap_due(&p2, now), "a second peer is independent"); // opens at beat 5
+            }
+            if beat == 14 {
+                assert!(!b.swap_due(&p2, now));
+            }
+            if beat == 15 {
+                assert!(b.swap_due(&p2, now), "10 beats after its own swap");
+            }
+        }
+        assert_eq!(due_at, vec![10, 20, 30]);
+        // A closed link swaps at once when it opens again.
+        b.link_closed(&p1);
+        assert!(b.swap_due(&p1, now));
+        assert!(!b.swap_due(&p1, now));
+        // A link not asked about for over 30 minutes counts as reopened.
+        assert!(b.swap_due(&p1, now + 1801));
+        assert!(!b.swap_due(&p1, now + 1802));
+    }
+
     // ---- the simulation ----
 
     struct Rng(u64);
@@ -319,20 +382,28 @@ mod tests {
         rng: Rng,
         now: u64,
         n: usize,
+        /// Snapshot frames sent and their total bytes.
+        snaps: usize,
+        snap_bytes: usize,
     }
 
     impl Net {
         /// `n` members; each has `contacts` random others one hop away. Everyone already holds everyone's record from 10 minutes ago.
         fn new(n: usize, contacts: usize, seed: u64) -> Self {
+            Self::with_old_positions(n, contacts, seed, &(0..n).map(|j| (j as i32, 0)).collect::<Vec<_>>())
+        }
+
+        /// As [`Net::new`], but the 10-minute-old records hold the given positions (1e-7 degrees).
+        fn with_old_positions(n: usize, contacts: usize, seed: u64, old_pos: &[(i32, i32)]) -> Self {
             let mut rng = Rng(seed);
             let now = NOW;
             let tables = (0..n).map(|i| Table::new(tg(i as u32), (0..n as u32).map(tg))).collect();
             let hop = (0..n).map(|i| (0..contacts).map(|_| tg(((i + 1 + rng.below(n - 1)) % n) as u32)).collect()).collect();
             let beats = (0..n).map(|_| Beat::new(rng.next())).collect();
-            let mut net = Self { tables, beats, hop, rng, now, n };
+            let mut net = Self { tables, beats, hop, rng, now, n, snaps: 0, snap_bytes: 0 };
             let old = (now - EPOCH_2026) as u32 - 600;
             for i in 0..n {
-                let recs: Vec<Record> = (0..n).filter(|&j| j != i).map(|j| Record { tag: tg(j as u32), pos: Position::sharing(j as i32, 0, old, 1, Precision::Exact) }).collect();
+                let recs: Vec<Record> = (0..n).filter(|&j| j != i).map(|j| Record { tag: tg(j as u32), pos: Position::sharing(old_pos[j].0, old_pos[j].1, old, 1, Precision::Exact) }).collect();
                 net.tables[i].ingest(&recs, now);
                 // Age the knowledge so it is not "news".
                 for _ in 0..5 {
@@ -345,12 +416,20 @@ mod tests {
         /// One beat (60 s) for everyone. `moving` members have a new fix, so their own record is due. Bundles go through the wire
         /// format and are delivered after everyone has sent.
         fn beat(&mut self, moving: &[usize]) {
+            let fix = Fix { lat: 436_000_000 + (self.now + 60 - NOW) as i32 * 100, lon: -1_162_000_000, accuracy: 3 };
+            let fixes: Vec<Option<Fix>> = (0..self.n).map(|i| moving.contains(&i).then_some(fix)).collect();
+            self.beat_fixes(&fixes, &[]);
+        }
+
+        /// One beat (60 s) where member `i` has the fix `fixes[i]` (none: nothing new). `links[i]` are the members `i` has an open link
+        /// to: when its [`Beat::swap_due`] says so, `i` sends that member its whole table as a snapshot frame, in the same delivery
+        /// round as the bundles.
+        fn beat_fixes(&mut self, fixes: &[Option<Fix>], links: &[Vec<usize>]) {
             self.now += 60;
             let mut mail: Vec<(usize, Vec<Record>)> = Vec::new();
-            for i in 0..self.n {
-                let fix = Fix { lat: 436_000_000 + (self.now - NOW) as i32 * 100, lon: -1_162_000_000, accuracy: 3 };
+            let mut swaps: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (i, &fix_in) in fixes.iter().enumerate().take(self.n) {
                 let pick = self.rng.next();
-                let fix_in = moving.contains(&i).then_some(fix);
                 let hop = self.hop[i].clone();
                 let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in, precision: Precision::Exact, one_hop: &hop, pick, now: self.now });
                 for (target, recs) in out {
@@ -358,9 +437,23 @@ mod tests {
                     let (_, back) = decode(&encode(&h, &recs).unwrap()).unwrap();
                     mail.push(((u32::from_be_bytes(target) - 1) as usize, back));
                 }
+                let now_rel = (self.now - EPOCH_2026) as u32;
+                for &peer in links.get(i).map(|l| l.as_slice()).unwrap_or(&[]) {
+                    if self.beats[i].swap_due(&tg(peer as u32), self.now) {
+                        let own = fix_in.map(|f| Position::sharing(f.lat, f.lon, now_rel, f.accuracy, Precision::Exact));
+                        let h = Header { flags: 0, group: [0; 8], roster_version: 1, epoch: 0 };
+                        let bytes = self.tables[i].snapshot(&h, own.as_ref(), self.now).unwrap();
+                        self.snap_bytes += bytes.len();
+                        self.snaps += 1;
+                        swaps.push((peer, bytes));
+                    }
+                }
             }
             for (to, recs) in mail {
                 self.tables[to].ingest(&recs, self.now);
+            }
+            for (to, bytes) in swaps {
+                self.tables[to].ingest_snapshot(&bytes, self.now).unwrap();
             }
         }
 
@@ -418,5 +511,109 @@ mod tests {
         }
         println!("SIM B (all 200 moving every beat): % of beat-1 positions held (or newer) after beats 1..8: {line:.1?}");
         assert!(line[7] > 50.0);
+    }
+
+    // ---- the geographic simulation (Sim B): 200 members in a 12 km square, all walking or driving at 3 m/s ----
+
+    /// What the all-moving simulation measured, after beats 1..=8.
+    struct GeoReport {
+        /// Percent of (holder, origin) pairs where the holder has the beat-1 position or a newer one.
+        all: Vec<f64>,
+        /// The same for origins within 1 mile of the holder (distance at beat 1).
+        near: Vec<f64>,
+        /// Mean age, in beats, of the record held for origins within 1 mile (the beat-k position is age 0).
+        near_age: Vec<f64>,
+        snaps: usize,
+        snap_bytes: usize,
+    }
+
+    const MILE_M: f64 = 1609.0;
+    const GEO_BEATS: usize = 8;
+
+    fn geo_sim(seed: u64, swaps: bool) -> GeoReport {
+        let n = 200;
+        let mut rng = Rng(seed);
+        // Start points in a 12 km square near Boise (1e-7 degrees); velocity 3 m/s on a random heading, per second in 1e-7 degrees.
+        let (lat0, lon0) = (436_000_000i64, -1_162_000_000i64);
+        let start: Vec<(i64, i64)> = (0..n).map(|_| (lat0 + rng.below(1_080_000) as i64, lon0 + rng.below(1_490_000) as i64)).collect();
+        let vel: Vec<(f64, f64)> = (0..n)
+            .map(|_| {
+                let a = (rng.below(3600) as f64 / 10.0).to_radians();
+                (a.cos() * 3.0 / 0.111_32, a.sin() * 3.0 / 0.111_32 / (43.6f64).to_radians().cos())
+            })
+            .collect();
+        let at = |i: usize, secs: f64| -> (i32, i32) { ((start[i].0 as f64 + vel[i].0 * secs) as i32, (start[i].1 as f64 + vel[i].1 * secs) as i32) };
+        let old: Vec<(i32, i32)> = (0..n).map(|i| at(i, -600.0)).collect();
+        let mut net = Net::with_old_positions(n, 4, seed ^ 0xabcd, &old);
+        let links: Vec<Vec<usize>> = if swaps { ring_links(n, &mut rng) } else { vec![Vec::new(); n] };
+        let since = (net.now + 60 - EPOCH_2026) as u32;
+        let near_pairs: Vec<(usize, usize)> = (0..n)
+            .flat_map(|r| (0..n).filter(move |&o| o != r).map(move |o| (r, o)))
+            .filter(|&(r, o)| distance_m(at(r, 60.0), at(o, 60.0)) <= MILE_M)
+            .collect();
+        let mut rep = GeoReport { all: Vec::new(), near: Vec::new(), near_age: Vec::new(), snaps: 0, snap_bytes: 0 };
+        for k in 1..=GEO_BEATS {
+            let fixes: Vec<Option<Fix>> = (0..n)
+                .map(|i| {
+                    let p = at(i, 60.0 * k as f64);
+                    Some(Fix { lat: p.0, lon: p.1, accuracy: 3 })
+                })
+                .collect();
+            net.beat_fixes(&fixes, &links);
+            let tot: usize = (0..n).map(|o| net.holders(o, since)).sum();
+            rep.all.push(tot as f64 / (n * n) as f64 * 100.0);
+            let held = near_pairs.iter().filter(|&&(r, o)| net.tables[r].get(&tg(o as u32)).is_some_and(|p| p.t >= since)).count();
+            rep.near.push(held as f64 / near_pairs.len() as f64 * 100.0);
+            let now_rel = (net.now - EPOCH_2026) as f64;
+            let age: f64 = near_pairs.iter().map(|&(r, o)| (now_rel - net.tables[r].get(&tg(o as u32)).map_or(now_rel - 3600.0, |p| p.t as f64)) / 60.0).sum();
+            rep.near_age.push(age / near_pairs.len() as f64);
+        }
+        rep.snaps = net.snaps;
+        rep.snap_bytes = net.snap_bytes;
+        rep
+    }
+
+    /// Every member linked to two others: one random ring through all members.
+    fn ring_links(n: usize, rng: &mut Rng) -> Vec<Vec<usize>> {
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            order.swap(i, rng.below(i + 1));
+        }
+        let mut links = vec![Vec::new(); n];
+        for w in 0..n {
+            let (a, b) = (order[w], order[(w + 1) % n]);
+            links[a].push(b);
+            links[b].push(a);
+        }
+        links
+    }
+
+    fn mean_of(reports: &[GeoReport], f: impl Fn(&GeoReport) -> &Vec<f64>) -> Vec<f64> {
+        (0..GEO_BEATS).map(|k| reports.iter().map(|r| f(r)[k]).sum::<f64>() / reports.len() as f64).collect()
+    }
+
+    #[test]
+    fn simulation_200_members_all_moving_geographic() {
+        let run = |swaps: bool| (0..3).map(|s| geo_sim(7 + s, swaps)).collect::<Vec<_>>();
+        let (i, ii) = (run(false), run(true));
+        let m = |r: &[GeoReport]| (mean_of(r, |x| &x.all), mean_of(r, |x| &x.near), mean_of(r, |x| &x.near_age));
+        let ((all_i, near_i, age_i), (all_ii, near_ii, age_ii)) = (m(&i), m(&ii));
+        println!("SIM B(i) priorities only, all 200 moving: all pairs % after beats 1..8: {all_i:.1?}");
+        println!("SIM B(i): near (<=1 mile) pairs %: {near_i:.1?}; mean age in beats of near records: {age_i:.2?}");
+        println!("SIM B(ii) priorities + swaps (2 open links each): all pairs % after beats 1..8: {all_ii:.1?}");
+        println!("SIM B(ii): near (<=1 mile) pairs %: {near_ii:.1?}; mean age in beats of near records: {age_ii:.2?}");
+        println!("SIM B(ii): {} snapshot frames, {} bytes in all (one swap per link, at the link open)", ii[0].snaps, ii[0].snap_bytes);
+        // Measured, 3 seeds, 200 members in 12 km, 3 m/s, 60 s beats (the "before" is the same simulation with the old ranking: newest
+        // first only). Before: all pairs 2.0 6.3 19.5 32.8 39.2 40.8 43.1 47.0; near pairs 1.8 5.8 18.5 31.1 37.6 39.3 41.9 45.8.
+        // B(i) all  : 2.0 6.3 19.5 33.0 41.4 46.5 51.4 56.3   near: 1.8 5.8 20.4 52.2 78.2 87.4 91.3 93.6
+        // B(ii) all : 3.0 10.0 25.4 36.6 43.2 48.2 53.0 57.8   near: 3.3 9.6 31.4 63.8 83.1 89.0 92.1 94.0
+        // Floors, a little under what was measured.
+        assert!(near_i[5] >= 82.0 && near_i[7] >= 90.0, "B(i) near: {near_i:.1?}");
+        assert!(all_i[7] >= 52.0, "B(i) all: {all_i:.1?}");
+        assert!(near_ii[5] >= 85.0 && near_ii[7] >= 91.0, "B(ii) near: {near_ii:.1?}");
+        assert!(all_ii[7] >= 54.0, "B(ii) all: {all_ii:.1?}");
+        // The swap helps most in the middle beats.
+        assert!(near_ii[2] >= near_i[2] + 5.0 && near_ii[3] >= near_i[3] + 7.0, "swap gain: {near_i:.1?} vs {near_ii:.1?}");
+        assert!(ii.iter().all(|r| r.snaps == 400), "every one of 200 members has 2 links, each swapped once in 8 beats");
     }
 }
