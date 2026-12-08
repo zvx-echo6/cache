@@ -1763,7 +1763,7 @@ mod enabled {
                     open_paths: vec![],
                     max_bytes: 64 * 1024,
                     blobs: None,
-                    pair_local_tcp: false,
+                    pair_local_tcp: false, members: Vec::new(),
                 };
                 let a = RnsNode::start(config(&ka, &kb), Arc::new(Echo))
                     .await

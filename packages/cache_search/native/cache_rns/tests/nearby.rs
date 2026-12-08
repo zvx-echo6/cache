@@ -28,7 +28,7 @@ async fn node(iface: Iface, local_tcp: bool) -> Arc<RnsNode> {
         open_paths: vec![],
         max_bytes: 1024 * 1024,
         blobs: None,
-        pair_local_tcp: local_tcp,
+        pair_local_tcp: local_tcp, members: Vec::new(),
     };
     Arc::new(RnsNode::start(cfg, Arc::new(Quiet)).await.unwrap())
 }
