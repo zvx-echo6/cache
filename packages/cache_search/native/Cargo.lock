@@ -1055,6 +1055,7 @@ dependencies = [
  "prns-ffi",
  "prns-interfaces-tokio",
  "rand 0.10.3",
+ "rmp",
  "serde",
  "serde_json",
  "tempfile",
