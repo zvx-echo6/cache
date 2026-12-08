@@ -16,6 +16,8 @@ use n0_future::Stream;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
+/// One device of the groups this one is in: its id, its public Reticulum identity and the groups (ids) it is in.
+pub type GroupMemberRow = (String, [u8; 64], Vec<[u8; 16]>);
 
 /// The three things one linked device asks another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +258,21 @@ pub trait Transport: Send + Sync + 'static {
     fn bluetooth_peers(&self) -> usize { 0 }
     fn bluetooth_ready(&self) -> Option<bool> { None }
     fn bluetooth_error(&self) -> Option<String> { None }
+    /// This device's public Reticulum identity (64 bytes), when Reticulum runs: what a group roster holds for it.
+    fn group_rid(&self) -> Option<[u8; 64]> {
+        None
+    }
+    /// The Reticulum destination (hex) of the device whose public identity is `rid` (none where there is no Reticulum).
+    fn group_dest_of(&self, _rid: &[u8; 64]) -> Option<String> {
+        None
+    }
+    /// The devices of the groups this device is in, each with its public identity and its groups: who may use the group paths
+    /// without being linked. The whole list each time; kept to give a Reticulum node that starts again.
+    fn group_set_members(&self, _rows: Vec<GroupMemberRow>) {}
+    /// A request on a group path to a device: over its link when `linked`, otherwise as a group member that is not linked.
+    fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
     /// Lets a device connect (linked, or about to be).
     fn allow(&self, peer: &str);
     /// Stops letting a device connect.
@@ -357,6 +374,12 @@ pub trait Serve: Send + Sync + 'static {
     fn blobs_ready(&self) -> bool {
         true
     }
+    /// A request on a `/cache/group/` path from a linked device (`linked`) or from a group member that is not linked.
+    fn group_request(self: Arc<Self>, _peer: String, _linked: bool, _path: String, _body: Vec<u8>) -> BoxFut<'static, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!("unknown path")) })
+    }
+    /// A Cache message from a group member came in as LXMF (already checked against the member's identity), with the message's id.
+    fn group_lxmf(self: Arc<Self>, _message_id: [u8; 32], _from: String, _payload: Vec<u8>) {}
     /// A Nearby link both people confirmed, with the other device's destination and signature (hex): keep it.
     fn nearby_linked(&self, peer: &str, name: &str, dest: &str, sig: &str);
 }

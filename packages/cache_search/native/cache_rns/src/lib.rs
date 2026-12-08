@@ -190,6 +190,17 @@ pub fn identity_hash_for(device: &SecretKey) -> IdentityHash {
         .identity_hash()
 }
 
+/// The public Reticulum identity of a device (X25519 then Ed25519 public keys, 64 bytes): what a group roster holds for it.
+pub fn rid_for(device: &SecretKey) -> Rid {
+    *personal_rns::identity::PrivateIdentityMaterial::from_bytes(identity_secret_for(device)).public().as_bytes()
+}
+
+/// The `cache.sync.v1` destination of the device whose public identity is `rid` (what a linked device stores for it).
+pub fn destination_of_rid(rid: &Rid) -> Result<DestinationHash> {
+    let identity_hash = PublicIdentityMaterial::from_bytes(*rid).identity_hash();
+    personal_rns::routing::announce::derive_single_destination_hash(&identity_hash, APP_NAME, ASPECTS).map_err(|e| anyhow!("bad destination name: {e:?}"))
+}
+
 /// The Reticulum destination of a device (what its linked devices store, and what a link code carries).
 pub fn destination_for(device: &SecretKey) -> Result<DestinationHash> {
     let d = PreConfiguredDestination::Single {
@@ -389,6 +400,11 @@ pub trait Handler: Send + Sync + 'static {
     /// `cache.v1` payload: the sender's identity, its device key and the payload bytes. Messages from anyone else, with a bad
     /// signature or without a Cache payload never get here. Called from the node's event task: do not block.
     fn lxmf(&self, _from_rid: Rid, _from_dev: PublicKey, _payload: Vec<u8>) {}
+    /// [`Handler::lxmf`] with the LXMF message id (a retry of one message carries the same id). The node calls this one; the default
+    /// drops the id.
+    fn lxmf_message(&self, _message_id: [u8; 32], from_rid: Rid, from_dev: PublicKey, payload: Vec<u8>) {
+        self.lxmf(from_rid, from_dev, payload);
+    }
     /// A linked device recovered: an announce followed an observed closed link/failed request,
     /// or an authenticated request superseded an earlier failure. Silence alone is not failure. Called
     /// from the node's event task: do not block.
@@ -1141,7 +1157,7 @@ impl RnsNode {
             .map_err(|e| anyhow!("bad destination name: {e:?}"))?;
         // The pairing pool (Nearby linking): random identities, never derived from the device key, each a destination
         // `cache.pair.v1` with empty announce data. Prns registers destinations only at start, so they are made here.
-        // `lxmf.delivery` on the same identity (owner decision 2026-12-08: never announced on a schedule; it answers path requests,
+        // `lxmf.delivery` on the same identity (owner decision 2026-12-08: announced like the sync destination, with empty app data; it also answers path requests,
         // which is how a sender learns the route and the identity to encrypt to). Single packets only: no direct links, no Resources.
         let lxmf_destination = PreConfiguredDestination::Single {
             resource_strategy: ResourceStrategy::AcceptNone,
@@ -1610,8 +1626,8 @@ impl RnsNode {
                         Ev::PairAnnounce { destination, via, hops } => nearby.on_announce(destination, via, hops),
                         Ev::Pair { link, data } => nearby.on_message(link, &data),
                         Ev::Lxmf { data } => {
-                            if let Some((rid, dev, payload)) = read_lxmf(&state, lxmf_dest, &data) {
-                                handler.lxmf(rid, dev, payload);
+                            if let Some((id, rid, dev, payload)) = read_lxmf(&state, lxmf_dest, &data) {
+                                handler.lxmf_message(id, rid, dev, payload);
                             }
                         }
                         Ev::Established { link, rtt_ms, attached_interface } => {
@@ -1994,7 +2010,7 @@ impl RnsNode {
         {
             let handle = handle.clone();
             let state = state.clone();
-            tasks.push(tokio::spawn(entry_monitor(handle, state, me, schedule.clone(), schedule_generation, rnode_ids.clone())));
+            tasks.push(tokio::spawn(entry_monitor(handle, state, me, lxmf_dest, schedule.clone(), schedule_generation, rnode_ids.clone())));
         }
 
         let mut node = RnsNode {
@@ -2032,7 +2048,7 @@ impl RnsNode {
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
-        node.tasks.push(tokio::spawn(link_supervisor::run(linker, me, node.schedule.clone(), schedule_generation)));
+        node.tasks.push(tokio::spawn(link_supervisor::run(linker, me, lxmf_dest, node.schedule.clone(), schedule_generation)));
         Ok(node)
     }
 
@@ -2573,10 +2589,7 @@ impl RnsNode {
     pub async fn test_announce_on(&self, id: &str) -> bool {
         let interface = self.state.lock().unwrap().iface_entry.iter().find(|(_, e)| e.as_str() == id).map(|(i, _)| *i);
         let Some(interface) = interface else { return false };
-        self.handle
-            .announce_now(AnnounceNow { destination: self.me, target: AnnounceTarget::Interface(interface), app_data: AnnounceAppData::Data(Default::default()) })
-            .await
-            .is_ok()
+        announce_both(&self.handle, self.me, self.lxmf_dest, AnnounceTarget::Interface(interface)).await
     }
 
     /// Tests only: the entry point this device's route to `peer` leaves by.
@@ -2730,7 +2743,7 @@ impl RnsNode {
     }
 
 
-    /// This device's `lxmf.delivery` destination (registered next to `cache.sync.v1`, never announced on a schedule).
+    /// This device's `lxmf.delivery` destination (registered next to `cache.sync.v1` and announced the same way, with empty app data).
     pub fn lxmf_destination(&self) -> DestinationHash {
         self.lxmf_dest
     }
@@ -3237,7 +3250,7 @@ fn verified_member(s: &State, link: &LinkId, identity: Option<IdentityHash>) -> 
 
 /// An LXMF packet's data (the destination hash is in the packet header, not in the data): the sender's identity, device key and
 /// Cache payload, when the sender is a listed member, the signature checks out and the message is a `cache.v1` one.
-fn read_lxmf(state: &Mutex<State>, dest: DestinationHash, data: &[u8]) -> Option<(Rid, PublicKey, Vec<u8>)> {
+fn read_lxmf(state: &Mutex<State>, dest: DestinationHash, data: &[u8]) -> Option<([u8; 32], Rid, PublicKey, Vec<u8>)> {
     let source: [u8; lxmf::HASH_LEN] = data.get(..lxmf::HASH_LEN)?.try_into().ok()?;
     let (dev, rid) = {
         let s = state.lock().unwrap();
@@ -3246,7 +3259,7 @@ fn read_lxmf(state: &Mutex<State>, dest: DestinationHash, data: &[u8]) -> Option
     };
     let message = lxmf::unpack_opportunistic(dest.as_bytes(), data, &PublicIdentityMaterial::from_bytes(rid)).ok()?;
     let payload = message.cache_payload()?.to_vec();
-    Some((rid, PublicKey::from_bytes(&dev).ok()?, payload))
+    Some((message.message_id, rid, PublicKey::from_bytes(&dev).ok()?, payload))
 }
 
 /// True when the hello on `link` verified a device that is no longer linked but is in the former set.
@@ -3395,9 +3408,17 @@ fn observe_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>) {
     }
 }
 
+/// Announces the sync destination and, the same way, `lxmf.delivery` (owner decision 2026-12-08), both with empty app data, on `target`.
+/// Whether the sync destination's announce was accepted.
+pub(crate) async fn announce_both(handle: &PrnsNodeHandle, me: DestinationHash, lxmf: DestinationHash, target: AnnounceTarget) -> bool {
+    let accepted = handle.announce_now(AnnounceNow { destination: me, target, app_data: AnnounceAppData::Data(Default::default()) }).await.is_ok();
+    let _ = handle.announce_now(AnnounceNow { destination: lxmf, target, app_data: AnnounceAppData::Data(Default::default()) }).await;
+    accepted
+}
+
 /// Entry points retain connect/six-hour announces. Path discovery joins the bounded fair sweep;
 /// raw usable-member transitions schedule the other carriers without waiting for routine refresh.
-async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64, rnode_ids: Arc<Mutex<Vec<InterfaceId>>>) {
+async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: DestinationHash, lxmf: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64, rnode_ids: Arc<Mutex<Vec<InterfaceId>>>) {
     let mut tick = tokio::time::interval(ENTRY_POLL);
     // Which interfaces were online when last looked at, and when the last re-announce for a drop was made (node-wide).
     let mut was_online: HashMap<InterfaceId, bool> = HashMap::new();
@@ -3436,7 +3457,7 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
             policy.due(now, rand::random())
         };
         for id in due {
-            let accepted = handle.announce_now(AnnounceNow { destination: me, target: AnnounceTarget::Interface(id), app_data: AnnounceAppData::Data(Default::default()) }).await.is_ok();
+            let accepted = announce_both(&handle, me, lxmf, AnnounceTarget::Interface(id)).await;
             let mut policy = schedule.lock().unwrap();
             if policy.is_node(schedule_generation) { policy.announced(id, std::time::Instant::now(), accepted, rand::random()); }
         }
@@ -3457,7 +3478,7 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
                 // Entry-point behavior is unchanged; other carriers share their policy budget.
                 let entry_ids: Vec<_> = state.lock().unwrap().iface_entry.keys().copied().collect();
                 for x in snaps.iter().filter(|x| online(x.connection) && entry_ids.contains(&x.id)) {
-                    let _ = handle.announce_now(AnnounceNow { destination: me, target: AnnounceTarget::Interface(x.id), app_data: AnnounceAppData::Data(Default::default()) }).await;
+                    let _ = announce_both(&handle, me, lxmf, AnnounceTarget::Interface(x.id)).await;
                 }
             }
         }
@@ -3498,13 +3519,7 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
             if policy.is_node(schedule_generation) { policy.refresh_paths(&lost.iter().map(|(_, d)| *d).collect::<Vec<_>>(), std::time::Instant::now()); }
         }
         for iid in announce {
-            let _ = handle
-                .announce_now(AnnounceNow {
-                    destination: me,
-                    target: AnnounceTarget::Interface(iid),
-                    app_data: AnnounceAppData::Data(Default::default()),
-                })
-                .await;
+            let _ = announce_both(&handle, me, lxmf, AnnounceTarget::Interface(iid)).await;
         }
         if connected {
             // Every stored linked device, at once (the periodic loop asks only for the ones not heard yet).
