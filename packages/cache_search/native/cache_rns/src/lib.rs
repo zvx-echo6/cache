@@ -49,6 +49,7 @@ pub mod bluetooth;
 pub mod rnode;
 #[cfg(feature = "rnode")]
 pub mod standin;
+pub mod lxmf;
 pub mod pair_core;
 pub mod speed;
 pub mod nearby;
