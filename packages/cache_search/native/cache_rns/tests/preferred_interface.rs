@@ -660,7 +660,7 @@ async fn an_announce_on_a_lower_interface_does_not_replace_a_fresh_route_and_los
         assert_eq!(p.a.via(&key), Some(e("e1")), "a BLE announce replaced the fresh relay route");
     }
     println!("PRNS TABLE after the BLE announces: route leaves by {:?}; Cache holds {:?}", p.a.test_route_entry(&key).await, p.a.via(&key));
-    assert!(!p.a_echo.moves.lock().unwrap().iter().any(|m| *m == addr2), "no route move to BLE was told: {:?}", p.a_echo.moves.lock().unwrap());
+    assert!(!p.a_echo.moves.lock().unwrap().contains(&addr2), "no route move to BLE was told: {:?}", p.a_echo.moves.lock().unwrap());
 
     // The relay interface goes away: the BLE route takes over at once.
     let t = Instant::now();

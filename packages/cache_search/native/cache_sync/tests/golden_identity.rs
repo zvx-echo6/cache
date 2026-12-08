@@ -51,7 +51,7 @@ fn seeds_keep_their_public_key_id_signature_and_reticulum_identity() {
         assert_eq!(id, g.0, "the id text is the public key in lower-case hex");
         assert_eq!(id.parse::<PublicKey>().unwrap(), public, "parse round trip, seed {n}");
         assert_eq!(id.parse::<PublicKey>().unwrap().to_string(), g.1, "re-prints unchanged, seed {n}");
-        assert_eq!(public.verify(MESSAGE, &Signature::from_bytes(&sig.to_bytes())).is_ok(), true, "signature verifies, seed {n}");
+        assert!(public.verify(MESSAGE, &Signature::from_bytes(&sig.to_bytes())).is_ok(), "signature verifies, seed {n}");
         assert!(public.verify(b"another message", &sig).is_err(), "and only for its message, seed {n}");
         // The same seed through the file identity.rs reads.
         let dir = tempfile::tempdir().unwrap();
