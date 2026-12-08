@@ -3,10 +3,14 @@
 //! - [`roster`]: the signed member list ([`Roster`]), its validity rules, the [`Chain`] of rosters and the conflict rules.
 //! - [`ops`]: the pending operations an admin re-applies on the winning roster, and the signed leave note.
 //! - [`key`]: the group key by epoch ([`KeyRing`]) and the item keys derived from it.
+//! - [`position`], [`bundle`], [`beat`]: the live-position record, the bundle with its gossip table, and the beat (timing, targets, send rule).
 //! - [`store`]: `groups.json`, written through a temporary file and a rename.
 
+pub mod beat;
+pub mod bundle;
 pub mod key;
 pub mod ops;
+pub mod position;
 pub mod roster;
 pub mod store;
 
