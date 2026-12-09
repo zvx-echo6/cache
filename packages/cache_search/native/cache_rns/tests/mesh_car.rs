@@ -37,7 +37,7 @@ fn cfg(key: &SecretKey, peers: &[&SecretKey], interfaces: Vec<Iface>, roaming: b
         pair_local_tcp: false,
         members: Vec::new(),
         transport: true,
-        entry_mode_roaming: roaming,
+        entry_mode_roaming: roaming, ingress_control: true,
     }
 }
 

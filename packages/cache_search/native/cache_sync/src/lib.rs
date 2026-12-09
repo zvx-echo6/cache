@@ -391,7 +391,7 @@ impl<'de> Deserialize<'de> for Reticulum {
 }
 
 /// The Reticulum interfaces a test asks for ([`Config::rns_interfaces`]).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RnsInterfaces {
     /// Accept TCP connections on this address.
     #[serde(default)]
@@ -406,9 +406,23 @@ pub struct RnsInterfaces {
     /// production, where a pairing announce is only ever sent on local Wi-Fi/LAN interfaces.
     #[serde(default)]
     pub pair_local_tcp: bool,
+    /// Reticulum's ingress control (held announces on a busy interface) on the TCP client. Always on in production; tests that put
+    /// many engines on one shared hub turn it off. Not a user setting.
+    #[serde(default = "ingress_control_default")]
+    pub ingress_control: bool,
     /// Entry points to connect to besides those in `entry_points.json` (never saved there).
     #[serde(default)]
     pub entries: Vec<entries::EntryPoint>,
+}
+
+fn ingress_control_default() -> bool {
+    true
+}
+
+impl Default for RnsInterfaces {
+    fn default() -> Self {
+        Self { tcp_listen: None, tcp_connect: None, wifi: false, pair_local_tcp: false, ingress_control: true, entries: Vec::new() }
+    }
 }
 
 /// A linked device's Reticulum address, as saved in `sync.json` (absent for links with no Reticulum address yet, and in files
@@ -4369,6 +4383,8 @@ impl SyncEngine {
         });
         let groups_start = inner.clone();
         rt.spawn(async move { groups_start.groups_fetch_all().await });
+        let beat_start = inner.clone();
+        rt.spawn(async move { beat_start.beat_loop().await });
         let inner5 = inner.clone();
         rt.spawn(async move { inner5.notice_loop().await });
         let inner6 = inner.clone();
@@ -4553,6 +4569,7 @@ impl SyncEngine {
         steps.step("state saved");
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
+        inner.net.set_ingress_control(cfg.rns_interfaces.as_ref().is_none_or(|t| t.ingress_control));
         inner.net.set_entry_roaming(cfg.entry_roaming.unwrap_or(cfg!(any(target_os = "android", target_os = "ios"))));
         // Set before the node starts: a node that is not running only keeps the setting.
         if let Err(e) = inner.net.set_relay(cfg.relay_for_others).await { inner.note(format!("Relay for others: {e:#}")); }
@@ -4706,9 +4723,9 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
-            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" => groups::call(self, method, args),
+            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_positions" => groups::call(self, method, args),
             #[cfg(feature = "test-hooks")]
-            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_make_admin" => groups::call(self, method, args),
+            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_make_admin" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {
                 // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.
@@ -5476,6 +5493,7 @@ impl SyncEngine {
             "peers": peers,
             "shares": shares,
             "offers": offers,
+            "positions_rev": inner.groups.positions_rev(),
             "transfer": run.transfer,
             "waiting": waiting,
             "paused": run.paused,
@@ -5799,6 +5817,17 @@ mod former_tests {
     /// The background mode (`"reticulum": "entries"`) starts the entry points that are on and no Wi-Fi auto (the background service
     /// holds no multicast lock); the plain mode keeps Wi-Fi auto beside them; the test block still replaces Wi-Fi auto.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+    #[test]
+    fn ingress_control_stays_on_unless_a_test_turns_it_off() {
+        let cfg = |v: Value| -> Config { serde_json::from_value(json!({"dir": "/x", "reticulum": true, "rns_interfaces": v})).unwrap() };
+        let none: Config = serde_json::from_value(json!({"dir": "/x"})).unwrap();
+        assert!(none.rns_interfaces.is_none(), "no block (the product): the node starts with ingress control on ([`set_ingress_control`] gets true)");
+        assert!(RnsInterfaces::default().ingress_control);
+        assert!(cfg(json!({})).rns_interfaces.unwrap().ingress_control);
+        assert!(cfg(json!({"tcp_connect": "127.0.0.1:1"})).rns_interfaces.unwrap().ingress_control);
+        assert!(!cfg(json!({"tcp_connect": "127.0.0.1:1", "ingress_control": false})).rns_interfaces.unwrap().ingress_control);
+    }
+
     #[test]
     fn the_entries_mode_has_the_entries_that_are_on_and_no_wifi_auto() {
         let cfg = |v: Value| -> Config { serde_json::from_value(json!({"dir": "/x", "reticulum": v})).unwrap() };

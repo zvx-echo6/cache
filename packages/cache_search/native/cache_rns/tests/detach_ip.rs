@@ -40,7 +40,7 @@ async fn wifi_auto_detaches_and_attaches_again_with_the_same_interface_id() {
         open_paths: vec![],
         max_bytes: 1024 * 1024,
         blobs: None,
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
     };
     let node = RnsNode::start(cfg, Arc::new(Quiet)).await.unwrap();
     until("the Wi-Fi supervisor is attached", 10, || node.test_wifi_auto_ids().len() == 1).await;

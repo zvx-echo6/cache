@@ -17,6 +17,8 @@ pub fn engine(dir: &Path, name: &str, listen: Option<u16>, connect: Option<u16>)
         "rns_interfaces": {
             "tcp_listen": listen.map(|p| format!("127.0.0.1:{p}")),
             "tcp_connect": connect.map(|p| format!("127.0.0.1:{p}")),
+            // Many test engines share one hub here; ingress control (on in the product) would hold their announces.
+            "ingress_control": false,
         },
     }))
     .unwrap();

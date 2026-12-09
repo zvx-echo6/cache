@@ -3,7 +3,7 @@
 
 use crate::bundle::{MemberTag, Record, Table, MAX_AGE_S};
 use std::collections::HashMap;
-use crate::position::{own_record, Fix, LastSent, Position};
+use crate::position::{own_record, rel_time, Fix, LastSent, Position, SenderState};
 use crate::roster::GroupId;
 use crate::store::{Precision, ShareState};
 use cache_store::keys::PublicKey;
@@ -75,7 +75,12 @@ pub fn fanout(n: usize) -> usize {
 /// At most one target is a member one hop away (`one_hop`, chosen by `pick`); the rest go round-robin by tag order from `cursor`, so
 /// with no one-hop contacts every member is a target at least once every ceil((N-1)/F) beats.
 pub fn pick_targets(others: &[MemberTag], one_hop: &[MemberTag], pick: u64, cursor: &mut usize) -> Vec<MemberTag> {
-    let f = others.len().min(MAX_FANOUT);
+    pick_targets_n(others, one_hop, pick, cursor, MAX_FANOUT)
+}
+
+/// [`pick_targets`] with a fan-out of `max` instead of 3 (tests force 1).
+pub fn pick_targets_n(others: &[MemberTag], one_hop: &[MemberTag], pick: u64, cursor: &mut usize, max: usize) -> Vec<MemberTag> {
+    let f = others.len().min(max);
     let mut out: Vec<MemberTag> = Vec::with_capacity(f);
     let near: Vec<&MemberTag> = one_hop.iter().filter(|t| others.contains(t)).collect();
     if f > 0 && !near.is_empty() {
@@ -111,6 +116,8 @@ pub struct Inputs<'a> {
 pub struct Beat {
     pub last: Option<LastSent>,
     cursor: usize,
+    /// Targets per beat at most (3; tests force fewer).
+    pub max_fanout: usize,
     /// Beats run so far.
     beats: u32,
     /// Per peer with an open link: the beat of the last swap, and the Unix time of the last question about it.
@@ -120,7 +127,7 @@ pub struct Beat {
 impl Beat {
     /// `seed` starts the round-robin somewhere different on each device (for example from the slot hash).
     pub fn new(seed: u64) -> Self {
-        Self { last: None, cursor: seed as usize, beats: 0, swaps: HashMap::new() }
+        Self { last: None, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new() }
     }
 
     /// Whether to swap whole position tables with `peer` now, over a link that is open: yes on the first ask after the link opens,
@@ -146,17 +153,26 @@ impl Beat {
     /// One beat at `now` (Unix seconds). Returns the bundles to send, each with its target; the caller frames them with a
     /// [`crate::bundle::Header`] and sends them.
     ///
-    /// - Off: nothing at all.
+    /// - Off: nothing at all, except one notice that sharing is off if this device had been sending (so members see why the updates
+    ///   stopped); a device that was never sharing sends nothing.
     /// - Own record due (see [`own_record`]): it goes first in every bundle.
     /// - Otherwise a bundle is sent only if the table holds news.
     pub fn run(&mut self, table: &mut Table, i: &Inputs) -> Vec<(MemberTag, Vec<Record>)> {
         let Inputs { share, fix, precision, one_hop, pick, now } = *i;
         table.next_beat();
         self.beats = self.beats.wrapping_add(1);
-        if share == ShareState::Off {
-            return Vec::new();
-        }
-        let own: Option<Position> = own_record(share, fix.as_ref(), precision, self.last.as_ref(), now);
+        let own: Option<Position> = if share == ShareState::Off {
+            // The one notice: the last thing sent was not already "off".
+            match (self.last.as_ref(), rel_time(now)) {
+                (Some(l), Some(t)) if l.state != SenderState::Off => Some(Position::off(t)),
+                _ => return Vec::new(),
+            }
+        } else {
+            own_record(share, fix.as_ref(), precision, self.last.as_ref(), now)
+        };
+        // Never two own records in one second: a record's time is in whole seconds and an equal time does not replace one already held,
+        // so a change made just after a send (a pause right after a fix) waits for the next beat instead of being lost.
+        let own = own.filter(|_| self.last.is_none_or(|l| now > l.at));
         if own.is_none() && !table.has_news() {
             return Vec::new();
         }
@@ -164,7 +180,7 @@ impl Beat {
         if others.is_empty() {
             return Vec::new();
         }
-        let targets = pick_targets(&others, one_hop, pick, &mut self.cursor);
+        let targets = pick_targets_n(&others, one_hop, pick, &mut self.cursor, self.max_fanout);
         if let Some(p) = &own {
             self.last = Some(LastSent::of(p, now));
         }
@@ -323,6 +339,58 @@ mod tests {
         // Bundles from a run encode and decode.
         let h = Header { flags: 0, group: [1; 8], roster_version: 3, epoch: 0 };
         assert_eq!(decode(&encode(&h, &out[0].1).unwrap()).unwrap().1, out[0].1);
+    }
+
+    #[test]
+    fn turning_sharing_off_sends_one_notice_and_a_device_that_never_shared_sends_none() {
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        // Never shared: nothing, however many beats.
+        let mut t = Table::new(tg(0), (0..5).map(tg));
+        let mut b = Beat::new(0);
+        for i in 0..5 {
+            assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + i)).is_empty());
+        }
+        // Shared, then off: one notice (no fix) to the targets, then silence.
+        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 10)).len(), 3);
+        let out = b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 20));
+        assert_eq!(out.len(), 3);
+        for (_, r) in &out {
+            assert_eq!((r[0].tag, r[0].pos.state, r[0].pos.fix()), (tg(0), SenderState::Off, None));
+        }
+        for i in 0..5 {
+            assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 30 + i)).is_empty());
+        }
+        // On again: the fix goes out at once.
+        let out = b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 100));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].1[0].pos.fix(), Some((fix.lat, fix.lon)));
+    }
+
+    #[test]
+    fn the_own_record_is_never_sent_twice_in_one_second() {
+        let mut t = Table::new(tg(0), (0..5).map(tg));
+        let mut b = Beat::new(0);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW)).len(), 3);
+        // Paused in the same second: not now, but at the next beat.
+        let until = NOW + 3600;
+        assert!(b.run(&mut t, &inp(ShareState::Paused { until }, Some(fix), NOW)).is_empty());
+        let out = b.run(&mut t, &inp(ShareState::Paused { until }, Some(fix), NOW + 1));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].1[0].pos.state, SenderState::Paused);
+    }
+
+    #[test]
+    fn the_fan_out_can_be_forced_lower() {
+        let mut t = Table::new(tg(0), (0..5).map(tg));
+        let mut b = Beat::new(0);
+        b.max_fanout = 1;
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW)).len(), 1);
+        let (mut cursor, others) = (0, [tg(1), tg(2), tg(3)]);
+        assert_eq!(pick_targets_n(&others, &[], 0, &mut cursor, 1).len(), 1);
+        assert_eq!(pick_targets_n(&others, &[], 0, &mut cursor, 0).len(), 0);
+        assert_eq!(pick_targets_n(&others, &[], 0, &mut cursor, 9).len(), 3);
     }
 
     #[test]

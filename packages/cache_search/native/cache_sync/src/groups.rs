@@ -19,6 +19,8 @@
 //! - Members that are not linked are reached as group members: the engine gives their identities to the node
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
+mod positions;
+
 use crate::transport::GroupInviteReady;
 use crate::{ct_eq, now_ms, rns_dest_bytes, Inner, SyncEngine, NO_RETICULUM};
 use anyhow::{anyhow, bail, Context, Result};
@@ -62,8 +64,30 @@ const INVITE_STRIKES: u8 = 3;
 /// listening a moment later, or a relay that is slow to pass it on, still hears one soon), and then every [`CODE_ANNOUNCE_SECS`].
 const CODE_ANNOUNCE_EARLY: [u64; 3] = [5, 10, 15];
 const CODE_ANNOUNCE_SECS: u64 = 60;
+/// On slow links (Bluetooth, radio such as LoRa) the code is announced at creation, once about [`CODE_SLOW_FIRST_SECS`] later, and then
+/// every [`CODE_SLOW_SECS`]: Reticulum's own limits on those links are not changed, so fewer announces are sent.
+const CODE_SLOW_FIRST_SECS: u64 = 60;
+const CODE_SLOW_SECS: u64 = 300;
 /// How long a joiner listens for an announce that matches a code, in seconds.
 const CODE_LISTEN_SECS: u64 = 60;
+/// The same when every link up is slow: long enough to span one [`CODE_SLOW_SECS`] announce interval.
+const CODE_LISTEN_SLOW_SECS: u64 = 330;
+
+/// Seconds from the `round`th announce (0 is the first, at creation) of a link class to the next one: the fast class (TCP, Wi-Fi)
+/// follows [`CODE_ANNOUNCE_EARLY`] then [`CODE_ANNOUNCE_SECS`]; the slow class [`CODE_SLOW_FIRST_SECS`] then [`CODE_SLOW_SECS`].
+fn code_announce_gap(slow: bool, round: usize) -> u64 {
+    if slow {
+        if round == 0 { CODE_SLOW_FIRST_SECS } else { CODE_SLOW_SECS }
+    } else {
+        CODE_ANNOUNCE_EARLY.get(round).copied().unwrap_or(CODE_ANNOUNCE_SECS)
+    }
+}
+
+/// How long a joiner listens for a code's announce: longer when every link it has up is slow. A `wait_secs` override only shortens it.
+fn code_listen_secs(all_links_slow: bool, wait_override: Option<u64>) -> u64 {
+    let full = if all_links_slow { CODE_LISTEN_SLOW_SECS } else { CODE_LISTEN_SECS };
+    wait_override.map_or(full, |w| w.min(full))
+}
 /// How long a Nearby join waits for the inviter's tap, in seconds.
 const INVITE_JOIN_WAIT_SECS: u64 = 90;
 /// Most incoming Nearby invites kept; most events kept per group.
@@ -134,6 +158,8 @@ pub(crate) struct Groups {
     /// Devices that left a group (or were removed) and are still being told or asked, with their public identities and how many
     /// tasks need each: only this device's own requests may reach them ([`crate::transport::Transport::group_set_departing`]).
     departing: Mutex<HashMap<PublicKey, ([u8; 64], u32)>>,
+    /// What this device holds of the groups' live positions, and the settings the beat task reads ([`positions`]).
+    pos: positions::Positions,
 }
 
 /// The invite code being shown.
@@ -217,9 +243,15 @@ impl Groups {
                 events: Mutex::new(HashMap::new()),
                 hints: Mutex::new(HashMap::new()),
                 departing: Mutex::new(HashMap::new()),
+                pos: Default::default(),
             },
             note,
         )
+    }
+
+    /// Counts up whenever the positions a call would give change (shown in `status` as `positions_rev`).
+    pub(crate) fn positions_rev(&self) -> u64 {
+        self.pos.rev()
     }
 
     fn save(&self, saved: &Saved) -> Result<()> {
@@ -405,6 +437,16 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_answer" => answer(e, args),
         "group_leave" => leave(inner, args),
         "group_remove" => remove(inner, args),
+        "group_set_location" => positions::set_location(inner, args),
+        "group_pause_all" => positions::pause_all(inner, args),
+        "group_report_position" => positions::report_position(inner, args),
+        "group_positions" => positions::positions(inner, args),
+        #[cfg(feature = "test-hooks")]
+        "test_group_beat" => positions::test_beat(inner, args),
+        #[cfg(feature = "test-hooks")]
+        "test_group_positions_stats" => Ok(positions::test_stats(inner)),
+        #[cfg(feature = "test-hooks")]
+        "test_group_take" => positions::test_take(inner, args),
         #[cfg(feature = "test-hooks")]
         "test_group_make_admin" => make_admin_for_test(inner, args),
         #[cfg(feature = "test-hooks")]
@@ -465,7 +507,7 @@ fn create(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
 
 fn list(inner: &Arc<Inner>) -> Value {
     let me = inner.device.public();
-    let now = now_ms() / 1000;
+    let now = inner.code_now() / 1000;
     let events = inner.groups.events.lock().unwrap().clone();
     let s = inner.groups.saved.lock().unwrap();
     let groups: Vec<Value> = s
@@ -625,6 +667,8 @@ impl Inner {
             }
         }
         self.net.group_set_members(rows.into_iter().map(|(dev, (rid, groups))| (dev.to_string(), rid, groups)).collect());
+        // The position tables follow the rosters: a member that is gone loses its records at once.
+        self.positions_sync();
     }
 
     /// Tells the other members of `group` (but `skip`) that its roster is at `version`; each fetches it. Best effort, in the
@@ -900,7 +944,7 @@ impl Inner {
         if !self.groups.seen.lock().unwrap().insert(message_id) {
             return;
         }
-        let Ok((header, _)) = cache_groups::bundle::decode(payload) else { return };
+        let Ok(header) = cache_groups::bundle::peek_header(payload) else { return };
         let Ok(sender) = from.parse::<PublicKey>() else { return };
         let behind = {
             let s = self.groups.saved.lock().unwrap();
@@ -909,6 +953,8 @@ impl Inner {
         if let Some(group) = behind {
             self.fetch_in_background(group, from.to_string(), u64::from(header.roster_version));
         }
+        // The records: decoded, from a member of the group the header names only, merged newest-wins.
+        self.positions_take(&sender, payload);
     }
 }
 
@@ -945,7 +991,7 @@ fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let code = args.get("code").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("code is required"))?;
     let (prefix, secret) = decode_code(code)?;
     // A shorter wait is for tests of the plain failure.
-    let wait = args.get("wait_secs").and_then(|v| v.as_u64()).unwrap_or(CODE_LISTEN_SECS).min(CODE_LISTEN_SECS);
+    let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
     let my_dest = inner.rns_info().map(|r| r.0);
     let i2 = inner.clone();
     e.rt.block_on(async move { i2.join_by_code(prefix, secret, my_dest, wait).await })
@@ -1071,21 +1117,26 @@ impl Inner {
         }
     }
 
-    /// While the code `gen` is live: announces this device now and then every [`CODE_ANNOUNCE_SECS`], on every announce site.
+    /// While the code `gen` is live: announces this device on every announce site, the fast links (TCP, Wi-Fi) now, after each of
+    /// [`CODE_ANNOUNCE_EARLY`] and then every [`CODE_ANNOUNCE_SECS`], the slow ones (Bluetooth, radio) now, after [`CODE_SLOW_FIRST_SECS`]
+    /// and then every [`CODE_SLOW_SECS`] ([`code_announce_gap`]).
     async fn announce_while_code(self: Arc<Self>, gen: u64) {
         let live = |s: &Self| s.groups.code.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen && s.code_now() < c.expires_ms) && !s.stop.load(Ordering::Relaxed);
-        let mut round = 0;
+        // Per class (fast, slow): the round it is at and the second (since the start) its next announce is due.
+        let mut due = [(0usize, 0u64); 2];
+        let mut elapsed = 0u64;
         while live(&self) {
-            let (tried, accepted) = self.net.group_announce().await;
-            self.note(format!("Announced for a group code on {accepted} of {tried} connections"));
-            let wait = CODE_ANNOUNCE_EARLY.get(round).copied().unwrap_or(CODE_ANNOUNCE_SECS);
-            round += 1;
-            for _ in 0..wait {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if !live(&self) {
-                    return;
+            for (i, slow) in [false, true].into_iter().enumerate() {
+                if elapsed >= due[i].1 {
+                    let (tried, accepted) = self.net.group_announce(slow).await;
+                    if !slow || tried > 0 {
+                        self.note(format!("Announced for a group code on {accepted} of {tried} {}connections", if slow { "slow " } else { "" }));
+                    }
+                    due[i] = (due[i].0 + 1, elapsed + code_announce_gap(slow, due[i].0));
                 }
             }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            elapsed += 1;
         }
     }
 
@@ -1491,6 +1542,7 @@ impl Inner {
     /// Deletes what this device kept of a group that is gone from it: its positions folder, what happened to its members, and the
     /// invite code if it was for it. (The keys and the rosters are in `groups.json`, already saved without it.)
     fn forget_group(&self, gid: GroupId) {
+        self.groups.pos.forget(&gid);
         if let Some(dir) = self.groups.file.parent() {
             let _ = std::fs::remove_dir_all(dir.join("groups").join(hex(&gid)));
         }
@@ -1605,6 +1657,45 @@ impl Inner {
 mod tests {
     use super::*;
     use cache_store::keys::SecretKey;
+
+    /// The announce times (seconds after the code is made) of one link class, from the gap rule the announcer follows.
+    fn announce_times(slow: bool, n: usize) -> Vec<u64> {
+        let mut t = 0;
+        (0..n)
+            .map(|round| {
+                let at = t;
+                t += code_announce_gap(slow, round);
+                at
+            })
+            .collect()
+    }
+
+    #[test]
+    fn invite_announces_keep_the_fast_cadence_on_tcp_and_wifi() {
+        assert_eq!(announce_times(false, 7), [0, 5, 15, 30, 90, 150, 210]);
+    }
+
+    #[test]
+    fn invite_announces_on_slow_links_go_at_the_start_then_a_minute_later_then_every_five_minutes() {
+        assert_eq!(announce_times(true, 5), [0, 60, 360, 660, 960]);
+        // Over the 15 minute life of a code: 4 on a slow link (now, 60 s, 360 s, 660 s), and the fast class has far more.
+        let within = |slow| announce_times(slow, 40).into_iter().filter(|t| *t < INVITE_WINDOW_MS / 1000).count();
+        assert_eq!(within(true), 4);
+        assert_eq!(within(false), 18);
+    }
+
+    #[test]
+    fn the_joiner_listens_330_seconds_only_when_every_link_up_is_slow() {
+        assert_eq!(code_listen_secs(false, None), 60);
+        assert_eq!(code_listen_secs(true, None), 330);
+        // The slow wait spans one 300 s interval.
+        assert!(code_listen_secs(true, None) > CODE_SLOW_SECS);
+        // A `wait_secs` override only shortens it.
+        assert_eq!(code_listen_secs(false, Some(2)), 2);
+        assert_eq!(code_listen_secs(true, Some(2)), 2);
+        assert_eq!(code_listen_secs(false, Some(500)), 60);
+        assert_eq!(code_listen_secs(true, Some(500)), 330);
+    }
 
     #[test]
     fn a_retried_message_is_taken_once_and_the_set_stays_bounded() {

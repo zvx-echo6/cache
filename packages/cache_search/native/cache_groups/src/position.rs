@@ -138,6 +138,32 @@ impl Position {
     }
 }
 
+/// The accuracy class of an accuracy in metres: 0 is unknown (zero, negative or not a number), 1 is up to 5 m, and each class up to 15
+/// doubles the one before (class `c` reaches `5 x 2^(c-1)` m, 81.9 km at 15).
+pub fn accuracy_class(metres: f64) -> u8 {
+    if metres.is_nan() || metres <= 0.0 {
+        return 0;
+    }
+    let mut c = 1u8;
+    while c < 15 && metres > accuracy_m(c) {
+        c += 1;
+    }
+    c
+}
+
+/// The most metres a class stands for (the upper end of its range); 0 for the unknown class.
+pub fn accuracy_m(class: u8) -> f64 {
+    match class.min(15) {
+        0 => 0.0,
+        c => 5.0 * f64::from(1u32 << (c - 1)),
+    }
+}
+
+/// The class an Approximate position carries at least: its grid cell is about 1.6 km across, so no better is claimed.
+pub fn approx_floor_class() -> u8 {
+    accuracy_class(CELL_DEG * 111_320.0)
+}
+
 /// The grid cell (row, column) holding a point.
 pub fn cell(lat: i32, lon: i32) -> (i32, i32) {
     let row = (lat as f64 / E7 / CELL_DEG).floor();
@@ -274,6 +300,18 @@ mod tests {
         let mut bad = Position::sharing(0, 0, 1, 1, Precision::Exact).to_bytes();
         bad[0..4].copy_from_slice(&900_000_001i32.to_be_bytes());
         assert_eq!(Position::from_bytes(&bad), Err(PositionError::OutOfRange));
+    }
+
+    #[test]
+    fn accuracy_classes_double_and_approx_never_claims_better_than_the_cell() {
+        assert_eq!([accuracy_class(0.0), accuracy_class(-3.0), accuracy_class(f64::NAN)], [0, 0, 0]);
+        assert_eq!([accuracy_class(1.0), accuracy_class(5.0), accuracy_class(5.1), accuracy_class(10.0), accuracy_class(11.0)], [1, 1, 2, 2, 3]);
+        assert_eq!(accuracy_class(1e9), 15);
+        for c in 1..=15u8 {
+            assert_eq!(accuracy_class(accuracy_m(c)), c);
+        }
+        assert!(accuracy_m(approx_floor_class()) >= CELL_DEG * 111_320.0);
+        assert!(accuracy_m(approx_floor_class() - 1) < CELL_DEG * 111_320.0);
     }
 
     #[test]

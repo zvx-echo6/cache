@@ -260,6 +260,8 @@ pub trait Transport: Send + Sync + 'static {
     /// node again (the transport identity is set when it is built). Where no Reticulum runs there is nothing to change.
     /// Entry points use Reticulum's Roaming interface mode (a phone's) for nodes started after this. Where no Reticulum runs there is nothing to set.
     fn set_entry_roaming(&self, _on: bool) {}
+    /// Reticulum ingress control on the configured TCP clients, for nodes started after this (on by default; only tests turn it off).
+    fn set_ingress_control(&self, _on: bool) {}
     fn set_relay(&self, _on: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -302,12 +304,25 @@ pub trait Transport: Send + Sync + 'static {
     fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
     }
+    /// Sends a Cache message (a position bundle, at most 271 bytes) to a group member as one opportunistic LXMF packet; done when its
+    /// delivery receipt comes. Best effort: an error is the member being out of reach for now.
+    fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    /// How many hops away a group member's identity is, when a route is held (0 or 1 is "nearby").
+    fn group_hops<'a>(&'a self, _rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {
+        Box::pin(async { None })
+    }
+    /// Whether every link this device has up is a slow one (Bluetooth, radio); false when none is up.
+    fn group_links_all_slow(&self) -> bool {
+        false
+    }
     /// The `cache.sync.v1` destinations (hex) heard announced lately whose hash starts with `prefix`, newest first.
     fn group_heard(&self, _prefix: &[u8]) -> Vec<String> {
         Vec::new()
     }
-    /// Announces this device now on every announce site, saying on how many interfaces it was tried and accepted (while a group invite code is live, so a joiner can hear it).
-    fn group_announce(&self) -> BoxFut<'_, (usize, usize)> {
+    /// Announces this device now on every announce site of the fast links (`slow` false: TCP, Wi-Fi) or of the slow ones (`slow` true: Bluetooth, radio), saying on how many interfaces it was tried and accepted (while a group invite code is live, so a joiner can hear it).
+    fn group_announce(&self, _slow: bool) -> BoxFut<'_, (usize, usize)> {
         Box::pin(async { (0, 0) })
     }
     /// A request on an open path to a device that is not linked, at a destination (hex) learned from a code or an invite: finds a

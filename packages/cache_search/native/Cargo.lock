@@ -1208,6 +1208,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "blake3",
+ "cache_groups",
  "cache_rns",
  "cache_store",
  "cache_sync",

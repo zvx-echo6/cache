@@ -8,7 +8,7 @@ impl Handler for Answer {
 async fn pair()->(RnsNode,RnsNode,PublicKey,Arc<SetupTest>){
  let ka=SecretKey::generate();let kb=SecretKey::generate();
  let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
- let cfg=|k:&SecretKey,p:&SecretKey,i:Iface|Config{device:k.clone(),interfaces:vec![i],peers:vec![(p.public(),Some(destination_for(p).unwrap()))],wifi_group:None,paths:vec!["/x".into()],open_paths:vec![],max_bytes:1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false};
+ let cfg=|k:&SecretKey,p:&SecretKey,i:Iface|Config{device:k.clone(),interfaces:vec![i],peers:vec![(p.public(),Some(destination_for(p).unwrap()))],wifi_group:None,paths:vec!["/x".into()],open_paths:vec![],max_bytes:1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true};
  let a=RnsNode::start(cfg(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}"))),Arc::new(Answer)).await.unwrap();
  let b=RnsNode::start(cfg(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}"))),Arc::new(Answer)).await.unwrap();
  tokio::time::timeout(Duration::from_secs(10),async{while !b.reachable(&ka.public()){a.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(50)).await;}}).await.unwrap();

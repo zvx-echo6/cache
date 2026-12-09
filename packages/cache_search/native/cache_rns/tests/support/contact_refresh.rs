@@ -79,7 +79,7 @@ async fn pair_with_stores(source: Option<cache_store::Store>, sink: Option<cache
         open_paths: vec![],
         max_bytes: 65536,
         blobs,
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
     };
     let server = RnsNode::start(
         config(&ka, &kb, Iface::TcpListen("127.0.0.1:0".into()), source), answer.clone(),
