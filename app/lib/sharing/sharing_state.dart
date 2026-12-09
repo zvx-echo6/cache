@@ -238,6 +238,14 @@ class SharingState extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Cache went to the back: the engine writes the routes it keeps (the next start puts them back).
+  Future<void> onBack() async {
+    if (!running || onServer) return;
+    try {
+      await _driver.callQuiet('flush_routes');
+    } catch (_) {}
+  }
+
   void _changed() => notifyListeners();
 
   /// The items switched off, by kind id ([ShareItem.key]s), kept in sharing.json beside "enabled" (the server's, in a browser). A

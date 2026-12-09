@@ -1157,6 +1157,7 @@ class _CacheAppState extends State<CacheApp> {
         logInfo('App: to the back');
         _foregroundUpdates.back();
         if (!plat.isWeb) indexing.setOpen(false);
+        if (!plat.isWeb) unawaited(sharing.onBack());
         if (!plat.isWeb) _toBack();
       },
       // On the screen again (a desktop window shown without being clicked into does not "resume").

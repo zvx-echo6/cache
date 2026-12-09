@@ -4787,6 +4787,7 @@ impl SyncEngine {
             if let Some(ms) = cfg.speed_probe_ms {
                 m.set_probe_every(Duration::from_millis(ms));
             }
+            m.set_route_dir(cfg.dir.join("reticulum"));
             if let Err(e) = m.start_rns(secret.clone(), inner.store.raw(), inner.clone(), ifaces, pair_local_tcp).await {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
@@ -4910,6 +4911,12 @@ impl SyncEngine {
                 // this engine's long-lived runtime rather than an absent or unrelated caller runtime.
                 let _context = self.rt.enter();
                 Ok(json!({"ok": true, "handle": inner.net.bluetooth_start()?}))
+            }
+            "flush_routes" => {
+                // The app went to the background: write the kept routes now (the node also does at stop and every 30 minutes).
+                let net = inner.net.clone();
+                self.rt.block_on(async move { net.flush_routes().await })?;
+                Ok(json!({"ok": true}))
             }
             "bluetooth_stop" => {
                 inner.net.bluetooth_stop();
