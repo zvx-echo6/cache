@@ -20,7 +20,7 @@ import 'link_scan_screen.dart';
 import 'settings_link_pages.dart';
 import 'widgets.dart';
 import 'internal_acceptance_page.dart';
-import '../../update/update_ui.dart' show updateCacheSnackAction;
+import '../../update/update_ui.dart' show updateCacheAction, updateCacheSnackAction;
 import '../../platform/device_lock.dart';
 
 /// The longest the page waits for a link to the other device (the engine's own steps add up to about a minute).
@@ -111,6 +111,7 @@ class _SharingPageState extends State<SharingPage> {
   /// A code is being linked now (the page shows "Linking…" and Cancel), and why the last link failed (shown until dismissed).
   bool _linking = false;
   String? _linkError;
+  bool _linkNewer = false;
   String? _linkCode;
 
   /// Which link the page is waiting on: Cancel, leaving the page or a new link moves it on, so a late answer is ignored.
@@ -301,6 +302,7 @@ class _SharingPageState extends State<SharingPage> {
     });
     String? linked;
     String? failed;
+    var newer = false;
     try {
       // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
       final r = await s.link(_checked(linkCodeFrom(code))).timeout(widget.linkTimeout);
@@ -311,13 +313,15 @@ class _SharingPageState extends State<SharingPage> {
       failed = "The other device didn't answer. Check that it's on and connected, then try again.";
     } catch (e) {
       // The engine names a code from a newer Cache by its kind, never by its text.
-      failed = e is CacheSearchException && e.code == kNewerCodeKind ? kNewerCode : '$e';
+      newer = e is CacheSearchException && e.code == kNewerCodeKind || e is BadLinkCode && e.newer;
+      failed = newer ? kNewerCode : '$e';
     }
     if (token != _linkToken || !mounted) return;
     setState(() {
       _busy = false;
       _linking = false;
       _linkError = failed;
+      _linkNewer = newer;
     });
     _incomingSoon();
     if (linked != null) await _ask(linked);
@@ -347,6 +351,8 @@ class _SharingPageState extends State<SharingPage> {
       );
     }
     final code = _linkCode;
+    // "Update Cache here": the same place the update banner goes (null where this build has none).
+    final update = _linkNewer ? updateCacheAction(context) : null;
     return Column(
       key: const ValueKey('link-error'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -354,6 +360,7 @@ class _SharingPageState extends State<SharingPage> {
         Text(_linkError ?? ''),
         Row(
           children: [
+            if (update != null) TextButton(key: const ValueKey('link-update'), onPressed: update, child: const Text('Update Cache')),
             if (code != null) TextButton(key: const ValueKey('link-retry'), onPressed: () => _link(code), child: const Text('Try again')),
             TextButton(key: const ValueKey('link-dismiss'), onPressed: () => setState(() => _linkError = null), child: const Text('Dismiss')),
           ],

@@ -2,6 +2,10 @@ import 'dart:async';
 
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/sharing/link_inbox.dart';
+import 'package:cache/sharing/link_url.dart' show kNewerCode;
+import 'package:cache/update/app_update.dart' show AppUpdate, AppUpdateSource;
+import 'package:cache/update/update_ui.dart' show AppUpdates, currentAppUpdates;
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -132,4 +136,33 @@ void main() {
     expect(tester.takeException(), isNull);
     await r.dispose(tester);
   });
+
+  testWidgets('Update Cache is offered on the failure for a code from a newer Cache, and on no other', (tester) async {
+    final opened = <String>[];
+    final before = currentAppUpdates;
+    currentAppUpdates = AppUpdates(source: _NoUpdate(), openUrl: (u) async => opened.add(u), android: true);
+    addTearDown(() => currentAppUpdates = before);
+    final r = await open(tester, slow: false);
+    r.sync.linkError = Exception('The code has expired.');
+    await giveCode(tester);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byKey(const ValueKey('link-error')), findsOneWidget);
+    expect(find.byKey(const ValueKey('link-update')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('link-dismiss')));
+    await tester.pump();
+
+    r.sync.linkError = const CacheSearchException('link_code_newer', 'whatever words the engine uses');
+    await giveCode(tester);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text(kNewerCode), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('link-update')));
+    await tester.pump();
+    expect(opened.single, startsWith('market://details?id='));
+    await r.dispose(tester);
+  });
+}
+
+class _NoUpdate implements AppUpdateSource {
+  @override
+  Future<AppUpdate?> check() async => null;
 }
