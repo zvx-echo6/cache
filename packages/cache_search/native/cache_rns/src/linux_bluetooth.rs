@@ -78,7 +78,7 @@ impl LinuxSession {
                         Ok(Err(error)) => error,
                         _ => "Bluetooth adapter did not respond; check the BlueZ service".to_owned(),
                     };
-                    let mut state = preparing.lock().unwrap();
+                    let mut state = preparing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if !state.closed { state.error = Some(error); }
                     return;
                 }
@@ -88,7 +88,7 @@ impl LinuxSession {
                 backend, identity, Endpoint::BlueZ(BlueZHost::Linux),
                 LinkCapabilities { l2cap: Some(psm), link_mtu: BLE_HW_MTU as u16 },
             );
-            let mut state = preparing.lock().unwrap();
+            let mut state = preparing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.closed { return; }
             let status = supervisor.status();
             status.set_connector_observer(observer);
@@ -124,14 +124,14 @@ impl LinuxSession {
 
     /// Ready means a usable host adapter, even before a peer arrives. Peer authentication is reported by the sync engine.
     pub fn ready(&self) -> Option<bool> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Some(!state.closed && state.adapter.as_ref().is_some_and(BluerStatus::ready)
             && state.status.as_ref().is_some_and(|s| matches!(s.connection(),
                 ConnectionState::Connected | ConnectionState::Degraded | ConnectionState::Disconnected)))
     }
 
     pub fn error(&self) -> Option<String> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.error.clone()
             .or_else(|| state.status.as_ref().and_then(InterfaceStatus::failure_reason).map(str::to_owned))
             .or_else(|| state.adapter.as_ref().and_then(BluerStatus::failure_reason).map(str::to_owned))
@@ -147,7 +147,7 @@ impl Drop for LinuxSession {
     fn drop(&mut self) {
         #[cfg(feature = "internal-acceptance")]
         if let Some(gate) = &self.fault { gate.retire(); }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
         self.preparation.abort();
         if let Some(interface) = state.interface.take() { self.node.forget_interface(interface); }
@@ -189,6 +189,21 @@ mod tests {
         assert!(super::super::android_bridge(session.handle()).is_none());
         assert_eq!(node.handle.interfaces().len(), before, "a failed adapter leaves the rest of the node alone");
         assert_eq!(session.peers(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_open_reports_failed_while_a_pending_open_does_not() {
+        let key = SecretKey::generate();
+        let node = node(&key).await;
+        let pending = LinuxSession::attach_with(&node, &key, |_, _| std::future::pending()).unwrap();
+        assert_eq!(pending.error(), None);
+        assert_ne!(pending.ready(), Some(true));
+        let failed = LinuxSession::attach_with(&node, &key, |_, _| async { Err("no adapter".to_owned()) }).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while failed.error().is_none() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_ne!(failed.ready(), Some(true));
+        assert_ne!(failed.handle(), pending.handle());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -79,6 +79,27 @@ struct MobileBluetooth {
     session: Option<cache_rns::bluetooth::MobileSession>,
 }
 
+/// Start is idempotent for a healthy or still-starting session. A session that has failed is dropped first (retiring its
+/// adapter work) and a fresh one is opened; if that open fails, no stale session is left behind.
+#[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+fn reuse_or_open_session<S>(
+    slot: &mut Option<S>,
+    failed: impl Fn(&S) -> bool,
+    handle: impl Fn(&S) -> u64,
+    open: impl FnOnce() -> Result<S>,
+) -> Result<u64> {
+    if slot.as_ref().is_some_and(&failed) {
+        slot.take();
+    }
+    if let Some(session) = slot.as_ref() {
+        return Ok(handle(session));
+    }
+    let session = open()?;
+    let id = handle(&session);
+    *slot = Some(session);
+    Ok(id)
+}
+
 /// Separate authenticated contact from the affinity used to schedule bulk files.
 fn choose_probe(current:Option<Net>,a:crate::transport::RouteProbe)->(crate::transport::RouteProbe,Option<Net>){
     if a.succeeded(){
@@ -263,7 +284,7 @@ impl MultiTransport {
     async fn restart_locked(&self) -> Result<()> {
         // Revoke old callbacks without changing the person's requested state. Stop during the await below must win.
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-        self.bluetooth.lock().unwrap().session.take();
+        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.take();
         if let Some(old) = self.rns.write().unwrap().take() {
             old.node.stop();
         }
@@ -274,7 +295,7 @@ impl MultiTransport {
                 Ok(()) => {
                     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
                     {
-                        let mut state = self.bluetooth.lock().unwrap();
+                        let mut state = self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if state.wanted {
                             self.ensure_bluetooth(&mut state)?;
                         }
@@ -320,15 +341,17 @@ impl MultiTransport {
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn ensure_bluetooth(&self, state: &mut MobileBluetooth) -> Result<u64> {
-        if let Some(session) = state.session.as_ref() {
-            return Ok(session.handle());
-        }
-        let node = self.node().ok_or_else(|| anyhow!("Reticulum is not running"))?;
-        let device = self.start_args.lock().unwrap().as_ref().ok_or_else(|| anyhow!("Reticulum was not set up"))?.device.clone();
-        let session = cache_rns::bluetooth::MobileSession::attach(&node, &device)?;
-        let handle = session.handle();
-        state.session = Some(session);
-        Ok(handle)
+        reuse_or_open_session(
+            &mut state.session,
+            // Only the Linux adapter session can fail on its own (BlueZ restarted or refused the open) and never reopens.
+            |s| cfg!(all(target_os = "linux", feature = "linux-bluetooth")) && s.ready() != Some(true) && s.error().is_some(),
+            |s| s.handle(),
+            || {
+                let node = self.node().ok_or_else(|| anyhow!("Reticulum is not running"))?;
+                let device = self.start_args.lock().unwrap().as_ref().ok_or_else(|| anyhow!("Reticulum was not set up"))?.device.clone();
+                cache_rns::bluetooth::MobileSession::attach(&node, &device)
+            },
+        )
     }
 
     fn peer_list(&self) -> Vec<(PublicKey, Option<cache_rns::DestinationHash>)> {
@@ -362,7 +385,7 @@ impl Transport for MultiTransport {
         #[allow(unused_mut)]
         let mut targets=Vec::new();
         #[cfg(any(target_os="android",target_os="ios",feature="bluetooth"))]
-        {if let Some(gate)=self.bluetooth.lock().unwrap().session.as_ref().and_then(|s|s.internal_target()){targets.push(gate);}}
+        {if let Some(gate)=self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().and_then(|s|s.internal_target()){targets.push(gate);}}
         targets}
     fn probe_route<'a>(&'a self,peer:&'a str)->BoxFut<'a,crate::transport::RouteProbe>{self.probe_route_with(peer,Box::new(||false))}
     fn probe_route_with<'a>(&'a self,peer:&'a str,_file_stalled:Box<dyn Fn()->bool+Send+Sync+'a>)->BoxFut<'a,crate::transport::RouteProbe> {
@@ -749,36 +772,36 @@ impl Transport for MultiTransport {
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_start(&self) -> Result<u64> {
-        let mut state = self.bluetooth.lock().unwrap();
+        let mut state = self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.wanted = true;
         self.ensure_bluetooth(&mut state)
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_stop(&self) {
-        let mut state = self.bluetooth.lock().unwrap();
+        let mut state = self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.wanted = false;
         state.session.take();
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_handle(&self) -> Option<u64> {
-        self.bluetooth.lock().unwrap().session.as_ref().map(|s| s.handle())
+        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().map(|s| s.handle())
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_peers(&self) -> usize {
-        self.bluetooth.lock().unwrap().session.as_ref().map_or(0, |s| s.peers())
+        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().map_or(0, |s| s.peers())
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_ready(&self) -> Option<bool> {
-        self.bluetooth.lock().unwrap().session.as_ref().and_then(|s| s.ready())
+        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().and_then(|s| s.ready())
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_error(&self) -> Option<String> {
-        self.bluetooth.lock().unwrap().session.as_ref().and_then(|s| s.error())
+        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().and_then(|s| s.error())
     }
 
     fn allow(&self, peer: &str) {
@@ -1203,6 +1226,28 @@ mod tests {
         assert!(limit.admit(now + Duration::from_secs(60)));
         assert!(limit.admit(now + Duration::from_secs(61)));
         assert!(!limit.admit(now + Duration::from_secs(61)));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+    #[test]
+    fn start_reopens_a_failed_session_but_keeps_a_healthy_one() {
+        // (handle, failed)
+        let mut slot: Option<(u64, bool)> = None;
+        let mut next = 0u64;
+        let mut start = |slot: &mut Option<(u64, bool)>| {
+            reuse_or_open_session(slot, |s| s.1, |s| s.0, || { next += 1; Ok((next, false)) }).unwrap()
+        };
+        let first = start(&mut slot);
+        assert_eq!(start(&mut slot), first, "a healthy or still-starting session is reused");
+        slot.as_mut().unwrap().1 = true; // BlueZ went away: the session's open or adapter failed
+        let second = start(&mut slot);
+        assert_ne!(second, first, "a failed session is replaced by a fresh one");
+        assert_eq!(slot, Some((second, false)));
+        assert_eq!(start(&mut slot), second);
+        // A failing reopen leaves no stale session to be handed out again.
+        slot.as_mut().unwrap().1 = true;
+        assert!(reuse_or_open_session(&mut slot, |s| s.1, |s| s.0, || Err(anyhow!("no adapter"))).is_err());
+        assert!(slot.is_none());
     }
 
     #[cfg(all(feature = "bluetooth", not(all(target_os = "linux", feature = "linux-bluetooth"))))]
