@@ -716,6 +716,17 @@ impl Transport for MultiTransport {
         })
     }
 
+    fn group_send<'a>(&'a self, rid: [u8; 64], payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
+            node.send_lxmf(&rid, &payload).await.map(|_| ())
+        })
+    }
+
+    fn group_hops<'a>(&'a self, rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {
+        Box::pin(async move { self.node()?.member_hops(&rid).await })
+    }
+
     fn verify_rns(&self, key: &str, dest: &str, sig: &str) -> bool {
         match (key.parse::<PublicKey>(), cache_rns::dest_from_hex(dest), unhex(sig)) {
             (Ok(k), Some(d), Some(s)) => cache_rns::check_vouch_destination(&k, &d, &s),

@@ -66,7 +66,12 @@ fn head(e: &SyncEngine, id: &str) -> Value {
 
 /// A, B and C with A linked to B and to C (B and C are not linked to each other), and "Family" made on A with both added.
 fn family(tmp: &Path) -> (SyncEngine, SyncEngine, SyncEngine, String, [String; 3]) {
-    let (a, b, c) = (engine(&tmp.join("a"), "Desk"), engine(&tmp.join("b"), "Phone"), engine(&tmp.join("c"), "Tablet"));
+    family_on(tmp, common::hub())
+}
+
+/// [`family`] on the stand-in rnsd at `hub`.
+fn family_on(tmp: &Path, hub: String) -> (SyncEngine, SyncEngine, SyncEngine, String, [String; 3]) {
+    let (a, b, c) = (engine_on(&tmp.join("a"), "Desk", hub.clone()), engine_on(&tmp.join("b"), "Phone", hub.clone()), engine_on(&tmp.join("c"), "Tablet", hub));
     let (a_id, b_id) = link(&a, &b, "Desk", "Phone");
     let (_, c_id) = link(&a, &c, "Desk", "Tablet");
     let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
@@ -545,8 +550,13 @@ fn not_now_leaves_nothing_on_either_side() {
 
 /// A, B and C as in `family`, and D (linked to no one) joined by a code: four members at version 4, all epoch 0.
 fn family_and_dancer(tmp: &Path) -> (SyncEngine, SyncEngine, SyncEngine, SyncEngine, String) {
-    let (a, b, c, g, _) = family(tmp);
-    let d = engine(&tmp.join("d"), "Dancer");
+    family_and_dancer_on(tmp, common::hub())
+}
+
+/// [`family_and_dancer`] on the stand-in rnsd at `hub`.
+fn family_and_dancer_on(tmp: &Path, hub: String) -> (SyncEngine, SyncEngine, SyncEngine, SyncEngine, String) {
+    let (a, b, c, g, _) = family_on(tmp, hub.clone());
+    let d = engine_on(&tmp.join("d"), "Dancer", hub);
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
     std::thread::sleep(std::time::Duration::from_secs(3));
     let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
@@ -794,4 +804,356 @@ fn a_removal_and_a_rename_made_at_the_same_time_converge_and_the_removal_stays()
     for x in [a, b, c] {
         x.close();
     }
+}
+
+// ---- G8: live positions ----
+
+/// Five members: A (the admin) with B, C, D and E added as linked devices. Every engine runs a 2 second beat (a test hook), so
+/// the tests take seconds, not minutes.
+const R_MS: u64 = 2000;
+
+/// A stand-in rnsd of the test's own (kept for the life of the process), so the beats of these tests do not crowd what other tests
+/// wait to hear announced on the shared one.
+fn private_hub() -> String {
+    let port = common::free_port();
+    std::mem::forget(common::rnsd::server(port, None));
+    format!("127.0.0.1:{port}")
+}
+
+fn five(tmp: &Path) -> (Vec<SyncEngine>, String, Vec<String>) {
+    let hub = private_hub();
+    let es: Vec<SyncEngine> = ["Desk", "Phone", "Tablet", "Watch", "Radio"].iter().zip("abcde".chars()).map(|(n, d)| engine_on(&tmp.join(d.to_string()), n, hub.clone())).collect();
+    let g = call(&es[0], "group_create", json!({"name": "Trip"}))["group"].as_str().unwrap().to_string();
+    let mut ids = vec![id_of(&es[0])];
+    for (i, n) in ["Phone", "Tablet", "Watch", "Radio"].iter().enumerate() {
+        let (_, id) = link(&es[0], &es[i + 1], "Desk", n);
+        add(&es[0], &g, &id);
+        ids.push(id);
+    }
+    for (i, e) in es.iter().enumerate() {
+        wait(&format!("engine {i} holds five members"), 90, || group_of(e, &g).is_some_and(|x| x["members"] == 5 && x["version"] == 5));
+    }
+    for e in &es {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    (es, g, ids)
+}
+
+fn rows(e: &SyncEngine, g: &str) -> Vec<Value> {
+    call(e, "group_positions", json!({"group": g}))["positions"].as_array().unwrap().clone()
+}
+
+fn row_of(e: &SyncEngine, g: &str, dev: &str) -> Option<Value> {
+    rows(e, g).into_iter().find(|r| r["dev"] == dev)
+}
+
+/// Everyone shares with the group at `precision`.
+fn share_all(es: &[SyncEngine], g: &str, precision: &str) {
+    for e in es {
+        call(e, "group_set_location", json!({"group": g, "on": true, "precision": precision}));
+    }
+}
+
+/// Device `i` is at a place of its own: a degree-twentieth apart in latitude (5.5 km, several grid cells), `shift` moves them all.
+fn place(i: usize, shift: f64) -> (f64, f64) {
+    (43.0 + i as f64 * 0.05 + shift, -116.2)
+}
+
+fn report(e: &SyncEngine, lat: f64, lon: f64) {
+    call(e, "group_report_position", json!({"lat": lat, "lon": lon, "acc": 6.0}));
+}
+
+/// Whether every engine lists every other as live at the place `shift` gives (checked to 1e-4 degrees).
+fn all_see_all(es: &[SyncEngine], g: &str, ids: &[String], shift: f64) -> bool {
+    es.iter().enumerate().all(|(i, e)| {
+        let rs = rows(e, g);
+        ids.iter().enumerate().filter(|(j, _)| *j != i).all(|(j, id)| rs.iter().any(|r| r["dev"] == id.as_str() && r["state"] == "live" && (r["lat"].as_f64().unwrap_or(0.0) - place(j, shift).0).abs() < 1e-4))
+    })
+}
+
+/// What each engine has sent, taken and lists, for a failure message.
+fn diag(es: &[SyncEngine], g: &str) -> String {
+    es.iter().map(|e| format!("{} rows={}", stats(e), rows(e, g).iter().map(|r| format!("{}:{}", &r["dev"].as_str().unwrap()[..4], r["state"])).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join("\n")
+}
+
+fn stats(e: &SyncEngine) -> Value {
+    call(e, "test_group_positions_stats", json!({}))
+}
+
+fn close_all(es: Vec<SyncEngine>) {
+    for e in es {
+        e.close();
+    }
+}
+
+#[test]
+fn five_engines_see_each_others_positions_within_two_beats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    // The real fan-out of three (the other tests send to all four to take chance out of who hears what).
+    for e in &es {
+        call(e, "test_group_beat", json!({"fanout": 3}));
+    }
+    // Off to begin with: every engine lists only itself, and says so.
+    for e in &es {
+        let r = rows(e, &g);
+        assert_eq!((r.len(), r[0]["state"].clone(), r[0]["this_device"].clone()), (1, json!("off"), json!(true)));
+    }
+    share_all(&es, &g, "exact");
+    let t0 = std::time::Instant::now();
+    for (i, e) in es.iter().enumerate() {
+        let (la, lo) = place(i, 0.0);
+        report(e, la, lo);
+    }
+    common::wait_dbg("every member sees every other, live", 30, || all_see_all(&es, &g, &ids, 0.0), || diag(&es, &g));
+    let took = t0.elapsed();
+    // One beat to send, a second for what the first three targets pass on, and the first send's path asked for.
+    assert!(took.as_millis() <= (2 * R_MS + 4000) as u128, "took {took:?}");
+    // What a row says.
+    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    assert_eq!((r["state"].as_str(), r["precision"].as_str(), r["name"].as_str(), r["this_device"].as_bool()), (Some("live"), Some("exact"), Some("Desk"), Some(false)));
+    assert!((r["lon"].as_f64().unwrap() + 116.2).abs() < 1e-6);
+    assert_eq!(r["acc"].as_f64(), Some(10.0), "6 m is class 2, which stands for up to 10 m");
+    let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().saturating_sub(r["t"].as_u64().unwrap());
+    assert!(age < 30, "t is a recent Unix time in seconds: {age}");
+    // This device lists itself, as it shares.
+    let me = row_of(&es[1], &g, &ids[1]).unwrap();
+    assert_eq!((me["state"].as_str(), me["this_device"].as_bool()), (Some("live"), Some(true)));
+    // The status carries a revision the app polls.
+    assert!(call(&es[1], "status", json!({}))["positions_rev"].as_u64().unwrap() > 0);
+    assert_eq!(stats(&es[1])["dropped"], 0);
+    close_all(es);
+}
+
+#[test]
+fn with_fan_out_forced_to_one_positions_still_reach_everyone_through_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    for e in &es {
+        call(e, "test_group_beat", json!({"fanout": 1}));
+    }
+    share_all(&es, &g, "exact");
+    let mut shift = 0.0;
+    let mut round = 0;
+    // Each device sends its own place once and then only passes on what is news for three beats, so a round can miss a pair by chance;
+    // a moved fix (the clocks go on 40 s, so the 30 s rule allows it) makes each device send again.
+    loop {
+        for (i, e) in es.iter().enumerate() {
+            let (la, lo) = place(i, shift);
+            report(e, la, lo);
+        }
+        let t = std::time::Instant::now();
+        let mut done = false;
+        while !done && t.elapsed().as_millis() < u128::from(12 * R_MS) {
+            done = all_see_all(&es, &g, &ids, shift);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if done {
+            break;
+        }
+        round += 1;
+        assert!(round <= 4, "five members did not all hear each other with a fan-out of one");
+        shift += 0.01;
+        for e in &es {
+            call(e, "test_skew_code_clock", json!({"ms": 40_000 * round}));
+        }
+    }
+    // Some record came through an intermediary: with one target a beat, nobody reaches all four others directly in one beat.
+    let relayed = es.iter().flat_map(|e| rows(e, &g)).any(|r| r["hops"].as_u64().unwrap_or(0) >= 1);
+    assert!(relayed, "no record travelled through another member");
+    close_all(es);
+}
+
+#[test]
+fn approximate_positions_never_carry_more_than_the_grid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    // The default is approximate.
+    assert_eq!(group_of(&es[0], &g).unwrap()["location"]["precision"], "approx");
+    for e in &es {
+        call(e, "group_set_location", json!({"group": g, "on": true}));
+    }
+    let (lat, lon) = (43.6123456, -116.2123456);
+    report(&es[0], lat, lon);
+    wait("B sees A", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    let (e7lat, e7lon) = ((lat * 1e7) as i32, (lon * 1e7) as i32);
+    let (clat, clon) = cache_groups::position::snap(e7lat, e7lon);
+    let (la, lo) = (r["lat"].as_f64().unwrap(), r["lon"].as_f64().unwrap());
+    assert_eq!(((la * 1e7).round() as i32, (lo * 1e7).round() as i32), (clat, clon), "the centre of the grid cell, nothing finer");
+    assert_ne!((la, lo), (lat, lon));
+    assert_eq!(r["precision"], "approx");
+    assert!(r["acc"].as_f64().unwrap() >= 1600.0, "no better than the cell: {r}");
+    // The other side of it: any two points of one cell read the same, and they are all within a cell of the truth.
+    assert!(cache_groups::position::distance_m((e7lat, e7lon), (clat, clon)) < 1600.0);
+    // C shares but has no fix, so there is nothing of it to list.
+    assert!(row_of(&es[1], &g, &ids[2]).is_none());
+    // Switching A to exact (the clocks go on 35 s so the 30 s rule allows a send) gives the exact place.
+    call(&es[0], "group_set_location", json!({"group": g, "precision": "exact"}));
+    for e in &es {
+        call(e, "test_skew_code_clock", json!({"ms": 35_000}));
+    }
+    report(&es[0], lat, lon);
+    common::wait_dbg("B sees A exactly", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["precision"] == "exact" && (r["lat"].as_f64().unwrap() - lat).abs() < 1e-6), || diag(&es, &g));
+    close_all(es);
+}
+
+#[test]
+fn with_sharing_off_nothing_is_sent_and_turning_it_off_says_so_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    // Never turned on: positions are fed in, beats go by, and nothing leaves any device.
+    for (i, e) in es.iter().enumerate() {
+        let (la, lo) = place(i, 0.0);
+        report(e, la, lo);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(4 * R_MS + 500));
+    for e in &es {
+        let s = stats(e);
+        assert_eq!((s["sent"].as_u64(), s["received"].as_u64()), (Some(0), Some(0)), "{s}");
+        assert_eq!(rows(e, &g).len(), 1);
+    }
+    // A turns sharing on: B hears it. Then off: B is told it is off, once, and A sends nothing more.
+    call(&es[0], "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    wait("B sees A live", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    call(&es[0], "group_set_location", json!({"group": g, "on": false}));
+    common::wait_dbg("B is told A is off", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "off"), || diag(&es, &g));
+    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    assert!(r["lat"].is_null() && r["lon"].is_null(), "an off notice carries no place: {r}");
+    assert_eq!(row_of(&es[0], &g, &ids[0]).unwrap()["state"], "off");
+    std::thread::sleep(std::time::Duration::from_millis(2 * R_MS));
+    let after = stats(&es[0])["sent"].as_u64().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(4 * R_MS));
+    assert_eq!(stats(&es[0])["sent"].as_u64().unwrap(), after, "nothing more once it said so");
+    close_all(es);
+}
+
+#[test]
+fn a_pause_shows_with_its_end_and_sharing_resumes_after_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    share_all(&es[..3], &g, "exact");
+    let (la, lo) = place(0, 0.0);
+    report(&es[0], la, lo);
+    wait("B sees A live", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let until = now + 40;
+    let l = call(&es[0], "group_set_location", json!({"group": g, "paused_until": until}));
+    assert_eq!((l["location"]["state"].as_str(), l["location"]["paused_until"].as_u64()), (Some("paused"), Some(until)));
+    wait("B sees A paused", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "paused"));
+    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    assert_eq!(r["until"].as_u64(), Some(until));
+    assert!(r["lat"].is_null(), "a pause carries no place");
+    // C hears of it too (through A or through B).
+    wait("C sees A paused", 30, || row_of(&es[2], &g, &ids[0]).is_some_and(|r| r["state"] == "paused" && r["until"].as_u64() == Some(until)));
+    // The end passes (the clocks go on 45 s): sharing resumes and the new place reaches B.
+    for e in &es {
+        call(e, "test_skew_code_clock", json!({"ms": 45_000}));
+    }
+    assert_eq!(group_of(&es[0], &g).unwrap()["location"]["state"], "sharing");
+    report(&es[0], la + 0.01, lo);
+    wait("B sees A live again", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live" && (r["lat"].as_f64().unwrap() - (la + 0.01)).abs() < 1e-4));
+    // Pausing all groups at once, until turned back on.
+    call(&es[0], "group_pause_all", json!({"paused_until": u64::MAX}));
+    assert_eq!(group_of(&es[0], &g).unwrap()["location"]["state"], "paused");
+    common::wait_dbg("B sees A paused for good", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "paused" && r["until"].is_null()), || format!("{}\nB row of A: {:?}", diag(&es, &g), row_of(&es[1], &g, &ids[0])));
+    call(&es[0], "group_pause_all", json!({"paused_until": null}));
+    assert_eq!(group_of(&es[0], &g).unwrap()["location"]["state"], "sharing");
+    assert!(es[0].call("group_pause_all", &json!({})).is_err());
+    assert!(es[0].call("group_set_location", &json!({"group": g, "precision": "fine"})).is_err());
+    close_all(es);
+}
+
+#[test]
+fn a_member_not_heard_from_for_thirty_minutes_shows_as_last_known() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    share_all(&es[..2], &g, "exact");
+    let (la, lo) = place(0, 0.0);
+    report(&es[0], la, lo);
+    wait("B sees A live", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    // B's clock goes on 31 minutes: A is where it was, as last known.
+    call(&es[1], "test_skew_code_clock", json!({"ms": 31 * 60 * 1000}));
+    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    assert_eq!(r["state"], "last_known");
+    assert!((r["lat"].as_f64().unwrap() - la).abs() < 1e-6, "the place it was at: {r}");
+    // And at 29 minutes it is still live.
+    call(&es[1], "test_skew_code_clock", json!({"ms": 29 * 60 * 1000}));
+    assert_eq!(row_of(&es[1], &g, &ids[0]).unwrap()["state"], "live");
+    close_all(es);
+}
+
+#[test]
+fn a_removed_member_loses_its_place_at_once_and_hears_nothing_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), private_hub());
+    let es = [a, b, c, d];
+    let ids: Vec<String> = es.iter().map(id_of).collect();
+    for e in &es {
+        call(e, "test_group_beat", json!({"ms": R_MS}));
+        call(e, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    }
+    for (i, e) in es.iter().enumerate() {
+        let (la, lo) = place(i, 0.0);
+        report(e, la, lo);
+    }
+    wait("everyone lists D and D lists everyone", 60, || es[..3].iter().all(|e| row_of(e, &g, &ids[3]).is_some_and(|r| r["state"] == "live")) && rows(&es[3], &g).len() == 4);
+    call(&es[0], "group_remove", json!({"group": g, "dev": ids[3]}));
+    // At the device that removed it, at once.
+    assert!(row_of(&es[0], &g, &ids[3]).is_none());
+    for (i, e) in es[1..3].iter().enumerate() {
+        wait(&format!("{} no longer lists D", i + 1), 60, || row_of(e, &g, &ids[3]).is_none());
+    }
+    // D drops the group; it asks nothing and is told nothing.
+    wait("D has dropped the group", 60, || group_of(&es[3], &g).is_none());
+    assert!(es[3].call("group_positions", &json!({"group": g})).is_err());
+    let before = stats(&es[3]);
+    // The others carry on (moved fixes, clocks on 40 s); nothing reaches D.
+    for e in &es[..3] {
+        call(e, "test_skew_code_clock", json!({"ms": 40_000}));
+    }
+    for (i, e) in es[..3].iter().enumerate() {
+        let (la, lo) = place(i, 0.02);
+        report(e, la, lo);
+    }
+    wait("B sees A at the new place", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| (r["lat"].as_f64().unwrap() - place(0, 0.02).0).abs() < 1e-4));
+    std::thread::sleep(std::time::Duration::from_millis(3 * R_MS));
+    assert_eq!(stats(&es[3])["received"], before["received"], "D received nothing new");
+    assert!(row_of(&es[1], &g, &ids[3]).is_none());
+    for e in es {
+        e.close();
+    }
+}
+
+#[test]
+fn a_bundle_that_does_not_open_with_a_held_key_is_dropped_without_a_word() {
+    use cache_groups::bundle::{encode, member_tag, Header, Record};
+    use cache_groups::position::{rel_time, Position};
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    let sender: cache_store::keys::PublicKey = ids[0].parse().unwrap();
+    let key = key_at(&es[1], &g, 0).unwrap();
+    let gid: [u8; 16] = data_encoding::HEXLOWER.decode(g.as_bytes()).unwrap().try_into().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let rec = Record { tag: member_tag(&sender), pos: Position::sharing(436_000_000, -1_162_000_000, rel_time(now).unwrap(), 3, cache_groups::Precision::Exact) };
+    let plain = encode(&Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
+    let take = |payload: &[u8], from: &str| call(&es[1], "test_group_take", json!({"from": from, "payload": data_encoding::HEXLOWER.encode(payload)}));
+    // Not sealed, sealed with another key, sealed for an epoch this device holds no key for, and from a device that is no member.
+    take(&plain, &ids[0]);
+    let other = cache_groups::GroupKey { key: [9; 32], ..key.clone() };
+    take(&cache_groups::seal::seal(&other, &plain).unwrap(), &ids[0]);
+    let mut e9 = plain.clone();
+    e9[14] = 9;
+    take(&cache_groups::seal::seal(&key, &e9).unwrap(), &ids[0]);
+    let stranger = cache_store::keys::SecretKey::generate().public().to_string();
+    take(&cache_groups::seal::seal(&key, &plain).unwrap(), &stranger);
+    let s = stats(&es[1]);
+    assert_eq!((s["dropped"].as_u64(), s["received"].as_u64()), (Some(4), Some(0)), "{s}");
+    assert!(row_of(&es[1], &g, &ids[0]).is_none());
+    // The same bundle sealed with the held key opens (the control).
+    take(&cache_groups::seal::seal(&key, &plain).unwrap(), &ids[0]);
+    assert_eq!(stats(&es[1])["received"], 1);
+    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    assert_eq!(r["state"], "live");
+    close_all(es);
 }

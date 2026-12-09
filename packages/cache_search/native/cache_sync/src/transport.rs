@@ -302,6 +302,15 @@ pub trait Transport: Send + Sync + 'static {
     fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
     }
+    /// Sends a Cache message (a sealed bundle, at most 271 bytes) to a group member as one opportunistic LXMF packet; done when its
+    /// delivery receipt comes. Best effort: an error is the member being out of reach for now.
+    fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    /// How many hops away a group member's identity is, when a route is held (0 or 1 is "nearby").
+    fn group_hops<'a>(&'a self, _rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {
+        Box::pin(async { None })
+    }
     /// The `cache.sync.v1` destinations (hex) heard announced lately whose hash starts with `prefix`, newest first.
     fn group_heard(&self, _prefix: &[u8]) -> Vec<String> {
         Vec::new()

@@ -4369,6 +4369,8 @@ impl SyncEngine {
         });
         let groups_start = inner.clone();
         rt.spawn(async move { groups_start.groups_fetch_all().await });
+        let beat_start = inner.clone();
+        rt.spawn(async move { beat_start.beat_loop().await });
         let inner5 = inner.clone();
         rt.spawn(async move { inner5.notice_loop().await });
         let inner6 = inner.clone();
@@ -4706,9 +4708,9 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
-            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" => groups::call(self, method, args),
+            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_positions" => groups::call(self, method, args),
             #[cfg(feature = "test-hooks")]
-            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_make_admin" => groups::call(self, method, args),
+            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_make_admin" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {
                 // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.
@@ -5476,6 +5478,7 @@ impl SyncEngine {
             "peers": peers,
             "shares": shares,
             "offers": offers,
+            "positions_rev": inner.groups.positions_rev(),
             "transfer": run.transfer,
             "waiting": waiting,
             "paused": run.paused,

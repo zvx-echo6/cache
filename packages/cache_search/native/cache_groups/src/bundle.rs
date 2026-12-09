@@ -92,6 +92,23 @@ pub fn encode(h: &Header, records: &[Record]) -> Result<Vec<u8>, BundleError> {
     Ok(v)
 }
 
+/// The header alone, from the first 15 bytes of a bundle, a snapshot frame or a sealed bundle (the header stays readable when sealed).
+/// Whether the rest is well formed is for [`decode`] (or opening the seal) to say.
+pub fn peek_header(b: &[u8]) -> Result<Header, BundleError> {
+    if b.len() < HEADER_LEN {
+        return Err(BundleError::TooShort);
+    }
+    if b[0] >> 4 != VERSION {
+        return Err(BundleError::BadVersion);
+    }
+    Ok(Header {
+        flags: b[0] & 0x0f,
+        group: b[1..9].try_into().unwrap(),
+        roster_version: u32::from_be_bytes(b[9..13].try_into().unwrap()),
+        epoch: u16::from_be_bytes(b[13..15].try_into().unwrap()),
+    })
+}
+
 /// Reads a payload; anything malformed is an error and nothing from it is used.
 pub fn decode(b: &[u8]) -> Result<(Header, Vec<Record>), BundleError> {
     read(b, 0, MAX_PAYLOAD)

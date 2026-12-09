@@ -19,6 +19,8 @@
 //! - Members that are not linked are reached as group members: the engine gives their identities to the node
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
+mod positions;
+
 use crate::transport::GroupInviteReady;
 use crate::{ct_eq, now_ms, rns_dest_bytes, Inner, SyncEngine, NO_RETICULUM};
 use anyhow::{anyhow, bail, Context, Result};
@@ -134,6 +136,8 @@ pub(crate) struct Groups {
     /// Devices that left a group (or were removed) and are still being told or asked, with their public identities and how many
     /// tasks need each: only this device's own requests may reach them ([`crate::transport::Transport::group_set_departing`]).
     departing: Mutex<HashMap<PublicKey, ([u8; 64], u32)>>,
+    /// What this device holds of the groups' live positions, and the settings the beat task reads ([`positions`]).
+    pos: positions::Positions,
 }
 
 /// The invite code being shown.
@@ -217,9 +221,15 @@ impl Groups {
                 events: Mutex::new(HashMap::new()),
                 hints: Mutex::new(HashMap::new()),
                 departing: Mutex::new(HashMap::new()),
+                pos: Default::default(),
             },
             note,
         )
+    }
+
+    /// Counts up whenever the positions a call would give change (shown in `status` as `positions_rev`).
+    pub(crate) fn positions_rev(&self) -> u64 {
+        self.pos.rev()
     }
 
     fn save(&self, saved: &Saved) -> Result<()> {
@@ -405,6 +415,16 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_answer" => answer(e, args),
         "group_leave" => leave(inner, args),
         "group_remove" => remove(inner, args),
+        "group_set_location" => positions::set_location(inner, args),
+        "group_pause_all" => positions::pause_all(inner, args),
+        "group_report_position" => positions::report_position(inner, args),
+        "group_positions" => positions::positions(inner, args),
+        #[cfg(feature = "test-hooks")]
+        "test_group_beat" => positions::test_beat(inner, args),
+        #[cfg(feature = "test-hooks")]
+        "test_group_positions_stats" => Ok(positions::test_stats(inner)),
+        #[cfg(feature = "test-hooks")]
+        "test_group_take" => positions::test_take(inner, args),
         #[cfg(feature = "test-hooks")]
         "test_group_make_admin" => make_admin_for_test(inner, args),
         #[cfg(feature = "test-hooks")]
@@ -465,7 +485,7 @@ fn create(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
 
 fn list(inner: &Arc<Inner>) -> Value {
     let me = inner.device.public();
-    let now = now_ms() / 1000;
+    let now = inner.code_now() / 1000;
     let events = inner.groups.events.lock().unwrap().clone();
     let s = inner.groups.saved.lock().unwrap();
     let groups: Vec<Value> = s
@@ -625,6 +645,8 @@ impl Inner {
             }
         }
         self.net.group_set_members(rows.into_iter().map(|(dev, (rid, groups))| (dev.to_string(), rid, groups)).collect());
+        // The position tables follow the rosters: a member that is gone loses its records at once.
+        self.positions_sync();
     }
 
     /// Tells the other members of `group` (but `skip`) that its roster is at `version`; each fetches it. Best effort, in the
@@ -900,7 +922,7 @@ impl Inner {
         if !self.groups.seen.lock().unwrap().insert(message_id) {
             return;
         }
-        let Ok((header, _)) = cache_groups::bundle::decode(payload) else { return };
+        let Ok(header) = cache_groups::bundle::peek_header(payload) else { return };
         let Ok(sender) = from.parse::<PublicKey>() else { return };
         let behind = {
             let s = self.groups.saved.lock().unwrap();
@@ -909,6 +931,8 @@ impl Inner {
         if let Some(group) = behind {
             self.fetch_in_background(group, from.to_string(), u64::from(header.roster_version));
         }
+        // The records: opened with the key of the epoch the header names, from a member only, merged newest-wins.
+        self.positions_take(&sender, payload);
     }
 }
 
@@ -1491,6 +1515,7 @@ impl Inner {
     /// Deletes what this device kept of a group that is gone from it: its positions folder, what happened to its members, and the
     /// invite code if it was for it. (The keys and the rosters are in `groups.json`, already saved without it.)
     fn forget_group(&self, gid: GroupId) {
+        self.groups.pos.forget(&gid);
         if let Some(dir) = self.groups.file.parent() {
             let _ = std::fs::remove_dir_all(dir.join("groups").join(hex(&gid)));
         }

@@ -2627,6 +2627,13 @@ impl RnsNode {
         self.handle.attach(TcpClientInterface::new(addr.to_string()));
     }
 
+    /// How many hops the routing table says a group member's `lxmf.delivery` destination is away (0 or 1: reached directly, on the
+    /// same network or over Bluetooth); `None` when no route is held. Used to pick one nearby member per beat.
+    pub async fn member_hops(&self, rid: &Rid) -> Option<u8> {
+        let dest = DestinationHash::new(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*rid)));
+        self.handle.route(dest).await.map(|r| r.hops)
+    }
+
     /// Tests only: how many hops the node's routing table says `destination` is away (Prns `NodeIntrospection::route`, the
     /// route's `hops`); `None` when the node holds no route.
     #[cfg(feature = "test-hooks")]
