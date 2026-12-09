@@ -280,6 +280,28 @@ void main() {
     });
   }
 
+  test('a malformed status answer is logged once per interval with the exception text', () async {
+    var now = DateTime.utc(2026, 12, 8);
+    final lines = <String>[];
+    final h = host(opener: bluez, poll: const Duration(hours: 1), bluetoothNow: () => now, log: lines.add);
+    await h.setUp();
+    final core = opened.single..bluetoothReadyOnStart = true;
+    await h.setBluetooth(true);
+    core.bluetooth['peers'] = 'x';
+    now = now.add(const Duration(seconds: 31));
+    await h.call('sync_now', {});
+    expect((h.snapshot()['bluetooth'] as Map)['error'], contains('Cache will retry'));
+    final first = lines.where((l) => l.contains('Bluetooth check failed')).toList();
+    expect(first, hasLength(1));
+    expect(first.single, contains('is not a subtype'));
+    now = now.add(const Duration(seconds: 5));
+    await h.call('sync_now', {});
+    expect(lines.where((l) => l.contains('Bluetooth check failed')), hasLength(1), reason: 'once per interval');
+    now = now.add(const Duration(seconds: 31));
+    await h.call('sync_now', {});
+    expect(lines.where((l) => l.contains('Bluetooth check failed')), hasLength(2));
+  });
+
   test('portable or older native builds never claim a Linux radio', () async {
     final h = host(poll: const Duration(hours: 1), opener: (cfg) async {
       final c = await bluez(cfg) as FakeCore;

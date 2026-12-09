@@ -488,8 +488,13 @@ class SharingHost {
         'peers': (native['peers'] as num?)?.toInt() ?? 0,
         'error': failure,
       };
-    } catch (_) {
+    } catch (e, st) {
       if (!current()) return;
+      if (failedCall == null && (_bluetoothLogAfter == null || !startedAt.isBefore(_bluetoothLogAfter!))) {
+        // The throw did not come from a core call (for example a malformed answer): log it with where it happened.
+        _bluetoothLogAfter = startedAt.add(bluetoothRetryEvery);
+        log?.call('sharing: Bluetooth check failed: $e at ${st.toString().split('\n').take(3).join(' | ')}');
+      }
       // A radio failure does not change IP policy, close sharing, or fail helper startup.
       _bluetooth = {..._bluetooth, 'enabled': false, 'active': false,
         'error': wanted
