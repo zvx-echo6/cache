@@ -100,6 +100,14 @@ impl KeyRing {
         Ok(self.keys.last().expect("just pushed"))
     }
 
+    /// Drops keys made for a roster that lost a conflict: a key whose epoch is after the oldest roster `chain` holds, and that is not
+    /// bound to a roster in it. (The epoch's first roster is always in the chain then, unless it was dropped by a merge.) The admin that
+    /// lost rotates again on the winning roster, so the epoch is free for the new key.
+    pub fn drop_unbound(&mut self, chain: &Chain) {
+        let first = chain.rosters().first().map_or(0, |r| r.epoch);
+        self.keys.retain(|k| k.epoch <= first || k.bound_in(chain));
+    }
+
     /// Takes in a key handed over by another member, if it is bound to a roster of its epoch in `chain`. A key for an epoch already
     /// held is kept as it was.
     pub fn accept(&mut self, k: GroupKey, chain: &Chain) -> Result<(), KeyError> {
