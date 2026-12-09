@@ -1,3 +1,6 @@
 [submodule "packages/cache_llama/third_party/llama.cpp"]
 	path = packages/cache_llama/third_party/llama.cpp
 	url = https://github.com/ggml-org/llama.cpp
+[submodule "packages/cache_voice/third_party/espeak-ng"]
+	path = packages/cache_voice/third_party/espeak-ng
+	url = https://github.com/espeak-ng/espeak-ng

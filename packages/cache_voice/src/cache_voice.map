@@ -1,0 +1,8 @@
+# Only the cache_voice C API leaves the library. espeak-ng marks many of its own functions visible with #pragma, and they
+# must not clash with symbols of the other native libraries in the app.
+{
+  global:
+    cv_*;
+  local:
+    *;
+};
