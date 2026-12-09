@@ -107,6 +107,17 @@ pub fn identity_secret_for(device: &SecretKey) -> [u8; 64] {
     out
 }
 
+/// The 64-byte Reticulum identity secret of this device's transport node (a relay), as native Reticulum keeps one apart from the
+/// identities of its destinations. Stable for a device and different from [`identity_secret_for`].
+pub fn transport_identity_for(device: &SecretKey) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    blake3::Hasher::new_derive_key("cache_rns transport identity v1")
+        .update(&device.to_bytes())
+        .finalize_xof()
+        .fill(&mut out);
+    out
+}
+
 fn vouch_message(identity: &IdentityHash) -> Vec<u8> {
     let mut m = VOUCH_PREFIX.to_vec();
     m.extend_from_slice(identity.as_bytes());
@@ -464,6 +475,13 @@ pub struct Config {
     /// The devices of the groups this device is in, linked or not ([`RnsNode::set_members`]): who may use the group paths without
     /// being linked, and whose LXMF messages are read.
     pub members: Vec<MemberRow>,
+    /// Relay for others: this node is a Reticulum transport node (rebroadcasts announces, answers path requests, forwards links)
+    /// under its own transport identity ([`transport_identity_for`]). `false` is a plain end node.
+    pub transport: bool,
+    /// Entry points (TCP clients to an rnsd) use Reticulum's Roaming interface mode, as a phone's do: the node does not rebroadcast an
+    /// announce heard on one entry onto another entry (RNS 1.4.2 announce gating), still passes Wi-Fi and Bluetooth to an entry and an
+    /// entry to Wi-Fi, and keeps routes learned over an entry 6 h instead of 7 days. `false` keeps the native TCP default.
+    pub entry_mode_roaming: bool,
 }
 
 /// What the node keeps of one group member.
@@ -488,6 +506,8 @@ struct State {
     setup_test: Option<Arc<SetupTest>>,
     /// This node's scope in the process-wide tables of Prns's `establish::via` patch (heard announces, armed link requests).
     scope: u64,
+    /// Entry points attach in Roaming mode ([`Config::entry_mode_roaming`]).
+    entry_roaming: bool,
     /// The attachment epoch of the interface each link came up on: a link on an interface that has since reconnected (same id, new
     /// epoch) is on a dead socket ([`link_supervisor`]).
     link_epoch: HashMap<LinkId, u64>,
@@ -1240,6 +1260,8 @@ impl RnsNode {
             Some(report.value)
         }
         };
+        let cfg_transport = cfg.transport;
+        let cfg_device = cfg.device.clone();
         let rnode_ids: Arc<Mutex<Vec<personal_rns::interfaces::InterfaceId>>> = Arc::default();
         #[cfg(feature = "rnode")]
         let rnode_ids_thread = rnode_ids.clone();
@@ -1291,7 +1313,7 @@ impl RnsNode {
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
                     let node = PrnsNode::new(PrnsNodeRecipe {
-                        transport_identity: None,
+                        transport_identity: cfg_transport.then(|| Zeroizing::new(transport_identity_for(&cfg_device))),
                         remote_control: RemoteControlService::Unavailable.into(),
                         pre_configured_destinations: destinations,
                         app_state: personal_rns::runtime::NoRemoteControlHostControls,
@@ -1528,6 +1550,7 @@ impl RnsNode {
         }
         let state = Arc::new(Mutex::new(State {
             scope,
+            entry_roaming: cfg.entry_mode_roaming,
             handler: Some(handler.clone()),
             peers: cfg.peers.iter().map(|(p, _)| *p.as_bytes()).collect(),
             members: member_table(&cfg.members).0,
@@ -3381,6 +3404,8 @@ struct Slot {
 
 /// The address and the derived IFAC key of an entry point (what [`attach_wire`] needs).
 struct Wire {
+    /// Roaming interface mode ([`Config::entry_mode_roaming`]).
+    roaming: bool,
     addr: String,
     ifac: Option<IfacContext>,
     name: Option<String>,
@@ -3625,18 +3650,27 @@ fn detach_entry(handle: &PrnsNodeHandle, s: &mut State, id: &str) {
     s.heard.retain(|_, v| *v != me);
 }
 
-fn wire_of(e: &EntryPoint) -> Wire {
+fn wire_of(e: &EntryPoint, roaming: bool) -> Wire {
     let host = if e.host.contains(':') && !e.host.starts_with('[') { format!("[{}]", e.host) } else { e.host.clone() };
     let name = e.network_name.clone().filter(|n| !n.is_empty());
     let pass = e.passphrase.clone().filter(|p| !p.is_empty());
     // WIDE, as Prns's config gives a TCP client and RNS's TCP default. The copy of the passphrase is wiped as it goes out of scope.
     let ifac = IfacContext::derive(name.as_deref(), pass.as_ref().map(|p| p.as_str()), IfacSize::WIDE);
     drop(pass);
-    Wire { addr: format!("{host}:{}", e.port), ifac, name }
+    Wire { roaming, addr: format!("{host}:{}", e.port), ifac, name }
 }
 
 fn attach_wire(handle: &PrnsNodeHandle, w: &Wire) -> InterfaceId {
-    let client = TcpClientInterface::new(w.addr.clone());
+    let client = if w.roaming {
+        let policy = personal_rns::interfaces::tcp::configured_policy(personal_rns::interfaces::ConfiguredInterfacePolicy {
+            bitrate: Some(personal_rns::interfaces::tcp::TCP_BITRATE_ESTIMATE),
+            mode: Some(personal_rns::interfaces::InterfaceMode::Roaming),
+            ..Default::default()
+        });
+        TcpClientInterface::with_policy(w.addr.clone(), policy, ReconnectPolicy::STANDARD)
+    } else {
+        TcpClientInterface::new(w.addr.clone())
+    };
     let attached = match w.ifac.clone() {
         Some(ifac) => handle.attach_with_ifac_name(client, ifac, w.name.clone()),
         None => handle.attach(client),
@@ -3704,6 +3738,7 @@ fn apply_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, salt: &[u8;
         detach_entry(handle, &mut s, &id);
         s.entries.remove(&id);
     }
+    let roaming = s.entry_roaming;
     for e in entries {
         let fp = fingerprint(salt, e);
         // Already as wanted: same settings, and attached exactly when it is on.
@@ -3711,7 +3746,7 @@ fn apply_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, salt: &[u8;
             continue;
         }
         detach_entry(handle, &mut s, &e.id);
-        s.entries.insert(e.id.clone(), Slot { fp, wire: wire_of(e), reattach: None, on: e.on, iid: None, t: Tracker::default() });
+        s.entries.insert(e.id.clone(), Slot { fp, wire: wire_of(e, roaming), reattach: None, on: e.on, iid: None, t: Tracker::default() });
         if e.on {
             attach_entry(handle, &mut s, e);
         }
@@ -3899,7 +3934,7 @@ mod repair_integration_tests {
         Config { device:key.clone(), interfaces:vec![iface],
             peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
             wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],
-            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new()}
+            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false}
     }
     #[tokio::test(flavor="multi_thread",worker_threads=4)]
     async fn failed_old_request_does_not_forget_authenticated_replacement() {
@@ -3988,7 +4023,7 @@ mod blob_link_ownership_tests {
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config=|key:&SecretKey,other:&SecretKey,iface:Iface,store:cache_store::Store| Config {
             device:key.clone(),interfaces:vec![iface],peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
-            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(),
+            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
         };
         let a=RnsNode::start(config(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),source.clone()),provider.clone()).await.unwrap();
         let b=RnsNode::start(config(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}")),sink.clone()),provider.clone()).await.unwrap();
@@ -4113,7 +4148,7 @@ mod route_receipt_tests {
         let akey=SecretKey::generate();let bkey=SecretKey::generate();
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let handler=Arc::new(Echo{admitted:tokio::sync::Notify::new(),release:Arc::new(tokio::sync::Notify::new()),contacts:std::sync::atomic::AtomicU64::new(0)});
-        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new()};
+        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false};
         let a=RnsNode::start(cfg(&akey,&bkey,Iface::TcpListen(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let b=RnsNode::start(cfg(&bkey,&akey,Iface::TcpConnect(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let result=async {
@@ -4259,7 +4294,7 @@ mod metered_link_tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = |key: &SecretKey, other: &SecretKey, iface: Iface, store: cache_store::Store| Config {
             device: key.clone(), interfaces: vec![iface], peers: vec![(other.public(), Some(destination_for(other).unwrap()))],
-            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(),
+            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
         };
         let a = RnsNode::start(config(&ka, &kb, Iface::TcpListen(format!("127.0.0.1:{port}")), source.clone()), Arc::new(Quiet)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka, Iface::TcpConnect(format!("127.0.0.1:{port}")), sink.clone()), Arc::new(Quiet)).await.unwrap();
