@@ -118,6 +118,16 @@ dependencies:
 dependency_overrides:
   pdfrx_engine:
     path: ../third_party/pdfrx_engine
+  # sherpa_onnx 2.0.4 pulls in a platform package for every OS. The Linux, macOS, Windows and web ones are not wanted (35 MB of
+  # native libraries, a 16 MB WebAssembly asset); empty stand-ins replace them. The Android and iOS ones stay.
+  sherpa_onnx_linux:
+    path: ../packages/cache_voice/stubs/sherpa_onnx_linux
+  sherpa_onnx_macos:
+    path: ../packages/cache_voice/stubs/sherpa_onnx_macos
+  sherpa_onnx_web:
+    path: ../packages/cache_voice/stubs/sherpa_onnx_web
+  sherpa_onnx_windows:
+    path: ../packages/cache_voice/stubs/sherpa_onnx_windows
 
 dev_dependencies:
   # the PDFium engine under pdfrx (the vendored copy, see dependency_overrides): the test children that start PDFium without Flutter use it directly

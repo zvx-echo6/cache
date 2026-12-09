@@ -1218,36 +1218,32 @@ packages:
     source: hosted
     version: "2.0.4"
   sherpa_onnx_linux:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_linux
-      sha256: "7f35e104b32975f61bb29a812d97fba4544c3de9ea82eb0403ba10299eeabe49"
-      url: "https://pub.dev"
-    source: hosted
+      path: "../packages/cache_voice/stubs/sherpa_onnx_linux"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_macos:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_macos
-      sha256: "2ac069adc9a24f51c09d81b3fbb9dd0def250ee4d756f735b07cd8b31a97f5c7"
-      url: "https://pub.dev"
-    source: hosted
+      path: "../packages/cache_voice/stubs/sherpa_onnx_macos"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_web:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_web
-      sha256: "428dfe500214efcdbac22cb449f1e77f52bd0907bedecba91fc2cb1a7a4196c5"
-      url: "https://pub.dev"
-    source: hosted
+      path: "../packages/cache_voice/stubs/sherpa_onnx_web"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_windows:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_windows
-      sha256: "775ce795b307bec27889e7776f4394fb3a89a11175e470e82be4c7aecf634683"
-      url: "https://pub.dev"
-    source: hosted
+      path: "../packages/cache_voice/stubs/sherpa_onnx_windows"
+      relative: true
+    source: path
     version: "2.0.4"
   sky_engine:
     dependency: transitive
