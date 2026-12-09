@@ -1,4 +1,4 @@
-//! Live positions in groups (G8): the location settings, the phone's fixes, the beat task that sends sealed bundles as opportunistic
+//! Live positions in groups (G8): the location settings, the phone's fixes, the beat task that sends bundles as opportunistic
 //! LXMF to a few members each beat, the merge of what arrives, and `group_positions`.
 //!
 //! The model (record, bundle, table, timing, targets) is in [`cache_groups`]; this file wires it to the engine:
@@ -7,18 +7,19 @@
 //! - `group_report_position` hands in the phone's latest fix. It is only held: the smart rule (100 m / 30 s, 15-minute heartbeat; a new
 //!   Approximate cell) is applied at the device's slot in each beat, so a fix that comes between slots waits for the next one.
 //! - One task per engine ([`Inner::beat_loop`]) wakes at each group's slot (hashed, plus or minus 500 ms), builds the bundles from what
-//!   this device knows (its own record, then others' by the G4b priority), seals each with the group key of the current epoch and
-//!   sends it to the targets the beat picked ([`cache_groups::beat::pick_targets_n`]: at most one nearby member, the rest round-robin by
+//!   this device knows (its own record, then others' by the G4b priority), and
+//!   sends each to the targets the beat picked ([`cache_groups::beat::pick_targets_n`]: at most one nearby member, the rest round-robin by
 //!   tag, 3 in all). Nothing is kept anywhere but on the devices: the relay only passes packets on.
-//! - A bundle that arrives is merged newest-wins ([`cache_groups::bundle::Table::ingest`]) if its sender is on the roster and it opens
-//!   with a key this device holds; anything else is dropped without an answer.
+//! - A bundle that arrives is merged newest-wins ([`cache_groups::bundle::Table::ingest`]) if its sender is on the roster of the group it
+//!   names and it decodes; anything else is dropped without an answer. Bundles carry no group-key seal: each travels as an
+//!   opportunistic LXMF message encrypted to the one recipient and signed by the sender, and the receiver checks the sender
+//!   against the roster.
 //! - A member that is no longer on the roster loses its records at once (every roster change reaches [`Inner::positions_sync`]).
 
 use super::*;
 use cache_groups::beat::{self, congestion, Beat, Inputs, LinkClass};
 use cache_groups::bundle::{self, member_tag, Header, MemberTag, Table, MAX_AGE_S};
 use cache_groups::position::{accuracy_class, accuracy_m, approx_floor_class, unix_time, Fix, SenderState};
-use cache_groups::seal;
 use std::sync::atomic::AtomicU64;
 
 /// A fix older than this (seconds) is not sent: the app is expected to feed one at least every few minutes while sharing.
@@ -38,7 +39,7 @@ pub(super) struct Positions {
     /// The beat task waits on this between slots; a setting or a test hook wakes it.
     wake: tokio::sync::Notify,
     /// Bundles handed to the network, bundles the network took, bundles opened and merged, bundles dropped (unknown group or sender,
-    /// no key held for the epoch, a seal that did not open, or not a bundle).
+    /// or not a bundle).
     sent: AtomicU64,
     delivered: AtomicU64,
     received: AtomicU64,
@@ -181,7 +182,7 @@ impl Inner {
         pg.values().filter(|p| p.next_ms != 0).map(|p| p.next_ms.saturating_sub(now_ms)).min().unwrap_or(500).clamp(20, 500)
     }
 
-    /// One beat of one group at `now_ms`: what the beat decides to send (see [`cache_groups::beat::Beat::run`]), sealed and sent.
+    /// One beat of one group at `now_ms`: what the beat decides to send (see [`cache_groups::beat::Beat::run`]), sent.
     async fn run_beat(self: &Arc<Self>, gid: GroupId, now_ms: u64) {
         self.groups.pos.beats.fetch_add(1, Ordering::Relaxed);
         let now = now_ms / 1000;
@@ -192,21 +193,19 @@ impl Inner {
             others: Vec<(MemberTag, [u8; 64])>,
             n: usize,
             version: u64,
-            key: Option<GroupKey>,
+            epoch: u32,
         }
         let snap = {
             let s = self.groups.saved.lock().unwrap();
             let Some(g) = s.get(&gid) else { return };
             let head = g.chain.head();
-            // Only a key of the head's epoch is spoken with: a device that missed the newest key waits for it.
-            let key = g.keys.current().filter(|k| k.epoch == head.epoch).cloned();
             Snap {
                 share: s.share_state(&gid, now),
                 precision: g.location.precision,
                 others: head.members.iter().filter(|m| m.dev != me).map(|m| (member_tag(&m.dev), m.rid)).collect(),
                 n: head.members.len(),
                 version: head.version,
-                key,
+                epoch: head.epoch,
             }
         };
         // Members one hop away, so one target of the beat can be near.
@@ -241,28 +240,20 @@ impl Inner {
             };
             before = p.beat.last;
             let inputs = Inputs { share: snap.share, fix, precision: snap.precision, one_hop: &one_hop, pick: rand::random(), now };
-            // With no key of the head's epoch nothing is sent (the table still ages and the beat still counts).
-            let out = p.beat.run(&mut p.table, &inputs);
-            if snap.key.is_some() {
-                out
-            } else {
-                Vec::new()
-            }
+            p.beat.run(&mut p.table, &inputs)
         };
-        let Some(key) = snap.key else { return };
-        let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: snap.version as u32, epoch: key.epoch as u16 };
+        let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: snap.version as u32, epoch: snap.epoch as u16 };
         let me_tag = member_tag(&me);
         let mut carried_own = false;
         let mut sends = Vec::new();
         for (tag, records) in out {
             let Some((_, rid)) = snap.others.iter().find(|(t, _)| *t == tag) else { continue };
             let Ok(plain) = bundle::encode(&header, &records) else { continue };
-            let Ok(sealed) = seal::seal(&key, &plain) else { continue };
             carried_own |= records.iter().any(|r| r.tag == me_tag);
             self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
             sends.push(self.runtime.spawn(async move {
-                let ok = inner.net.group_send(rid, sealed).await.is_ok();
+                let ok = inner.net.group_send(rid, plain).await.is_ok();
                 if ok {
                     inner.groups.pos.delivered.fetch_add(1, Ordering::Relaxed);
                 }
@@ -289,28 +280,21 @@ impl Inner {
         }
     }
 
-    /// A bundle from `sender` (a member, proved by the LXMF signature and the roster the node checks) arrived: opened with the key of
-    /// the epoch it names and merged into the group's table. Anything that does not open is dropped without a word.
+    /// A bundle from `sender` (a member, proved by the LXMF signature and the roster the node checks) arrived (as an LXMF message
+    /// encrypted to this device): decoded and merged into the group's table if it names a group this device is in. Anything that
+    /// does not decode is dropped without a word.
     pub(super) fn positions_take(&self, sender: &PublicKey, payload: &[u8]) {
         let pos = &self.groups.pos;
         let Ok(header) = bundle::peek_header(payload) else { return };
-        let (gid, key) = {
+        let gid = {
             let s = self.groups.saved.lock().unwrap();
             let Some(g) = s.groups.iter().find(|g| cache_groups::tag(&g.id()) == header.group && g.chain.head().member(sender).is_some()) else {
                 pos.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            (g.id(), g.keys.keys().iter().rev().find(|k| k.epoch as u16 == header.epoch).cloned())
+            g.id()
         };
-        let Some(key) = key else {
-            pos.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let Ok(plain) = seal::open(&key, payload) else {
-            pos.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let Ok((_, records)) = bundle::decode(&plain) else {
+        let Ok((_, records)) = bundle::decode(payload) else {
             pos.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };

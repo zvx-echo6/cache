@@ -931,7 +931,7 @@ impl Inner {
         if let Some(group) = behind {
             self.fetch_in_background(group, from.to_string(), u64::from(header.roster_version));
         }
-        // The records: opened with the key of the epoch the header names, from a member only, merged newest-wins.
+        // The records: decoded, from a member of the group the header names only, merged newest-wins.
         self.positions_take(&sender, payload);
     }
 }

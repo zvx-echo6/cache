@@ -1126,32 +1126,31 @@ fn a_removed_member_loses_its_place_at_once_and_hears_nothing_more() {
 }
 
 #[test]
-fn a_bundle_that_does_not_open_with_a_held_key_is_dropped_without_a_word() {
+fn a_bundle_from_a_stranger_or_for_another_group_or_malformed_is_dropped_without_a_word() {
     use cache_groups::bundle::{encode, member_tag, Header, Record};
     use cache_groups::position::{rel_time, Position};
     let tmp = tempfile::tempdir().unwrap();
     let (es, g, ids) = five(tmp.path());
     let sender: cache_store::keys::PublicKey = ids[0].parse().unwrap();
-    let key = key_at(&es[1], &g, 0).unwrap();
     let gid: [u8; 16] = data_encoding::HEXLOWER.decode(g.as_bytes()).unwrap().try_into().unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let rec = Record { tag: member_tag(&sender), pos: Position::sharing(436_000_000, -1_162_000_000, rel_time(now).unwrap(), 3, cache_groups::Precision::Exact) };
     let plain = encode(&Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
     let take = |payload: &[u8], from: &str| call(&es[1], "test_group_take", json!({"from": from, "payload": data_encoding::HEXLOWER.encode(payload)}));
-    // Not sealed, sealed with another key, sealed for an epoch this device holds no key for, and from a device that is no member.
-    take(&plain, &ids[0]);
-    let other = cache_groups::GroupKey { key: [9; 32], ..key.clone() };
-    take(&cache_groups::seal::seal(&other, &plain).unwrap(), &ids[0]);
-    let mut e9 = plain.clone();
-    e9[14] = 9;
-    take(&cache_groups::seal::seal(&key, &e9).unwrap(), &ids[0]);
+    // A bundle with a stray byte, cut short, from a device that is no member, and for a group this device is not in.
+    let mut long = plain.clone();
+    long.push(0);
+    take(&long, &ids[0]);
+    take(&plain[..plain.len() - 5], &ids[0]);
     let stranger = cache_store::keys::SecretKey::generate().public().to_string();
-    take(&cache_groups::seal::seal(&key, &plain).unwrap(), &stranger);
+    take(&plain, &stranger);
+    let elsewhere = encode(&Header { flags: 0, group: cache_groups::tag(&[7u8; 16]), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
+    take(&elsewhere, &ids[0]);
     let s = stats(&es[1]);
     assert_eq!((s["dropped"].as_u64(), s["received"].as_u64()), (Some(4), Some(0)), "{s}");
     assert!(row_of(&es[1], &g, &ids[0]).is_none());
-    // The same bundle sealed with the held key opens (the control).
-    take(&cache_groups::seal::seal(&key, &plain).unwrap(), &ids[0]);
+    // The good bundle from a member merges (the control).
+    take(&plain, &ids[0]);
     assert_eq!(stats(&es[1])["received"], 1);
     let r = row_of(&es[1], &g, &ids[0]).unwrap();
     assert_eq!(r["state"], "live");

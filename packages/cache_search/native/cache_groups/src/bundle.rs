@@ -92,8 +92,8 @@ pub fn encode(h: &Header, records: &[Record]) -> Result<Vec<u8>, BundleError> {
     Ok(v)
 }
 
-/// The header alone, from the first 15 bytes of a bundle, a snapshot frame or a sealed bundle (the header stays readable when sealed).
-/// Whether the rest is well formed is for [`decode`] (or opening the seal) to say.
+/// The header alone, from the first 15 bytes of a bundle, or a snapshot frame.
+/// Whether the rest is well formed is for [`decode`] to say.
 pub fn peek_header(b: &[u8]) -> Result<Header, BundleError> {
     if b.len() < HEADER_LEN {
         return Err(BundleError::TooShort);
