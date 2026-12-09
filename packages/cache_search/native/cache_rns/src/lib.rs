@@ -1,7 +1,4 @@
-
-            if link_speed(snap.id.kind()) != speed {
-                continue;
-            }//! Reticulum for Cache (1.2 spike, not shipped): one Reticulum node per device, on Prns.
+//! Reticulum for Cache (1.2 spike, not shipped): one Reticulum node per device, on Prns.
 //!
 //! - **Identity.** A device's Reticulum identity is derived from its device secret key, so there is nothing new to keep or back
 //!   up, and reinstalling with the same key gives the same Reticulum address.
@@ -2260,6 +2257,9 @@ impl RnsNode {
         for snap in self.handle.interfaces() {
             // The supervisors announce on each of their peers, which are listed themselves.
             if !up(snap.connection) || matches!(snap.id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer)) {
+                continue;
+            }
+            if link_speed(snap.id.kind()) != speed {
                 continue;
             }
             tried += 1;
