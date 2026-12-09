@@ -54,6 +54,7 @@ pub mod lxmf;
 pub mod pair_core;
 pub mod speed;
 pub mod nearby;
+pub mod route_store;
 mod link_supervisor;
 pub use nearby::{InviteInfo, InviteReady, NearbyDevice, PairSelf, PairStatus};
 pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
@@ -488,6 +489,14 @@ pub struct Config {
     /// Reticulum's ingress control (held announces on a young or busy interface) on the configured TCP clients. `true` is the product
     /// behaviour; tests that put many nodes on one hub turn it off.
     pub ingress_control: bool,
+    /// Where the node keeps its Reticulum routes between runs ([`route_store`]): restored before the node runs, written every 30
+    /// minutes, by [`RnsNode::flush_routes`] and when the node stops. `None` keeps nothing (no files are written). A damaged file
+    /// costs its routes, never the start.
+    pub route_dir: Option<std::path::PathBuf>,
+    /// Bluetooth is on at launch: routes learned over Bluetooth are restored only then, as Wi-Fi ones only when a Wi-Fi interface is
+    /// given and TCP ones only for the TCP clients and entry points that are on (a route over an interface that is not there is
+    /// not restored). Used only with [`Config::route_dir`].
+    pub route_bluetooth: bool,
 }
 
 /// What the node keeps of one group member.
@@ -1163,6 +1172,9 @@ pub struct RnsNode {
     #[cfg(test)] setup_closes:Arc<std::sync::atomic::AtomicUsize>,
     iface_gen: std::sync::atomic::AtomicU64,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Keeps the routes ([`Config::route_dir`]); `None` when they are not kept.
+    routes: Option<Arc<route_store::RouteFlusher>>,
+    route_restore: route_store::RestoreReport,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -1300,8 +1312,36 @@ impl RnsNode {
             .collect();
         // Prns's run loop is not Send, so the node lives on its own thread with a single-threaded runtime; its handle is
         // thread-safe and is all the rest of this crate uses. The listeners are bound there too, on the node's own reactor.
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(PrnsNodeHandle, Vec<std::net::SocketAddr>)>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(PrnsNodeHandle, Vec<std::net::SocketAddr>, Option<Arc<route_store::RouteFlusher>>, route_store::RestoreReport)>>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        // Route persistence: the clock origin Prns restores against (wall clock, so time the device was off counts toward expiry) and
+        // the store, filtered to the interfaces that attach at launch. A directory that cannot be used costs the routes, not the start.
+        let route_state = cfg.route_dir.as_ref().and_then(|dir| {
+            let origin = match personal_rns::runtime::NodePersistence::custom_dir(dir.clone()) {
+                Ok(p) => p.timeline_origin(),
+                Err(e) => {
+                    eprintln!("cache_rns: routes are not kept ({}): {e}", dir.display());
+                    return None;
+                }
+            };
+            let mut filter = route_store::RouteFilter {
+                wifi: cfg.interfaces.iter().any(|i| matches!(i, Iface::WifiAuto)),
+                bluetooth: cfg.route_bluetooth,
+                ..Default::default()
+            };
+            for i in &cfg.interfaces {
+                match i {
+                    Iface::TcpConnect(a) => {
+                        filter.tcp_clients.insert(route_store::RouteFilter::tcp_client_id(a));
+                    }
+                    Iface::Entry(e) if e.on => {
+                        filter.tcp_clients.insert(route_store::RouteFilter::tcp_client_id(&entry_addr(e)));
+                    }
+                    _ => {}
+                }
+            }
+            Some((origin, route_store::CacheRouteStore::new(dir.clone(), filter)))
+        });
         std::thread::Builder::new()
             .name("cache-rns".into())
             // Prns's futures are large: the default 2 MiB stack overflows in debug builds (found 2026-11-22), so give it margin.
@@ -1466,7 +1506,26 @@ impl RnsNode {
                             });
                         }
                     });
+                    // Routes kept from the last run go back before the node runs (each is verified again as it lands, and lands as if its
+                    // interface had just gone: it expires on Reticulum's own clock unless the interface comes back).
+                    let mut node = node;
+                    let mut restore = route_store::RestoreReport::default();
+                    let mut route_store = None;
+                    if let Some((origin, store)) = route_state {
+                        node = node.with_timeline_origin(origin);
+                        let routes = node.seed_routes_from_store(&store);
+                        node.seed_destination_identities_from_store(&store);
+                        node.seed_tunnels_from_store(&store);
+                        restore = route_store::RestoreReport {
+                            restored: routes.seeded_count,
+                            filtered: store.filtered().load(std::sync::atomic::Ordering::Relaxed),
+                            refused: routes.refused_count,
+                            dropped: routes.dropped_count,
+                        };
+                        route_store = Some(store);
+                    }
                     let handle = node.handle();
+                    let flusher = route_store.map(|store| Arc::new(route_store::RouteFlusher::new(handle.clone(), store)));
                     let mut guards = Vec::new();
                     let mut tcp_listeners = Vec::new();
                     for a in &listens {
@@ -1502,14 +1561,18 @@ impl RnsNode {
                             .await,
                         );
                     }
-                    let _ = ready_tx.send(Ok((handle, tcp_listeners)));
-                    tokio::select! {
-                        r = node.run() => {
-                            if let Err(e) = r {
-                                eprintln!("cache_rns: the node stopped: {e:?}");
+                    let _ = ready_tx.send(Ok((handle, tcp_listeners, flusher.clone(), restore)));
+                    // On stop the routes are written while the engine is still live (run_until), within a short time.
+                    let ran = node
+                        .run_until(async move {
+                            let _ = stop_rx.await;
+                            if let Some(f) = flusher {
+                                f.flush_at_stop().await;
                             }
-                        }
-                        _ = stop_rx => {}
+                        })
+                        .await;
+                    if let Err(e) = ran {
+                        eprintln!("cache_rns: the node stopped: {e:?}");
                     }
                     drop(guards);
                     #[cfg(feature = "rnode")]
@@ -1517,10 +1580,21 @@ impl RnsNode {
                 });
             })
             .context("cannot start the Reticulum thread")?;
-        let (handle, tcp_listeners) = ready_rx
+        let (handle, tcp_listeners, routes, route_restore) = ready_rx
             .await
             .map_err(|_| anyhow!("the Reticulum thread ended at start"))??;
         let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        // The routes are written every ROUTE_FLUSH_EVERY while the node runs (and by flush_routes, and at stop).
+        if let Some(f) = routes.clone() {
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(route_store::ROUTE_FLUSH_EVERY).await;
+                    if let Err(e) = f.flush().await {
+                        eprintln!("cache_rns: {e}");
+                    }
+                }
+            }));
+        }
 
         let open: HashSet<String> = cfg.open_paths.iter().cloned().collect();
         let mut paths: Vec<(RequestPathHash, String)> = Vec::new();
@@ -2119,6 +2193,8 @@ impl RnsNode {
             iface_gen: std::sync::atomic::AtomicU64::new(0),
             tasks,
             connector_active:Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            routes,
+            route_restore,
             stop: Mutex::new(Some(stop_tx)),
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
@@ -3101,6 +3177,18 @@ impl RnsNode {
         let handler=self.state.lock().unwrap().handler.as_ref().map(Arc::downgrade);let active=self.connector_active.clone();
         Arc::new(move|observed|{if active.load(std::sync::atomic::Ordering::Acquire){if let Some(handler)=handler.as_ref().and_then(|h|h.upgrade()){handler.connector_changed(observed);}}})
     }
+    /// Writes the routes now (what changed since the last write). Does nothing when [`Config::route_dir`] was `None`. The app calls it
+    /// when it goes to the background; the node also writes every 30 minutes and when it stops.
+    pub async fn flush_routes(&self) -> Result<()> {
+        match &self.routes {
+            Some(f) => f.flush().await,
+            None => Ok(()),
+        }
+    }
+    /// What restoring the routes did at start.
+    pub fn route_restore(&self) -> route_store::RestoreReport {
+        self.route_restore
+    }
     pub fn stop(&self) {
         {
             let mut wifi=self.wifi.lock().unwrap();
@@ -3719,14 +3807,19 @@ fn detach_entry(handle: &PrnsNodeHandle, s: &mut State, id: &str) {
     s.heard.retain(|_, v| *v != me);
 }
 
-fn wire_of(e: &EntryPoint, roaming: bool) -> Wire {
+/// The `host:port` an entry point connects to (what names its TCP client interface).
+fn entry_addr(e: &EntryPoint) -> String {
     let host = if e.host.contains(':') && !e.host.starts_with('[') { format!("[{}]", e.host) } else { e.host.clone() };
+    format!("{host}:{}", e.port)
+}
+
+fn wire_of(e: &EntryPoint, roaming: bool) -> Wire {
     let name = e.network_name.clone().filter(|n| !n.is_empty());
     let pass = e.passphrase.clone().filter(|p| !p.is_empty());
     // WIDE, as Prns's config gives a TCP client and RNS's TCP default. The copy of the passphrase is wiped as it goes out of scope.
     let ifac = IfacContext::derive(name.as_deref(), pass.as_ref().map(|p| p.as_str()), IfacSize::WIDE);
     drop(pass);
-    Wire { roaming, addr: format!("{host}:{}", e.port), ifac, name }
+    Wire { roaming, addr: entry_addr(e), ifac, name }
 }
 
 fn attach_wire(handle: &PrnsNodeHandle, w: &Wire) -> InterfaceId {
@@ -4003,7 +4096,7 @@ mod repair_integration_tests {
         Config { device:key.clone(), interfaces:vec![iface],
             peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
             wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],
-            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true}
+            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false}
     }
     #[tokio::test(flavor="multi_thread",worker_threads=4)]
     async fn failed_old_request_does_not_forget_authenticated_replacement() {
@@ -4092,7 +4185,7 @@ mod blob_link_ownership_tests {
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config=|key:&SecretKey,other:&SecretKey,iface:Iface,store:cache_store::Store| Config {
             device:key.clone(),interfaces:vec![iface],peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
-            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         };
         let a=RnsNode::start(config(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),source.clone()),provider.clone()).await.unwrap();
         let b=RnsNode::start(config(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}")),sink.clone()),provider.clone()).await.unwrap();
@@ -4217,7 +4310,7 @@ mod route_receipt_tests {
         let akey=SecretKey::generate();let bkey=SecretKey::generate();
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let handler=Arc::new(Echo{admitted:tokio::sync::Notify::new(),release:Arc::new(tokio::sync::Notify::new()),contacts:std::sync::atomic::AtomicU64::new(0)});
-        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true};
+        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false};
         let a=RnsNode::start(cfg(&akey,&bkey,Iface::TcpListen(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let b=RnsNode::start(cfg(&bkey,&akey,Iface::TcpConnect(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let result=async {
@@ -4363,7 +4456,7 @@ mod metered_link_tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = |key: &SecretKey, other: &SecretKey, iface: Iface, store: cache_store::Store| Config {
             device: key.clone(), interfaces: vec![iface], peers: vec![(other.public(), Some(destination_for(other).unwrap()))],
-            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         };
         let a = RnsNode::start(config(&ka, &kb, Iface::TcpListen(format!("127.0.0.1:{port}")), source.clone()), Arc::new(Quiet)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka, Iface::TcpConnect(format!("127.0.0.1:{port}")), sink.clone()), Arc::new(Quiet)).await.unwrap();

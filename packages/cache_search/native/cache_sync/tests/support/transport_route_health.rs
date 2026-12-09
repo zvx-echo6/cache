@@ -236,7 +236,7 @@ async fn production_health_wrapper_retires_a_silent_cached_link_before_its_total
         open_paths: vec![],
         max_bytes: MAX_INDEX as u64,
         blobs: None,
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
     }, Arc::new(Serving { serve: Arc::new(Answer) })).await.unwrap());
     let relay = relay(server.0.tcp_listen_addresses()[0]).await;
     let client = transport(dir.path(), &ka).await;
@@ -301,7 +301,7 @@ fn f6_real_same_reticulum_case(force_test_epoch:bool,replace_link:bool)->bool{
     let ka=SecretKey::generate();let kb=SecretKey::generate();let peer=kb.public();let peer_text=peer.to_string();
     let gate=Arc::new(F6BlobGate{calls:0.into(),entered:tokio::sync::Notify::new(),released:(Mutex::new(false),std::sync::Condvar::new())});
     let (server,relay,client)=rt.block_on(async{
-        let server=F6Peer{node:RnsNode::start(RnsConfig{device:kb.clone(),interfaces:vec![Iface::TcpListen("127.0.0.1:0".into())],peers:vec![(ka.public(),Some(cache_rns::destination_for(&ka).unwrap()))],wifi_group:None,paths:vec![PATH_ENTRIES.into()],open_paths:vec![],max_bytes:MAX_INDEX as u64,blobs:Some(source.clone()),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true},gate.clone()).await.unwrap(),gate:gate.clone()};
+        let server=F6Peer{node:RnsNode::start(RnsConfig{device:kb.clone(),interfaces:vec![Iface::TcpListen("127.0.0.1:0".into())],peers:vec![(ka.public(),Some(cache_rns::destination_for(&ka).unwrap()))],wifi_group:None,paths:vec![PATH_ENTRIES.into()],open_paths:vec![],max_bytes:MAX_INDEX as u64,blobs:Some(source.clone()),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false},gate.clone()).await.unwrap(),gate:gate.clone()};
         let relay=relay(server.node.tcp_listen_addresses()[0]).await;let client=transport(client_dir.path(),&ka).await;(server,relay,client)
     });
     let (_engine_dir,e)=crate::route_health_tests::reproduction_engine_with_transport(client.clone());
@@ -402,7 +402,7 @@ async fn same_reticulum_contact_without_a_file_preserves_metadata_epoch() {
         open_paths: vec![],
         max_bytes: MAX_INDEX as u64,
         blobs: None,
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
     }, Arc::new(Serving { serve: Arc::new(Answer) })).await.unwrap());
     let relay = relay(server.0.tcp_listen_addresses()[0]).await;
     let client = transport(dir.path(), &ka).await;

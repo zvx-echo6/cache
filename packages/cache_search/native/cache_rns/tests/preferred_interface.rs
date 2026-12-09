@@ -156,7 +156,7 @@ fn config(device: &SecretKey, other: &SecretKey, blobs: Option<Store>) -> Config
         open_paths: vec![],
         max_bytes: 64 * 1024 * 1024,
         blobs,
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: true, ingress_control: true,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: true, ingress_control: true, route_dir: None, route_bluetooth: false,
     }
 }
 

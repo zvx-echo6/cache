@@ -127,7 +127,7 @@ async fn link(delay_ms: u64) -> Link {
         open_paths: vec![],
         max_bytes: 64 * 1024 * 1024,
         blobs: Some(store.clone()),
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
     };
     let (ha, hb) = (Small::default(), Small::default());
     let closed = (ha.closed.clone(), hb.closed.clone());

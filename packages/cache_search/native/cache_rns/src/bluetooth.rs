@@ -261,7 +261,7 @@ mod tests {
         let key = SecretKey::generate();
         let node = RnsNode::start(Config {
             device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
-            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         }, Arc::new(NoRequests)).await.unwrap();
         let session = AndroidSession::attach(&node, &key).unwrap();
         let handle = session.handle();
@@ -296,7 +296,7 @@ mod tests {
         let key = SecretKey::generate();
         let node = RnsNode::start(Config {
             device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
-            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         }, Arc::new(NoRequests)).await.unwrap();
         let first = AndroidSession::attach(&node, &key).unwrap();
         let old_handle = first.handle();
@@ -344,7 +344,7 @@ mod tests {
             let key = SecretKey::generate();
             let node = RnsNode::start(Config {
                 device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
-                paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+                paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
             }, Arc::new(NoRequests)).await.unwrap();
             let session = AndroidSession::attach(&node, &key).unwrap();
             let bridge = android_bridge(session.handle()).unwrap();
@@ -467,7 +467,7 @@ mod tests {
         let config = |key: &SecretKey, other: &SecretKey| Config {
             device: key.clone(), interfaces: vec![],
             peers: vec![(other.public(), Some(crate::destination_for(other).unwrap()))], wifi_group: None,
-            paths: vec!["/proof".into()], open_paths: vec![], max_bytes: 64 * 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            paths: vec!["/proof".into()], open_paths: vec![], max_bytes: 64 * 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         };
         let a = RnsNode::start(config(&ka, &kb), Arc::new(Echo)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka), Arc::new(Echo)).await.unwrap();
@@ -535,7 +535,7 @@ mod tests {
         let config = |key: &SecretKey, other: &SecretKey, blobs: Option<Store>| Config {
             device: key.clone(), interfaces: vec![],
             peers: vec![(other.public(), Some(crate::destination_for(other).unwrap()))], wifi_group: None,
-            paths: vec!["/proof".into()], open_paths: vec![], max_bytes: 2 * 1024 * 1024, blobs, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            paths: vec!["/proof".into()], open_paths: vec![], max_bytes: 2 * 1024 * 1024, blobs, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         };
         let a = RnsNode::start(config(&ka, &kb, Some(source)), Arc::new(Echo)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka, None), Arc::new(Echo)).await.unwrap();
@@ -687,7 +687,7 @@ mod tests {
             device: key.clone(), interfaces: vec![],
             peers: vec![(other.public(), Some(crate::destination_for(other).unwrap()))], wifi_group: None,
             paths: vec!["/proof".into(), blobs::BLOB_PATH.into()], open_paths: vec![],
-            max_bytes: 2 * 1024 * 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            max_bytes: 2 * 1024 * 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         };
         let a = RnsNode::start(config(&ka, &kb), server.clone()).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka), Arc::new(Echo)).await.unwrap();
