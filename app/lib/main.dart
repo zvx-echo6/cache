@@ -1122,7 +1122,7 @@ class _CacheAppState extends State<CacheApp> {
     // Making a ZIM's PDFs searchable on this device.
     pdfIndexShared = pdfIndex;
     _guidanceAwake;
-    unawaited(_navVoice.start(nav: nav, guiding: () => nav.guiding, regions: regions, routingReady: () => regions.local.any((l) => l.routingState == 'ready')));
+    unawaited(_navVoice.start(nav: nav, guiding: () => nav.guiding, routeShown: () => nav.routes.isNotEmpty, regions: regions, routingReady: () => regions.local.any((l) => l.routingState == 'ready')));
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
     _lifecycle = AppLifecycleListener(

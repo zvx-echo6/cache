@@ -26,7 +26,8 @@ void main() {
     now = DateTime(2026, 12, 9, 12);
   });
 
-  PiperSpeaker make() => PiperSpeaker(fallback: phone, engine: engine, player: player, voice: () => ready, log: logs.add, clock: () => now)
+  PiperSpeaker make({Duration openingWait = Duration.zero, Duration previewHold = const Duration(minutes: 2)}) => PiperSpeaker(
+      fallback: phone, engine: engine, player: player, voice: () => ready, log: logs.add, clock: () => now, openingWait: openingWait, previewHold: previewHold)
     ..onIdle = () => idles++;
 
   Future<void> pump() => Future<void>.delayed(Duration.zero);
@@ -275,6 +276,89 @@ void main() {
     expect(phone.said, isEmpty);
     expect(player.played, 0);
     expect(idles, 1);
+  });
+
+  // The load starts when a route is shown, not when guidance starts.
+  test('a route shown loads the voice at once; guidance then finds it loaded and the first prompt is the voice', () async {
+    final s = make();
+    await s.routeShown();
+    expect(engine.events, ['load']);
+    await s.beginGuidance();
+    expect(engine.events, ['load']); // not loaded again
+    await s.speak('first');
+    await s.settled;
+    expect(engine.spoken, ['first']);
+    expect(phone.said, isEmpty);
+  });
+
+  test('the opening prompt waits for a voice that is still loading, up to the wait, and is the voice', () async {
+    engine.loadGate = Completer<void>();
+    final s = make(openingWait: const Duration(seconds: 5));
+    final starting = s.beginGuidance();
+    await pump();
+    await s.speak('first');
+    await pump();
+    expect(phone.said, isEmpty); // waiting
+    expect(engine.spoken, isEmpty);
+    engine.loadGate!.complete();
+    await starting;
+    await s.settled;
+    expect(engine.spoken, ['first']);
+    expect(phone.said, isEmpty);
+  });
+
+  test('a voice that is not loaded within the wait leaves the opening prompt to the phone; the next ones use the voice', () async {
+    engine.loadGate = Completer<void>();
+    final s = make(openingWait: const Duration(milliseconds: 30));
+    final starting = s.beginGuidance();
+    await pump();
+    await s.speak('first');
+    await s.settled;
+    expect(phone.said, ['first']);
+    engine.loadGate!.complete();
+    await starting;
+    await s.speak('second');
+    await s.settled;
+    expect(engine.spoken, ['second']);
+    // Only the opening prompt waits: with the voice loading again (after an unload) the next ones do not.
+    expect(phone.said, ['first']);
+  });
+
+  test('a preview that closes without a start lets the voice go after the hold, not before', () async {
+    final s = make(previewHold: const Duration(milliseconds: 80));
+    await s.routeShown();
+    await s.routeGone(afterGuidance: false);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(engine.loaded, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(engine.loaded, isFalse);
+    expect(engine.events, ['load', 'unload']);
+  });
+
+  test('a route shown again within the hold keeps the voice, loaded once', () async {
+    final s = make(previewHold: const Duration(milliseconds: 80));
+    await s.routeShown();
+    await s.routeGone(afterGuidance: false);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await s.routeShown();
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(engine.events, ['load']);
+    expect(engine.loaded, isTrue);
+  });
+
+  test('guidance starting within the hold keeps the voice; clearing the route after guidance lets it go at once', () async {
+    final s = make(previewHold: const Duration(milliseconds: 80));
+    await s.routeShown();
+    await s.routeGone(afterGuidance: false);
+    await s.beginGuidance();
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(engine.loaded, isTrue);
+    await s.routeShown();
+    await s.endGuidance(); // the route is still shown: the voice stays
+    expect(engine.loaded, isTrue);
+    await s.routeGone(afterGuidance: true);
+    expect(engine.loaded, isFalse);
+    expect(engine.events, ['load', 'unload']);
   });
 
   test('the log never holds the words of a prompt', () async {

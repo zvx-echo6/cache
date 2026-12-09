@@ -13,8 +13,11 @@ import '../speaker.dart';
 /// does not wait for it), or fails on that prompt; the reason is logged (never the words) and the speaker carries on. A failed
 /// prompt makes the speaker try to load the voice again, at most once a minute.
 ///
-/// The engine is loaded when guidance starts ([beginGuidance]) and let go when it ends ([endGuidance]): it holds about 100 MB while
-/// loaded.
+/// The engine is loaded when a route is shown ([routeShown], the preview before Start) or guidance starts ([beginGuidance]), kept
+/// through guidance, and let go when guidance ends with the route cleared ([endGuidance], [routeGone]), or [previewHold] after a
+/// preview closed without a start. It holds hundreds of MB while loaded.
+///
+/// The first prompt of a guidance waits up to [openingWait] for a voice that is still loading; after that the phone's voice says it.
 class PiperSpeaker implements Speaker, IdleSpeaker {
   PiperSpeaker({
     required this.fallback,
@@ -24,6 +27,8 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     this.log,
     DateTime Function()? clock,
     this.reloadEvery = const Duration(minutes: 1),
+    this.previewHold = const Duration(minutes: 2),
+    this.openingWait = const Duration(milliseconds: 1500),
   }) : _clock = clock ?? DateTime.now {
     final f = fallback;
     if (f is IdleSpeaker) f.onIdle = _fallbackIdle;
@@ -42,6 +47,12 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   final DateTime Function() _clock;
   final Duration reloadEvery;
 
+  /// How long the voice stays loaded after a preview closed without guidance starting.
+  final Duration previewHold;
+
+  /// How long the first prompt of a guidance waits for a voice that is still loading.
+  final Duration openingWait;
+
   @override
   void Function()? onIdle;
 
@@ -51,6 +62,11 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   /// Bumped by [stop]: what was under way for an older number is dropped.
   int _epoch = 0;
   bool _guiding = false;
+
+  /// A route is shown (the preview, or guidance along it).
+  bool _routeShown = false;
+  bool _openingPending = false;
+  Timer? _unloadTimer;
   Future<void>? _loading;
   DateTime? _lastLoad;
   Completer<void>? _fallbackWait;
@@ -81,18 +97,49 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     } catch (_) {}
   }
 
-  /// Guidance starts: the voice is loaded (when there is one). Prompts that come before it is loaded use the phone's voice.
-  Future<void> beginGuidance() async {
-    _guiding = true;
+  /// A route is shown (the preview before Start): the voice is loaded now, so it is ready when guidance starts, and it stays loaded
+  /// while the route is shown.
+  Future<void> routeShown() async {
+    _routeShown = true;
+    _unloadTimer?.cancel();
+    _unloadTimer = null;
     await _load();
   }
 
-  /// Guidance ends: the voice is let go.
+  /// The route is gone. After guidance the voice is let go at once; after a preview that closed without a start, [previewHold]
+  /// later (a route shown again before then keeps it).
+  Future<void> routeGone({required bool afterGuidance}) async {
+    _routeShown = false;
+    if (_guiding) return;
+    if (afterGuidance) return _unloadNow();
+    _unloadTimer?.cancel();
+    _unloadTimer = Timer(previewHold, () => unawaited(_unloadNow()));
+  }
+
+  /// Guidance starts: the voice is loaded (when it is not yet). The first prompt waits a moment for it; later ones that come before
+  /// it is loaded use the phone's voice.
+  Future<void> beginGuidance() async {
+    _guiding = true;
+    _openingPending = true;
+    _unloadTimer?.cancel();
+    _unloadTimer = null;
+    await _load();
+  }
+
+  /// Guidance ends: the voice is let go, unless a route is still shown.
   Future<void> endGuidance() async {
     _guiding = false;
+    _openingPending = false;
+    if (_routeShown) return;
+    await _unloadNow();
+  }
+
+  Future<void> _unloadNow() async {
+    _unloadTimer?.cancel();
+    _unloadTimer = null;
     final loading = _loading;
     if (loading != null) await loading;
-    if (_guiding) return;
+    if (_guiding || _routeShown) return;
     try {
       await engine.unload();
       log?.call('Voice: unloaded');
@@ -103,7 +150,7 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
 
   /// The voice became ready (or changed) while guiding: it is loaded now.
   void voiceChanged() {
-    if (_guiding) unawaited(_load());
+    if (_guiding || _routeShown) unawaited(_load());
   }
 
   Future<void> _load() {
@@ -144,6 +191,15 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
 
   Future<void> _say(String text, int epoch) async {
     if (epoch != _epoch) return;
+    if (_openingPending) {
+      // The opening prompt of a guidance: a voice that is still loading is waited for a moment, so the first words are Joe's.
+      _openingPending = false;
+      final loading = _loading;
+      if (loading != null && voice() != null) {
+        await loading.timeout(openingWait, onTimeout: () {});
+        if (epoch != _epoch) return;
+      }
+    }
     final String reason;
     if (voice() == null) {
       reason = 'the voice is not downloaded';

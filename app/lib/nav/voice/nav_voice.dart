@@ -80,20 +80,29 @@ class NavVoice {
 
   Listenable? _nav;
   bool Function()? _guiding;
+  bool Function()? _routeShown;
   bool _wasGuiding = false;
+  bool _wasRoute = false;
   StreamSubscription<Object?>? _connection;
   DateTime? _lastCheck;
   bool _started = false;
 
-  /// Starts watching: the guidance ([nav] says when it changes, [guiding] whether it runs), the regions ([routingReady]: any region has its
-  /// road routing) and the connection. Reads
+  /// Starts watching: the guidance ([nav] says when it changes, [guiding] whether it runs, [routeShown] whether a route is drawn,
+  /// the preview before Start), the regions ([routingReady]: any region has its road routing) and the connection. Reads
   /// what is on the disk first, so a voice that is there is used from the first prompt.
-  Future<void> start({required Listenable nav, required bool Function() guiding, required Listenable regions, required bool Function() routingReady}) async {
+  Future<void> start({
+    required Listenable nav,
+    required bool Function() guiding,
+    bool Function()? routeShown,
+    required Listenable regions,
+    required bool Function() routingReady,
+  }) async {
     final m = manager;
     if (m == null || _started) return;
     _started = true;
     _nav = nav;
     _guiding = guiding;
+    _routeShown = routeShown;
     _regions = regions;
     _routingReady = routingReady;
     await m.refresh();
@@ -116,12 +125,22 @@ class NavVoice {
     manager?.dispose();
   }
 
+  /// The nav state changed: guidance started or ended, or a route appeared (the preview) or went away. The voice is loaded when a
+  /// route is shown, kept through guidance and let go when the route is cleared (see [PiperSpeaker]).
   void _onNav() {
     final p = piper;
     final g = _guiding?.call() ?? false;
-    if (p == null || g == _wasGuiding) return;
+    final r = g || (_routeShown?.call() ?? false);
+    if (p == null || (g == _wasGuiding && r == _wasRoute)) return;
+    final wasGuiding = _wasGuiding;
+    final wasRoute = _wasRoute;
     _wasGuiding = g;
-    unawaited(g ? p.beginGuidance() : p.endGuidance());
+    _wasRoute = r;
+    unawaited(() async {
+      if (r && !wasRoute) await p.routeShown();
+      if (g != wasGuiding) await (g ? p.beginGuidance() : p.endGuidance());
+      if (!r && wasRoute) await p.routeGone(afterGuidance: wasGuiding);
+    }());
   }
 
   void _onManager() {

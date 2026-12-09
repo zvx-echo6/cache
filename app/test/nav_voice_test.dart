@@ -23,6 +23,7 @@ void main() {
   late TestNotifier settings;
   late StreamController<int> connection;
   late bool guiding;
+  late bool shown;
   late bool routing;
   late bool blocked;
   late DateTime now;
@@ -39,6 +40,7 @@ void main() {
     settings = TestNotifier();
     connection = StreamController<int>.broadcast();
     guiding = false;
+    shown = false;
     routing = false;
     blocked = false;
     now = DateTime(2026, 12, 9, 12);
@@ -59,7 +61,7 @@ void main() {
       freeSpace: (_) => 1 << 40,
       clock: () => now,
     );
-    final speaker = PiperSpeaker(fallback: phone, engine: engine, player: player, voice: () => manager.prepared);
+    final speaker = PiperSpeaker(fallback: phone, engine: engine, player: player, voice: () => manager.prepared, previewHold: const Duration(milliseconds: 400));
     final v = NavVoice(
       speaker: speaker,
       manager: manager,
@@ -74,7 +76,7 @@ void main() {
     return v;
   }
 
-  Future<void> start(NavVoice v) => v.start(nav: nav, guiding: () => guiding, regions: regions, routingReady: () => routing);
+  Future<void> start(NavVoice v) => v.start(nav: nav, guiding: () => guiding, routeShown: () => shown, regions: regions, routingReady: () => routing);
   Future<void> settle() async {
     // Polls until nothing is running (a download and its preparing take a moment on a busy machine).
     await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -159,6 +161,57 @@ void main() {
     nav.notifyListeners();
     await settle();
     expect(engine.loaded, isFalse);
+    v.dispose();
+  });
+
+  test('a route shown (the preview) loads the voice; guidance keeps it; clearing the route after guidance lets it go', () async {
+    routing = true;
+    final v = make();
+    await start(v);
+    await settle();
+    expect(engine.loaded, isFalse);
+    shown = true;
+    nav.notifyListeners();
+    await settle();
+    expect(engine.loaded, isTrue);
+    guiding = true;
+    nav.notifyListeners();
+    await settle();
+    expect(engine.events, ['load']);
+    await v.speaker.speak('Turn right.');
+    await v.piper!.settled;
+    expect(engine.spoken, ['Turn right.']);
+    expect(phone.said, isEmpty);
+    guiding = false;
+    shown = false;
+    nav.notifyListeners();
+    await settle();
+    expect(engine.loaded, isFalse);
+    expect(engine.events, ['load', 'synth', 'unload']);
+    v.dispose();
+  });
+
+  test('a preview closed without a start lets the voice go after the hold; one shown again before that keeps it', () async {
+    routing = true;
+    final v = make();
+    await start(v);
+    await settle();
+    shown = true;
+    nav.notifyListeners();
+    await settle();
+    shown = false;
+    nav.notifyListeners();
+    await settle();
+    expect(engine.loaded, isTrue);
+    shown = true;
+    nav.notifyListeners();
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(engine.loaded, isTrue);
+    shown = false;
+    nav.notifyListeners();
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(engine.loaded, isFalse);
+    expect(engine.events, ['load', 'unload']);
     v.dispose();
   });
 
