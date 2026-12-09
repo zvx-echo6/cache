@@ -42,7 +42,7 @@
           link = text;
         }
       } catch (_) {
-        // A malformed envelope follows the app's ordinary invalid-code path.
+        // A malformed envelope follows Cache's ordinary invalid-code path.
       }
     }
 
@@ -70,7 +70,7 @@
       return link;
     },
     // The sign-in page reloads after successful password/key authentication.
-    // Restore only immediately before that reload; the app consumes it again.
+    // Restore only immediately before that reload; Cache consumes it again.
     // A deliberate unrelated navigation wins over an older pending handoff.
     restoreForReload: function () {
       if (pending === null || (w.location.hash && !owns(w.location.hash))) return false;
