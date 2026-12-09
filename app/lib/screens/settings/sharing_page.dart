@@ -358,7 +358,7 @@ class _SharingPageState extends State<SharingPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(_linkError ?? ''),
-        Row(
+        Wrap(
           children: [
             if (update != null) TextButton(key: const ValueKey('link-update'), onPressed: update, child: const Text('Update Cache')),
             if (code != null) TextButton(key: const ValueKey('link-retry'), onPressed: () => _link(code), child: const Text('Try again')),
