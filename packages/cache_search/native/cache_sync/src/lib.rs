@@ -2856,11 +2856,6 @@ impl Inner {
             let added = tokio::task::spawn_blocking(move || st.add_bytes(&bytes).map(|a| a.hash())).await;
             if matches!(added, Ok(Ok(h)) if h == hash) {
                 self.wanted.lock().unwrap().insert(hash);
-            // A device that said it cannot supply this file, and has not changed its list since, is not asked again; the others are.
-            let providers: Vec<String> = providers.into_iter().filter(|p| self.may_ask(p, &entry.hash)).collect();
-            if providers.is_empty() {
-                return Err(anyhow::Error::new(Unavailable));
-            }
                 self.inline_ok.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -3545,7 +3540,7 @@ impl Inner {
         let shares = self.saved.lock().unwrap().shares.clone();
         let mut listed: Vec<(Share, String)> = Vec::new();
         for sh in &shares {
-            for (p, e) in self.load_index(&sh.id).files.iter().filter(|(_, e)| !e.deleted && e.hash == hash) {
+            for (p, _) in self.load_index(&sh.id).files.iter().filter(|(_, e)| !e.deleted && e.hash == hash) {
                 listed.push((sh.clone(), p.clone()));
             }
         }
@@ -3805,6 +3800,11 @@ impl Inner {
                 bail!("no linked device has {path} right now");
             }
             self.wanted.lock().unwrap().insert(hash);
+            // A device that said it cannot supply this file, and has not changed its list since, is not asked again; the others are.
+            let providers: Vec<String> = providers.into_iter().filter(|p| self.may_ask(p, &entry.hash)).collect();
+            if providers.is_empty() {
+                return Err(anyhow::Error::new(Unavailable));
+            }
             // Only from the devices whose route and link carry it: the others hold it back, and it waits (for Wi-Fi, or a faster link).
             // Not through an entry point whose cap is less than the file: that waits for another way (Wi-Fi). This is looked at first,
             // since a faster connection through the same entry point would not change it.
