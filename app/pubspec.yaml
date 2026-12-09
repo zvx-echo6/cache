@@ -47,6 +47,10 @@ dependencies:
   # Battery and heat readings in every engine (the app's and WorkManager's background one).
   cache_device:
     path: ../packages/cache_device
+  # The navigation voice: Piper voices run by sherpa-onnx (which is pinned exactly in cache_voice) and an Android player. Used on Android;
+  # the other platforms keep the phone's own voice.
+  cache_voice:
+    path: ../packages/cache_voice
   geolocator: ^14.0.2
   flutter_markdown_plus: ^1.0.12
   maplibre_gl: ^0.27.1
