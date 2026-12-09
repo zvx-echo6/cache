@@ -1,4 +1,4 @@
-// The Android Gradle Plugin builds the native code with the Android NDK.
+// The Android Gradle Plugin builds the native code with the Android NDK (espeak-ng, in C) and compiles the player (Kotlin).
 
 group = "co.cache.cache_voice"
 version = "1.0"
@@ -12,6 +12,8 @@ buildscript {
     dependencies {
         // The Android Gradle Plugin knows how to build native code with the NDK.
         classpath("com.android.tools.build:gradle:9.0.1")
+        // The player is Kotlin: the same Kotlin plugin the app applies (android/settings.gradle.kts).
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.20")
     }
 }
 
@@ -23,6 +25,7 @@ rootProject.allprojects {
 }
 
 apply plugin: "com.android.library"
+apply plugin: "kotlin-android"
 
 android {
     namespace = "co.cache.cache_voice"
@@ -70,5 +73,12 @@ android {
                 arguments "-DCMAKE_BUILD_TYPE=Release"
             }
         }
+    }
+}
+
+// Kotlin compiles to the same Java level as the rest (the Java tasks above are 17; the Kotlin default follows the JDK, 21).
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }

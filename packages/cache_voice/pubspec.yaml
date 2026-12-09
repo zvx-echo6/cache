@@ -1,5 +1,5 @@
 name: cache_voice
-description: "Cache voice: Piper phonemes for the navigation voice (espeak-ng in C, the rest in Dart), as phoneme-id sequences and sherpa-onnx tokens."
+description: "Cache voice: the navigation voice. Piper phonemes (espeak-ng in C, the rest in Dart), the engine that speaks (sherpa-onnx) and the Android player."
 version: 0.0.1
 publish_to: 'none'
 
@@ -12,6 +12,8 @@ dependencies:
     sdk: flutter
   ffi: ^2.1.3
   crypto: ^3.0.7
+  # Speech for the navigation voice: Piper voices run by sherpa-onnx, which brings its own onnxruntime. Pinned exactly.
+  sherpa_onnx: 2.0.4
 
 dev_dependencies:
   flutter_test:
@@ -27,3 +29,5 @@ flutter:
     platforms:
       android:
         ffiPlugin: true
+        package: co.cache.cache_voice
+        pluginClass: CacheVoicePlugin
