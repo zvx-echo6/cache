@@ -228,7 +228,8 @@ fn engines_do_not_ask_again_and_the_serving_side_stops_listing_what_it_cannot_re
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(taken(&d.b), before + 1, "Desk was asked once, not every round");
-    assert_eq!(call(&d.b, "test_not_found", json!({}))["remembered"], 1);
+    // lost.bin (Desk said so in the first part) and gone.bin.
+    assert_eq!(call(&d.b, "test_not_found", json!({}))["remembered"], 2);
     lines.extend(take_log());
     for l in &lines {
         println!("{l}");
