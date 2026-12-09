@@ -16,7 +16,7 @@ fn engine(dir: &Path, name: &str) -> SyncEngine {
 /// An engine on the stand-in rnsd at `hub`.
 fn engine_on(dir: &Path, name: &str, hub: String) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({
-        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": hub },
+        "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": hub, "ingress_control": false },
         "interval_secs": 5, "reserve_bytes": 0,
     }))
     .unwrap();

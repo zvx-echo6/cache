@@ -1,4 +1,7 @@
-//! Reticulum for Cache (1.2 spike, not shipped): one Reticulum node per device, on Prns.
+
+            if link_speed(snap.id.kind()) != speed {
+                continue;
+            }//! Reticulum for Cache (1.2 spike, not shipped): one Reticulum node per device, on Prns.
 //!
 //! - **Identity.** A device's Reticulum identity is derived from its device secret key, so there is nothing new to keep or back
 //!   up, and reinstalling with the same key gives the same Reticulum address.
@@ -482,6 +485,9 @@ pub struct Config {
     /// announce heard on one entry onto another entry (RNS 1.4.2 announce gating), still passes Wi-Fi and Bluetooth to an entry and an
     /// entry to Wi-Fi, and keeps routes learned over an entry 6 h instead of 7 days. `false` keeps the native TCP default.
     pub entry_mode_roaming: bool,
+    /// Reticulum's ingress control (held announces on a young or busy interface) on the configured TCP clients. `true` is the product
+    /// behaviour; tests that put many nodes on one hub turn it off.
+    pub ingress_control: bool,
 }
 
 /// What the node keeps of one group member.
@@ -1235,6 +1241,7 @@ impl RnsNode {
         let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
         let observer_tx = tx.clone();
         let recovery_tx = tx.clone();
+        let ingress_control = cfg.ingress_control;
         let clients: Vec<String> = cfg
             .interfaces
             .iter()
@@ -1416,7 +1423,14 @@ impl RnsNode {
                         },
                         interfaces: move |node: &PrnsNodeHandle| {
                             for a in &clients {
-                                node.attach(TcpClientInterface::new(a.clone()));
+                                if ingress_control {
+                                    node.attach(TcpClientInterface::new(a.clone()));
+                                } else {
+                                    let mut common = personal_rns::interfaces::InterfaceCommonPolicy::RNS_DEFAULT;
+                                    common.ingress_control.enabled = false;
+                                    let policy = personal_rns::interfaces::tcp::configured_policy(personal_rns::interfaces::ConfiguredInterfacePolicy { common: Some(common), ..Default::default() });
+                                    node.attach(TcpClientInterface::with_policy(a.clone(), policy, ReconnectPolicy::STANDARD));
+                                }
                             }
                             if let Some(w) = wifi_auto {
                                 node.attach(w);
@@ -2239,7 +2253,8 @@ impl RnsNode {
     /// Announces this device (the sync destination and `lxmf.delivery`, empty app data) now on every interface that is up: every
     /// announce site, entry points and local carriers alike. Used while a group invite code is live, so a joiner can hear it. Not
     /// bound by the routine schedule's spacing.
-    pub async fn announce_everywhere(&self) -> (usize, usize) {
+    /// Of those, only the interfaces of one [`LinkSpeed`] class: a slow link (Bluetooth, radio) is announced on less often than a fast one.
+    pub async fn announce_everywhere(&self, speed: LinkSpeed) -> (usize, usize) {
         let (mut tried, mut accepted) = (0, 0);
         let up = |c: ConnectionState| matches!(c, ConnectionState::Connected | ConnectionState::Degraded);
         for snap in self.handle.interfaces() {
@@ -2253,6 +2268,16 @@ impl RnsNode {
             }
         }
         (tried, accepted)
+    }
+
+    /// Whether every interface that is up (the supervisors left out) is a slow link ([`link_speed`]); false when none is up. A joiner
+    /// whose only links are slow listens longer for an invite code.
+    pub fn all_links_slow(&self) -> bool {
+        let up = |c: ConnectionState| matches!(c, ConnectionState::Connected | ConnectionState::Degraded);
+        let kinds: Vec<_> = self.handle.interfaces().into_iter()
+            .filter(|s| up(s.connection) && !matches!(s.id.kind(), Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer)))
+            .map(|s| s.id.kind()).collect();
+        links_all_slow(&kinds)
     }
 
     /// Sends a standard path request for a destination that is not a stored device (the destination a short link code names)
@@ -3522,6 +3547,40 @@ pub(crate) async fn announce_both(handle: &PrnsNodeHandle, me: DestinationHash, 
     accepted
 }
 
+/// How fast a link carries an announce: a fast one (a TCP client, whether an internet relay or over mobile data, a TCP peer, or
+/// Wi-Fi) or a slow one (Bluetooth, and anything else: radio such as LoRa).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkSpeed {
+    Fast,
+    Slow,
+}
+
+/// The [`LinkSpeed`] of an interface of this kind.
+pub fn link_speed(kind: Option<InterfaceKind>) -> LinkSpeed {
+    match kind {
+        Some(InterfaceKind::WifiPeer | InterfaceKind::TcpClient | InterfaceKind::TcpServerPeer) => LinkSpeed::Fast,
+        _ => LinkSpeed::Slow,
+    }
+}
+
+/// True when there is at least one link and every one is slow.
+pub fn links_all_slow(kinds: &[Option<InterfaceKind>]) -> bool {
+    !kinds.is_empty() && kinds.iter().all(|k| link_speed(*k) == LinkSpeed::Slow)
+}
+
+/// The routine announce schedule's carrier for an interface: `None` for a supervisor (it announces on each actual peer). Wi-Fi and
+/// TCP links are local; Bluetooth and radio (an RNode, or anything else) are constrained.
+fn carrier_for(kind: Option<InterfaceKind>, rnode: bool) -> Option<Carrier> {
+    if rnode {
+        return Some(Carrier::Constrained);
+    }
+    match kind {
+        Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer) => None,
+        Some(InterfaceKind::WifiPeer | InterfaceKind::TcpClient | InterfaceKind::TcpServerPeer) => Some(Carrier::Local),
+        _ => Some(Carrier::Constrained),
+    }
+}
+
 /// Entry points retain connect/six-hour announces. Path discovery joins the bounded fair sweep;
 /// raw usable-member transitions schedule the other carriers without waiting for routine refresh.
 async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: DestinationHash, lxmf: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64, rnode_ids: Arc<Mutex<Vec<InterfaceId>>>) {
@@ -3538,16 +3597,7 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
         let ready: Vec<_> = inventory.iter().filter_map(|item| {
             let snapshot = &item.snapshot;
             if entries.contains(&snapshot.id) || snapshot.connection != ConnectionState::Connected { return None; }
-            let carrier = if rnodes.contains(&snapshot.id) {
-                Carrier::Constrained
-            } else {
-                match snapshot.id.kind() {
-                    // Supervisors are not a new usable member; announce on each actual peer.
-                    Some(InterfaceKind::AutoWifi | InterfaceKind::BluetoothAuto | InterfaceKind::TcpServer) => return None,
-                    Some(InterfaceKind::WifiPeer | InterfaceKind::BluetoothPeer | InterfaceKind::TcpClient | InterfaceKind::TcpServerPeer) => Carrier::Local,
-                    _ => Carrier::Constrained,
-                }
-            };
+            let carrier = carrier_for(snapshot.id.kind(), rnodes.contains(&snapshot.id))?;
             Some(ReadyInterface { id: snapshot.id, epoch: item.attachment_epoch, carrier })
         }).collect();
         let now = std::time::Instant::now();
@@ -3947,7 +3997,7 @@ mod repair_integration_tests {
         Config { device:key.clone(), interfaces:vec![iface],
             peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
             wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],
-            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false}
+            max_bytes:1024*1024,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true}
     }
     #[tokio::test(flavor="multi_thread",worker_threads=4)]
     async fn failed_old_request_does_not_forget_authenticated_replacement() {
@@ -4036,7 +4086,7 @@ mod blob_link_ownership_tests {
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config=|key:&SecretKey,other:&SecretKey,iface:Iface,store:cache_store::Store| Config {
             device:key.clone(),interfaces:vec![iface],peers:vec![(other.public(),Some(destination_for(other).unwrap()))],
-            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+            wifi_group:None,paths:vec!["/cache/index".into()],open_paths:vec![],max_bytes:1024*1024,blobs:Some(store),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
         };
         let a=RnsNode::start(config(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),source.clone()),provider.clone()).await.unwrap();
         let b=RnsNode::start(config(&kb,&ka,Iface::TcpConnect(format!("127.0.0.1:{port}")),sink.clone()),provider.clone()).await.unwrap();
@@ -4161,7 +4211,7 @@ mod route_receipt_tests {
         let akey=SecretKey::generate();let bkey=SecretKey::generate();
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let handler=Arc::new(Echo{admitted:tokio::sync::Notify::new(),release:Arc::new(tokio::sync::Notify::new()),contacts:std::sync::atomic::AtomicU64::new(0)});
-        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false};
+        let cfg=|key:&SecretKey,peer:&SecretKey,iface:Iface|Config{device:key.clone(),interfaces:vec![iface],peers:vec![(peer.public(),Some(destination_for(peer).unwrap()))],wifi_group:None,paths:vec!["/route-proof".into()],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true};
         let a=RnsNode::start(cfg(&akey,&bkey,Iface::TcpListen(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let b=RnsNode::start(cfg(&bkey,&akey,Iface::TcpConnect(format!("127.0.0.1:{port}"))),handler.clone()).await.unwrap();
         let result=async {
@@ -4307,7 +4357,7 @@ mod metered_link_tests {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = |key: &SecretKey, other: &SecretKey, iface: Iface, store: cache_store::Store| Config {
             device: key.clone(), interfaces: vec![iface], peers: vec![(other.public(), Some(destination_for(other).unwrap()))],
-            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+            wifi_group: None, paths: vec!["/cache/index".into()], open_paths: vec![], max_bytes: 1024 * 1024, blobs: Some(store), pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
         };
         let a = RnsNode::start(config(&ka, &kb, Iface::TcpListen(format!("127.0.0.1:{port}")), source.clone()), Arc::new(Quiet)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka, Iface::TcpConnect(format!("127.0.0.1:{port}")), sink.clone()), Arc::new(Quiet)).await.unwrap();
@@ -4383,5 +4433,42 @@ mod metered_link_tests {
         assert_eq!(ask().await.unwrap(), vec![blobs::TOO_SLOW]);
         f.a.set_metered(false);
         assert_eq!(ask().await.unwrap()[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod link_class_tests {
+    use super::*;
+
+    #[test]
+    fn tcp_and_wifi_links_are_fast_and_bluetooth_and_everything_else_is_slow() {
+        for k in [InterfaceKind::TcpClient, InterfaceKind::TcpServerPeer, InterfaceKind::WifiPeer] {
+            assert_eq!(link_speed(Some(k)), LinkSpeed::Fast, "{k:?}");
+        }
+        for k in [Some(InterfaceKind::BluetoothPeer), Some(InterfaceKind::BluetoothAuto), None] {
+            assert_eq!(link_speed(k), LinkSpeed::Slow, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn links_are_all_slow_only_when_there_is_one_and_every_one_is_slow() {
+        assert!(!links_all_slow(&[]));
+        assert!(links_all_slow(&[Some(InterfaceKind::BluetoothPeer)]));
+        assert!(links_all_slow(&[Some(InterfaceKind::BluetoothPeer), None]));
+        assert!(!links_all_slow(&[Some(InterfaceKind::BluetoothPeer), Some(InterfaceKind::TcpClient)]));
+        assert!(!links_all_slow(&[Some(InterfaceKind::WifiPeer)]));
+    }
+
+    #[test]
+    fn bluetooth_is_a_constrained_carrier_in_the_routine_schedule() {
+        assert_eq!(carrier_for(Some(InterfaceKind::BluetoothPeer), false), Some(Carrier::Constrained));
+        assert_eq!(carrier_for(Some(InterfaceKind::TcpClient), false), Some(Carrier::Local));
+        assert_eq!(carrier_for(Some(InterfaceKind::WifiPeer), false), Some(Carrier::Local));
+        assert_eq!(carrier_for(Some(InterfaceKind::TcpServerPeer), false), Some(Carrier::Local));
+        assert_eq!(carrier_for(Some(InterfaceKind::TcpClient), true), Some(Carrier::Constrained));
+        assert_eq!(carrier_for(None, false), Some(Carrier::Constrained));
+        for k in [InterfaceKind::AutoWifi, InterfaceKind::BluetoothAuto, InterfaceKind::TcpServer] {
+            assert_eq!(carrier_for(Some(k), false), None, "{k:?}");
+        }
     }
 }

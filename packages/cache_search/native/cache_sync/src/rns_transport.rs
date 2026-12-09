@@ -122,6 +122,8 @@ pub struct MultiTransport {
     relay: std::sync::atomic::AtomicBool,
     /// Entry points in Reticulum's Roaming mode (a phone's): given to every node that starts ([`MultiTransport::set_entry_roaming`]).
     entry_roaming: std::sync::atomic::AtomicBool,
+    /// Reticulum ingress control on the configured TCP clients; on unless a test turns it off ([`MultiTransport::set_ingress_control`]).
+    ingress_control: std::sync::atomic::AtomicBool,
     rns: RwLock<Option<Rns>>,
     restart_gate: tokio::sync::Mutex<()>,
     ip_policy_gate: tokio::sync::Mutex<()>,
@@ -204,7 +206,7 @@ impl MultiTransport {
     /// `peers`: the linked devices with the Reticulum destination saved for each.
     pub fn new(id: String, peers: impl IntoIterator<Item = (String, Option<String>)>) -> Arc<MultiTransport> {
         Arc::new(MultiTransport {
-            id, ip_allowed: std::sync::atomic::AtomicBool::new(true), metered: std::sync::atomic::AtomicBool::new(false), relay: std::sync::atomic::AtomicBool::new(true), entry_roaming: std::sync::atomic::AtomicBool::new(cfg!(any(target_os = "android", target_os = "ios"))), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
+            id, ip_allowed: std::sync::atomic::AtomicBool::new(true), metered: std::sync::atomic::AtomicBool::new(false), relay: std::sync::atomic::AtomicBool::new(true), entry_roaming: std::sync::atomic::AtomicBool::new(cfg!(any(target_os = "android", target_os = "ios"))), ingress_control: std::sync::atomic::AtomicBool::new(true), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
             group_members: Mutex::default(), last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
@@ -238,7 +240,7 @@ impl MultiTransport {
             open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
             blobs: Some(a.blobs.clone()),
-            pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed),
+            pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed),
         };
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
@@ -644,10 +646,14 @@ impl Transport for MultiTransport {
         self.node().map(|n| n.heard_sync(prefix).into_iter().map(|d| cache_rns::dest_hex(&d)).collect()).unwrap_or_default()
     }
 
-    fn group_announce(&self) -> BoxFut<'_, (usize, usize)> {
+    fn group_links_all_slow(&self) -> bool {
+        self.node().is_some_and(|n| n.all_links_slow())
+    }
+
+    fn group_announce(&self, slow: bool) -> BoxFut<'_, (usize, usize)> {
         Box::pin(async move {
             match self.node() {
-                Some(n) => n.announce_everywhere().await,
+                Some(n) => n.announce_everywhere(if slow { cache_rns::LinkSpeed::Slow } else { cache_rns::LinkSpeed::Fast }).await,
                 None => (0, 0),
             }
         })
@@ -801,6 +807,10 @@ impl Transport for MultiTransport {
         if let Some(r) = self.rns.read().unwrap().as_ref() {
             r.node.set_metered(on);
         }
+    }
+
+    fn set_ingress_control(&self, on: bool) {
+        self.ingress_control.store(on, Ordering::Relaxed);
     }
 
     fn set_entry_roaming(&self, on: bool) {
@@ -1498,7 +1508,7 @@ mod tests {
             open_paths: vec![],
             max_bytes: MAX_INDEX as u64,
             blobs: None,
-            pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+            pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
         }, Arc::new(Serving { serve: Arc::new(Lists) })).await.unwrap();
         let client = MultiTransport::new(ka.public().to_string(), []);
         let store = Store::open(&dir.path().join("store"), cache_store::Options::default()).unwrap();
@@ -1538,7 +1548,7 @@ mod tests {
                 open_paths: vec![],
                 max_bytes: MAX_INDEX as u64,
                 blobs: None,
-                pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+                pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
             };
             async move { RnsNode::start(cfg, Arc::new(Serving { serve: Arc::new(Lists) })).await.unwrap() }
         };
@@ -1627,7 +1637,7 @@ mod rns_fetch_progress_tests {
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let cfg=|key:&SecretKey,other:&SecretKey,interface:Iface,store:&Store|RnsConfig {
             device:key.clone(),interfaces:vec![interface],peers:vec![(other.public(),Some(cache_rns::destination_for(other).unwrap()))],
-            wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:4*1024*1024,blobs:Some(store.clone()),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+            wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:4*1024*1024,blobs:Some(store.clone()),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
         };
         let provider=Arc::new(HeldProvider{entered:tokio::sync::Notify::new(),gate:(Mutex::new(false),Condvar::new())});
         let server=Arc::new(RnsNode::start(cfg(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),&source),provider.clone()).await.unwrap());

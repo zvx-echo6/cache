@@ -58,7 +58,7 @@ async fn pair() -> Pair {
         open_paths: vec![],
         max_bytes: 64 * 1024 * 1024,
         blobs: Some(store.clone()),
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
     };
     let a_handler = Arc::new(Nothing::default());
     let a = RnsNode::start(cfg(&ka, Iface::TcpListen(format!("127.0.0.1:{port}")), &kb, &a_store), a_handler.clone())

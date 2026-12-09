@@ -64,8 +64,30 @@ const INVITE_STRIKES: u8 = 3;
 /// listening a moment later, or a relay that is slow to pass it on, still hears one soon), and then every [`CODE_ANNOUNCE_SECS`].
 const CODE_ANNOUNCE_EARLY: [u64; 3] = [5, 10, 15];
 const CODE_ANNOUNCE_SECS: u64 = 60;
+/// On slow links (Bluetooth, radio such as LoRa) the code is announced at creation, once about [`CODE_SLOW_FIRST_SECS`] later, and then
+/// every [`CODE_SLOW_SECS`]: Reticulum's own limits on those links are not changed, so fewer announces are sent.
+const CODE_SLOW_FIRST_SECS: u64 = 60;
+const CODE_SLOW_SECS: u64 = 300;
 /// How long a joiner listens for an announce that matches a code, in seconds.
 const CODE_LISTEN_SECS: u64 = 60;
+/// The same when every link up is slow: long enough to span one [`CODE_SLOW_SECS`] announce interval.
+const CODE_LISTEN_SLOW_SECS: u64 = 330;
+
+/// Seconds from the `round`th announce (0 is the first, at creation) of a link class to the next one: the fast class (TCP, Wi-Fi)
+/// follows [`CODE_ANNOUNCE_EARLY`] then [`CODE_ANNOUNCE_SECS`]; the slow class [`CODE_SLOW_FIRST_SECS`] then [`CODE_SLOW_SECS`].
+fn code_announce_gap(slow: bool, round: usize) -> u64 {
+    if slow {
+        if round == 0 { CODE_SLOW_FIRST_SECS } else { CODE_SLOW_SECS }
+    } else {
+        CODE_ANNOUNCE_EARLY.get(round).copied().unwrap_or(CODE_ANNOUNCE_SECS)
+    }
+}
+
+/// How long a joiner listens for a code's announce: longer when every link it has up is slow. A `wait_secs` override only shortens it.
+fn code_listen_secs(all_links_slow: bool, wait_override: Option<u64>) -> u64 {
+    let full = if all_links_slow { CODE_LISTEN_SLOW_SECS } else { CODE_LISTEN_SECS };
+    wait_override.map_or(full, |w| w.min(full))
+}
 /// How long a Nearby join waits for the inviter's tap, in seconds.
 const INVITE_JOIN_WAIT_SECS: u64 = 90;
 /// Most incoming Nearby invites kept; most events kept per group.
@@ -969,7 +991,7 @@ fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let code = args.get("code").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("code is required"))?;
     let (prefix, secret) = decode_code(code)?;
     // A shorter wait is for tests of the plain failure.
-    let wait = args.get("wait_secs").and_then(|v| v.as_u64()).unwrap_or(CODE_LISTEN_SECS).min(CODE_LISTEN_SECS);
+    let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
     let my_dest = inner.rns_info().map(|r| r.0);
     let i2 = inner.clone();
     e.rt.block_on(async move { i2.join_by_code(prefix, secret, my_dest, wait).await })
@@ -1095,21 +1117,26 @@ impl Inner {
         }
     }
 
-    /// While the code `gen` is live: announces this device now and then every [`CODE_ANNOUNCE_SECS`], on every announce site.
+    /// While the code `gen` is live: announces this device on every announce site, the fast links (TCP, Wi-Fi) now, after each of
+    /// [`CODE_ANNOUNCE_EARLY`] and then every [`CODE_ANNOUNCE_SECS`], the slow ones (Bluetooth, radio) now, after [`CODE_SLOW_FIRST_SECS`]
+    /// and then every [`CODE_SLOW_SECS`] ([`code_announce_gap`]).
     async fn announce_while_code(self: Arc<Self>, gen: u64) {
         let live = |s: &Self| s.groups.code.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen && s.code_now() < c.expires_ms) && !s.stop.load(Ordering::Relaxed);
-        let mut round = 0;
+        // Per class (fast, slow): the round it is at and the second (since the start) its next announce is due.
+        let mut due = [(0usize, 0u64); 2];
+        let mut elapsed = 0u64;
         while live(&self) {
-            let (tried, accepted) = self.net.group_announce().await;
-            self.note(format!("Announced for a group code on {accepted} of {tried} connections"));
-            let wait = CODE_ANNOUNCE_EARLY.get(round).copied().unwrap_or(CODE_ANNOUNCE_SECS);
-            round += 1;
-            for _ in 0..wait {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if !live(&self) {
-                    return;
+            for (i, slow) in [false, true].into_iter().enumerate() {
+                if elapsed >= due[i].1 {
+                    let (tried, accepted) = self.net.group_announce(slow).await;
+                    if !slow || tried > 0 {
+                        self.note(format!("Announced for a group code on {accepted} of {tried} {}connections", if slow { "slow " } else { "" }));
+                    }
+                    due[i] = (due[i].0 + 1, elapsed + code_announce_gap(slow, due[i].0));
                 }
             }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            elapsed += 1;
         }
     }
 
@@ -1630,6 +1657,45 @@ impl Inner {
 mod tests {
     use super::*;
     use cache_store::keys::SecretKey;
+
+    /// The announce times (seconds after the code is made) of one link class, from the gap rule the announcer follows.
+    fn announce_times(slow: bool, n: usize) -> Vec<u64> {
+        let mut t = 0;
+        (0..n)
+            .map(|round| {
+                let at = t;
+                t += code_announce_gap(slow, round);
+                at
+            })
+            .collect()
+    }
+
+    #[test]
+    fn invite_announces_keep_the_fast_cadence_on_tcp_and_wifi() {
+        assert_eq!(announce_times(false, 7), [0, 5, 15, 30, 90, 150, 210]);
+    }
+
+    #[test]
+    fn invite_announces_on_slow_links_go_at_the_start_then_a_minute_later_then_every_five_minutes() {
+        assert_eq!(announce_times(true, 5), [0, 60, 360, 660, 960]);
+        // Over the 15 minute life of a code: 4 on a slow link (now, 60 s, 360 s, 660 s), and the fast class has far more.
+        let within = |slow| announce_times(slow, 40).into_iter().filter(|t| *t < INVITE_WINDOW_MS / 1000).count();
+        assert_eq!(within(true), 4);
+        assert_eq!(within(false), 18);
+    }
+
+    #[test]
+    fn the_joiner_listens_330_seconds_only_when_every_link_up_is_slow() {
+        assert_eq!(code_listen_secs(false, None), 60);
+        assert_eq!(code_listen_secs(true, None), 330);
+        // The slow wait spans one 300 s interval.
+        assert!(code_listen_secs(true, None) > CODE_SLOW_SECS);
+        // A `wait_secs` override only shortens it.
+        assert_eq!(code_listen_secs(false, Some(2)), 2);
+        assert_eq!(code_listen_secs(true, Some(2)), 2);
+        assert_eq!(code_listen_secs(false, Some(500)), 60);
+        assert_eq!(code_listen_secs(true, Some(500)), 330);
+    }
 
     #[test]
     fn a_retried_message_is_taken_once_and_the_set_stays_bounded() {

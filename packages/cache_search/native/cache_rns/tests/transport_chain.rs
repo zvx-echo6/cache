@@ -44,7 +44,7 @@ fn cfg(device: &SecretKey, iface: Iface, peers: &[&SecretKey], transport: bool) 
         pair_local_tcp: false,
         members: Vec::new(),
         transport,
-        entry_mode_roaming: false,
+        entry_mode_roaming: false, ingress_control: true,
     }
 }
 
