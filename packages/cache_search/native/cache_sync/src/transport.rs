@@ -288,6 +288,9 @@ pub trait Transport: Send + Sync + 'static {
     /// The devices of the groups this device is in, each with its public identity and its groups: who may use the group paths
     /// without being linked. The whole list each time; kept to give a Reticulum node that starts again.
     fn group_set_members(&self, _rows: Vec<GroupMemberRow>) {}
+    /// Devices that just left a roster and must still be reached by this device's own requests (told they were removed, or handed a
+    /// leave note): not members, so nothing they send is answered. The whole list each time.
+    fn group_set_departing(&self, _rows: Vec<GroupMemberRow>) {}
     /// A request on a group path to a device: over its link when `linked`, otherwise as a group member that is not linked.
     fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })

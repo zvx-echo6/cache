@@ -480,6 +480,9 @@ struct State {
     heard_sync: HashMap<[u8; 16], std::time::Instant>,
     /// The group members, by device key.
     members: HashMap<[u8; 32], MemberInfo>,
+    /// Devices that just left a roster, kept only so this device's own requests can still reach them (a farewell, a leave note).
+    /// They are not members: no hello from them is answered and no path is open to them.
+    departing: HashMap<[u8; 32], MemberInfo>,
     /// Each member's `lxmf.delivery` hash (an LXMF message's source) back to its device key.
     member_by_delivery: HashMap<[u8; 16], [u8; 32]>,
     /// Link -> the member (not linked) whose hello checked out on it, and the identity that hello was for.
@@ -2823,6 +2826,12 @@ impl RnsNode {
         s.verified_members.retain(|_, (d, _)| keep.contains(d));
     }
 
+    /// Devices that left a roster but must still be asked once or twice by this device (told they were removed, or handed a leave
+    /// note). Only [`RnsNode::request_member`] reads them; the list given replaces the last.
+    pub fn set_departing(&self, rows: &[MemberRow]) {
+        self.state.lock().unwrap().departing = member_table(rows).0;
+    }
+
     /// The groups a device is a member of, as last given to [`RnsNode::set_members`].
     pub fn member_groups(&self, member: &PublicKey) -> Vec<GroupId> {
         self.state.lock().unwrap().members.get(member.as_bytes()).map(|m| m.groups.clone()).unwrap_or_default()
@@ -2876,14 +2885,11 @@ impl RnsNode {
     /// hello it answers as a member, then the request. The reply may be long (a Resource). `member` must be in the table given to
     /// [`RnsNode::set_members`].
     pub async fn request_member(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
-        let rid = self
-            .state
-            .lock()
-            .unwrap()
-            .members
-            .get(member.as_bytes())
-            .map(|m| m.rid)
-            .ok_or_else(|| anyhow!("not a group member"))?;
+        let rid = {
+            let s = self.state.lock().unwrap();
+            s.members.get(member.as_bytes()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
+        }
+        .ok_or_else(|| anyhow!("not a group member"))?;
         let identity_hash = PublicIdentityMaterial::from_bytes(rid).identity_hash();
         let destination = personal_rns::routing::announce::derive_single_destination_hash(&identity_hash, APP_NAME, ASPECTS)
             .map_err(|e| anyhow!("bad destination name: {e:?}"))?;
