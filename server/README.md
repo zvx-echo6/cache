@@ -2,8 +2,9 @@
 
 Cache for Linux (it also runs on Raspberry Pi) is the same Cache as on a phone, running on a machine of your own and serving the browser app from one port. You sign in
 with a single password (no username), a security key, a key file, or a mix (see "Signing in" below). The core runs in a helper process (`server/helper`, a Dart program that hosts the
-app's own core dispatcher); the server starts it, restarts it if it dies (waits of 1, 2, 5, then 10 seconds, logging each
-restart) and forwards the browser's `POST /api/core {"op","args"}` calls to it, one at a time. The server owns the one
+app's own core dispatcher); the server watches its process even with every browser closed and restarts it if it dies (waits of
+1, 2, 5, then 10 seconds, logging each restart). This process check sends no core requests. Stopping the service cancels pending
+restarts and unfinished helper startup. The server forwards the browser's `POST /api/core {"op","args"}` calls to it, one at a time. The server owns the one
 shared engine, so a browser's `open`, `close` and `setSources` are answered without being forwarded (the browser never
 replaces the server's source list). While the helper is down, calls
 get HTTP 503 with `{"ok":false,"error":{"code":"core_unavailable",...}}`.

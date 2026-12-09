@@ -246,8 +246,8 @@
       {
         "path": "prns-interfaces-tokio/src/bluetooth_auto/linux.rs",
         "base_cache_sha256": "58dea744154edf906d2c295372555a70379bd5c5b51cd5663659a49d34db12dd",
-        "current_sha256": "9ffd22fd80fdcd0b709f3ba4ad144e2c427571787f9839600e00404521b70244",
-        "bytes": 98072
+        "current_sha256": "216d20f1adbc62e538289d30e4d8b2e43c74086ddf42800d5feb46216c3b019b",
+        "bytes": 99928
       },
       {
         "path": "prns-interfaces-tokio/src/bluetooth_auto/mod.rs",
@@ -284,5 +284,25 @@
         "current_sha256": "0fb8d9a5ae45a3865367baa609adb935ff171f709152eeeb18143f0a2c226baa"
       }
     ]
+  },
+  "linux_bluetooth_peer_recovery_followup": {
+    "base_cache": "146b7c2de7f103f224c3f3dfa8748b103be0a588",
+    "scope": "Require affirmative PRNS advertisement, local-dial or own-GATT service evidence before admitting a physical connection to bounded inbound cleanup. Unrelated BlueZ Connected events cannot remove devices or consume advertisement state. Release abandoned local slots before bounded cleanup, independently of later D-Bus events. Preserve paired/trusted/unknown devices; only repeatedly confirmed unpaired/untrusted service peers retain RemoveDevice cache refresh. Keep replacement-link ownership ahead of failed-dial cleanup and skip unowned close callbacks. The unchanged active-generation counter now lives in the radio-free policy module. No wire, authentication, mobile backend, pairing or trust-setting changes.",
+    "changed_files": [
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/linux.rs",
+        "base_cache_sha256": "9ffd22fd80fdcd0b709f3ba4ad144e2c427571787f9839600e00404521b70244",
+        "current_sha256": "216d20f1adbc62e538289d30e4d8b2e43c74086ddf42800d5feb46216c3b019b",
+        "bytes": 99928
+      },
+      {
+        "path": "prns-interfaces-tokio/src/bluetooth_auto/linux_peer_lifecycle.rs",
+        "base_cache_sha256": null,
+        "current_sha256": "d5fbd60cfedfa1434c34a8b1229a8791796f4530dfe33ad01b7858379e44a6fb",
+        "bytes": 10702
+      }
+    ],
+    "test_target": "cache_rns/tests/linux_bluetooth_peer_lifecycle.rs includes the exact production linux_peer_lifecycle.rs. Ten radio-free tests cover unrelated adapter devices, nonadvertising centrals using our GATT service, duplicate events, outgoing dials, replacement deadlines, bounded retirement, capacity recovery without D-Bus events, failed-dial/inbound replacement ownership, retained/unknown metadata and changes before cleanup.",
+    "validation": "Source review and diff checks only in this editing environment. Run the locked Linux feature tests/Clippy and actual BlueZ unrelated-device, retained-device and passive-reconnection acceptance on the final candidate. BlueZ Disconnect blocks incoming LE for untrusted devices until Connect; no automatic trust or pairing is introduced."
   }
 }

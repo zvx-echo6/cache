@@ -163,6 +163,27 @@ EOF
     tar -czf "$1" -C "$t" .
 }
 
+# A current package uses the same receipt format as server-release.yml. Keep make_tarball receipt-free so the original
+# install/upgrade/rollback cases also prove that releases from before receipts remain usable.
+seal_receipt() { # seal_receipt <unpacked folder>
+    (
+        cd "$1"
+        find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+    )
+}
+make_receipt_tarball() { # make_receipt_tarball <file> <version>
+    make_tarball "$1" "$2" "$NEW_UNIT"
+    receipt_root=$R/build/$2
+    printf '%s\n' '1234567890abcdef1234567890abcdef12345678' >"$receipt_root/SOURCE"
+    cp "$receipt_root/SOURCE" "$receipt_root/web/SOURCE"
+    uname -m >"$receipt_root/ARCH"
+    printf 'source: %s\narchitecture: %s\n' "$(cat "$receipt_root/SOURCE")" "$(uname -m)" >"$receipt_root/BUILD-INFO.txt"
+    # Manifest handling must preserve paths containing spaces, as packaged web assets can.
+    printf 'font asset\n' >"$receipt_root/web/font fallback.js"
+    seal_receipt "$receipt_root"
+    tar -czf "$1" -C "$receipt_root" .
+}
+
 # the unit of a release from before this change: runs as the cache user, no marker
 old_unit() {
     cat >"$1" <<'EOF'
@@ -253,6 +274,34 @@ no_server_word() { ! printf '%s\n' "$OUT" | grep -qi server; }
 no_guard_hit() { not_logged '^GUARD'; }
 nothing_changed() { [ ! -e "$CACHE_INSTALL_OPT" ] && [ ! -e "$CACHE_INSTALL_DATA" ] && not_logged '^systemctl'; }
 show() { printf '%s\n' "$OUT" | sed 's/^/    | /'; }
+
+# Capture the existing programs (including the rollback copy), settings, identities, unit and account records. The package
+# build folder is outside this snapshot. A rejected candidate may use a temporary unpack folder, but must clean it up.
+installed_state() {
+    (
+        cd "$R"
+        find opt var etc -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+        find opt var etc -type l -printf '%p -> %l\n' | LC_ALL=C sort
+    )
+}
+prepare_receipt_update() {
+    old_layout
+    make_tarball "$R/installed.tgz" 0.1.0+installed "$NEW_UNIT"
+    with_sudo alice run "$R/installed.tgz"
+    check "the existing install is ready" rc_ok
+    INSTALLED_BEFORE=$(installed_state)
+    : >"$R/calls.log"
+    make_receipt_tarball "$R/receipt.tgz" 0.1.0+1234567
+}
+receipt_update_refused() { # receipt_update_refused <expected diagnostic>
+    with_sudo alice run "$R/receipt.tgz"
+    check "the invalid package is refused (exit $RC)" rc_fail
+    check "the package error is identified" has "$1"
+    check "current, previous, data, auth, identity and service files are unchanged" [ "$(installed_state)" = "$INSTALLED_BEFORE" ]
+    check "no service command runs" not_logged '^systemctl'
+    check "ownership is not changed" not_logged '^chown'
+    check "the unpacked candidate is cleaned up" [ -z "$(find "$CACHE_INSTALL_OPT/releases" -name '.unpack.*' -print)" ]
+}
 
 start_case() {
     CASE=$1
@@ -525,6 +574,91 @@ run --repair "$R/new.tgz"
 check "--repair with a tarball is refused" rc_fail
 run --repair --user alice
 check "--repair with --user is refused" rc_fail
+end_case "$f0"
+
+f0=$FAIL
+start_case 14 "a complete current package receipt installs and preserves the rollback release"
+prepare_receipt_update
+with_sudo alice run "$R/receipt.tgz"
+check "it succeeds (exit $RC)" rc_ok
+check "the new release is current" [ "$(readlink "$CACHE_INSTALL_OPT/current")" = "$CACHE_INSTALL_OPT/releases/0.1.0+1234567" ]
+check "the existing release is previous" [ "$(readlink "$CACHE_INSTALL_OPT/previous")" = "$CACHE_INSTALL_OPT/releases/0.1.0+installed" ]
+check "the package receipt is retained" cmp -s "$receipt_root/SHA256SUMS" "$CACHE_INSTALL_OPT/current/SHA256SUMS"
+check "the linked identity is unchanged" [ "$(cat "$CACHE_INSTALL_DATA/sync/identity.key")" = 'the device key' ]
+end_case "$f0"
+
+f0=$FAIL
+start_case 15 "a package for the other supported architecture is rejected before replacing an install"
+prepare_receipt_update
+case "$(uname -m)" in x86_64) echo aarch64 ;; *) echo x86_64 ;; esac >"$receipt_root/ARCH"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package architecture'
+end_case "$f0"
+
+f0=$FAIL
+start_case 16 "changed web bytes are rejected even though the tarball extracts normally"
+prepare_receipt_update
+printf 'changed payload\n' >>"$receipt_root/web/index.html"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package checksums'
+end_case "$f0"
+
+f0=$FAIL
+start_case 17 "a manifest that omits a file is rejected"
+prepare_receipt_update
+sed '\|  ./web/index.html$|d' "$receipt_root/SHA256SUMS" >"$R/partial-sums"
+mv "$R/partial-sums" "$receipt_root/SHA256SUMS"
+# All of the listed files still match: checking only the manifest's entries is insufficient.
+check "the partial manifest's listed hashes are valid" sh -c 'cd "$1" && sha256sum --strict --check SHA256SUMS >/dev/null' sh "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package checksums'
+end_case "$f0"
+
+f0=$FAIL
+start_case 18 "an extra file not covered by the manifest is rejected"
+prepare_receipt_update
+printf 'unlisted payload\n' >"$receipt_root/web/extra.js"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package checksums'
+end_case "$f0"
+
+f0=$FAIL
+start_case 19 "web and native sources must agree even when every checksum matches"
+prepare_receipt_update
+printf '%s\n' 'abcdef1234567890abcdef1234567890abcdef12' >"$receipt_root/web/SOURCE"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'web and native sources differ'
+end_case "$f0"
+
+f0=$FAIL
+start_case 20 "a source receipt must contain a full commit id"
+prepare_receipt_update
+printf '%s\n' '1234567' >"$receipt_root/SOURCE"
+cp "$receipt_root/SOURCE" "$receipt_root/web/SOURCE"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'SOURCE is not a full commit id'
+end_case "$f0"
+
+for missing_receipt in SOURCE ARCH BUILD-INFO.txt web/SOURCE SHA256SUMS; do
+    f0=$FAIL
+    start_case "21-$(printf %s "$missing_receipt" | tr / -)" "a receipt missing $missing_receipt is not treated as a legacy package"
+    prepare_receipt_update
+    rm "$receipt_root/$missing_receipt"
+    tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+    receipt_update_refused "receipt is incomplete: $missing_receipt"
+    end_case "$f0"
+done
+
+f0=$FAIL
+start_case 22 "symbolic links are not silently omitted from a current package's receipt"
+prepare_receipt_update
+ln -s SOURCE "$receipt_root/web/unlisted-link"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'cannot cover symbolic links or special files'
 end_case "$f0"
 
 echo
