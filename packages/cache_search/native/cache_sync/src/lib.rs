@@ -305,6 +305,14 @@ pub struct Config {
     /// `set_policy` `metered` true, but in effect from the start (the app and the background run), not after the first `set_policy`.
     #[serde(default)]
     pub metered: bool,
+    /// "Relay for others" (Ways to connect): this device is a Reticulum transport node, passing announces, path requests and links for
+    /// other devices. On unless the person turns it off (`set_relay` changes it later).
+    #[serde(default = "t")]
+    pub relay_for_others: bool,
+    /// Entry points (rnsds the person entered) use Reticulum's Roaming interface mode, so this device does not carry announces from one
+    /// entry to another. Absent: Roaming on Android and iOS, the native default (all-pass) elsewhere, as for Cache for Linux.
+    #[serde(default)]
+    pub entry_roaming: Option<bool>,
     /// Run Reticulum (Android, Linux and iOS; ignored elsewhere): `true`, `false`, or `"entries"`. Off unless asked, and then nothing
     /// connects (links, sync and Nearby need it). With no
     /// `rns_interfaces`, it listens and finds devices on the local network (Wi-Fi auto) and connects to the entry points that
@@ -947,6 +955,8 @@ struct Inner {
     /// a link that uses mobile data counts as no faster than Medium, so only notes and files up to 10 MiB go and the big kinds wait
     /// for Wi-Fi ([`Transport::set_metered`]; Wi-Fi, hotspot and Bluetooth links are not affected). Kept here for the status.
     metered: AtomicBool,
+    /// Relay for others ([`Config::relay_for_others`], `set_relay`), kept here for the status.
+    relay_for_others: AtomicBool,
     reserve: AtomicU64,
     round: tokio::sync::Mutex<()>,
     stop: AtomicBool,
@@ -4468,6 +4478,7 @@ impl SyncEngine {
             held_from: Mutex::new(HashMap::new()),
             network: AtomicBool::new(true),
             metered: AtomicBool::new(cfg.metered),
+            relay_for_others: AtomicBool::new(cfg.relay_for_others),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -4542,6 +4553,9 @@ impl SyncEngine {
         steps.step("state saved");
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
+        inner.net.set_entry_roaming(cfg.entry_roaming.unwrap_or(cfg!(any(target_os = "android", target_os = "ios"))));
+        // Set before the node starts: a node that is not running only keeps the setting.
+        if let Err(e) = inner.net.set_relay(cfg.relay_for_others).await { inner.note(format!("Relay for others: {e:#}")); }
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         if let Some(m) = &multi {
             // After the store has opened: the node serves from it.
@@ -5311,6 +5325,15 @@ impl SyncEngine {
                 inner.net.announce_location(fix);
                 Ok(json!({"ok": true}))
             }
+            "set_relay" => {
+                let on = args.get("on").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("on is required"))?;
+                if inner.relay_for_others.load(Ordering::Relaxed) != on {
+                    // The node starts again with or without its transport identity; links drop and come back.
+                    self.rt.block_on(inner.net.set_relay(on))?;
+                    inner.relay_for_others.store(on, Ordering::Relaxed);
+                }
+                Ok(json!({"ok": true, "relay": on}))
+            }
             "set_policy" => {
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
                     if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
@@ -5446,6 +5469,7 @@ impl SyncEngine {
             "network": inner.network.load(Ordering::Relaxed),
             "ip_network": inner.net.ip_allowed(),
             "metered": inner.metered.load(Ordering::Relaxed),
+            "relay": inner.relay_for_others.load(Ordering::Relaxed),
             "reserve_bytes": inner.reserve.load(Ordering::Relaxed),
             "free_bytes": Inner::free_bytes(&inner.dir),
             "showing_code": showing_code,

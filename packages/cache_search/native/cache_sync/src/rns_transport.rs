@@ -118,6 +118,10 @@ pub struct MultiTransport {
     ip_allowed: std::sync::atomic::AtomicBool,
     /// Mobile data with downloads not allowed ([`Transport::set_metered`]): given to every node that starts.
     metered: std::sync::atomic::AtomicBool,
+    /// Relay for others ([`Transport::set_relay`]): given to every node that starts.
+    relay: std::sync::atomic::AtomicBool,
+    /// Entry points in Reticulum's Roaming mode (a phone's): given to every node that starts ([`MultiTransport::set_entry_roaming`]).
+    entry_roaming: std::sync::atomic::AtomicBool,
     rns: RwLock<Option<Rns>>,
     restart_gate: tokio::sync::Mutex<()>,
     ip_policy_gate: tokio::sync::Mutex<()>,
@@ -200,7 +204,7 @@ impl MultiTransport {
     /// `peers`: the linked devices with the Reticulum destination saved for each.
     pub fn new(id: String, peers: impl IntoIterator<Item = (String, Option<String>)>) -> Arc<MultiTransport> {
         Arc::new(MultiTransport {
-            id, ip_allowed: std::sync::atomic::AtomicBool::new(true), metered: std::sync::atomic::AtomicBool::new(false), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
+            id, ip_allowed: std::sync::atomic::AtomicBool::new(true), metered: std::sync::atomic::AtomicBool::new(false), relay: std::sync::atomic::AtomicBool::new(true), entry_roaming: std::sync::atomic::AtomicBool::new(cfg!(any(target_os = "android", target_os = "ios"))), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
             group_members: Mutex::default(), last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
@@ -234,7 +238,7 @@ impl MultiTransport {
             open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
             blobs: Some(a.blobs.clone()),
-            pair_local_tcp: a.pair_local_tcp, members: self.member_rows(),
+            pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed),
         };
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
@@ -779,6 +783,21 @@ impl Transport for MultiTransport {
         if let Some(r) = self.rns.read().unwrap().as_ref() {
             r.node.set_metered(on);
         }
+    }
+
+    fn set_entry_roaming(&self, on: bool) {
+        self.entry_roaming.store(on, Ordering::Relaxed);
+    }
+
+    fn set_relay(&self, on: bool) -> BoxFut<'_, Result<()>> {
+        Box::pin(async move {
+            let _one = self.restart_gate.lock().await;
+            if self.relay.swap(on, Ordering::Relaxed) == on || self.rns.read().unwrap().is_none() {
+                return Ok(());
+            }
+            // The transport identity is part of how the node is built: it starts again with or without it.
+            self.restart_locked().await
+        })
     }
 
     fn set_ip_allowed(&self, on: bool) -> BoxFut<'_, Result<()>> {
@@ -1461,7 +1480,7 @@ mod tests {
             open_paths: vec![],
             max_bytes: MAX_INDEX as u64,
             blobs: None,
-            pair_local_tcp: false, members: Vec::new(),
+            pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
         }, Arc::new(Serving { serve: Arc::new(Lists) })).await.unwrap();
         let client = MultiTransport::new(ka.public().to_string(), []);
         let store = Store::open(&dir.path().join("store"), cache_store::Options::default()).unwrap();
@@ -1501,7 +1520,7 @@ mod tests {
                 open_paths: vec![],
                 max_bytes: MAX_INDEX as u64,
                 blobs: None,
-                pair_local_tcp: false, members: Vec::new(),
+                pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
             };
             async move { RnsNode::start(cfg, Arc::new(Serving { serve: Arc::new(Lists) })).await.unwrap() }
         };
@@ -1590,7 +1609,7 @@ mod rns_fetch_progress_tests {
         let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let cfg=|key:&SecretKey,other:&SecretKey,interface:Iface,store:&Store|RnsConfig {
             device:key.clone(),interfaces:vec![interface],peers:vec![(other.public(),Some(cache_rns::destination_for(other).unwrap()))],
-            wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:4*1024*1024,blobs:Some(store.clone()),pair_local_tcp: false, members: Vec::new(),
+            wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:4*1024*1024,blobs:Some(store.clone()),pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
         };
         let provider=Arc::new(HeldProvider{entered:tokio::sync::Notify::new(),gate:(Mutex::new(false),Condvar::new())});
         let server=Arc::new(RnsNode::start(cfg(&ka,&kb,Iface::TcpListen(format!("127.0.0.1:{port}")),&source),provider.clone()).await.unwrap());

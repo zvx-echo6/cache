@@ -49,7 +49,7 @@ fn config(device: &SecretKey, interfaces: Vec<Iface>, peers: Vec<&SecretKey>) ->
         open_paths: vec![],
         max_bytes: 64 * 1024 * 1024,
         blobs: None,
-        pair_local_tcp: false, members: Vec::new(),
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false,
     }
 }
 

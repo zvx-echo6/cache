@@ -155,6 +155,7 @@ async fn start(key: SecretKey, linked: &[&SecretKey], members: Vec<MemberRow>) -
         blobs: Some(store),
         pair_local_tcp: false,
         members,
+        transport: true, entry_mode_roaming: false,
     };
     let node = RnsNode::start(cfg, rec.clone()).await.unwrap();
     Dev { key, node, rec, _dir: dir }

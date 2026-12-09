@@ -256,6 +256,13 @@ pub trait Transport: Send + Sync + 'static {
     /// This device is on mobile data with downloads over it not allowed (or no longer is): a link that uses the cellular connection is
     /// held to Medium while it is. Where no Reticulum runs there is nothing to hold.
     fn set_metered(&self, _on: bool) {}
+    /// Relay for others ([`cache_rns::Config::transport`]): this device acts as a Reticulum transport node. Takes effect by starting the
+    /// node again (the transport identity is set when it is built). Where no Reticulum runs there is nothing to change.
+    /// Entry points use Reticulum's Roaming interface mode (a phone's) for nodes started after this. Where no Reticulum runs there is nothing to set.
+    fn set_entry_roaming(&self, _on: bool) {}
+    fn set_relay(&self, _on: bool) -> BoxFut<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Outbound IP permission is independent of whether a local carrier may keep syncing.
     fn ip_allowed(&self) -> bool { true }
     fn set_ip_allowed(&self, _on: bool) -> BoxFut<'_, Result<()>> {
