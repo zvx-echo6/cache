@@ -186,6 +186,13 @@ jobs:
       - name: Analyze
         working-directory: app
         run: flutter analyze
+      - name: Cache link browser bootstrap
+        # Execute the actual bootstrap, including sign-in reload and route-event
+        # ordering. Stage those exact bytes for Flutter's test-only HTTP root.
+        working-directory: app
+        run: |
+          node --test test_web/cache_link_handoff_test.cjs
+          cp web/cache_link_handoff.js test/support/cache_link_handoff.generated.js
       # Exercise the browser implementations as well as the VM regressions.
       # Run before the full app suite so an unrelated app-test failure does not
       # hide the focused Linux feature result; all steps still gate this job.
@@ -193,6 +200,7 @@ jobs:
         working-directory: app
         run: |
           flutter test --no-pub --platform chrome \
+            test/link_handoff_web_test.dart \
             test/link_scan_camera_test.dart \
             test/link_scan_decode_test.dart \
             test/cpr_audio_feedback_test.dart \

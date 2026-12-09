@@ -181,6 +181,49 @@ One Cache per computer: an update run by another account is refused with the own
 The version is `<Cargo version>+<short git sha>`, for example `0.1.0+d5145e6`, so two builds of the same Cargo version
 are two releases. `cache --version` and the first line of the service log (`journalctl -u cache`) show it.
 
+### Open Cache and received links on a Linux desktop
+
+Packages built from this source include a **Cache** application shortcut and a handler for received `cachelink:` links. The installer adds
+`co.cache.Cache.desktop` to `/usr/local/share/applications`; it does not change your chosen default applications. Open Cache
+from your desktop's application menu, or choose Cache when another application asks how to open a Cache link. If your desktop
+needs an explicit choice, run this from your own desktop account:
+
+    xdg-mime default co.cache.Cache.desktop x-scheme-handler/cachelink
+
+The shortcut calls `/opt/cache-app/current/cache-open`, which opens your preferred browser at `https://localhost:8443/`.
+This uses the installed service and normal sign-in. A received link waits through sign-in, and the Sharing
+screen still asks you to confirm before linking. Opening a link never signs in or pairs a device automatically.
+
+If you normally use a different hostname or port, save that exact origin in
+`$XDG_CONFIG_HOME/cache-app/browser-origin` (or `$HOME/.config/cache-app/browser-origin` when `XDG_CONFIG_HOME` is unset):
+
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/cache-app"
+    printf '%s\n' 'https://cache.example.net:8443/' > "${XDG_CONFIG_HOME:-$HOME/.config}/cache-app/browser-origin"
+
+Use the same origin where you normally sign in, especially when using security keys. It must be one HTTPS address with no
+credentials, path, query or fragment; a final `/` is allowed. Plain HTTP is accepted only for `localhost`, `127.0.0.1` or
+`[::1]`. `CACHE_BROWSER_ORIGIN` overrides the file for a particular invocation. The file is read as data, never executed.
+
+The launcher passes a single, encoded `#cachelink=` fragment to the browser, so the link code is not part of an HTTP request.
+The app removes that handoff from the address bar and handles it through the existing link inbox and confirmation. Launcher
+errors omit the code. This needs a Linux desktop session and its `xdg-open` utility; a headless service does not launch a
+browser. It can target a deliberately configured remote Cache origin, but does not install URL handling on a separate
+Windows, macOS or other client computer. Existing paste and camera paths remain available there.
+
+For both rollback and return across this feature, retain the **new installer outside the current release** and use it for
+both operations. It restores the selected release's desktop entry, or
+removes only its own marked entry when the old release has no launcher. An older release's installer does not know about
+this entry and cannot remove it. Your MIME defaults and unrelated application entries stay unchanged; `--repair` can restore
+a missing Cache entry from the current release. An unmarked or symbolic-link entry with the same name is left alone.
+
+Source checks use stub desktop commands and disposable roots, without opening a browser or installing anything:
+
+    sh server/packaging/test/cache_open_test.sh
+    sh server/packaging/test/install_test.sh
+
+Actual desktop dispatch, signing in with a received link, confirmation and permitted peer linking still need acceptance on
+the chosen complete package; passing these source checks alone does not establish those results.
+
 ### Rollback
 
 An install keeps exactly one earlier release: the one that was running becomes `/opt/cache-app/previous`, and anything
