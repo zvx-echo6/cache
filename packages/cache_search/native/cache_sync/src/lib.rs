@@ -432,7 +432,7 @@ fn ingress_control_default() -> bool {
 
 impl Default for RnsInterfaces {
     fn default() -> Self {
-        Self { tcp_listen: None, tcp_connect: None, wifi: false, pair_local_tcp: false, ingress_control: true, entries: Vec::new() }
+        Self { tcp_listen: None, tcp_connect: None, wifi: false, pair_local_tcp: false, ingress_control: true, route_dir: None, route_bluetooth: false, entries: Vec::new() }
     }
 }
 

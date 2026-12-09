@@ -103,7 +103,7 @@ async fn two(hole: Arc<AtomicBool>) -> (RnsNode, RnsNode, SecretKey, SecretKey, 
         open_paths: vec!["/x".to_string()],
         max_bytes: 64 * 1024 * 1024,
         blobs: None,
-        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
     };
     let (ra, rb) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
     let a = RnsNode::start(cfg(&ka, Iface::TcpListen(format!("127.0.0.1:{port}")), &kb), ra.clone()).await.unwrap();

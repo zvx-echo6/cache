@@ -144,7 +144,7 @@ mod wifi_attachment_tests {
         let node = crate::RnsNode::start(crate::Config {
             device: SecretKey::generate(), interfaces: vec![], peers: vec![],
             wifi_group: Some(group.clone()), paths: vec![], open_paths: vec![],
-            max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true,
+            max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         }, Arc::new(Quiet)).await.unwrap();
         assert!(node.nearby().wifi.lock().unwrap().is_none());
         node.ensure_wifi_auto().unwrap();
