@@ -1,0 +1,9 @@
+name: sherpa_onnx_windows
+description: >
+  Empty stand-in for the sherpa_onnx_windows platform package (no plugin, no assets, no native code). The app overrides the
+  hosted package with this so its binaries stay out of the build; see app/pubspec.yaml.
+version: 2.0.4
+publish_to: none
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
