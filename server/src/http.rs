@@ -35,6 +35,7 @@
 //!   GET  /api/library/storage               -> {kinds:{library,models,regions,videos,notebooks}} bytes the server keeps for each kind of the phone's Storage page
 //!   POST /api/library/rescan                -> {sources}: the core reads the library folders again
 //!   GET  /api/library/items                 -> [{id,kind,name,title,bytes,path}] what is installed on the server
+//!   POST /api/library/items/<id>/icon {png} -> replaces its icon under the item's install/remove lock (base64 PNG, at most 256px)
 //!   DELETE /api/library/items/<id>          -> removes it (files, sidecars, index), then rescans; 409 while it is being downloaded
 //!   GET  /api/fetch?url=<encoded>[&scope=catalog|models|video|user][&plain=1]
 //!                                            -> the answer of an address the scope allows (rules in `fetch_scope`), streamed. `catalog`
@@ -267,6 +268,12 @@ async fn library(app: &App, method: &str, path: &str, query: &str, body: &[u8]) 
         }
         ("POST", "/api/library/rescan") => library_reply(lib.rescan_api().await),
         ("GET", "/api/library/items") => ok(Value::Array(lib.items().await)),
+        ("POST", p) if p.starts_with("/api/library/items/") && p.ends_with("/icon") => {
+            match p.strip_prefix("/api/library/items/").and_then(|s| s.strip_suffix("/icon")) {
+                Some(id) if !id.is_empty() && !id.contains('/') => library_reply(lib.set_item_icon(id, body).await),
+                _ => Reply::error(400, "invalid", "an item id is required"),
+            }
+        }
         ("DELETE", p) if p.starts_with("/api/library/items/") => library_reply(lib.remove_item(&p["/api/library/items/".len()..]).await),
         // A body that came whole (the real server streams it: see `handle`).
         ("POST", "/api/library/upload") => {
