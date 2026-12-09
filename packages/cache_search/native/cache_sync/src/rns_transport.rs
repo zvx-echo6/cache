@@ -1124,7 +1124,12 @@ impl RnsFetch {
                         return;
                     }
                     Err(e) => {
+                        let not_found = blobs::is_not_found(&e);
+                        // The failure fields are filled on this path too (kind NotFound, the window asked).
                         say_fetch_failure(failure.unwrap_or(blobs::WindowFailure { verified_bytes: have.load(Ordering::Relaxed), ..Default::default() }));
+                        if not_found {
+                            let _ = tx.send(FetchEvent::NotFound { peer: peer.to_string() }).await;
+                        }
                         slow |= blobs::is_too_slow(&e);
                         over |= blobs::is_over_cap(&e);
                         last = format!("{e:#}");
@@ -1263,6 +1268,10 @@ impl Handler for Serving {
 
     fn refused_over_cap(&self, peer: PublicKey, hash: Hash) {
         self.serve.refused_over_cap(&peer.to_string(), &hash.to_string());
+    }
+
+    fn answered_missing(&self, peer: PublicKey, hash: Hash) {
+        self.serve.clone().answered_missing(&peer.to_string(), &hash.to_string());
     }
 
     fn blob_allowed(&self, peer: PublicKey, hash: Hash, speed: cache_rns::Speed) -> bool {

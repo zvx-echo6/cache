@@ -27,7 +27,7 @@ pub const WINDOW_CHUNKS: u64 = 16 * 1024;
 pub(crate) const CHUNK: u64 = 1024;
 
 pub(crate) const OK: u8 = 0;
-const MISSING: u8 = 1;
+pub(crate) const MISSING: u8 = 1;
 const REFUSED: u8 = 2;
 /// The file store is not ready to serve yet (being moved to a new format): the asker tries again later.
 const NOT_READY: u8 = 3;
@@ -52,6 +52,8 @@ pub enum WindowFailureKind {
     #[default] Unknown = 0,
     LocalClass = 1, LocalSize = 2, RateBudget = 3, ElapsedBudget = 4,
     ProviderRefusal = 5, Request = 6, Verification = 7, RateFloor = 8, MalformedReply = 9, StoreTask = 10,
+    /// The other device answered that it cannot supply the file ([`NotFound`]).
+    NotFound = 11,
 }
 
 /// Side metadata only: the original Result, error display and error chain are untouched.
@@ -74,7 +76,7 @@ fn record_failure(slot: &mut Option<WindowFailure>, mut current: WindowFailure, 
         let reason=match kind {
             WindowFailureKind::LocalClass|WindowFailureKind::LocalSize|WindowFailureKind::RateFloor|WindowFailureKind::ProviderRefusal=>70u64,
             WindowFailureKind::RateBudget=>72,WindowFailureKind::ElapsedBudget=>73,
-            WindowFailureKind::Verification=>74,WindowFailureKind::StoreTask=>75,WindowFailureKind::MalformedReply=>90,
+            WindowFailureKind::Verification=>74,WindowFailureKind::StoreTask=>75,WindowFailureKind::MalformedReply=>90,WindowFailureKind::NotFound=>91,
             WindowFailureKind::Request=>match current.phase {RequestPhase::ResponseDeadline=>68,RequestPhase::NativeRequest=>69,RequestPhase::Decode=>90,RequestPhase::NotLinked=>63,_=>1},
             WindowFailureKind::Unknown=>1,
         };
@@ -114,6 +116,25 @@ impl std::fmt::Display for OverCap {
 }
 
 impl std::error::Error for OverCap {}
+
+/// The other device answered that it cannot supply this file: not in its store, or its file cannot be read (a reference-mode blob
+/// whose source moved, changed or is out of reach). Typed so the sync engine never matches on text: this device must not ask that
+/// device for this file again until the device's list of files changes.
+#[derive(Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+/// Whether `e` is a [`NotFound`].
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<NotFound>().is_some())
+}
 
 /// Whether `e` is an [`OverCap`].
 pub fn is_over_cap(e: &anyhow::Error) -> bool {
@@ -369,7 +390,10 @@ pub async fn fetch_diagnosed(
         }
         match reply.first() {
             Some(&OK) => {}
-            Some(&MISSING) => bail!("the other device does not have this file"),
+            Some(&MISSING) => {
+                record_failure(failure, current, WindowFailureKind::NotFound, since);
+                return Err(anyhow::Error::new(NotFound("the other device does not have this file".into())));
+            }
             Some(&NOT_READY) => bail!("the other device is not ready to send files yet (its file store is being updated)"),
             Some(&TOO_SLOW) if !relinked && class != Speed::Slow => {
                 // This end judged the link good enough for what it asked and the other end did not: the other end's judgment may

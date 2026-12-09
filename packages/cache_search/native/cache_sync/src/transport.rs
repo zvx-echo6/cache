@@ -128,6 +128,9 @@ pub enum FetchEvent {
     /// The file is bigger than the cap of the entry point the link goes through (either end's judgment): not a failure, it waits
     /// for another way.
     OverCap(String),
+    /// A provider answered that it cannot supply the file (its store lacks it, or its file cannot be read). The fetch goes on with
+    /// the other providers; the engine remembers it so that provider is not asked again until its list of files changes.
+    NotFound { peer: String },
 }
 
 /// Where one entry point stands, as the network says it ([`Transport::entry_status`]).
@@ -407,6 +410,9 @@ pub trait Serve: Send + Sync + 'static {
     }
     /// A window of the file `hash` was refused to `peer`: the file is bigger than the cap of the entry point its route comes in through.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {}
+    /// A window of the file `hash` was answered "missing" to `peer`: this device cannot supply it (never held, or the file it keeps
+    /// only a reference to cannot be read). Called per answer, on the runtime; do not block.
+    fn answered_missing(self: Arc<Self>, _peer: &str, _hash: &str) {}
     /// Tests only: every window is refused as too slow.
     #[cfg(feature = "test-hooks")]
     fn test_refuse_blobs(&self) -> bool {

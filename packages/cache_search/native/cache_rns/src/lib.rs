@@ -404,6 +404,9 @@ pub trait Handler: Send + Sync + 'static {
     /// A window of the blob `hash` was refused to `peer` because the file is bigger than the cap of the entry point its route comes
     /// in through ([`blobs::OVER_CAP`]). Called per refusal; do not block.
     fn refused_over_cap(&self, _peer: PublicKey, _hash: cache_store::Hash) {}
+    /// A window of the file `hash` was answered "missing" to `peer`: this device's store cannot supply it (never held, or its
+    /// source file cannot be read).
+    fn answered_missing(&self, _peer: PublicKey, _hash: cache_store::Hash) {}
     /// Tests only: every window is answered "too slow", whatever the link measures (an answering end that judges a link slow
     /// that the asking end thinks is fine).
     #[cfg(feature = "test-hooks")]
@@ -1959,6 +1962,9 @@ impl RnsNode {
                                     }
                                     if let (Some((hash, _, _)), true) = (want, reply.first() == Some(&blobs::OVER_CAP)) {
                                         handler.refused_over_cap(from, hash);
+                                    }
+                                    if let (Some((hash, _, _)), true) = (want, reply.first() == Some(&blobs::MISSING)) {
+                                        handler.answered_missing(from, hash);
                                     }
                                     if let Some((hash, _, end)) = want {
                                         handler.served(from, hash, end.saturating_mul(blobs::CHUNK));
