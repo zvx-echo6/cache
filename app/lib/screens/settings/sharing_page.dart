@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -21,9 +23,12 @@ import 'internal_acceptance_page.dart';
 import '../../update/update_ui.dart' show updateCacheSnackAction;
 import '../../platform/device_lock.dart';
 
+/// The longest the page waits for a link to the other device (the engine's own steps add up to about a minute).
+const kLinkWait = Duration(seconds: 75);
+
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.linkTimeout = kLinkWait});
 
   /// What an item's row opens (see [ShareItemOpener]); null: rows only toggle sharing.
   final ShareItemOpener? onOpenItem;
@@ -44,6 +49,9 @@ class SharingPage extends StatefulWidget {
 
   /// Reads a link code from the camera ("Scan a code"); null selects the platform's own phone or browser scanner.
   final LinkScanner? scanner;
+
+  /// How long a typed, pasted or scanned code is waited on before the page says the other device did not answer.
+  final Duration linkTimeout;
 
   @override
   State<SharingPage> createState() => _SharingPageState();
@@ -100,6 +108,14 @@ class _SharingPageState extends State<SharingPage> {
   bool _busy = false;
   bool _incomingOpen = false;
 
+  /// A code is being linked now (the page shows "Linking…" and Cancel), and why the last link failed (shown until dismissed).
+  bool _linking = false;
+  String? _linkError;
+  String? _linkCode;
+
+  /// Which link the page is waiting on: Cancel, leaving the page or a new link moves it on, so a late answer is ignored.
+  int _linkToken = 0;
+
   /// The new-device message was on screen: it is told once, so leaving the page marks it shown.
   bool _sawNewDevice = false;
 
@@ -114,6 +130,7 @@ class _SharingPageState extends State<SharingPage> {
 
   @override
   void dispose() {
+    _linkToken++;
     _inbox.pageOpen = false;
     _inbox.take(); // a link still waiting (sharing never started) is dropped, not shown later out of the blue
     _inbox.removeListener(_incomingSoon);
@@ -268,14 +285,81 @@ class _SharingPageState extends State<SharingPage> {
       ),
     );
     if (code == null || code.isEmpty) return;
-    String? linked;
-    await _run(() async {
-      // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
-      final r = await s.link(_checked(linkCodeFrom(code)));
-      if (mounted) say(context, 'Linked with ${r.name}');
-      if (r.peer.isNotEmpty) linked = r.peer;
+    await _link(code);
+  }
+
+  /// Links [code] with a visible wait: "Linking…" and Cancel while it goes, the reason on the page if it fails. The engine's link
+  /// cannot be stopped, so Cancel and the timeout stop waiting and a late answer is ignored.
+  Future<void> _link(String code) async {
+    if (_busy) return;
+    final token = ++_linkToken;
+    setState(() {
+      _busy = true;
+      _linking = true;
+      _linkError = null;
+      _linkCode = code;
     });
-    if (linked != null) await _ask(linked!);
+    String? linked;
+    String? failed;
+    try {
+      // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
+      final r = await s.link(_checked(linkCodeFrom(code))).timeout(widget.linkTimeout);
+      if (token != _linkToken || !mounted) return;
+      say(context, 'Linked with ${r.name}');
+      if (r.peer.isNotEmpty) linked = r.peer;
+    } on TimeoutException {
+      failed = "The other device didn't answer. Check that it's on and connected, then try again.";
+    } catch (e) {
+      // The engine names a code from a newer Cache by its kind, never by its text.
+      failed = e is CacheSearchException && e.code == kNewerCodeKind ? kNewerCode : '$e';
+    }
+    if (token != _linkToken || !mounted) return;
+    setState(() {
+      _busy = false;
+      _linking = false;
+      _linkError = failed;
+    });
+    _incomingSoon();
+    if (linked != null) await _ask(linked);
+  }
+
+  /// Cancel while linking: stops waiting and puts the page back to normal.
+  void _cancelLink() {
+    _linkToken++;
+    setState(() {
+      _busy = false;
+      _linking = false;
+      _linkError = null;
+    });
+    _incomingSoon();
+  }
+
+  Widget _linkStatus() {
+    if (_linking) {
+      return Row(
+        key: const ValueKey('linking'),
+        children: [
+          const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 12),
+          const Expanded(child: Text('Linking…')),
+          TextButton(key: const ValueKey('link-cancel'), onPressed: _cancelLink, child: const Text('Cancel')),
+        ],
+      );
+    }
+    final code = _linkCode;
+    return Column(
+      key: const ValueKey('link-error'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(_linkError ?? ''),
+        Row(
+          children: [
+            if (code != null) TextButton(key: const ValueKey('link-retry'), onPressed: () => _link(code), child: const Text('Try again')),
+            TextButton(key: const ValueKey('link-dismiss'), onPressed: () => setState(() => _linkError = null), child: const Text('Dismiss')),
+          ],
+        ),
+      ],
+    );
   }
 
   Future<void> _rename() async {
@@ -368,6 +452,7 @@ class _SharingPageState extends State<SharingPage> {
         return SettingsPage(
           title: 'Sharing and sync',
           children: [
+            if (_linking || _linkError != null) _linkStatus(),
             if (s.newDevice) const NoteText('This is a new device: link it to your other devices again'),
             SettingsGroup(
               label: 'This device',
