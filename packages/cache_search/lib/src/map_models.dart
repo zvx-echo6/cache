@@ -114,6 +114,7 @@ class MapPlace {
     this.utcOffsetMin,
     this.website,
     this.summary,
+    this.about,
     this.wikipediaTitle,
     this.wikidataId,
     this.formats = const {},
@@ -144,6 +145,7 @@ class MapPlace {
         utcOffsetMin: _i(j['utc_offset_min']),
         website: _s(j['website']),
         summary: _s(j['summary']),
+        about: _s(j['about']),
         wikipediaTitle: _s(j['wikipedia_title']),
         wikidataId: _s(j['wikidata_id']),
         formats: {for (final e in _m(j['formats']).entries) e.key: e.value.toString()},
@@ -205,6 +207,9 @@ class MapPlace {
 
   /// The first paragraph of the place's Wikipedia article, where the pack has one.
   final String? summary;
+
+  /// The data build's clean cut of the summary (whole sentences, at most 400 characters); null in a pack built without it.
+  final String? about;
   final String? wikipediaTitle;
   final String? wikidataId;
 

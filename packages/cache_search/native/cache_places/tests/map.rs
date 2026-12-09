@@ -325,3 +325,22 @@ fn a_coordinates_result_names_its_town_as_data_and_keeps_the_address_text() {
     assert!(r["town"].is_null());
     assert_eq!(r["address"], "");
 }
+
+#[test]
+fn a_result_carries_the_stored_about_beside_the_summary_and_leaves_it_out_when_missing() {
+    let t = Tmp::new("about-card");
+    write_fixture_pack(&t.pack());
+    // a longer summary with the data build's cut stored as `about`, an empty `about`, and a place with none
+    let conn = Connection::open(t.pack()).unwrap();
+    conn.execute("UPDATE places SET summary = 'A spring in the Sawtooths. It is long. More text follows here.', about = 'A spring in the Sawtooths.' WHERE name = 'Sawtooth Spring'", []).unwrap();
+    conn.execute("UPDATE localities SET about = '' WHERE name = 'Stanley'", []).unwrap();
+    drop(conn);
+    let c = core(&t);
+    let v = c.search("Sawtooth Spring", &SearchOpts { near: Some(STANLEY), ..Default::default() }, None).unwrap();
+    let spring = v["results"].as_array().unwrap().iter().find(|x| x["name"] == "Sawtooth Spring").unwrap();
+    assert_eq!(spring["about"], "A spring in the Sawtooths.", "{v}");
+    assert_eq!(spring["summary"], "A spring in the Sawtooths. It is long. More text follows here.");
+    let v = c.search("Stanley", &SearchOpts { near: Some(STANLEY), ..Default::default() }, None).unwrap();
+    let town = v["results"].as_array().unwrap().iter().find(|x| x["type"] == "town").unwrap();
+    assert!(town.get("about").is_none(), "an empty about is left out: {town}");
+}
