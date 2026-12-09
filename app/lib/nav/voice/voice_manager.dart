@@ -127,7 +127,6 @@ class VoiceManager extends ChangeNotifier {
 
   Future<Directory> _voiceDir() async {
     final dir = Directory('${(await supportDir()).path}/voices/${entry.id}');
-    await dir.create(recursive: true);
     return dir;
   }
 
@@ -241,13 +240,15 @@ class VoiceManager extends ChangeNotifier {
     if (!await _fileOk(config, entry.config)) needed += entry.config.size;
     if (!await _fileOk(card, entry.card)) needed += entry.card.size;
     if (!source.existsSync()) needed += entry.model.size - (part.existsSync() ? part.lengthSync().clamp(0, entry.model.size) : 0);
-    final free = _freeSpace(dir.path);
+    final free = _freeSpace((await supportDir()).path);
     if (free != null && free < needed) {
       _notBefore = _clock().add(noSpaceRetryAfter);
       _set(VoiceStatus.noSpace, why: 'needs ${needed ~/ (1 << 20)} MB, ${free ~/ (1 << 20)} MB free');
       return false;
     }
 
+    // The folder is made only now that a download begins.
+    await dir.create(recursive: true);
     _set(VoiceStatus.downloading);
     done = 0;
     total = entry.model.size;

@@ -228,6 +228,26 @@ void main() {
     expect(again.status, VoiceStatus.absent);
   });
 
+  test('the voices folder is made only when a download begins: not by looking, by waiting for Wi-Fi, or by having no room', () async {
+    final voices = Directory('${support.path}/voices');
+    final m = make();
+    await m.refresh();
+    expect(m.status, VoiceStatus.absent);
+    expect(voices.existsSync(), isFalse);
+    blocked = true;
+    await m.ensure();
+    expect(m.status, VoiceStatus.waitingForWifi);
+    expect(voices.existsSync(), isFalse);
+    blocked = false;
+    free = 1 << 20;
+    await m.ensure(force: true);
+    expect(m.status, VoiceStatus.noSpace);
+    expect(voices.existsSync(), isFalse);
+    free = 1 << 40;
+    expect(await m.ensure(force: true), isTrue);
+    expect(dirOf(voice).existsSync(), isTrue);
+  });
+
   test('the catalogue entry and the files agree: the sizes and hashes the entry pins are the fixtures', () {
     final e = voice.entry;
     expect(e.model.size, voice.modelBytes.length);
