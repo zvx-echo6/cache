@@ -20,6 +20,7 @@ mod diagnostics;
 pub mod entries;
 pub mod identity;
 pub mod index;
+pub mod missing;
 pub mod transport;
 #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
 mod internal_fault;
@@ -162,6 +163,9 @@ struct ViewInputs {
     gate: Option<SendGate>,
     again: HashSet<String>,
     local_deletes: Vec<String>,
+    /// Hashes whose file this device cannot read (a reference whose source moved, changed or is out of reach): not advertised,
+    /// so no device asks for what this one cannot send ([`Inner::check_unreadable`]).
+    unreadable: HashSet<String>,
 }
 
 impl ViewInputs {
@@ -170,6 +174,7 @@ impl ViewInputs {
             && !excluded(&self.off, path)
             && !self.gate.as_ref().is_some_and(|g| g.holds_back(path))
             && !(e.deleted && (self.again.contains(path) || excluded(&self.local_deletes, path)))
+            && !(!e.deleted && self.unreadable.contains(&e.hash))
     }
 
     /// A hash of the inputs, each part sorted so the same inputs always give the same fingerprint.
@@ -189,13 +194,19 @@ impl ViewInputs {
             None => Vec::new(),
         };
         let again: Vec<String> = self.again.iter().cloned().collect();
-        delta::fingerprint(&[
+        let unreadable: Vec<String> = self.unreadable.iter().cloned().collect();
+        let mut parts = vec![
             ("skip", sorted(&self.skip)),
             ("off", sorted(&self.off)),
             ("gate", gate),
             ("again", sorted(&again)),
             ("local_deletes", sorted(&self.local_deletes)),
-        ])
+        ];
+        // Only when there are some, so a device with nothing unreadable keeps the fingerprint it always had.
+        if !unreadable.is_empty() {
+            parts.push(("unreadable", sorted(&unreadable)));
+        }
+        delta::fingerprint(&parts)
     }
 }
 
@@ -784,6 +795,23 @@ impl std::fmt::Display for WaitingCap {
 
 impl std::error::Error for WaitingCap {}
 
+/// What a fetch fails with when every device that lists the file has said it cannot supply it, and none has changed its list of
+/// files since: the file stays wanted, nothing is asked, and nothing more is logged (the first answer was).
+#[derive(Debug)]
+struct Unavailable;
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no device that lists it can supply it right now")
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+fn is_unavailable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Unavailable>().is_some())
+}
+
 fn is_waiting(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<Waiting>().is_some() || c.downcast_ref::<WaitingCap>().is_some())
 }
@@ -1044,6 +1072,14 @@ struct Inner {
     last_contact: Mutex<HashMap<String, Instant>>,
     /// Folders whose counter or epoch moved and whose linked devices have not been told yet, and the wake that says so.
     notice_dirty: Mutex<HashSet<String>>,
+    /// Files other devices said they do not have, per (device, hash): what stops this device asking again ([`missing`]).
+    missing: Mutex<missing::Memo>,
+    /// Hashes of files whose source this device cannot read: left out of the list it gives out ([`ViewInputs::unreadable`]).
+    unreadable: Mutex<HashSet<String>>,
+    /// Hashes being re-checked now, so a burst of asks for one file is one check.
+    unreadable_checking: Mutex<HashSet<String>>,
+    /// How many "not found" answers this device took from other devices (the tests count asks by it).
+    not_found_taken: AtomicU64,
     notice_wake: Notify,
     /// Per linked device, the folders a notice is waiting to be sent for, and whether a task is sending to it now.
     notice_out: Mutex<HashMap<String, (HashSet<String>, bool)>>,
@@ -1755,6 +1791,7 @@ impl Inner {
             gate: self.send_gate.lock().unwrap().get(share).cloned(),
             again: self.refetch.lock().unwrap().get(share).map(|v| v.iter().cloned().collect()).unwrap_or_default(),
             local_deletes: self.local_deletes.get(share).cloned().unwrap_or_default(),
+            unreadable: self.unreadable.lock().unwrap().clone(),
         }
     }
 
@@ -2169,6 +2206,10 @@ impl Inner {
             changed = true;
         }
         self.store_index(&share.id, &idx, &seen)?;
+        // Files this device stopped offering because it could not read them come back once they can be read.
+        if self.recheck_unreadable().await {
+            changed = true;
+        }
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
         if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
             let _ = std::fs::remove_file(self.moved_path(&share.id));
@@ -2815,6 +2856,11 @@ impl Inner {
             let added = tokio::task::spawn_blocking(move || st.add_bytes(&bytes).map(|a| a.hash())).await;
             if matches!(added, Ok(Ok(h)) if h == hash) {
                 self.wanted.lock().unwrap().insert(hash);
+            // A device that said it cannot supply this file, and has not changed its list since, is not asked again; the others are.
+            let providers: Vec<String> = providers.into_iter().filter(|p| self.may_ask(p, &entry.hash)).collect();
+            if providers.is_empty() {
+                return Err(anyhow::Error::new(Unavailable));
+            }
                 self.inline_ok.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -3442,6 +3488,124 @@ impl Inner {
         found.into_iter().filter(|id| self.shares_with(share, id)).collect()
     }
 
+    /// A signature of `peer`'s list of files as it bears on `hash`: each folder's epoch and counter (they move with every change
+    /// there), the view fingerprint it gave, and what it lists under that hash (so a list without counters still shows a change).
+    /// Equal signatures mean the device has not changed anything about this file since.
+    fn peer_sig(&self, peer: &str, hash: &str) -> String {
+        let run = self.run.lock().unwrap();
+        let mut h = blake3::Hasher::new();
+        if let Some(i) = run.peers.get(peer).and_then(|s| s.index.as_ref()) {
+            let mut shares: Vec<&RemoteShare> = i.shares.iter().collect();
+            shares.sort_by(|a, b| a.id.cmp(&b.id));
+            for s in shares {
+                h.update(s.id.as_bytes());
+                h.update(s.index.epoch.as_bytes());
+                h.update(&s.index.counter.to_le_bytes());
+                h.update(s.fp.as_deref().unwrap_or("").as_bytes());
+                for (p, e) in s.index.files.iter().filter(|(_, e)| e.hash == hash) {
+                    h.update(p.as_bytes());
+                    h.update(&e.ver.at.to_le_bytes());
+                    h.update(&[e.deleted as u8]);
+                }
+            }
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    /// `peer` said it cannot supply `hash` (a file of `share`). Remembered, and logged once per device and file: the folder's name,
+    /// a short hash prefix, the device and why.
+    fn note_not_found(&self, share: &str, peer: &str, hash: &str) {
+        self.not_found_taken.fetch_add(1, Ordering::Relaxed);
+        let sig = self.peer_sig(peer, hash);
+        let first = self.missing.lock().unwrap().note(peer, hash, sig, Instant::now());
+        if first {
+            say(&format!(
+                "fetch from {} skipped: {share} file {}: the other device's copy can't be read; not asking it again until its list of files changes",
+                self.peer_name(peer),
+                &hash[..hash.len().min(8)]
+            ));
+        }
+    }
+
+    /// Whether `peer` may be asked for `hash` now ([`missing`]).
+    fn may_ask(&self, peer: &str, hash: &str) -> bool {
+        if self.missing.lock().unwrap().is_empty() {
+            return true;
+        }
+        let sig = self.peer_sig(peer, hash);
+        self.missing.lock().unwrap().may_ask(peer, hash, &sig, Instant::now())
+    }
+
+    /// A window of `hash` was answered "missing" to another device: this device's store could not give it. If one of our folders
+    /// lists it, the source is looked at once more. Still unreadable after that, the file is left out of the list this device gives
+    /// out (so the others stop asking), and it comes back when it can be read; if the source only moved (the file lives on at a path
+    /// the folder lists, with the same content) the store is pointed at it again and nothing is dropped.
+    async fn check_unreadable(self: &Arc<Self>, hash: &str) {
+        let Ok(h) = hash.parse::<Hash>() else { return };
+        let shares = self.saved.lock().unwrap().shares.clone();
+        let mut listed: Vec<(Share, String)> = Vec::new();
+        for sh in &shares {
+            for (p, e) in self.load_index(&sh.id).files.iter().filter(|(_, e)| !e.deleted && e.hash == hash) {
+                listed.push((sh.clone(), p.clone()));
+            }
+        }
+        // Not listed here: a file this device never offered (or is still fetching), nothing to leave out.
+        if listed.is_empty() {
+            return;
+        }
+        if self.store.readable(h).await {
+            return;
+        }
+        for (sh, p) in &listed {
+            let Some(full) = safe_join_with(&sh.path, p, self.hidden_ok(&sh.id)) else { continue };
+            if let Ok(added) = self.store.add_path_ref_held(&full).await {
+                if added.hash() == h && self.store.readable(h).await {
+                    return;
+                }
+            }
+        }
+        if self.unreadable.lock().unwrap().insert(hash.to_string()) {
+            for (sh, _) in &listed {
+                self.notice_dirty.lock().unwrap().insert(sh.id.clone());
+            }
+            self.notice_wake.notify_one();
+            let (sh, _) = &listed[0];
+            say(&format!("{}: a file ({}) can't be read here any more, so it is no longer offered to other devices", sh.name, &hash[..hash.len().min(8)]));
+        }
+    }
+
+    /// Takes back into the list the files that can be read again (and forgets the ones no folder lists any more). True when
+    /// anything came back.
+    async fn recheck_unreadable(&self) -> bool {
+        let hashes: Vec<String> = self.unreadable.lock().unwrap().iter().cloned().collect();
+        if hashes.is_empty() {
+            return false;
+        }
+        let shares = self.saved.lock().unwrap().shares.clone();
+        let mut listed: HashSet<String> = HashSet::new();
+        for sh in &shares {
+            listed.extend(self.load_index(&sh.id).files.values().filter(|e| !e.deleted).map(|e| e.hash.clone()));
+        }
+        let mut back = false;
+        for hash in hashes {
+            let ok = match hash.parse::<Hash>() {
+                Ok(h) => !listed.contains(&hash) || self.store.readable(h).await,
+                Err(_) => true,
+            };
+            if ok {
+                self.unreadable.lock().unwrap().remove(&hash);
+                back = true;
+            }
+        }
+        if back {
+            for sh in &shares {
+                self.notice_dirty.lock().unwrap().insert(sh.id.clone());
+            }
+            self.notice_wake.notify_one();
+        }
+        back
+    }
+
     /// Takes from `from` what is newer there. A file that cannot be fetched or deleted is noted and the rest goes on, so one
     /// bad file does not hold up its share; only losing the network stops it. A file with no room for it is passed over and
     /// comes back as the error at the end, so the status still says sync is paused.
@@ -3549,6 +3713,13 @@ impl Inner {
                             if let Some(s) = self.held_from.lock().unwrap().get_mut(from) {
                                 s.remove(&key);
                             }
+                        }
+                        // Every device that lists it said it cannot supply it and none has changed its list since: still wanted, not
+                        // asked, not an error (the first answer was logged).
+                        Err(e) if is_unavailable(&e) => {
+                            held = true;
+                            deletes_wait = true;
+                            self.held_from.lock().unwrap().entry(from.to_string()).or_default().insert(key);
                         }
                         // The link's class holds it back: listed as waiting, still wanted (held like a file not yet fetched, so
                         // the next round asks again), and not an error.
@@ -3659,6 +3830,7 @@ impl Inner {
             let mut stream = self.net.fetch(self.store.raw(), hash, providers.clone()).await?;
             let mut failed = None;
             let mut too_slow = false;
+            let mut not_found: Vec<String> = Vec::new();
             let mut over_cap = false;
             let mut last_progress = tokio::time::Instant::now();
             let mut last_verified=0;
@@ -3726,6 +3898,10 @@ impl Inner {
                             failed = Some(m);
                             over_cap = true;
                         }
+                        FetchEvent::NotFound { peer } => {
+                            self.note_not_found(&sh.name, &peer, &entry.hash);
+                            not_found.push(peer);
+                        }
                     }},
                     Err(_) => {}
                 }
@@ -3740,7 +3916,7 @@ impl Inner {
                     // Cancel only this stale fetch future. Store-verified chunks survive and the next
                     // fetch chooses the authenticated replacement affinity, with a small first window.
                     drop(stream);
-                    let eligible=providers.iter().filter(|p|!self.over_cap(p,entry.size)&&self.class_allows(self.class_of(p),&sh.id,entry.size)).cloned().collect::<Vec<_>>();
+                    let eligible=providers.iter().filter(|p|!not_found.contains(p)&&!self.over_cap(p,entry.size)&&self.class_allows(self.class_of(p),&sh.id,entry.size)).cloned().collect::<Vec<_>>();
                     if eligible.is_empty(){failed=Some("waiting for an eligible file route".into());too_slow=true;break;}
                     stream=self.net.fetch(self.store.raw(),hash,eligible).await?;
                     transfer_epochs=next_epochs;
@@ -3763,7 +3939,11 @@ impl Inner {
                     // Either end says the link is too slow for it: held back, not failed. What arrived stays in the store.
                     return Err(anyhow::Error::new(Waiting));
                 }
-                let names: Vec<String> = providers.iter().map(|p| self.peer_name(p)).collect();
+                let names: Vec<String> = providers.iter().filter(|p| !not_found.contains(p)).map(|p| self.peer_name(p)).collect();
+                if names.is_empty() {
+                    // Every device said it cannot supply it (each was logged once, when it said so): nothing more to say.
+                    return Err(anyhow::Error::new(Unavailable));
+                }
                 say(&format!("fetch from {} stopped at {}/{} MB: {f} (will retry)", names.join(", "), done / 1_048_576, need / 1_048_576));
                 // What arrived stays in the store (still wanted), so the next round carries on from there.
                 if f == NO_SPACE {
@@ -3771,6 +3951,7 @@ impl Inner {
                 }
                 bail!("{path}: {f} (will resume)");
             }
+            self.missing.lock().unwrap().forget_hash(&entry.hash);
         }
         Ok(hash)
     }
@@ -4119,6 +4300,22 @@ impl Serve for Inner {
     /// one of them. A file no folder lists (or any folder that is not a big kind lists) goes, subject to its size.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {
         self.refused_cap.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn answered_missing(self: Arc<Self>, _peer: &str, hash: &str) {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("no-unreadable-check").exists() {
+            // Tests: this device does not look at its own source, so the other end's memory of the answer shows alone.
+            return;
+        }
+        if self.unreadable.lock().unwrap().contains(hash) || !self.unreadable_checking.lock().unwrap().insert(hash.to_string()) {
+            return;
+        }
+        let hash = hash.to_string();
+        tokio::spawn(async move {
+            self.check_unreadable(&hash).await;
+            self.unreadable_checking.lock().unwrap().remove(&hash);
+        });
     }
 
     #[cfg(feature = "test-hooks")]
@@ -4532,6 +4729,10 @@ impl SyncEngine {
             test_round_trace: std::sync::OnceLock::new(),
             last_contact: Mutex::new(HashMap::new()),
             notice_dirty: Mutex::new(HashSet::new()),
+            missing: Mutex::new(missing::Memo::default()),
+            unreadable: Mutex::new(HashSet::new()),
+            unreadable_checking: Mutex::new(HashSet::new()),
+            not_found_taken: AtomicU64::new(0),
             notice_wake: Notify::new(),
             notice_out: Mutex::new(HashMap::new()),
             notice_sent: AtomicU64::new(0),
@@ -4802,6 +5003,11 @@ impl SyncEngine {
                 let dest = s("dest").ok_or_else(|| anyhow!("dest is required"))?;
                 let net = inner.net.clone();
                 Ok(json!({"hops": self.rt.block_on(async move { net.test_route_hops(&dest).await })}))
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_not_found" => {
+                // The "not found" answers this device has taken, the (device, file) answers it remembers, and the files it no longer offers.
+                Ok(json!({"taken": inner.not_found_taken.load(Ordering::Relaxed), "remembered": inner.missing.lock().unwrap().len(), "unreadable": inner.unreadable.lock().unwrap().len()}))
             }
             #[cfg(feature = "test-hooks")]
             "test_quiet" => {
