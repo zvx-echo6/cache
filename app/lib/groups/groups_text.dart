@@ -1,0 +1,119 @@
+/// The words and colours the Groups screens use: one location-centred vocabulary for what a member's place is doing, a stable colour
+/// and initial for each member, and times as people say them. Pure functions (no widgets), so the group page, the map and the member
+/// sheet say the same thing.
+library;
+
+import 'dart:ui' show Color;
+
+import '../sharing/groups_models.dart';
+
+/// "now", "2 min ago", "3 h ago", "yesterday", "4 d ago".
+String agoText(DateTime? at, DateTime now) {
+  if (at == null) return 'a while ago';
+  final d = now.difference(at);
+  if (d.inSeconds < 60) return 'now';
+  if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+  if (d.inHours < 24) return '${d.inHours} h ago';
+  if (d.inDays == 1) return 'yesterday';
+  return '${d.inDays} d ago';
+}
+
+/// The age on a map label, short: "now", "2 min", "2 h".
+String shortAge(DateTime? at, DateTime now) {
+  if (at == null) return '';
+  final d = now.difference(at);
+  if (d.inSeconds < 60) return 'now';
+  if (d.inMinutes < 60) return '${d.inMinutes} min';
+  if (d.inHours < 24) return '${d.inHours} h';
+  return '${d.inDays} d';
+}
+
+/// "3:15 PM" in the phone's local time.
+String clockText(DateTime t) {
+  final l = t.toLocal();
+  final h = l.hour % 12 == 0 ? 12 : l.hour % 12;
+  return '$h:${l.minute.toString().padLeft(2, '0')} ${l.hour < 12 ? 'AM' : 'PM'}';
+}
+
+/// A time with its day when it is not today: "3:15 PM", "tomorrow 8:00 AM".
+String untilText(DateTime t, DateTime now) {
+  final l = t.toLocal(), n = now.toLocal();
+  final days = DateTime(l.year, l.month, l.day).difference(DateTime(n.year, n.month, n.day)).inDays;
+  if (days <= 0) return clockText(t);
+  if (days == 1) return 'tomorrow ${clockText(t)}';
+  const wd = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  return '${wd[l.weekday - 1]} ${clockText(t)}';
+}
+
+/// How this device's own sharing with one group reads: "Sharing your location", "Paused until 3:15 PM", "Your location is off".
+String yourSharingText(GroupSharing s, DateTime now) {
+  switch (s.state) {
+    case GroupShareState.sharing:
+      return s.precision == GroupPrecision.approx ? 'Sharing your approximate location' : 'Sharing your location';
+    case GroupShareState.paused:
+      return s.pausedUntil == null ? 'Sharing is paused' : 'Paused until ${untilText(s.pausedUntil!, now)}';
+    case GroupShareState.off:
+      return 'Your location is off';
+  }
+}
+
+/// "7 devices" / "1 device".
+String devicesText(int n) => n == 1 ? '1 device' : '$n devices';
+
+/// What a member's row says about their place. [thisDevice] speaks of "your".
+String memberStatusText(GroupPosition? p, DateTime now) {
+  if (p == null) return 'Location is off';
+  switch (p.state) {
+    case GroupPositionState.live:
+      final what = p.precision == GroupPrecision.approx ? 'Sharing approximate location' : 'Sharing location';
+      return '$what · ${agoText(p.at, now)}';
+    case GroupPositionState.lastKnown:
+      return p.at == null ? 'Not heard from for a while' : 'Not heard from since ${clockText(p.at!)}';
+    case GroupPositionState.paused:
+      return p.until == null ? 'Paused' : 'Paused until ${untilText(p.until!, now)}';
+    case GroupPositionState.off:
+      return 'Location is off';
+  }
+}
+
+/// A member's name, or what to call one this device does not know yet.
+String memberName(String? name) => (name == null || name.trim().isEmpty) ? 'A device' : name.trim();
+
+/// The capital letter that stands for a member: the first letter or digit of the name.
+String memberInitial(String? name) {
+  final n = memberName(name);
+  for (final r in n.runes) {
+    final c = String.fromCharCode(r);
+    if (RegExp(r'[A-Za-z0-9]').hasMatch(c)) return c.toUpperCase();
+  }
+  return n.isEmpty ? '?' : String.fromCharCode(n.runes.first).toUpperCase();
+}
+
+/// Colours that read on a dark and a light map, apart from the blue of this phone's own position.
+const List<Color> kMemberColors = [
+  Color(0xFF26A69A), // teal
+  Color(0xFFEF6C00), // orange
+  Color(0xFFAB47BC), // purple
+  Color(0xFFEC407A), // pink
+  Color(0xFF7CB342), // green
+  Color(0xFFFBC02D), // amber
+  Color(0xFF5C6BC0), // indigo
+  Color(0xFFD84315), // brick
+  Color(0xFF00ACC1), // cyan
+  Color(0xFF8D6E63), // brown
+];
+
+/// The colour of a device: the same one every time, on every screen (it comes from the device's key, not from its place in a list).
+Color memberColor(String dev) {
+  var h = 0x811C9DC5;
+  for (final u in dev.codeUnits) {
+    h = ((h ^ u) * 0x01000193) & 0xFFFFFFFF;
+  }
+  return kMemberColors[h % kMemberColors.length];
+}
+
+/// "#26A69A" for a map style.
+String cssColor(Color c) {
+  String two(double v) => (v * 255).round().toRadixString(16).padLeft(2, '0');
+  return '#${two(c.r)}${two(c.g)}${two(c.b)}'.toUpperCase();
+}

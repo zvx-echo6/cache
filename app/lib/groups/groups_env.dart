@@ -1,0 +1,43 @@
+import '../location/location_service.dart';
+import '../platform/device_lock.dart';
+import '../settings/location_access.dart';
+import '../sharing/link_scan.dart';
+import '../sharing/nearby.dart';
+import 'groups_controller.dart';
+
+/// What the Groups screens need besides the groups themselves. The app gives the real ones; a test gives its own (or leaves them out).
+class GroupsEnv {
+  GroupsEnv({
+    required this.groups,
+    this.location,
+    this.access,
+    this.scanner,
+    this.share,
+    this.nearby,
+    this.confirmLock,
+    this.ios,
+  });
+
+  final GroupsController groups;
+
+  /// The phone's position (the app's one location plumbing); null: sharing is turned on without asking for the permission (tests).
+  final LocationService? location;
+
+  /// Reads how far Cache may use the position (Always, While using, ...), for the explainer; null: the explainer is always shown.
+  final LocationAccessProbe? access;
+
+  /// Reads a code with the camera; null: this platform's own (none on Linux and the web).
+  final LinkScanner? scanner;
+
+  /// Sends text through the phone's share sheet; the real one when null.
+  final Future<void> Function(String text)? share;
+
+  /// The Nearby list for "Add devices"; one on the sharing engine when null.
+  final NearbyController Function()? nearby;
+
+  /// The screen lock before a device is removed; the real one when null.
+  final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
+
+  /// The iPhone wording of the location explainer; null: this platform's.
+  final bool? ios;
+}

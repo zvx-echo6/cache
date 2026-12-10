@@ -113,6 +113,10 @@ import 'settings/storage_usage.dart';
 import 'settings/token_store_open.dart';
 import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
+import 'groups/groups_controller.dart';
+import 'groups/groups_env.dart';
+import 'groups/groups_location_feed.dart';
+import 'groups/groups_map_state.dart';
 import 'sharing/link_inbox.dart';
 import 'nav/open_maps.dart';
 import 'sharing/share_items.dart';
@@ -502,6 +506,18 @@ class _CacheAppState extends State<CacheApp> {
     ],
   );
 
+
+  // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
+  // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
+  late final GroupsController groupsController = GroupsController(sharing);
+  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location);
+  late final GroupsMapState groupsMap = GroupsMapState(groupsController);
+  late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
+    fixes: location,
+    currentFix: () => location.enabled && location.fixIsCurrent() ? location.fix : null,
+    sharingOn: () => groupsController.anySharing,
+    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time),
+  );
   late final PlaceNameCache _placeNames = PlaceNameCache(weather, settings);
 
   /// Settings between linked devices, per setting (each linked device's page in Sharing and sync): what goes is
@@ -857,6 +873,8 @@ class _CacheAppState extends State<CacheApp> {
     webSearch: webSearch,
     weather: weather,
     sharing: sharing,
+    groups: plat.isWeb ? null : groupsEnv,
+    groupsMap: plat.isWeb ? null : groupsMap,
     settingsSync: settingsSync,
     regions: regions,
     indexing: plat.isWeb ? sources.serverIndex : indexing,
@@ -1392,6 +1410,8 @@ class _CacheAppState extends State<CacheApp> {
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
+      groupsController.addListener(groupsFeed.onSharingChanged);
+      groupsFeed.attach();
       sharing.addListener(_onSharingForRecording);
       sharing.addListener(_onSharingForConnection);
       settings.addListener(_onSharingForBackground);
@@ -1677,6 +1697,9 @@ class _CacheAppState extends State<CacheApp> {
     maps.dispose();
     webSearch.dispose();
     weather.dispose();
+    groupsFeed.detach();
+    groupsMap.dispose();
+    groupsController.dispose();
     sharing.dispose();
     notebookActions.dispose();
     notebooks.dispose();

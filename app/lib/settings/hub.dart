@@ -9,6 +9,8 @@ import 'app_settings.dart';
 import 'data_policy.dart';
 import '../regions/regions_state.dart';
 import '../sharing/settings_sync.dart';
+import '../groups/groups_env.dart';
+import '../groups/groups_map_state.dart';
 import '../sharing/sharing_state.dart';
 import '../weather/weather_state.dart';
 import 'storage_usage.dart';
@@ -30,6 +32,8 @@ class SettingsHub {
     required this.storage,
     required this.weather,
     this.sharing,
+    this.groups,
+    this.groupsMap,
     this.settingsSync,
     this.regions,
     this.indexing,
@@ -45,6 +49,10 @@ class SettingsHub {
 
   /// Sharing and sync between linked devices; null where the app has none (tests).
   final SharingState? sharing;
+
+  /// The groups this device is in (their screens), and where their members are for the map; null where the app has none (tests).
+  final GroupsEnv? groups;
+  final GroupsMapState? groupsMap;
 
   /// Settings between linked devices (each linked device's page); null where the app has none (tests).
   final SettingsSync? settingsSync;

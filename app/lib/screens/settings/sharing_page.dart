@@ -6,6 +6,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../maps/ui/format.dart';
 import '../../platform.dart' as plat;
 import '../../settings/data_kinds.dart';
+import '../../groups/groups_env.dart';
+import '../../groups/groups_pages.dart';
 import '../../sharing/link_inbox.dart';
 import '../../sharing/link_scan.dart';
 import '../../sharing/link_url.dart';
@@ -23,7 +25,10 @@ import '../../platform/device_lock.dart';
 
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups});
+
+  /// The groups this device is in (the Groups section and their screens); null where the app has none (tests).
+  final GroupsEnv? groups;
 
   /// What an item's row opens (see [ShareItemOpener]); null: rows only toggle sharing.
   final ShareItemOpener? onOpenItem;
@@ -335,7 +340,7 @@ class _SharingPageState extends State<SharingPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
+    final page = ListenableBuilder(
       listenable: s,
       builder: (context, _) {
         if (!s.enabled) {
@@ -400,6 +405,7 @@ class _SharingPageState extends State<SharingPage> {
                 SettingsRow(key: const ValueKey('enter-code'), icon: Icons.keyboard_outlined, title: 'Enter a link code', onTap: _busy ? null : _enterCode),
               ],
             ),
+            if (widget.groups case final env?) GroupsSection(env: env),
             SettingsGroup(
               label: 'Ways to connect',
               rows: [
@@ -491,6 +497,8 @@ class _SharingPageState extends State<SharingPage> {
         );
       },
     );
+    final env = widget.groups;
+    return env == null ? page : GroupInviteGate(env: env, child: page);
   }
 }
 
