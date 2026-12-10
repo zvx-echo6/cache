@@ -70,7 +70,10 @@ target_compile_definitions(cache_voice PRIVATE
 target_compile_options(cache_voice PRIVATE -fwrapv)
 target_link_libraries(cache_voice PRIVATE ucd m)
 # Export only cv_* (cache_voice.map). Not for the static Apple library: it has no link step and the GNU option does not exist there.
-if(NOT APPLE)
+if(APPLE)
+  # The iOS SDK does not declare the endian.h helpers espeak-ng uses (le16toh and the like).
+  target_compile_options(cache_voice PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/cv_apple_endian.h)
+else()
   target_link_options(cache_voice PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cache_voice.map")
   set_target_properties(cache_voice PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cache_voice.map)
 endif()
