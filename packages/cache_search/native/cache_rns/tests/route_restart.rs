@@ -201,7 +201,7 @@ async fn one_real_row() -> (tempfile::TempDir, u64, u64, usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_over_an_entry_that_is_off_is_seeded_and_counted_held() {
     let dir = tempfile::tempdir().unwrap();
-    let (b, c, kc, pc) = b_learns_c(dir.path()).await;
+    let (b, c, _kc, pc) = b_learns_c(dir.path()).await;
     b.flush_routes().await.unwrap();
     b.stop();
     c.stop();
@@ -282,7 +282,7 @@ async fn a_route_whose_connection_never_comes_up_is_held_through_flushes_and_res
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_route_past_its_lifetime_is_gone_from_the_file_and_not_restored() {
-    let (dir, first, last, n) = one_real_row().await;
+    let (dir, _first, last, n) = one_real_row().await;
     let week = route_expiry_millis(InterfaceMode::Full);
 
     // At start, long after: the row is left out and counted expired; the next write drops it from the file.
