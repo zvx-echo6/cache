@@ -147,10 +147,21 @@ class _SharingPageState extends State<SharingPage> {
         if (mounted) say(context, e.message, action: e.newer ? updateCacheSnackAction(context) : null);
         return;
       }
-      if (mounted) await _enterCode(initial: code);
+      if (!mounted) return;
+      // A group invite's QR and link are made the same way as a device link code; its code goes to the group invite, not to linking.
+      if (isGroupInviteCode(code) && await _openGroupJoin(code)) return;
+      await _enterCode(initial: code);
     } finally {
       _incomingOpen = false;
     }
+  }
+
+  /// Opens "Join a group" with [code] filled in, when this app has groups. False when it has none (the code is then left to linking).
+  Future<bool> _openGroupJoin(String code) async {
+    final env = widget.groups;
+    if (env == null) return false;
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code)));
+    return true;
   }
 
   /// [code] when it can be linked; throws [BadLinkCode] for this device's own code or one already linked, and, when [strict] (a
@@ -273,6 +284,13 @@ class _SharingPageState extends State<SharingPage> {
       ),
     );
     if (code == null || code.isEmpty) return;
+    // A group invite code typed, pasted or scanned here goes to the group invite too.
+    try {
+      final c = linkCodeFrom(code);
+      if (isGroupInviteCode(c) && await _openGroupJoin(c)) return;
+    } on BadLinkCode {
+      // said below, with the same messages as before
+    }
     String? linked;
     await _run(() async {
       // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.

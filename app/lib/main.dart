@@ -114,6 +114,7 @@ import 'settings/storage_usage.dart';
 import 'settings/token_store_open.dart';
 import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
+import 'groups/group_invite_notices.dart';
 import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
@@ -517,6 +518,8 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anySharing);
   late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground);
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
+  /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
+  late final GroupInviteNotices? groupInviteNotices = plat.isAndroid ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {
@@ -1159,6 +1162,7 @@ class _CacheAppState extends State<CacheApp> {
         if (!plat.isWeb) unawaited(connections.syncAll());
         // Reticulum is not stopped in the back; where the system took its sockets (iOS), its links are looked at now.
         if (!plat.isWeb) unawaited(sharing.onFront());
+        groupInviteNotices?.onFront();
         if (!plat.isWeb) unawaited(_backToFront());
         // iOS can take the map tile server's socket away while the app is in the back: the core starts a new one if so.
         if (!plat.isWeb) unawaited(maps.engine.recheckServer());
@@ -1424,6 +1428,7 @@ class _CacheAppState extends State<CacheApp> {
       sharing.addListener(_onSharingForBackground);
       groupsController.addListener(groupsFeed.onSharingChanged);
       groupsController.addListener(groupsBackground.apply);
+      groupInviteNotices?.check();
       groupsFeed.attach();
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
@@ -1714,6 +1719,7 @@ class _CacheAppState extends State<CacheApp> {
     groupsFeed.detach();
     groupsBackground.dispose();
     groupsMap.dispose();
+    groupInviteNotices?.dispose();
     groupsController.dispose();
     sharing.dispose();
     notebookActions.dispose();
@@ -1830,7 +1836,7 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (not in a browser: no groups there).
-  Widget _withGroupInvites(Widget home) => plat.isWeb ? home : GroupInviteGate(env: groupsEnv, child: home);
+  Widget _withGroupInvites(Widget home) => plat.isWeb ? home : GroupInviteGate(env: groupsEnv, taps: plat.isAndroid ? LocalAlertNotifier.instance.groupInviteTaps : null, child: home);
 }
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {

@@ -908,10 +908,13 @@ class _InviteCodePageState extends State<InviteCodePage> {
 /// Shows a Nearby invite this device was given ("Matt's Pixel invites you to Family", the three words, Not now or Join) over whatever it
 /// wraps, once for each invite. Join waits for the inviter to check the words, then opens the group with the share prompt.
 class GroupInviteGate extends StatefulWidget {
-  const GroupInviteGate({super.key, required this.env, required this.child});
+  const GroupInviteGate({super.key, required this.env, required this.child, this.taps});
 
   final GroupsEnv env;
   final Widget child;
+
+  /// The ids of invites whose notification was tapped: the invite shows again if its prompt is not up (null: no notifications).
+  final Stream<String>? taps;
 
   @override
   State<GroupInviteGate> createState() => _GroupInviteGateState();
@@ -920,24 +923,30 @@ class GroupInviteGate extends StatefulWidget {
 class _GroupInviteGateState extends State<GroupInviteGate> {
   final Set<String> _shown = {};
   bool _up = false;
+  StreamSubscription<String>? _tapSub;
 
   @override
   void initState() {
     super.initState();
     widget.env.groups.addListener(_check);
+    _tapSub = widget.taps?.listen(_tapped);
     WidgetsBinding.instance.addPostFrameCallback((_) => _check());
   }
 
   @override
   void dispose() {
     widget.env.groups.removeListener(_check);
+    _tapSub?.cancel();
     super.dispose();
   }
 
-  void _check() {
+  /// A notification was tapped: the prompt for that invite, when it is still live and no prompt is up.
+  void _tapped(String id) => _check(only: id);
+
+  void _check({String? only}) {
     if (!mounted || _up) return;
     final now = widget.env.groups.now;
-    final inv = widget.env.groups.invites.where((i) => !_shown.contains(i.id) && (i.expires == null || i.expires!.isAfter(now))).firstOrNull;
+    final inv = widget.env.groups.invites.where((i) => (only != null ? i.id == only : !_shown.contains(i.id)) && (i.expires == null || i.expires!.isAfter(now))).firstOrNull;
     if (inv == null) return;
     _shown.add(inv.id);
     _up = true;

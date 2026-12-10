@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../groups/group_invite_notices.dart';
 import '../platform.dart' as plat;
 import '../settings/app_settings.dart';
 import 'alert_watch.dart';
@@ -26,6 +27,53 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// A pop-up was tapped while the app was running.
   Stream<AlertFocus> get taps => _taps.stream;
+
+  final StreamController<String> _inviteTaps = StreamController<String>.broadcast();
+
+  /// A group invite's notification was tapped while the app was running: the invite's id (the invite prompt shows it).
+  Stream<String> get groupInviteTaps => _inviteTaps.stream;
+
+  /// The Android channel for group invites ("Group invites"): its own, so the person can tune it in system settings.
+  static const kGroupInviteChannel = 'cache-group-invites';
+
+  /// Shows a notification for a Nearby group invite (Android only). [expires] ends it by itself. Returns false when it could not be shown.
+  Future<bool> showGroupInvite({required String id, required String title, required String body, DateTime? expires}) async {
+    if (!plat.isAndroid) return false;
+    try {
+      await init();
+      final left = expires?.difference(DateTime.now());
+      await _plugin.show(
+        id: id.hashCode & 0x7fffffff,
+        title: title,
+        body: body,
+        payload: groupInvitePayload(id),
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            kGroupInviteChannel,
+            'Group invites',
+            channelDescription: 'A device nearby invites you to a group',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: 'ic_stat_cache',
+            category: AndroidNotificationCategory.event,
+            timeoutAfter: left != null && left > Duration.zero ? left.inMilliseconds : null,
+          ),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Takes a group invite's notification away.
+  Future<void> cancelGroupInvite(String id) async {
+    if (!plat.isAndroid) return;
+    try {
+      await init();
+      await _plugin.cancel(id: id.hashCode & 0x7fffffff);
+    } catch (_) {}
+  }
 
   static const _loud = AndroidNotificationDetails(
     'cache-alerts',
@@ -67,6 +115,11 @@ class LocalAlertNotifier implements AlertNotifier {
         ),
       ),
       onDidReceiveNotificationResponse: (r) {
+        final invite = groupInviteFromPayload(r.payload);
+        if (invite != null) {
+          _inviteTaps.add(invite);
+          return;
+        }
         final f = AlertFocus.fromPayload(r.payload);
         if (f != null) _taps.add(f);
       },
@@ -120,4 +173,25 @@ class LocalAlertNotifier implements AlertNotifier {
       return false;
     }
   }
+}
+
+/// The payload of a group invite's notification, and the invite id read back from it (null for any other payload).
+String groupInvitePayload(String inviteId) => 'group-invite:$inviteId';
+
+String? groupInviteFromPayload(String? payload) {
+  const p = 'group-invite:';
+  if (payload == null || !payload.startsWith(p) || payload.length == p.length) return null;
+  return payload.substring(p.length);
+}
+
+/// The phone's notifications for group invites ([GroupInviteNotices] tells it what to show).
+class LocalGroupInviteSink implements GroupInviteSink {
+  const LocalGroupInviteSink();
+
+  @override
+  Future<bool> show({required String id, required String title, required String body, DateTime? expires}) =>
+      LocalAlertNotifier.instance.showGroupInvite(id: id, title: title, body: body, expires: expires);
+
+  @override
+  Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupInvite(id);
 }
