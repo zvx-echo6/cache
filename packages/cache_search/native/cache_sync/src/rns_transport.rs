@@ -249,7 +249,7 @@ impl MultiTransport {
         let dest = node.destination();
         if routes_kept {
             let r = node.route_restore();
-            crate::say(&format!("routes: {} restored, {} filtered out ({} refused, {} dropped)", r.restored, r.filtered, r.refused, r.dropped));
+            crate::say(&r.line());
         }
         node.set_former(&self.former_keys());
         node.set_entry_caps(&self.entry_caps.lock().unwrap());
@@ -308,7 +308,7 @@ impl MultiTransport {
         *self.route_dir.lock().unwrap() = Some(dir);
     }
 
-    /// Whether Bluetooth is on at launch: the routes learned over it are then kept and put back.
+    /// Whether Bluetooth is wanted (the routes no longer depend on it: every saved route is restored at start).
     fn bluetooth_wanted(&self) -> bool {
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
         {

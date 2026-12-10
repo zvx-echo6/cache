@@ -493,9 +493,8 @@ pub struct Config {
     /// minutes, by [`RnsNode::flush_routes`] and when the node stops. `None` keeps nothing (no files are written). A damaged file
     /// costs its routes, never the start.
     pub route_dir: Option<std::path::PathBuf>,
-    /// Bluetooth is on at launch: routes learned over Bluetooth are restored only then, as Wi-Fi ones only when a Wi-Fi interface is
-    /// given and TCP ones only for the TCP clients and entry points that are on (a route over an interface that is not there is
-    /// not restored). Used only with [`Config::route_dir`].
+    /// No longer used: every saved route is restored at start whatever connection it came in over (the ones whose connection is not
+    /// up are kept in the file, see [`route_store`]). Kept so the settings the app gives the engine stay as they were.
     pub route_bluetooth: bool,
 }
 
@@ -1326,7 +1325,6 @@ impl RnsNode {
             };
             let mut filter = route_store::RouteFilter {
                 wifi: cfg.interfaces.iter().any(|i| matches!(i, Iface::WifiAuto)),
-                bluetooth: cfg.route_bluetooth,
                 ..Default::default()
             };
             for i in &cfg.interfaces {
@@ -1340,7 +1338,7 @@ impl RnsNode {
                     _ => {}
                 }
             }
-            Some((origin, route_store::CacheRouteStore::new(dir.clone(), filter)))
+            Some((origin, route_store::CacheRouteStore::new(dir.clone(), filter, origin.0)))
         });
         std::thread::Builder::new()
             .name("cache-rns".into())
@@ -1516,9 +1514,13 @@ impl RnsNode {
                         let routes = node.seed_routes_from_store(&store);
                         node.seed_destination_identities_from_store(&store);
                         node.seed_tunnels_from_store(&store);
+                        let counts = store.load_counts();
                         restore = route_store::RestoreReport {
                             restored: routes.seeded_count,
-                            filtered: store.filtered().load(std::sync::atomic::Ordering::Relaxed),
+                            held_tcp: counts.held_tcp,
+                            held_wifi: counts.held_wifi,
+                            held_bluetooth: counts.held_bluetooth,
+                            expired: counts.expired,
                             refused: routes.refused_count,
                             dropped: routes.dropped_count,
                         };

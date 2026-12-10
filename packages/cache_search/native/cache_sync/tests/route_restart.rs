@@ -37,6 +37,7 @@ fn a_restarted_engine_has_its_routes_back_before_any_announce() {
     let line = lines.iter().find(|l| l.contains("routes:") && l.contains("restored")).unwrap_or_else(|| panic!("no routes line: {lines:?}"));
     let restored: u32 = line.split("routes: ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap();
     assert!(restored >= 1, "at least one route was put back: {line}");
+    assert!(line.contains(" held (") && line.contains(" expired"), "the line says what is held and what expired: {line}");
     // Read straight after the start: only the restored table can have it (the harness cannot hold A's announce back, so this is the
     // closest it shows to "no fresh announce").
     assert!(hops(&b, &dest).is_some(), "the route to A is in the table right after the start");
