@@ -30,10 +30,10 @@ class GroupSharingChip extends StatelessWidget {
           label: text,
           child: Material(
             color: k.surface,
-            shape: StadiumBorder(side: BorderSide(color: tint.withValues(alpha: 0.6))),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(kControlRadius), side: BorderSide(color: tint.withValues(alpha: 0.6))),
             child: InkWell(
               key: const ValueKey('group-chip'),
-              customBorder: const StadiumBorder(),
+              customBorder: RoundedRectangleBorder(borderRadius: BorderRadius.circular(kControlRadius)),
               onTap: onTap,
               child: Container(
                 height: 44,
