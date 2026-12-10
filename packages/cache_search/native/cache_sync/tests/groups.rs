@@ -5,7 +5,7 @@
 
 mod common;
 use cache_sync::{Config, SyncEngine, NO_RETICULUM};
-use common::{call, wait};
+use common::{call, wait, wait_dbg};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -1255,7 +1255,7 @@ fn a_stale_removed_device_learns_of_it_from_any_member_it_meets_not_only_the_adm
     skew(&b, HOUR_MS / 2);
     skew(&c, HOUR_MS / 2);
     wait("D drops the group", 120, || group_of(&d, &g).is_none());
-    wait("B's notice is done", 300, || owes(&b, "gone", &d_id).is_none());
+    wait_dbg("B's notice is done", 300, || owes(&b, "gone", &d_id).is_none(), || format!("B owes {:?}\nC owes {:?}\nB: {}", owed(&b), owed(&c), common::brief(&b)));
     // D keeps what it had of its own (its identity, links) and no longer lists or hears anyone in the group.
     assert!(d.call("group_positions", &json!({"group": g})).is_err());
     assert!(d.call("group_members", &json!({"group": g})).is_err());

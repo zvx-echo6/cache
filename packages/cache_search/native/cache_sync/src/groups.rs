@@ -176,6 +176,8 @@ pub(crate) struct Groups {
     notices_busy: Mutex<HashSet<u64>>,
     notices_slots: Arc<tokio::sync::Semaphore>,
     notices_wake: tokio::sync::Notify,
+    /// Why the last try of each notice failed (the text of the error), for the run log and tests.
+    notices_err: Mutex<HashMap<u64, String>>,
     /// What this device holds of the groups' live positions, and the settings the beat task reads ([`positions`]).
     pos: positions::Positions,
 }
@@ -276,6 +278,7 @@ impl Groups {
                 notices_busy: Mutex::new(HashSet::new()),
                 notices_slots: Arc::new(tokio::sync::Semaphore::new(NOTICE_PARALLEL)),
                 notices_wake: tokio::sync::Notify::new(),
+                notices_err: Mutex::new(HashMap::new()),
                 pos: Default::default(),
             },
             note,
@@ -485,7 +488,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "test_group_notices" => {
             // What this device still owes: `{notices: [{kind, group, to: [dev..], tries, created_ms, next_ms}]}`.
             let q = inner.groups.notices.lock().unwrap();
-            Ok(json!({"notices": q.items().iter().map(|n| json!({"kind": n.kind, "group": hex(&n.group), "to": n.targets.iter().map(|t| t.dev.to_string()).collect::<Vec<_>>(), "tries": n.tries, "created_ms": n.created_ms, "next_ms": n.next_ms})).collect::<Vec<_>>()}))
+            Ok(json!({"notices": q.items().iter().map(|n| json!({"kind": n.kind, "group": hex(&n.group), "to": n.targets.iter().map(|t| t.dev.to_string()).collect::<Vec<_>>(), "tries": n.tries, "unlisted": n.unlisted, "err": inner.groups.notices_err.lock().unwrap().get(&n.id), "created_ms": n.created_ms, "next_ms": n.next_ms})).collect::<Vec<_>>()}))
         }
         #[cfg(feature = "test-hooks")]
         "test_group_heard" => Ok(json!({"heard": inner.net.group_heard(&[])})),
@@ -1679,8 +1682,14 @@ impl Inner {
         let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
         match self.net.group_request(&d, linked, path, body).await {
             Ok(_) => NoticeOutcome::Taken,
-            Err(e) if n.kind == NoticeKind::Gone && e.downcast_ref::<cache_rns::Unlisted>().is_some() => NoticeOutcome::Unlisted,
-            Err(_) => NoticeOutcome::Failed,
+            Err(e) => {
+                self.groups.notices_err.lock().unwrap().insert(n.id, format!("{e:#}"));
+                if n.kind == NoticeKind::Gone && e.downcast_ref::<cache_rns::Unlisted>().is_some() {
+                    NoticeOutcome::Unlisted
+                } else {
+                    NoticeOutcome::Failed
+                }
+            }
         }
     }
 
