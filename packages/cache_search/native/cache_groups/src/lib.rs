@@ -4,11 +4,13 @@
 //! - [`ops`]: the pending operations an admin re-applies on the winning roster, and the signed leave note.
 //! - [`key`]: the group key by epoch ([`KeyRing`]) and the item keys derived from it.
 //! - [`position`], [`bundle`], [`beat`]: the live-position record, the bundle with its gossip table, and the beat (timing, targets, send rule).
+//! - [`notices`]: the notices a device still owes other devices (`group-notices.json`), retried with back-off for 7 days.
 //! - [`store`]: `groups.json`, written through a temporary file and a rename.
 
 pub mod beat;
 pub mod bundle;
 pub mod key;
+pub mod notices;
 pub mod ops;
 pub mod position;
 pub mod roster;
