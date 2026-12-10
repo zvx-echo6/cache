@@ -33,6 +33,8 @@ use prns_core::wire::DestinationHash;
 
 /// How often a running node writes its routes.
 pub const ROUTE_FLUSH_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Held while a route file is written, so two writers in the process (an old node's stop write and the new node's first write) take turns.
+static WRITE_ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// Tries a write makes when its staging file is taken by another writer in the process, and the pause before the second (the third waits twice as long).
 pub const STORE_ATTEMPTS: u32 = 3;
 pub const STORE_BACKOFF: Duration = Duration::from_millis(50);
@@ -258,12 +260,17 @@ impl CacheRouteStore {
 
     /// Prns stages a write in `.<region>.<pid>.staging`, a name two writers in one process share: when one renames it away the other
     /// finds it gone (`NotFound`). That happens when a node is replaced while the old one is still writing its stop write. Such a write
-    /// is tried again, at most [`STORE_ATTEMPTS`] times with a short pause (under half a second in all), and logged once if every
+    /// is tried again, at most [`STORE_ATTEMPTS`] times (writes in the process also take turns, so this is a backstop) with a short pause (under half a second in all), and logged once if every
     /// attempt fails; any other error is returned at once.
     fn store_retrying(&mut self, region: SnapshotRegion, bytes: &[u8]) -> Result<(), FileStoreError> {
         let mut last = None;
         for attempt in 0..STORE_ATTEMPTS {
-            match self.inner.store(region, bytes) {
+            // One write at a time in the process: our own writers never meet, so the retry is for what still gets through.
+            let written = {
+                let _one = WRITE_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+                self.inner.store(region, bytes)
+            };
+            match written {
                 Ok(()) => return Ok(()),
                 Err(FileStoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                     last = Some(FileStoreError::Io(e));
