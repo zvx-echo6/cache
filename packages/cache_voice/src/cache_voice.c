@@ -184,15 +184,34 @@ void cv_clauses_free(cv_clauses *c) {
   free(c);
 }
 
-int cv_release_memory(void) {
+int cv_release_memory(int *purge_all, int *purge) {
+  int a = -1, b = -1;  // -1: not attempted here
 #if defined(__ANDROID__)
   // Scudo keeps freed memory cached. M_PURGE_ALL (API 34+) returns all of it to the kernel; where mallopt does not know it
-  // (it returns 0), M_PURGE (API 28+) returns what it can.
-  if (mallopt(M_PURGE_ALL, 0) == 1) return 1;
-  return mallopt(M_PURGE, 0) == 1 ? 1 : 0;
+  // (it returns 0), M_PURGE (API 28+) returns what it can. Both are tried and both results are reported (1 done, 0 refused).
+  a = mallopt(M_PURGE_ALL, 0);
+  b = mallopt(M_PURGE, 0);
 #elif defined(__GLIBC__)
-  return malloc_trim(0);
+  a = malloc_trim(0);
+#endif
+  if (purge_all != NULL) *purge_all = a;
+  if (purge != NULL) *purge = b;
+  return (a == 1 || b == 1) ? 1 : 0;
+}
+
+long long cv_heap_allocated(void) {
+#if defined(__ANDROID__)
+  // Bionic: mallinfo() has no API-level guard in the NDK header (malloc.h); its uordblks is the bytes in use.
+  struct mallinfo mi = mallinfo();
+  return (long long)mi.uordblks;
+#elif defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
+  struct mallinfo2 mi = mallinfo2();
 #else
-  return 0;
+  struct mallinfo mi = mallinfo();
+#endif
+  return (long long)(unsigned long long)mi.uordblks;
+#else
+  return -1;
 #endif
 }

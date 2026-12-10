@@ -19,7 +19,7 @@ strip --strip-unneeded "$build/libcache_voice.so"
 ls -l "$build/libcache_voice.so"
 ldd "$build/libcache_voice.so" || true
 symbols=$(nm -D --defined-only "$build/libcache_voice.so")
-for s in cv_init cv_phonemize cv_clauses_count cv_clauses_phonemes cv_clauses_terminator cv_clauses_end_of_sentence cv_clauses_free cv_release_memory; do
+for s in cv_init cv_phonemize cv_clauses_count cv_clauses_phonemes cv_clauses_terminator cv_clauses_end_of_sentence cv_clauses_free cv_release_memory cv_heap_allocated; do
   grep -q " T $s\$" <<< "$symbols" || { echo "libcache_voice.so has no $s" >&2; exit 1; }
 done
 echo "ok"

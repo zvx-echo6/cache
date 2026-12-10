@@ -1,10 +1,12 @@
 // Copyright (C) 2026 Happy Little LLC. Licensed under the GNU Affero General Public License, version 3 or (at your option)
 // any later version.
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as so;
 
 import 'espeak_native.dart';
@@ -63,6 +65,7 @@ class PiperEngine implements SpeechEngine {
   Future<void> load(PreparedVoice voice) => _serial(() async {
         if (_loaded) await _unload();
         final sw = Stopwatch()..start();
+        _heap('before load');
         final inbox = ReceivePort();
         final ready = Completer<SendPort>();
         inbox.listen((Object? m) {
@@ -93,6 +96,7 @@ class PiperEngine implements SpeechEngine {
           ]);
           if (reply[1] != 'ok') throw SpeechException('${reply[2]}');
           _loaded = true;
+          _heap('after load');
           log?.call('Voice: ${voice.id} loaded in ${sw.elapsedMilliseconds} ms ($threads threads)');
         } catch (e) {
           await _unload();
@@ -145,6 +149,7 @@ class PiperEngine implements SpeechEngine {
 
   Future<void> _unload() async {
     final worker = _worker;
+    if (_isolate != null) _heap('before unload');
     if (worker != null && _loaded) {
       try {
         await _ask(['free']).timeout(const Duration(seconds: 5));
@@ -167,14 +172,35 @@ class PiperEngine implements SpeechEngine {
       // Once the worker has exited, freed native memory (hundreds of MB) is given back to the system: the allocator would keep it.
       if (exited != null) await exited.first.timeout(const Duration(seconds: 2), onTimeout: () => null);
       exited?.close();
+      _heap('after free');
       _releaseMemory();
     }
   }
 
+  CacheVoiceBindings? _bindings;
+
+  /// Logs the C heap now (numbers only). Never throws: a heap that cannot be read is simply not logged.
+  void _heap(String when, [String extra = '']) {
+    try {
+      final b = _bindings ??= CacheVoiceBindings.open(espeakLibraryPath);
+      final bytes = b.heapAllocated();
+      if (bytes >= 0) log?.call('Voice: heap ${(bytes / 1048576).toStringAsFixed(1)} MB $when$extra');
+    } catch (_) {}
+  }
+
   void _releaseMemory() {
     try {
-      CacheVoiceBindings.open(espeakLibraryPath).releaseMemory();
-      log?.call('Voice: memory released');
+      final b = _bindings ??= CacheVoiceBindings.open(espeakLibraryPath);
+      final all = calloc<Int32>();
+      final purge = calloc<Int32>();
+      try {
+        b.releaseMemory(all, purge);
+        log?.call('Voice: memory released');
+        _heap('after release', ' (purge_all=${all.value} purge=${purge.value})');
+      } finally {
+        calloc.free(all);
+        calloc.free(purge);
+      }
     } catch (e) {
       log?.call('Voice: memory could not be released (${e.runtimeType})');
     }
