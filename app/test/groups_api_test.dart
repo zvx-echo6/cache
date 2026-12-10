@@ -226,7 +226,7 @@ void main() {
     expect(seen, hasLength(3));
 
     // The last listener leaves: the timer stops and nothing more is asked.
-    await sub.cancel();
+    await tester.runAsync(sub.cancel);
     expect(timers.single.cancelled, isTrue);
     final calls = fake.calls.length;
     timers.single.fire();
@@ -239,7 +239,7 @@ void main() {
     await settle();
     expect(timers, hasLength(2));
     expect(again, hasLength(1));
-    await sub2.cancel();
+    await tester.runAsync(sub2.cancel);
     expect(timers.every((t) => t.cancelled), isTrue);
 
     s.dispose();

@@ -39,7 +39,8 @@ void main() {
 
   test('missing or odd values fall back instead of throwing', () {
     final g = Group.fromJson({'group': 'x'});
-    expect((g.name, g.memberCount, g.isAdmin, g.events), ('', 0, false, isEmpty));
+    expect((g.name, g.memberCount, g.isAdmin), ('', 0, false));
+    expect(g.events, isEmpty);
     expect(g.sharing.state, GroupShareState.off);
     expect(Group.listFrom(const {}), isEmpty);
     expect(GroupMember.listFrom(const {}), isEmpty);
@@ -75,7 +76,9 @@ void main() {
     expect(code.validFor, const Duration(minutes: 15));
 
     final n = GroupNearbyInvite.fromJson({'invite': 'i2', 'words': ['a', 'b', 'c'], 'expires': 1700000900000, 'valid_secs': 900});
-    expect((n.id, n.words, n.validFor), ('i2', ['a', 'b', 'c'], const Duration(minutes: 15)));
+    expect(n.id, 'i2');
+    expect(n.words, ['a', 'b', 'c']);
+    expect(n.validFor, const Duration(minutes: 15));
   });
 
   test('positions: live with a place, paused with an end, off, last known', () {
