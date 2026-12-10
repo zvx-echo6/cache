@@ -74,6 +74,19 @@ const VOUCH_PREFIX: &[u8] = b"cache_rns vouch v2: hello on a link, signed over t
 /// The always-open path for the first message on a link ([`hello`]).
 pub const HELLO_PATH: &str = "/cache/hello";
 
+/// The error [`RnsNode::request_member`] gives when a link to the other device came up (it is on) but the device did not answer the
+/// hello as one that lists this device as a member: it refused, or said nothing (a device answers no one it does not list).
+#[derive(Debug)]
+pub struct Unlisted;
+
+impl std::fmt::Display for Unlisted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the other device does not list this device as a member")
+    }
+}
+
+impl std::error::Error for Unlisted {}
+
 /// What a device answers to the hello of a device it used to be linked with and is not linked with now.
 pub const NOT_LINKED: &[u8] = b"not linked";
 
@@ -3041,9 +3054,9 @@ impl RnsNode {
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
                     .await
-                    .map_err(|e| anyhow!("no hello answer: {e:?}"))?;
+                    .map_err(|e| anyhow::Error::new(Unlisted).context(format!("no hello answer: {e:?}")))?;
                 if unpack_bin(hello.0)? != b"ok" {
-                    bail!("the other device does not list this device as a member");
+                    return Err(Unlisted.into());
                 }
                 let (reply, _) = self
                     .handle

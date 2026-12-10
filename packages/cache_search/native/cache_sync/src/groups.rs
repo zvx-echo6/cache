@@ -16,6 +16,12 @@
 //!   admin signs the next roster without the device, which raises the epoch, makes a new group key and gives it only to the members
 //!   left (with the rosters, over the same encrypted links, retried; a member that missed it asks another member for it). The removed
 //!   device is told (a farewell with the rosters) and drops the group; the node stops treating it as a member at once.
+//! - Everything a device owes another (a roster notice, the new key, the farewell to a removed device, a leave note) is kept in
+//!   `group-notices.json` ([`cache_groups::notices`]) and tried at once and again with a growing wait for up to 7 days, across restarts,
+//!   until the device takes it, it is no longer needed (the device is not, or again is, a member; the group is gone) or the device is on
+//!   and does not list this one three times in a row. A removed device that was off through all of it learns of the removal from the
+//!   first member that reaches it: every member that learns of a removal owes the farewell too, after a wait of its own.
+//! - `group_make_admin` makes another member an admin (the only admin cannot leave before that).
 //! - Members that are not linked are reached as group members: the engine gives their identities to the node
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
@@ -24,6 +30,7 @@ mod positions;
 use crate::transport::GroupInviteReady;
 use crate::{ct_eq, now_ms, rns_dest_bytes, Inner, SyncEngine, NO_RETICULUM};
 use anyhow::{anyhow, bail, Context, Result};
+use cache_groups::notices::{self, Kind as NoticeKind, New as NewNotice, Target as NoticeTarget};
 use cache_groups::{apply, Chain, GroupId, GroupKey, GroupState, LeaveNote, Member, Op, PendingOp, Precision, Roster, Saved, ShareState, NAME_MAX};
 use cache_store::keys::PublicKey;
 use serde::{Deserialize, Serialize};
@@ -102,8 +109,13 @@ const NO_MATCH: &str = "No device announcing that code was heard. Check the code
 const CHAIN_KEEP: usize = 16;
 /// How many LXMF message ids are remembered, to take a retried message once.
 const SEEN_MAX: usize = 512;
-/// The waits before each try of a notice to one member, in seconds.
-const NOTICE_RETRY_SECS: [u64; 6] = [0, 3, 10, 30, 60, 120];
+/// A member that is not the one who signed a removal waits this long (and up to as long again, by a hash of the two devices) before it
+/// first tells the removed device, so the admin that signed it, which tells it at once, usually gets there first.
+const GONE_PEER_DELAY_MS: u64 = 5 * 60 * 1000;
+/// The most notices tried at the same time.
+const NOTICE_PARALLEL: usize = 8;
+/// A farewell or a leave note that reached devices that were on and did not list this device this many times in a row is dropped.
+const UNLISTED_GIVE_UP: u32 = 3;
 /// The waits before each try of a fetch started by a notice or a bundle header, in seconds.
 const FETCH_RETRY_SECS: [u64; 6] = [0, 1, 3, 8, 20, 45];
 /// How many members a device asks for a roster at start.
@@ -155,9 +167,15 @@ pub(crate) struct Groups {
     events: Mutex<HashMap<GroupId, VecDeque<Event>>>,
     /// The names devices that joined gave, as members told of it (device id to name); advisory, for events.
     hints: Mutex<HashMap<String, String>>,
-    /// Devices that left a group (or were removed) and are still being told or asked, with their public identities and how many
-    /// tasks need each: only this device's own requests may reach them ([`crate::transport::Transport::group_set_departing`]).
-    departing: Mutex<HashMap<PublicKey, ([u8; 64], u32)>>,
+    /// What this device still owes other devices (a roster notice, a key, a farewell, a leave note), kept in `group-notices.json`
+    /// and tried again for 7 days ([`cache_groups::notices`]). The devices a farewell or a leave note is owed to stay reachable for
+    /// this device's own requests though they are on no roster ([`crate::transport::Transport::group_set_departing`]).
+    notices: Mutex<notices::Queue>,
+    notices_file: PathBuf,
+    /// The notices being tried now (one try each), and how many may be at once.
+    notices_busy: Mutex<HashSet<u64>>,
+    notices_slots: Arc<tokio::sync::Semaphore>,
+    notices_wake: tokio::sync::Notify,
     /// What this device holds of the groups' live positions, and the settings the beat task reads ([`positions`]).
     pos: positions::Positions,
 }
@@ -229,6 +247,17 @@ impl Groups {
                 Saved::default()
             }
         };
+        // What is still owed to other devices. A file that does not read is set aside (never deleted) and the queue starts empty.
+        let notices_file = dir.join("group-notices.json");
+        let queue = match notices::Queue::load(&notices_file) {
+            Ok(q) => q,
+            Err(e) => {
+                let aside = notices_file.with_extension(format!("json.damaged.{}", now_ms()));
+                let _ = std::fs::rename(&notices_file, &aside);
+                note.get_or_insert_with(|| format!("The saved group notices could not be read ({e}): the damaged file is kept as {}", aside.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                notices::Queue::default()
+            }
+        };
         (
             Self {
                 file,
@@ -242,7 +271,11 @@ impl Groups {
                 invites_in: Mutex::new(Vec::new()),
                 events: Mutex::new(HashMap::new()),
                 hints: Mutex::new(HashMap::new()),
-                departing: Mutex::new(HashMap::new()),
+                notices: Mutex::new(queue),
+                notices_file,
+                notices_busy: Mutex::new(HashSet::new()),
+                notices_slots: Arc::new(tokio::sync::Semaphore::new(NOTICE_PARALLEL)),
+                notices_wake: tokio::sync::Notify::new(),
                 pos: Default::default(),
             },
             note,
@@ -437,6 +470,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_answer" => answer(e, args),
         "group_leave" => leave(inner, args),
         "group_remove" => remove(inner, args),
+        "group_make_admin" => make_admin(inner, args),
         "group_set_location" => positions::set_location(inner, args),
         "group_pause_all" => positions::pause_all(inner, args),
         "group_report_position" => positions::report_position(inner, args),
@@ -448,7 +482,11 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         #[cfg(feature = "test-hooks")]
         "test_group_take" => positions::test_take(inner, args),
         #[cfg(feature = "test-hooks")]
-        "test_group_make_admin" => make_admin_for_test(inner, args),
+        "test_group_notices" => {
+            // What this device still owes: `{notices: [{kind, group, to: [dev..], tries, created_ms, next_ms}]}`.
+            let q = inner.groups.notices.lock().unwrap();
+            Ok(json!({"notices": q.items().iter().map(|n| json!({"kind": n.kind, "group": hex(&n.group), "to": n.targets.iter().map(|t| t.dev.to_string()).collect::<Vec<_>>(), "tries": n.tries, "created_ms": n.created_ms, "next_ms": n.next_ms})).collect::<Vec<_>>()}))
+        }
         #[cfg(feature = "test-hooks")]
         "test_group_heard" => Ok(json!({"heard": inner.net.group_heard(&[])})),
         #[cfg(feature = "test-hooks")]
@@ -669,30 +707,20 @@ impl Inner {
         self.net.group_set_members(rows.into_iter().map(|(dev, (rid, groups))| (dev.to_string(), rid, groups)).collect());
         // The position tables follow the rosters: a member that is gone loses its records at once.
         self.positions_sync();
+        self.refresh_departing();
     }
 
-    /// Tells the other members of `group` (but `skip`) that its roster is at `version`; each fetches it. Best effort, in the
-    /// background: a member that cannot be reached now learns of it at its next start, or from a bundle header.
-    fn notify_members(self: &Arc<Self>, group: GroupId, version: u64, skip: Option<&str>, joined: Option<Joined>) {
+    /// Tells the other members of `group` (but `skip`) that its roster has a new version; each fetches it. Owed from now: each notice
+    /// is tried at once and again with a growing wait for up to 7 days (also across a restart), until the member takes it. A member
+    /// that cannot be reached meanwhile learns of it at its next start, or from a bundle header.
+    fn notify_members(self: &Arc<Self>, group: GroupId, _version: u64, skip: Option<&str>, joined: Option<Joined>) {
         let me = self.device.public();
-        let devs: Vec<String> = {
+        let rows: Vec<NoticeTarget> = {
             let s = self.groups.saved.lock().unwrap();
-            s.get(&group).map(|g| g.chain.head().members.iter().filter(|m| m.dev != me).map(|m| m.dev.to_string()).collect()).unwrap_or_default()
+            s.get(&group).map(|g| g.chain.head().members.iter().filter(|m| m.dev != me && Some(m.dev.to_string().as_str()) != skip).map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect()).unwrap_or_default()
         };
-        let body = serde_json::to_vec(&Notice { group: hex(&group), version, joined }).expect("a notice is JSON");
-        for dev in devs.into_iter().filter(|d| Some(d.as_str()) != skip) {
-            let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == dev);
-            let (inner, body) = (self.clone(), body.clone());
-            self.runtime.spawn(async move {
-                // Tried again a few times while the device is not reachable (a link still coming up, a phone asleep).
-                for wait in NOTICE_RETRY_SECS {
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                    if inner.stop.load(Ordering::Relaxed) || inner.net.group_request(&dev, linked, PATH_GROUP_NOTICE, body.clone()).await.is_ok() {
-                        return;
-                    }
-                }
-            });
-        }
+        let joined = joined.map(|j| (j.dev, j.name));
+        self.owe_notices(rows.into_iter().map(|t| NewNotice { kind: NoticeKind::Roster, group, targets: vec![t], delay_ms: 0, note: None, joined: joined.clone() }).collect());
     }
 
     /// Asks `from` (a linked device or a member) for the rosters of `group`, checks them with the chain rules and adopts the winner.
@@ -719,7 +747,7 @@ impl Inner {
         let me = self.device.public();
         struct Done {
             joined: Vec<PublicKey>,
-            left: Vec<PublicKey>,
+            left: Vec<(PublicKey, [u8; 64])>,
             version: u64,
             reapplied: Option<(Vec<Member>, bool)>,
             need_key: bool,
@@ -727,7 +755,7 @@ impl Inner {
         let done = {
             let mut s = self.groups.saved.lock().unwrap();
             let g = s.get_mut(&group).ok_or_else(|| anyhow!("no such group"))?;
-            let before: HashSet<PublicKey> = g.chain.head().members.iter().map(|m| m.dev).collect();
+            let before: HashMap<PublicKey, [u8; 64]> = g.chain.head().members.iter().map(|m| (m.dev, m.rid)).collect();
             let merged = g.chain.merge(rosters).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
             if !merged.adopted {
                 return Ok(false);
@@ -754,13 +782,28 @@ impl Inner {
                 g.pending.clear();
             }
             g.chain.trim(CHAIN_KEEP);
-            let joined = adopted.members.iter().map(|m| m.dev).filter(|d| *d != me && !before.contains(d)).collect();
-            let left = before.iter().copied().filter(|d| *d != me && adopted.member(d).is_none()).collect();
+            let joined = adopted.members.iter().map(|m| m.dev).filter(|d| *d != me && !before.contains_key(d)).collect();
+            let left = before.iter().filter(|(d, _)| **d != me && adopted.member(d).is_none()).map(|(d, r)| (*d, *r)).collect();
             let need_key = g.chain.head().epoch > 0 && g.keys.get(g.chain.head().epoch).is_none();
             let done = Done { joined, left, version: g.chain.head().version, reapplied, need_key };
             self.groups.save(&s)?;
             done
         };
+        // A device that is no longer listed may have missed the change (it was off while the admin that signed it told it). Every
+        // member that learns of it owes the device the farewell too, after a wait that differs by member (the admin that signed it
+        // tells it at once, and replaces this notice if it is this device), so the device learns from whichever member it meets first.
+        let owed: Vec<NewNotice> = done
+            .left
+            .iter()
+            .map(|(dev, rid)| {
+                let mut h = blake3::Hasher::new();
+                h.update(me.as_bytes());
+                h.update(dev.as_bytes());
+                let jitter = u64::from_be_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes")) % GONE_PEER_DELAY_MS;
+                NewNotice { kind: NoticeKind::Gone, group, targets: vec![NoticeTarget { dev: *dev, rid: *rid }], delay_ms: GONE_PEER_DELAY_MS + jitter, note: None, joined: None }
+            })
+            .collect();
+        self.owe_notices(owed);
         if let Some((gone, rotated)) = done.reapplied {
             self.finish_change(group, gone, rotated);
         } else {
@@ -771,7 +814,7 @@ impl Inner {
             let name = self.name_of(&dev);
             self.push_event(group, "joined", &dev, name);
         }
-        for dev in done.left {
+        for (dev, _) in done.left {
             let dev = dev.to_string();
             let name = self.name_of(&dev);
             self.push_event(group, "left", &dev, name);
@@ -1327,6 +1370,19 @@ struct Rosters2 {
     rosters: Vec<Roster>,
 }
 
+/// What one try of a notice came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeOutcome {
+    /// The device took it.
+    Taken,
+    /// It is not needed any more.
+    NotNeeded,
+    /// Not delivered: tried again later.
+    Failed,
+    /// Not delivered: the device is on, and does not list this device as a member (so it answers nothing).
+    Unlisted,
+}
+
 /// On [`PATH_GROUP_KEY`]: a grant (`key`, with the rosters it is bound to) or a request for the key of `epoch`.
 #[derive(Serialize, Deserialize)]
 struct KeyBody {
@@ -1340,8 +1396,9 @@ struct KeyBody {
 }
 
 /// `group_leave{group}`: this device gives an admin a signed leave note and drops the group here at once (keys, rosters, positions).
-/// The note is retried in the background, admin by admin, until one takes it. The only admin of a group with other members cannot
-/// leave: another device must be made admin first. Alone in the group, leaving just deletes it.
+/// The note is owed from then on: tried at once and again with a growing wait for up to 7 days (across a restart too), admin by admin,
+/// until one takes it. The only admin of a group with other members cannot leave: another device must be made admin first. Alone in
+/// the group, leaving just deletes it.
 fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let gid = group_arg(args)?;
     let me = inner.device.public();
@@ -1351,7 +1408,7 @@ fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         let head = g.chain.head();
         let admins: Vec<Member> = head.members.iter().filter(|m| m.admin && m.dev != me).cloned().collect();
         if head.is_admin(&me) && admins.is_empty() && head.members.len() > 1 {
-            bail!("you are the only admin of this group: make another device an admin before leaving");
+            bail!("you are the only admin of this group: make another device an admin first, then leave");
         }
         let note = LeaveNote::sign(&inner.device, gid, head.version, now_ms());
         s.groups.retain(|x| x.id() != gid);
@@ -1359,29 +1416,12 @@ fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         (note, admins)
     };
     inner.forget_group(gid);
-    // The admins stay reachable for this device's own requests until the note is taken (they may still list this device as a member
-    // for a moment, but a device that dropped the group is not one for long).
-    let reachable: Vec<(PublicKey, [u8; 64])> = admins.iter().map(|m| (m.dev, m.rid)).collect();
     inner.groups_members_changed();
-    if !reachable.is_empty() {
-        inner.depart(&reachable);
-        let (i2, body) = (inner.clone(), serde_json::to_vec(&note)?);
-        inner.runtime.spawn(async move {
-            'tries: for wait in NOTICE_RETRY_SECS {
-                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                for (dev, _) in &reachable {
-                    if i2.stop.load(Ordering::Relaxed) {
-                        break 'tries;
-                    }
-                    let d = dev.to_string();
-                    let linked = i2.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
-                    if i2.net.group_request(&d, linked, PATH_GROUP_LEAVE, body.clone()).await.is_ok() {
-                        break 'tries;
-                    }
-                }
-            }
-            i2.undepart(&reachable);
-        });
+    if !admins.is_empty() {
+        // The admins stay reachable for this device's own requests until the note is taken (they may still list this device as a
+        // member for a moment, but a device that dropped the group is not one for long).
+        let targets = admins.iter().map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect();
+        inner.owe_notices(vec![NewNotice { kind: NoticeKind::Leave, group: gid, targets, delay_ms: 0, note: Some(note), joined: None }]);
     }
     inner.note("Left a group");
     Ok(json!({"ok": true}))
@@ -1416,23 +1456,32 @@ fn remove(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     Ok(json!({"ok": true, "version": version, "epoch": epoch}))
 }
 
-/// Tests only: an admin makes `dev` an admin too (the call that does this for people is not built yet).
-#[cfg(feature = "test-hooks")]
-fn make_admin_for_test(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+/// `group_make_admin{group, dev}` (admin only): signs the next roster with `dev` as an admin too. The key does not change. Two admins
+/// may do this at once (or one this and another a removal): the rosters meet by the conflict rules and the loser re-applies its change
+/// (see [`cache_groups::Merge`]), so both end on one roster. An admin that wants to leave while it is the only one must call this
+/// first.
+fn make_admin(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let gid = group_arg(args)?;
-    let dev: PublicKey = args.get("dev").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("dev is required"))?.parse().map_err(|_| anyhow!("not a device id"))?;
+    let dev: PublicKey = args.get("dev").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("dev is required"))?.parse().map_err(|_| anyhow!("that is not a device id"))?;
     let me = inner.device.public();
-    {
+    let version = {
         let mut s = inner.groups.saved.lock().unwrap();
         let g = s.get_mut(&gid).ok_or_else(|| anyhow!("no such group"))?;
-        if !g.chain.head().is_admin(&me) {
-            bail!("only an admin can make an admin");
+        let head = g.chain.head();
+        if !head.is_admin(&me) {
+            bail!("only an admin can make a device an admin");
+        }
+        match head.member(&dev) {
+            None => bail!("that device is not in the group"),
+            Some(m) if m.admin => bail!("that device is already an admin"),
+            Some(_) => {}
         }
         let op = PendingOp { by: me, t: now_ms(), op: Op::MakeAdmin(dev) };
         inner.commit_ops(g, &[op], &[])?.ok_or_else(|| anyhow!("nothing changed"))?;
+        let version = g.chain.head().version;
         inner.groups.save(&s)?;
-    }
-    let version = inner.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().version).unwrap_or(0);
+        version
+    };
     inner.finish_change(gid, Vec::new(), false);
     Ok(json!({"ok": true, "version": version}))
 }
@@ -1460,83 +1509,179 @@ impl Inner {
 
     /// What follows a new roster this device signed: the node is given the new member list (a device that went is no longer a member),
     /// the members that went are told (and get a "left" event here), and the others are given the new key (or just told, when nothing
-    /// was removed). All of it is retried in the background.
+    /// was removed). All of it is owed from now and retried for up to 7 days ([`Inner::owe_notices`]).
     fn finish_change(self: &Arc<Self>, gid: GroupId, gone: Vec<Member>, rotated: bool) {
         let me = self.device.public();
-        self.groups_members_changed();
-        let (rosters, key, version, rest) = {
+        let (key, version, rest) = {
             let s = self.groups.saved.lock().unwrap();
             let Some(g) = s.get(&gid) else { return };
             let head = g.chain.head();
-            (g.chain.rosters().to_vec(), g.keys.current().cloned(), head.version, head.members.iter().filter(|m| m.dev != me).map(|m| m.dev).collect::<Vec<_>>())
+            (g.keys.current().cloned(), head.version, head.members.iter().filter(|m| m.dev != me).map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect::<Vec<_>>())
         };
         for m in &gone {
             let dev = m.dev.to_string();
             let name = self.name_of(&dev);
             self.push_event(gid, "left", &dev, name);
         }
-        if !gone.is_empty() {
-            if let Ok(body) = serde_json::to_vec(&Rosters2 { group: hex(&gid), rosters: rosters.clone() }) {
-                for m in &gone {
-                    self.deliver(m.dev, Some(m.rid), PATH_GROUP_GONE, body.clone());
-                }
+        // The farewells and the keys are owed before the node is given the new members, so a device that went stays reachable.
+        let mut owed: Vec<NewNotice> = gone.iter().map(|m| NewNotice { kind: NoticeKind::Gone, group: gid, targets: vec![NoticeTarget { dev: m.dev, rid: m.rid }], delay_ms: 0, note: None, joined: None }).collect();
+        let key_out = rotated && key.is_some();
+        if key_out {
+            owed.extend(rest.into_iter().map(|t| NewNotice { kind: NoticeKind::Key, group: gid, targets: vec![t], delay_ms: 0, note: None, joined: None }));
+        }
+        self.owe_notices(owed);
+        self.groups_members_changed();
+        if !key_out {
+            self.notify_members(gid, version, None, None);
+        }
+    }
+
+    /// Owes notices: they are saved (`group-notices.json`) and the loop ([`Inner::group_notice_loop`]) tries them, at once or after
+    /// their delay, and again with a growing wait until they are taken, no longer needed, or 7 days old. A newer notice of the same
+    /// kind to the same device replaces the older.
+    fn owe_notices(&self, items: Vec<NewNotice>) {
+        if items.is_empty() {
+            return;
+        }
+        let now = self.code_now();
+        {
+            let mut q = self.groups.notices.lock().unwrap();
+            for n in items {
+                q.add(n, now);
+            }
+            if let Err(e) = q.save(&self.groups.notices_file) {
+                self.note(format!("Could not save the group notices: {e}"));
             }
         }
-        match (rotated, key) {
-            (true, Some(key)) => {
-                if let Ok(body) = serde_json::to_vec(&KeyBody { group: hex(&gid), rosters, epoch: None, key: Some(key) }) {
-                    for dev in rest {
-                        self.deliver(dev, None, PATH_GROUP_KEY, body.clone());
+        self.refresh_departing();
+        self.groups.notices_wake.notify_one();
+    }
+
+    /// Writes the notice queue after a change.
+    fn save_notices(&self, q: &notices::Queue) {
+        if let Err(e) = q.save(&self.groups.notices_file) {
+            self.note(format!("Could not save the group notices: {e}"));
+        }
+    }
+
+    /// The devices a farewell or a leave note is still owed to are given to the node: they may be asked by this device though they are
+    /// on no roster. Called when the notices change, and when the members do (at start too).
+    fn refresh_departing(&self) {
+        let rows = self.groups.notices.lock().unwrap().departing();
+        self.net.group_set_departing(rows.into_iter().map(|t| (t.dev.to_string(), t.rid, Vec::new())).collect());
+    }
+
+    /// The task that tries the notices owed. Wakes when one is added and at the next due time (at least every half second, so a clock
+    /// moved on by a test is seen soon). Ends with the engine.
+    pub(crate) async fn group_notice_loop(self: Arc<Self>) {
+        self.refresh_departing();
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = self.code_now();
+            let (due, expired) = {
+                let mut q = self.groups.notices.lock().unwrap();
+                let before = q.len();
+                let due = q.due(now);
+                let expired = before - q.len();
+                if expired > 0 {
+                    self.save_notices(&q);
+                }
+                (due, expired)
+            };
+            if expired > 0 {
+                self.note(format!("{expired} group notice(s) could not be delivered in 7 days and were dropped"));
+                self.refresh_departing();
+            }
+            for n in due {
+                if !self.groups.notices_busy.lock().unwrap().insert(n.id) {
+                    continue;
+                }
+                let inner = self.clone();
+                self.runtime.spawn(async move { inner.try_notice(n).await });
+            }
+            let wait = self.groups.notices.lock().unwrap().next_due().map_or(500, |t| t.saturating_sub(self.code_now())).clamp(50, 500);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {}
+                _ = self.groups.notices_wake.notified() => {}
+            }
+        }
+    }
+
+    /// One try of one notice: sent, and then dropped from the queue if taken or no longer needed, or its next try put further off.
+    async fn try_notice(self: Arc<Self>, n: notices::Notice) {
+        let _slot = self.groups.notices_slots.clone().acquire_owned().await.ok();
+        let outcome = if self.stop.load(Ordering::Relaxed) { NoticeOutcome::Failed } else { self.send_notice(&n).await };
+        {
+            let mut q = self.groups.notices.lock().unwrap();
+            match outcome {
+                NoticeOutcome::Taken | NoticeOutcome::NotNeeded => {
+                    q.done(n.id);
+                }
+                // Closing the engine is not a failed try.
+                NoticeOutcome::Failed if self.stop.load(Ordering::Relaxed) => {}
+                NoticeOutcome::Failed => q.failed(n.id, self.code_now()),
+                NoticeOutcome::Unlisted if self.stop.load(Ordering::Relaxed) => {}
+                // The device is on and does not list this device: a farewell or a leave note has nobody to go to. After a few tries in
+                // a row it is dropped (the device already dropped the group, or it never listed this device): this is what stops
+                // every member that owes the farewell from asking for a week once one of them has told the device.
+                NoticeOutcome::Unlisted => {
+                    if q.failed_unlisted(n.id, self.code_now()) >= UNLISTED_GIVE_UP {
+                        q.done(n.id);
                     }
                 }
             }
-            _ => self.notify_members(gid, version, None, None),
+            self.save_notices(&q);
         }
+        self.groups.notices_busy.lock().unwrap().remove(&n.id);
+        self.refresh_departing();
     }
 
-    /// Sends `body` to `dev` on `path` in the background, trying again a few times. With `rid` the device is no longer a member: it is
-    /// reached through the departing list for as long as this takes.
-    fn deliver(self: &Arc<Self>, dev: PublicKey, rid: Option<[u8; 64]>, path: &'static str, body: Vec<u8>) {
-        let departing = rid.map(|r| vec![(dev, r)]);
-        if let Some(d) = &departing {
-            self.depart(d);
-        }
-        let inner = self.clone();
-        self.runtime.spawn(async move {
-            let d = dev.to_string();
-            let linked = inner.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
-            for wait in NOTICE_RETRY_SECS {
-                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                if inner.stop.load(Ordering::Relaxed) || inner.net.group_request(&d, linked, path, body.clone()).await.is_ok() {
+    /// Builds the message of a notice from the group as it is now and sends it. Nothing is sent, and the notice is not needed any more,
+    /// when the group is gone from this device, the device is no longer (or, for a farewell, again) a member, or there is no key.
+    async fn send_notice(self: &Arc<Self>, n: &notices::Notice) -> NoticeOutcome {
+        if n.kind == NoticeKind::Leave {
+            let Some(body) = n.note.as_ref().and_then(|note| serde_json::to_vec(note).ok()) else { return NoticeOutcome::NotNeeded };
+            let mut all_unlisted = !n.targets.is_empty();
+            for t in &n.targets {
+                if self.stop.load(Ordering::Relaxed) {
                     break;
                 }
-            }
-            if let Some(d) = &departing {
-                inner.undepart(d);
-            }
-        });
-    }
-
-    /// Adds devices to the departing list (one count each) and gives the node the list.
-    fn depart(&self, rows: &[(PublicKey, [u8; 64])]) {
-        let mut d = self.groups.departing.lock().unwrap();
-        for (dev, rid) in rows {
-            d.entry(*dev).or_insert((*rid, 0)).1 += 1;
-        }
-        self.net.group_set_departing(d.iter().map(|(k, (rid, _))| (k.to_string(), *rid, Vec::new())).collect());
-    }
-
-    fn undepart(&self, rows: &[(PublicKey, [u8; 64])]) {
-        let mut d = self.groups.departing.lock().unwrap();
-        for (dev, _) in rows {
-            if let Some(e) = d.get_mut(dev) {
-                e.1 = e.1.saturating_sub(1);
-                if e.1 == 0 {
-                    d.remove(dev);
+                let d = t.dev.to_string();
+                let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
+                match self.net.group_request(&d, linked, PATH_GROUP_LEAVE, body.clone()).await {
+                    Ok(_) => return NoticeOutcome::Taken,
+                    Err(e) => all_unlisted &= e.downcast_ref::<cache_rns::Unlisted>().is_some(),
                 }
             }
+            return if all_unlisted { NoticeOutcome::Unlisted } else { NoticeOutcome::Failed };
         }
-        self.net.group_set_departing(d.iter().map(|(k, (rid, _))| (k.to_string(), *rid, Vec::new())).collect());
+        let Some(target) = n.targets.first() else { return NoticeOutcome::NotNeeded };
+        let built: Option<(&'static str, Vec<u8>)> = {
+            let s = self.groups.saved.lock().unwrap();
+            s.get(&n.group).and_then(|g| {
+                let head = g.chain.head();
+                let listed = head.member(&target.dev).is_some();
+                match n.kind {
+                    NoticeKind::Roster if listed => serde_json::to_vec(&Notice { group: hex(&n.group), version: head.version, joined: n.joined.clone().map(|(dev, name)| Joined { dev, name }) }).ok().map(|b| (PATH_GROUP_NOTICE, b)),
+                    NoticeKind::Key if listed => {
+                        let key = g.keys.current().cloned()?;
+                        serde_json::to_vec(&KeyBody { group: hex(&n.group), rosters: g.chain.rosters().to_vec(), epoch: None, key: Some(key) }).ok().map(|b| (PATH_GROUP_KEY, b))
+                    }
+                    NoticeKind::Gone if !listed => serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters: g.chain.rosters().to_vec() }).ok().map(|b| (PATH_GROUP_GONE, b)),
+                    _ => None,
+                }
+            })
+        };
+        let Some((path, body)) = built else { return NoticeOutcome::NotNeeded };
+        let d = target.dev.to_string();
+        let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
+        match self.net.group_request(&d, linked, path, body).await {
+            Ok(_) => NoticeOutcome::Taken,
+            Err(e) if n.kind == NoticeKind::Gone && e.downcast_ref::<cache_rns::Unlisted>().is_some() => NoticeOutcome::Unlisted,
+            Err(_) => NoticeOutcome::Failed,
+        }
     }
 
     /// Deletes what this device kept of a group that is gone from it: its positions folder, what happened to its members, and the
@@ -1552,6 +1697,10 @@ impl Inner {
             *code = None;
         }
         self.groups.invites_out.lock().unwrap().retain(|o| o.group != gid);
+        // What was owed to other devices about the group goes with it, but not a leave note (that is owed because the group is gone).
+        let mut q = self.groups.notices.lock().unwrap();
+        q.forget_group(&gid);
+        self.save_notices(&q);
     }
 
     /// A member hands over a key (with the rosters it is bound to), or asks for the key of an epoch. Only a device that the head
