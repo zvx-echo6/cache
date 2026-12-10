@@ -299,7 +299,7 @@ void main() {
     final g = await GroupsRig.create(tester);
     g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
     await g.start(tester);
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env));
+    await show(tester, g, GroupInviteGate(env: g.env, child: SharingPage(sharing: g.sharing, groups: g.env)));
     await g.settle(tester);
     expect(find.text('Matt\'s Pixel invites you to Family'), findsOneWidget);
     expect(find.text('Check that Matt\'s Pixel shows the same three words.'), findsOneWidget);
@@ -315,7 +315,7 @@ void main() {
     final g = await GroupsRig.create(tester);
     g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
     await g.start(tester);
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env));
+    await show(tester, g, GroupInviteGate(env: g.env, child: SharingPage(sharing: g.sharing, groups: g.env)));
     await g.settle(tester);
     await tapKey(tester, g, 'words-cancel');
     expect(g.fake.argsOf['group_answer']!.last, {'invite': 'inv1', 'join': false});

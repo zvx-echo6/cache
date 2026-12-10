@@ -497,8 +497,8 @@ class _SharingPageState extends State<SharingPage> {
         );
       },
     );
-    final env = widget.groups;
-    return env == null ? page : GroupInviteGate(env: env, child: page);
+    // A Nearby group invite is shown by GroupInviteGate around the whole app (main.dart), not only here.
+    return page;
   }
 }
 

@@ -116,6 +116,7 @@ import 'platform/connection_keep.dart';
 import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
+import 'groups/groups_pages.dart';
 import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
@@ -1799,7 +1800,7 @@ class _CacheAppState extends State<CacheApp> {
             ),
           ],
         ),
-        home: appLockAsked(appPin) ? PinLockScreen(pin: appPin) : Shell(
+        home: appLockAsked(appPin) ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
           recording: _recording,
           app: app,
           chat: chat,
@@ -1819,10 +1820,13 @@ class _CacheAppState extends State<CacheApp> {
           firstRunWizard: true,
           discoverFetch: () => fetchText(Uri.parse(kDiscoverUrl)),
           onAskShown: _askIdleRelease.askShown,
-        ),
+        )),
       ),
     );
   }
+
+  /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (not in a browser: no groups there).
+  Widget _withGroupInvites(Widget home) => plat.isWeb ? home : GroupInviteGate(env: groupsEnv, child: home);
 }
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {
