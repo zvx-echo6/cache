@@ -2,6 +2,7 @@
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/groups_map_state.dart';
+import 'package:cache/sharing/link_scan.dart';
 import 'package:cache/sharing/nearby.dart';
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
@@ -14,6 +15,9 @@ import 'sync_fake.dart';
 /// The engine's group calls, answered from lists a test sets: a fake SharingState's engine for the Groups screens.
 class GroupsFake extends FakeSync {
   int rev = 1, positionsRev = 1;
+
+  /// The time the fake's codes expire from (a render fixes it).
+  DateTime Function() clock = DateTime.now;
 
   /// `groups` rows: {group, name, members, admin, version, location: {state, precision, paused_until}, events}.
   final List<Map<String, Object?>> groups = [];
@@ -101,7 +105,7 @@ class GroupsFake extends FakeSync {
         return {'ok': true};
       case 'group_invite_code':
         await super.call(method, args);
-        return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': DateTime.now().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
+        return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
         final id = 'joined${groups.length}';
@@ -112,7 +116,7 @@ class GroupsFake extends FakeSync {
         return {'ok': true, 'group': id};
       case 'group_invite_nearby':
         await super.call(method, args);
-        return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
+        return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': clock().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
       case 'group_answer':
         await super.call(method, args);
         if (args['join'] == true) {
@@ -192,6 +196,7 @@ class GroupsRig {
   static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv}) async {
     final r = await SettingsRig.create(tester);
     final g = GroupsRig._(r);
+    g.fake.clock = () => g.clock;
     g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake);
     await tester.runAsync(g.sharing.setUp);
     return g;
@@ -220,4 +225,22 @@ class GroupsRig {
     sharing.dispose();
     await r.dispose(tester);
   }
+}
+
+/// A camera that reads [code] as soon as its screen opens (a test has no camera).
+class FakeLinkScanner implements LinkScanner {
+  FakeLinkScanner(this.code);
+
+  final String code;
+  bool opened = false;
+
+  @override
+  Widget view({required void Function(String text) onText, required void Function(ScanProblem problem) onProblem}) {
+    opened = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => onText(code));
+    return const ColoredBox(color: Colors.black);
+  }
+
+  @override
+  Future<void> openSettings() async {}
 }

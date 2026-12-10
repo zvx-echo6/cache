@@ -49,6 +49,7 @@ Future<GroupsRig> rigWithMembers(WidgetTester tester) async {
 }
 
 void main() {
+  _extraMap();
   test('a member has one colour and one initial, whatever the list says', () {
     expect(memberColor('abc'), memberColor('abc'));
     expect({for (var i = 0; i < 40; i++) memberColor('dev$i')}.length, greaterThan(5));
@@ -93,7 +94,7 @@ void main() {
     final area = f.firstWhere((x) => (x['properties'] as Map)['id'] == 'g1|jake' && (x['geometry'] as Map)['type'] == 'Polygon');
     final ring = ((area['geometry'] as Map)['coordinates'] as List).first as List;
     final far = distanceM(43.62, -116.25, (ring[7] as List)[1] as double, (ring[7] as List)[0] as double);
-    expect(far, closeTo(1609, 40), reason: 'the area is as big as the engine says (about a mile across or more)');
+    expect(far, closeTo(805, 25), reason: 'the area is as wide as the engine says: a mile across here');
     expect(prop('g1|jake', 'area')['label'], 'Jake\'s phone · 10 min');
     // Kids' tablet: faded and "last known"
     expect(prop('g1|kid', 'dot')['dim'], true);
@@ -324,4 +325,20 @@ class _Tick implements Timer {
   bool get isActive => !cancelled;
   @override
   int get tick => 0;
+}
+
+void _extraMap() {
+  testWidgets('an approximate member whose accuracy says the area is wider is drawn that wide', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('j', 'Jake')])
+      ..positions['g1'] = [position('j', 'Jake', precision: 'approx', acc: 4000)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    final area = (g.map.geoJson()['features'] as List).cast<Map>().firstWhere((x) => (x['geometry'] as Map)['type'] == 'Polygon');
+    final ring = ((area['geometry'] as Map)['coordinates'] as List).first as List;
+    expect(distanceM(43.6, -116.2, (ring[0] as List)[1] as double, (ring[0] as List)[0] as double), closeTo(2000, 40));
+    await g.dispose(tester);
+  });
 }

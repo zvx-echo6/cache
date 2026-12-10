@@ -738,6 +738,7 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
                   icon: Icons.devices_other,
                   title: p['name'] as String? ?? '',
                   status: peerStatus(p, entryHost: _s.entryHostOf),
+                  statusLines: 2,
                   trailing: Checkbox(value: _picked.contains(p['id']), onChanged: (v) => setState(() => v == true ? _picked.add(p['id'] as String) : _picked.remove(p['id'])), semanticLabel: 'Add ${p['name']}'),
                   onTap: () => setState(() => _picked.contains(p['id']) ? _picked.remove(p['id']) : _picked.add(p['id'] as String)),
                 ),

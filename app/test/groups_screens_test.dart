@@ -32,6 +32,7 @@ List<Map<String, Object?>> family() => [
 ];
 
 void main() {
+  _extra();
   testWidgets('the sharing page lists the groups with what the location is doing, and Join and Create', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
@@ -442,6 +443,23 @@ void main() {
     expect(g.fake.calls, isNot(contains('group_set_location')));
     expect(find.textContaining('Cache cannot see where you are yet'), findsOneWidget);
     loc.dispose();
+    await g.dispose(tester);
+  });
+}
+
+void _extra() {
+  testWidgets('Scan a code reads the QR and fills the box', (tester) async {
+    final g = await GroupsRig.create(tester);
+    await g.start(tester);
+    final scanner = FakeLinkScanner('CACHE-AAAA-BBBB-CCCC-DDDD');
+    await show(tester, g, JoinGroupPage(env: GroupsEnv(groups: g.groups, scanner: scanner)));
+    expect(find.byKey(const ValueKey('join-scan')), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-confirm')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('join-scan')));
+    await g.settle(tester, ms: 600);
+    expect(scanner.opened, isTrue);
+    expect(find.text('CACHE-AAAA-BBBB-CCCC-DDDD'), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget);
     await g.dispose(tester);
   });
 }

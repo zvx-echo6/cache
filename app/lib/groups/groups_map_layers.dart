@@ -20,7 +20,7 @@ List<Map<String, dynamic>> groupMemberLayers({bool dark = true}) {
   final dim = ['case', ['get', 'dim'], 0.4, 1.0];
   final isArea = ['==', ['get', 'role'], 'area'];
   final halo = dark ? 'rgba(0,0,0,0.85)' : 'rgba(255,255,255,0.9)';
-  final text = dark ? '#FFFFFF' : '#1B1B1B';
+  final text = dark ? '#ffffff' : '#1b1b1b';
   return [
     {
       'id': kGroupAreaFill,
@@ -45,7 +45,7 @@ List<Map<String, dynamic>> groupMemberLayers({bool dark = true}) {
         'circle-radius': 11,
         'circle-color': ['get', 'color'],
         'circle-stroke-width': 2,
-        'circle-stroke-color': '#FFFFFF',
+        'circle-stroke-color': '#ffffff',
         'circle-opacity': dim,
         'circle-stroke-opacity': dim,
       },

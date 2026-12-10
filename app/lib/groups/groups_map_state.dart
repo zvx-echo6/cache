@@ -38,7 +38,8 @@ List<List<double>> groupAreaRing(double lat, double lon, double radiusM, {int st
   ];
 }
 
-/// The size an approximate member's area is drawn at: at least the grid the engine snaps to (about a mile across), more when it says so.
+/// The radius an approximate member's area is drawn at: at least half the grid the engine snaps to (a cell is about a mile across), more
+/// when its accuracy says the area is bigger (the accuracy is the area's width).
 const double kApproxRadiusM = 805;
 
 /// Where the groups' members are, for the map: listens to every group's positions while the map is in view, and keeps what the layer
@@ -156,7 +157,7 @@ class GroupsMapState extends ChangeNotifier {
         features.add({
           'type': 'Feature',
           'properties': {...props, 'role': 'area'},
-          'geometry': {'type': 'Polygon', 'coordinates': [groupAreaRing(p.lat!, p.lon!, math.max(p.accuracyM ?? 0, kApproxRadiusM))]},
+          'geometry': {'type': 'Polygon', 'coordinates': [groupAreaRing(p.lat!, p.lon!, math.max((p.accuracyM ?? 0) / 2, kApproxRadiusM))]},
         });
         features.add({
           'type': 'Feature',
