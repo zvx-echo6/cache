@@ -1,0 +1,12 @@
+{
+  "espeakNgCommit": "212928b394a96e8fd2096616bfd54e17845c48f6",
+  "version": "064bc504821f5721",
+  "files": [
+    {"path": "en_dict", "size": 168204, "sha256": "1053f74a34af38abb6fbd64b7838dacbc655a687c48ce1bb663d364a127b05de"},
+    {"path": "intonations", "size": 2312, "sha256": "031a105bf6bb2ebcd73a2c579ccfb42469b27266db0078af65ae298fd3588b21"},
+    {"path": "lang/gmw/en-US", "size": 257, "sha256": "41534c2a22df5dd4f1052ff9e1a33a3ea7bff5a26b5c02bdad5ba8ddb7524704"},
+    {"path": "phondata", "size": 554740, "sha256": "a0b643b155cb6b12628d9e7865b57d9fca0d35844614f2594a5e009c80c80bb4"},
+    {"path": "phonindex", "size": 44884, "sha256": "d2eb045748f0ccc9d396f4595d0c470d6a3f8d6ab6a8682361859df2fe99845a"},
+    {"path": "phontab", "size": 59520, "sha256": "604861393bd455f81379aa7814f816878c4ad24dec14b5b1abf51196f29990e6"}
+  ]
+}
