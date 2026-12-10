@@ -113,7 +113,7 @@ const SEEN_MAX: usize = 512;
 /// first tells the removed device, so the admin that signed it, which tells it at once, usually gets there first.
 const GONE_PEER_DELAY_MS: u64 = 5 * 60 * 1000;
 /// The most notices tried at the same time.
-const NOTICE_PARALLEL: usize = 8;
+const NOTICE_PARALLEL: usize = 32;
 /// A farewell or a leave note that reached devices that were on and did not list this device this many times in a row is dropped.
 const UNLISTED_GIVE_UP: u32 = 3;
 /// The waits before each try of a fetch started by a notice or a bundle header, in seconds.
