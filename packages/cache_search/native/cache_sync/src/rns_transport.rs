@@ -280,8 +280,13 @@ impl MultiTransport {
         // Revoke old callbacks without changing the person's requested state. Stop during the await below must win.
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
         self.bluetooth.lock().unwrap().session.take();
-        if let Some(old) = self.rns.write().unwrap().take() {
+        let old = self.rns.write().unwrap().take();
+        if let Some(old) = old {
             old.node.stop();
+            // The old node writes its routes as it stops: the new one waits for that (a bounded wait), so two never write one directory at once.
+            if !old.node.wait_stopped(Duration::from_secs(3)).await {
+                crate::say("routes: the old node had not finished its stop write after 3 s");
+            }
         }
         let mut last = anyhow!("not started");
         for _ in 0..30 {

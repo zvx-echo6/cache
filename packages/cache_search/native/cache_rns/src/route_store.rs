@@ -33,6 +33,9 @@ use prns_core::wire::DestinationHash;
 
 /// How often a running node writes its routes.
 pub const ROUTE_FLUSH_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Tries a write makes when its staging file is taken by another writer in the process, and the pause before the second (the third waits twice as long).
+pub const STORE_ATTEMPTS: u32 = 3;
+pub const STORE_BACKOFF: Duration = Duration::from_millis(50);
 /// How long the write at stop may take.
 pub const ROUTE_STOP_FLUSH_WITHIN: Duration = Duration::from_secs(2);
 
@@ -227,6 +230,16 @@ impl PersistedStore for CacheRouteStore {
     }
 
     fn store(&mut self, region: SnapshotRegion, snapshot: &[u8]) -> Result<(), Self::Error> {
+        self.store_region(region, snapshot)
+    }
+
+    fn remove(&mut self, region: SnapshotRegion) -> Result<Removal, Self::Error> {
+        self.inner.remove(region)
+    }
+}
+
+impl CacheRouteStore {
+    fn store_region(&mut self, region: SnapshotRegion, snapshot: &[u8]) -> Result<(), FileStoreError> {
         match region {
             SnapshotRegion::Timebase => {
                 if let Ok(t) = read_timebase_snapshot(snapshot) {
@@ -235,16 +248,34 @@ impl PersistedStore for CacheRouteStore {
             }
             SnapshotRegion::RoutingTable => {
                 if let Some(merged) = self.merge_held(snapshot) {
-                    return self.inner.store(region, &merged);
+                    return self.store_retrying(region, &merged);
                 }
             }
             _ => {}
         }
-        self.inner.store(region, snapshot)
+        self.store_retrying(region, snapshot)
     }
 
-    fn remove(&mut self, region: SnapshotRegion) -> Result<Removal, Self::Error> {
-        self.inner.remove(region)
+    /// Prns stages a write in `.<region>.<pid>.staging`, a name two writers in one process share: when one renames it away the other
+    /// finds it gone (`NotFound`). That happens when a node is replaced while the old one is still writing its stop write. Such a write
+    /// is tried again, at most [`STORE_ATTEMPTS`] times with a short pause (under half a second in all), and logged once if every
+    /// attempt fails; any other error is returned at once.
+    fn store_retrying(&mut self, region: SnapshotRegion, bytes: &[u8]) -> Result<(), FileStoreError> {
+        let mut last = None;
+        for attempt in 0..STORE_ATTEMPTS {
+            match self.inner.store(region, bytes) {
+                Ok(()) => return Ok(()),
+                Err(FileStoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    last = Some(FileStoreError::Io(e));
+                    if attempt + 1 < STORE_ATTEMPTS {
+                        std::thread::sleep(STORE_BACKOFF * (attempt + 1));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        eprintln!("cache_rns: the routes could not be written after {STORE_ATTEMPTS} tries (another writer on the same folder)");
+        Err(last.expect("at least one attempt was made"))
     }
 }
 

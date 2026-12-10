@@ -188,8 +188,8 @@ async fn one_real_row() -> (tempfile::TempDir, u64, u64, usize) {
     b.stop();
     c.stop();
     wait_closed(pc).await;
-    // The stopped node writes once more (its stop write, within 2 s) into the same directory: let it finish before the store is used.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // The stopped node writes once more (its stop write) into the same directory: wait until it has run down.
+    assert!(b.wait_stopped(Duration::from_secs(5)).await, "the node ran down");
     let bytes = saved_file(dir.path());
     let rows: Vec<_> = read_routing_table_snapshot(&bytes).unwrap().map(|r| r.unwrap()).collect();
     assert!(!rows.is_empty(), "B kept a row");
@@ -262,14 +262,14 @@ async fn a_route_whose_connection_never_comes_up_is_held_through_flushes_and_res
     b2.flush_routes().await.unwrap();
     assert!(all_kept(dir.path()), "the saved route survives flushes of a live table that lacks it");
     b2.stop();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(b2.wait_stopped(Duration::from_secs(5)).await);
     assert!(all_kept(dir.path()), "and the write at stop");
 
     // Another start with the entry still off, and a flush: still kept.
     let b3 = start(cfg(&SecretKey::generate(), vec![Iface::TcpListen("127.0.0.1:0".into())], Some(dir.path().to_path_buf()))).await;
     b3.flush_routes().await.unwrap();
     b3.stop();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(b3.wait_stopped(Duration::from_secs(5)).await);
     assert!(all_kept(dir.path()), "kept across another restart");
 
     // The connection is up at the next start: restored, live, and a path to C works.
@@ -413,4 +413,39 @@ async fn without_a_route_directory_nothing_is_written() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(listing(scratch.path()).is_empty(), "nothing in the scratch directory");
     assert_eq!(listing(&here), before_here, "nothing next to the crate either");
+}
+
+/// Two writers on one directory in one process (a node replaced while the old one still writes its stop write) share Prns's staging
+/// file name, so one can find it renamed away. Both writers still succeed: the write is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_writers_overlapping_on_one_directory_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = snapshot_of(&[]);
+    let writer = |dir: PathBuf, snapshot: Vec<u8>| {
+        std::thread::spawn(move || {
+            let mut store = CacheRouteStore::new(dir, RouteFilter::default(), 0);
+            let mut failed = 0;
+            for _ in 0..300 {
+                if store.store(SnapshotRegion::RoutingTable, &snapshot).is_err() {
+                    failed += 1;
+                }
+            }
+            failed
+        })
+    };
+    let (a, b) = (writer(dir.path().to_path_buf(), snapshot.clone()), writer(dir.path().to_path_buf(), snapshot));
+    assert_eq!((a.join().unwrap(), b.join().unwrap()), (0, 0), "no write failed");
+    assert_eq!(rows_in(dir.path()), 0);
+}
+
+/// A node replaced on the same directory: the engine waits for the old node's stop write before it starts the new one, and the
+/// wait says when the old one has run down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_node_reports_when_it_has_run_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = start(cfg(&SecretKey::generate(), vec![Iface::TcpListen("127.0.0.1:0".into())], Some(dir.path().to_path_buf()))).await;
+    assert!(!b.wait_stopped(Duration::from_millis(100)).await, "a running node has not stopped");
+    b.stop();
+    assert!(b.wait_stopped(Duration::from_secs(5)).await, "a stopped node runs down within 5 s");
+    assert!(dir.path().join("timebase").exists(), "its stop write is done by then");
 }
