@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -103,7 +102,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             ),
           )
         : AppleSettings(
-            accuracy: LocationAccuracy.nearestTenMeters,
+            accuracy: LocationAccuracy.high,
             distanceFilter: 100,
             activityType: ActivityType.other,
             pauseLocationUpdatesAutomatically: true,

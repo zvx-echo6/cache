@@ -152,6 +152,7 @@ class _OnlyAdminState extends State<_OnlyAdmin> {
             const SizedBox(height: 4),
             SizedBox(
               width: double.infinity,
+              child: TextButton(key: const ValueKey('only-admin-cancel'), onPressed: () => Navigator.pop(context), child: Text('Cancel', style: TextStyle(color: k.secondary))),
             ),
           ],
         ),

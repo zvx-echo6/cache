@@ -35,7 +35,7 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Cache uses your location to show where you are on the map, give directions, and keep weather and alerts for where you are, even in the background.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Cache uses your location to show where you are on the map, give directions, and keep weather and alerts for where you are, even in the background.</string>
+	<string>Cache uses your location to show where you are on the map, give directions, and keep weather and alerts for where you are, even in the background. If you share your location with a group, Cache also keeps sharing it with that group when Cache is closed. You can turn sharing off for each group at any time.</string>
 	<key>NSLocationAlwaysUsageDescription</key>
 	<string>Cache uses your location to show where you are on the map, give directions, and keep weather and alerts for where you are, even in the background.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
