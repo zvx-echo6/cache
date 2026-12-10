@@ -68,13 +68,14 @@ void main() {
       final intro = tester.widget<Text>(find.text(kit.emergency));
       expect(intro.style!.color, theme.extension<CacheTokens>()!.text);
       expect(find.text(kit.actionsHeading), findsOneWidget);
-      expect(find.text('• ${kit.actions.first}'), findsOneWidget);
+      expect(find.text(kit.actions.first), findsOneWidget);
+      expect(find.text('•'), findsWidgets);
       final scroll = tester
           .state<ScrollableState>(find.byType(Scrollable).first)
           .position;
       scroll.jumpTo(scroll.maxScrollExtent);
       await tester.pumpAndSettle();
-      expect(find.text('• ${kit.actions.last}'), findsOneWidget);
+      expect(find.text(kit.actions.last), findsOneWidget);
       expect(find.byType(Checkbox), findsNothing);
       expect(find.byType(Switch), findsNothing);
       expect(find.byType(TextField), findsNothing);
@@ -112,10 +113,9 @@ void main() {
             .position;
         scroll.jumpTo(scroll.maxScrollExtent);
         await tester.pumpAndSettle();
-        expect(
-          find.text('${g.actions.length}. ${g.actions.last}'),
-          findsOneWidget,
-        );
+        expect(find.text(g.actions.last), findsOneWidget);
+        expect(find.text('${g.actions.length}.'), findsOneWidget, reason: 'the number hangs beside the step');
+        expect(find.byKey(const ValueKey('guide-start-cpr')), findsNothing, reason: 'no CPR button unless the screen can open it');
         expect(find.byKey(const ValueKey('guide-source')), findsOneWidget);
       },
     );

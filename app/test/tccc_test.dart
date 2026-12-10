@@ -205,7 +205,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('New TCCC card'), findsOneWidget);
+      expect(find.text('New casualty card'), findsOneWidget);
       final map = tester.getRect(find.byKey(const ValueKey('tccc-map')));
       await tester.tapAt(map.center);
       await tester.pumpAndSettle();
@@ -263,8 +263,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('TCCC card'), findsOneWidget);
-      await tester.tap(find.text('More details'));
+      expect(find.text('Casualty card'), findsOneWidget);
+      await tester.tap(find.text('Details'));
       await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey('tccc-group-Patient & evacuation')),

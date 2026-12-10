@@ -2,19 +2,12 @@ import 'dart:convert';
 import 'dart:math';
 
 const tcccFormVersion = 'DD Form 1380 · July 2025';
-const tcccMechanisms = [
-  'Artillery',
-  'Blunt',
-  'Burn',
-  'Fall',
-  'Grenade',
-  'GSW',
-  'IED',
-  'Landmine',
-  'MVC',
-  'RPG',
-  'Other',
-];
+/// Causes that can be chosen for a new injury mark.
+const tcccMechanisms = ['Blunt', 'Burn', 'Fall', 'GSW', 'MVC', 'Other'];
+
+/// Combat-only causes no longer offered; marks saved with them still load and show them read-only.
+const tcccRetiredMechanisms = ['Artillery', 'Grenade', 'IED', 'Landmine', 'RPG'];
+const _tcccKnownMechanisms = [...tcccMechanisms, ...tcccRetiredMechanisms];
 const tcccLimbs = {
   'right_arm': 'Right arm',
   'left_arm': 'Left arm',
@@ -39,9 +32,7 @@ class TcccField {
 /// Fixed source-form fields, not natural-language rules. Empty text means unrecorded; "0" remains a recorded zero.
 Map<String, List<TcccField>> get tcccGroups => {
   'Patient & evacuation': [
-    const TcccField('roster', 'Battle roster number'),
     const TcccField('name', 'Name (last, first)'),
-    const TcccField('last4', 'Last 4'),
     const TcccField('sex', 'Sex', choices: ['M', 'F']),
     const TcccField(
       'evac',
@@ -50,8 +41,6 @@ Map<String, List<TcccField>> get tcccGroups => {
     ),
     const TcccField('date', 'Date of injury (DD-MMM-YY)'),
     const TcccField('time', 'Time of injury (24-hour, L or Z)'),
-    const TcccField('service', 'Service'),
-    const TcccField('unit', 'Unit'),
     const TcccField('allergies', 'Known drug allergies'),
     const TcccField('mechanism_other', 'Other mechanism'),
     for (final m in tcccMechanisms) TcccField('mechanism_$m', m, flag: true),
@@ -107,12 +96,7 @@ Map<String, List<TcccField>> get tcccGroups => {
       ],
     ],
   'Other & responder': [
-    for (final s in [
-      'Combat pill pack',
-      'Eye shield',
-      'Splint',
-      'Hypothermia prevention',
-    ])
+    for (final s in ['Eye shield', 'Splint', 'Hypothermia prevention'])
       TcccField('other_$s', s, flag: true),
     const TcccField('eye_right', 'Eye shield: right', flag: true),
     const TcccField('eye_left', 'Eye shield: left', flag: true),
@@ -120,9 +104,24 @@ Map<String, List<TcccField>> get tcccGroups => {
     const TcccField('other_types', 'Other device type(s)'),
     const TcccField('notes', 'Notes', lines: 5),
     const TcccField('responder', 'First responder name (last, first)'),
-    const TcccField('responder_last4', 'First responder last 4'),
   ],
 };
+
+/// Combat-only fields removed from the card. Saved values stay in storage and show read-only under
+/// "Older card details"; the PDF leaves their boxes blank.
+const tcccRetiredFields = <TcccField>[
+  TcccField('roster', 'Battle roster number'),
+  TcccField('last4', 'Last 4'),
+  TcccField('service', 'Service'),
+  TcccField('unit', 'Unit'),
+  TcccField('responder_last4', 'First responder last 4'),
+  TcccField('other_Combat pill pack', 'Combat pill pack', flag: true),
+  TcccField('mechanism_Artillery', 'Artillery', flag: true),
+  TcccField('mechanism_Grenade', 'Grenade', flag: true),
+  TcccField('mechanism_IED', 'IED', flag: true),
+  TcccField('mechanism_Landmine', 'Landmine', flag: true),
+  TcccField('mechanism_RPG', 'RPG', flag: true),
+];
 
 String tcccId() => List.generate(
   16,
@@ -179,7 +178,7 @@ class TcccMark {
       throw const FormatException('Invalid tourniquet limb');
     }
     final mechanisms = (j['mechanisms'] as List).cast<String>();
-    if (mechanisms.any((m) => !tcccMechanisms.contains(m))) {
+    if (mechanisms.any((m) => !_tcccKnownMechanisms.contains(m))) {
       throw const FormatException('Unknown mechanism');
     }
     return TcccMark(
@@ -222,9 +221,13 @@ class TcccRecord {
   String value(String key) => fields[key] ?? '';
   String get title => value('name').trim().isNotEmpty
       ? value('name')
-      : value('roster').trim().isNotEmpty
-      ? value('roster')
       : 'Unidentified patient';
+  /// Removed fields that still hold a value on this card (label, value), for the read-only older details.
+  List<(String, String)> get olderDetails => [
+    for (final f in tcccRetiredFields)
+      if (value(f.key).trim().isNotEmpty)
+        (f.label, f.flag ? 'Yes' : value(f.key)),
+  ];
   TcccRecord copy() => TcccRecord.fromJson(
     jsonDecode(jsonEncode(toJson())) as Map<String, dynamic>,
   );
