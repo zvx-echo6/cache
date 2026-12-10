@@ -1,212 +1,220 @@
 {
- "updated": "23 Nov 2026",
- "lede": "Cache 1.1 is in testing on phones and has been sent to Google Play for everyone. Work on Cache 1.2 has started; the cards below show where each part stands.",
- "cards": [
-  {
-   "id": "st-test",
-   "title": "Testing now: Cache 1.1.0 (54)",
-   "wide": false,
-   "goals": null,
-   "table": null,
-   "groups": [
+  "updated": "9 Dec 2026",
+  "lede": "Cache 1.2 is in testing on Google Play and TestFlight, with the new Reticulum network layer: your devices find and sync with each other over Wi-Fi, Bluetooth, mobile data and the internet. Groups and tracking, the navigation voice and First aid are being built; the cards below show where each part stands.",
+  "cards": [
     {
-     "heading": null,
-     "lines": [
-      {
-       "chip": "Live",
-       "tone": "ok",
-       "text": "On Google Play testing (internal, closed and open)."
-      },
-      {
-       "chip": "Live",
-       "tone": "ok",
-       "text": "On TestFlight for public testers."
-      },
-      {
-       "chip": "Sent",
-       "tone": "warn",
-       "text": "Google Play for everyone: sent on 23 Nov, and live once Google's review clears."
-      },
-      {
-       "chip": "Approved",
-       "tone": "ok",
-       "text": "Android Auto, approved in Google's car review."
-      },
-      {
-       "chip": "Building",
-       "tone": "info",
-       "text": "Cache 1.2.0 (55), the next test build."
-      }
-     ]
-    }
-   ],
-   "links": [
-    {
-     "label": "Join on iPhone",
-     "href": "https://testflight.apple.com/join/EcC7T8wx"
+      "id": "st-test",
+      "title": "Testing now: Cache 1.2",
+      "wide": false,
+      "goals": null,
+      "table": null,
+      "groups": [
+        {
+          "heading": null,
+          "lines": [
+            {
+              "chip": "Live",
+              "tone": "ok",
+              "text": "On Google Play testing."
+            },
+            {
+              "chip": "Testing",
+              "tone": "info",
+              "text": "On TestFlight for testers."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "The next test build, with groups and tracking."
+            }
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Join on iPhone",
+          "href": "https://testflight.apple.com/join/EcC7T8wx"
+        },
+        {
+          "label": "Join on Android",
+          "href": "https://play.google.com/apps/testing/com.happylittlellc.cache"
+        }
+      ]
     },
     {
-     "label": "Join on Android",
-     "href": "https://play.google.com/apps/testing/com.happylittlellc.cache"
-    }
-   ]
-  },
-  {
-   "id": "st-phone",
-   "title": "Phones and tablets",
-   "wide": false,
-   "goals": null,
-   "table": null,
-   "groups": [
-    {
-     "heading": null,
-     "lines": [
-      {
-       "chip": "Works",
-       "tone": "ok",
-       "text": "Library and Bookshelves, adding PDFs with OCR, search inside your books, watched folders, and map icons for notebooks and places."
-      },
-      {
-       "chip": "Merged",
-       "tone": "info",
-       "text": "Shops, parks, landmarks and fuel shown on the map as icons you can tap; tap a town, county or area to outline it and open its summary; place cards with tap to call or open, elevation and land ownership."
-      },
-      {
-       "chip": "Merged",
-       "tone": "info",
-       "text": "Notebook entries edited on two devices at once now keep both versions. Android backups keep only your settings, never your library or device links."
-      },
-      {
-       "chip": "Building",
-       "tone": "info",
-       "text": "Travel modes for directions (drive, walk, bicycle, dirt bike and quad or side-by-side, with on-road legs) and correct arrival times for off-road routes."
-      },
-      {
-       "chip": "Building",
-       "tone": "info",
-       "text": "One place for API keys, with how-to steps, and road events and road work drawn on the map."
-      },
-      {
-       "chip": "Building",
-       "tone": "info",
-       "text": "A new way for your devices to reach each other with nothing passing through our servers: on the same Wi-Fi with nothing to type, Nearby linking, a short link code and Cache's own QR scanner. Bluetooth, and the internet through Reticulum entry points you add, come next."
-      }
-     ]
-    }
-   ],
-   "links": []
-  },
-  {
-   "id": "st-linux",
-   "title": "Cache on Linux and Raspberry Pi",
-   "wide": false,
-   "goals": null,
-   "table": null,
-   "groups": [
-    {
-     "heading": null,
-     "lines": [
-      {
-       "chip": "Works",
-       "tone": "ok",
-       "text": "The full app in a browser: maps and directions, the Library with meaning search and OCR, the PDF reader, Ask with sources, weather, chat history, models and linked folders."
-      },
-      {
-       "chip": "Works",
-       "tone": "ok",
-       "text": "A Raspberry Pi build."
-      },
-      {
-       "chip": "Merged",
-       "tone": "info",
-       "text": "A map laid out for a computer, with zoom buttons; drag to reorder stops; places highlight as you point at them."
-      },
-      {
-       "chip": "Building",
-       "tone": "info",
-       "text": "Linking and sharing with a phone."
-      },
-      {
-       "chip": "Building",
-       "tone": "info",
-       "text": "Notebooks, and Obsidian and Logseq folders."
-      }
-     ]
-    }
-   ],
-   "links": []
-  },
-  {
-   "id": "st-ask",
-   "title": "Ask: speed and accuracy",
-   "wide": true,
-   "goals": "Goals: the first words within 15–20 s on a Pixel 8, then writing faster than you read · at least 85% of answers mostly correct",
-   "table": {
-    "head": [
-     "Pixel 8, build 54",
-     "Full answer"
-    ],
-    "rows": [
-     [
-      "First question after the app starts",
-      "about 3 min",
-      "bad"
-     ],
-     [
-      "Follow-up in the same chat",
-      "55 s",
-      "bad"
-     ],
-     [
-      "Question in a new chat",
-      "60 s",
-      "bad"
-     ],
-     [
-      "Time to the first words of the answer",
-      "about 32 s",
-      "bad"
-     ]
-    ]
-   },
-   "groups": [
-    {
-     "heading": "What we found",
-     "lines": [
-      {
-       "chip": "Slow",
-       "tone": "bad",
-       "text": "The phone reads the question and its sources far slower than it should; most of the wait comes before the first word."
-      },
-      {
-       "chip": "Fixed",
-       "tone": "ok",
-       "text": "Cache keeps the work it saved between questions, so a follow-up no longer starts from scratch."
-      },
-      {
-       "chip": "Good",
-       "tone": "ok",
-       "text": "Once it starts, the answer is written faster than most people read."
-      },
-      {
-       "chip": "Accuracy",
-       "tone": "bad",
-       "text": "Some answers skip searching your library when they shouldn't."
-      }
-     ]
+      "id": "st-phone",
+      "title": "Phones and tablets",
+      "wide": false,
+      "goals": null,
+      "table": null,
+      "groups": [
+        {
+          "heading": null,
+          "lines": [
+            {
+              "chip": "Works",
+              "tone": "ok",
+              "text": "Library and Bookshelves, adding PDFs with OCR, search inside your books, watched folders, and map icons for notebooks and places."
+            },
+            {
+              "chip": "Works",
+              "tone": "ok",
+              "text": "First aid: a CPR metronome with sound and vibration, and five offline guides (severe bleeding, stroke, heart attack, heat illness and poisoning)."
+            },
+            {
+              "chip": "Testing",
+              "tone": "info",
+              "text": "Your devices connect to each other directly whenever they can: the same Wi-Fi, Bluetooth, or an entry point you add. When they can't reach each other directly, for example one on mobile data and one at home, Cache passes the connection through its built-in relay at cached.info. The relay only forwards data that's already encrypted between your own devices. It can't read your notes or files, and it keeps nothing. Cache switches connection on its own within about 30 seconds if one drops, and keeps syncing in the background."
+            },
+            {
+              "chip": "Testing",
+              "tone": "info",
+              "text": "On mobile data, Cache syncs notes and files up to 10 MB."
+            },
+            {
+              "chip": "Testing",
+              "tone": "info",
+              "text": "Linking with a short link code or Cache's own QR scanner, which also fixes Android not scanning the iPhone's QR."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Shops, parks, landmarks and fuel shown on the map as icons you can tap; tap a town, county or area to outline it and open its summary; place cards with tap to call or open, elevation and land ownership."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Road events and road work from any 511 site drawn on the map, with a guide page for each supported site."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Map: tap for a pin, three ways back, folded credits, a short directions panel with routes on the map, and cleaner icons that scale with zoom."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Notebooks sync more safely: an entry edited on two devices keeps both versions, an emptied or restored sync folder no longer deletes entries on your other devices, a deleted entry stays deleted, and Sync now sends the latest change. Android backups keep only your settings, never your library or device links."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "Travel modes for directions (drive, walk, bicycle, dirt bike and quad or side-by-side, with on-road legs) and correct arrival times for off-road routes."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "One place for API keys, with how-to steps."
+            }
+          ]
+        }
+      ],
+      "links": []
     },
     {
-     "heading": "What we're doing",
-     "lines": [
-      {
-       "chip": "Testing",
-       "tone": "info",
-       "text": "Fixed instructions, checked against a set of real questions before they ship."
-      }
-     ]
+      "id": "st-next",
+      "title": "Being built now",
+      "wide": false,
+      "goals": null,
+      "table": null,
+      "groups": [
+        {
+          "heading": null,
+          "lines": [
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "Groups and group tracking: make a group, add your own linked devices in one step or invite others with a short code, and see members on the map. You choose what each group sees and how precisely, and you can pause sharing for a set time. Groups work at any size. The core is built and tested; the screens come next."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "Phones keep their routes and pass them on, so devices can find each other through the phones around them, the standard Reticulum way. A \"Relay for others\" setting will be on by default."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "An open-source English voice for navigation. It downloads with your routing data, plays through Android Auto's car audio, and the phone's own voice speaks until it arrives. Tested on an Android phone; iPhone is next."
+            },
+            {
+              "chip": "Next",
+              "tone": "info",
+              "text": "Place and street names spoken right, with pronunciations from map data and filled in where the map has none, for English-first regions."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "First aid screens that fit phones, tablets and computers, with CPR first, and a casualty card for everyone: fields that only suit combat use are removed, and old values stay readable."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "Place summaries end at a sentence, with three lines and a More button."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "Fix: scanning a link QR on a Pixel could leave Sharing stuck. The page now shows Linking with a Cancel button, and a failure stays on screen with Try again."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "Fix: a device no longer asks again and again for a file the other side does not have."
+            }
+          ]
+        }
+      ],
+      "links": []
+    },
+    {
+      "id": "st-linux",
+      "title": "Cache on Linux and Raspberry Pi",
+      "wide": false,
+      "goals": null,
+      "table": null,
+      "groups": [
+        {
+          "heading": null,
+          "lines": [
+            {
+              "chip": "Works",
+              "tone": "ok",
+              "text": "The full app in a browser: maps and directions, the Library with meaning search and OCR, the PDF reader, Ask with sources, weather, chat history, models and linked folders."
+            },
+            {
+              "chip": "Works",
+              "tone": "ok",
+              "text": "A Raspberry Pi build."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "A map laid out for a computer, with zoom buttons; drag to reorder stops; places highlight as you point at them. Letters such as the ʻokina draw correctly."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Linking with a phone: pair by QR in the browser, over Wi-Fi with a fall-back to Cache's relay, and received Cache links open in the browser."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Bluetooth recovers by itself after the computer's Bluetooth restarts, the sharing helper restarts if it stops, and the CPR sound and metronome and library icons work in the browser."
+            },
+            {
+              "chip": "Building",
+              "tone": "info",
+              "text": "First aid screens for computers and small windows."
+            },
+            {
+              "chip": "Merged",
+              "tone": "info",
+              "text": "Notebooks, and Obsidian and Logseq folders."
+            }
+          ]
+        }
+      ],
+      "links": []
     }
-   ],
-   "links": []
-  }
- ]
+  ]
 }
