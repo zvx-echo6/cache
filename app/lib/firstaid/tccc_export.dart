@@ -42,7 +42,8 @@ Future<Uint8List> buildTcccPdf(TcccRecord record, {AssetBundle? assets, Diagnost
       for (final group in tcccGroups.values)
         for (final f in group) f.key: f.label,
     };
-    final allowed = labels.keys.toSet();
+    final retired = {for (final f in tcccRetiredFields) f.key};
+    final allowed = {...labels.keys, ...retired};
     if (record.fields.entries.any(
       (e) => e.value.isNotEmpty && !allowed.contains(e.key),
     )) {
@@ -52,6 +53,8 @@ Future<Uint8List> buildTcccPdf(TcccRecord record, {AssetBundle? assets, Diagnost
     }
     String text(Map<String, dynamic> field) {
       final key = field['key'] as String, mode = field['mode'] as String;
+      // Removed combat-only fields: the box stays blank even when an older card holds a value.
+      if (retired.contains(key)) return '';
       if (mode == 'flag') return record.value(key) == 'true' ? 'X' : '';
       if (mode.startsWith('equals:')) {
         return record.value(key) == mode.substring(7) ? 'X' : '';
@@ -151,7 +154,7 @@ Future<Uint8List> buildTcccPdf(TcccRecord record, {AssetBundle? assets, Diagnost
                         canvas.drawLine(x - 3, y + 3, x + 3, y - 3);
                         canvas.strokePath();
                         if (m.mechanisms.length > 1 || record.marks.length > 1) {
-                          for (final mechanism in m.mechanisms) {
+                          for (final mechanism in m.mechanisms.where(tcccMechanisms.contains)) {
                             final f = fields.firstWhere(
                               (f) =>
                                   f['page'] == 1 &&
