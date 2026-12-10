@@ -5699,6 +5699,7 @@ impl SyncEngine {
             "peers": peers,
             "shares": shares,
             "offers": offers,
+            "groups_rev": inner.groups.groups_rev(),
             "positions_rev": inner.groups.positions_rev(),
             "transfer": run.transfer,
             "waiting": waiting,

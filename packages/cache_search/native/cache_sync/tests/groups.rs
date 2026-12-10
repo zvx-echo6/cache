@@ -1156,3 +1156,27 @@ fn a_bundle_from_a_stranger_or_for_another_group_or_malformed_is_dropped_without
     assert_eq!(r["state"], "live");
     close_all(es);
 }
+
+#[test]
+fn status_gives_groups_rev_that_moves_when_the_groups_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = engine(&tmp.path().join("a"), "Desk");
+    let rev = |e: &SyncEngine| call(e, "status", json!({}))["groups_rev"].as_u64().expect("status has groups_rev");
+    let r0 = rev(&a);
+    assert_eq!(rev(&a), r0, "reading changes nothing");
+    let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    let r1 = rev(&a);
+    assert!(r1 > r0, "a new group moves it");
+    call(&a, "group_rename", json!({"group": g, "name": "Family trip"}));
+    let r2 = rev(&a);
+    assert!(r2 > r1, "a rename moves it");
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let r3 = rev(&a);
+    assert!(r3 > r2, "a location setting moves it");
+    // A position report is positions_rev's business, not groups_rev's.
+    call(&a, "group_report_position", json!({"lat": 43.6, "lon": -116.2, "acc": 10.0}));
+    assert_eq!(rev(&a), r3);
+    call(&a, "group_leave", json!({"group": g}));
+    assert!(rev(&a) > r3, "leaving moves it");
+    a.close();
+}

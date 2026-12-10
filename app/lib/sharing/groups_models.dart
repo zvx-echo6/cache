@@ -1,0 +1,326 @@
+/// The groups the engine's `group_*` calls speak of, as typed values (parsed from the engine's JSON; no screens are in here).
+///
+/// Times: the engine gives group times in Unix seconds (`t`, `paused_until`, `until`) and invite and event times in Unix
+/// milliseconds (`expires`, `added_at`, an event's `t`); here every time is a [DateTime]. A pause "until turned back on" has no
+/// end time: it is a [GroupSharing.state] of paused with a null [GroupSharing.pausedUntil].
+library;
+
+/// How exactly a group sees this device's place: the real one, or one snapped to an area.
+enum GroupPrecision {
+  exact,
+  approx;
+
+  static GroupPrecision parse(Object? v) => v == 'exact' ? exact : approx;
+
+  /// The engine's word for it (`group_set_location{precision}`).
+  String get wire => name;
+}
+
+/// What this device does about sharing its location with one group.
+enum GroupShareState {
+  sharing,
+  paused,
+  off;
+
+  static GroupShareState parse(Object? v) => switch (v) {
+    'sharing' => sharing,
+    'paused' => paused,
+    _ => off,
+  };
+}
+
+/// A time in Unix seconds as the engine gives it, or null. A number the engine uses for "until turned back on" (the largest it has)
+/// does not come across as a time, so it is null here too.
+DateTime? _fromSeconds(Object? v) {
+  if (v is! num || !v.isFinite) return null;
+  // Past year 3000 is not a time anyone set.
+  if (v < 0 || v > 32503680000) return null;
+  return DateTime.fromMillisecondsSinceEpoch(v.toInt() * 1000);
+}
+
+DateTime? _fromMillis(Object? v) {
+  if (v is! num || !v.isFinite || v < 0 || v > 32503680000000) return null;
+  return DateTime.fromMillisecondsSinceEpoch(v.toInt());
+}
+
+Map<String, dynamic> _map(Object? v) => v is Map ? Map<String, dynamic>.from(v) : const {};
+
+/// This device's location sharing with one group (`groups[].location`, and the answer of `group_set_location`).
+class GroupSharing {
+  const GroupSharing({required this.state, required this.precision, this.pausedUntil});
+
+  final GroupShareState state;
+  final GroupPrecision precision;
+
+  /// When a pause ends ([state] is paused); null for a pause with no end time, and always null when not paused.
+  final DateTime? pausedUntil;
+
+  bool get isPaused => state == GroupShareState.paused;
+  bool get isSharing => state == GroupShareState.sharing;
+
+  factory GroupSharing.fromJson(Object? json) {
+    final j = _map(json);
+    return GroupSharing(
+      state: GroupShareState.parse(j['state']),
+      precision: GroupPrecision.parse(j['precision']),
+      pausedUntil: _fromSeconds(j['paused_until']),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is GroupSharing && other.state == state && other.precision == precision && other.pausedUntil == pausedUntil;
+
+  @override
+  int get hashCode => Object.hash(state, precision, pausedUntil);
+}
+
+/// Something that happened to a group's members lately: kind is `joined` or `left` (the engine keeps these in memory only).
+class GroupEvent {
+  const GroupEvent({required this.at, required this.kind, required this.dev, this.name});
+
+  final DateTime? at;
+  final String kind;
+  final String dev;
+  final String? name;
+
+  factory GroupEvent.fromJson(Object? json) {
+    final j = _map(json);
+    return GroupEvent(at: _fromMillis(j['t']), kind: j['kind'] as String? ?? '', dev: j['dev'] as String? ?? '', name: j['name'] as String?);
+  }
+}
+
+/// A group this device is in (one row of `groups`).
+class Group {
+  const Group({
+    required this.id,
+    required this.name,
+    required this.memberCount,
+    required this.isAdmin,
+    required this.version,
+    required this.sharing,
+    this.events = const [],
+  });
+
+  /// The group's id (hex), what every group call takes as `group`.
+  final String id;
+  final String name;
+  final int memberCount;
+
+  /// This device is an admin of the group (only an admin renames, adds, invites and removes).
+  final bool isAdmin;
+
+  /// The version of the group's member list.
+  final int version;
+  final GroupSharing sharing;
+  final List<GroupEvent> events;
+
+  factory Group.fromJson(Object? json) {
+    final j = _map(json);
+    return Group(
+      id: j['group'] as String? ?? '',
+      name: j['name'] as String? ?? '',
+      memberCount: (j['members'] as num?)?.toInt() ?? 0,
+      isAdmin: j['admin'] == true,
+      version: (j['version'] as num?)?.toInt() ?? 0,
+      sharing: GroupSharing.fromJson(j['location']),
+      events: [for (final e in (j['events'] as List?) ?? const []) GroupEvent.fromJson(e)],
+    );
+  }
+
+  /// The rows of the `groups` answer.
+  static List<Group> listFrom(Map<String, dynamic> answer) => [for (final g in (answer['groups'] as List?) ?? const []) Group.fromJson(g)];
+}
+
+/// A device in a group (one row of `group_members`).
+class GroupMember {
+  const GroupMember({required this.dev, required this.name, required this.isAdmin, required this.addedAt, required this.thisDevice});
+
+  /// The device's key (what `group_remove` takes as `dev`).
+  final String dev;
+
+  /// What this device knows it as; null when it does not know yet.
+  final String? name;
+  final bool isAdmin;
+  final DateTime? addedAt;
+  final bool thisDevice;
+
+  factory GroupMember.fromJson(Object? json) {
+    final j = _map(json);
+    return GroupMember(
+      dev: j['dev'] as String? ?? '',
+      name: j['name'] as String?,
+      isAdmin: j['admin'] == true,
+      addedAt: _fromMillis(j['added_at']),
+      thisDevice: j['this_device'] == true,
+    );
+  }
+
+  static List<GroupMember> listFrom(Map<String, dynamic> answer) => [for (final m in (answer['members'] as List?) ?? const []) GroupMember.fromJson(m)];
+}
+
+/// A Nearby invite this device was given (one row of `group_invites`): shown with its three words, answered with join or not now.
+class GroupInvite {
+  const GroupInvite({
+    required this.id,
+    required this.group,
+    required this.name,
+    required this.memberCount,
+    required this.from,
+    required this.words,
+    required this.expires,
+  });
+
+  /// The invite's id (what `group_answer` takes as `invite`).
+  final String id;
+
+  /// The group's id (hex) and the name it has.
+  final String group;
+  final String name;
+  final int memberCount;
+
+  /// The inviting device's name.
+  final String from;
+
+  /// The three words both phones show; the person checks they match.
+  final List<String> words;
+  final DateTime? expires;
+
+  factory GroupInvite.fromJson(Object? json) {
+    final j = _map(json);
+    return GroupInvite(
+      id: j['invite'] as String? ?? '',
+      group: j['group'] as String? ?? '',
+      name: j['name'] as String? ?? '',
+      memberCount: (j['members'] as num?)?.toInt() ?? 0,
+      from: j['from'] as String? ?? '',
+      words: [for (final w in (j['words'] as List?) ?? const []) '$w'],
+      expires: _fromMillis(j['expires']),
+    );
+  }
+
+  static List<GroupInvite> listFrom(Map<String, dynamic> answer) => [for (final i in (answer['invites'] as List?) ?? const []) GroupInvite.fromJson(i)];
+}
+
+/// An invite code an admin shows (`group_invite_code`): good for [validFor] from when it was made, for any number of devices.
+class GroupInviteCode {
+  const GroupInviteCode({required this.code, required this.expires, required this.validFor});
+
+  final String code;
+  final DateTime? expires;
+  final Duration validFor;
+
+  factory GroupInviteCode.fromJson(Map<String, dynamic> j) =>
+      GroupInviteCode(code: j['code'] as String? ?? '', expires: _fromMillis(j['expires']), validFor: Duration(seconds: (j['valid_secs'] as num?)?.toInt() ?? 0));
+}
+
+/// A Nearby invite this device sent (`group_invite_nearby`): the other device shows the same [words]; the person taps Invite only
+/// when they match ([SharingState.confirmGroupInvite]).
+class GroupNearbyInvite {
+  const GroupNearbyInvite({required this.id, required this.words, required this.expires, required this.validFor});
+
+  final String id;
+  final List<String> words;
+  final DateTime? expires;
+  final Duration validFor;
+
+  factory GroupNearbyInvite.fromJson(Map<String, dynamic> j) => GroupNearbyInvite(
+    id: j['invite'] as String? ?? '',
+    words: [for (final w in (j['words'] as List?) ?? const []) '$w'],
+    expires: _fromMillis(j['expires']),
+    validFor: Duration(seconds: (j['valid_secs'] as num?)?.toInt() ?? 0),
+  );
+}
+
+/// How a member's place stands.
+enum GroupPositionState {
+  /// Sharing, heard from in the last 30 minutes.
+  live,
+
+  /// Sharing, not heard from for 30 minutes (the place is where it was then), or a pause that ran out with nothing new heard.
+  lastKnown,
+
+  /// The member paused: no place; [GroupPosition.until] says until when.
+  paused,
+
+  /// The member stopped sharing: no place.
+  off;
+
+  static GroupPositionState parse(Object? v) => switch (v) {
+    'live' => live,
+    'last_known' => lastKnown,
+    'paused' => paused,
+    _ => off,
+  };
+}
+
+/// One member's position in a group (one row of `group_positions`). [lat] and [lon] are null when there is no place to show (paused,
+/// off, or this device with no fix yet).
+class GroupPosition {
+  const GroupPosition({
+    required this.dev,
+    required this.name,
+    required this.thisDevice,
+    required this.state,
+    required this.precision,
+    this.lat,
+    this.lon,
+    this.accuracyM,
+    this.at,
+    this.until,
+    this.hops = 0,
+  });
+
+  final String dev;
+  final String? name;
+  final bool thisDevice;
+  final GroupPositionState state;
+  final GroupPrecision precision;
+  final double? lat;
+  final double? lon;
+
+  /// The accuracy in metres (the top of its class); for [GroupPrecision.approx] the size of the area to draw is at least this.
+  final double? accuracyM;
+
+  /// When the place was taken (the member's own clock).
+  final DateTime? at;
+
+  /// When a pause ends; null for no end time or when not paused.
+  final DateTime? until;
+
+  /// How many hops away the member's record came from.
+  final int hops;
+
+  bool get hasPlace => lat != null && lon != null;
+
+  factory GroupPosition.fromJson(Object? json) {
+    final j = _map(json);
+    return GroupPosition(
+      dev: j['dev'] as String? ?? '',
+      name: j['name'] as String?,
+      thisDevice: j['this_device'] == true,
+      state: GroupPositionState.parse(j['state']),
+      precision: GroupPrecision.parse(j['precision']),
+      lat: (j['lat'] as num?)?.toDouble(),
+      lon: (j['lon'] as num?)?.toDouble(),
+      accuracyM: (j['acc'] as num?)?.toDouble(),
+      at: _fromSeconds(j['t']),
+      until: _fromSeconds(j['until']),
+      hops: (j['hops'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  /// The rows of a `group_positions` answer.
+  static List<GroupPosition> listFrom(Map<String, dynamic> answer) => [for (final p in (answer['positions'] as List?) ?? const []) GroupPosition.fromJson(p)];
+}
+
+/// What `group_positions` answered: the counter ([rev], the same number `status` gives as `positions_rev` when nothing changed since)
+/// and the rows.
+class GroupPositions {
+  const GroupPositions({required this.rev, required this.positions});
+
+  final int rev;
+  final List<GroupPosition> positions;
+
+  factory GroupPositions.fromJson(Map<String, dynamic> j) => GroupPositions(rev: (j['rev'] as num?)?.toInt() ?? 0, positions: GroupPosition.listFrom(j));
+}

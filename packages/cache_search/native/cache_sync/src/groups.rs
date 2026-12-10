@@ -148,6 +148,8 @@ pub(crate) struct Groups {
     /// The invite code being shown (one at a time: a new one ends the last).
     code: Mutex<Option<GroupCode>>,
     code_gen: std::sync::atomic::AtomicU64,
+    /// Counts up whenever what `groups`, `group_members` or `group_invites` give may have changed (shown in `status` as `groups_rev`).
+    rev: std::sync::atomic::AtomicU64,
     /// Nearby invites this device made (waiting for the inviter's tap and the other device's answer), and ones it was given.
     invites_out: Mutex<Vec<InviteOut>>,
     invites_in: Mutex<Vec<InviteIn>>,
@@ -238,6 +240,7 @@ impl Groups {
                 locked: AtomicBool::new(locked),
                 code: Mutex::new(None),
                 code_gen: std::sync::atomic::AtomicU64::new(0),
+                rev: std::sync::atomic::AtomicU64::new(0),
                 invites_out: Mutex::new(Vec::new()),
                 invites_in: Mutex::new(Vec::new()),
                 events: Mutex::new(HashMap::new()),
@@ -254,7 +257,18 @@ impl Groups {
         self.pos.rev()
     }
 
+    /// Counts up whenever the groups, their members or the invites a call would give change (shown in `status` as `groups_rev`).
+    /// It counts every save, member event and Nearby invite coming or going; an invite running out of time does not count.
+    pub(crate) fn groups_rev(&self) -> u64 {
+        self.rev.load(Ordering::Relaxed)
+    }
+
+    fn bump(&self) {
+        self.rev.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn save(&self, saved: &Saved) -> Result<()> {
+        self.bump();
         if self.locked.load(Ordering::Relaxed) {
             bail!("the saved groups could not be read, so nothing is saved over them");
         }
@@ -1075,6 +1089,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     };
     if !join {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
+        inner.groups.bump();
         let (i2, id2) = (inner.clone(), id);
         inner.runtime.spawn(async move {
             let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true).await;
@@ -1098,6 +1113,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
+    inner.groups.bump();
     Ok(json!({"ok": true, "group": hex(&group)}))
 }
 
@@ -1112,6 +1128,7 @@ impl Inner {
         let mut ev = self.groups.events.lock().unwrap();
         let q = ev.entry(group).or_default();
         q.push_back(Event { t: now_ms(), kind, dev: dev.to_string(), name });
+        self.groups.bump();
         while q.len() > EVENTS_MAX {
             q.pop_front();
         }
@@ -1310,6 +1327,7 @@ impl Inner {
             let now = self.code_now();
             let mut v = self.groups.invites_in.lock().unwrap();
             v.retain(|i| now < i.expires_ms && i.id != r.id);
+            self.groups.bump();
             v.push(InviteIn { id: r.id, group: r.group, name: r.name, members: r.members, from: r.from, words: r.words, admin_dest: r.peer_dest, key: r.key, expires_ms: expires });
             while v.len() > INVITES_IN_MAX {
                 v.remove(0);
