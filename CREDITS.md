@@ -48,6 +48,11 @@ No data, library content or language model ships inside Cache. The maps, library
 - Google ML Kit text recognition (reads scanned PDF pages on Android when a PDF is added, through the cache_ocr package; com.google.mlkit:text-recognition 16.0.1 with its bundled Latin model, nothing downloaded at run time): used under the ML Kit Terms of Service, Copyright Google LLC. https://developers.google.com/ml-kit/terms
 - zxing-cpp 3.1.1 (reads the QR code when Cache scans a link code with the camera, through the flutter_zxing package; built into the app's native library, with its bundled libzint code writer, BSD-3-Clause, Copyright Robin Stuart and the Zint contributors): Apache-2.0, Copyright 2016 Nu-book Inc. and 2016 ZXing authors. https://github.com/zxing-cpp/zxing-cpp
 - LLVM libc++ (libc++_shared.so from the Android NDK): Apache-2.0 with LLVM exceptions.
+- espeak-ng and ucd-tools (the navigation voice's text-to-phoneme step, built into the app's native library cache_voice; the compiled English data is shipped with the app): GPL-3.0-or-later, Copyright the espeak-ng authors; ucd-tools Copyright Reece H. Dunn, with the Unicode data files under the Unicode license. Source: https://github.com/espeak-ng/espeak-ng at commit 212928b394a96e8fd2096616bfd54e17845c48f6 (ucd-tools is vendored in its tree, src/ucd-tools).
+- piper1-gpl v1.9.0 (Piper 1.5; the navigation voice's phonemizer is a Dart port of its espeakbridge.c, phonemize_espeak.py, voice.py, phoneme_ids.py and const.py): GPL-3.0-or-later, Copyright the Piper contributors. https://github.com/OHF-Voice/piper1-gpl
+- sherpa-onnx 2.0.4 (runs the navigation voice, through the sherpa_onnx package): Apache-2.0, Copyright Xiaomi Corporation and the sherpa-onnx contributors. https://github.com/k2-fsa/sherpa-onnx
+- ONNX Runtime 1.28.2 (inside sherpa-onnx's Android libraries: libonnxruntime.so, as the sherpa_onnx_android_arm64 package bundles it): MIT License, Copyright (c) Microsoft Corporation. https://github.com/microsoft/onnxruntime
+- Joe (the navigation voice, downloaded with the road routing data; Hugging Face rhasspy/piper-voices at commit 3aa81dc90fa03bbac332095ba85e1f705d495d13, en/en_US/joe/medium): the dataset is CC0 (https://github.com/OHF-Voice/voice-datasets); trained by the Piper project. Model card: "Finetuned from the rdh base model (medium quality; nl_BE, one Flemish speaker, CC0), with MRD and SDP. Default inference settings are noise_scale 0.5 and noise_w 0.333. Requires Piper 1.5 or higher." https://huggingface.co/rhasspy/piper-voices/tree/3aa81dc90fa03bbac332095ba85e1f705d495d13/en/en_US/joe/medium
 - Flutter and Dart (framework, engine and tools): BSD-3-Clause, Copyright the Flutter Authors and the Dart project authors. The licenses of the libraries inside the Flutter engine are listed under Open-source licenses.
 
 ## First-aid guide references
@@ -217,6 +222,12 @@ Taken from `app/pubspec.lock` (every package the app is built with, direct and i
 - saf_util 3.1.1: BSD-3-Clause (Copyright (c) 2023, Mgenware. All rights reserved.)
 - share_plus 13.3.1: BSD-3-Clause (Copyright 2017, the Flutter project authors. All rights reserved.)
 - share_plus_platform_interface 7.2.0: BSD-3-Clause (Copyright 2017 The Chromium Authors. All rights reserved.)
+- sherpa_onnx 2.0.4: Apache-2.0 (no copyright line in the package's license file; sherpa-onnx is by Xiaomi Corporation and the sherpa-onnx contributors)
+- sherpa_onnx_android_arm64 2.0.4: Apache-2.0 (no copyright line in the package's license file; carries the Android arm64 sherpa-onnx and ONNX Runtime libraries)
+- sherpa_onnx_android_armeabi 2.0.4: Apache-2.0 (no copyright line in the package's license file; not in the arm64-only Android build)
+- sherpa_onnx_android_x86 2.0.4: Apache-2.0 (no copyright line in the package's license file; not in the arm64-only Android build)
+- sherpa_onnx_android_x86_64 2.0.4: Apache-2.0 (no copyright line in the package's license file; not in the arm64-only Android build)
+- sherpa_onnx_ios 2.0.4: Apache-2.0 (no copyright line in the package's license file)
 - source_span 1.10.2: BSD-3-Clause (Copyright 2014, the Dart project authors.)
 - sqlite3 3.5.2: MIT (Copyright (c) 2020 Simon Binder)
 - stack_trace 1.12.1: BSD-3-Clause (Copyright 2014, the Dart project authors.)

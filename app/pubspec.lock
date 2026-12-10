@@ -85,6 +85,13 @@ packages:
       relative: true
     source: path
     version: "0.0.1"
+  cache_voice:
+    dependency: "direct main"
+    description:
+      path: "../packages/cache_voice"
+      relative: true
+    source: path
+    version: "0.0.1"
   camera:
     dependency: transitive
     description:
@@ -1162,6 +1169,82 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "7.2.0"
+  sherpa_onnx:
+    dependency: transitive
+    description:
+      name: sherpa_onnx
+      sha256: d890890e71eb3d3f32f40871df1b412e457bf82f1fd27094f7fdab0e285d8536
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.0.4"
+  sherpa_onnx_android_arm64:
+    dependency: transitive
+    description:
+      name: sherpa_onnx_android_arm64
+      sha256: "8aab5f9db91711210e61eb059ac9f15d674101f595136a96aa07fc9feab84e92"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.0.4"
+  sherpa_onnx_android_armeabi:
+    dependency: transitive
+    description:
+      name: sherpa_onnx_android_armeabi
+      sha256: bd7750930cfa8248eae0249ef360b93e4ca59f1f783ebb08d11205078ea9f12c
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.0.4"
+  sherpa_onnx_android_x86:
+    dependency: transitive
+    description:
+      name: sherpa_onnx_android_x86
+      sha256: "74559bcf881a3643e05c36043f48de6a329a3c061d1e1935c622129b019db3a0"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.0.4"
+  sherpa_onnx_android_x86_64:
+    dependency: transitive
+    description:
+      name: sherpa_onnx_android_x86_64
+      sha256: "9492bc2c14f1ad28bc338786371312ab852e0ddf9cea5f0bd21744f6d1dcca8e"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.0.4"
+  sherpa_onnx_ios:
+    dependency: transitive
+    description:
+      name: sherpa_onnx_ios
+      sha256: "80e6a595155acdcf12fa5027668b697979e97ae2b9cda05de640fa5b4e386a07"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.0.4"
+  sherpa_onnx_linux:
+    dependency: "direct overridden"
+    description:
+      path: "../packages/cache_voice/stubs/sherpa_onnx_linux"
+      relative: true
+    source: path
+    version: "2.0.4"
+  sherpa_onnx_macos:
+    dependency: "direct overridden"
+    description:
+      path: "../packages/cache_voice/stubs/sherpa_onnx_macos"
+      relative: true
+    source: path
+    version: "2.0.4"
+  sherpa_onnx_web:
+    dependency: "direct overridden"
+    description:
+      path: "../packages/cache_voice/stubs/sherpa_onnx_web"
+      relative: true
+    source: path
+    version: "2.0.4"
+  sherpa_onnx_windows:
+    dependency: "direct overridden"
+    description:
+      path: "../packages/cache_voice/stubs/sherpa_onnx_windows"
+      relative: true
+    source: path
+    version: "2.0.4"
   sky_engine:
     dependency: transitive
     description: flutter

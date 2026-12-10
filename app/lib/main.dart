@@ -75,6 +75,7 @@ import 'nav/notification_access.dart';
 import 'nav/nav_position.dart';
 import 'nav/nav_state.dart';
 import 'nav/travel_prefs.dart';
+import 'nav/voice/nav_voice.dart';
 import 'nav/speaker.dart';
 import 'nav/units.dart';
 import 'net/fetch.dart' show fetchText;
@@ -1044,6 +1045,8 @@ class _CacheAppState extends State<CacheApp> {
     showOnMap: (p, name) => nav.showPlace(MapPlace(id: 'place:${p.lat},${p.lon}', type: 'place', name: name, kind: '', address: p.label ?? '', lat: p.lat, lon: p.lon, matched: '', formats: const {})),
     openUrl: hub.openUrl,
   );
+  // The navigation voice: Joe on Android (the phone's own voice says what it cannot), the phone's own voice elsewhere (nav/voice).
+  late final NavVoice _navVoice = NavVoice.forApp(phoneVoice: FlutterTtsSpeaker(), android: plat.isAndroid, supportDir: () async => Directory(await appSupportPath()), policy: policy);
   // The map's search, routes and turn-by-turn guidance: on the core when it has them, on recorded answers for screenshots
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
@@ -1053,7 +1056,7 @@ class _CacheAppState extends State<CacheApp> {
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
         : CoreMapBackend(() => sources.core!, embedder: searchModel.embedder.call, isAvailable: () => sources.coreReady && sources.openedExtra.containsKey('routing')),
     location: location,
-    speaker: CarAwareSpeaker(FlutterTtsSpeaker(), car: () => _car, diagnostics: _diagnostics),
+    speaker: CarAwareSpeaker(_navVoice.speaker, car: () => _car, diagnostics: _diagnostics),
     positionSource: carDrive,
     simulatedDrive: () => carDrive.simulating,
     fmt: Fmt(unitsForLocale(WidgetsBinding.instance.platformDispatcher.locale)),
@@ -1119,6 +1122,7 @@ class _CacheAppState extends State<CacheApp> {
     // Making a ZIM's PDFs searchable on this device.
     pdfIndexShared = pdfIndex;
     _guidanceAwake;
+    unawaited(_navVoice.start(nav: nav, guiding: () => nav.guiding, routeShown: () => nav.routes.isNotEmpty, regions: regions, routingReady: () => regions.local.any((l) => l.routingState == 'ready')));
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
     _lifecycle = AppLifecycleListener(
