@@ -14,7 +14,7 @@ import 'voice_manager.dart';
 /// Joins the navigation voice to the rest of the app: the speaker the guidance talks to, the voice's download, and the loading of
 /// the engine while guidance runs.
 ///
-/// On Android [speaker] is a [PiperSpeaker] (the phone's own voice says what it cannot); elsewhere it is the phone's voice itself and
+/// On Android and iPhone [speaker] is a [PiperSpeaker] (the phone's own voice says what it cannot); elsewhere it is the phone's voice itself and
 /// nothing here does anything.
 ///
 /// Joe is downloaded with the routing data: whenever the phone has road routing for any region (and at start, if it already has it)
@@ -31,14 +31,15 @@ class NavVoice {
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
-  /// The navigation voice for the app: Piper on Android, [phoneVoice] on every other platform.
+  /// The navigation voice for the app: Piper on Android and iPhone, [phoneVoice] on every other platform.
+  /// [piper] is true where the Piper voice runs: Android and iPhone.
   factory NavVoice.forApp({
     required Speaker phoneVoice,
-    required bool android,
+    required bool piper,
     required Future<Directory> Function() supportDir,
     required DataPolicy policy,
   }) {
-    if (!android) return NavVoice(speaker: phoneVoice);
+    if (!piper) return NavVoice(speaker: phoneVoice);
     final manager = VoiceManager(
       supportDir: supportDir,
       fetcher: NetVoiceFetcher(),

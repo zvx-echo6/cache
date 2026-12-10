@@ -10,7 +10,7 @@ import 'package:ffi/ffi.dart';
 
 import 'espeak_clauses.dart';
 
-/// The C functions of libcache_voice.so.
+/// The C functions of libcache_voice.so (on iPhone, of the static library linked into the app).
 final class CacheVoiceBindings {
   CacheVoiceBindings(DynamicLibrary lib)
       : init = lib.lookupFunction<Int32 Function(Pointer<Utf8>, Pointer<Utf8>), int Function(Pointer<Utf8>, Pointer<Utf8>)>('cv_init'),
@@ -24,8 +24,10 @@ final class CacheVoiceBindings {
             'cv_release_memory'),
         heapAllocated = lib.lookupFunction<Int64 Function(), int Function()>('cv_heap_allocated');
 
-  /// Opens the library: [path] if given, else the CACHE_VOICE_LIB environment variable (tests), else the name the app bundles.
+  /// Opens the library: [path] if given, else the CACHE_VOICE_LIB environment variable (tests), else on iPhone the app itself (the
+  /// static library is linked into it, see ios/cache_voice.podspec), else the name the app bundles.
   factory CacheVoiceBindings.open([String? path]) {
+    if (path == null && Platform.environment['CACHE_VOICE_LIB'] == null && Platform.isIOS) return CacheVoiceBindings(DynamicLibrary.process());
     final p = path ?? Platform.environment['CACHE_VOICE_LIB'] ?? 'libcache_voice.so';
     return CacheVoiceBindings(DynamicLibrary.open(p));
   }

@@ -46,12 +46,12 @@ CV_API int cv_clauses_end_of_sentence(const cv_clauses *c, int i);
 CV_API void cv_clauses_free(cv_clauses *c);
 
 // Asks the C allocator to give freed memory back to the operating system (Android: mallopt M_PURGE_ALL and M_PURGE; glibc:
-// malloc_trim(0); elsewhere nothing). For after a large model has been freed. *purge_all and *purge (each may be NULL) get the
+// malloc_trim(0); Apple: malloc_zone_pressure_relief, reported as M_PURGE; elsewhere nothing). For after a large model has been freed. *purge_all and *purge (each may be NULL) get the
 // return code of M_PURGE_ALL (glibc: of malloc_trim) and of M_PURGE: 1 done, 0 refused, -1 not attempted on this platform.
 // Returns 1 when either did something, else 0.
 CV_API int cv_release_memory(int *purge_all, int *purge);
 
-// Bytes the C allocator has allocated and not freed (Android: mallinfo().uordblks; glibc: mallinfo2().uordblks), or -1 where
+// Bytes the C allocator has allocated and not freed (Android: mallinfo().uordblks; glibc: mallinfo2().uordblks; Apple: mstats().bytes_used), or -1 where
 // that is not known. For logging.
 CV_API long long cv_heap_allocated(void);
 

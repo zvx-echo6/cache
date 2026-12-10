@@ -32,3 +32,6 @@ migrate_working_dir/
 /build/
 /coverage/
 
+
+# iOS native build output (ios/build-native.sh)
+/ios/native/
