@@ -406,15 +406,17 @@ class SharingState extends ChangeNotifier {
     if (before != null && before != count) onSettingsApplied?.call();
   }
 
-  /// Each shared folder's files and bytes as last seen with nothing pending: what a change is measured against.
-  final Map<String, (int, int)> _settled = {};
+  /// The last settled totals and index revision. The revision catches edits
+  /// whose size stays the same; totals keep older native cores compatible.
+  final Map<String, (int, int, String?)> _settled = {};
 
   void _noteShareChanges() {
     final changed = <String>{};
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
-      final now = (((sh['files'] as num?) ?? 0).toInt(), ((sh['bytes'] as num?) ?? 0).toInt());
+      final revision = sh['revision'];
+      final now = (((sh['files'] as num?) ?? 0).toInt(), ((sh['bytes'] as num?) ?? 0).toInt(), revision is String ? revision : null);
       final before = _settled[id];
       // The first look only notes where the folder stands (what it held at start the app has read already), even mid-sync, so
       // what that sync brings is still a change when it settles.
@@ -1579,12 +1581,17 @@ class _WebDriver implements SharingDriver {
 
   @override
   Future<void> init() async {
+    if (_disposed) return;
     try {
       await _state();
-      if (_enabled) _startPoll();
     } catch (e) {
+      if (_disposed) return;
       s.error = 'Sharing could not start: ${e is CacheSearchException ? e.message : e}';
       s._changed();
+    } finally {
+      // This only reads the host's cache. Another tab may set sharing up, and
+      // an unavailable host may recover after the first request failed.
+      _startPoll();
     }
   }
 
@@ -1599,7 +1606,7 @@ class _WebDriver implements SharingDriver {
   }
 
   void _startPoll() {
-    _poll?.cancel();
+    if (_disposed || _poll != null) return;
     _ticks = 0;
     _poll = Timer.periodic(const Duration(seconds: 2), (_) => _tick());
     unawaited(refreshItems());
@@ -1607,7 +1614,7 @@ class _WebDriver implements SharingDriver {
 
   /// Every 2 s the state; every 10 s what each linked device holds.
   Future<void> _tick() async {
-    if (_reading) return;
+    if (_disposed || _reading) return;
     _reading = true;
     try {
       await refresh();
@@ -1619,6 +1626,7 @@ class _WebDriver implements SharingDriver {
 
   @override
   Future<void> refresh() async {
+    if (_disposed) return;
     try {
       await _state();
     } catch (_) {}
@@ -1626,12 +1634,14 @@ class _WebDriver implements SharingDriver {
 
   @override
   Future<void> refreshItems() async {
-    if (!_running) return;
+    if (_disposed || !_running) return;
     var changed = false;
     for (final k in s.shareKinds) {
       for (final id in k.shared().keys) {
+        if (_disposed) return;
         try {
           final r = await _op('sharing.call', {'method': 'share_items', 'args': {'id': id, 'depth': k.itemDepth[id] ?? 1}});
+          if (_disposed) return;
           s._listed[id] = [for (final i in (r['items'] as List? ?? const [])) (i as Map).cast<String, dynamic>()];
           changed = true;
         } catch (_) {}

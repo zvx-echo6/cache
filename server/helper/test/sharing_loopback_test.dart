@@ -15,6 +15,18 @@ import '../bin/sharing_host.dart';
 /// library fails the job instead of skipping). Without it the test is skipped, as `dart test` on a machine that has not built the core.
 const _noNetwork = <String, Object?>{'relay': false, 'dht': false, 'mdns': false, 'lookup': false, 'interval_secs': 5};
 
+/// Sync runs over Reticulum only, so each engine starts it, joined over loopback TCP as cache_sync's own tests do (tests/common/mod.rs): the
+/// host listens on a free port and the second engine connects to it. No rnsd, no Wi-Fi discovery and no network are needed.
+Future<({Map<String, Object?> host, Map<String, Object?> peer})> _loopback() async {
+  final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final addr = '127.0.0.1:${probe.port}';
+  await probe.close();
+  return (
+    host: {..._noNetwork, 'reticulum': true, 'rns_interfaces': {'tcp_listen': addr}},
+    peer: {..._noNetwork, 'reticulum': true, 'rns_interfaces': {'tcp_connect': addr}},
+  );
+}
+
 Future<void> until(bool Function() ok, String what, {int secs = 90}) async {
   final end = DateTime.now().add(Duration(seconds: secs));
   while (!ok()) {
@@ -31,6 +43,7 @@ void main() {
   test('the host links with a second engine and the two keep a shared kind the same; a download in progress is never offered', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');
     final tmp = Directory.systemTemp.createTempSync('sharing_loopback');
+    final net = await _loopback();
     final hosts = <SharingHost>[];
     SyncCore? b;
     try {
@@ -43,7 +56,7 @@ void main() {
       File('${data.path}/models/half.gguf.part').writeAsStringSync('a download in progress');
       File('${data.path}/models/.hidden').writeAsStringSync('never shared');
 
-      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: _noNetwork);
+      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: net.host);
       hosts.add(host);
       await host.setUp();
       expect(host.snapshot()['running'], true, reason: '${host.snapshot()['error']}');
@@ -52,7 +65,7 @@ void main() {
       // The second device: a bare engine, sharing the same kind under the same id into its own folder.
       final bDir = Directory('${tmp.path}/b/sync');
       final bModels = Directory('${tmp.path}/b/models')..createSync(recursive: true);
-      b = await SyncCore.open({'dir': bDir.path, 'name': 'Phone', ..._noNetwork}, libraryPath: lib);
+      b = await SyncCore.open({'dir': bDir.path, 'name': 'Phone', ...net.peer}, libraryPath: lib);
       await b.call('share_add', {'id': 'models', 'name': 'Models', 'path': bModels.path});
 
       // Linked through the host: the second device shows its code, the host's link_start takes it and the snapshot reports it.
@@ -83,7 +96,7 @@ void main() {
 
       // A restart of the host (the helper restarted): sharing starts again by itself and the link is still there.
       await host.stop();
-      final again = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: _noNetwork);
+      final again = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: net.host);
       hosts.add(again);
       await again.init();
       expect(again.snapshot()['running'], true, reason: '${again.snapshot()['error']}');
@@ -153,6 +166,7 @@ void main() {
   test('a file written again after the other device deleted it beats the delete and reaches the wiped side', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');
     final tmp = Directory.systemTemp.createTempSync('sharing_loopback_rewrite');
+    final net = await _loopback();
     final hosts = <SharingHost>[];
     SyncCore? b;
     try {
@@ -162,14 +176,14 @@ void main() {
       final note = File('${data.path}/models/note.md')
         ..createSync(recursive: true)
         ..writeAsStringSync('first version\n');
-      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: _noNetwork);
+      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: net.host);
       hosts.add(host);
       await host.setUp();
       expect(host.snapshot()['running'], true, reason: '${host.snapshot()['error']}');
       await host.setKind('models', true);
       final bDir = Directory('${tmp.path}/b/sync');
       final bModels = Directory('${tmp.path}/b/models')..createSync(recursive: true);
-      b = await SyncCore.open({'dir': bDir.path, 'name': 'Phone', ..._noNetwork}, libraryPath: lib);
+      b = await SyncCore.open({'dir': bDir.path, 'name': 'Phone', ...net.peer}, libraryPath: lib);
       await b.call('share_add', {'id': 'models', 'name': 'Models', 'path': bModels.path});
       final code = (await b.call('link_code'))['code'] as String;
       await host.invoke('sharing.link_start', {'code': code});
@@ -214,13 +228,14 @@ void main() {
   test('the Bookshelves log: the server\'s own log stays whole and its own while a Match device syncs, the other device\'s log arrives beside it, and a restored older copy on the other side never replaces it', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');
     final tmp = Directory.systemTemp.createTempSync('sharing_loopback_log');
+    final net = await _loopback();
     final hosts = <SharingHost>[];
     SyncCore? b;
     try {
       final data = Directory('${tmp.path}/data')..createSync();
       final support = Directory('${data.path}/app/support')..createSync(recursive: true);
       final docs = Directory('${data.path}/app/docs')..createSync(recursive: true);
-      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: _noNetwork);
+      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: net.host);
       hosts.add(host);
       await host.setUp();
       expect(host.snapshot()['running'], true, reason: '${host.snapshot()['error']}');
@@ -232,7 +247,7 @@ void main() {
 
       // The second device: a phone's Bookshelves folder with its own log, shared under the same id.
       final bBook = Directory('${tmp.path}/b/bookshelves')..createSync(recursive: true);
-      b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ..._noNetwork}, libraryPath: lib);
+      b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ...net.peer}, libraryPath: lib);
       final phoneId = (await b.call('status'))['id'] as String;
       final phoneLogText = '${[for (var i = 0; i < 3; i++) '{"ev":"title","n":$i}'].join('\n')}\n';
       File('${bBook.path}/log/$phoneId.jsonl')
@@ -313,6 +328,7 @@ void main() {
   test('settings: a phone-like device\'s event lands in the server\'s file, and a browser-style write of a server file arrives as a line on the other side', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');
     final tmp = Directory.systemTemp.createTempSync('sharing_loopback_settings');
+    final net = await _loopback();
     final hosts = <SharingHost>[];
     ServerSettingsSync? sync;
     SyncCore? b;
@@ -320,7 +336,7 @@ void main() {
       final data = Directory('${tmp.path}/data')..createSync();
       final support = Directory('${data.path}/app/support')..createSync(recursive: true);
       final docs = Directory('${data.path}/app/docs')..createSync(recursive: true);
-      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: _noNetwork);
+      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: net.host);
       hosts.add(host);
       await host.setUp();
       expect(host.snapshot()['running'], true, reason: '${host.snapshot()['error']}');
@@ -337,7 +353,7 @@ void main() {
       await sync.start();
 
       final bSettings = Directory('${tmp.path}/b/settings-sync')..createSync(recursive: true);
-      b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ..._noNetwork}, libraryPath: lib);
+      b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ...net.peer}, libraryPath: lib);
       final phoneId = (await b.call('status'))['id'] as String;
       await b.call('share_add', {'id': 'settings', 'name': 'Settings', 'path': bSettings.path});
       final code = (await b.call('link_code'))['code'] as String;
@@ -395,6 +411,7 @@ void main() {
   test('keys: a key ticked on the server arrives on the other side, and a key from the other side lands in the server\'s keystore file', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');
     final tmp = Directory.systemTemp.createTempSync('sharing_loopback_keys');
+    final net = await _loopback();
     final hosts = <SharingHost>[];
     ServerSettingsSync? sync;
     SyncCore? b;
@@ -402,7 +419,7 @@ void main() {
       final data = Directory('${tmp.path}/data')..createSync();
       final support = Directory('${data.path}/app/support')..createSync(recursive: true);
       final docs = Directory('${data.path}/app/docs')..createSync(recursive: true);
-      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: _noNetwork);
+      final host = SharingHost(dataDir: data, supportDir: support, docsDir: docs, deviceName: 'Server', libraryPath: lib, engineConfig: net.host);
       hosts.add(host);
       await host.setUp();
       expect(host.snapshot()['running'], true, reason: '${host.snapshot()['error']}');
@@ -425,7 +442,7 @@ void main() {
       host.onShareChanged = (ids) => sync!.shareChanged(ids);
       await sync.start();
 
-      b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ..._noNetwork}, libraryPath: lib);
+      b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ...net.peer}, libraryPath: lib);
       final code = (await b.call('link_code'))['code'] as String;
       await host.invoke('sharing.link_start', {'code': code});
       await until(() => (host.snapshot()['link'] as Map)['state'] != 'linking', 'the link');

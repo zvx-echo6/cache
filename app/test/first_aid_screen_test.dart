@@ -36,7 +36,7 @@ class _Rig {
 
   CprMetronome metronome({CprMode mode = CprMode.handsOnly}) => CprMetronome(feedback: feedback, mode: mode, now: () => clock.now, timer: clock.timer, keepAwake: awake.call);
 
-  Future<void> show(WidgetTester tester, {CprMode mode = CprMode.handsOnly, bool canCall = true}) async {
+  Future<void> show(WidgetTester tester, {CprMode mode = CprMode.handsOnly, bool canCall = true, bool? canVibrate}) async {
     tester.view.physicalSize = const Size(390, 844) * 3;
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -45,7 +45,7 @@ class _Rig {
     await tester.runAsync(prefs.init);
     await tester.pumpWidget(MaterialApp(
       theme: buildTheme(CacheThemeId.parchment),
-      home: CprScreen(prefs: prefs, metronome: metronome(mode: mode), canCall: canCall, openDialer: () async {
+      home: CprScreen(prefs: prefs, metronome: metronome(mode: mode), canCall: canCall, canVibrate: canVibrate, openDialer: () async {
         dials++;
         return true;
       }),
@@ -178,6 +178,20 @@ void main() {
   );
 
   group('the ready screen', () {
+    testWidgets('without vibration support only Sound is offered and the saved vibration preference is preserved', (tester) async {
+      final r = _Rig();
+      await r.show(tester, canVibrate: false);
+      expect(find.byKey(const ValueKey('cpr-vibration')), findsNothing);
+      expect(find.byKey(const ValueKey('cpr-sound')), findsOneWidget);
+      expect(r.prefs.vibration, isTrue);
+      await tester.tap(find.byKey(const ValueKey('cpr-start')));
+      await r.advance(tester, const Duration(seconds: 2));
+      expect(r.feedback.ticks, greaterThan(1));
+      expect(r.feedback.buzzes, 0);
+      expect(r.prefs.vibration, isTrue, reason: 'a browser must not change the phone preference');
+      await r.done(tester);
+    });
+
     testWidgets('the mode switch (Hands-only chosen, with its check mark), Start, the reminder, Call, the toggles and the source line', (tester) async {
       final r = _Rig();
       await r.show(tester);

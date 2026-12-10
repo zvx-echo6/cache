@@ -20,6 +20,7 @@
 //!   A canceled job (`DELETE`) throws the part file away. A paused job is still "active": asking for its address again gives it.
 //! - **Uploads** (`POST /api/library/upload`) stream the request body to `<data>/tmp/up-<random>.part` without holding it in memory.
 //! - **Items** (`GET /api/library/items`, `DELETE /api/library/items/{id}`) list and remove what is on the server.
+//! - **Item icons** (`POST /api/library/items/{id}/icon`) replace an installed item's icon while holding its install/remove lock.
 //! - **Space** (`GET /api/library/space`): free and total bytes of the disk the data folder is on.
 //! - **Storage** (`GET /api/library/storage`): the bytes the server keeps for each kind the phone's Storage page lists, measured from
 //!   the server's folders as the phone measures its own.
@@ -34,6 +35,7 @@ use crate::fetch::{self, FetchError};
 use crate::fetch_scope::{address_ok, guarded_agent, Policy, Scope};
 use crate::helper::Helper;
 use crate::metalink;
+use base64::Engine;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use ring::digest;
@@ -197,6 +199,9 @@ pub struct LibraryOptions {
     pub fetch_deadline: Option<Duration>,
 }
 
+#[cfg(test)]
+type ItemLockObserver = Box<dyn FnOnce(&str, &Arc<Mutex<()>>) + Send>;
+
 pub struct Library {
     data: PathBuf,
     /// The server's own app log (`GET /api/log`).
@@ -215,6 +220,10 @@ pub struct Library {
     /// The cancel flag of the job that is running.
     running: Mutex<Option<(String, Arc<AtomicBool>)>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    #[cfg(test)]
+    icon_after_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    item_lock_observer: Mutex<Option<ItemLockObserver>>,
     wake: tokio::sync::Notify,
     worker_started: AtomicBool,
 }
@@ -401,6 +410,10 @@ impl Library {
             jobs: Mutex::new(jobs),
             running: Mutex::new(None),
             locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            icon_after_check: Mutex::new(None),
+            #[cfg(test)]
+            item_lock_observer: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             worker_started: AtomicBool::new(false),
         });
@@ -445,12 +458,17 @@ impl Library {
         self.data.join("app").join("support").join("indexes").join(format!("{name}.idx"))
     }
 
-    /// Run `f` holding the exclusive lock of one item (`zim:<file name>`).
+    /// Run `f` holding the exclusive lock of one item (`<kind>:<file name>`).
     fn with_item_lock<T>(&self, key: &str, f: impl FnOnce() -> T) -> T {
         let m = {
             let mut l = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             l.entry(key.to_string()).or_default().clone()
         };
+        #[cfg(test)]
+        {
+            let observe = self.item_lock_observer.lock().unwrap().take();
+            if let Some(observe) = observe { observe(key, &m); }
+        }
         let _g = m.lock().unwrap_or_else(|e| e.into_inner());
         f()
     }
@@ -1153,6 +1171,92 @@ impl Library {
         out
     }
 
+    /// A bounded PNG for an opaque installed-item id. The lookup selects the
+    /// item; the existence check and atomic write share its deletion/install lock.
+    pub async fn set_item_icon(self: &Arc<Self>, id: &str, body: &[u8]) -> Result<Value, ApiErr> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct IconBody { png: String }
+        if body.len() > 1 << 20 {
+            return Err(api_err(413, "too_large", "The icon is too large."));
+        }
+        let upload: IconBody = serde_json::from_slice(body).map_err(|_| api_err(400, "invalid", "A base64 PNG is required."))?;
+        if upload.png.len() > (MAX_ICON_BYTES as usize).div_ceil(3) * 4 {
+            return Err(api_err(413, "too_large", "The icon is too large."));
+        }
+        let png = base64::engine::general_purpose::STANDARD.decode(upload.png).map_err(|_| api_err(400, "invalid", "A base64 PNG is required."))?;
+        if png.len() as u64 > MAX_ICON_BYTES {
+            return Err(api_err(413, "too_large", "The icon is too large."));
+        }
+        // The browser decodes and normalizes the picture. Keep the server-side
+        // storage contract bounded as well; this is a header/size check, not a decoder.
+        if png.len() < 45 || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") ||
+            !png.ends_with(b"\0\0\0\0IEND\xaeB`\x82") {
+            return Err(api_err(400, "invalid", "A PNG icon is required."));
+        }
+        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        if width == 0 || height == 0 || width > 256 || height > 256 {
+            return Err(api_err(400, "invalid", "The icon must fit within 256 pixels."));
+        }
+        let (me, id) = (self.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let item = scan_items(&me.data, &me.zims_dir(), &me.libs_dir()).into_iter()
+                .find(|item| item["id"].as_str() == Some(id.as_str()))
+                .ok_or_else(|| api_err(404, "not_found", "no such item"))?;
+            let kind = item["kind"].as_str().unwrap_or("");
+            let name = item["name"].as_str().unwrap_or("");
+            me.set_item_icon_file(&id, kind, name, &png)?;
+            Ok(json!({"saved": true, "id": id}))
+        }).await.unwrap_or_else(|e| Err(api_err(500, "server_error", e.to_string())))
+    }
+
+    fn set_item_icon_file(&self, id: &str, kind: &str, name: &str, png: &[u8]) -> Result<(), ApiErr> {
+        self.with_item_lock(&format!("{kind}:{name}"), || {
+            if !matches!(kind, "zim" | "library") || sanitize_name(name, kind).ok().as_deref() != Some(name) {
+                return Err(api_err(400, "invalid", "invalid item"));
+            }
+            if item_id(kind, name) != id {
+                return Err(api_err(404, "not_found", "no such item"));
+            }
+            let root = if kind == "zim" { self.zims_dir() } else { self.libs_dir() };
+            let target = root.join(name);
+            let metadata = std::fs::symlink_metadata(&target).map_err(|_| api_err(404, "not_found", "no such item"))?;
+            if (kind == "zim" && !metadata.file_type().is_file()) ||
+                (kind == "library" && (!metadata.file_type().is_dir() || !target.join("shard").is_dir())) {
+                return Err(api_err(404, "not_found", "no such item"));
+            }
+            let docs = self.data.join("app").join("docs").canonicalize().map_err(|_| api_err(404, "not_found", "no such item"))?;
+            let real = target.canonicalize().map_err(|_| api_err(404, "not_found", "no such item"))?;
+            if !real.starts_with(&docs) {
+                return Err(api_err(400, "invalid", "the item is outside the application folder"));
+            }
+            #[cfg(test)]
+            {
+                let hook = self.icon_after_check.lock().unwrap().take();
+                if let Some(hook) = hook { hook(); }
+            }
+            let dest = if kind == "zim" { root.join(format!("{name}.icon.png")) } else { target.join("icon.png") };
+            // Never create a parent directory. create_new prevents following an
+            // existing temporary-file symlink; rename replaces a final symlink itself.
+            let tmp = dest.with_file_name(format!(".icon-{}.tmp", random_hex()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp).map_err(|e| api_err(500, "server_error", e.to_string()))?;
+            let mut guard = PartGuard(Some(tmp.clone()));
+            file.write_all(png).and_then(|_| file.sync_all()).map_err(|e| api_err(500, "server_error", e.to_string()))?;
+            drop(file);
+            std::fs::rename(&tmp, &dest).map_err(|e| api_err(500, "server_error", e.to_string()))?;
+            guard.keep();
+            Ok(())
+        })
+    }
+
     /// `DELETE /api/library/items/{id}`: the files, the sidecars and the index folder, then a rescan.
     pub async fn remove_item(self: &Arc<Self>, id: &str) -> Result<Value, ApiErr> {
         let (data, zims, libs) = (self.data.clone(), self.zims_dir(), self.libs_dir());
@@ -1387,6 +1491,135 @@ fn fetch_icon(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct IconDir(PathBuf);
+
+    impl IconDir {
+        fn new() -> Self {
+            let dir = Self(std::env::temp_dir().join(format!("cache-icon-{}-{}", std::process::id(), random_hex())));
+            std::fs::create_dir_all(dir.0.join("app/docs/zims")).unwrap();
+            std::fs::create_dir_all(dir.0.join("app/docs/libraries")).unwrap();
+            dir
+        }
+
+        fn install(&self, kind: &str, name: &str) -> (PathBuf, PathBuf) {
+            if kind == "zim" {
+                let target = self.0.join("app/docs/zims").join(name);
+                std::fs::write(&target, b"zim").unwrap();
+                let icon = target.with_file_name(format!("{name}.icon.png"));
+                (target, icon)
+            } else {
+                let target = self.0.join("app/docs/libraries").join(name);
+                std::fs::create_dir_all(target.join("shard")).unwrap();
+                let icon = target.join("icon.png");
+                (target, icon)
+            }
+        }
+    }
+
+    impl Drop for IconDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn item_icon_write_and_delete_share_the_item_lock() {
+        use std::sync::mpsc;
+
+        for (kind, name) in [("zim", "maps.zim"), ("library", "guide")] {
+            let dir = IconDir::new();
+            let lib = Library::new(dir.0.clone(), None);
+            let (target, icon) = dir.install(kind, name);
+            let key = format!("{kind}:{name}");
+            let (checked_tx, checked_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *lib.icon_after_check.lock().unwrap() = Some(Box::new(move || {
+                checked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            let writer_lib = lib.clone();
+            let writer = std::thread::spawn(move || writer_lib.set_item_icon_file(&item_id(kind, name), kind, name, b"new icon"));
+            checked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Observe the actual production lock while the writer is paused
+            // after checking existence. The real deletion must request this
+            // same, still-held mutex before either operation can finish.
+            let held = lib.locks.lock().unwrap().get(&key).unwrap().clone();
+            assert!(held.try_lock().is_err(), "the writer must keep the item lock through rename");
+            let (delete_tx, delete_rx) = mpsc::channel();
+            *lib.item_lock_observer.lock().unwrap() = Some(Box::new(move |requested, mutex| {
+                assert_eq!(requested, key);
+                assert!(Arc::ptr_eq(mutex, &held), "deletion must use the writer's actual mutex");
+                assert!(mutex.try_lock().is_err());
+                delete_tx.send(()).unwrap();
+            }));
+            let delete_lib = lib.clone();
+            let deletion = std::thread::spawn(move || delete_lib.remove_files(kind, name));
+            delete_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            release_tx.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+            deletion.join().unwrap().unwrap();
+            assert!(!target.exists() && !icon.exists(), "deletion must leave no item or icon");
+
+            // Reverse the interleaving: a writer has selected the item and
+            // reached its lock, but deletion completes before it acquires it.
+            // Its existence check must run inside that lock and reject the
+            // now-missing item without creating directories or sidecars.
+            dir.install(kind, name);
+            let (waiting_tx, waiting_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            *lib.item_lock_observer.lock().unwrap() = Some(Box::new(move |_, _| {
+                waiting_tx.send(()).unwrap();
+                proceed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            let writer_lib = lib.clone();
+            let writer = std::thread::spawn(move || writer_lib.set_item_icon_file(&item_id(kind, name), kind, name, b"late icon"));
+            waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            lib.remove_files(kind, name).unwrap();
+            proceed_tx.send(()).unwrap();
+            assert_eq!(writer.join().unwrap().unwrap_err().status, 404);
+            assert!(!target.exists() && !icon.exists());
+        }
+    }
+
+    #[test]
+    fn item_icon_rejects_missing_and_invalid_targets() {
+        let dir = IconDir::new();
+        let lib = Library::new(dir.0.clone(), None);
+        for (kind, name) in [("unknown", "guide"), ("library", "../escape"), ("library", ".hidden"), ("zim", "folder/maps.zim"), ("zim", "maps")] {
+            assert_eq!(lib.set_item_icon_file(&item_id(kind, name), kind, name, b"icon").unwrap_err().status, 400);
+        }
+        for (kind, name) in [("library", "absent"), ("zim", "absent.zim")] {
+            assert_eq!(lib.set_item_icon_file(&item_id(kind, name), kind, name, b"icon").unwrap_err().status, 404);
+        }
+        std::fs::create_dir_all(dir.0.join("app/docs/libraries/no-shard")).unwrap();
+        std::fs::create_dir_all(dir.0.join("app/docs/zims/directory.zim")).unwrap();
+        assert_eq!(lib.set_item_icon_file(&item_id("library", "no-shard"), "library", "no-shard", b"icon").unwrap_err().status, 404);
+        assert_eq!(lib.set_item_icon_file(&item_id("zim", "directory.zim"), "zim", "directory.zim", b"icon").unwrap_err().status, 404);
+        let (_, unchanged) = dir.install("library", "guide");
+        assert_eq!(lib.set_item_icon_file("library-wrong-id", "library", "guide", b"icon").unwrap_err().status, 404);
+        assert!(!unchanged.exists());
+        assert!(!dir.0.join("app/docs/libraries/absent").exists());
+        assert!(!dir.0.join("app/docs/zims/absent.zim.icon.png").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = IconDir::new();
+            let (outside_item, outside_icon) = outside.install("library", "guide");
+            symlink(&outside_item, dir.0.join("app/docs/libraries/linked")).unwrap();
+            assert_eq!(lib.set_item_icon_file(&item_id("library", "linked"), "library", "linked", b"icon").unwrap_err().status, 404);
+            assert!(!outside_icon.exists());
+
+            // A root redirected outside docs also cannot turn an installed
+            // item's opaque id into permission to write outside the app root.
+            let zims = dir.0.join("app/docs/zims");
+            std::fs::remove_dir_all(&zims).unwrap();
+            outside.install("zim", "maps.zim");
+            symlink(outside.0.join("app/docs/zims"), &zims).unwrap();
+            assert_eq!(lib.set_item_icon_file(&item_id("zim", "maps.zim"), "zim", "maps.zim", b"icon").unwrap_err().status, 400);
+            assert!(!outside.0.join("app/docs/zims/maps.zim.icon.png").exists());
+        }
+    }
 
     #[test]
     fn names_are_made_safe() {

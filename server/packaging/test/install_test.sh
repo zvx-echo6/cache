@@ -14,6 +14,8 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 INSTALL_SH=$HERE/../install.sh
 NEW_UNIT=$HERE/../cache.service
+NEW_LAUNCHER=$HERE/../cache-open
+NEW_DESKTOP=$HERE/../co.cache.Cache.desktop
 SH=${SH:-sh}
 
 [ "$(id -u)" -ne 0 ] || { echo "install_test.sh: run this as a normal user, not root" >&2; exit 2; }
@@ -85,6 +87,7 @@ case "$1" in
 esac
 exit 0'
     stub chown 'inside "$@"; log "chown $*"'
+    stub update-desktop-database 'inside "$@"; log "update-desktop-database $*"'
     stub runuser 'inside "$@"; log "runuser $*"; while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
     stub groupadd 'log "groupadd $*"; for n; do :; done; echo "$n:x:'"$ME_GID"':" >>"$R/fake/group"'
     stub useradd 'log "useradd $*"; for n; do :; done; echo "$n:x:'"$ME_UID"':'"$ME_GID"'::/nonexistent:/usr/sbin/nologin" >>"$R/fake/passwd"'
@@ -134,11 +137,12 @@ EOF
     CACHE_INSTALL_UNIT=$R/etc/systemd/system/cache.service
     CACHE_INSTALL_ETC=$R/etc/cache-app
     CACHE_INSTALL_LOGIN_DEFS=$R/fake/login.defs
-    export CACHE_INSTALL_OPT CACHE_INSTALL_DATA CACHE_INSTALL_UNIT CACHE_INSTALL_ETC CACHE_INSTALL_LOGIN_DEFS
-    for p in "$CACHE_INSTALL_OPT" "$CACHE_INSTALL_DATA" "$CACHE_INSTALL_UNIT" "$CACHE_INSTALL_ETC" "$CACHE_INSTALL_LOGIN_DEFS"; do
+    CACHE_INSTALL_APPLICATIONS=$R/usr/local/share/applications
+    export CACHE_INSTALL_OPT CACHE_INSTALL_DATA CACHE_INSTALL_UNIT CACHE_INSTALL_ETC CACHE_INSTALL_LOGIN_DEFS CACHE_INSTALL_APPLICATIONS
+    for p in "$CACHE_INSTALL_OPT" "$CACHE_INSTALL_DATA" "$CACHE_INSTALL_UNIT" "$CACHE_INSTALL_ETC" "$CACHE_INSTALL_LOGIN_DEFS" "$CACHE_INSTALL_APPLICATIONS"; do
         case $(realpath -m -- "$p") in "$R"/*) ;; *) echo "install_test.sh: $p is outside the test root" >&2; exit 2 ;; esac
     done
-    mkdir -p "$(dirname "$CACHE_INSTALL_UNIT")"
+    mkdir -p "$(dirname "$CACHE_INSTALL_UNIT")" "$R/usr"
     : >"$R/calls.log"
 }
 
@@ -161,6 +165,39 @@ EOF
     cp "$3" "$t/cache.service"
     cp "$INSTALL_SH" "$t/install.sh"
     tar -czf "$1" -C "$t" .
+}
+
+# A current package uses the same receipt format as server-release.yml. Keep make_tarball receipt-free so the original
+# install/upgrade/rollback cases also prove that releases from before receipts remain usable.
+seal_receipt() { # seal_receipt <unpacked folder>
+    (
+        cd "$1"
+        find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+    )
+}
+make_receipt_tarball() { # make_receipt_tarball <file> <version>
+    make_tarball "$1" "$2" "$NEW_UNIT"
+    receipt_root=$R/build/$2
+    printf '%s\n' '1234567890abcdef1234567890abcdef12345678' >"$receipt_root/SOURCE"
+    cp "$receipt_root/SOURCE" "$receipt_root/web/SOURCE"
+    uname -m >"$receipt_root/ARCH"
+    printf 'source: %s\narchitecture: %s\n' "$(cat "$receipt_root/SOURCE")" "$(uname -m)" >"$receipt_root/BUILD-INFO.txt"
+    # Manifest handling must preserve paths containing spaces, as packaged web assets can.
+    printf 'font asset\n' >"$receipt_root/web/font fallback.js"
+    seal_receipt "$receipt_root"
+    tar -czf "$1" -C "$receipt_root" .
+}
+
+# A package with the new desktop integration, otherwise the same tiny test programs. Legacy fixtures above deliberately
+# keep both desktop files absent to prove old releases remain installable and rollback-compatible.
+make_desktop_tarball() { # make_desktop_tarball <file> <version>
+    make_tarball "$1" "$2" "$NEW_UNIT"
+    desktop_root=$R/build/$2
+    cp "$NEW_LAUNCHER" "$desktop_root/cache-open"
+    cp "$NEW_DESKTOP" "$desktop_root/co.cache.Cache.desktop"
+    # The installer must make these executable/readable even if an archive did not keep the normal modes.
+    chmod 600 "$desktop_root/cache-open" "$desktop_root/co.cache.Cache.desktop"
+    tar -czf "$1" -C "$desktop_root" .
 }
 
 # the unit of a release from before this change: runs as the cache user, no marker
@@ -208,7 +245,7 @@ with_sudo() { # with_sudo <account> <command...>: as if run through sudo by <acc
 }
 # An install.sh that does not take its paths from CACHE_INSTALL_* would work on the real /opt, /var/lib and /etc: never run it.
 takes_test_paths() {
-    for v in OPT DATA UNIT ETC LOGIN_DEFS; do grep -q "\${CACHE_INSTALL_$v:-" "$INSTALL_SH" || return 1; done
+    for v in OPT DATA UNIT ETC LOGIN_DEFS APPLICATIONS; do grep -q "\${CACHE_INSTALL_$v:-" "$INSTALL_SH" || return 1; done
 }
 refuse_unsafe() {
     takes_test_paths && return 1
@@ -253,6 +290,34 @@ no_server_word() { ! printf '%s\n' "$OUT" | grep -qi server; }
 no_guard_hit() { not_logged '^GUARD'; }
 nothing_changed() { [ ! -e "$CACHE_INSTALL_OPT" ] && [ ! -e "$CACHE_INSTALL_DATA" ] && not_logged '^systemctl'; }
 show() { printf '%s\n' "$OUT" | sed 's/^/    | /'; }
+
+# Capture the existing programs (including the rollback copy), settings, identities, unit and account records. The package
+# build folder is outside this snapshot. A rejected candidate may use a temporary unpack folder, but must clean it up.
+installed_state() {
+    (
+        cd "$R"
+        find opt var etc usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+        find opt var etc usr -type l -printf '%p -> %l\n' | LC_ALL=C sort
+    )
+}
+prepare_receipt_update() {
+    old_layout
+    make_tarball "$R/installed.tgz" 0.1.0+installed "$NEW_UNIT"
+    with_sudo alice run "$R/installed.tgz"
+    check "the existing install is ready" rc_ok
+    INSTALLED_BEFORE=$(installed_state)
+    : >"$R/calls.log"
+    make_receipt_tarball "$R/receipt.tgz" 0.1.0+1234567
+}
+receipt_update_refused() { # receipt_update_refused <expected diagnostic>
+    with_sudo alice run "$R/receipt.tgz"
+    check "the invalid package is refused (exit $RC)" rc_fail
+    check "the package error is identified" has "$1"
+    check "current, previous, data, auth, identity and service files are unchanged" [ "$(installed_state)" = "$INSTALLED_BEFORE" ]
+    check "no service command runs" not_logged '^systemctl'
+    check "ownership is not changed" not_logged '^chown'
+    check "the unpacked candidate is cleaned up" [ -z "$(find "$CACHE_INSTALL_OPT/releases" -name '.unpack.*' -print)" ]
+}
 
 start_case() {
     CASE=$1
@@ -525,6 +590,232 @@ run --repair "$R/new.tgz"
 check "--repair with a tarball is refused" rc_fail
 run --repair --user alice
 check "--repair with --user is refused" rc_fail
+end_case "$f0"
+
+f0=$FAIL
+start_case 14 "a complete current package receipt installs and preserves the rollback release"
+prepare_receipt_update
+with_sudo alice run "$R/receipt.tgz"
+check "it succeeds (exit $RC)" rc_ok
+check "the new release is current" [ "$(readlink "$CACHE_INSTALL_OPT/current")" = "$CACHE_INSTALL_OPT/releases/0.1.0+1234567" ]
+check "the existing release is previous" [ "$(readlink "$CACHE_INSTALL_OPT/previous")" = "$CACHE_INSTALL_OPT/releases/0.1.0+installed" ]
+check "the package receipt is retained" cmp -s "$receipt_root/SHA256SUMS" "$CACHE_INSTALL_OPT/current/SHA256SUMS"
+check "the linked identity is unchanged" [ "$(cat "$CACHE_INSTALL_DATA/sync/identity.key")" = 'the device key' ]
+end_case "$f0"
+
+f0=$FAIL
+start_case 15 "a package for the other supported architecture is rejected before replacing an install"
+prepare_receipt_update
+case "$(uname -m)" in x86_64) echo aarch64 ;; *) echo x86_64 ;; esac >"$receipt_root/ARCH"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package architecture'
+end_case "$f0"
+
+f0=$FAIL
+start_case 16 "changed web bytes are rejected even though the tarball extracts normally"
+prepare_receipt_update
+printf 'changed payload\n' >>"$receipt_root/web/index.html"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package checksums'
+end_case "$f0"
+
+f0=$FAIL
+start_case 17 "a manifest that omits a file is rejected"
+prepare_receipt_update
+sed '\|  ./web/index.html$|d' "$receipt_root/SHA256SUMS" >"$R/partial-sums"
+mv "$R/partial-sums" "$receipt_root/SHA256SUMS"
+# All of the listed files still match: checking only the manifest's entries is insufficient.
+check "the partial manifest's listed hashes are valid" sh -c 'cd "$1" && sha256sum --strict --check SHA256SUMS >/dev/null' sh "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package checksums'
+end_case "$f0"
+
+f0=$FAIL
+start_case 18 "an extra file not covered by the manifest is rejected"
+prepare_receipt_update
+printf 'unlisted payload\n' >"$receipt_root/web/extra.js"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'package checksums'
+end_case "$f0"
+
+f0=$FAIL
+start_case 19 "web and native sources must agree even when every checksum matches"
+prepare_receipt_update
+printf '%s\n' 'abcdef1234567890abcdef1234567890abcdef12' >"$receipt_root/web/SOURCE"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'web and native sources differ'
+end_case "$f0"
+
+f0=$FAIL
+start_case 20 "a source receipt must contain a full commit id"
+prepare_receipt_update
+printf '%s\n' '1234567' >"$receipt_root/SOURCE"
+cp "$receipt_root/SOURCE" "$receipt_root/web/SOURCE"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'SOURCE is not a full commit id'
+end_case "$f0"
+
+for missing_receipt in SOURCE ARCH BUILD-INFO.txt web/SOURCE SHA256SUMS; do
+    f0=$FAIL
+    start_case "21-$(printf %s "$missing_receipt" | tr / -)" "a receipt missing $missing_receipt is not treated as a legacy package"
+    prepare_receipt_update
+    rm "$receipt_root/$missing_receipt"
+    tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+    receipt_update_refused "receipt is incomplete: $missing_receipt"
+    end_case "$f0"
+done
+
+f0=$FAIL
+start_case 22 "symbolic links are not silently omitted from a current package's receipt"
+prepare_receipt_update
+ln -s SOURCE "$receipt_root/web/unlisted-link"
+seal_receipt "$receipt_root"
+tar -czf "$R/receipt.tgz" -C "$receipt_root" .
+receipt_update_refused 'cannot cover symbolic links or special files'
+end_case "$f0"
+
+f0=$FAIL
+start_case 23 "desktop integration installs without changing unrelated entries or MIME defaults"
+old_layout
+mkdir -p "$CACHE_INSTALL_APPLICATIONS" "$R/home/alice/.config"
+printf '[Desktop Entry]\nName=Unrelated app\n' >"$CACHE_INSTALL_APPLICATIONS/unrelated.desktop"
+printf '[Default Applications]\nx-scheme-handler/cachelink=unrelated.desktop;\n' >"$R/home/alice/.config/mimeapps.list"
+cp "$CACHE_INSTALL_APPLICATIONS/unrelated.desktop" "$R/unrelated.before"
+cp "$R/home/alice/.config/mimeapps.list" "$R/defaults.before"
+make_desktop_tarball "$R/desktop.tgz" 0.1.0+desktop
+with_sudo alice run "$R/desktop.tgz"
+check "the desktop-enabled package installs" rc_ok
+check "the exact packaged desktop entry is installed" cmp -s "$NEW_DESKTOP" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+check "the packaged launcher is made executable" [ "$(stat -c %a "$CACHE_INSTALL_OPT/current/cache-open")" = 755 ]
+check "the release desktop entry is made readable" [ "$(stat -c %a "$CACHE_INSTALL_OPT/current/co.cache.Cache.desktop")" = 644 ]
+check "the installed desktop entry is readable" [ "$(stat -c %a "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop")" = 644 ]
+check "the association database refresh stays inside the test root" logged "^update-desktop-database $CACHE_INSTALL_APPLICATIONS\$"
+check "the unrelated application is unchanged" cmp -s "$R/unrelated.before" "$CACHE_INSTALL_APPLICATIONS/unrelated.desktop"
+check "the user's selected MIME default is unchanged" cmp -s "$R/defaults.before" "$R/home/alice/.config/mimeapps.list"
+check "no desktop URL is opened" not_logged 'xdg-open'
+end_case "$f0"
+
+f0=$FAIL
+start_case 24 "an update uses the new release's desktop entry"
+old_layout
+make_desktop_tarball "$R/desktop.tgz" 0.1.0+desktop
+with_sudo alice run "$R/desktop.tgz"
+make_desktop_tarball "$R/next.tgz" 0.1.0+next
+printf 'X-Cache-Test-Release=next\n' >>"$desktop_root/co.cache.Cache.desktop"
+tar -czf "$R/next.tgz" -C "$desktop_root" .
+with_sudo alice run "$R/next.tgz"
+check "the update succeeds" rc_ok
+check "the new release supplies the desktop entry" cmp -s "$desktop_root/co.cache.Cache.desktop" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+run --rollback
+check "rollback to the earlier desktop-enabled release succeeds" rc_ok
+check "the earlier release's entry is restored" cmp -s "$NEW_DESKTOP" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+end_case "$f0"
+
+f0=$FAIL
+start_case 25 "rollback to a pre-launcher release removes only Cache's entry and forward rollback restores it"
+old_layout
+make_desktop_tarball "$R/desktop.tgz" 0.1.0+desktop
+with_sudo alice run "$R/desktop.tgz"
+printf '[Desktop Entry]\nName=Unrelated app\n' >"$CACHE_INSTALL_APPLICATIONS/unrelated.desktop"
+printf '[Default Applications]\nx-scheme-handler/cachelink=unrelated.desktop;\n' >"$CACHE_INSTALL_APPLICATIONS/mimeapps.list"
+cp "$CACHE_INSTALL_APPLICATIONS/mimeapps.list" "$R/defaults.before"
+: >"$R/calls.log"
+run --rollback
+check "rollback to the old release succeeds" rc_ok
+check "only Cache's desktop entry is removed" [ ! -e "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop" ]
+check "the unrelated application remains" [ -f "$CACHE_INSTALL_APPLICATIONS/unrelated.desktop" ]
+check "MIME defaults are untouched" cmp -s "$R/defaults.before" "$CACHE_INSTALL_APPLICATIONS/mimeapps.list"
+check "the association database is refreshed after removal" logged "^update-desktop-database $CACHE_INSTALL_APPLICATIONS\$"
+run --rollback
+check "returning to the desktop-enabled release succeeds" rc_ok
+check "the appropriate entry returns" cmp -s "$NEW_DESKTOP" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+check "defaults still remain untouched" cmp -s "$R/defaults.before" "$CACHE_INSTALL_APPLICATIONS/mimeapps.list"
+end_case "$f0"
+
+f0=$FAIL
+start_case 26 "repair restores a missing desktop entry from the current release"
+old_layout
+make_desktop_tarball "$R/desktop.tgz" 0.1.0+desktop
+with_sudo alice run "$R/desktop.tgz"
+rm "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+run --repair
+check "repair succeeds" rc_ok
+check "the desktop entry is restored without selecting another release" cmp -s "$NEW_DESKTOP" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+check "current still names the same release" [ "$(readlink "$CACHE_INSTALL_OPT/current")" = "$CACHE_INSTALL_OPT/releases/0.1.0+desktop" ]
+end_case "$f0"
+
+f0=$FAIL
+start_case 27 "an unmarked same-name entry is preserved during install and rollback"
+old_layout
+mkdir -p "$CACHE_INSTALL_APPLICATIONS"
+printf '[Desktop Entry]\nName=Person-selected handler\n' >"$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+cp "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop" "$R/custom.before"
+make_desktop_tarball "$R/desktop.tgz" 0.1.0+desktop
+with_sudo alice run "$R/desktop.tgz"
+check "the service installation succeeds" rc_ok
+check "the existing custom entry is retained" cmp -s "$R/custom.before" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+check "the skipped entry is reported" has 'existing entry was left unchanged'
+run --rollback
+check "rollback succeeds" rc_ok
+check "rollback does not delete the custom entry" cmp -s "$R/custom.before" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+end_case "$f0"
+
+f0=$FAIL
+start_case 28 "a same-name symbolic link is not followed or removed"
+old_layout
+mkdir -p "$CACHE_INSTALL_APPLICATIONS"
+cp "$NEW_DESKTOP" "$R/person-entry.desktop"
+ln -s "$R/person-entry.desktop" "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop"
+make_desktop_tarball "$R/desktop.tgz" 0.1.0+desktop
+with_sudo alice run "$R/desktop.tgz"
+check "the installation succeeds" rc_ok
+check "the symbolic link remains" [ -L "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop" ]
+check "its target is untouched" cmp -s "$NEW_DESKTOP" "$R/person-entry.desktop"
+run --rollback
+check "rollback leaves the symbolic link in place" [ -L "$CACHE_INSTALL_APPLICATIONS/co.cache.Cache.desktop" ]
+end_case "$f0"
+
+for missing_desktop in cache-open co.cache.Cache.desktop; do
+    f0=$FAIL
+    start_case "29-$missing_desktop" "a partially present desktop bundle is rejected before replacing the installation"
+    old_layout
+    make_desktop_tarball "$R/installed.tgz" 0.1.0+installed
+    with_sudo alice run "$R/installed.tgz"
+    check "the existing desktop installation is ready" rc_ok
+    INSTALLED_BEFORE=$(installed_state)
+    : >"$R/calls.log"
+    make_desktop_tarball "$R/partial.tgz" 0.1.0+partial
+    rm "$desktop_root/$missing_desktop"
+    tar -czf "$R/partial.tgz" -C "$desktop_root" .
+    with_sudo alice run "$R/partial.tgz"
+    check "the partial desktop package is refused" rc_fail
+    check "the missing desktop bundle is identified" has 'desktop launcher files are incomplete'
+    check "current, previous, data, identities and desktop entry are unchanged" [ "$(installed_state)" = "$INSTALLED_BEFORE" ]
+    check "no service command runs" not_logged '^systemctl'
+    check "no ownership change runs" not_logged '^chown'
+    check "the temporary extraction is removed" [ -z "$(find "$CACHE_INSTALL_OPT/releases" -name '.unpack.*' -print)" ]
+    end_case "$f0"
+done
+
+f0=$FAIL
+start_case 30 "an unmarked packaged desktop entry is rejected before switching current"
+old_layout
+make_desktop_tarball "$R/installed.tgz" 0.1.0+installed
+with_sudo alice run "$R/installed.tgz"
+INSTALLED_BEFORE=$(installed_state)
+: >"$R/calls.log"
+make_desktop_tarball "$R/unmarked.tgz" 0.1.0+unmarked
+sed '/^X-Cache-Desktop-Entry=/d' "$desktop_root/co.cache.Cache.desktop" >"$R/unmarked.desktop"
+mv "$R/unmarked.desktop" "$desktop_root/co.cache.Cache.desktop"
+tar -czf "$R/unmarked.tgz" -C "$desktop_root" .
+with_sudo alice run "$R/unmarked.tgz"
+check "the unmarked packaged entry is refused" rc_fail
+check "the entry problem is identified" has 'desktop entry is not a Cache entry'
+check "the installation is unchanged" [ "$(installed_state)" = "$INSTALLED_BEFORE" ]
+check "no service command runs" not_logged '^systemctl'
 end_case "$f0"
 
 echo

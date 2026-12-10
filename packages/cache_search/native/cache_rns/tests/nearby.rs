@@ -67,8 +67,20 @@ async fn name_privacy_and_page_close() {
     // still silent on the name path.
     let unopened = b.nearby().pool()[0];
     let n = a.nearby().clone();
-    b.nearby().announce_unopened(0).await;
-    until("A to hear B's unopened pairing address", 20, || n.announces_heard(&unopened) > 0).await;
+    // The hook announces once, and B's TCP connection to A is made in the background: an announce sent before it is up reaches
+    // no one and is not sent again (this test failed on a busy runner with "A to hear ... within 20 s"). So B announces again
+    // every second until A has heard it.
+    let end = Instant::now() + Duration::from_secs(20);
+    while n.announces_heard(&unopened) == 0 {
+        assert!(Instant::now() < end, "A to hear B's unopened pairing address within 20 s");
+        b.nearby().announce_unopened(0).await;
+        for _ in 0..10 {
+            if n.announces_heard(&unopened) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let r = a.nearby().ask(unopened, NAME_PATH, b"", Duration::from_secs(4)).await;
     assert!(r.is_err(), "a node that never opened its page answers no name: {r:?}");
     assert!(a.pair_list().is_empty(), "and is not listed");

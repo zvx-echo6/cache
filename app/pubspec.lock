@@ -1496,7 +1496,7 @@ packages:
     source: hosted
     version: "3.1.4"
   zxing2:
-    dependency: "direct dev"
+    dependency: "direct main"
     description:
       name: zxing2
       sha256: "2677c49a3b9ca9457cb1d294fd4bd5041cac6aab8cdb07b216ba4e98945c684f"

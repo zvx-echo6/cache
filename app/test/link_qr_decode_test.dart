@@ -12,7 +12,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:zxing2/qrcode.dart';
 
 /// The link-code QR is drawn by the app's own widget, then read back the way a camera app reads one (zxing2, a pure Dart port of the
-/// ZXing reader; a dev dependency only). Variants: the full picture, the same on the dark theme, and a copy shrunk to 40% with a blur
+/// ZXing reader, also bundled for browser scanning). Variants: the full picture, the same on the dark theme, and a copy shrunk to 40% with a blur
 /// (what a camera frame looks like). The long legacy link at the old settings (error correction L, 260 px) is a documented
 /// comparison: what happens is printed, and only the plain picture must read.
 

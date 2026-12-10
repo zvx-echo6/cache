@@ -9,6 +9,7 @@ import '../../settings/space.dart' show Space, reserveFor;
 import '../opds.dart';
 import 'build_state.dart';
 import 'device_api.dart';
+import 'library_icons.dart';
 import 'local_files.dart';
 
 /// Where the app remembers what it last saw of the transfers, so a reopened tab can say what happened meanwhile.
@@ -92,6 +93,7 @@ class DeviceLibrary extends ChangeNotifier {
     this.onItemsChanged,
     this.build,
   }) : _leaveWarning = leaveWarning ?? setLeaveWarning {
+    icons = LibraryIconStore(fs, saveItem: api is DeviceIconApi ? (api as DeviceIconApi).setItemIcon : null)..addListener(_onIcons);
     build?.addListener(_onBuild);
     build?.sizeOf = (id) => items.where((i) => i.kind == 'library' && i.name == id).firstOrNull?.bytes;
     build?.freeSpace = () => space.free;
@@ -120,6 +122,7 @@ class DeviceLibrary extends ChangeNotifier {
 
   final DeviceApi api;
   final AppFs fs;
+  late final LibraryIconStore icons;
   final Uploader? uploader;
   final Duration fast;
   final Duration slow;
@@ -157,6 +160,10 @@ class DeviceLibrary extends ChangeNotifier {
   Map<String, String>? _seen;
   Future<void>? _running;
   bool _again = false;
+
+  void _onIcons() {
+    if (!_disposed) notifyListeners();
+  }
 
   /// What was asked for each link this session, so a failed transfer can be tried again with the same checksum, origin and icon.
   final Map<String, Map<String, dynamic>> _requests = {};
@@ -248,6 +255,7 @@ class DeviceLibrary extends ChangeNotifier {
       final r = await Future.wait<Object>([api.jobs(), api.items(), api.space()]);
       jobs = r[0] as List<DeviceJob>;
       items = r[1] as List<DeviceItem>;
+      unawaited(icons.refresh(items));
       space = r[2] as DeviceSpaceInfo;
       problem = null;
       final first = !loaded;
@@ -535,6 +543,8 @@ class DeviceLibrary extends ChangeNotifier {
     _timer?.cancel();
     _jobProblemTimer?.cancel();
     if (upload?.running == true) _leaveWarning(false);
+    icons.removeListener(_onIcons);
+    icons.dispose();
     build?.removeListener(_onBuild);
     build?.dispose();
     super.dispose();

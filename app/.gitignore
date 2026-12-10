@@ -49,3 +49,6 @@ app.*.map.json
 /test_shots/owner/
 /test_shots/m29/
 /test_shots/crisis/
+
+# Exact production bootstrap staged for Chrome tests (see Tests workflow).
+/test/support/cache_link_handoff.generated.js

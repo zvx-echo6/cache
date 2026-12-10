@@ -47,7 +47,7 @@ class SharingPage extends StatefulWidget {
   /// Sends text through the phone's share sheet; the real one unless a test gives one.
   final Future<void> Function(String text)? share;
 
-  /// Reads a link code from the camera ("Scan a code"); null: this platform's own (none on Linux and the web, where the button is hidden).
+  /// Reads a link code from the camera ("Scan a code"); null selects the platform's own phone or browser scanner.
   final LinkScanner? scanner;
 
   @override

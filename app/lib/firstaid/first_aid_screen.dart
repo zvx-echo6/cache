@@ -2,6 +2,7 @@
 
 
 import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -9,7 +10,7 @@ import '../net/web_link.dart';
 import '../platform/app_log.dart';
 import '../platform/screen_awake.dart';
 import '../theme.dart';
-import 'cpr_feedback.dart';
+import 'cpr_feedback_factory.dart';
 import 'cpr_metronome.dart';
 import 'cpr_prefs.dart';
 import 'emergency_number.dart';
@@ -31,7 +32,7 @@ class FirstAidScreen extends StatelessWidget {
   final CprPrefs prefs;
   final DiagnosticRecorderGetter? diagnostics;
 
-  /// How the metronome makes its tick and buzz (the phone's by default).
+  /// How the metronome makes its tick and buzz (the current platform by default).
   final CprFeedback? feedback;
 
   /// Whether the Call button is drawn (a phone has a dialer; null: ask the platform).
@@ -122,12 +123,14 @@ class FirstAidScreen extends StatelessWidget {
 /// The CPR metronome: ready, pushing (with the count or hands-only), and the pause for two breaths. "Call emergency services" is on
 /// every one of them (where the device has a dialer).
 class CprScreen extends StatefulWidget {
-  const CprScreen({super.key, required this.prefs, this.feedback, this.canCall, this.openDialer, this.metronome, this.diagnostics});
+  const CprScreen({super.key, required this.prefs, this.feedback, this.canCall, this.canVibrate, this.openDialer, this.metronome, this.diagnostics});
 
   final CprPrefs prefs;
   final DiagnosticRecorderGetter? diagnostics;
   final CprFeedback? feedback;
   final bool? canCall;
+  /// Browser audio has no vibration output; tests may provide the capability.
+  final bool? canVibrate;
   final Future<bool> Function()? openDialer;
 
   /// A test's own metronome (with its own clock); the screen makes one when null.
@@ -146,12 +149,14 @@ class _CprScreenState extends State<CprScreen> {
     _m = widget.metronome ??
         CprMetronome(
           diagnostics: widget.diagnostics,
-          feedback: widget.feedback ?? ChannelCprFeedback(diagnostics: widget.diagnostics),
+          feedback: widget.feedback ?? createCprFeedback(diagnostics: widget.diagnostics),
+          rescheduleFromDelivery: kIsWeb,
           keepAwake: keepScreenOn,
           log: (line) => appLog.add(LogLevel.detailed, 'INFO', line),
           sound: widget.prefs.sound,
-          vibration: widget.prefs.vibration,
+          vibration: _canVibrate && widget.prefs.vibration,
         );
+    if (!_canVibrate) _m.setVibration(false);
   }
 
   @override
@@ -161,6 +166,7 @@ class _CprScreenState extends State<CprScreen> {
   }
 
   bool get _canCall => widget.canCall ?? emergencyDialerAvailable;
+  bool get _canVibrate => widget.canVibrate ?? !kIsWeb;
 
   Future<void> _call() async {
     final ok = await (widget.openDialer ?? () => openEmergencyDialer())();
@@ -263,7 +269,7 @@ class _CprScreenState extends State<CprScreen> {
             _m.setSound(v);
             widget.prefs.set(sound: v);
           }),
-          _toggleChip(context, const ValueKey('cpr-vibration'), Icons.vibration, 'Vibration', _m.vibration, (v) {
+          if (_canVibrate) _toggleChip(context, const ValueKey('cpr-vibration'), Icons.vibration, 'Vibration', _m.vibration, (v) {
             _m.setVibration(v);
             widget.prefs.set(vibration: v);
           }),

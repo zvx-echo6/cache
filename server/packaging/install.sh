@@ -11,6 +11,9 @@
 # the core links and finds next to itself), `lib/libcache_llama.so` (llama.cpp behind cl_embed: the server
 # loads it to embed text with the search model, which it downloads into the data folder on first need), `web/` (the browser app)
 # and a `VERSION` file.
+# Current packages also carry SOURCE, ARCH, BUILD-INFO.txt, web/SOURCE and SHA256SUMS. Their source/architecture and the
+# complete file manifest are checked before replacing a release. These receipts detect mismatches and damaged files; they
+# are not signatures. Packages from before receipts were added remain installable when all receipt files are absent.
 # Running this again with a newer tarball is an update: the data folder and the password stay.
 # The version is `<Cargo version>+<short git sha>`, so two builds of the same Cargo version are different releases. An
 # install keeps the release that was running as `previous` (and removes anything older); `--rollback` swaps `current` and
@@ -29,7 +32,7 @@
 # the data folder to the person (same place, only the owner changes) and starts it again. One Cache per computer: an update run
 # by another account is refused unless --user hands it over.
 #
-# The paths can be moved with CACHE_INSTALL_OPT, _DATA, _UNIT, _ETC and _LOGIN_DEFS, for the tests (server/packaging/test) only:
+# The paths can be moved with CACHE_INSTALL_OPT, _DATA, _UNIT, _ETC, _LOGIN_DEFS and _APPLICATIONS, for the tests only:
 # the service file names the real ones.
 #
 # TODO: downloading the tarball from GitHub Releases comes later; for now it is a local file.
@@ -41,6 +44,7 @@ DATA=${CACHE_INSTALL_DATA:-/var/lib/cache-app}
 UNIT=${CACHE_INSTALL_UNIT:-/etc/systemd/system/cache.service}
 ETC=${CACHE_INSTALL_ETC:-/etc/cache-app}
 LOGIN_DEFS=${CACHE_INSTALL_LOGIN_DEFS:-/etc/login.defs}
+APPLICATIONS=${CACHE_INSTALL_APPLICATIONS:-/usr/local/share/applications}
 DROPIN=$UNIT.d/person.conf
 RECORD=$ETC/person
 PORT=8443
@@ -69,6 +73,37 @@ install_unit() {
         install -m 644 "$SCRIPT_DIR/cache.service" "$UNIT"
     elif [ ! -f "$UNIT" ]; then
         die "cache.service not found next to this script or in the tarball"
+    fi
+}
+
+# Register the current release as an available Cache-link handler. MIME defaults belong to the desktop user, so this never
+# runs xdg-mime or writes mimeapps.list. A rollback to a release without the launcher removes only our own desktop entry.
+sync_desktop_entry() {
+    desktop_source=$OPT/current/co.cache.Cache.desktop
+    desktop_target=$APPLICATIONS/co.cache.Cache.desktop
+    if [ -e "$desktop_target" ] || [ -L "$desktop_target" ]; then
+        if [ -L "$desktop_target" ] || [ ! -f "$desktop_target" ] || ! grep -qx 'X-Cache-Desktop-Entry=1' "$desktop_target"; then
+            echo 'Cache desktop shortcut: an existing entry was left unchanged.' >&2
+            return 0
+        fi
+    fi
+    desktop_changed=0
+    if [ -f "$desktop_source" ] && [ -x "$OPT/current/cache-open" ]; then
+        install -d -m 755 "$APPLICATIONS"
+        desktop_temp=$(mktemp "$APPLICATIONS/.co.cache.Cache.desktop.XXXXXX")
+        if ! install -m 644 "$desktop_source" "$desktop_temp"; then
+            rm -f "$desktop_temp"
+            die 'the Cache desktop entry could not be installed'
+        fi
+        mv -f "$desktop_temp" "$desktop_target"
+        desktop_changed=1
+    elif [ -f "$desktop_target" ]; then
+        rm -f "$desktop_target"
+        desktop_changed=1
+    fi
+    # Headless installations need no desktop packages. Refresh the association cache only when its utility is available.
+    if [ "$desktop_changed" -eq 1 ] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APPLICATIONS" >/dev/null 2>&1 || true
     fi
 }
 
@@ -183,6 +218,40 @@ guard_after() {
     fi
 }
 
+# Check the receipt in the unpacked candidate before touching an installed release, its service or the person's data.
+# Either every receipt file is present, or this is an older package with none of them. A partial receipt is not a legacy
+# package. Compare the complete canonical manifest used by server-release.yml, rather than only checking listed hashes:
+# an omitted/unlisted payload file must fail too. Current packages contain only regular files and directories.
+check_package_receipt() {
+    PACKAGE_RECEIPT=0
+    for receipt_file in SOURCE ARCH BUILD-INFO.txt web/SOURCE SHA256SUMS; do
+        if [ -e "$STAGE/$receipt_file" ] || [ -L "$STAGE/$receipt_file" ]; then
+            PACKAGE_RECEIPT=1
+        fi
+    done
+    [ "$PACKAGE_RECEIPT" -eq 1 ] || return 0
+    for receipt_file in SOURCE ARCH BUILD-INFO.txt web/SOURCE SHA256SUMS; do
+        [ -f "$STAGE/$receipt_file" ] && [ ! -L "$STAGE/$receipt_file" ] && [ -s "$STAGE/$receipt_file" ] ||
+            die "the package receipt is incomplete: $receipt_file is missing or not a regular, nonempty file"
+    done
+    PACKAGE_SOURCE=$(cat "$STAGE/SOURCE")
+    case "$PACKAGE_SOURCE" in
+        *[!0-9a-f]*) die "the package SOURCE is not a full commit id" ;;
+    esac
+    [ "${#PACKAGE_SOURCE}" -eq 40 ] || die "the package SOURCE is not a full commit id"
+    [ "$(cat "$STAGE/web/SOURCE")" = "$PACKAGE_SOURCE" ] || die "the package web and native sources differ"
+    PACKAGE_ARCH=$(cat "$STAGE/ARCH")
+    [ "$PACKAGE_ARCH" = "$(uname -m)" ] || die "the package architecture $PACKAGE_ARCH does not match this machine ($(uname -m))"
+    [ -z "$(find "$STAGE" ! -type f ! -type d -print -quit)" ] ||
+        die "the package receipt cannot cover symbolic links or special files"
+    PACKAGE_SUMS=$(
+        cd "$STAGE" || exit 1
+        find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+    ) || die "the package files could not be checked"
+    [ "$PACKAGE_SUMS" = "$(cat "$STAGE/SHA256SUMS")" ] ||
+        die "the package checksums do not match its complete file contents"
+}
+
 USAGE="usage: install.sh [--user <name>] <path-to-release-tarball> | install.sh --rollback | install.sh --repair"
 ROLLBACK=0
 REPAIR=0
@@ -273,6 +342,7 @@ if [ "$ROLLBACK" -eq 1 ]; then
         check_failed "some files in $DATA do not belong to $RUNS_AS"
     fi
     guard_after
+    sync_desktop_entry
     if [ "$RUNS_AS" = cache ]; then
         echo "Rolled back: Cache $(basename "$PREV") is running, as the cache account (as that release did)."
     else
@@ -313,6 +383,7 @@ if [ "$REPAIR" -eq 1 ]; then
         check_failed "some files in $DATA do not belong to $PERSON"
     fi
     guard_after
+    sync_desktop_entry
     echo "Cache $(basename "$CUR") is running again. Cache runs as $PERSON. It can open the folders you can open."
     echo "Reload Cache in the browser."
     exit 0
@@ -348,6 +419,7 @@ mkdir -p "$OPT/releases"
 STAGE=$(mktemp -d "$OPT/releases/.unpack.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 tar -xzf "$TARBALL" -C "$STAGE"
+check_package_receipt
 [ -f "$STAGE/VERSION" ] || die "the tarball has no VERSION file"
 VERSION=$(tr -d ' \r\n' <"$STAGE/VERSION")
 case "$VERSION" in
@@ -361,6 +433,16 @@ esac
 [ -f "$STAGE/lib/libzim.so.9" ] || die "the tarball has no lib/libzim.so.9"
 # the road router (Valhalla and its C shim); the server hands the core its full path
 [ -f "$STAGE/lib/libvalhalla_shim.so" ] || die "the tarball has no lib/libvalhalla_shim.so"
+# Both desktop files are optional for older releases, but a partially present launcher is a damaged package.
+if [ -e "$STAGE/cache-open" ] || [ -L "$STAGE/cache-open" ] || [ -e "$STAGE/co.cache.Cache.desktop" ] || [ -L "$STAGE/co.cache.Cache.desktop" ]; then
+    for desktop_file in cache-open co.cache.Cache.desktop; do
+        [ -f "$STAGE/$desktop_file" ] && [ ! -L "$STAGE/$desktop_file" ] && [ -s "$STAGE/$desktop_file" ] ||
+            die 'the package desktop launcher files are incomplete'
+    done
+    grep -qx 'X-Cache-Desktop-Entry=1' "$STAGE/co.cache.Cache.desktop" || die 'the package desktop entry is not a Cache entry'
+    chmod 755 "$STAGE/cache-open"
+    chmod 644 "$STAGE/co.cache.Cache.desktop"
+fi
 chown -R root:root "$STAGE"
 # the service runs as the person (or, for an older release, the cache user): it must execute the program and the helper and read
 # the library and the web files
@@ -473,6 +555,7 @@ if data_not_owned_by "$PUID"; then
     check_failed "some files in $DATA do not belong to $PERSON"
 fi
 guard_after
+sync_desktop_entry
 
 HOST=$(hostname -f 2>/dev/null || hostname)
 echo "Cache $VERSION is running. Open https://$HOST:$PORT/"

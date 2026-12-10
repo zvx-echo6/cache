@@ -81,6 +81,7 @@ class SharingHost {
   Map<String, dynamic> _bluetooth = const {'supported': false, 'enabled': false, 'active': false, 'peers': 0};
   DateTime? _bluetoothRetryAfter;
   String? _bluetoothAttemptError;
+  DateTime? _bluetoothLogAfter;
   int _bluetoothRevision = 0;
   Future<void> _bluetoothChain = Future.value();
   Timer? _poll;
@@ -366,6 +367,7 @@ class SharingHost {
     _bluetoothRevision++;
     _bluetoothRetryAfter = null;
     _bluetoothAttemptError = null;
+    _bluetoothLogAfter = null;
     _bluetooth = const {'supported': false, 'enabled': false, 'active': false, 'peers': 0};
   }
 
@@ -395,8 +397,36 @@ class SharingHost {
     bool current() => identical(core, _core) && revision == _bluetoothRevision;
     if (!current()) return;
     final wanted = _bluetoothWanted;
+    final startedAt = (bluetoothNow ?? DateTime.now)();
+    String? failedCall;
+    String failedWhy = '';
+    // Which native call failed and why: kept for the browser and written to the log, at most once per retry interval.
+    Future<Map<String, dynamic>> step(String name) async {
+      try {
+        return await core.call(name);
+      } catch (e) {
+        failedCall = name;
+        failedWhy = e is CacheSearchException ? '${e.code}: ${e.message}' : '$e';
+        if (current() && (_bluetoothLogAfter == null || !startedAt.isBefore(_bluetoothLogAfter!))) {
+          _bluetoothLogAfter = startedAt.add(bluetoothRetryEvery);
+          log?.call('sharing: Bluetooth $name failed: $failedWhy');
+        }
+        rethrow;
+      }
+    }
+
     try {
-      var native = await core.call('bluetooth_status');
+      Map<String, dynamic> native;
+      var statusUnknown = false;
+      try {
+        native = await step('bluetooth_status');
+      } catch (_) {
+        // A status query that fails must not stop the next start attempt: when the radio was known to be supported,
+        // treat it as not open (a start is idempotent) and let the retry gate decide. Otherwise report the failure.
+        if (!wanted || _bluetooth['supported'] != true) rethrow;
+        statusUnknown = true;
+        native = {'supported': true, 'backend': 'bluez', 'handle': null, 'ready': null, 'peers': 0, 'error': null};
+      }
       if (!current()) return;
       // A portable Android bridge on Linux is useful to tests but is not a physical Linux adapter.
       final supported = native['supported'] == true && native['backend'] == 'bluez';
@@ -412,9 +442,9 @@ class SharingHost {
       final failed = native['error'] is String && (native['error'] as String).isNotEmpty;
       if (!wanted) {
         if (handle != null) {
-          await core.call('bluetooth_stop');
+          await step('bluetooth_stop');
           if (!current()) return;
-          native = await core.call('bluetooth_status');
+          native = await step('bluetooth_status');
           if (!current()) return;
         }
         _bluetoothRetryAfter = null;
@@ -423,21 +453,28 @@ class SharingHost {
           (_bluetoothRetryAfter == null || !now.isBefore(_bluetoothRetryAfter!))) {
         _bluetoothRetryAfter = now.add(bluetoothRetryEvery);
         if (handle != null) {
-          await core.call('bluetooth_stop');
+          try {
+            await step('bluetooth_stop');
+          } catch (_) {
+            // A stop that fails must not prevent the start below.
+          }
           if (!current()) return;
         }
         try {
-          await core.call('bluetooth_start');
+          await step('bluetooth_start');
           if (!current()) return;
           _bluetoothAttemptError = null;
         } catch (_) {
-          if (current()) _bluetoothAttemptError = 'Bluetooth could not start. Check the computer’s adapter and Bluetooth service access; Cache will retry.';
+          if (current()) _bluetoothAttemptError = 'Bluetooth could not start. Check the computer’s adapter and Bluetooth service access; Cache will retry. ($failedWhy)';
           rethrow;
         }
         if (!current()) return;
-        native = await core.call('bluetooth_status');
+        native = await step('bluetooth_status');
+        statusUnknown = false;
         if (!current()) return;
       }
+      // The status could not be read and no start re-read it: say so rather than show a quiet idle radio.
+      if (statusUnknown) throw StateError('status unavailable');
       final ready = native['ready'] == true && native['handle'] != null;
       final failure = wanted
           ? native['error'] is String && (native['error'] as String).isNotEmpty
@@ -451,13 +488,20 @@ class SharingHost {
         'peers': (native['peers'] as num?)?.toInt() ?? 0,
         'error': failure,
       };
-    } catch (_) {
+    } catch (e, st) {
       if (!current()) return;
+      if (failedCall == null && (_bluetoothLogAfter == null || !startedAt.isBefore(_bluetoothLogAfter!))) {
+        // The throw did not come from a core call (for example a malformed answer): log it with where it happened.
+        _bluetoothLogAfter = startedAt.add(bluetoothRetryEvery);
+        log?.call('sharing: Bluetooth check failed: $e at ${st.toString().split('\n').take(3).join(' | ')}');
+      }
       // A radio failure does not change IP policy, close sharing, or fail helper startup.
       _bluetooth = {..._bluetooth, 'enabled': false, 'active': false,
         'error': wanted
-            ? 'Bluetooth is unavailable. Check the computer’s adapter and Bluetooth service access; Cache will retry.'
-            : 'Bluetooth status could not be confirmed. Cache will retry.'};
+            ? failedCall == 'bluetooth_start' && _bluetoothAttemptError != null
+                ? _bluetoothAttemptError
+                : 'Bluetooth is unavailable. Check the computer’s adapter and Bluetooth service access; Cache will retry.${failedCall == null ? '' : ' ($failedCall: $failedWhy)'}'
+            : 'Bluetooth status could not be confirmed. Cache will retry.${failedCall == null ? '' : ' ($failedCall: $failedWhy)'}'};
     }
   }
 
@@ -482,15 +526,19 @@ class SharingHost {
 
   List<String> _drainReal() => SyncCore.takeLog(libraryPath: libraryPath);
 
-  /// Each shared folder's files and bytes as last seen with nothing pending: what a change is measured against.
-  final Map<String, (int, int)> _settled = {};
+  /// Last settled totals and index revision. Older cores omit the revision; their totals remain the fallback.
+  final Map<String, (int, int, String?)> _settled = {};
 
   void _noteShareChanges() {
     final changed = <String>{};
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
-      final now = (((sh['files'] as num?) ?? 0).toInt(), ((sh['bytes'] as num?) ?? 0).toInt());
+      final now = (
+        ((sh['files'] as num?) ?? 0).toInt(),
+        ((sh['bytes'] as num?) ?? 0).toInt(),
+        sh['revision'] is String ? sh['revision'] as String : null,
+      );
       final before = _settled[id];
       // The first look only notes where the folder stands, even mid-sync, so what that sync brings is still a change when it
       // settles.

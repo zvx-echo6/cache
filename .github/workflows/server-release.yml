@@ -63,6 +63,7 @@ on:
       - '.github/actions/pinned-downloads/**'
       - '.github/scripts/pinned-download.sh'
       - 'packages/cache_pack/**'
+      - 'packages/cache_chunk/**'
       - 'packages/cache_classify/**'
       - 'packages/cache_shelves/**'
       - 'packages/cache_ingest/**'
@@ -301,8 +302,8 @@ jobs:
       - name: Linux Bluetooth capability (no adapter required)
         run: |
           cargo test --locked -p cache_rns --features linux-bluetooth --lib bluetooth::linux::tests
-          cargo test --locked -p cache_rns --features linux-bluetooth --test linux_bluetooth_health
-          cargo test --locked -p cache_sync --features linux-bluetooth --test linux_bluetooth
+          cargo test --locked -p cache_rns --features linux-bluetooth --test linux_bluetooth_health --test linux_bluetooth_peer_lifecycle
+          cargo test --locked -p cache_sync --features linux-bluetooth --test linux_bluetooth --test share_revision
           cargo clippy --locked -p cache_search -p cache_rns -p cache_sync --features cache_search/linux-bluetooth --lib -- -D warnings
       # The library builder core builds MuPDF from source (mupdf-sys); the aarch64 build of it is checked here on its native runner.
       - name: Clippy (cache_builder)
@@ -430,6 +431,8 @@ jobs:
           } > "$stage/BUILD-INFO.txt"
           install -m 644 server/packaging/cache.service "$stage/cache.service"
           install -m 755 server/packaging/install.sh "$stage/install.sh"
+          install -m 755 server/packaging/cache-open "$stage/cache-open"
+          install -m 644 server/packaging/co.cache.Cache.desktop "$stage/co.cache.Cache.desktop"
           (
             cd "$stage"
             find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
