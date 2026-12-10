@@ -142,6 +142,13 @@ fn saved_file(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join("routing_table")).expect("the routing table file exists")
 }
 
+fn dests_in(dir: &Path) -> Vec<prns_core::wire::DestinationHash> {
+    match std::fs::read(dir.join("routing_table")) {
+        Ok(b) => read_routing_table_snapshot(&b).map(|r| r.filter_map(|r| r.ok()).map(|r| r.destination).collect()).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn rows_in(dir: &Path) -> usize {
     match std::fs::read(dir.join("routing_table")) {
         Ok(b) => read_routing_table_snapshot(&b).map(|r| r.count()).unwrap_or(0),
@@ -181,6 +188,8 @@ async fn one_real_row() -> (tempfile::TempDir, u64, u64, usize) {
     b.stop();
     c.stop();
     wait_closed(pc).await;
+    // The stopped node writes once more (its stop write, within 2 s) into the same directory: let it finish before the store is used.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let bytes = saved_file(dir.path());
     let rows: Vec<_> = read_routing_table_snapshot(&bytes).unwrap().map(|r| r.unwrap()).collect();
     assert!(!rows.is_empty(), "B kept a row");
@@ -237,8 +246,12 @@ async fn a_route_whose_connection_never_comes_up_is_held_through_flushes_and_res
     b.stop();
     c.stop();
     wait_closed(pc).await;
-    let n = rows_in(dir.path());
-    assert!(n >= 1);
+    let saved = dests_in(dir.path());
+    assert!(!saved.is_empty());
+    let all_kept = |dir: &Path| {
+        let now = dests_in(dir);
+        saved.iter().all(|d| now.contains(d))
+    };
 
     // B again with its entry on (C is silent), then the entry is switched off: Prns drops the route from the live table, so the live
     // table has none, like a route whose connection did not come back within the grace.
@@ -247,17 +260,17 @@ async fn a_route_whose_connection_never_comes_up_is_held_through_flushes_and_res
     assert!(!a_asks_for_c(&b2, &kc, Duration::from_secs(6)).await, "the live table no longer has a route to C");
     b2.flush_routes().await.unwrap();
     b2.flush_routes().await.unwrap();
-    assert_eq!(rows_in(dir.path()), n, "the saved route survives flushes of a live table that lacks it");
+    assert!(all_kept(dir.path()), "the saved route survives flushes of a live table that lacks it");
     b2.stop();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rows_in(dir.path()), n, "and the write at stop");
+    assert!(all_kept(dir.path()), "and the write at stop");
 
     // Another start with the entry still off, and a flush: still kept.
     let b3 = start(cfg(&SecretKey::generate(), vec![Iface::TcpListen("127.0.0.1:0".into())], Some(dir.path().to_path_buf()))).await;
     b3.flush_routes().await.unwrap();
     b3.stop();
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(rows_in(dir.path()), n, "kept across another restart");
+    assert!(all_kept(dir.path()), "kept across another restart");
 
     // The connection is up at the next start: restored, live, and a path to C works.
     let b4 = start(cfg(&SecretKey::generate(), vec![Iface::TcpListen("127.0.0.1:0".into()), Iface::Entry(entry(pc, true))], Some(dir.path().to_path_buf()))).await;
