@@ -4,6 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <!-- Location shared with a group keeps coming while Cache is closed (the "Allow all the time" choice): asked as a second step after
+         "while using", from the sharing explainer. It runs on the location foreground service declared below (FOREGROUND_SERVICE_LOCATION). -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
     <!-- Nearby BLE peering; requested at runtime when the person enables it. Older Android needs location for scanning. -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>

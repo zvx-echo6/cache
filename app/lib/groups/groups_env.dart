@@ -3,6 +3,7 @@ import '../platform/device_lock.dart';
 import '../settings/location_access.dart';
 import '../sharing/link_scan.dart';
 import '../sharing/nearby.dart';
+import 'groups_background_location.dart';
 import 'groups_controller.dart';
 
 /// What the Groups screens need besides the groups themselves. The app gives the real ones; a test gives its own (or leaves them out).
@@ -16,6 +17,7 @@ class GroupsEnv {
     this.nearby,
     this.confirmLock,
     this.ios,
+    this.background,
   });
 
   final GroupsController groups;
@@ -40,4 +42,7 @@ class GroupsEnv {
 
   /// The iPhone wording of the location explainer; null: this platform's.
   final bool? ios;
+
+  /// The background position service, told when sharing starts or the permission changes; null in tests.
+  final GroupsBackgroundLocation? background;
 }

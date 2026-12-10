@@ -44,6 +44,17 @@ class FakeAccess implements LocationAccessProbe {
 
   @override
   Future<LocationAccess> read() async => value;
+
+  /// What the phone allows after "all the time" is asked (null: unchanged).
+  LocationAccess? afterUpgrade;
+  int upgrades = 0;
+
+  @override
+  Future<LocationAccess> upgrade() async {
+    upgrades++;
+    if (afterUpgrade != null) value = afterUpgrade!;
+    return value;
+  }
 }
 
 class RigPositionSource implements PositionSource {

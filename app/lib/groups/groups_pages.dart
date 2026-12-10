@@ -338,19 +338,25 @@ class _GroupPageState extends State<GroupPage> {
     final name = _g.byId(widget.groupId)?.name ?? 'the group';
     final loc = env.location;
     if (loc != null) {
-      final level = await (env.access ?? GeolocatorAccessProbe()).read();
+      final probe = env.access ?? GeolocatorAccessProbe();
+      final level = await probe.read();
+      var wantsAlways = false;
       if (level != LocationAccess.always) {
         if (!mounted) return;
         final choice = await showLocationExplainer(context, groupName: name, ios: env.ios ?? plat.isIOS);
         if (choice == null) return;
+        wantsAlways = choice == ExplainerChoice.continueOn;
       }
       final got = await loc.request(explain: () async => true);
       if (!got && loc.permission != LocationPermissionState.granted) {
         if (mounted) say(context, 'Cache cannot see where you are yet. Turn location on for Cache in the phone\'s settings, then try again.');
         return;
       }
+      // "All the time" is a second step, after "while using" (Android 11 and later and iPhone both work that way): Continue goes on to it.
+      if (wantsAlways && await probe.read() == LocationAccess.whileUsing) await probe.upgrade();
     }
     await _run(() => _g.start(widget.groupId, precision));
+    env.background?.apply();
   }
 
   Future<void> _pause(Duration d) => _run(() => _g.pause(widget.groupId, _g.now.add(d)));
@@ -393,9 +399,9 @@ class _GroupPageState extends State<GroupPage> {
       final others = [for (final m in _members) if (!m.thisDevice) m];
       final c = await showOnlyAdminSheet(context, others: others);
       if (c == null || !mounted) return;
-      if (c.dev != null) {
+      {
         final ok = await _run(() async {
-          await _g.makeAdmin(widget.groupId, c.dev!);
+          await _g.makeAdmin(widget.groupId, c.dev);
           return true;
         });
         if (ok != true || !mounted) return;
@@ -578,16 +584,18 @@ class _YourLocation extends StatelessWidget {
             const SizedBox(height: 6),
             Text(s.precision == GroupPrecision.approx ? 'Approximate shows you as a circle about 1 mile across.' : 'Exact shows where you are on the map.', style: small),
             const SizedBox(height: 12),
+            Text('Pause sharing', style: small),
+            const SizedBox(height: 6),
             Row(
               children: [
-                for (final (i, b) in [('Pause for 1 hour', const ValueKey('pause-hour')), ('Until tomorrow', const ValueKey('pause-tomorrow')), ('Stop', const ValueKey('stop'))].indexed) ...[
+                for (final (i, b) in [('1 hour', const ValueKey('pause-hour')), ('Until tomorrow', const ValueKey('pause-tomorrow')), ('Stop', const ValueKey('stop'))].indexed) ...[
                   if (i > 0) const SizedBox(width: 8),
                   Expanded(
                     child: OutlinedButton(
                       key: b.$2,
                       style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48), padding: const EdgeInsets.symmetric(horizontal: 4)),
                       onPressed: busy ? null : () => i == 0 ? onPause(const Duration(hours: 1)) : (i == 1 ? onTomorrow() : onStop()),
-                      child: Text(b.$1, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13)),
+                      child: Text(b.$1, maxLines: 1, softWrap: false, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13)),
                     ),
                   ),
                 ],

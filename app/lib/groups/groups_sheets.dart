@@ -83,14 +83,12 @@ Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceNam
   return ok ?? false;
 }
 
-/// What the only admin chose on the way out.
+/// What the only admin chose on the way out: the only way out is to make another device admin first.
 class OnlyAdminChoice {
-  const OnlyAdminChoice.makeAdmin(this.dev) : leaveAnyway = false;
-  const OnlyAdminChoice.leaveAnyway() : dev = null, leaveAnyway = true;
+  const OnlyAdminChoice.makeAdmin(this.dev);
 
-  /// The device to make admin before leaving, or null.
-  final String? dev;
-  final bool leaveAnyway;
+  /// The device to make admin before leaving.
+  final String dev;
 }
 
 /// "You're the only admin. Make another device admin before you leave?" Null when the person backs out.
@@ -154,7 +152,6 @@ class _OnlyAdminState extends State<_OnlyAdmin> {
             const SizedBox(height: 4),
             SizedBox(
               width: double.infinity,
-              child: TextButton(key: const ValueKey('leave-anyway'), onPressed: () => Navigator.pop(context, const OnlyAdminChoice.leaveAnyway()), child: Text('Leave anyway', style: TextStyle(color: k.secondary))),
             ),
           ],
         ),

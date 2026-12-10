@@ -10,8 +10,8 @@ import '../notebook/places.dart' show distanceM;
 /// The rule (the groups plan): send a fix once the phone has moved at least [kMoveM] metres AND at least [kMinGap] has passed since
 /// the last send; and when it has not moved, send the latest fix every [kHeartbeat] so the others know it is still there. Nothing is
 /// sent while no group is being shared with. It uses the app's one location plumbing ([LocationService]: the same fixes, the same
-/// permission); it never asks for the permission itself, and it adds no background location of its own: while Cache is closed the
-/// phone sends nothing new, and the others see "last known".
+/// permission); it never asks for the permission itself. While Cache is closed the fixes come from GroupsBackgroundLocation when the phone has
+/// given "all the time"; without it nothing new is sent and the others see "last known".
 class GroupsLocationFeed {
   GroupsLocationFeed({
     required this.fixes,

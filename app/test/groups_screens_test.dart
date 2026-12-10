@@ -32,6 +32,7 @@ List<Map<String, Object?>> family() => [
 ];
 
 void main() {
+  _always();
   _extra();
   testWidgets('the sharing page lists the groups with what the location is doing, and Join and Create', (tester) async {
     final g = await GroupsRig.create(tester);
@@ -93,7 +94,7 @@ void main() {
     expect(find.text('YOUR LOCATION'), findsOneWidget);
     expect(find.text('Exact'), findsOneWidget);
     expect(find.text('Approximate'), findsOneWidget);
-    expect(find.text('Pause for 1 hour'), findsOneWidget);
+    expect(find.text('1 hour'), findsOneWidget);
     expect(find.text('Until tomorrow'), findsOneWidget);
     expect(find.text('Stop'), findsOneWidget);
     expect(find.text('Matt\'s Pixel (this device)'), findsOneWidget);
@@ -129,7 +130,7 @@ void main() {
     expect(secs - before, inInclusiveRange(3598, 3604));
     expect(find.textContaining('Paused until'), findsWidgets);
     expect(find.byKey(const ValueKey('resume')), findsOneWidget);
-    expect(find.text('Pause for 1 hour'), findsNothing, reason: 'while paused the buttons give way to "Share again now"');
+    expect(find.text('1 hour'), findsNothing, reason: 'while paused the buttons give way to "Share again now"');
 
     await tapKey(tester, g, 'resume');
     expect(g.fake.argsOf['group_set_location']!.last['on'], true);
@@ -146,7 +147,7 @@ void main() {
     await tapKey(tester, g, 'stop');
     expect(g.fake.argsOf['group_set_location']!.last['on'], false);
     expect(find.text('Off. Nobody in Family sees where you are.'), findsOneWidget);
-    expect(find.text('Pause for 1 hour'), findsNothing, reason: 'the controls show only while sharing');
+    expect(find.text('1 hour'), findsNothing, reason: 'the controls show only while sharing');
     await g.dispose(tester);
   });
 
@@ -383,15 +384,17 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('Leave anyway leaves without making anyone admin', (tester) async {
+  testWidgets('the only admin cannot leave without choosing: no Leave anyway, Cancel leaves nothing changed', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     await g.start(tester);
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'leave-group');
-    await tapKey(tester, g, 'leave-anyway');
+    expect(find.text('Leave anyway'), findsNothing);
+    expect(find.byKey(const ValueKey('leave-anyway')), findsNothing);
+    await tapKey(tester, g, 'only-admin-cancel');
     expect(g.fake.madeAdmin, isEmpty);
-    expect(g.fake.argsOf['group_leave']!.last, {'group': 'g1'});
+    expect(g.fake.argsOf['group_leave'], anyOf(isNull, isEmpty));
     await g.dispose(tester);
   });
 
@@ -461,5 +464,25 @@ void _extra() {
     expect(find.text('CACHE-AAAA-BBBB-CCCC-DDDD'), findsOneWidget);
     expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget);
     await g.dispose(tester);
+  });
+}
+
+void _always() {
+  testWidgets('Continue asks for "all the time" as a second step after "while using"; only-while-open does not', (tester) async {
+    for (final cont in [true, false]) {
+      final g = await GroupsRig.create(tester);
+      g.fake.add('g1', 'Family', who: family());
+      final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
+      final access = FakeAccess(LocationAccess.whileUsing)..afterUpgrade = LocationAccess.always;
+      await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access, ios: false));
+      await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+      await tapKey(tester, g, 'share-switch');
+      await tapKey(tester, g, cont ? 'explainer-continue' : 'explainer-while-open');
+      await g.settle(tester, ms: 120);
+      expect(access.upgrades, cont ? 1 : 0);
+      expect(g.fake.argsOf['group_set_location']!.last['on'], true);
+      loc.dispose();
+      await g.dispose(tester);
+    }
   });
 }

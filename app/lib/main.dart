@@ -114,7 +114,9 @@ import 'settings/token_store_open.dart';
 import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
 import 'groups/groups_controller.dart';
+import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
+import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
 import 'sharing/link_inbox.dart';
@@ -510,11 +512,16 @@ class _CacheAppState extends State<CacheApp> {
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
   late final GroupsController groupsController = GroupsController(sharing);
-  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location);
+  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anySharing);
+  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground);
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
-    fixes: location,
-    currentFix: () => location.enabled && location.fixIsCurrent() ? location.fix : null,
+    fixes: Listenable.merge([location, groupsBackground]),
+    currentFix: () {
+      final screen = location.enabled && location.fixIsCurrent() ? location.fix : null;
+      final away = groupsBackground.fix;
+      return screen != null && (away == null || screen.time.isAfter(away.time)) ? screen : (away ?? screen);
+    },
     sharingOn: () => groupsController.anySharing,
     send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time),
   );
@@ -1411,7 +1418,9 @@ class _CacheAppState extends State<CacheApp> {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
       groupsController.addListener(groupsFeed.onSharingChanged);
+      groupsController.addListener(groupsBackground.apply);
       groupsFeed.attach();
+      groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
       sharing.addListener(_onSharingForConnection);
       settings.addListener(_onSharingForBackground);
@@ -1698,6 +1707,7 @@ class _CacheAppState extends State<CacheApp> {
     webSearch.dispose();
     weather.dispose();
     groupsFeed.detach();
+    groupsBackground.dispose();
     groupsMap.dispose();
     groupsController.dispose();
     sharing.dispose();
