@@ -28,7 +28,7 @@ void main() {
     await tester.ensureVisible(row);
     await tester.tap(row);
     await g.settle(tester);
-    expect(find.text('Groups'), findsOneWidget);
+    expect(find.text('GROUPS'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('Create a group'), findsOneWidget);
     await g.dispose(tester);
