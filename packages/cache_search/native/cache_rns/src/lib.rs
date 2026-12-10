@@ -493,9 +493,8 @@ pub struct Config {
     /// minutes, by [`RnsNode::flush_routes`] and when the node stops. `None` keeps nothing (no files are written). A damaged file
     /// costs its routes, never the start.
     pub route_dir: Option<std::path::PathBuf>,
-    /// Bluetooth is on at launch: routes learned over Bluetooth are restored only then, as Wi-Fi ones only when a Wi-Fi interface is
-    /// given and TCP ones only for the TCP clients and entry points that are on (a route over an interface that is not there is
-    /// not restored). Used only with [`Config::route_dir`].
+    /// No longer used: every saved route is restored at start whatever connection it came in over (the ones whose connection is not
+    /// up are kept in the file, see [`route_store`]). Kept so the settings the app gives the engine stay as they were.
     pub route_bluetooth: bool,
 }
 
@@ -1176,6 +1175,8 @@ pub struct RnsNode {
     routes: Option<Arc<route_store::RouteFlusher>>,
     route_restore: route_store::RestoreReport,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Set by the node's thread once the node has run down (its stop write included).
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RnsNode {
@@ -1314,6 +1315,8 @@ impl RnsNode {
         // thread-safe and is all the rest of this crate uses. The listeners are bound there too, on the node's own reactor.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(PrnsNodeHandle, Vec<std::net::SocketAddr>, Option<Arc<route_store::RouteFlusher>>, route_store::RestoreReport)>>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_thread = stopped.clone();
         // Route persistence: the clock origin Prns restores against (wall clock, so time the device was off counts toward expiry) and
         // the store, filtered to the interfaces that attach at launch. A directory that cannot be used costs the routes, not the start.
         let route_state = cfg.route_dir.as_ref().and_then(|dir| {
@@ -1326,7 +1329,6 @@ impl RnsNode {
             };
             let mut filter = route_store::RouteFilter {
                 wifi: cfg.interfaces.iter().any(|i| matches!(i, Iface::WifiAuto)),
-                bluetooth: cfg.route_bluetooth,
                 ..Default::default()
             };
             for i in &cfg.interfaces {
@@ -1340,7 +1342,7 @@ impl RnsNode {
                     _ => {}
                 }
             }
-            Some((origin, route_store::CacheRouteStore::new(dir.clone(), filter)))
+            Some((origin, route_store::CacheRouteStore::new(dir.clone(), filter, origin.0)))
         });
         std::thread::Builder::new()
             .name("cache-rns".into())
@@ -1516,9 +1518,13 @@ impl RnsNode {
                         let routes = node.seed_routes_from_store(&store);
                         node.seed_destination_identities_from_store(&store);
                         node.seed_tunnels_from_store(&store);
+                        let counts = store.load_counts();
                         restore = route_store::RestoreReport {
                             restored: routes.seeded_count,
-                            filtered: store.filtered().load(std::sync::atomic::Ordering::Relaxed),
+                            held_tcp: counts.held_tcp,
+                            held_wifi: counts.held_wifi,
+                            held_bluetooth: counts.held_bluetooth,
+                            expired: counts.expired,
                             refused: routes.refused_count,
                             dropped: routes.dropped_count,
                         };
@@ -1574,6 +1580,7 @@ impl RnsNode {
                     if let Err(e) = ran {
                         eprintln!("cache_rns: the node stopped: {e:?}");
                     }
+                    stopped_thread.store(true, std::sync::atomic::Ordering::Release);
                     drop(guards);
                     #[cfg(feature = "rnode")]
                     drop(rnode_attachments);
@@ -2196,6 +2203,7 @@ impl RnsNode {
             routes,
             route_restore,
             stop: Mutex::new(Some(stop_tx)),
+            stopped,
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
@@ -3188,6 +3196,18 @@ impl RnsNode {
     /// What restoring the routes did at start.
     pub fn route_restore(&self) -> route_store::RestoreReport {
         self.route_restore
+    }
+    /// Waits (at most `within`) until a node that was told to [`stop`](Self::stop) has run down, its stop write of the routes
+    /// included, so a node started next on the same route directory does not write at the same time. Returns whether it had.
+    pub async fn wait_stopped(&self, within: Duration) -> bool {
+        let end = std::time::Instant::now() + within;
+        while !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
     }
     pub fn stop(&self) {
         {

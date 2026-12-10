@@ -349,6 +349,10 @@ pub trait Transport: Send + Sync + 'static {
     fn fetch<'a>(&'a self, store: &'a Store, hash: Hash, providers: Vec<String>) -> BoxFut<'a, Result<BoxStream<FetchEvent>>>;
     /// The phone moved between networks: find new paths.
     fn network_change(&self) -> BoxFut<'_, ()>;
+    /// Writes the kept routes now (the app went to the background). Nothing to do for a transport that keeps none.
+    fn flush_routes(&self) -> BoxFut<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Stops the network and closes its links.
     fn shutdown(&self) -> BoxFut<'_, ()>;
     /// Nearby linking: the link-code page opened (this device's name and kind, as it tells a device that asks).

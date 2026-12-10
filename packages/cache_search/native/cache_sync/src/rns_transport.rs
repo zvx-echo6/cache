@@ -146,6 +146,8 @@ pub struct MultiTransport {
     entry_caps: Mutex<Vec<(String, u64)>>,
     /// How long a link may go without a measurement before the next request is preceded by a small one, in ms (u64::MAX: the node's own).
     probe_ms: AtomicU64,
+    /// Where the node keeps its routes between runs (`<sync dir>/reticulum`); none: they are not kept.
+    route_dir: Mutex<Option<std::path::PathBuf>>,
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     bluetooth: Mutex<MobileBluetooth>,
 }
@@ -210,7 +212,7 @@ impl MultiTransport {
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
             group_members: Mutex::default(), last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
-            entry_caps: Mutex::default(), probe_ms: AtomicU64::new(u64::MAX),
+            entry_caps: Mutex::default(), probe_ms: AtomicU64::new(u64::MAX), route_dir: Mutex::new(None),
             #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
             bluetooth: Mutex::default(),
         })
@@ -240,10 +242,15 @@ impl MultiTransport {
             open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
             blobs: Some(a.blobs.clone()),
-            pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed), route_dir: None, route_bluetooth: false,
+            pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed), route_dir: self.route_dir.lock().unwrap().clone(), route_bluetooth: self.bluetooth_wanted(),
         };
+        let routes_kept = cfg.route_dir.is_some();
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
+        if routes_kept {
+            let r = node.route_restore();
+            crate::say(&r.line());
+        }
         node.set_former(&self.former_keys());
         node.set_entry_caps(&self.entry_caps.lock().unwrap());
         node.set_metered(self.metered.load(Ordering::Relaxed));
@@ -273,8 +280,13 @@ impl MultiTransport {
         // Revoke old callbacks without changing the person's requested state. Stop during the await below must win.
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
         self.bluetooth.lock().unwrap().session.take();
-        if let Some(old) = self.rns.write().unwrap().take() {
+        let old = self.rns.write().unwrap().take();
+        if let Some(old) = old {
             old.node.stop();
+            // The old node writes its routes as it stops: the new one waits for that (a bounded wait), so two never write one directory at once.
+            if !old.node.wait_stopped(Duration::from_secs(3)).await {
+                crate::say("routes: the old node had not finished its stop write after 3 s");
+            }
         }
         let mut last = anyhow!("not started");
         for _ in 0..30 {
@@ -294,6 +306,23 @@ impl MultiTransport {
             }
         }
         Err(last.context("could not start Reticulum again"))
+    }
+
+    /// Where the routes are kept; set before [`MultiTransport::start_rns`].
+    pub fn set_route_dir(&self, dir: std::path::PathBuf) {
+        *self.route_dir.lock().unwrap() = Some(dir);
+    }
+
+    /// Whether Bluetooth is wanted (the routes no longer depend on it: every saved route is restored at start).
+    fn bluetooth_wanted(&self) -> bool {
+        #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+        {
+            self.bluetooth.lock().unwrap().wanted
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios", feature = "bluetooth")))]
+        {
+            false
+        }
     }
 
     /// The group members as the node takes them (a row whose id is not a device key is left out).
@@ -1009,9 +1038,23 @@ impl Transport for MultiTransport {
         })
     }
 
+    fn flush_routes(&self) -> BoxFut<'_, Result<()>> {
+        Box::pin(async move {
+            let node = self.rns.read().unwrap().as_ref().map(|r| r.node.clone());
+            match node {
+                Some(n) => n.flush_routes().await,
+                None => Ok(()),
+            }
+        })
+    }
+
     fn shutdown(&self) -> BoxFut<'_, ()> {
         Box::pin(async move {
             let _one = self.restart_gate.lock().await;
+            let node = self.rns.read().unwrap().as_ref().map(|r| r.node.clone());
+            if let Some(Err(e)) = match node { Some(n) => Some(n.flush_routes().await), None => None } {
+                crate::say(&format!("routes were not written at stop: {e:#}"));
+            }
             self.bluetooth_stop();
             if let Some(rns) = self.rns.write().unwrap().take() {
                 rns.node.stop();
