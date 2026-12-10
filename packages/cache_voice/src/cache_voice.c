@@ -15,6 +15,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ANDROID__)
+#include <malloc.h>
+#ifndef M_PURGE
+#define M_PURGE (-101)
+#endif
+#ifndef M_PURGE_ALL
+#define M_PURGE_ALL (-104)
+#endif
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #define CLAUSE_INTONATION_FULL_STOP 0x00000000
 #define CLAUSE_INTONATION_COMMA 0x00001000
 #define CLAUSE_INTONATION_QUESTION 0x00002000
@@ -170,4 +182,17 @@ void cv_clauses_free(cv_clauses *c) {
   for (int i = 0; i < c->count; i++) free(c->items[i].phonemes);
   free(c->items);
   free(c);
+}
+
+int cv_release_memory(void) {
+#if defined(__ANDROID__)
+  // Scudo keeps freed memory cached. M_PURGE_ALL (API 34+) returns all of it to the kernel; where mallopt does not know it
+  // (it returns 0), M_PURGE (API 28+) returns what it can.
+  if (mallopt(M_PURGE_ALL, 0) == 1) return 1;
+  return mallopt(M_PURGE, 0) == 1 ? 1 : 0;
+#elif defined(__GLIBC__)
+  return malloc_trim(0);
+#else
+  return 0;
+#endif
 }

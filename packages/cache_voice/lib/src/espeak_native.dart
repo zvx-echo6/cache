@@ -19,7 +19,8 @@ final class CacheVoiceBindings {
         phonemes = lib.lookupFunction<Pointer<Utf8> Function(Pointer<Void>, Int32), Pointer<Utf8> Function(Pointer<Void>, int)>('cv_clauses_phonemes'),
         terminator = lib.lookupFunction<Pointer<Utf8> Function(Pointer<Void>, Int32), Pointer<Utf8> Function(Pointer<Void>, int)>('cv_clauses_terminator'),
         endOfSentence = lib.lookupFunction<Int32 Function(Pointer<Void>, Int32), int Function(Pointer<Void>, int)>('cv_clauses_end_of_sentence'),
-        free = lib.lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>('cv_clauses_free');
+        free = lib.lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>('cv_clauses_free'),
+        releaseMemory = lib.lookupFunction<Int32 Function(), int Function()>('cv_release_memory');
 
   /// Opens the library: [path] if given, else the CACHE_VOICE_LIB environment variable (tests), else the name the app bundles.
   factory CacheVoiceBindings.open([String? path]) {
@@ -34,6 +35,9 @@ final class CacheVoiceBindings {
   final Pointer<Utf8> Function(Pointer<Void>, int) terminator;
   final int Function(Pointer<Void>, int) endOfSentence;
   final void Function(Pointer<Void>) free;
+
+  /// Asks the C allocator to return freed memory to the operating system. 1 when it did something, else 0.
+  final int Function() releaseMemory;
 }
 
 /// espeak-ng through libcache_voice.so. [dataDir] must be a real folder holding the compiled espeak-ng data

@@ -35,6 +35,7 @@ class PiperEngine implements SpeechEngine {
   final String? espeakLibraryPath;
 
   Isolate? _isolate;
+  ReceivePort? _exited;
   SendPort? _worker;
   ReceivePort? _inbox;
   int _next = 0;
@@ -74,7 +75,8 @@ class PiperEngine implements SpeechEngine {
         });
         _inbox = inbox;
         try {
-          _isolate = await Isolate.spawn(_workerMain, inbox.sendPort, debugName: 'cache-voice');
+          final exited = _exited = ReceivePort();
+          _isolate = await Isolate.spawn(_workerMain, inbox.sendPort, debugName: 'cache-voice', onExit: exited.sendPort);
           _worker = await ready.future.timeout(requestTimeout);
           final reply = await _ask([
             'load',
@@ -149,8 +151,11 @@ class PiperEngine implements SpeechEngine {
       } catch (_) {}
     }
     _loaded = false;
-    _isolate?.kill(priority: Isolate.immediate);
+    final isolate = _isolate;
+    final exited = _exited;
+    isolate?.kill(priority: Isolate.immediate);
     _isolate = null;
+    _exited = null;
     _worker = null;
     _inbox?.close();
     _inbox = null;
@@ -158,6 +163,21 @@ class PiperEngine implements SpeechEngine {
       if (!c.isCompleted) c.completeError(SpeechException('the voice was unloaded'));
     }
     _pending.clear();
+    if (isolate != null) {
+      // Once the worker has exited, freed native memory (hundreds of MB) is given back to the system: the allocator would keep it.
+      if (exited != null) await exited.first.timeout(const Duration(seconds: 2), onTimeout: () => null);
+      exited?.close();
+      _releaseMemory();
+    }
+  }
+
+  void _releaseMemory() {
+    try {
+      CacheVoiceBindings.open(espeakLibraryPath).releaseMemory();
+      log?.call('Voice: memory released');
+    } catch (e) {
+      log?.call('Voice: memory could not be released (${e.runtimeType})');
+    }
   }
 }
 

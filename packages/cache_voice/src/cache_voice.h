@@ -45,6 +45,10 @@ CV_API int cv_clauses_end_of_sentence(const cv_clauses *c, int i);
 // Frees a result from cv_phonemize (NULL is allowed).
 CV_API void cv_clauses_free(cv_clauses *c);
 
+// Asks the C allocator to give freed memory back to the operating system (Android: mallopt M_PURGE_ALL, else M_PURGE; glibc:
+// malloc_trim(0); elsewhere nothing). For after a large model has been freed. Returns 1 when the allocator did something, else 0.
+CV_API int cv_release_memory(void);
+
 #ifdef __cplusplus
 }
 #endif
