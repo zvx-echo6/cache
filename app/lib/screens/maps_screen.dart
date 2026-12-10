@@ -9,6 +9,9 @@ import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:maplibre_gl/maplibre_gl.dart';
 
 import '../desktop/desktop.dart' show isLinuxDesktop;
+import '../groups/groups_map_layers.dart';
+import '../groups/groups_map_state.dart';
+import '../groups/groups_map_ui.dart';
 import '../location/coords.dart';
 import '../linux_ui.dart';
 import '../location/location_service.dart';
@@ -340,7 +343,7 @@ const Duration kCreditsFoldAfter = Duration(seconds: 5);
 void resetCreditsLaunch() => _creditsShownThisLaunch = false;
 
 class MapsScreen extends StatefulWidget {
-  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents});
+  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap});
 
   /// The screen's pixels per point, for the images drawn for the map (the pins: pinImageRatio); null: this screen's own. The
   /// guide's map pictures stand for another screen than the one their test draws on, and give that screen's.
@@ -379,6 +382,9 @@ class MapsScreen extends StatefulWidget {
 
   /// The road events (closures, crashes, work zones) the sources stored, and the one a tap chose; null leaves them off the map.
   final RoadEventsState? roadEvents;
+
+  /// Where the groups' members are: drawn as dots and areas, with the sharing chip and the member sheet; null leaves them off the map.
+  final GroupsMapState? groupsMap;
 
   /// Notebooks whose entries have places: drawn as pins and listed under "My layers"; null leaves them out.
   final NotebookState? notebooks;
@@ -660,7 +666,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   /// The layer sheet ([focus]: the layer whose switch is brought into view).
   Future<void> _openLayers({String? focus}) => showLayerSheet(context, maps, location,
-      regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
+      regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, groupsMap: widget.groupsMap, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
 
   /// The whole of [r] in view, clear of what covers the map (any phase: the route fit of the preview is [_fitRoute]).
   Future<void> _fitWhole(MapLibreMapController c, MapRoute r) async {
@@ -714,6 +720,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     // A repeater chosen before this screen existed (a cold launch from its list): the listener will not tell of it, so look once.
     if (widget.userLayers?.focusPending ?? false) WidgetsBinding.instance.addPostFrameCallback((_) => _onRepeater());
     widget.roadEvents?.addListener(_onRoadEvents);
+    widget.groupsMap?.addListener(_pushGroups);
+    widget.groupsMap?.setActive(widget.active);
     unawaited(widget.roadEvents?.refresh());
     _elevation.addListener(_onElevation);
     widget.drive?.carConnected.addListener(_onCarLink);
@@ -753,7 +761,10 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       old.drive?.carConnected.removeListener(_onCarLink);
       widget.drive?.carConnected.addListener(_onCarLink);
     }
-    if (old.active != widget.active) _reportDrive();
+    if (old.active != widget.active) {
+      _reportDrive();
+      widget.groupsMap?.setActive(widget.active);
+    }
     if (!old.active && widget.active) _takeLayerAsk();
     if (old.active && !widget.active && _peek) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -780,6 +791,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     widget.userLayers?.removeListener(_pushUser);
     widget.userLayers?.selectedRepeater.removeListener(_onRepeater);
     widget.roadEvents?.removeListener(_onRoadEvents);
+    widget.groupsMap?.removeListener(_pushGroups);
+    widget.groupsMap?.setActive(false);
     _elevation.removeListener(_onElevation);
     if (widget.elevation == null) _elevation.dispose();
     _swapTimer?.cancel();
@@ -893,6 +906,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     await _pushUser();
     await _pushMeasure();
     await _pushRoadEvents();
+    _groupsSig = null;
+    await _pushGroups();
     // The new style has none of the group markers or the pictures: made again for the groups now.
     _stackSig = '';
     _stackGroups = const [];
@@ -941,6 +956,65 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     if (r?.selectedId != null && nav.selected != null) nav.clearSelection();
     unawaited(_pushRoadEvents());
     if (mounted) setState(() {});
+  }
+
+  String? _groupsSig;
+
+  /// The groups' members follow their state: the source is made again only when what is drawn changed.
+  Future<void> _pushGroups() async {
+    final c = _controller, g = widget.groupsMap;
+    if (c == null || g == null || !_styleReady) return;
+    final json = g.geoJson();
+    final sig = jsonEncode(json);
+    if (sig == _groupsSig) return;
+    _groupsSig = sig;
+    try {
+      await c.setGeoJsonSource(kGroupMembersSource, json);
+    } catch (_) {}
+  }
+
+  /// A tap on a group member's dot or area opens their sheet; true when there was one.
+  Future<bool> _tapGroupMember(math.Point<double> point) async {
+    final c = _controller, g = widget.groupsMap;
+    if (c == null || g == null || g.members.isEmpty) return false;
+    try {
+      final hits = await _query(c, point, groupTapLayers);
+      for (final h in hits) {
+        final id = h is Map && h['properties'] is Map ? (h['properties'] as Map)['id'] : null;
+        final m = g.members.where((m) => m.key == id).firstOrNull;
+        if (m == null || !mounted) continue;
+        HapticFeedback.selectionClick();
+        final fix = location.fix;
+        await showMemberSheet(
+          context,
+          state: g,
+          member: m,
+          fmt: nav.fmt,
+          from: fix == null ? null : (lat: fix.lat, lon: fix.lon),
+          onDirections: (m) {
+            final p = m.position;
+            if (p.hasPlace) nav.openDirections(MapPlace.pin(p.lat!, p.lon!, name: m.name));
+          },
+        );
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// "Sharing with Family", under the search bar, while this device shares its location with a group (or has paused).
+  Widget _groupChip(BuildContext context) {
+    final g = widget.groupsMap;
+    if (g == null) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: g,
+      builder: (context, _) => g.chipText == null
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Align(alignment: Alignment.centerLeft, child: MapOverlay(child: GroupSharingChip(state: g, onTap: () => showGroupSharingSheet(context, g)))),
+            ),
+    );
   }
 
   /// A tap on a road event's chip or line chooses it (its card opens); true when there was one. Asked before the base map's labels, so a
@@ -2553,6 +2627,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       _foldFan();
       return;
     }
+    if (!nav.searchOpen && await _tapGroupMember(point)) return;
     if (!nav.searchOpen && await _tapNotebookPin(point)) return;
     if (!nav.searchOpen && await _tapStackMarker(point)) return;
     if (!nav.searchOpen && await _tapStack(point)) return;
@@ -3446,6 +3521,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           children: [
             Flexible(child: KeyedSubtree(key: _headerKey, child: top)),
             if (!previewing && !guiding && nav.fromPlace != null) Padding(padding: const EdgeInsets.only(top: 8), child: MapOverlay(child: _fromChip(context))),
+            if (!previewing && !guiding && !searching) _groupChip(context),
             if (!searching) ...[
               const SizedBox(height: 10),
               Row(
@@ -3597,6 +3673,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
                   children: [
                     if (panel == null) (scaleAtLeft ? top : Flexible(child: top)) else ConstrainedBox(constraints: BoxConstraints(maxHeight: c.maxHeight / 2), child: top),
                     if (!previewing && !guiding && nav.fromPlace != null) Padding(padding: const EdgeInsets.only(top: 8), child: MapOverlay(child: _fromChip(context))),
+                    if (!previewing && !guiding && !searching) _groupChip(context),
                     if (panel != null) ...[
                       const SizedBox(height: 8),
                       Expanded(

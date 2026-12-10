@@ -376,12 +376,14 @@ class _GroupPageState extends State<GroupPage> {
     if (!mounted || act == null) return;
     if (act == 'admin') {
       await _run(() => _g.makeAdmin(widget.groupId, m.dev));
+      await _loadMembers();
       if (mounted) say(context, '${memberName(m.name)} is now an admin');
     } else if (act == 'remove') {
       if (!await confirmRemoveSheet(context, deviceName: memberName(m.name), groupName: g.name) || !mounted) return;
       final lock = await (widget.env.confirmLock ?? (t, d) => DeviceLock.confirm(title: t, description: d))('Remove ${memberName(m.name)}?', 'Confirm with your screen lock to remove this device from ${g.name}.');
       if (lock == DeviceLockResult.cancelled || !mounted) return;
       await _run(() => _g.remove(widget.groupId, m.dev));
+      await _loadMembers();
     }
   }
 

@@ -27,7 +27,7 @@ class MapMember {
 }
 
 /// A circle of [radiusM] metres around a point, as a closed GeoJSON ring (so an approximate member is drawn as an area).
-List<List<double>> circleRing(double lat, double lon, double radiusM, {int steps = 48}) {
+List<List<double>> groupAreaRing(double lat, double lon, double radiusM, {int steps = 48}) {
   const r = 6371000.0;
   final latR = lat * math.pi / 180;
   final dLat = radiusM / r;
@@ -101,6 +101,13 @@ class GroupsMapState extends ChangeNotifier {
     notifyListeners();
   }
 
+  int get hiddenMemberCount => _hiddenMembers.length;
+
+  void showAllMembers() {
+    _hiddenMembers.clear();
+    notifyListeners();
+  }
+
   bool memberShown(String group, String dev) => !_hiddenMembers.contains('$group|$dev');
 
   void setMemberShown(String group, String dev, bool shown) {
@@ -149,7 +156,7 @@ class GroupsMapState extends ChangeNotifier {
         features.add({
           'type': 'Feature',
           'properties': {...props, 'role': 'area'},
-          'geometry': {'type': 'Polygon', 'coordinates': [circleRing(p.lat!, p.lon!, math.max(p.accuracyM ?? 0, kApproxRadiusM))]},
+          'geometry': {'type': 'Polygon', 'coordinates': [groupAreaRing(p.lat!, p.lon!, math.max(p.accuracyM ?? 0, kApproxRadiusM))]},
         });
         features.add({
           'type': 'Feature',
