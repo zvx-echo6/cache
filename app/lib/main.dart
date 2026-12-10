@@ -1141,6 +1141,8 @@ class _CacheAppState extends State<CacheApp> {
         switch (state) {
           case AppLifecycleState.hidden:
           case AppLifecycleState.paused:
+            // The routes Reticulum keeps are written now (the app may be ended in the back).
+            if (!plat.isWeb) unawaited(sharing.onBack());
             promptReadAhead.toBackground();
             _modelRelease.toBackground();
           case AppLifecycleState.resumed:
@@ -1157,7 +1159,6 @@ class _CacheAppState extends State<CacheApp> {
         logInfo('App: to the back');
         _foregroundUpdates.back();
         if (!plat.isWeb) indexing.setOpen(false);
-        if (!plat.isWeb) unawaited(sharing.onBack());
         if (!plat.isWeb) _toBack();
       },
       // On the screen again (a desktop window shown without being clicked into does not "resume").
