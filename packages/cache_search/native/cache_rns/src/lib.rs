@@ -572,6 +572,9 @@ struct State {
     sup_wake: Arc<tokio::sync::Notify>,
     /// A change of the network was reported: every live link is probed at the supervisor's next look ([`RnsNode::network_changed`]).
     probe_links: bool,
+    /// Entry interfaces (with the epoch of their attachment) that were lost without the link supervisor having seen them online: the
+    /// supervisor treats them as lost interfaces at its next look ([`link_supervisor::interface_lost`]).
+    lost_unseen: Vec<(InterfaceId, u64)>,
     /// Tests only: how many times a lost link has been tried again.
     #[cfg(feature = "test-hooks")]
     relink_attempts: u64,
@@ -3568,6 +3571,9 @@ struct Tracker {
     up_pending: bool,
     /// Was online and now is Reconnecting, Failed or Disconnected, since the monitor last ran: its routes are dropped.
     lost_pending: bool,
+    /// [`Tracker::lost_pending`] was set although no look had seen it online (it delivered an announce before the first look): the
+    /// link supervisor never saw the interface go either, so the entry monitor hands it over ([`State::lost_unseen`]).
+    lost_unseen: bool,
     /// Connected and [`ENTRY_ANNOUNCE_EVERY`] has passed since the last announce on it.
     due_pending: bool,
 }
@@ -3618,10 +3624,12 @@ fn observe_entries(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>) {
         let was_connected = matches!(t.conn, Some(ConnectionState::Connected));
         let was_online = matches!(t.conn, Some(ConnectionState::Connected | ConnectionState::Degraded));
         let connected = matches!(sn.connection, ConnectionState::Connected);
-        if was_online
+        // An entry that delivered a valid frame before the first look at it was online, even if no look saw it Connected.
+        if (was_online || (t.conn.is_none() && t.valid))
             && matches!(sn.connection, ConnectionState::Reconnecting | ConnectionState::Failed | ConnectionState::Disconnected)
         {
             t.lost_pending = true;
+            t.lost_unseen = !was_online;
         }
         t.conn = Some(sn.connection);
         if sn.destinations > 0 || sn.links > 0 {
@@ -3747,13 +3755,20 @@ async fn entry_monitor(handle: PrnsNodeHandle, state: Arc<Mutex<State>>, me: Des
             let mut s = state.lock().unwrap();
             // A lost entry drops its routes and queues discovery through the same shared probe budget.
             // Demand-driven requests can still discover a route promptly.
-            let ids: Vec<String> = s
+            let ids: Vec<(String, bool)> = s
                 .entries
                 .iter_mut()
-                .filter_map(|(id, sl)| std::mem::take(&mut sl.t.lost_pending).then(|| id.clone()))
+                .filter_map(|(id, sl)| std::mem::take(&mut sl.t.lost_pending).then(|| (id.clone(), std::mem::take(&mut sl.t.lost_unseen))))
                 .collect();
             let mut lost = Vec::new();
-            for id in ids {
+            for (id, unseen) in ids {
+                let old = s.entries.get(&id).and_then(|sl| sl.iid);
+                if let (true, Some(old)) = (unseen, old) {
+                    if let Some(item) = inventory.iter().find(|i| i.snapshot.id == old) {
+                        s.lost_unseen.push((old, item.attachment_epoch));
+                        s.sup_wake.notify_one();
+                    }
+                }
                 lost.extend(drop_lost_entry(&handle, &mut s, &id));
             }
             finish_reattach(&handle, &mut s);
@@ -4617,5 +4632,82 @@ mod stale_announce_tests {
         assert!(!s.heard.contains_key(&b),"a device is not heard on an interface that was dropped");
         drop(s);
         a.stop();
+    }
+}
+
+/// An entry point whose interface delivered an announce but was never seen connected by the poll (its first look came after the
+/// connection was lost) is still a lost entry: what was heard through it must be forgotten.
+#[cfg(test)]
+mod loss_never_seen_connected_tests {
+    use super::*;
+    struct Quiet;
+    impl Handler for Quiet {
+        fn authenticated_contact(&self,_:PublicKey,_:Option<Via>,_:std::time::Instant){}
+        fn request(&self, _:Asker,_:&str,body:Vec<u8>)->BoxFut<Result<Vec<u8>>> { Box::pin(async move{Ok(body)}) }
+        fn notify(&self,_:PublicKey,_:Vec<u8>){}
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn an_entry_that_delivered_an_announce_but_was_first_seen_disconnected_is_flagged_lost() {
+        let akey=SecretKey::generate();let bkey=SecretKey::generate();
+        let cfg=Config{device:akey.clone(),interfaces:vec![Iface::TcpConnect("127.0.0.1:9".into())],peers:vec![(bkey.public(),Some(destination_for(&bkey).unwrap()))],wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false};
+        let a=RnsNode::start(cfg,Arc::new(Quiet)).await.unwrap();
+        let iid=a.handle.interfaces().first().unwrap().id;
+        // Wait until the interface (nothing listens on the port) reports a lost-connection state.
+        let end=std::time::Instant::now()+Duration::from_secs(20);
+        while !a.handle.interfaces().iter().any(|i| i.id==iid && matches!(i.connection, ConnectionState::Reconnecting|ConnectionState::Failed|ConnectionState::Disconnected)) {
+            assert!(std::time::Instant::now()<end,"the interface never reported a lost connection");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let mut s=a.state.lock().unwrap();
+            // An announce arrived on it (valid), yet no poll saw it connected.
+            s.entries.insert("e1".into(),Slot{fp:[0;32],wire:Wire{roaming:false,addr:"127.0.0.1:9".into(),ifac:None,name:None},reattach:None,on:true,iid:Some(iid),t:Tracker{valid:true,..Default::default()}});
+            s.iface_entry.insert(iid,"e1".into());
+        }
+        observe_entries(&a.handle,&a.state);
+        let lost=a.state.lock().unwrap().entries.get("e1").unwrap().t.lost_pending;
+        a.stop();
+        assert!(lost,"an entry that delivered an announce and is now down is flagged lost");
+    }
+
+    /// The whole path: the entry monitor flags the loss, and the link supervisor then does what it does for any lost interface:
+    /// the device is no longer heard and its link is dropped and armed to be made again.
+    /// (Within 5 s: an idle link that fails its probe is dropped too, but only after 8 s, so that cannot make this pass.)
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn an_entry_never_seen_connected_that_is_lost_drops_the_heard_device_and_its_link_and_arms_a_relink() {
+        let akey=SecretKey::generate();let bkey=SecretKey::generate();
+        let cfg=Config{device:akey.clone(),interfaces:vec![Iface::TcpConnect("127.0.0.1:9".into())],peers:vec![(bkey.public(),Some(destination_for(&bkey).unwrap()))],wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false};
+        let a=RnsNode::start(cfg,Arc::new(Quiet)).await.unwrap();
+        let b=*bkey.public().as_bytes();
+        let iid=a.handle.interfaces().first().unwrap().id;
+        let end=std::time::Instant::now()+Duration::from_secs(20);
+        // Nothing listens on the port: the interface is down before anything looks at it as an entry point.
+        loop {
+            let down=a.handle.interfaces().iter().any(|i| i.id==iid && matches!(i.connection, ConnectionState::Reconnecting|ConnectionState::Failed|ConnectionState::Disconnected));
+            if down { break; }
+            assert!(std::time::Instant::now()<end,"the interface never reported a lost connection");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let link=LinkId::new([5;16]);
+        {
+            let mut s=a.state.lock().unwrap();
+            s.entries.insert("e1".into(),Slot{fp:[0;32],wire:Wire{roaming:false,addr:"127.0.0.1:9".into(),ifac:None,name:None},reattach:None,on:true,iid:Some(iid),t:Tracker{valid:true,..Default::default()}});
+            s.iface_entry.insert(iid,"e1".into());
+            // B was heard on it and a link to B was made over it.
+            s.heard.insert(b,Via::Entry("e1".into()));
+            s.heard_iface.insert(b,iid);
+            s.link_to.insert(b,link);
+            s.link_iface.insert(link,iid);
+        }
+        let end=std::time::Instant::now()+Duration::from_secs(5);
+        let (heard,linked,armed)=loop {
+            let (heard,linked,armed)={let s=a.state.lock().unwrap();(s.heard.contains_key(&b),s.link_to.contains_key(&b),s.relink.contains_key(&b))};
+            if (!heard&&!linked&&armed)||std::time::Instant::now()>end { break (heard,linked,armed); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        a.stop();
+        assert!(!heard,"B is no longer heard");
+        assert!(!linked,"B's link on the lost interface is dropped");
+        assert!(armed,"a relink to B is armed");
     }
 }
