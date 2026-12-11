@@ -1712,17 +1712,7 @@ impl RnsNode {
                             let mut again = None;
                             let mut moved = None;
                             if let Some(k) = hit {
-                                // An announce on a lower-ranked interface does not replace a route on a higher-ranked one that is
-                                // still up and was heard within HEARD_FRESH (Prns's table is last-announce-wins; Cache's view is not).
-                                let held = outranked_by_route(&s, &k, iface, &online_ifaces);
-                                if !held {
-                                    moved = note_route(&mut s, k, &via);
-                                    // A device heard for the first time is not "again": the round every device makes at its start, and
-                                    // the notices, cover it (and a round at that instant can ask before the link can be made).
-                                    s.heard.insert(k, via);
-                                    s.heard_iface.insert(k, iface);
-                                    s.heard_at.insert(k, std::time::Instant::now());
-                                }
+                                moved = hear_announce(&mut s, k, via, iface, &online_ifaces);
                                 // An announce or path response from a device whose tries ran out starts them again.
                                 s.wake_gave_up(Some(&k));
                                 let now = std::time::Instant::now();
@@ -3344,6 +3334,27 @@ async fn follow_route(handle: &PrnsNodeHandle, speeds: &Speeds, peer: [u8; 32], 
     apply_first_hop(speeds, &peer, hop, bluetooth);
 }
 
+/// Records an announce heard from device `k` on `iface` (the device's "heard" state, which is what makes it reachable), unless
+/// [`outranked_by_route`] holds. Returns `(now, was)` when the device's route moved ([`note_route`]).
+fn hear_announce(s: &mut State, k: [u8; 32], via: Via, iface: InterfaceId, online: &HashSet<InterfaceId>) -> Option<(String, String)> {
+    // An announce on a lower-ranked interface does not replace a route on a higher-ranked one that is
+    // still up and was heard within HEARD_FRESH (Prns's table is last-announce-wins; Cache's view is not).
+    let held = outranked_by_route(s, &k, iface, online);
+    // An entry point's interface that was dropped (a lost connection) is forgotten together with what was heard through it. An
+    // announce event queued before that and handled after it must not bring the device back: nothing would clear it again.
+    let forgotten = !s.iface_entry.contains_key(&iface) && s.gone_iface.contains_key(&iface);
+    if held || forgotten {
+        return None;
+    }
+    let moved = note_route(s, k, &via);
+    // A device heard for the first time is not "again": the round every device makes at its start, and
+    // the notices, cover it (and a round at that instant can ask before the link can be made).
+    s.heard.insert(k, via);
+    s.heard_iface.insert(k, iface);
+    s.heard_at.insert(k, std::time::Instant::now());
+    moved
+}
+
 /// Whether an announce for `peer` that came in on `iface` must not replace the route Cache holds: that route is on an interface of
 /// a higher rank ([`link_supervisor::rank_of`]) that is still online and was heard within [`link_supervisor::HEARD_FRESH`]. A
 /// higher or equal rank replaces it; so does anything once that interface is gone or has been silent.
@@ -4569,5 +4580,42 @@ mod link_class_tests {
         for k in [InterfaceKind::AutoWifi, InterfaceKind::BluetoothAuto, InterfaceKind::TcpServer] {
             assert_eq!(carrier_for(Some(k), false), None, "{k:?}");
         }
+    }
+}
+
+/// An announce event that was queued before an entry point's interface was dropped and is handled after it must not make the
+/// device heard again: nothing would clear it (the interface is already forgotten).
+#[cfg(test)]
+mod stale_announce_tests {
+    use super::*;
+    struct Quiet;
+    impl Handler for Quiet {
+        fn authenticated_contact(&self,_:PublicKey,_:Option<Via>,_:std::time::Instant){}
+        fn request(&self, _:Asker,_:&str,body:Vec<u8>)->BoxFut<Result<Vec<u8>>> { Box::pin(async move{Ok(body)}) }
+        fn notify(&self,_:PublicKey,_:Vec<u8>){}
+    }
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn an_announce_handled_after_its_entry_was_dropped_does_not_make_the_device_heard() {
+        let akey=SecretKey::generate();let bkey=SecretKey::generate();
+        let cfg=Config{device:akey.clone(),interfaces:vec![Iface::TcpConnect("127.0.0.1:9".into())],peers:vec![(bkey.public(),Some(destination_for(&bkey).unwrap()))],wifi_group:None,paths:vec![],open_paths:vec![],max_bytes:65536,blobs:None,pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false};
+        let a=RnsNode::start(cfg,Arc::new(Quiet)).await.unwrap();
+        let b=*bkey.public().as_bytes();
+        let iid=a.handle.interfaces().first().unwrap().id;
+        let online: HashSet<InterfaceId> = [iid].into_iter().collect();
+        let mut s=a.state.lock().unwrap();
+        // An attached entry point whose interface the announce arrived on.
+        s.entries.insert("e1".into(),Slot{fp:[0;32],wire:Wire{roaming:false,addr:"127.0.0.1:9".into(),ifac:None,name:None},reattach:None,on:true,iid:Some(iid),t:Default::default()});
+        s.iface_entry.insert(iid,"e1".into());
+        hear_announce(&mut s,b,Via::Entry("e1".into()),iid,&online);
+        assert!(s.heard.contains_key(&b),"heard on the attached entry");
+        // The entry's connection is lost: the interface is dropped and what was heard through it is forgotten.
+        drop_lost_entry(&a.handle,&mut s,"e1");
+        assert!(!s.heard.contains_key(&b),"forgotten with the entry's interface");
+        // A stale announce event for the same device on the forgotten interface is handled now (it reaches the handler as the
+        // plain route, because the interface no longer maps to an entry).
+        hear_announce(&mut s,b,Via::Wifi,iid,&HashSet::new());
+        assert!(!s.heard.contains_key(&b),"a device is not heard on an interface that was dropped");
+        drop(s);
+        a.stop();
     }
 }
