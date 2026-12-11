@@ -15,6 +15,9 @@
 //!   opportunistic LXMF message encrypted to the one recipient and signed by the sender, and the receiver checks the sender
 //!   against the roster.
 //! - A member that is no longer on the roster loses its records at once (every roster change reaches [`Inner::positions_sync`]).
+//! - The newest record of each member is saved in `groups/<id>/positions.json` (at most once a minute, and when the engine closes) and
+//!   put back at start: after a restart a member is shown as live while its record is under 30 minutes old, and as last known after.
+//!   A group's own sharing state (on, precision, paused until) is saved with the group in `groups.json`.
 
 use super::*;
 use cache_groups::beat::{self, congestion, Beat, Inputs, LinkClass};
@@ -24,6 +27,15 @@ use std::sync::atomic::AtomicU64;
 
 /// A fix older than this (seconds) is not sent: the app is expected to feed one at least every few minutes while sharing.
 pub(super) const FIX_MAX_AGE_S: u64 = 10 * 60;
+
+/// How often at most a group's table is written to `positions.json`.
+const POSITIONS_SAVE_MS: u64 = 60 * 1000;
+
+/// `positions.json`: each record as hex of the member tag (4 bytes) and the record as it came (14 bytes).
+#[derive(Serialize, Deserialize)]
+struct SavedPositions {
+    records: Vec<String>,
+}
 
 /// What this device holds of every group's positions, and the settings the beat task reads.
 #[derive(Default)]
@@ -55,6 +67,9 @@ struct PosGroup {
     next_ms: u64,
     /// The slot time (Unix ms) the last beat was for, so the next one is the slot after it.
     base_ms: u64,
+    /// The table changed since it was last saved to `positions.json`, and when that was (Unix ms).
+    dirty: bool,
+    saved_ms: u64,
 }
 
 impl Positions {
@@ -107,11 +122,18 @@ impl Inner {
                     p.table.set_roster(tags);
                     // The number of members changes the beat length, so the next beat is worked out again.
                     p.next_ms = 0;
-                    changed |= p.table.known().count() != held;
+                    if p.table.known().count() != held {
+                        changed = true;
+                        p.dirty = true;
+                    }
                 }
                 None => {
                     let seed = beat::slot_offset_ms(&g.id(), &self.device.public(), 1 << 40);
-                    pg.insert(g.id(), PosGroup { table: Table::new(me, tags), beat: Beat::new(seed), next_ms: 0, base_ms: 0 });
+                    let mut table = Table::new(me, tags);
+                    // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
+                    let back = self.positions_load(&g.id(), &mut table);
+                    changed |= back > 0;
+                    pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, dirty: false, saved_ms: self.code_now() });
                 }
             }
         }
@@ -121,6 +143,69 @@ impl Inner {
             self.groups.pos.bump();
         }
         self.groups.pos.wake.notify_one();
+    }
+
+    /// `<sync dir>/groups/<id>/positions.json`: the last known place of each member, so a restart does not forget them.
+    fn positions_file(&self, gid: &GroupId) -> Option<PathBuf> {
+        self.groups.file.parent().map(|d| d.join("groups").join(hex(gid)).join("positions.json"))
+    }
+
+    /// Puts the saved positions of a group into `table`; how many came back. A file that is missing or does not read is no positions
+    /// (it is only a cache of what members said, and the next bundles rebuild it).
+    fn positions_load(&self, gid: &GroupId, table: &mut Table) -> usize {
+        let Some(file) = self.positions_file(gid) else { return 0 };
+        let Ok(bytes) = std::fs::read(&file) else { return 0 };
+        let Ok(saved) = serde_json::from_slice::<SavedPositions>(&bytes) else { return 0 };
+        let records: Vec<bundle::Record> = saved
+            .records
+            .iter()
+            .filter_map(|h| {
+                let raw = data_encoding::HEXLOWER.decode(h.as_bytes()).ok().filter(|r| r.len() == 4 + cache_groups::position::POSITION_LEN)?;
+                let pos = cache_groups::position::Position::from_bytes(raw[4..].try_into().ok()?).ok()?;
+                Some(bundle::Record { tag: raw[..4].try_into().ok()?, pos })
+            })
+            .collect();
+        table.restore(&records, self.code_now() / 1000)
+    }
+
+    /// Saves the tables that changed (at most once a minute for each, through a temporary file and a rename), or every changed one now
+    /// (`force`: the engine is closing).
+    pub(crate) fn positions_flush(&self, force: bool) {
+        let now = self.code_now();
+        let mut todo: Vec<(GroupId, SavedPositions)> = Vec::new();
+        {
+            let mut pg = self.groups.pos.groups.lock().unwrap();
+            for (id, p) in pg.iter_mut() {
+                if !p.dirty || (!force && now.saturating_sub(p.saved_ms) < POSITIONS_SAVE_MS) {
+                    continue;
+                }
+                p.dirty = false;
+                p.saved_ms = now;
+                let records = p.table.records().iter().map(|r| format!("{}{}", data_encoding::HEXLOWER.encode(&r.tag), data_encoding::HEXLOWER.encode(&r.pos.to_bytes()))).collect();
+                todo.push((*id, SavedPositions { records }));
+            }
+        }
+        for (id, saved) in todo {
+            let Some(file) = self.positions_file(&id) else { continue };
+            // A group that is gone is not written back.
+            if self.groups.saved.lock().unwrap().get(&id).is_none() {
+                continue;
+            }
+            let write = || -> std::io::Result<()> {
+                if let Some(d) = file.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                let tmp = file.with_extension("tmp");
+                std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
+                std::fs::rename(&tmp, &file)
+            };
+            if let Err(e) = write() {
+                self.note(format!("Could not save the positions of a group: {e}"));
+                if let Some(p) = self.groups.pos.groups.lock().unwrap().get_mut(&id) {
+                    p.dirty = true;
+                }
+            }
+        }
     }
 
     /// The beat length of a group of `n` members, in ms.
@@ -139,6 +224,7 @@ impl Inner {
             }
             let now = self.code_now();
             let due = self.positions_due(now);
+            self.positions_flush(false);
             for gid in due {
                 self.run_beat(gid, now).await;
             }
@@ -303,6 +389,7 @@ impl Inner {
         pos.received.fetch_add(1, Ordering::Relaxed);
         if p.table.ingest(&records, self.code_now() / 1000) > 0 {
             pos.bump();
+            p.dirty = true;
         }
     }
 }

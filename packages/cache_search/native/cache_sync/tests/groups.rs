@@ -5,7 +5,7 @@
 
 mod common;
 use cache_sync::{Config, SyncEngine, NO_RETICULUM};
-use common::{call, wait};
+use common::{call, wait, wait_dbg};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -739,11 +739,11 @@ fn the_only_admin_cannot_leave_until_another_device_is_made_admin() {
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
     // The plan's rule: the only admin is asked to make another device admin first. Nothing changes until then.
     let e = a.call("group_leave", &json!({"group": g})).unwrap_err().to_string();
-    assert!(e.contains("only admin") && e.contains("another device an admin"), "{e}");
+    assert!(e.contains("only admin") && e.contains("make another device an admin first"), "{e}");
     assert_eq!(group_of(&a, &g).unwrap()["version"], 3);
     assert_eq!(keys_of(&a, &g).len(), 1);
     // A member that is not an admin leaves freely.
-    call(&a, "test_group_make_admin", json!({"group": g, "dev": b_id}));
+    call(&a, "group_make_admin", json!({"group": g, "dev": b_id}));
     for x in [&b, &c] {
         wait("the hand-over arrives", 60, || group_of(x, &g).is_some_and(|y| y["version"] == 4));
     }
@@ -775,7 +775,7 @@ fn a_removal_and_a_rename_made_at_the_same_time_converge_and_the_removal_stays()
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, c, g, [_, b_id, c_id]) = family(tmp.path());
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
-    call(&a, "test_group_make_admin", json!({"group": g, "dev": b_id}));
+    call(&a, "group_make_admin", json!({"group": g, "dev": b_id}));
     wait("B is an admin", 60, || group_of(&b, &g).is_some_and(|y| y["version"] == 4 && y["admin"] == true));
     // B goes off the network (a rnsd of its own nobody else is on) and removes C; A, still with C, renames the group, both from version 4.
     b.close();
@@ -1178,5 +1178,265 @@ fn status_gives_groups_rev_that_moves_when_the_groups_change() {
     assert_eq!(rev(&a), r3);
     call(&a, "group_leave", json!({"group": g}));
     assert!(rev(&a) > r3, "leaving moves it");
+    a.close();
+}
+
+// ---- gaps: notices that last, a stale removed device, make admin, positions across a restart ----
+
+const HOUR_MS: u64 = 3600 * 1000;
+
+/// What `e` still owes other devices (the notice queue), as `{kind, group, to, tries, ...}` rows.
+fn owed(e: &SyncEngine) -> Vec<Value> {
+    call(e, "test_group_notices", json!({}))["notices"].as_array().unwrap().clone()
+}
+
+fn owes(e: &SyncEngine, kind: &str, to: &str) -> Option<Value> {
+    owed(e).into_iter().find(|n| n["kind"] == kind && n["to"].as_array().is_some_and(|t| t.iter().any(|d| d == to)))
+}
+
+/// Moves the clock the group notices run on (a test hook) to `ms` ahead of now.
+fn skew(e: &SyncEngine, ms: u64) {
+    call(e, "test_skew_code_clock", json!({"ms": ms}));
+}
+
+#[test]
+fn a_removal_notice_survives_a_restart_and_reaches_a_device_that_comes_back_hours_later() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
+    let d_id = id_of(&d);
+    // D goes off before it is removed, and stays off for the whole window the old retry had (about 4 minutes) and for hours more.
+    d.close();
+    call(&a, "group_remove", json!({"group": g, "dev": d_id}));
+    converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
+    let n = owes(&a, "gone", &d_id).expect("A owes D the farewell");
+    assert_eq!(n["group"], g.as_str());
+    // It is on disk, not only in memory.
+    let on_disk = std::fs::read_to_string(tmp.path().join("a/group-notices.json")).unwrap();
+    assert!(on_disk.contains("\"gone\"") && on_disk.contains(&d_id), "{on_disk}");
+    // A restarts: the notice is still owed, with the same age.
+    a.close();
+    let a = engine_on(&tmp.path().join("a"), "Desk", hub.clone());
+    let n2 = owes(&a, "gone", &d_id).expect("A still owes D the farewell after a restart");
+    assert_eq!(n2["created_ms"], n["created_ms"]);
+    // Three hours on: the try is due, and fails (D is off): it is tried again later, not given up.
+    skew(&a, 3 * HOUR_MS);
+    wait("A tried and failed", 120, || owes(&a, "gone", &d_id).is_some_and(|x| x["tries"].as_u64() > n2["tries"].as_u64()));
+    assert!(group_of(&a, &g).is_some());
+    // D comes back (it still holds the group as it was) and, hours after, A's next try reaches it.
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    assert!(group_of(&d, &g).is_some_and(|x| x["version"] == 4), "D is stale");
+    skew(&a, 9 * HOUR_MS);
+    wait("D drops the group", 120, || group_of(&d, &g).is_none());
+    wait("A's notice is done", 60, || owes(&a, "gone", &d_id).is_none());
+    assert!(d.call("group_positions", &json!({"group": g})).is_err());
+    assert!(!std::fs::read_to_string(tmp.path().join("d/groups.json")).unwrap_or_default().contains(&g));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_notice_nobody_takes_is_dropped_after_seven_days_and_not_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), private_hub());
+    let d_id = id_of(&d);
+    d.close();
+    call(&a, "group_remove", json!({"group": g, "dev": d_id}));
+    converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
+    assert!(owes(&a, "gone", &d_id).is_some());
+    // Six days and twenty hours on: still owed.
+    skew(&a, 6 * 24 * HOUR_MS + 20 * HOUR_MS);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(owes(&a, "gone", &d_id).is_some(), "not dropped before its week is up");
+    // Past the week: dropped, and the notice file says so.
+    skew(&a, 7 * 24 * HOUR_MS + HOUR_MS);
+    wait("A drops the notice", 30, || owes(&a, "gone", &d_id).is_none());
+    wait("the file no longer holds it", 10, || !std::fs::read_to_string(tmp.path().join("a/group-notices.json")).unwrap_or_default().contains(&d_id));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_stale_removed_device_learns_of_it_from_any_member_it_meets_not_only_the_admin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
+    let d_id = id_of(&d);
+    d.close();
+    call(&a, "group_remove", json!({"group": g, "dev": d_id}));
+    converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
+    // B (not the admin that signed it) learned of the removal and owes D the farewell too, after a wait of its own.
+    let n = owes(&b, "gone", &d_id).expect("B owes D the farewell");
+    assert!(n["next_ms"].as_u64().unwrap() > n["created_ms"].as_u64().unwrap() + 4 * 60 * 1000, "{n}");
+    assert!(owes(&c, "gone", &d_id).is_some());
+    // The admin that signed it is gone for good (its notice never gets there).
+    a.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    assert!(group_of(&d, &g).is_some_and(|x| x["version"] == 4), "D holds the group as it was");
+    // Half an hour on at B (and C): the wait is over; D is on; B tells it.
+    skew(&b, HOUR_MS / 2);
+    skew(&c, HOUR_MS / 2);
+    wait("D drops the group", 120, || group_of(&d, &g).is_none());
+    wait_dbg("B's notice is done", 300, || owes(&b, "gone", &d_id).is_none(), || format!("B owes {:?}\nC owes {:?}\nB: {}", owed(&b), owed(&c), common::brief(&b)));
+    // D keeps what it had of its own (its identity, links) and no longer lists or hears anyone in the group.
+    assert!(d.call("group_positions", &json!({"group": g})).is_err());
+    assert!(d.call("group_members", &json!({"group": g})).is_err());
+    assert!(!tmp.path().join("d/groups").join(&g).exists());
+    // The others still hold their roster without D.
+    assert_eq!(group_of(&b, &g).unwrap()["members"], 3);
+    for x in [b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_leave_note_survives_a_restart_and_reaches_an_admin_that_was_off_for_hours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
+    let a_id = id_of(&a);
+    a.close();
+    call(&d, "group_leave", json!({"group": g}));
+    assert!(group_of(&d, &g).is_none());
+    let n = owes(&d, "leave", &a_id).expect("D owes A its leave note");
+    // D restarts with no group at all: the note is still owed.
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    assert!(group_of(&d, &g).is_none());
+    let n2 = owes(&d, "leave", &a_id).expect("still owed after a restart");
+    assert_eq!(n2["created_ms"], n["created_ms"]);
+    // A is back hours later; D's next try reaches it, and A signs the roster without D.
+    let a = engine_on(&tmp.path().join("a"), "Desk", hub);
+    skew(&d, 5 * HOUR_MS);
+    wait("A holds the roster without D", 180, || group_of(&a, &g).is_some_and(|x| x["members"] == 3 && x["version"] == 5));
+    wait("D's note is done", 60, || owes(&d, "leave", &a_id).is_none());
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn make_admin_has_its_rules_and_is_the_way_for_the_only_admin_to_leave() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, b_id, c_id]) = family_on(tmp.path(), private_hub());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    // Only an admin; only a member; not one that already is.
+    let e = b.call("group_make_admin", &json!({"group": g, "dev": c_id})).unwrap_err().to_string();
+    assert!(e.contains("only an admin"), "{e}");
+    let e = a.call("group_make_admin", &json!({"group": g, "dev": "00".repeat(32)})).unwrap_err().to_string();
+    assert!(e.contains("not in the group"), "{e}");
+    let e = a.call("group_make_admin", &json!({"group": g, "dev": a_id})).unwrap_err().to_string();
+    assert!(e.contains("already an admin"), "{e}");
+    assert!(a.call("group_make_admin", &json!({"group": "zz", "dev": b_id})).is_err());
+    assert_eq!(group_of(&a, &g).unwrap()["version"], 3, "nothing changed");
+    // The only admin cannot leave, and is told what to do.
+    let e = a.call("group_leave", &json!({"group": g})).unwrap_err().to_string();
+    assert!(e.contains("only admin") && e.contains("make another device an admin first"), "{e}");
+    let done = call(&a, "group_make_admin", json!({"group": g, "dev": b_id}));
+    assert_eq!(done["version"], 4);
+    for (x, who) in [(&b, "B"), (&c, "C")] {
+        wait(&format!("{who} holds the hand-over"), 60, || group_of(x, &g).is_some_and(|y| y["version"] == 4));
+    }
+    assert_eq!(group_of(&b, &g).unwrap()["admin"], true);
+    assert_eq!(group_of(&c, &g).unwrap()["admin"], false);
+    assert_eq!(head(&a, &g)["epoch"], 0, "making an admin keeps the key");
+    // The new admin can do what an admin does (B makes C one too), and the old one may now leave.
+    call(&b, "group_make_admin", json!({"group": g, "dev": c_id}));
+    wait("C is an admin", 60, || group_of(&c, &g).is_some_and(|y| y["version"] == 5 && y["admin"] == true));
+    call(&a, "group_leave", json!({"group": g}));
+    assert!(group_of(&a, &g).is_none());
+    converged(&[(&b, "B"), (&c, "C")], &g, 6, 2);
+    assert_eq!(head(&b, &g)["epoch"], 1);
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+#[test]
+fn two_admins_each_make_a_different_device_an_admin_at_once_and_the_roster_converges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, d, g) = family_and_dancer(tmp.path());
+    let (b_id, c_id, d_id) = (id_of(&b), id_of(&c), id_of(&d));
+    call(&a, "group_make_admin", json!({"group": g, "dev": b_id}));
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C"), (&d, "D")] {
+        wait(&format!("{who} holds version 5"), 60, || group_of(x, &g).is_some_and(|y| y["version"] == 5));
+    }
+    // B goes off the network and makes C an admin; A, still with D, makes D one; both from version 5.
+    b.close();
+    let iso_port = common::free_port();
+    let _iso = common::rnsd::server(iso_port, None);
+    let b = engine_on(&tmp.path().join("b"), "Phone", format!("127.0.0.1:{iso_port}"));
+    call(&b, "group_make_admin", json!({"group": g, "dev": c_id}));
+    call(&a, "group_make_admin", json!({"group": g, "dev": d_id}));
+    assert_eq!(group_of(&a, &g).unwrap()["version"], 6);
+    assert_eq!(group_of(&b, &g).unwrap()["version"], 6);
+    wait("D holds A's version 6", 60, || group_of(&d, &g).is_some_and(|y| y["version"] == 6));
+    // B comes back: A's roster wins (A is the more senior); B re-applies its change on it; all four end on one roster, all admins.
+    b.close();
+    let b = engine(&tmp.path().join("b"), "Phone");
+    converged(&[(&a, "A"), (&b, "B"), (&c, "C"), (&d, "D")], &g, 7, 4);
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C"), (&d, "D")] {
+        assert_eq!(group_of(x, &g).unwrap()["admin"], true, "{who} is an admin");
+        assert_eq!(call(x, "test_group_chain", json!({"group": g}))["pending"], 0, "{who}: nothing left pending");
+        assert_eq!(head(x, &g)["epoch"], 0, "{who}: the key did not change");
+    }
+    // The old admin may leave now; the others converge without it.
+    call(&a, "group_leave", json!({"group": g}));
+    converged(&[(&b, "B"), (&c, "C"), (&d, "D")], &g, 8, 3);
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn positions_and_sharing_state_survive_a_restart_and_the_thirty_minute_rule_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [_, b_id, c_id]) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let es = [a, b, c];
+    for e in &es {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 2}));
+        call(e, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    }
+    for (i, e) in es.iter().enumerate() {
+        let (la, lo) = place(i, 0.0);
+        report(e, la, lo);
+    }
+    wait("A lists B and C live", 60, || [&b_id, &c_id].iter().all(|id| row_of(&es[0], &g, id).is_some_and(|r| r["state"] == "live")));
+    // A pauses this group for two hours and every group for three; the other two close, so nothing new can arrive.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    call(&es[0], "group_set_location", json!({"group": g, "paused_until": now + 2 * 3600}));
+    call(&es[0], "group_pause_all", json!({"paused_until": now + 3 * 3600}));
+    let before = group_of(&es[0], &g).unwrap()["location"].clone();
+    assert_eq!(before["state"], "paused");
+    assert_eq!(before["precision"], "exact");
+    let seen: Vec<Value> = [&b_id, &c_id].iter().map(|id| row_of(&es[0], &g, id).unwrap()).collect();
+    let [a, b, c] = es;
+    b.close();
+    c.close();
+    a.close();
+    assert!(tmp.path().join("a/groups").join(&g).join("positions.json").exists(), "the positions were saved when A closed");
+    // A starts again: the same sharing state, and the last known places of B and C, still live (not 30 minutes old).
+    let a = engine_on(&tmp.path().join("a"), "Desk", hub);
+    assert_eq!(group_of(&a, &g).unwrap()["location"], before);
+    for (id, was) in [&b_id, &c_id].iter().zip(&seen) {
+        let r = row_of(&a, &g, id).expect("the member's place came back");
+        assert_eq!((r["state"].as_str(), r["lat"].clone(), r["lon"].clone(), r["t"].clone()), (Some("live"), was["lat"].clone(), was["lon"].clone(), was["t"].clone()), "{id}");
+    }
+    // Thirty-one minutes on, with nothing heard: last known, the place still given.
+    skew(&a, 31 * 60 * 1000);
+    for (id, was) in [&b_id, &c_id].iter().zip(&seen) {
+        let r = row_of(&a, &g, id).unwrap();
+        assert_eq!((r["state"].as_str(), r["lat"].clone()), (Some("last_known"), was["lat"].clone()), "{id}");
+    }
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["state"], "paused");
+    // Two and a half hours on, the group's own pause has run out but the all-groups pause (three hours) has not; at three and a bit, neither.
+    skew(&a, 150 * 60 * 1000);
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["state"], "paused");
+    skew(&a, 181 * 60 * 1000);
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["state"], "sharing");
     a.close();
 }

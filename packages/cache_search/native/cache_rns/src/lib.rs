@@ -74,6 +74,19 @@ const VOUCH_PREFIX: &[u8] = b"cache_rns vouch v2: hello on a link, signed over t
 /// The always-open path for the first message on a link ([`hello`]).
 pub const HELLO_PATH: &str = "/cache/hello";
 
+/// The error [`RnsNode::request_member`] gives when a link to the other device came up (it is on) but the device did not answer the
+/// hello as one that lists this device as a member: it refused, or said nothing (a device answers no one it does not list).
+#[derive(Debug)]
+pub struct Unlisted;
+
+impl std::fmt::Display for Unlisted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the other device does not list this device as a member")
+    }
+}
+
+impl std::error::Error for Unlisted {}
+
 /// What a device answers to the hello of a device it used to be linked with and is not linked with now.
 pub const NOT_LINKED: &[u8] = b"not linked";
 
@@ -3024,20 +3037,25 @@ impl RnsNode {
         let destination = personal_rns::routing::announce::derive_single_destination_hash(&identity_hash, APP_NAME, ASPECTS)
             .map_err(|e| anyhow!("bad destination name: {e:?}"))?;
         let deadline = tokio::time::Instant::now() + timeout;
+        // Set while the hello is waiting for its answer: the deadline passing then means the device is on (the link came up and it
+        // took our identity) and said nothing, which a device does to anyone it does not list.
+        let hello_pending = std::sync::atomic::AtomicBool::new(false);
         let work = async {
             // The member's announce may not have been heard: a path request is answered with one.
             let _ = self.handle.request_path(destination).await;
             let link = self.handle.establish_link(destination).await.map_err(|e| anyhow!("not reachable: {e:?}"))?;
             let out = async {
                 self.handle.identify(link, self.my_identity).await.map_err(|e| anyhow!("could not identify: {e:?}"))?;
+                hello_pending.store(true, std::sync::atomic::Ordering::Relaxed);
                 let hello = self
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
                     .await
-                    .map_err(|e| anyhow!("no hello answer: {e:?}"))?;
+                    .map_err(|e| anyhow::Error::new(Unlisted).context(format!("no hello answer: {e:?}")))?;
                 if unpack_bin(hello.0)? != b"ok" {
-                    bail!("the other device does not list this device as a member");
+                    return Err(Unlisted.into());
                 }
+                hello_pending.store(false, std::sync::atomic::Ordering::Relaxed);
                 let (reply, _) = self
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(path), body, exact(timeout))
@@ -3049,7 +3067,11 @@ impl RnsNode {
             let _ = self.handle.close_link(link);
             out
         };
-        tokio::time::timeout_at(deadline, work).await.map_err(|_| anyhow!("timed out"))?
+        match tokio::time::timeout_at(deadline, work).await {
+            Ok(r) => r,
+            Err(_) if hello_pending.load(std::sync::atomic::Ordering::Relaxed) => Err(anyhow::Error::new(Unlisted).context("no hello answer in time")),
+            Err(_) => Err(anyhow!("timed out")),
+        }
     }
 
     /// The table swap between two members (G4b): sends `snapshot` (an opaque blob of at most [`MAX_SNAPSHOT`] bytes, a Resource on

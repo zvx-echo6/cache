@@ -229,6 +229,34 @@ impl Table {
         taken
     }
 
+    /// Every record held, as the saved form of the table (a device keeps it across a restart): the member, the record as received and
+    /// its hop count. Nothing about what was sent to whom is kept.
+    pub fn records(&self) -> Vec<Record> {
+        self.entries.iter().map(|(tag, e)| Record { tag: *tag, pos: e.pos }).collect()
+    }
+
+    /// Puts back records [`Table::records`] gave, at `now` (Unix seconds), into an empty or a younger table: a record is taken when
+    /// it is for a member of the roster (not this device), not more than 60 s ahead of `now`, and newer than the one held. They go back
+    /// as they were saved (the hop count is not raised) and are not news. How old a record is does not decide here: one older than 30
+    /// minutes is kept and shown as last known, and is never passed on (see [`Table::bundle_for`]). Returns how many were taken.
+    pub fn restore(&mut self, records: &[Record], now: u64) -> usize {
+        // "Not news" is a learned beat NEWS_BEATS back: the table's own beat must be at least that far on.
+        self.beat = self.beat.max(NEWS_BEATS);
+        let learned = self.beat - NEWS_BEATS;
+        let mut taken = 0;
+        for r in records {
+            if r.tag == self.own || !self.roster.contains(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
+                continue;
+            }
+            if self.entries.get(&r.tag).is_some_and(|e| e.pos.t >= r.pos.t) {
+                continue;
+            }
+            self.entries.insert(r.tag, Entry { pos: r.pos, prev: None, learned });
+            taken += 1;
+        }
+        taken
+    }
+
     /// The newest record held for a member.
     pub fn get(&self, tag: &MemberTag) -> Option<&Position> {
         self.entries.get(tag).map(|e| &e.pos)
@@ -760,5 +788,36 @@ mod tests {
         assert_eq!(decode_snapshot(&longer), Err(BundleError::BadLength));
         let mut other = Table::new(big(5), (0..2100).map(big));
         assert_eq!(other.ingest_snapshot(&bytes, NOW).unwrap().1, 1999); // all but its own
+    }
+
+    #[test]
+    fn records_saved_come_back_as_they_were_and_are_not_news() {
+        let mut a = table();
+        let t = (NOW - EPOCH_2026) as u32;
+        a.ingest(&[rec(1, t, 0), rec(2, t - 5, 2)], NOW);
+        let saved = a.records();
+        assert_eq!(saved.len(), 2);
+        // A fresh table (a restart) takes them back: hops as held (raised once on the way in, not again), none of them news.
+        let mut b = table();
+        assert_eq!(b.restore(&saved, NOW), 2);
+        assert_eq!(b.get(&tg(1)), a.get(&tg(1)));
+        assert_eq!(b.get(&tg(2)).unwrap().hops, 3);
+        assert!(!b.has_news());
+        // Not for a member that is gone, not this device's own, not from the future, and never over a newer record.
+        let mut c = Table::new(tg(0), [tg(0), tg(1)]);
+        let mut own = saved[0];
+        own.tag = tg(0);
+        let mut future = saved[0];
+        future.pos.t += 1000;
+        assert_eq!(c.restore(&[saved[1], own, future], NOW), 0);
+        assert_eq!(c.restore(&saved, NOW), 1);
+        assert_eq!(c.restore(&[rec(1, t - 100, 0)], NOW), 0, "an older record does not replace the held one");
+        // Old records are kept (they show as last known) but are never passed on.
+        let mut d = table();
+        let old = (NOW - EPOCH_2026) as u32 - MAX_AGE_S as u32 - 10;
+        assert_eq!(d.restore(&[rec(3, old, 0)], NOW), 1);
+        assert_eq!(d.last_known(&tg(3), NOW), Some(true));
+        assert!(d.bundle_for(&tg(9), None, NOW).is_empty());
+        assert!(d.snapshot(&hdr(), None, NOW).is_none());
     }
 }
