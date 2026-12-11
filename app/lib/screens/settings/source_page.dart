@@ -66,6 +66,7 @@ class _SourcePageState extends State<SourcePage> {
                 if (c.keyAlias != null) ApiKeyShortcutRow(deps: d, providerId: c.keyAlias!),
               ],
             ),
+            if (c.keyAlias != null) const NoteText('Keys are added in Settings > Advanced > API keys.'),
             if (w.isOwn(c)) OwnSourceActions(deps: d, source: c),
             SettingsGroup(
               label: 'About this source',

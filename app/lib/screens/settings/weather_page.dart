@@ -10,6 +10,7 @@ import '../../weather/weather_state.dart';
 import '../../weather/words.dart';
 import 'own_source_pages.dart';
 import 'deps.dart';
+import 'source_list_address.dart';
 import 'source_page.dart';
 import 'widgets.dart';
 import '../../guide/place_link.dart' show LinkText;
@@ -72,7 +73,7 @@ class _WeatherPageState extends State<WeatherPage> {
         final rest = [for (final e in entries) if (!WeatherState.needsAttention(e.$1) && e.$1 != SourceRowState.off) e.$2];
         SettingsGroup group(List<Widget> l, [String? label]) => SettingsGroup(label: label, rows: l);
         return SettingsPage(
-          title: 'Weather and alerts',
+          title: 'Weather settings',
           children: [
             listed.isEmpty
                 ? StatusLine(status: w.status(), updating: w.updating, onRefresh: _refresh)
@@ -101,6 +102,7 @@ class _WeatherPageState extends State<WeatherPage> {
                 ],
               ),
             ],
+            ...sourceListSection(context, d.hub.settings, w),
           ],
         );
       },
@@ -271,7 +273,7 @@ String? stateSentence(WeatherState w, Connector c, SourceRowState s) {
   final who = c.provider.isEmpty ? c.title : c.provider;
   switch (s) {
     case SourceRowState.keyRejected:
-      return '$who no longer accepts the saved key. Replace it in Settings > API keys.';
+      return '$who no longer accepts the saved key. Replace it in Settings > Advanced > API keys.';
     case SourceRowState.notAnswering:
       final ago = _ago(w, w.healthOf(c)?.lastOkAt);
       return ago.isEmpty ? "$who didn't answer." : "$who didn't answer. Showing what Cache saved $ago.";

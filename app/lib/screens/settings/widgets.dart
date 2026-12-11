@@ -298,7 +298,12 @@ class SettingsRow extends StatelessWidget {
 
 /// A row with a switch. [onChanged] null makes it unusable and dims it.
 class SwitchRow extends StatelessWidget {
-  const SwitchRow({super.key, required this.title, this.status, required this.value, required this.onChanged});
+  const SwitchRow({super.key, this.icon, required this.title, this.status, this.statusWidget, required this.value, required this.onChanged});
+
+  final IconData? icon;
+
+  /// Shown in place of [status] (a progress bar under a line).
+  final Widget? statusWidget;
 
   final String title;
   final List<Part>? status;
@@ -309,7 +314,9 @@ class SwitchRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final on = onChanged;
     return SettingsRow(
+      icon: icon,
       title: title,
+      statusWidget: statusWidget,
       status: status,
       dim: on == null,
       onTap: on == null ? null : () => on(!value),

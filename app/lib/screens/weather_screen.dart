@@ -248,7 +248,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                   if (nothingOn)
                     ...whole(
                       widget.turnOn == null
-                          ? _empty(context, 'Nothing is switched on yet.', 'Choose weather, alerts or fires in Settings > Weather and alerts.')
+                          ? _empty(context, 'Nothing is switched on yet.', 'Choose weather, alerts or fires in the Weather settings (the gear on Weather).')
                           : _empty(context, 'Weather is off.', 'Get the forecast, weather alerts and wildfires for where you are.'),
                     )
                   else if (places == null)
@@ -260,7 +260,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                   else if (places.isEmpty)
                     ...whole(
                       widget.turnOn == null
-                          ? _empty(context, 'No place is being watched.', 'Choose places under Settings > Weather and alerts > Places.')
+                          ? _empty(context, 'No place is being watched.', 'Choose places under the Weather settings (the gear on Weather) > Places.')
                           : _empty(context, 'No place is being watched.', 'Use where you are, or choose a place.'),
                     )
                   else

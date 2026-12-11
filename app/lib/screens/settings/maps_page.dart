@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
+import '../../car/car_voice_access.dart';
 
 import '../../maps/layers/layer_def.dart';
 import '../../maps/ui/area_page.dart';
@@ -61,14 +65,14 @@ class _MapsPageState extends State<MapsPage> {
         ? openLayers()
         : Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: regions, initialTab: tab)));
     return ListenableBuilder(
-      listenable: Listenable.merge([maps, ?regions, if (widget.deps.hub.weather.roads != null) widget.deps.hub.weather]),
+      listenable: Listenable.merge([maps, ?regions, ?widget.deps.carVoice, if (widget.deps.hub.weather.roads != null) widget.deps.hub.weather]),
       builder: (context, _) {
         final layers = maps.catalogueLayers;
         final on = layers.where((l) => maps.isOn(l.id)).length;
         final local = regions?.local ?? const <LocalRegion>[];
         final areas = regions == null ? maps.engine.allAreas : const <DownloadedArea>[];
         return SettingsPage(
-          title: 'Maps',
+          title: 'Maps settings',
           children: [
             SettingsGroup(
               label: 'Regions',
@@ -154,9 +158,33 @@ class _MapsPageState extends State<MapsPage> {
                 ),
               ],
             ),
+            // Voice search from the car: iPhone with the car screen only. Tapping asks iOS for the microphone and speech recognition; when
+            // one was refused before, it opens iOS's Settings for Cache.
+            if (widget.deps.carVoice case final v? when v.available) ...[
+              SettingsGroup(
+                label: 'Car',
+                rows: [
+                  SettingsRow(
+                    key: const ValueKey('settings-car-voice'),
+                    icon: Icons.mic_none,
+                    title: 'Search by voice from the car',
+                    status: _carVoice(v),
+                    onTap: () => unawaited(v.rowTapped()),
+                  ),
+                ],
+              ),
+              const NoteText('iPhone with CarPlay only. Car screens show Maps by themselves when the phone is connected.'),
+            ],
           ],
         );
       },
     );
   }
+}
+
+/// "Off" (not yet asked), "Blocked in the device's settings" (refused before), "On" (both granted).
+List<Part> _carVoice(CarVoiceAccess v) {
+  if (v.granted) return const [Part('On', Tone.ok)];
+  if (v.blocked) return const [Part("Blocked in the device's settings", Tone.warn)];
+  return const [Part('Off')];
 }

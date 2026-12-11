@@ -104,7 +104,7 @@ void main() {
       expect(find.byTooltip('Show Settings'), findsOneWidget);
       // the detail's own top bar, left of its title
       final show = tester.getCenter(find.byKey(const ValueKey('pane-show')));
-      final title = tester.getTopLeft(find.descendant(of: find.byType(AppBar), matching: find.text('Cache model and web search')));
+      final title = tester.getTopLeft(find.descendant(of: find.byType(AppBar), matching: find.text('Appearance')));
       expect(show.dx, lessThan(title.dx));
       expect(File('${dir.path}/panes.json').readAsStringSync(), '{"settings":true}');
       await tester.tap(find.byKey(const ValueKey('pane-show')));

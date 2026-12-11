@@ -1,13 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:cache/screens/settings_screen.dart';
+import 'package:cache/screens/settings/advanced_page.dart';
 
 import 'support/settings_rig.dart';
 
 void main() {
-  testWidgets('Settings "API keys" row: a key that appears in the key store without this page saving it shows after a re-read, with no reload', (tester) async {
+  testWidgets('Settings > Advanced "API keys" row: a key that appears in the key store without this page saving it shows after a re-read, with no reload', (tester) async {
     final r = await SettingsRig.create(tester);
-    await r.show(tester, SettingsScreen(deps: r.deps));
+    await r.show(tester, AdvancedPage(deps: r.deps));
     expect(find.text('No keys yet'), findsOneWidget);
 
     // in a browser the keys live on the server: one can arrive from another tab or a linked device
