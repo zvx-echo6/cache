@@ -117,6 +117,20 @@ void main() {
   }
 
   group('navigation', () {
+    testWidgets('the Library has a gear in its top bar that opens Library settings (Watched folders, Hidden books)', (tester) async {
+      size(tester, const Size(390, 844));
+      await tester.runAsync(setUpAll0);
+      final d = testDeps(browse: browse, shelves: shelves);
+      await tester.pumpWidget(app(d));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('library-settings')), findsOneWidget);
+      await tapKey(tester, 'library-settings');
+      expect(find.text('Library settings'), findsOneWidget);
+      expect(find.text('Hidden books'), findsOneWidget);
+      expect(find.text('None hidden'), findsOneWidget);
+      expect(find.byKey(const ValueKey('pdf-dark-pages')), findsNothing, reason: 'no app state given: the switch is left out');
+    });
+
     testWidgets('the root has four rows with their states; a phone goes Bookshelves, class, division, book, and the breadcrumb climbs back', (tester) async {
       size(tester, const Size(390, 844));
       await tester.runAsync(setUpAll0);

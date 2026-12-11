@@ -343,7 +343,7 @@ const Duration kCreditsFoldAfter = Duration(seconds: 5);
 void resetCreditsLaunch() => _creditsShownThisLaunch = false;
 
 class MapsScreen extends StatefulWidget {
-  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap});
+  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings});
 
   /// The screen's pixels per point, for the images drawn for the map (the pins: pinImageRatio); null: this screen's own. The
   /// guide's map pictures stand for another screen than the one their test draws on, and give that screen's.
@@ -385,6 +385,9 @@ class MapsScreen extends StatefulWidget {
 
   /// Where the groups' members are: drawn as dots and areas, with the sharing chip and the member sheet; null leaves them off the map.
   final GroupsMapState? groupsMap;
+
+  /// Opens Maps settings: the gear, the top round button above Layers (left out when null: the browser and the tests that have no Settings).
+  final VoidCallback? onOpenSettings;
 
   /// Notebooks whose entries have places: drawn as pins and listed under "My layers"; null leaves them out.
   final NotebookState? notebooks;
@@ -3551,6 +3554,10 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         // The map shown instead of the drive screen while a car guides: Back brings the drive screen again (as the phone's Back does).
         if (_peek && _driveOn) ...[
           MapButton(key: const ValueKey('peek-back'), icon: Icons.arrow_back, tooltip: 'Back', onPressed: _endPeek),
+          const SizedBox(height: 12),
+        ],
+        if (!nav.guiding && widget.onOpenSettings != null) ...[
+          MapButton(key: const ValueKey('maps-settings'), icon: Icons.settings_outlined, tooltip: 'Maps settings', onPressed: widget.onOpenSettings!),
           const SizedBox(height: 12),
         ],
         if (!nav.guiding)

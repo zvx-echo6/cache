@@ -44,6 +44,7 @@ class AskScreen extends StatefulWidget {
     this.onOpenVideo,
     this.onOpenNavigation,
     this.onOpenTarget,
+    this.onOpenSettings,
     this.share = shareMarkdown,
     this.layout,
     this.location,
@@ -100,6 +101,9 @@ class AskScreen extends StatefulWidget {
   /// layer's point, a notebook entry, live data, a search. The shell routes it to Maps, Notebooks, Weather or Home's search.
   final void Function(AskTarget target)? onOpenTarget;
 
+  /// Opens Ask settings (the gear in the top bar): the model, web search, location and saved conversations. Left out when null.
+  final VoidCallback? onOpenSettings;
+
   @override
   State<AskScreen> createState() => _AskScreenState();
 }
@@ -155,7 +159,7 @@ class _AskScreenState extends State<AskScreen> {
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(const SnackBar(content: Text('Report saved on this device. Find it in Settings > Assistant.')));
+    messenger.showSnackBar(const SnackBar(content: Text('Report saved on this device. Find it in the Ask settings.')));
   }
 
   @override
@@ -473,6 +477,15 @@ class _AskScreenState extends State<AskScreen> {
                     icon: const Icon(Icons.ios_share),
                   ),
           ),
+          if (!widget.readOnly && widget.onOpenSettings != null)
+            IconButton(
+              key: const ValueKey('ask-settings'),
+              tooltip: 'Ask settings',
+              iconSize: 26,
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              onPressed: widget.onOpenSettings,
+              icon: const Icon(Icons.settings_outlined),
+            ),
           if (!widget.readOnly)
             IconButton(
               tooltip: 'New chat',

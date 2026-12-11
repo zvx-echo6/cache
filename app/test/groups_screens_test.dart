@@ -34,13 +34,13 @@ List<Map<String, Object?>> family() => [
 void main() {
   _always();
   _extra();
-  testWidgets('the sharing page lists the groups with what the location is doing, and Join and Create', (tester) async {
+  testWidgets('the Groups screen lists the groups with what the location is doing, and Join and Create', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
       ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: family())
       ..add('g2', 'Hunting camp');
     await g.start(tester);
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env));
+    await show(tester, g, GroupsScreen(env: g.env));
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('3 devices · Sharing your location'), findsOneWidget);
     expect(find.text('1 device · Your location is off'), findsOneWidget);
@@ -52,7 +52,7 @@ void main() {
   testWidgets('a group can be created: name, Create, then the page with the big Add devices button', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env));
+    await show(tester, g, GroupsScreen(env: g.env));
     await tapKey(tester, g, 'create-group');
     expect(find.text('Create'), findsOneWidget);
     expect(tester.widget<FilledButton>(find.byKey(const ValueKey('group-create'))).onPressed, isNull, reason: 'no name yet');
@@ -179,7 +179,7 @@ void main() {
   testWidgets('joining with a code: confirm says location stays off, then the group page and the share prompt', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env));
+    await show(tester, g, GroupsScreen(env: g.env));
     await tapKey(tester, g, 'join-with-code');
     expect(find.byKey(const ValueKey('join-confirm')), findsNothing, reason: 'no code yet');
     await tester.enterText(find.byKey(const ValueKey('join-code')), 'CACHE-AAAA-BBBB-CCCC-DDDD');

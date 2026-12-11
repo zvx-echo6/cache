@@ -10,6 +10,7 @@ enum ModuleId {
   maps('Maps', Icons.map_outlined, Icons.map, BrandTile.maps),
   videos('Videos', Icons.play_circle_outline, Icons.play_circle, BrandTile.videos),
   weather('Weather', Icons.cloud_outlined, Icons.cloud, BrandTile.weather),
+  groups('Groups', Icons.group_outlined, Icons.group, null),
   discover('Discover', Icons.collections_bookmark_outlined, Icons.collections_bookmark, null),
   notebooks('Notebooks', Icons.book_outlined, Icons.book, BrandTile.journal),
   firstAid('First aid', Icons.medical_services_outlined, Icons.medical_services, null),
@@ -38,10 +39,11 @@ enum ModuleId {
 const int kMaxPinned = 3;
 
 /// The modules that have a switch in Settings > More modules. Every other module is core and always on.
-/// Groups has no screen of its own yet: it is a switch (and its section in Sharing and sync) and never a tile or a bar button.
+/// Groups has its own screen (its tile in Modules, and the free bar spot when it is turned on): what the Groups section of Sharing and
+/// sync held.
 enum OptionalModule {
   ask('Ask', 'Ask questions and get answers from the model on this device.', 'Needs a model download', ModuleId.ask),
-  groups('Groups', 'Share where you are with people you choose, and keep shared places.', 'Small. Sets up sharing on this device', null),
+  groups('Groups', 'Share where you are with people you choose, and keep shared places.', 'Small. Sets up sharing on this device', ModuleId.groups),
   videos('Videos', 'Watch and download videos from PeerTube.', 'Small. Videos you download take space', ModuleId.videos);
 
   const OptionalModule(this.label, this.blurb, this.sizeLine, this.module);

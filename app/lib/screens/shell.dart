@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../app_state.dart';
 import '../firstaid/cpr_prefs.dart';
+import '../groups/groups_pages.dart' show GroupsScreen;
 import '../firstaid/first_aid_screen.dart';
 import '../car/car_voice_access.dart' show carVoiceShared;
 import '../car/phone_drive.dart';
@@ -259,7 +260,21 @@ class _ShellState extends State<Shell> {
 
   /// Ask is available: a chat model is on this device (AppState.askAvailable). Without one Cache is search only: Ask leaves the bar
   /// and the rail (its pin is kept and it takes its old place when a model comes), and every way into Ask is closed or explained.
-  late bool _askOn = widget.app.askAvailable;
+  late bool _askOn = _askNow;
+
+  /// Whether Ask is available now: a chat model on this device AND the Ask module switched on (Settings > More modules). With the
+  /// module off every way into Ask is hidden: the bar, the rail, Modules, Home's search box handing a question to Ask, the guide's
+  /// "Ask Cache instead" and Weather's "Ask about this". Search itself stays: it is core.
+  bool get _askNow => widget.app.askAvailable && widget.layout.optionalOn(OptionalModule.ask);
+
+  /// The Ask switch moved (Settings > More modules): the entry points follow it.
+  void _onLayoutAsk() {
+    final on = _askNow;
+    if (on != _askOn && mounted) {
+      setState(() => _askOn = on);
+      askCacheInstead = on ? _askFromGuide : null;
+    }
+  }
 
   /// The models folder has been read and held no chat model: the next one to arrive turns Ask on, and says so.
   /// Set in initState (a lazy initializer would first run after the model had already arrived).
@@ -331,12 +346,12 @@ class _ShellState extends State<Shell> {
     _readAhead(); // Ask was opened while the model loaded: its read starts when the load is done
     final arrived = _noModelSeen && app.started && app.models.isNotEmpty;
     if (app.started) _noModelSeen = app.models.isEmpty;
-    final on = app.askAvailable;
+    final on = _askNow;
     if (on != _askOn && mounted) {
       setState(() => _askOn = on);
       askCacheInstead = on ? _askFromGuide : null;
     }
-    if (arrived && mounted) _askIsOn();
+    if (arrived && mounted && widget.layout.optionalOn(OptionalModule.ask)) _askIsOn();
   }
 
   /// The first model has arrived: "Ask is on." with Open. Nothing moves by itself.
@@ -376,6 +391,7 @@ class _ShellState extends State<Shell> {
       l?.addListener(_seedModules);
     }
     widget.layout.addListener(_seedModules);
+    widget.layout.addListener(_onLayoutAsk);
     _seedModules();
     _lifecycle;
     _navEvents = widget.nav.events.listen((e) {
@@ -603,6 +619,7 @@ class _ShellState extends State<Shell> {
       l?.removeListener(_seedModules);
     }
     widget.layout.removeListener(_seedModules);
+    widget.layout.removeListener(_onLayoutAsk);
     if (openAppPlace == _goToPlace) openAppPlace = null;
     if (appPlaceScreen == _placeScreen) appPlaceScreen = null;
     if (askCacheInstead == _askFromGuide) askCacheInstead = null;
@@ -940,8 +957,11 @@ class _ShellState extends State<Shell> {
     return switch (p) {
       AppPlace.home => _home(),
       // With no model, a link to Ask opens the note Modules shows (Choose a model / Close): a tapped link is never silent.
-      AppPlace.ask => _askOn
+      AppPlace.ask => !widget.layout.optionalOn(OptionalModule.ask)
+          ? null
+          : _askOn
           ? _moduleScreen(ModuleId.ask)
+
           : Builder(
               builder: (c) => AskOffPage(
                 app: widget.app,
@@ -1163,6 +1183,16 @@ class _ShellState extends State<Shell> {
     }
   }
 
+  /// The gear in Ask's top bar: Ask settings.
+  void _openAskSettings() {
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => AssistantPage(deps: _settingsDeps)));
+  }
+
+  /// The gear on the map: Maps settings.
+  void _openMapsSettings() {
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => MapsPage(deps: _settingsDeps)));
+  }
+
   void _openWeatherSettings() {
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => WeatherPage(deps: _settingsDeps)));
   }
@@ -1362,11 +1392,12 @@ class _ShellState extends State<Shell> {
             chat: widget.chat,
             onChooseModel: () => openModels(context, widget.app),
             onLeave: _goHome,
-            ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onHold: _holdTyped),
+            ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onHold: _holdTyped, onOpenSettings: _openAskSettings),
           ),
-        ModuleId.library => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, hub: widget.hub),
-        ModuleId.maps => MapsScreen(location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap),
+        ModuleId.library => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub),
+        ModuleId.maps => MapsScreen(location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos),
+        ModuleId.groups => GroupsScreen(env: widget.hub.groups),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).
         ModuleId.weather => WeatherScreen(weather: widget.hub.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
         ModuleId.discover => DiscoverScreen(discover: _discover),
@@ -1391,7 +1422,7 @@ class _ShellState extends State<Shell> {
           ),
     onAsk: askFromHome,
     askOn: _askOn,
-    onChooseModel: () => openModels(context, widget.app),
+    onChooseModel: widget.layout.optionalOn(OptionalModule.ask) ? () => openModels(context, widget.app) : null,
     onOpenSettings: _openSettings,
     onOpenShortcut: _openShortcut,
     updates: _updates,

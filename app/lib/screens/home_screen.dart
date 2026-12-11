@@ -12,7 +12,7 @@ import '../discover/ui/home_card.dart';
 import '../discover/ui/kit.dart' show DTile;
 import '../layout/edit_home_screen.dart';
 import '../layout/layout_state.dart';
-import '../layout/modules.dart' show ModuleId;
+import '../layout/modules.dart' show ModuleId, OptionalModule;
 import '../models/search_model.dart' show SearchModel;
 import '../search/app_search.dart';
 import 'hold.dart';
@@ -517,7 +517,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _shortcuts(BuildContext context, CacheTokens k) {
     // A shortcut to the Ask module is not drawn while there is no model (a chat's shortcut stays: it opens read-only).
-    final items = [for (final s in layout.shortcuts) if (widget.askOn || s.module != ModuleId.ask) s];
+    // A module that is switched off (Settings > More modules) shows no shortcut; neither does a chat while Ask is off.
+    final items = [
+      for (final s in layout.shortcuts)
+        if ((widget.askOn || s.module != ModuleId.ask) && (s.module == null || layout.moduleOn(s.module!)) && (s.kind != ShortcutKind.chat || layout.optionalOn(OptionalModule.ask))) s,
+    ];
     final size = MediaQuery.sizeOf(context);
     final tall = size.width >= kRegularWidth && size.height >= kHomeTallHeight;
     return Column(

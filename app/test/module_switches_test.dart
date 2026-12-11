@@ -76,10 +76,15 @@ void main() {
     expect(layout.pinned, isNot(contains(ModuleId.ask)));
   });
 
-  test('Groups has a switch but no tile or bar button', () {
+  test('Groups has its own tile in Modules and takes the free bar spot when it is turned on; off hides both', () {
     layout.seedModules({});
+    expect(layout.activeModules.contains(ModuleId.groups), isFalse);
     layout.setOptionalOn(OptionalModule.groups, true);
     expect(layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(layout.activeModules.contains(ModuleId.groups), isTrue);
+    expect(layout.pinned, [ModuleId.maps, ModuleId.library, ModuleId.groups]);
+    layout.setOptionalOn(OptionalModule.groups, false);
+    expect(layout.activeModules.contains(ModuleId.groups), isFalse);
     expect(layout.pinned, [ModuleId.maps, ModuleId.library]);
   });
 

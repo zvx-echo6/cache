@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../app_state.dart';
 import '../browse/browse_state.dart';
 import '../layout/adaptive.dart' show isDesktop;
 import '../regions/regions_state.dart';
@@ -24,6 +25,7 @@ import 'catalog_page.dart';
 import 'library_docs_page.dart';
 import 'library_panes.dart';
 import 'library_prefs.dart';
+import 'library_settings_page.dart';
 import 'shelf_source.dart';
 import 'shelves_pages.dart';
 
@@ -48,10 +50,14 @@ class LibraryDeps {
     this.rootTop,
     this.rootBottom,
     this.rootEnd,
+    this.app,
     this.whatsNew = currentWhatsNew,
   });
 
   final BrowseState browse;
+
+  /// The app's state, for Library settings (Dark pages); null leaves that switch out.
+  final AppState? app;
   SourcesState get sources => browse.sources;
   LibrariesState? get libraries => browse.libraries;
   final ShelfSource shelves;
@@ -202,7 +208,23 @@ class LibraryRootPage extends StatelessWidget {
     final nav = LibraryNav.of(context);
     return Scaffold(
       resizeToAvoidBottomInset: false,
-      appBar: libraryAppBar(context, title: 'Library'),
+      appBar: libraryAppBar(context, title: 'Library', actions: [
+        IconButton(
+          key: const ValueKey('library-settings'),
+          tooltip: 'Library settings',
+          icon: const Icon(Icons.settings_outlined),
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => LibrarySettingsPage(
+                changes: d.changes,
+                hiddenBooks: () => d.shelves.hidden.length,
+                onOpenHidden: () => LibraryNav.of(context).open(context, hiddenSpec(d)),
+                app: d.app,
+              ),
+            ),
+          ),
+        ),
+      ]),
       body: ListenableBuilder(
         listenable: d.changes,
         builder: (context, _) {

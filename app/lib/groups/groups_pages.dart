@@ -1007,3 +1007,19 @@ class _InviteDialogState extends State<_InviteDialog> {
     );
   }
 }
+
+/// The Groups module's screen (its tile in Modules, and the bar spot when it takes one): what the Groups section of Sharing and sync
+/// held, each group with what this device's location is doing there, then "Join with a code" and "Create a group".
+class GroupsScreen extends StatelessWidget {
+  const GroupsScreen({super.key, required this.env});
+
+  /// The groups this device is in; null where the app has none (tests).
+  final GroupsEnv? env;
+
+  @override
+  Widget build(BuildContext context) {
+    final e = env;
+    if (e == null) return Scaffold(appBar: AppBar(title: const Text('Groups')), body: const Center(child: Text('Groups are not available on this device')));
+    return SettingsPage(title: 'Groups', children: [GroupsSection(env: e)]);
+  }
+}

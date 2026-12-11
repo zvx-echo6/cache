@@ -1,3 +1,4 @@
+import '../app_state.dart';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -75,6 +76,7 @@ class BrowseScreen extends StatefulWidget {
     required this.browse,
     required this.active,
     this.layout,
+    this.app,
     this.regions,
     this.sharing,
     this.shelves,
@@ -87,7 +89,7 @@ class BrowseScreen extends StatefulWidget {
 
   /// The Library as the app shows it, from every way in (its tab and Settings > Storage > Library): the regions and Sharing come
   /// from the [hub], so Catalog shows the same places, routing and sync lines wherever it is opened from.
-  BrowseScreen.inHub({super.key, required this.browse, required this.active, this.layout, required SettingsHub hub})
+  BrowseScreen.inHub({super.key, required this.browse, required this.active, this.layout, this.app, required SettingsHub hub})
     : regions = hub.regions,
       sharing = hub.sharing,
       shelves = null,
@@ -98,6 +100,9 @@ class BrowseScreen extends StatefulWidget {
       structured = null;
 
   final BrowseState browse;
+
+  /// The app's state, for Library settings (Dark pages).
+  final AppState? app;
 
   /// A browser: Cache Server's Bookshelves (the browser's own [HttpShelfServer] when null); a test gives its own.
   final ShelfServer? shelfServer;
@@ -162,6 +167,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
   BuildContext? _root;
 
   late final LibraryDeps _deps = LibraryDeps(
+    app: widget.app,
     browse: b,
     shelves: _shelves,
     files: _files,

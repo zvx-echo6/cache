@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:cache/settings/data_policy.dart' show ConnectionKind;
-import 'package:cache/screens/settings_screen.dart';
 import 'package:cache/screens/settings/source_page.dart';
 import 'package:cache/screens/settings/weather_page.dart';
 import 'package:cache/screens/settings/widgets.dart' show RowButton;
@@ -117,15 +116,15 @@ void main() {
       await r.dispose(tester);
     });
 
-    testWidgets('the Settings row says how many need attention, or that all work', (tester) async {
+    testWidgets('Weather settings says how many need attention, or that all work', (tester) async {
       final r = await SettingsRig.create(tester);
       await _mixed(tester, r);
-      await r.show(tester, SettingsScreen(deps: r.deps));
-      await tester.pump();
-      expect(find.text('1 needs attention'), findsOneWidget);
+      await r.show(tester, WeatherPage(deps: r.deps));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('1 needs attention'), findsOneWidget);
       await _calm(tester, r);
-      await tester.pump();
-      expect(find.text('All ${r.weather.enabledSources.length} working'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('sources working'), findsOneWidget);
       await r.dispose(tester);
     });
 
@@ -263,9 +262,7 @@ void main() {
       tall(tester);
       final r = await SettingsRig.create(tester);
       await _mixed(tester, r);
-      await r.show(tester, SettingsScreen(deps: r.deps));
-      await tester.pump();
-      expect(find.text('1 needs attention'), findsOneWidget);
+      expect(r.weather.sourceCounts.attention, 1);
       await r.show(tester, WeatherPage(deps: r.deps));
       await tester.pumpAndSettle();
       r.liveCore.fetchGate = Completer<void>();
@@ -278,9 +275,7 @@ void main() {
       expect(find.textContaining('Updating'), findsWidgets, reason: 'the rows say Updating');
       expect(find.text('1 needs attention · 1 off'), findsOneWidget, reason: 'the summary does not turn all-good because a refresh started');
       expect(find.text('NEEDS ATTENTION'), findsOneWidget);
-      await r.show(tester, SettingsScreen(deps: r.deps));
-      await tester.pump();
-      expect(find.text('1 needs attention'), findsOneWidget);
+      expect(r.weather.sourceCounts.attention, 1, reason: 'the count Weather settings shows holds through the refresh');
       r.liveCore.fetchGate!.complete();
       await tester.runAsync(() => running);
       await r.dispose(tester);
@@ -306,9 +301,7 @@ void main() {
       expect(_colourOf(tester, 'Waiting for a connection'), isNot(tester.element(wfigs).t.warning));
       expect(find.descendant(of: find.byKey(const ValueKey('source-nws-alerts-point')), matching: find.textContaining('Working')), findsOneWidget, reason: 'a current copy');
       expect(find.text('Not answering'), findsNothing);
-      await r.show(tester, SettingsScreen(deps: r.deps));
-      await tester.pump();
-      expect(find.text('All ${r.weather.sourceCounts.working} working'), findsOneWidget, reason: 'the one waiting for a connection is not counted');
+      expect(r.weather.sourceCounts.attention, 0, reason: 'the one waiting for a connection is not counted as needing attention');
       await r.dispose(tester);
     });
   });

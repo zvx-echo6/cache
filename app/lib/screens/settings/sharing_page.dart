@@ -423,7 +423,6 @@ class _SharingPageState extends State<SharingPage> {
                 SettingsRow(key: const ValueKey('enter-code'), icon: Icons.keyboard_outlined, title: 'Enter a link code', onTap: _busy ? null : _enterCode),
               ],
             ),
-            if (widget.groups case final env?) GroupsSection(env: env),
             SettingsGroup(
               label: 'Ways to connect',
               rows: [
@@ -1103,3 +1102,6 @@ String? syncBackgroundNote({bool? android, bool? ios}) {
   }
   return null;
 }
+
+/// "2 linked devices", "1 linked device", "No linked devices": Settings' line for Sharing and sync.
+String linkedDevicesLine(int n) => n == 0 ? 'No linked devices' : '$n linked ${n == 1 ? 'device' : 'devices'}';
