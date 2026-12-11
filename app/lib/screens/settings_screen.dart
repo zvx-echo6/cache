@@ -21,6 +21,8 @@ import 'settings/api_keys_page.dart';
 import 'settings/assistant_page.dart';
 import 'settings/deps.dart';
 import 'settings/maps_page.dart';
+import 'settings/more_modules_page.dart';
+import '../layout/modules.dart';
 import 'settings/notifications_page.dart';
 import 'settings/run_installer_card.dart';
 import 'settings/sharing_page.dart';
@@ -230,6 +232,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       status: _sharing(sharing),
                       selected: isPaneSelected(context, 'settings-sharing'),
                   onTap: () => _open(context, 'settings-sharing', SharingPage(sharing: sharing, settingsSync: d.hub.settingsSync, onOpenItem: d.hub.openShareItem, groups: d.hub.groups)),
+                    ),
+                  ),
+                if (d.layout case final layout?)
+                  ListenableBuilder(
+                    listenable: layout,
+                    builder: (context, _) => SettingsRow(
+                      key: const ValueKey('settings-more-modules'),
+                      icon: Icons.apps,
+                      title: 'More modules',
+                      status: [Part('${OptionalModule.values.length} more, ${layout.optionalOnCount} on')],
+                      selected: isPaneSelected(context, 'settings-more-modules'),
+                      onTap: () => _open(context, 'settings-more-modules', MoreModulesPage(layout: layout)),
                     ),
                   ),
                 SettingsRow(

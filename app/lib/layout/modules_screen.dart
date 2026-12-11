@@ -146,7 +146,7 @@ class ModulesScreen extends StatelessWidget {
             mainAxisExtent: box + (askOff ? 74 : 48),
           ),
           children: [
-            for (final m in ModuleId.values)
+            for (final m in layout.activeModules)
               Semantics(
                 button: true,
                 label: askOff && m == ModuleId.ask

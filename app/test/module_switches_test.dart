@@ -1,0 +1,118 @@
+import 'dart:io';
+
+import 'package:cache/layout/layout_state.dart';
+import 'package:cache/layout/modules.dart';
+import 'package:cache/screens/settings/more_modules_page.dart';
+import 'package:cache/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  late Directory dir;
+  late LayoutState layout;
+
+  Future<LayoutState> open() async {
+    final l = LayoutState(settingsDirOverride: dir);
+    await l.init();
+    return l;
+  }
+
+  setUp(() async {
+    dir = Directory.systemTemp.createTempSync('module-switches');
+    layout = await open();
+  });
+  tearDown(() {
+    layout.dispose();
+    dir.deleteSync(recursive: true);
+  });
+
+  test('before the first decision every module is on and nothing is hidden', () {
+    expect(layout.modulesSeeded, isFalse);
+    expect(layout.activeModules, ModuleId.values);
+    expect(layout.pinned, [ModuleId.ask, ModuleId.maps, ModuleId.library]);
+  });
+
+  test('a fresh install starts Ask, Groups and Videos off; Ask leaves the bar', () {
+    layout.seedModules(modulesInUse(modelOnDevice: false, anyGroup: false, videosInUse: false));
+    expect(layout.modulesSeeded, isTrue);
+    expect(layout.optionalOnCount, 0);
+    expect(layout.moduleOn(ModuleId.ask), isFalse);
+    expect(layout.moduleOn(ModuleId.videos), isFalse);
+    expect(layout.moduleOn(ModuleId.maps), isTrue);
+    expect(layout.moduleOn(ModuleId.settings), isTrue);
+    expect(layout.activeModules, isNot(contains(ModuleId.ask)));
+    expect(layout.pinned, [ModuleId.maps, ModuleId.library]);
+    expect(layout.barFull, isFalse);
+  });
+
+  test('an existing install keeps on what has data or is in use', () {
+    layout.seedModules(modulesInUse(modelOnDevice: true, anyGroup: true, videosInUse: false));
+    expect(layout.optionalOn(OptionalModule.ask), isTrue);
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(layout.optionalOn(OptionalModule.videos), isFalse);
+    expect(layout.pinned, [ModuleId.ask, ModuleId.maps, ModuleId.library]);
+  });
+
+  test('seeding happens once', () {
+    layout.seedModules({});
+    layout.seedModules({OptionalModule.ask});
+    expect(layout.optionalOn(OptionalModule.ask), isFalse);
+  });
+
+  test('turning a module on takes the free bar spot; with none free it is only in the Modules list', () {
+    layout.seedModules({});
+    layout.setOptionalOn(OptionalModule.ask, true);
+    expect(layout.pinned, contains(ModuleId.ask));
+    expect(layout.barFull, isTrue);
+    layout.setOptionalOn(OptionalModule.videos, true);
+    expect(layout.activeModules, contains(ModuleId.videos));
+    expect(layout.pinned, isNot(contains(ModuleId.videos)));
+  });
+
+  test('turning a module off hides it from the list and the bar', () {
+    layout.seedModules({OptionalModule.ask, OptionalModule.videos});
+    layout.setOptionalOn(OptionalModule.ask, false);
+    expect(layout.activeModules, isNot(contains(ModuleId.ask)));
+    expect(layout.pinned, isNot(contains(ModuleId.ask)));
+  });
+
+  test('Groups has a switch but no tile or bar button', () {
+    layout.seedModules({});
+    layout.setOptionalOn(OptionalModule.groups, true);
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(layout.pinned, [ModuleId.maps, ModuleId.library]);
+  });
+
+  test('the switches are kept across a restart', () async {
+    layout.seedModules({OptionalModule.groups});
+    final again = await open();
+    expect(again.modulesSeeded, isTrue);
+    expect(again.optionalOn(OptionalModule.groups), isTrue);
+    expect(again.optionalOn(OptionalModule.ask), isFalse);
+    again.dispose();
+  });
+
+  testWidgets('More modules: three switches, the note, and a switch turns a module on', (tester) async {
+    layout.seedModules({});
+    final asked = <OptionalModule>[];
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark),
+      home: MoreModulesPage(layout: layout, beforeOn: (c, o) async { asked.add(o); return true; }),
+    ));
+    for (final o in OptionalModule.values) {
+      expect(find.byKey(ValueKey('module-switch-${o.name}')), findsOneWidget);
+    }
+    expect(find.text(kCoreModulesNote), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('module-switch-videos')));
+    await tester.pump();
+    expect(asked, [OptionalModule.videos]);
+    expect(layout.optionalOn(OptionalModule.videos), isTrue);
+  });
+
+  testWidgets('More modules: a refused confirm leaves the module off', (tester) async {
+    layout.seedModules({OptionalModule.groups});
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: MoreModulesPage(layout: layout, beforeOff: (c, o) async => false)));
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pump();
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+  });
+}
