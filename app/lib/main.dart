@@ -1074,8 +1074,8 @@ class _CacheAppState extends State<CacheApp> {
     showOnMap: (p, name) => nav.showPlace(MapPlace(id: 'place:${p.lat},${p.lon}', type: 'place', name: name, kind: '', address: p.label ?? '', lat: p.lat, lon: p.lon, matched: '', formats: const {})),
     openUrl: hub.openUrl,
   );
-  // The navigation voice: Joe on Android (the phone's own voice says what it cannot), the phone's own voice elsewhere (nav/voice).
-  late final NavVoice _navVoice = NavVoice.forApp(phoneVoice: FlutterTtsSpeaker(), android: plat.isAndroid, supportDir: () async => Directory(await appSupportPath()), policy: policy);
+  // The navigation voice: Joe on Android and iPhone (the phone's own voice says what it cannot), the phone's own voice elsewhere (nav/voice).
+  late final NavVoice _navVoice = NavVoice.forApp(phoneVoice: FlutterTtsSpeaker(), piper: plat.isAndroid || plat.isIOS, supportDir: () async => Directory(await appSupportPath()), policy: policy);
   // The map's search, routes and turn-by-turn guidance: on the core when it has them, on recorded answers for screenshots
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(

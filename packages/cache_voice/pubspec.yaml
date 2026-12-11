@@ -1,5 +1,5 @@
 name: cache_voice
-description: "Cache voice: the navigation voice. Piper phonemes (espeak-ng in C, the rest in Dart), the engine that speaks (sherpa-onnx) and the Android player."
+description: "Cache voice: the navigation voice. Piper phonemes (espeak-ng in C, the rest in Dart), the engine that speaks (sherpa-onnx) and the player (Android, iPhone)."
 version: 0.0.1
 publish_to: 'none'
 
@@ -30,4 +30,7 @@ flutter:
       android:
         ffiPlugin: true
         package: co.cache.cache_voice
+        pluginClass: CacheVoicePlugin
+      ios:
+        ffiPlugin: true
         pluginClass: CacheVoicePlugin

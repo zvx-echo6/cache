@@ -23,6 +23,8 @@
 #ifndef M_PURGE_ALL
 #define M_PURGE_ALL (-104)
 #endif
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #elif defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -191,6 +193,11 @@ int cv_release_memory(int *purge_all, int *purge) {
   // (it returns 0), M_PURGE (API 28+) returns what it can. Both are tried and both results are reported (1 done, 0 refused).
   a = mallopt(M_PURGE_ALL, 0);
   b = mallopt(M_PURGE, 0);
+#elif defined(__APPLE__)
+  // Darwin: give freed pages of every malloc zone back to the kernel (goal 0 = as much as possible). Reported as the M_PURGE result.
+  malloc_zone_pressure_relief(NULL, 0);
+  a = 0;
+  b = 1;
 #elif defined(__GLIBC__)
   a = malloc_trim(0);
 #endif
@@ -204,6 +211,8 @@ long long cv_heap_allocated(void) {
   // Bionic: mallinfo() has no API-level guard in the NDK header (malloc.h); its uordblks is the bytes in use.
   struct mallinfo mi = mallinfo();
   return (long long)mi.uordblks;
+#elif defined(__APPLE__)
+  return (long long)mstats().bytes_used;
 #elif defined(__GLIBC__)
 #if __GLIBC_PREREQ(2, 33)
   struct mallinfo2 mi = mallinfo2();
