@@ -521,7 +521,9 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
   /// Tells about a change in a group (a request to join, someone joined, left, was removed, a rename) while Cache is in the background (Android).
-  late final GroupChangeNotices? groupChangeNotices = plat.isAndroid ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
+  /// Asks for notification permission (iPhone) when this device first shares its location with a group.
+  late final GroupNotificationAsk? groupNotificationAsk = plat.isIOS ? GroupNotificationAsk(groups: groupsController, access: PlatformNotificationAccess()) : null;
+  late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
   late final GroupInviteNotices? groupInviteNotices = plat.isAndroid ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
@@ -1434,6 +1436,7 @@ class _CacheAppState extends State<CacheApp> {
       groupsController.addListener(groupsBackground.apply);
       groupInviteNotices?.check();
       groupChangeNotices?.check();
+      groupNotificationAsk?.check();
       groupsFeed.attach();
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
@@ -1726,6 +1729,7 @@ class _CacheAppState extends State<CacheApp> {
     groupsMap.dispose();
     groupInviteNotices?.dispose();
     groupChangeNotices?.dispose();
+    groupNotificationAsk?.dispose();
     groupsController.dispose();
     sharing.dispose();
     notebookActions.dispose();
@@ -1842,7 +1846,7 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (not in a browser: no groups there).
-  Widget _withGroupInvites(Widget home) => plat.isWeb ? home : GroupInviteGate(env: groupsEnv, taps: plat.isAndroid ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: plat.isAndroid ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
+  Widget _withGroupInvites(Widget home) => plat.isWeb ? home : GroupInviteGate(env: groupsEnv, taps: plat.isAndroid ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
 }
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {

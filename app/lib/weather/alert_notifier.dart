@@ -87,7 +87,7 @@ class LocalAlertNotifier implements AlertNotifier {
   /// Shows a notification for a change in a group (Android only). With [request] it asks about that join request and carries the
   /// buttons Approve and Reject (they open Cache and send the answer). Returns false when it could not be shown.
   Future<bool> showGroupChange({required String id, required String title, required String body, String? request}) async {
-    if (!plat.isAndroid) return false;
+    if (!plat.isAndroid && !plat.isIOS) return false;
     try {
       await init();
       await _plugin.show(
@@ -111,6 +111,7 @@ class LocalAlertNotifier implements AlertNotifier {
                     AndroidNotificationAction(kRequestReject, 'Reject', showsUserInterface: true),
                   ],
           ),
+          iOS: DarwinNotificationDetails(presentSound: true, interruptionLevel: InterruptionLevel.active, categoryIdentifier: request == null ? null : kRequestCategory),
         ),
       );
       return true;
@@ -121,7 +122,7 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// Takes a group change's notification away.
   Future<void> cancelGroupChange(String id) async {
-    if (!plat.isAndroid) return;
+    if (!plat.isAndroid && !plat.isIOS) return;
     try {
       await init();
       await _plugin.cancel(id: id.hashCode & 0x7fffffff);
@@ -129,6 +130,9 @@ class LocalAlertNotifier implements AlertNotifier {
   }
 
   static const kRequestApprove = 'approve', kRequestReject = 'reject';
+
+  /// The iPhone category that gives a join request's notification its Approve and Reject buttons.
+  static const kRequestCategory = 'group-request';
 
   static const _loud = AndroidNotificationDetails(
     'cache-alerts',
@@ -161,12 +165,18 @@ class LocalAlertNotifier implements AlertNotifier {
       return;
     }
     await _plugin.initialize(
-      settings: const InitializationSettings(
-        android: AndroidInitializationSettings('ic_stat_cache'),
+      settings: InitializationSettings(
+        android: const AndroidInitializationSettings('ic_stat_cache'),
         iOS: DarwinInitializationSettings(
           requestAlertPermission: false,
           requestBadgePermission: false,
           requestSoundPermission: false,
+          notificationCategories: [
+            DarwinNotificationCategory(kRequestCategory, actions: [
+              DarwinNotificationAction.plain(kRequestApprove, 'Approve', options: {DarwinNotificationActionOption.foreground}),
+              DarwinNotificationAction.plain(kRequestReject, 'Reject', options: {DarwinNotificationActionOption.foreground}),
+            ]),
+          ],
         ),
       ),
       onDidReceiveNotificationResponse: (r) {

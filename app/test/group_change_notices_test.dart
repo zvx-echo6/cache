@@ -1,6 +1,8 @@
 import 'package:cache/groups/group_change_notices.dart';
 import 'package:cache/groups/groups_text.dart';
+import 'package:cache/nav/notification_access.dart';
 import 'package:cache/sharing/groups_models.dart';
+import 'package:cache/weather/alert_notifier.dart' show groupRequestFromPayload, groupRequestPayload, LocalAlertNotifier;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/groups_rig.dart';
@@ -32,6 +34,15 @@ void main() {
     // What this device did itself is not announced, and neither is a kind people are not told about.
     expect(groupChangeText(entry('removed', {'name': 'Old phone', 'self': true})), isNull);
     expect(groupChangeText(entry('join_approved', {'name': 'Bob\'s Pixel', 'by_name': 'Mom'})), isNull);
+  });
+
+  test('a join request\'s payload reads back, and no other payload is taken for one', () {
+    expect(groupRequestFromPayload(groupRequestPayload('r1')), 'r1');
+    expect(groupRequestFromPayload('group-invite:i1'), isNull);
+    expect(groupRequestFromPayload('group-request:'), isNull);
+    expect(groupRequestFromPayload(null), isNull);
+    expect(LocalAlertNotifier.kRequestCategory, 'group-request');
+    expect((LocalAlertNotifier.kRequestApprove, LocalAlertNotifier.kRequestReject), ('approve', 'reject'));
   });
 
   testWidgets('in the background: a request is announced with its buttons, then taken away when answered; changes are announced once', (tester) async {
@@ -67,4 +78,32 @@ void main() {
     n.dispose();
     await g.dispose(tester);
   });
+
+  testWidgets('notification permission is asked when location sharing in a group first turns on, and not before', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kid')]);
+    final access = _Access();
+    await g.start(tester);
+    final ask = GroupNotificationAsk(groups: g.groups, access: access);
+    expect(access.asked, 0, reason: 'a group alone asks nothing');
+    await g.groups.setOn('g1', on: true);
+    await g.settle(tester);
+    expect(access.asked, 1);
+    await g.groups.setOn('g1', on: false);
+    await g.groups.setOn('g1', on: true);
+    await g.settle(tester);
+    expect(access.asked, 1, reason: 'once for each run');
+    ask.dispose();
+    await g.dispose(tester);
+  });
+}
+
+class _Access implements NotificationAccess {
+  int asked = 0;
+
+  @override
+  Future<bool> request() async {
+    asked++;
+    return true;
+  }
 }

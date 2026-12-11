@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
+import '../nav/notification_access.dart';
 import '../sharing/groups_models.dart';
 import 'groups_controller.dart';
 import 'groups_text.dart';
@@ -120,4 +121,25 @@ class GroupChangeNotices {
     _disposed = true;
     groups.removeListener(check);
   }
+}
+
+/// Asks for notification permission the first time this device shares its location with a group (never at app start), so the group
+/// changes can be told about on the iPhone. The system shows its prompt only when it has not been answered; asking again is harmless,
+/// but this asks once for each run.
+class GroupNotificationAsk {
+  GroupNotificationAsk({required this.groups, required this.access}) {
+    groups.addListener(check);
+  }
+
+  final GroupsController groups;
+  final NotificationAccess access;
+  bool _asked = false;
+
+  void check() {
+    if (_asked || !groups.anySharing) return;
+    _asked = true;
+    unawaited(access.request().then((_) {}, onError: (_) {}));
+  }
+
+  void dispose() => groups.removeListener(check);
 }
