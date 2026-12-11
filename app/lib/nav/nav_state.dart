@@ -948,6 +948,8 @@ class NavState extends ChangeNotifier {
     _routeFrom = from;
     notifyListeners();
     try {
+      final timed = _firstRouteAfterRelease ? (Stopwatch()..start()) : null;
+      _firstRouteAfterRelease = false;
       final r = await backend.route(
           from: {'lat': from.lat, 'lon': from.lon, 'name': fromPin?.name ?? 'Your location'},
           to: to.toEnd(),
@@ -956,7 +958,9 @@ class NavState extends ChangeNotifier {
           landAccess: offroad ? landAccess : null,
           alternatives: stops.isEmpty ? 2 : 0,
           avoidHighways: _sendAvoidHighways,
-          avoidTolls: _sendAvoidTolls);
+          avoidTolls: _sendAvoidTolls).whenComplete(() {
+        if (timed != null) logInfo('Routing: first route after the release took ${timed.elapsedMilliseconds} ms');
+      });
       if (seq != _routeSeq) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return;
@@ -1027,12 +1031,18 @@ class NavState extends ChangeNotifier {
   /// True from the start of a guidance session until the road router has been let go after it.
   bool _routerHeld = false;
 
+  /// Set when the router was let go: the next route fetch is timed and logged once (it opens the router again).
+  bool _firstRouteAfterRelease = false;
+
   /// After a guidance session, once guidance is not running and no route is on screen: lets go of the road router (its tile cache
   /// is native memory that stays in use for as long as the app runs). Once per session; never while guiding or with a route shown.
   void _releaseRouterIfIdle() {
     if (!_routerHeld || guiding || routes.isNotEmpty || _disposed) return;
     _routerHeld = false;
-    unawaited(backend.releaseRouter().then((_) {}, onError: (Object e) => logInfo('Routing: the road router could not be released: $e')));
+    unawaited(backend.releaseRouter().then((released) {
+      logInfo(released ? 'Routing: road router released' : 'Routing: no road router to release');
+      _firstRouteAfterRelease = true;
+    }, onError: (Object e) => logInfo('Routing: the road router could not be released: $e')));
   }
 
   // ---- guidance ----------------------------------------------------------------------------------------------

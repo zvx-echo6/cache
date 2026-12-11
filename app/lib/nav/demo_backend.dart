@@ -97,7 +97,7 @@ class DemoMapBackend implements MapBackend {
   Future<void> deletePlace(String key) async {}
 
   @override
-  Future<void> releaseRouter() async {}
+  Future<bool> releaseRouter() async => false;
 
   static double _dist(double lat1, double lon1, double lat2, double lon2) {
     final k = math.cos(lat1 * math.pi / 180);

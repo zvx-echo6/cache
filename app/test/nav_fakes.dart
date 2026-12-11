@@ -223,12 +223,15 @@ class FakeBackend implements MapBackend {
 
   /// How many times the road router was let go.
   int routerReleases = 0;
+  /// What the core answers to a release: true when it had a router.
+  bool routerHeld = false;
   bool releaseFails = false;
 
   @override
-  Future<void> releaseRouter() async {
+  Future<bool> releaseRouter() async {
     routerReleases++;
     if (releaseFails) throw StateError('release failed');
+    return routerHeld;
   }
 }
 

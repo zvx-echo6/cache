@@ -450,4 +450,49 @@ void main() {
     expect(lines('INFO', 'Guidance: the route\'s time is ${r.durationS} s for ${r.distanceM.round()} m'), hasLength(1));
     expect(lines('INFO', 'Guidance: arrived after 474 s; the route\'s time at the start was ${r.durationS} s'), hasLength(1));
   });
+
+  group('the road router in the app log', () {
+    Future<void> driveAndEnd() async {
+      backend.onProgress = (r, lat, lon) async => p(0.1);
+      await startGuidance();
+      await nav.end();
+      await settle();
+    }
+
+    test('a release that let go of a router says so', () async {
+      backend.routerHeld = true;
+      await driveAndEnd();
+      expect(lines('INFO', 'Routing: road router released'), hasLength(1));
+      expect(lines('INFO', 'Routing: no road router to release'), isEmpty);
+    });
+
+    test('a release that found no router says that', () async {
+      backend.routerHeld = false;
+      await driveAndEnd();
+      expect(lines('INFO', 'Routing: no road router to release'), hasLength(1));
+      expect(lines('INFO', 'Routing: road router released'), isEmpty);
+    });
+
+    test('the first route after the release is timed, once', () async {
+      backend.routerHeld = true;
+      await driveAndEnd();
+      expect(lines('INFO', 'Routing: first route after the release'), isEmpty);
+      await nav.openDirections(dest);
+      await settle();
+      expect(lines('INFO', 'Routing: first route after the release took '), hasLength(1));
+      expect(lines('INFO', 'Routing: first route after the release took ').single, matches(RegExp(r'took \d+ ms$')));
+      nav.cancelDirections();
+      await nav.openDirections(dest);
+      await settle();
+      expect(lines('INFO', 'Routing: first route after the release took '), hasLength(1), reason: 'only the first route after a release');
+    });
+
+    test('a route before any release is not timed', () async {
+      location.publish(fixAt(42.5, -113.8));
+      backend.onRoute = (to, mode, from) async => MapRoute.fromJson(routeJson);
+      await nav.openDirections(dest);
+      await settle();
+      expect(lines('INFO', 'Routing: first route after the release'), isEmpty);
+    });
+  });
 }
