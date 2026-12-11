@@ -440,6 +440,7 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         }
         inner.groups.save(&s)?;
     }
+    inner.place_unshared();
     inner.groups.pos.bump();
     inner.groups.pos.wake.notify_one();
     Ok(list_one(inner, &gid))
@@ -454,6 +455,7 @@ pub(super) fn pause_all(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         s.paused_until = pause_end(paused, now);
         inner.groups.save(&s)?;
     }
+    inner.place_unshared();
     inner.groups.pos.bump();
     inner.groups.pos.wake.notify_one();
     Ok(json!({"ok": true, "paused_until": s_paused(inner, now)}))
@@ -492,6 +494,9 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
     let t = args.get("t").and_then(|v| v.as_u64()).unwrap_or(now).min(now);
     *inner.groups.pos.fix.lock().unwrap() = Some((Fix { lat: e7(lat), lon: e7(lon), accuracy: accuracy_class(acc) }, t));
     inner.groups.pos.bump();
+    // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the app told the
+    // engine (a heartbeat resends the last fix, whose own time may be old).
+    inner.place_feed(lat, lon, acc);
     Ok(json!({"ok": true}))
 }
 

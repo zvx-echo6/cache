@@ -26,11 +26,34 @@ class GroupsFake extends FakeSync {
   final List<Map<String, Object?>> invites = [];
   final List<Map<String, Object?>> nearby = [];
 
+  /// `group_join_requests` rows, `group_activity` rows (oldest first), and how this device's own request stands (waiting, joined,
+  /// rejected, expired).
+  final List<Map<String, Object?>> joinRequests = [];
+  final List<Map<String, Object?>> activity = [];
+  String joinState = 'waiting';
+
+  /// A removal or a rename is asked of the other members (the engine's `pending`) instead of being done at once.
+  bool changeWaits = false;
+  String? joinedGroup;
+
   /// What `group_make_admin` was asked (the call exists in the engine once the groups-gaps lane lands).
   final List<Map<String, Object?>> madeAdmin = [];
 
   /// A refusal the next call of that method throws (the engine's plain message).
   final Map<String, String> refuse = {};
+
+  /// `group_place_events`: the events a test sets (each a map as the engine gives it, with `group` and `seq`); `seq` is the number held now.
+  final List<Map<String, Object?>> placeEvents = [];
+  int placeSeq = 0;
+
+  /// Each group's "Arrival notifications" switch (on until a test or the screen turns it off).
+  final Map<String, bool> arrivalNotices = {};
+
+  /// Adds an event as if a member told it (the engine counts a change of its groups).
+  void addPlaceEvent(Map<String, Object?> e) {
+    placeEvents.add({...e, 'seq': ++placeSeq, 'mine': e['mine'] ?? false});
+    bump();
+  }
 
   void bump() => rev++;
 
@@ -108,17 +131,44 @@ class GroupsFake extends FakeSync {
         return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
-        final id = 'joined${groups.length}';
-        add(id, 'Family', admin: false, who: [
-          {'dev': 'adm', 'name': 'Matt\'s Pixel', 'admin': true, 'added_at': 1700000000000, 'this_device': false},
-          {'dev': 'me', 'name': 'Test phone', 'admin': false, 'added_at': 1700000000000, 'this_device': true},
-        ]);
-        return {'ok': true, 'group': id};
+        return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': clock().millisecondsSinceEpoch + 3600000};
+      case 'group_join_status':
+        calls.add(method);
+        if (joinState == 'joined' && joinedGroup == null) {
+          joinedGroup = 'joined${groups.length}';
+          add(joinedGroup!, 'Family', admin: true, who: [
+            {'dev': 'adm', 'name': 'Matt\'s Pixel', 'admin': true, 'added_at': 1700000000000, 'this_device': false},
+            {'dev': 'me', 'name': 'Test phone', 'admin': true, 'added_at': 1700000000000, 'this_device': true},
+          ]);
+        }
+        return {'state': joinState, 'group': joinState == 'joined' ? joinedGroup : null, 'group_name': 'Family', 'by_name': joinState == 'rejected' ? 'Mom' : null};
+      case 'group_join_requests':
+        calls.add(method);
+        return {'requests': [for (final r in joinRequests) Map<String, Object?>.of(r)]};
+      case 'group_join_answer':
+        await super.call(method, args);
+        for (final r in joinRequests) {
+          if (r['request'] == args['request'] && r['state'] == 'pending') {
+            r['state'] = args['approve'] == true ? 'approved' : 'rejected';
+            r['by_me'] = true;
+            r['by_name'] = 'Test phone';
+          }
+        }
+        bump();
+        return {'ok': true, 'state': 'sent'};
+      case 'group_activity':
+        await super.call(method, args);
+        final only = args['group'];
+        final since = args['since'] as int? ?? 0;
+        return {
+          'activity': [for (final a in activity.reversed) if ((only == null || a['group'] == only) && (a['t']! as int) > since) Map<String, Object?>.of(a)],
+        };
       case 'group_invite_nearby':
         await super.call(method, args);
         return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': clock().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
       case 'group_answer':
         await super.call(method, args);
+        if (args['join'] == true && changeWaits) return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family'};
         if (args['join'] == true) {
           final id = 'joined${groups.length}';
           add(id, 'Family', admin: false, who: [
@@ -135,8 +185,15 @@ class GroupsFake extends FakeSync {
         groups.removeWhere((g) => g['group'] == args['group']);
         bump();
         return {'ok': true};
+      case 'group_rename':
+        await super.call(method, args);
+        if (changeWaits) return {'ok': true, 'pending': true, 'request': 'c1'};
+        _group(args['group'])['name'] = args['name'];
+        bump();
+        return {'ok': true, 'direct': true};
       case 'group_remove':
         await super.call(method, args);
+        if (changeWaits) return {'ok': true, 'pending': true, 'request': 'c1'};
         members[args['group']]?.removeWhere((m) => m['dev'] == args['dev']);
         _group(args['group'])['version'] = (_group(args['group'])['version']! as int) + 1;
         bump();
@@ -157,6 +214,21 @@ class GroupsFake extends FakeSync {
         return {'ok': true};
       case 'group_report_position':
         return super.call(method, args);
+      case 'group_place_settings':
+        await super.call(method, args);
+        if (args['arrival_notices'] != null) arrivalNotices[args['group']! as String] = args['arrival_notices']! as bool;
+        return {'group': args['group'], 'arrival_notices': arrivalNotices[args['group']] ?? true};
+      case 'group_place_events':
+        {
+          await super.call(method, args);
+          final since = (args['since'] as int?) ?? 0;
+          final only = args['group'];
+          return {
+            'seq': placeSeq,
+            'groups': [for (final g in groups) {'group': g['group'], 'arrival_notices': arrivalNotices[g['group']] ?? true}],
+            'events': args['baseline'] == true ? <Object?>[] : [for (final e in placeEvents) if ((e['seq']! as int) > since && (only == null || e['group'] == only)) e],
+          };
+        }
       case 'nearby_list':
         return {'devices': nearby};
       default:
@@ -244,3 +316,27 @@ class FakeLinkScanner implements LinkScanner {
   @override
   Future<void> openSettings() async {}
 }
+
+/// A `group_join_requests` row.
+Map<String, Object?> joinRequest(String id, String name, {String group = 'g1', String groupName = 'Family', String state = 'pending', String? byName, bool byMe = false, bool hostIsMe = false}) => {
+  'request': id,
+  'group': group,
+  'group_name': groupName,
+  'name': name,
+  'state': state,
+  'by_name': byName,
+  'by_me': byMe,
+  'host_is_me': hostIsMe,
+  'created': 1700000000000,
+  'expires': 1700003600000,
+};
+
+/// A `group_activity` row.
+Map<String, Object?> activityRow(int n, String kind, Map<String, Object?> data, {String group = 'g1', String groupName = 'Family', int? t}) => {
+  'group': group,
+  'group_name': groupName,
+  'n': n,
+  't': t ?? 1700000000000 + n * 60000,
+  'kind': kind,
+  'data': data,
+};

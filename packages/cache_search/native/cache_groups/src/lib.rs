@@ -4,6 +4,7 @@
 //! - [`ops`]: the pending operations an admin re-applies on the winning roster, and the signed leave note.
 //! - [`key`]: the group key by epoch ([`KeyRing`]) and the item keys derived from it.
 //! - [`position`], [`bundle`], [`beat`]: the live-position record, the bundle with its gossip table, and the beat (timing, targets, send rule).
+//! - [`places`]: location events ("arrived in", "landed in", stops) worked out on the traveller's phone, and where they are kept.
 //! - [`notices`]: the notices a device still owes other devices (`group-notices.json`), retried with back-off for 7 days.
 //! - [`store`]: `groups.json`, written through a temporary file and a rename.
 
@@ -12,6 +13,7 @@ pub mod bundle;
 pub mod key;
 pub mod notices;
 pub mod ops;
+pub mod places;
 pub mod position;
 pub mod roster;
 pub mod store;
@@ -22,7 +24,7 @@ mod converge;
 pub use key::{GroupKey, KeyError, KeyRing};
 pub use ops::{apply, diff, Applied, LeaveNote, Op, PendingOp};
 pub use roster::{Chain, GroupId, Hash, Member, Merge, Roster, RosterError, NAME_MAX};
-pub use store::{GroupShare, GroupState, Location, Precision, Saved, ShareState};
+pub use store::{Activity, GroupShare, GroupState, Location, Precision, Saved, ShareState, ACTIVITY_MAX};
 
 /// The first 8 bytes of a group's id, used on the wire.
 pub fn tag(id: &GroupId) -> [u8; 8] {

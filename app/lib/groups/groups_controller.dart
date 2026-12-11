@@ -24,6 +24,9 @@ class GroupsController extends ChangeNotifier {
   List<Group> groups = const [];
   List<GroupInvite> invites = const [];
 
+  /// Devices asking to join a group this device is in; every member sees them and any member answers.
+  List<JoinRequest> requests = const [];
+
   /// Set once the first answer is in (so the page can tell "looking" from "no groups").
   bool loaded = false;
 
@@ -41,9 +44,10 @@ class GroupsController extends ChangeNotifier {
   void _onSharing() {
     if (_disposed) return;
     if (!sharing.running) {
-      if (groups.isNotEmpty || invites.isNotEmpty || loaded) {
+      if (groups.isNotEmpty || invites.isNotEmpty || requests.isNotEmpty || loaded) {
         groups = const [];
         invites = const [];
+        requests = const [];
         loaded = false;
         _seenRev = null;
         notifyListeners();
@@ -68,9 +72,11 @@ class GroupsController extends ChangeNotifier {
         try {
           final g = await sharing.groups();
           final i = await sharing.groupInvites();
+          final q = await sharing.groupJoinRequests();
           if (_disposed) return;
           groups = g;
           invites = i;
+          requests = q;
           error = null;
         } catch (e) {
           if (_disposed) return;
@@ -95,17 +101,26 @@ class GroupsController extends ChangeNotifier {
   /// A new group; its id.
   Future<String> create(String name) => _then(sharing.createGroup(name.trim()));
 
-  /// Joins with a code (typed or scanned).
-  Future<String> join(String code) => _then(sharing.joinGroupWithCode(code.trim()));
+  /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
+  Future<GroupJoin> join(String code) => _then(sharing.joinGroupWithCode(code.trim()));
+
+  /// How the request this device made stands.
+  Future<JoinStatus> joinStatus(String request) => sharing.groupJoinStatus(request);
+
+  /// This device's answer to a join request; the first answer anyone gives counts.
+  Future<void> answerRequest(String request, {required bool approve}) => _then(sharing.answerJoinRequest(request, approve: approve));
+
+  /// The requests still waiting for an answer, for [group] when given.
+  List<JoinRequest> openRequests({String? group}) => [for (final r in requests) if (r.state == JoinRequestState.pending && (group == null || r.group == group)) r];
+
+  /// A group's activity, newest first.
+  Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
   Future<void> leave(String group) => _then(sharing.leaveGroup(group));
 
-  Future<void> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
+  Future<GroupChange> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
 
-  Future<void> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
-
-  /// Makes [dev] an admin of [group] (the engine's `group_make_admin`).
-  Future<void> makeAdmin(String group, String dev) => _then(sharing.callQuiet('group_make_admin', {'group': group, 'dev': dev}));
+  Future<GroupChange> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
 
   Future<void> setOn(String group, {required bool on}) => _then(sharing.setGroupLocation(group, on: on, clearPause: on));
 

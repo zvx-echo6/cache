@@ -47,6 +47,10 @@ pub struct LeaveNote {
     pub t: u64,
     #[serde(with = "hexs")]
     pub sig: [u8; 64],
+    /// Not signed: the rosters the leaver signed just before leaving (when it made every member of an older group an admin first), so
+    /// a member that has not seen them yet can take them in before it acts on the note. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rosters: Vec<Roster>,
 }
 
 impl LeaveNote {
@@ -62,7 +66,7 @@ impl LeaveNote {
     pub fn sign(key: &SecretKey, group: GroupId, version: u64, t: u64) -> Self {
         let dev = key.public();
         let sig = key.sign(&Self::message(&group, &dev, version, t)).to_bytes();
-        Self { group, dev, version, t, sig }
+        Self { group, dev, version, t, sig, rosters: Vec::new() }
     }
 
     /// Whether `dev` signed it.
@@ -186,6 +190,34 @@ mod tests {
         assert!(r.roster.member(&x.public()).is_none());
         chain.push(r.roster).unwrap();
         chain.verify().unwrap();
+    }
+
+    #[test]
+    fn a_member_added_as_an_admin_can_sign_and_an_older_group_is_made_equal_once() {
+        let (a, x, y, z) = (key(), key(), key(), key());
+        // Every joiner is added as an admin: x signs the next roster (adds z) like the creator could.
+        let r1 = Roster::create([4; 16], "G", &a, rid(), 1);
+        let r2 = apply(&r1, &[op(&a, Op::Add(member(&x, true, 0)))], &[], &a, 2).unwrap().unwrap().roster;
+        let r3 = apply(&r2, &[op(&x, Op::Add(member(&z, true, 0)))], &[], &x, 3).unwrap().unwrap().roster;
+        assert!(r3.members.iter().all(|m| m.admin));
+        let mut chain = Chain::new(r1).unwrap();
+        chain.push(r2).unwrap();
+        chain.push(r3).unwrap();
+        chain.verify().unwrap();
+        // An older group: plain members. One admin signs them all in at once; doing it again changes nothing.
+        let o1 = Roster::create([5; 16], "Old", &a, rid(), 1);
+        let o2 = apply(&o1, &[op(&a, Op::Add(member(&x, false, 0))), op(&a, Op::Add(member(&y, false, 0)))], &[], &a, 2).unwrap().unwrap().roster;
+        assert_eq!(o2.members.iter().filter(|m| m.admin).count(), 1);
+        let promote: Vec<PendingOp> = o2.members.iter().filter(|m| !m.admin).map(|m| op(&a, Op::MakeAdmin(m.dev))).collect();
+        let o3 = apply(&o2, &promote, &[], &a, 3).unwrap().unwrap();
+        assert!(!o3.rotate, "the key does not change");
+        assert!(o3.roster.members.iter().all(|m| m.admin));
+        let again: Vec<PendingOp> = o3.roster.members.iter().filter(|m| !m.admin).map(|m| op(&a, Op::MakeAdmin(m.dev))).collect();
+        assert!(again.is_empty());
+        assert!(apply(&o3.roster, &promote, &[], &a, 4).unwrap().is_none(), "idempotent");
+        // The promoted members can sign: y removes x.
+        let o4 = apply(&o3.roster, &[op(&y, Op::Remove(x.public()))], &[], &y, 5).unwrap().unwrap();
+        assert!(o4.rotate && o4.roster.member(&x.public()).is_none());
     }
 
     #[test]

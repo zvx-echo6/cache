@@ -36,6 +36,8 @@ mod rns_transport;
 #[cfg(target_os = "android")]
 pub use cache_rns::bluetooth::{android_bridge, AndroidBleBridge, AndroidBleIngressAdmission, ANDROID_BLE_PEER_CAPACITY};
 pub use cache_rns::set_device_bluetooth_audio;
+/// Location events in groups: the app plugs the offline places data in through this (`group_places::set_lookup`).
+pub use cache_groups::places as group_places;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cache_store::keys::{PublicKey, SecretKey, Signature};
@@ -4584,6 +4586,8 @@ impl SyncEngine {
         rt.spawn(async move { beat_start.beat_loop().await });
         let notices_start = inner.clone();
         rt.spawn(async move { notices_start.group_notice_loop().await });
+        let places_start = inner.clone();
+        rt.spawn(async move { places_start.place_out_loop().await });
         let inner5 = inner.clone();
         rt.spawn(async move { inner5.notice_loop().await });
         let inner6 = inner.clone();
@@ -4926,9 +4930,9 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
-            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_make_admin" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_positions" => groups::call(self, method, args),
+            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "test_group_remove_now" | "test_group_rename_now" | "group_make_admin" | "group_join_requests" | "group_join_answer" | "group_join_status" | "group_activity" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_positions" | "group_place_events" | "group_place_settings" => groups::call(self, method, args),
             #[cfg(feature = "test-hooks")]
-            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_notices" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
+            "test_group_add_plain" | "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_notices" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {
                 // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.

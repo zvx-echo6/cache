@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../groups/group_change_notices.dart';
 import '../groups/group_invite_notices.dart';
+import '../groups/group_place_notices.dart' show GroupPlaceSink;
 import '../platform.dart' as plat;
 import '../settings/app_settings.dart';
 import 'alert_watch.dart';
@@ -66,6 +68,37 @@ class LocalAlertNotifier implements AlertNotifier {
     }
   }
 
+  /// The Android channel for a member arriving or landing ("Group arrivals"): its own, so the person can tune it in system settings.
+  static const kGroupPlaceChannel = 'cache-group-arrivals';
+
+  /// Shows a notification for a member arriving in a town or landing (Android and iPhone; on the iPhone the notification permission is the one the group changes ask for). Returns false when it could not be shown.
+  Future<bool> showGroupPlace({required String id, required String title, required String body}) async {
+    if (!plat.isAndroid && !plat.isIOS) return false;
+    try {
+      await init();
+      await _plugin.show(
+        id: ('place:$id').hashCode & 0x7fffffff,
+        title: title,
+        body: body,
+        notificationDetails: NotificationDetails(
+          android: const AndroidNotificationDetails(
+            kGroupPlaceChannel,
+            'Group arrivals',
+            channelDescription: 'A member of a group arrives in a town or lands',
+            importance: Importance.defaultImportance,
+            priority: Priority.defaultPriority,
+            icon: 'ic_stat_cache',
+            category: AndroidNotificationCategory.event,
+          ),
+          iOS: DarwinNotificationDetails(presentSound: true, interruptionLevel: InterruptionLevel.active),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Takes a group invite's notification away.
   Future<void> cancelGroupInvite(String id) async {
     if (!plat.isAndroid) return;
@@ -74,6 +107,64 @@ class LocalAlertNotifier implements AlertNotifier {
       await _plugin.cancel(id: id.hashCode & 0x7fffffff);
     } catch (_) {}
   }
+
+  final StreamController<GroupRequestTap> _requestTaps = StreamController<GroupRequestTap>.broadcast();
+
+  /// A join request's notification, or one of its Approve and Reject buttons, was tapped while the app was running.
+  Stream<GroupRequestTap> get groupRequestTaps => _requestTaps.stream;
+
+  /// The Android channel for what happens in the person's groups ("Group changes").
+  static const kGroupChangeChannel = 'cache-group-changes';
+
+  /// Shows a notification for a change in a group (Android only). With [request] it asks about that join request and carries the
+  /// buttons Approve and Reject (they open Cache and send the answer). Returns false when it could not be shown.
+  Future<bool> showGroupChange({required String id, required String title, required String body, String? request}) async {
+    if (!plat.isAndroid && !plat.isIOS) return false;
+    try {
+      await init();
+      await _plugin.show(
+        id: id.hashCode & 0x7fffffff,
+        title: title,
+        body: body,
+        payload: request == null ? null : groupRequestPayload(request),
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            kGroupChangeChannel,
+            'Group changes',
+            channelDescription: 'Someone asks to join a group, joins, leaves, is removed, or the group is renamed',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: 'ic_stat_cache',
+            category: AndroidNotificationCategory.event,
+            actions: request == null
+                ? null
+                : const [
+                    AndroidNotificationAction(kRequestApprove, 'Approve', showsUserInterface: true),
+                    AndroidNotificationAction(kRequestReject, 'Reject', showsUserInterface: true),
+                  ],
+          ),
+          iOS: DarwinNotificationDetails(presentSound: true, interruptionLevel: InterruptionLevel.active, categoryIdentifier: request == null ? null : kRequestCategory),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Takes a group change's notification away.
+  Future<void> cancelGroupChange(String id) async {
+    if (!plat.isAndroid && !plat.isIOS) return;
+    try {
+      await init();
+      await _plugin.cancel(id: id.hashCode & 0x7fffffff);
+    } catch (_) {}
+  }
+
+  static const kRequestApprove = 'approve', kRequestReject = 'reject';
+
+  /// The iPhone category that gives a join request's notification its Approve and Reject buttons.
+  static const kRequestCategory = 'group-request';
 
   static const _loud = AndroidNotificationDetails(
     'cache-alerts',
@@ -106,15 +197,26 @@ class LocalAlertNotifier implements AlertNotifier {
       return;
     }
     await _plugin.initialize(
-      settings: const InitializationSettings(
-        android: AndroidInitializationSettings('ic_stat_cache'),
+      settings: InitializationSettings(
+        android: const AndroidInitializationSettings('ic_stat_cache'),
         iOS: DarwinInitializationSettings(
           requestAlertPermission: false,
           requestBadgePermission: false,
           requestSoundPermission: false,
+          notificationCategories: [
+            DarwinNotificationCategory(kRequestCategory, actions: [
+              DarwinNotificationAction.plain(kRequestApprove, 'Approve', options: {DarwinNotificationActionOption.foreground}),
+              DarwinNotificationAction.plain(kRequestReject, 'Reject', options: {DarwinNotificationActionOption.foreground}),
+            ]),
+          ],
         ),
       ),
       onDidReceiveNotificationResponse: (r) {
+        final request = groupRequestFromPayload(r.payload);
+        if (request != null) {
+          _requestTaps.add(GroupRequestTap(request, r.actionId == kRequestApprove ? true : (r.actionId == kRequestReject ? false : null)));
+          return;
+        }
         final invite = groupInviteFromPayload(r.payload);
         if (invite != null) {
           _inviteTaps.add(invite);
@@ -194,4 +296,41 @@ class LocalGroupInviteSink implements GroupInviteSink {
 
   @override
   Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupInvite(id);
+}
+
+/// The payload of a join request's notification, and the request id read back from it (null for any other payload).
+String groupRequestPayload(String request) => 'group-request:$request';
+
+String? groupRequestFromPayload(String? payload) {
+  const p = 'group-request:';
+  if (payload == null || !payload.startsWith(p) || payload.length == p.length) return null;
+  return payload.substring(p.length);
+}
+
+/// A tap on a join request's notification: [approve] is true for its Approve button, false for Reject, null for the notification itself.
+class GroupRequestTap {
+  const GroupRequestTap(this.request, this.approve);
+
+  final String request;
+  final bool? approve;
+}
+
+/// The phone's notifications for group changes ([GroupChangeNotices] tells it what to show).
+class LocalGroupChangeSink implements GroupChangeSink {
+  const LocalGroupChangeSink();
+
+  @override
+  Future<bool> show({required String id, required String title, required String body, String? request}) =>
+      LocalAlertNotifier.instance.showGroupChange(id: id, title: title, body: body, request: request);
+
+  @override
+  Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupChange(id);
+}
+
+/// The phone's notifications for a member arriving in a town or landing ([GroupPlaceNotices] tells it what to show).
+class LocalGroupPlaceSink implements GroupPlaceSink {
+  const LocalGroupPlaceSink();
+
+  @override
+  Future<bool> show({required String id, required String title, required String body}) => LocalAlertNotifier.instance.showGroupPlace(id: id, title: title, body: body);
 }

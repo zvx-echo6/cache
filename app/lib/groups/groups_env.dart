@@ -5,6 +5,7 @@ import '../sharing/link_scan.dart';
 import '../sharing/nearby.dart';
 import 'groups_background_location.dart';
 import 'groups_controller.dart';
+import 'group_place_events.dart' show GroupPlaceEvent;
 
 /// What the Groups screens need besides the groups themselves. The app gives the real ones; a test gives its own (or leaves them out).
 class GroupsEnv {
@@ -18,6 +19,7 @@ class GroupsEnv {
     this.confirmLock,
     this.ios,
     this.background,
+    this.openPlace,
   });
 
   final GroupsController groups;
@@ -45,4 +47,7 @@ class GroupsEnv {
 
   /// The background position service, told when sharing starts or the permission changes; null in tests.
   final GroupsBackgroundLocation? background;
+
+  /// Opens a place event (a row of the Activity) on the Maps tab: a pin for an exact sharer, an area for an approximate one; null in tests.
+  final void Function(GroupPlaceEvent event)? openPlace;
 }

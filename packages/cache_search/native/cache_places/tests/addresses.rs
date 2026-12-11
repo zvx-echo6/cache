@@ -474,3 +474,24 @@ fn a_kind_a_little_under_the_bar_matches_when_it_stands_clear_of_the_rest() {
     assert!(rows(0.485).iter().any(|id| id == "kind:drinking_water" || id == "category:water"), "{:?}", rows(0.485));
     assert!(rows(0.42).is_empty(), "{:?}", rows(0.42));
 }
+
+#[test]
+fn the_nearest_address_is_the_closest_number_within_the_search_distance() {
+    let t = Tmp::new("nearaddr");
+    let set = PackSet::new(vec![merged(&t.0, None)], None);
+    let packs = set.current();
+    // On the 1414 door: the number, its street in the expanded form, the town.
+    let a = cache_places::address::nearest_address(&packs, 42.5390, -113.7870, 150.0).expect("1414 is on the spot");
+    assert_eq!((a.number.as_str(), a.street.as_str(), a.town.as_deref(), a.state.as_deref()), ("1414", "Overland Avenue", Some("Burley"), Some("ID")));
+    assert!(a.metres < 1.0);
+    assert_eq!(a.line(), "1414 Overland Avenue, Burley");
+    // About 60 m east of it: the nearest number is still found, and it is further than the first.
+    let b = cache_places::address::nearest_address(&packs, 42.5390, -113.7863, 150.0).expect("a number within 150 m");
+    assert!(b.metres > 30.0 && b.metres < 150.0, "{}", b.metres);
+    // 5 km from any street: nothing within 150 m (the town's centre is not an address).
+    assert!(cache_places::address::nearest_address(&packs, 42.5800, -113.6000, 150.0).is_none());
+    // The search distance is honoured: the same point is found with a longer reach and not with a short one.
+    assert!(cache_places::address::nearest_address(&packs, 42.5390, -113.7863, 10.0).is_none());
+    // Where the pack has no data at all (Stanley, ND is not in a merged tile here), and with no packs: nothing, no panic.
+    assert!(cache_places::address::nearest_address(&[], 42.5390, -113.7870, 150.0).is_none());
+}
