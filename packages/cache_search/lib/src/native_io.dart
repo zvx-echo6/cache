@@ -49,7 +49,7 @@ typedef _FreeBytesC = Void Function(Pointer<Uint8>, Int64);
 typedef _FreeBytes = void Function(Pointer<Uint8>, int);
 
 /// The real library, loaded with dart:ffi. Every method is a direct call.
-class FfiCsNative implements CsNative, CsJobNative, CsLiveJobNative, CsLayersJobNative, CsMapNative, CsLiveNative, CsPlacesNative, CsActNative, CsNotebookNative, CsUserLayersNative, CsPdfNative, CsZimIconNative, CsDocumentNative, CsCaptionsNative, CsShelvesNative, CsIngestNative {
+class FfiCsNative implements CsNative, CsJobNative, CsLiveJobNative, CsLayersJobNative, CsMapNative, CsRouterNative, CsLiveNative, CsPlacesNative, CsActNative, CsNotebookNative, CsUserLayersNative, CsPdfNative, CsZimIconNative, CsDocumentNative, CsCaptionsNative, CsShelvesNative, CsIngestNative {
   FfiCsNative(DynamicLibrary lib)
       : _lib = lib,
         _version = lib.lookupFunction<_StrC, _Str>('cs_version'),
@@ -404,6 +404,20 @@ class FfiCsNative implements CsNative, CsJobNative, CsLiveJobNative, CsLayersJob
   late final _HStrStr? _mapSearch = _lookupHS('cs_map_search');
   late final _HStrStr? _mapRoute = _lookupHS('cs_map_route');
   late final _HStrStr? _mapProgress = _lookupHS('cs_map_progress');
+
+  late final _HStr? _mapReleaseRouter = () {
+    try {
+      return _lib.lookupFunction<_HStrC, _HStr>('cs_map_release_router');
+    } on ArgumentError {
+      return null;
+    }
+  }();
+
+  @override
+  String? mapReleaseRouter(int handle) {
+    final f = _mapReleaseRouter;
+    return f == null ? null : _take(f(_p(handle)));
+  }
 
   @override
   bool get hasMap => _mapSearch != null && _mapRoute != null && _mapProgress != null;

@@ -1020,7 +1020,19 @@ class NavState extends ChangeNotifier {
     routes = const [];
     routeError = null;
     routing = false;
+    _releaseRouterIfIdle();
     notifyListeners();
+  }
+
+  /// True from the start of a guidance session until the road router has been let go after it.
+  bool _routerHeld = false;
+
+  /// After a guidance session, once guidance is not running and no route is on screen: lets go of the road router (its tile cache
+  /// is native memory that stays in use for as long as the app runs). Once per session; never while guiding or with a route shown.
+  void _releaseRouterIfIdle() {
+    if (!_routerHeld || guiding || routes.isNotEmpty || _disposed) return;
+    _routerHeld = false;
+    unawaited(backend.releaseRouter().then((_) {}, onError: (Object e) => logInfo('Routing: the road router could not be released: $e')));
   }
 
   // ---- guidance ----------------------------------------------------------------------------------------------
@@ -1040,6 +1052,7 @@ class NavState extends ChangeNotifier {
     try {
       _cancelArrivalEnd();
       phase = NavPhase.guiding;
+      _routerHeld = true;
       arrived = false;
       _rerouteGen++;
       rerouting = false;
@@ -1487,6 +1500,7 @@ class NavState extends ChangeNotifier {
       _reroutingSince = null;
       lastFix = null;
       onFollow?.call(FollowMode.follow);
+      _releaseRouterIfIdle();
       notifyListeners();
       _navEnd(span, DiagnosticOutcome.succeeded);
     } catch (e) {

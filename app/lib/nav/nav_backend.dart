@@ -27,6 +27,10 @@ abstract class MapBackend {
 
   /// Removes a saved place by its key.
   Future<void> deletePlace(String key);
+
+  /// Lets go of the road router and its tile cache (native memory a route leaves in use); the next route opens it again. Called
+  /// once guidance is over and no route is on screen.
+  Future<void> releaseRouter();
 }
 
 /// The query as the phone's embedder (bge-m3) makes it, or null when the embedder is not loaded: the core then searches by
@@ -79,4 +83,9 @@ class CoreMapBackend implements MapBackend {
 
   @override
   Future<void> deletePlace(String key) => _core().deleteSavedPlace(key);
+
+  @override
+  Future<void> releaseRouter() async {
+    await _core().releaseRouter();
+  }
 }

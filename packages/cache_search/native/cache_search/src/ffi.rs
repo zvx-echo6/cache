@@ -885,6 +885,13 @@ pub unsafe extern "C" fn cs_map_route(h: *mut Handle, request_json: *const c_cha
 }
 
 /// # Safety
+/// `h` NULL or live.
+#[no_mangle]
+pub unsafe extern "C" fn cs_map_release_router(h: *mut Handle) -> *mut c_char {
+    with_handle(h, ptr::null_mut(), |h| out_string(h.map_release_router()?))
+}
+
+/// # Safety
 /// `h` NULL or live; `request_json` NULL or NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn cs_map_progress(h: *mut Handle, request_json: *const c_char) -> *mut c_char {

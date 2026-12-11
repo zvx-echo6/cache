@@ -43,6 +43,8 @@ class CoreDispatcher {
         result = eng().mapSearchRaw((a['request'] as Map).cast<String, dynamic>());
       case 'mapRoute':
         result = eng().mapRouteRaw((a['request'] as Map).cast<String, dynamic>());
+      case 'mapReleaseRouter':
+        result = eng().mapReleaseRouter();
       case 'mapProgress':
         result = eng().mapProgressRaw((a['request'] as Map).cast<String, dynamic>());
       case 'placesRefresh':

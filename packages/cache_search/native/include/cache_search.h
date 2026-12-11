@@ -944,6 +944,9 @@ char *cs_map_search(cs_handle *h, const char *request_json);
 char *cs_places_refresh(cs_handle *h, const char *args_json);
 char *cs_map_route(cs_handle *h, const char *request_json);
 char *cs_map_progress(cs_handle *h, const char *request_json);
+/* cs_map_release_router: lets go of the road router and its tile cache once guidance has ended and no route is on screen; the next
+ * route opens it again (a route still running keeps its own). Answers {"released": true|false}. */
+char *cs_map_release_router(cs_handle *h);
 
 /* --- videos (PeerTube; logic in the cache_video crate) ---
  *

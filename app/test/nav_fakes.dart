@@ -220,6 +220,16 @@ class FakeBackend implements MapBackend {
 
   @override
   Future<void> deletePlace(String key) async => deleted.add(key);
+
+  /// How many times the road router was let go.
+  int routerReleases = 0;
+  bool releaseFails = false;
+
+  @override
+  Future<void> releaseRouter() async {
+    routerReleases++;
+    if (releaseFails) throw StateError('release failed');
+  }
 }
 
 class FakeSpeaker implements Speaker {

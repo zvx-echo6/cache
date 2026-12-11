@@ -826,4 +826,61 @@ void main() {
       expect(gps.stops, 1);
     });
   });
+
+  group('the road router is let go after guidance', () {
+    Future<void> startGuidance() async {
+      backend.onProgress = (r, lat, lon) async => MapProgress.fromJson(fakeProgressJson(r.raw, 0));
+      expect(nav.previewSnapshot(MapRoute.fromJson(fakeRouteJson(id: 'rm'))), isTrue);
+      location.publish(fixAt(42.5, -113.8));
+      await nav.start();
+      await settle();
+      expect(nav.guiding, isTrue);
+    }
+
+    test('guidance ends with no route on screen: one release, and not before', () async {
+      await startGuidance();
+      expect(backend.routerReleases, 0, reason: 'never during guidance');
+      await nav.end();
+      await settle();
+      expect(nav.routes, isEmpty);
+      expect(backend.routerReleases, 1);
+      await nav.end();
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1, reason: 'once per guidance session');
+    });
+
+    test('a preview without a drive never releases', () async {
+      expect(nav.previewSnapshot(MapRoute.fromJson(fakeRouteJson(id: 'rm'))), isTrue);
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 0);
+    });
+
+    test('a preview after the drive does not release again', () async {
+      await startGuidance();
+      await nav.end();
+      await settle();
+      expect(nav.previewSnapshot(MapRoute.fromJson(fakeRouteJson(id: 'rm2'))), isTrue);
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
+    test('backing out of a drive that has no route left releases once guidance is not running', () async {
+      await startGuidance();
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
+    test('a failed release is not an error for the app', () async {
+      backend.releaseFails = true;
+      await startGuidance();
+      await nav.end();
+      await settle();
+      expect(backend.routerReleases, 1);
+      expect(nav.guiding, isFalse);
+    });
+  });
 }
