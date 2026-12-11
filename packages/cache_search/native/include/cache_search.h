@@ -961,6 +961,10 @@ char *cs_map_progress(cs_handle *h, const char *request_json);
  *   arrival landmark per route; none when nothing qualifies. Free the result with cs_free_string. */
 char *cs_map_voice_notes(cs_handle *h, const char *request_json);
 
+/* cs_map_release_router: lets go of the road router and its tile cache once guidance has ended and no route is on screen; the next
+ * route opens it again (a route still running keeps its own). Answers {"released": true|false}. */
+char *cs_map_release_router(cs_handle *h);
+
 /* --- videos (PeerTube; logic in the cache_video crate) ---
  *
  * A generic PeerTube connector over PeerTube's official REST API only (no scraping): any instance, added by address.
