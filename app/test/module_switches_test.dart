@@ -115,4 +115,33 @@ void main() {
     await tester.pump();
     expect(layout.optionalOn(OptionalModule.groups), isTrue);
   });
+
+  testWidgets('Groups off: the sheet says exactly what it does, and stops sharing only after Turn off', (tester) async {
+    layout.seedModules({OptionalModule.groups});
+    var stopped = 0;
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, stopSharing: () async => stopped++)));
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pumpAndSettle();
+    expect(find.text('This stops sharing your location in every group first. Your groups and their places stay until you delete them.'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('groups-off-cancel')));
+    await tester.pumpAndSettle();
+    expect(stopped, 0);
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('groups-off-go')));
+    await tester.pumpAndSettle();
+    expect(stopped, 1);
+    expect(layout.optionalOn(OptionalModule.groups), isFalse);
+  });
+
+  testWidgets('Groups on sets up sharing', (tester) async {
+    layout.seedModules({});
+    var setUp = 0;
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, setUpSharing: () async => setUp++)));
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pump();
+    expect(setUp, 1);
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+  });
 }

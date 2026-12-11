@@ -61,3 +61,37 @@ class MoreModulesPage extends StatelessWidget {
     );
   }
 }
+
+/// Turning Groups off: asks (picture 13), then stops sharing your location in every group through [stopSharing] before the switch
+/// goes off. Your groups and their places stay. True when the module may turn off.
+Future<bool> confirmGroupsOff(BuildContext context, Future<void> Function() stopSharing) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Turn off Groups?'),
+      content: const Text(kGroupsOffConfirm, key: ValueKey('groups-off-confirm')),
+      actions: [
+        TextButton(key: const ValueKey('groups-off-cancel'), onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        TextButton(key: const ValueKey('groups-off-go'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Turn off')),
+      ],
+    ),
+  );
+  if (ok != true) return false;
+  await stopSharing();
+  return true;
+}
+
+/// The More modules page as Settings opens it: Groups off asks and stops sharing in every group first; Groups on sets up sharing
+/// (this device's identity) when it is not set up yet. [stopSharing] and [setUpSharing] are the app's; null where there is none.
+MoreModulesPage buildMoreModulesPage({
+  required LayoutState layout,
+  Future<void> Function()? stopSharing,
+  Future<void> Function()? setUpSharing,
+}) =>
+    MoreModulesPage(
+      layout: layout,
+      beforeOff: (context, o) async => o != OptionalModule.groups || await confirmGroupsOff(context, stopSharing ?? () async {}),
+      afterOn: (o) async {
+        if (o == OptionalModule.groups) await setUpSharing?.call();
+      },
+    );
