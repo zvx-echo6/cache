@@ -94,6 +94,7 @@ AreaChoice areaChoice(AreaHit hit, {MapPlace? pack, Map<String, dynamic>? geomet
         lat: lat,
         lon: lon,
         summary: pack?.summary,
+        about: pack?.about,
         wikipediaTitle: pack?.wikipediaTitle,
         wikidataId: pack?.wikidataId,
         matched: kAreaMatched,
