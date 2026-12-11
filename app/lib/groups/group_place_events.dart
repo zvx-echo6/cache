@@ -50,6 +50,7 @@ class GroupPlaceEvent {
     required this.radiusM,
     this.until,
     this.closed = false,
+    this.stopped = false,
     this.town,
     this.region,
     this.near = false,
@@ -75,6 +76,9 @@ class GroupPlaceEvent {
   /// A stop: when it was last there (when [closed], when it left).
   final DateTime? until;
   final bool closed;
+
+  /// A stop that was closed because the member stopped or paused sharing (not because it left the place).
+  final bool stopped;
   final String? town;
   final String? region;
 
@@ -118,6 +122,7 @@ class GroupPlaceEvent {
       at: secs(t)!,
       until: secs(m['until']),
       closed: m['closed'] == true,
+      stopped: m['stopped'] == true,
       town: text(m['town']),
       region: text(m['region']),
       near: m['near'] == true,
@@ -172,6 +177,7 @@ String placeEventText(GroupPlaceEvent e, {String Function(DateTime)? clock}) {
     case PlaceEventKind.stop:
       final place = e.place ?? 'a stop';
       final d = e.lasted;
+      if (e.closed && e.stopped) return '$who at $place · stopped sharing';
       if (e.closed) return '$who at $place · left after ${placeDurationText(d ?? Duration.zero)}';
       final since = (clock ?? clockText)(e.at);
       return d == null ? '$who at $place · since $since' : '$who at $place · since $since (${placeDurationText(d)})';
@@ -197,3 +203,12 @@ String placeDurationText(Duration d) {
   return (point: null, area: GeoBounds(south: e.lat - dLat, west: e.lon - dLon, north: e.lat + dLat, east: e.lon + dLon));
 }
 
+
+/// The place event an Activity entry of kind `place` carries (null for any other entry, or one that cannot be read). The list holds one
+/// entry for each event, and a stop's entry changes as the stop goes on, so the row always says where it stands.
+GroupPlaceEvent? placeEventOf(ActivityEntry e) {
+  if (e.kind != 'place') return null;
+  final id = e.text('id');
+  if (id == null) return null;
+  return GroupPlaceEvent.tryParse({...e.data, 'group': e.group, 'id': id, 'mine': e.byThisDevice});
+}

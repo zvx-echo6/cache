@@ -116,6 +116,7 @@ import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
 import 'groups/group_change_notices.dart';
 import 'groups/group_invite_notices.dart';
+import 'groups/group_place_map.dart';
 import 'groups/group_place_notices.dart';
 import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
@@ -518,7 +519,7 @@ class _CacheAppState extends State<CacheApp> {
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
   late final GroupsController groupsController = GroupsController(sharing);
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anySharing);
-  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground);
+  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground, openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps));
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
   /// Tells about a change in a group (a request to join, someone joined, left, was removed, a rename) while Cache is in the background (Android).
@@ -526,7 +527,7 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupNotificationAsk? groupNotificationAsk = plat.isIOS ? GroupNotificationAsk(groups: groupsController, access: PlatformNotificationAccess()) : null;
   late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
   late final GroupInviteNotices? groupInviteNotices = plat.isAndroid ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
-  late final GroupPlaceNotices? groupPlaceNotices = plat.isAndroid ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
+  late final GroupPlaceNotices? groupPlaceNotices = (plat.isAndroid || plat.isIOS) ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {

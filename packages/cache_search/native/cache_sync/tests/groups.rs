@@ -1995,6 +1995,8 @@ fn a_nearby_add_is_asked_of_another_member_and_goes_in_alone() {
     for x in [a, b, d] {
         x.close();
     }
+}
+
 // ---- location events: arrived, landed, stops ----
 
 /// Two towns and one street address, for the detector.
@@ -2073,6 +2075,60 @@ fn a_member_that_shares_tells_the_others_it_arrived_and_where_it_stopped_and_one
     at(&a, there + 6 * 3600 * 1000, home);
     at(&a, there + 8 * 3600 * 1000, home);
     assert_eq!(place_events(&a, &g).len(), before);
+    cache_sync::group_places::set_lookup(None);
+    a.close();
+    b.close();
+    c.close();
+}
+
+fn place_rows(e: &SyncEngine, g: &str) -> Vec<Value> {
+    log_of(e, g).into_iter().filter(|a| a["kind"] == "place").collect()
+}
+
+#[test]
+fn location_events_are_rows_of_the_activity_list_and_a_member_that_stops_sharing_closes_its_open_stop_for_everyone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, _ids) = family(tmp.path());
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let far = (43.55, -96.73);
+    let min = 60 * 1000;
+    let at = |ms: u64| {
+        skew(&a, ms);
+        call(&a, "group_report_position", json!({"lat": far.0, "lon": far.1, "acc": 8.0}));
+    };
+    // A stays 100 minutes in one place, reporting every 15 minutes: an arrival and one stop.
+    for m in (0..=100).step_by(15) {
+        at(m * min);
+    }
+    wait("B has the stop", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop"));
+    // The activity list of A, B and C has one row for the stop, whatever the number of updates.
+    for (e, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} lists the stop"), 60, || place_rows(e, &g).iter().any(|r| r["data"]["kind"] == "stop"));
+        let rows = place_rows(e, &g);
+        assert_eq!(rows.iter().filter(|r| r["data"]["kind"] == "stop").count(), 1, "{who}: {rows:?}");
+        let stop = rows.iter().find(|r| r["data"]["kind"] == "stop").unwrap();
+        assert_eq!((stop["data"]["closed"].as_bool(), stop["data"]["self"].as_bool()), (Some(false), Some(who == "A")), "{who}");
+    }
+    // A turns sharing off while the stop is open: B and C close it as "stopped sharing"; the rows stay one each.
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    for (e, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} sees the stop closed"), 60, || place_rows(e, &g).iter().any(|r| r["data"]["kind"] == "stop" && r["data"]["closed"] == true));
+        let rows = place_rows(e, &g);
+        assert_eq!(rows.iter().filter(|r| r["data"]["kind"] == "stop").count(), 1, "{who}: {rows:?}");
+        let stop = rows.iter().find(|r| r["data"]["kind"] == "stop").unwrap();
+        assert_eq!(stop["data"]["stopped"], true, "{who}: {stop}");
+        assert!(place_events(e, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == true && ev["stopped"] == true), "{who}");
+    }
+    // Pausing does the same: a new stop after sharing is on again, then paused for everyone.
+    call(&a, "group_set_location", json!({"group": g, "on": true}));
+    let later = 10 * 3600 * 1000;
+    for m in (0..=100).step_by(15) {
+        at(later + m * min);
+    }
+    wait("B has the second stop", 60, || place_events(&b, &g).iter().filter(|ev| ev["kind"] == "stop").count() == 2);
+    call(&a, "group_pause_all", json!({"paused_until": u64::MAX}));
+    wait("B sees the second stop closed", 60, || place_events(&b, &g).iter().filter(|ev| ev["kind"] == "stop" && ev["closed"] == true && ev["stopped"] == true).count() == 2);
     cache_sync::group_places::set_lookup(None);
     a.close();
     b.close();

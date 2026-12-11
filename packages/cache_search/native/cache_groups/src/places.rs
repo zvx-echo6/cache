@@ -71,6 +71,9 @@ pub struct LocationEvent {
     /// A stop that is over.
     #[serde(default)]
     pub closed: bool,
+    /// A stop that was closed because the member stopped or paused sharing with the group (not because it left the place).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The town, with its state or region abbreviation when the places data has one ("Sioux Falls" and "SD").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub town: Option<String>,
@@ -146,6 +149,7 @@ impl LocationEvent {
         if self.kind != Kind::Stop {
             self.until = None;
             self.closed = false;
+            self.stopped = false;
             self.place = None;
         }
         Some(self)
@@ -330,6 +334,16 @@ impl Tracker {
         out
     }
 
+    /// The member stopped or paused sharing with the group: an open stop is closed (marked [`LocationEvent::stopped`]) at the last time the
+    /// phone was there, and nothing more is tracked. None when no stop was open.
+    pub fn stop_sharing(&mut self, ctx: &Ctx) -> Option<LocationEvent> {
+        let a = self.anchor.take();
+        self.settled = None;
+        let mut ev = Self::close(ctx, &a?)?;
+        ev.stopped = true;
+        Some(ev)
+    }
+
     /// The phone left the circle (or was not heard from for too long): an open stop is closed at the last time it was there.
     fn close(ctx: &Ctx, a: &Anchor) -> Option<LocationEvent> {
         let s = a.stop.as_ref()?;
@@ -366,6 +380,7 @@ impl Tracker {
             t,
             until: None,
             closed: false,
+            stopped: false,
             town: town.map(|h| h.name.clone()),
             region: town.and_then(|h| h.region.clone()),
             near: town.is_some_and(|h| h.km > TOWN_REACH_KM || !h.covered),
@@ -686,6 +701,27 @@ mod tests {
     }
 
     #[test]
+    fn stopping_or_pausing_sharing_closes_an_open_stop_as_stopped_sharing_and_nothing_else() {
+        let mut t = Tracker::default();
+        let c = ctx(Precision::Exact);
+        let ev = dwell(&mut t, &c, T0, 90 * MIN, 10 * MIN, HOME.0, HOME.1);
+        let open = ev.iter().find(|e| e.kind == Kind::Stop).unwrap().clone();
+        let closed = t.stop_sharing(&c).expect("an open stop is closed");
+        assert_eq!((closed.id.as_str(), closed.closed, closed.stopped, closed.until), (open.id.as_str(), true, true, Some(T0 + 90 * MIN)));
+        assert!(t.is_idle());
+        assert!(t.stop_sharing(&c).is_none());
+        // No stop open (less than an hour there): nothing to close.
+        let mut t = Tracker::default();
+        dwell(&mut t, &c, T0, 30 * MIN, 10 * MIN, HOME.0, HOME.1);
+        assert!(t.stop_sharing(&c).is_none());
+        // A stop closed by leaving the place is not marked as stopped sharing.
+        let mut t = Tracker::default();
+        dwell(&mut t, &c, T0, 90 * MIN, 10 * MIN, HOME.0, HOME.1);
+        let left = t.feed(&c, T0 + 100 * MIN, HOME.0 + 0.05, HOME.1, 8.0);
+        assert_eq!((left[0].closed, left[0].stopped), (true, false));
+    }
+
+    #[test]
     fn a_received_event_is_checked_and_belongs_to_its_sender() {
         let mut t = Tracker::default();
         let ev = dwell(&mut t, &ctx(Precision::Exact), T0, 2 * 3600, 10 * MIN, HOME.0, HOME.1);
@@ -743,7 +779,7 @@ mod tests {
     #[test]
     fn the_memory_sink_keeps_what_it_is_given() {
         let s = MemorySink::default();
-        let e = LocationEvent { id: "0123456789abcdef".into(), kind: Kind::Arrived, dev: "d".into(), name: "n".into(), t: 1, until: None, closed: false, town: Some("A".into()), region: None, near: false, place: None, lat: 1.0, lon: 2.0, precision: Precision::Exact, radius_m: 0.0 };
+        let e = LocationEvent { id: "0123456789abcdef".into(), kind: Kind::Arrived, dev: "d".into(), name: "n".into(), t: 1, until: None, closed: false, stopped: false, town: Some("A".into()), region: None, near: false, place: None, lat: 1.0, lon: 2.0, precision: Precision::Exact, radius_m: 0.0 };
         s.place_event(&[7; 16], &e, false);
         assert_eq!(s.0.lock().unwrap().len(), 1);
         assert!(e.notifies());

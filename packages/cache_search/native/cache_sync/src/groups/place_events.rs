@@ -96,6 +96,7 @@ impl Inner {
     /// The phone is at `(lat, lon)` now: the detector of every group this device is sharing its location with works on it; the events
     /// that result are published. A group that is not being shared with loses its detector and what it had saved.
     pub(super) fn place_feed(&self, lat: f64, lon: f64, acc_m: f64) {
+        self.place_unshared();
         let now = self.code_now() / 1000;
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
@@ -130,6 +131,59 @@ impl Inner {
         }
         for (gid, ev) in made {
             self.place_publish(gid, ev);
+        }
+    }
+
+    /// A group this device no longer shares with (off, paused, or a pause that has run out the other way): a stop that is open there is
+    /// closed for everyone as "stopped sharing", and its detector and saved state go. Called when the setting changes and with each fix.
+    pub(super) fn place_unshared(&self) {
+        let now = self.code_now() / 1000;
+        let me = self.device.public().to_string();
+        let name = self.saved.lock().unwrap().name.clone();
+        let rows: Vec<(GroupId, ShareState, Precision)> = {
+            let s = self.groups.saved.lock().unwrap();
+            s.groups.iter().map(|g| (g.id(), s.share_state(&g.id(), now), g.location.precision)).collect()
+        };
+        let lookup = places::lookup();
+        let mut made: Vec<(GroupId, LocationEvent)> = Vec::new();
+        {
+            let mut ts = self.groups.places.trackers.lock().unwrap();
+            for (gid, share, precision) in &rows {
+                if *share == ShareState::Sharing {
+                    continue;
+                }
+                let file = self.place_group_dir(gid).map(|d| d.join("place-tracker.json"));
+                let t = match ts.remove(gid) {
+                    Some(t) => Some(t),
+                    None => file.as_deref().filter(|f| f.exists()).map(Tracker::load),
+                };
+                if let Some(mut t) = t {
+                    let ctx = Ctx { dev: &me, name: &name, precision: *precision, places: lookup.as_deref() };
+                    if let Some(ev) = t.stop_sharing(&ctx) {
+                        made.push((*gid, ev));
+                    }
+                }
+                if let Some(f) = file {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+        for (gid, ev) in made {
+            self.place_publish(gid, ev);
+        }
+    }
+
+    /// The event as a line of the group's activity list: one line for each event (a stop updates its line); the list keeps 500 lines.
+    /// The line's data is the event itself (its `id` is the sender's device and the event id), and `self` says this device made it.
+    fn place_activity(&self, gid: &GroupId, ev: &LocationEvent, mine: bool) {
+        let Ok(mut data) = serde_json::to_value(ev) else { return };
+        let key = format!("{}/{}", ev.dev, ev.id);
+        data["self"] = json!(mine);
+        data["id"] = json!(key);
+        let mut s = self.groups.saved.lock().unwrap();
+        if let Some(g) = s.get_mut(gid) {
+            g.record_or_replace(ev.t.saturating_mul(1000), "place", &key, data);
+            let _ = self.groups.save(&s);
         }
     }
 
@@ -180,6 +234,7 @@ impl Inner {
             changed
         };
         if changed {
+            self.place_activity(&gid, &ev, mine);
             for s in w.sinks.lock().unwrap().iter() {
                 s.place_event(&gid, &ev, mine);
             }

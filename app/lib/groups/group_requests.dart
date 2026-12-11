@@ -7,6 +7,7 @@ import '../sharing/groups_models.dart';
 import '../theme.dart';
 import 'groups_controller.dart';
 import 'groups_env.dart';
+import 'group_place_events.dart';
 import 'groups_pages.dart' show GroupPage;
 import 'groups_text.dart';
 
@@ -74,11 +75,14 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
 
 /// What happened in a group, newest first, with the time of each. It lists any kind of entry (see [activityText]).
 class ActivityPage extends StatefulWidget {
-  const ActivityPage({super.key, required this.groups, required this.groupId, required this.groupName});
+  const ActivityPage({super.key, required this.groups, required this.groupId, required this.groupName, this.openPlace});
 
   final GroupsController groups;
   final String groupId;
   final String groupName;
+
+  /// Opens a place event on the Maps tab (a tap on its row); null: its rows do not open.
+  final void Function(GroupPlaceEvent event)? openPlace;
 
   @override
   State<ActivityPage> createState() => _ActivityPageState();
@@ -130,16 +134,24 @@ class _ActivityPageState extends State<ActivityPage> {
               for (final e in rows)
                 SettingsRow(
                   key: ValueKey('activity-${e.n}'),
-                  icon: Icons.history,
                   titleLines: 3,
                   title: activityText(e),
                   status: [Part('${_dayText(e.at, now)} ${clockText(e.at)}')],
-                  chevron: false,
+                  icon: _placeOf(e) == null ? Icons.history : Icons.place_outlined,
+                  chevron: _placeOf(e) != null && widget.openPlace != null,
+                  onTap: _placeOf(e) == null || widget.openPlace == null ? null : () => _open(_placeOf(e)!),
                 ),
             ],
           ),
       ],
     );
+  }
+
+  GroupPlaceEvent? _placeOf(ActivityEntry e) => placeEventOf(e);
+
+  void _open(GroupPlaceEvent p) {
+    Navigator.of(context).popUntil((r) => r.isFirst);
+    widget.openPlace?.call(p);
   }
 
   static String _dayText(DateTime t, DateTime now) {

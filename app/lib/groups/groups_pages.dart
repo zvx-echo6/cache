@@ -516,7 +516,7 @@ class _GroupPageState extends State<GroupPage> {
             SettingsGroup(rows: [for (final m in _members) _memberRow(m, g, now)]),
           ],
         ),
-        SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name))))]),
+        SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name, openPlace: widget.env.openPlace))))]),
         ArrivalNoticesRow(key: const ValueKey('arrival-notices-row'), sharing: _s, group: widget.groupId),
         const NoteText('Notebooks, places, library and more are coming.'),
         SettingsGroup(

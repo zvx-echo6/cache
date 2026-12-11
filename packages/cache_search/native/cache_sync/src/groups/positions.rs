@@ -440,6 +440,7 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         }
         inner.groups.save(&s)?;
     }
+    inner.place_unshared();
     inner.groups.pos.bump();
     inner.groups.pos.wake.notify_one();
     Ok(list_one(inner, &gid))
@@ -454,6 +455,7 @@ pub(super) fn pause_all(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         s.paused_until = pause_end(paused, now);
         inner.groups.save(&s)?;
     }
+    inner.place_unshared();
     inner.groups.pos.bump();
     inner.groups.pos.wake.notify_one();
     Ok(json!({"ok": true, "paused_until": s_paused(inner, now)}))

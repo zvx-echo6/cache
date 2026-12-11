@@ -2,6 +2,7 @@
 import 'package:cache/groups/group_place_events.dart';
 import 'package:cache/groups/group_place_notices.dart';
 import 'package:cache/groups/groups_pages.dart';
+import 'package:cache/groups/groups_env.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
@@ -198,6 +199,57 @@ void main() {
       await show(tester, g);
       expect(tester.widget<Switch>(find.descendant(of: find.byKey(const ValueKey('arrival-notices')), matching: find.byType(Switch))).value, isFalse);
       await g.dispose(tester);
+    });
+  });
+
+  group('place events in the group Activity list', () {
+    Map<String, Object?> row(int n, String id, Map<String, Object?> extra) => activityRow(n, 'place', {
+      'id': 'dev/$id',
+      'kind': 'stop',
+      'dev': 'dev',
+      'name': 'Pixel',
+      't': 1797000000,
+      'town': 'Burley',
+      'region': 'ID',
+      'lat': 42.5,
+      'lon': -113.8,
+      'precision': 'exact',
+      'radius_m': 0,
+      'self': false,
+      ...extra,
+    });
+
+    testWidgets('a stop is one row that says where it stands, and a tap opens its map target', (tester) async {
+      final opened = <GroupPlaceEvent>[];
+      final g = await GroupsRig.create(tester);
+      g.fake.add('g1', 'Family');
+      g.fake.activity.addAll([
+        activityRow(1, 'joined', {'name': 'Tim'}),
+        row(2, 's1', {'place': '1414 Overland Avenue, Burley', 'until': 1797003600, 'closed': true, 'stopped': true}),
+        row(3, 's2', {'kind': 'arrived', 'precision': 'approx', 'radius_m': 806.0}),
+      ]);
+      await g.start(tester, makeEnv: (groups) => GroupsEnv(groups: groups, ios: false, openPlace: opened.add));
+      await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: GroupPage(env: g.env, groupId: 'g1')));
+      await g.settle(tester);
+      final act = find.byKey(const ValueKey('group-activity'));
+      await tester.ensureVisible(act);
+      await tester.tap(act);
+      await g.settle(tester);
+      expect(find.text('Pixel at 1414 Overland Avenue, Burley · stopped sharing'), findsOneWidget);
+      expect(find.text('Pixel arrived in Burley, ID'), findsOneWidget);
+      expect(find.text('Tim joined'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('activity-3')));
+      await g.settle(tester);
+      expect(opened.map((e) => (e.kind, e.precision, e.radiusM)), [(PlaceEventKind.arrived, GroupPrecision.approx, 806.0)]);
+      await g.dispose(tester);
+    });
+
+    test('an entry of another kind is not a place, and a closed stop reads as stopped sharing only when it was', () {
+      expect(placeEventOf(ActivityEntry.fromJson(activityRow(1, 'joined', {'name': 'Tim'}))), isNull);
+      final stopped = placeEventOf(ActivityEntry.fromJson(row(2, 's1', {'place': 'a stop', 'until': 1797003600, 'closed': true, 'stopped': true})))!;
+      final left = placeEventOf(ActivityEntry.fromJson(row(3, 's1', {'place': 'a stop', 'until': 1797003600, 'closed': true})))!;
+      expect(placeEventText(stopped), 'Pixel at a stop · stopped sharing');
+      expect(placeEventText(left), 'Pixel at a stop · left after 1 h');
     });
   });
 }

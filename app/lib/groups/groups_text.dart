@@ -6,6 +6,7 @@ library;
 import 'dart:ui' show Color;
 
 import '../sharing/groups_models.dart';
+import 'group_place_events.dart' show placeEventOf, placeEventText;
 
 /// "now", "2 min ago", "3 h ago", "yesterday", "4 d ago".
 String agoText(DateTime? at, DateTime now) {
@@ -179,6 +180,9 @@ String activityText(ActivityEntry e) {
       return '${_dev(e)} left';
     case 'removed':
       return '${_who(e)} removed ${_dev(e)}';
+    case 'place':
+      final p = placeEventOf(e);
+      return p == null ? 'a place event' : placeEventText(p);
     case 'renamed':
       final old = e.text('old');
       return '${_who(e)} renamed the group${old == null ? '' : ' from $old'} to ${e.text('name') ?? 'a new name'}';

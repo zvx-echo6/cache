@@ -71,17 +71,17 @@ class LocalAlertNotifier implements AlertNotifier {
   /// The Android channel for a member arriving or landing ("Group arrivals"): its own, so the person can tune it in system settings.
   static const kGroupPlaceChannel = 'cache-group-arrivals';
 
-  /// Shows a notification for a member arriving in a town or landing (Android only). Returns false when it could not be shown.
+  /// Shows a notification for a member arriving in a town or landing (Android and iPhone; on the iPhone the notification permission is the one the group changes ask for). Returns false when it could not be shown.
   Future<bool> showGroupPlace({required String id, required String title, required String body}) async {
-    if (!plat.isAndroid) return false;
+    if (!plat.isAndroid && !plat.isIOS) return false;
     try {
       await init();
       await _plugin.show(
         id: ('place:$id').hashCode & 0x7fffffff,
         title: title,
         body: body,
-        notificationDetails: const NotificationDetails(
-          android: AndroidNotificationDetails(
+        notificationDetails: NotificationDetails(
+          android: const AndroidNotificationDetails(
             kGroupPlaceChannel,
             'Group arrivals',
             channelDescription: 'A member of a group arrives in a town or lands',
@@ -90,6 +90,7 @@ class LocalAlertNotifier implements AlertNotifier {
             icon: 'ic_stat_cache',
             category: AndroidNotificationCategory.event,
           ),
+          iOS: DarwinNotificationDetails(presentSound: true, interruptionLevel: InterruptionLevel.active),
         ),
       );
       return true;
@@ -324,6 +325,7 @@ class LocalGroupChangeSink implements GroupChangeSink {
 
   @override
   Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupChange(id);
+}
 
 /// The phone's notifications for a member arriving in a town or landing ([GroupPlaceNotices] tells it what to show).
 class LocalGroupPlaceSink implements GroupPlaceSink {

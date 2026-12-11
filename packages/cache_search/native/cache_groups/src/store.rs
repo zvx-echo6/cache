@@ -116,6 +116,16 @@ impl GroupState {
         n
     }
 
+    /// Like [`GroupState::record`], but a line of `kind` whose data has the same `id` is replaced in place (it keeps its number and time),
+    /// so a thing that changes (a stop that lasts) is one line. Its number.
+    pub fn record_or_replace(&mut self, t: u64, kind: &str, id: &str, data: serde_json::Value) -> u64 {
+        if let Some(a) = self.activity.iter_mut().find(|a| a.kind == kind && a.data.get("id").and_then(|v| v.as_str()) == Some(id)) {
+            a.data = data;
+            return a.n;
+        }
+        self.record(t, kind, data)
+    }
+
     /// Whether `kind`/`share_id` is shared to this group.
     pub fn shared(&self, kind: &str, share_id: &str) -> bool {
         self.shares.iter().any(|s| s.kind == kind && s.share_id == share_id)
@@ -211,6 +221,22 @@ mod tests {
         g.pending.push(PendingOp { by: a.public(), t: 1, op: Op::Remove(b.public()) });
         let id = g.id();
         (Saved { groups: vec![g], ..Default::default() }, id)
+    }
+
+    #[test]
+    fn a_line_with_an_id_is_replaced_in_place_and_the_log_still_keeps_500() {
+        let (mut s, id) = sample();
+        let g = s.get_mut(&id).unwrap();
+        g.activity.clear();
+        let n = g.record_or_replace(10, "place", "s1", serde_json::json!({"id": "s1", "v": 1}));
+        g.record(20, "joined", serde_json::json!({}));
+        assert_eq!(g.record_or_replace(30, "place", "s1", serde_json::json!({"id": "s1", "v": 2})), n);
+        assert_eq!(g.activity.len(), 2);
+        assert_eq!((g.activity[0].t, g.activity[0].data["v"].clone()), (10, serde_json::json!(2)));
+        for i in 0..(ACTIVITY_MAX + 5) {
+            g.record_or_replace(40, "place", &format!("e{i}"), serde_json::json!({"id": format!("e{i}")}));
+        }
+        assert_eq!(g.activity.len(), ACTIVITY_MAX);
     }
 
     #[test]
