@@ -1041,7 +1041,7 @@ class NavState extends ChangeNotifier {
     _routerHeld = false;
     unawaited(backend.releaseRouter().then((released) {
       logInfo(released ? 'Routing: road router released' : 'Routing: no road router to release');
-      _firstRouteAfterRelease = true;
+      if (released) _firstRouteAfterRelease = true;
     }, onError: (Object e) => logInfo('Routing: the road router could not be released: $e')));
   }
 

@@ -471,6 +471,9 @@ void main() {
       await driveAndEnd();
       expect(lines('INFO', 'Routing: no road router to release'), hasLength(1));
       expect(lines('INFO', 'Routing: road router released'), isEmpty);
+      await nav.openDirections(dest);
+      await settle();
+      expect(lines('INFO', 'Routing: first route after the release'), isEmpty, reason: 'nothing was released, so nothing was reopened');
     });
 
     test('the first route after the release is timed, once', () async {
