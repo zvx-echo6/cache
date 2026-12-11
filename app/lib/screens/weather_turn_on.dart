@@ -117,7 +117,7 @@ Future<bool> _explainLocation(BuildContext context) async => await showDialog<bo
   context: context,
   builder: (ctx) => AlertDialog(
     title: const Text('Use your location?'),
-    content: const Text('Cache uses your location for the weather where you are. You can turn location off in Settings.'),
+    content: const Text('Cache uses your location for the weather where you are. You can turn location off in Weather settings.'),
     actions: [
       TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
       TextButton(key: const ValueKey('weather-location-continue'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),

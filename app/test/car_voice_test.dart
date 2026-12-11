@@ -5,7 +5,7 @@ import 'package:cache/car/car_voice_access.dart';
 import 'package:cache/car/car_voice_card.dart';
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/screens/home_screen.dart';
-import 'package:cache/screens/settings_screen.dart';
+import 'package:cache/screens/settings/maps_page.dart';
 import 'package:cache/settings/app_settings.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -159,13 +159,21 @@ void main() {
     });
   });
 
-  group('the row in Settings', () {
+  Future<void> showMaps(WidgetTester tester, SettingsRig r) async {
+    // tall enough that the Car group, at the end of the page, is built
+    tester.view.physicalSize = const Size(800, 4000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await r.show(tester, MapsPage(deps: r.deps));
+  }
+
+  group('the row in Maps settings > Car', () {
     Finder row() => find.byKey(const ValueKey('settings-car-voice'));
 
     testWidgets('present on iOS', (tester) async {
       final r = await SettingsRig.create(tester);
       await access(r);
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await showMaps(tester, r);
       await _settle(tester);
       expect(row(), findsOneWidget);
       expect(find.text('Search by voice from the car'), findsOneWidget);
@@ -174,7 +182,7 @@ void main() {
     testWidgets('absent on Android', (tester) async {
       final r = await SettingsRig.create(tester);
       await access(r, isIos: false);
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await showMaps(tester, r);
       await _settle(tester);
       expect(row(), findsNothing);
     });
@@ -182,7 +190,7 @@ void main() {
     testWidgets('absent in a build with no car screen', (tester) async {
       final r = await SettingsRig.create(tester);
       await access(r, built: false);
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await showMaps(tester, r);
       await _settle(tester);
       expect(row(), findsNothing);
     });
@@ -190,7 +198,7 @@ void main() {
     testWidgets('the tap asks iOS, and the row then says On', (tester) async {
       final r = await SettingsRig.create(tester);
       await access(r);
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await showMaps(tester, r);
       await _settle(tester);
       expect(find.descendant(of: row(), matching: find.text('Off')), findsOneWidget);
       await tester.tap(row());
@@ -205,7 +213,7 @@ void main() {
         ..microphone = 'granted'
         ..speech = 'granted';
       await access(r);
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await showMaps(tester, r);
       await _settle(tester);
       expect(find.descendant(of: row(), matching: find.text('On')), findsOneWidget);
     });
@@ -217,7 +225,7 @@ void main() {
         ..speech = 'granted';
       var opened = 0;
       await access(r, openSettings: () async => opened++);
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await showMaps(tester, r);
       await _settle(tester);
       expect(find.descendant(of: row(), matching: find.text("Blocked in the device's settings")), findsOneWidget);
       await tester.tap(row());

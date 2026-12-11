@@ -173,6 +173,8 @@ struct Cand {
     hours: Option<String>,
     website: Option<String>,
     summary: Option<String>,
+    /// The pack's `about` column as stored (the data build's sentence cut); the card shows it in place of the summary.
+    about: Option<String>,
     wikipedia_title: Option<String>,
     wikidata_id: Option<String>,
     rel: f64,
@@ -213,6 +215,7 @@ fn cand_place(packs: &[Arc<Pack>], r: &PlaceRow, rel: f64, matched: &'static str
         hours: r.hours.clone(),
         website: r.website.clone(),
         summary: r.summary.clone(),
+        about: r.about.clone(),
         wikipedia_title: r.wikipedia_title.clone(),
         wikidata_id: r.wikidata_id.clone(),
         rel,
@@ -241,6 +244,7 @@ fn cand_town(l: &LocalityRow, rel: f64, matched: &'static str) -> Cand {
         hours: None,
         website: None,
         summary: l.summary.clone(),
+        about: l.about.clone(),
         wikipedia_title: l.wikipedia_title.clone(),
         wikidata_id: None,
         rel,
@@ -271,6 +275,7 @@ fn cand_address(h: &GeoHit, rel: f64) -> Cand {
         hours: None,
         website: None,
         summary: None,
+        about: None,
         wikipedia_title: None,
         wikidata_id: None,
         rel,
@@ -332,6 +337,8 @@ fn cand_json(c: &Cand, near: Option<(f64, f64)>, score: f64) -> Value {
     }
     put(&mut m, "website", &c.website);
     put(&mut m, "summary", &c.summary);
+    // Stored as is, never cut here; empty or missing is left out (a pack built before the column has none).
+    put(&mut m, "about", &c.about);
     put(&mut m, "wikipedia_title", &c.wikipedia_title);
     put(&mut m, "wikidata_id", &c.wikidata_id);
     Value::Object(m)

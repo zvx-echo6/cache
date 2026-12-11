@@ -6,8 +6,27 @@ use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+/// A port nothing listens on, for a test to bind a moment later. Not `bind(0)` and drop: that port comes from the range the kernel
+/// also hands to outgoing connections (every engine and stand-in rnsd makes some), and two calls in a row can return the same one,
+/// so by the time the test bound it another socket could hold it (`AddrInUse`, in `rnsd::server`, within 0.05 s of starting). These
+/// ports are below that range, each is handed out once per process, and it starts from a point that differs per process so test
+/// binaries that run side by side do not walk the same numbers.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const LOW: u32 = 12_000;
+    const SPAN: u32 = 18_000; // 12000..30000, under the 32768.. range outgoing connections use
+    static NEXT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
+    let next = NEXT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        AtomicU32::new(nanos.wrapping_mul(2_654_435_761) ^ std::process::id().wrapping_mul(40_503))
+    });
+    for _ in 0..SPAN {
+        let port = (LOW + next.fetch_add(1, Ordering::Relaxed) % SPAN) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port between {LOW} and {}", LOW + SPAN);
 }
 
 /// An engine with Reticulum on and the given TCP block.
@@ -17,6 +36,8 @@ pub fn engine(dir: &Path, name: &str, listen: Option<u16>, connect: Option<u16>)
         "rns_interfaces": {
             "tcp_listen": listen.map(|p| format!("127.0.0.1:{p}")),
             "tcp_connect": connect.map(|p| format!("127.0.0.1:{p}")),
+            // Many test engines share one hub here; ingress control (on in the product) would hold their announces.
+            "ingress_control": false,
         },
     }))
     .unwrap();

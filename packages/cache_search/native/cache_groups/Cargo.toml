@@ -1,0 +1,22 @@
+[package]
+name = "cache_groups"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Cache groups: the signed member list (roster), its conflict rules, the group key and the saved state. No networking."
+
+[dependencies]
+# The device keys (Ed25519), the same ones cache_sync signs with.
+cache_store = { path = "../cache_store" }
+blake3 = "1.8"
+rand = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+data-encoding = "2.11"
+# Both versions are already in Cargo.lock (Prns uses them).
+hkdf = "0.13"
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

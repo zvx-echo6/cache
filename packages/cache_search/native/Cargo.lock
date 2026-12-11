@@ -869,6 +869,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cache_groups"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cache_store",
+ "data-encoding",
+ "hkdf",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+]
+
+[[package]]
 name = "cache_ingest"
 version = "0.1.0"
 dependencies = [
@@ -1040,6 +1055,7 @@ dependencies = [
  "prns-ffi",
  "prns-interfaces-tokio",
  "rand 0.10.3",
+ "rmp",
  "serde",
  "serde_json",
  "tempfile",
@@ -1192,6 +1208,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "blake3",
+ "cache_groups",
  "cache_rns",
  "cache_store",
  "cache_sync",

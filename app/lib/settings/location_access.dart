@@ -19,9 +19,21 @@ enum LocationAccess {
 /// which it does not.)
 abstract class LocationAccessProbe {
   Future<LocationAccess> read();
+
+  /// Asks the phone for "all the time" once "while using" is given (Android 11 and later sends the person to the settings page for
+  /// it; iPhone shows "Change to Always Allow"), and gives what the phone allows afterwards. The default only reads.
+  Future<LocationAccess> upgrade() => read();
 }
 
 class GeolocatorAccessProbe implements LocationAccessProbe {
+  @override
+  Future<LocationAccess> upgrade() async {
+    try {
+      if (await read() == LocationAccess.whileUsing) await Geolocator.requestPermission();
+    } catch (_) {}
+    return read();
+  }
+
   @override
   Future<LocationAccess> read() async {
     try {

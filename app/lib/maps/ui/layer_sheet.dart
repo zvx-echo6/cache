@@ -1,6 +1,8 @@
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 
+import '../../groups/groups_map_state.dart';
+import '../../groups/groups_map_ui.dart';
 import '../../location/location_service.dart';
 import '../../notebook/notebook_map.dart';
 import '../../notebook/media.dart';
@@ -19,7 +21,7 @@ import '../../layout/adaptive.dart' show isShort, showFittedSheet;
 
 /// The layer button's sheet: every layer on or off, opacity for overlays, and "Get more layers".
 Future<void> showLayerSheet(BuildContext context, MapsState maps, LocationService location,
-    {RegionsState? regions, NotebookState? notebooks, UserLayersState? userLayers, void Function(String notebookId)? onOpenNotebook, void Function(String listId)? onOpenList, String? focusLayer}) {
+    {RegionsState? regions, NotebookState? notebooks, UserLayersState? userLayers, GroupsMapState? groupsMap, void Function(String notebookId)? onOpenNotebook, void Function(String listId)? onOpenList, String? focusLayer}) {
   return showModalBottomSheet<void>(
     context: context,
     showDragHandle: true,
@@ -27,12 +29,12 @@ Future<void> showLayerSheet(BuildContext context, MapsState maps, LocationServic
     useSafeArea: true,
     // 560 wide at most, as every sheet; most of the window's height (all of a short window's, a phone held sideways).
     constraints: BoxConstraints(maxWidth: 560, maxHeight: isShort(context) ? double.infinity : MediaQuery.sizeOf(context).height * 0.8),
-    builder: (ctx) => LayerSheet(maps: maps, location: location, regions: regions, notebooks: notebooks, userLayers: userLayers, onOpenNotebook: onOpenNotebook, onOpenList: onOpenList, focusLayer: focusLayer),
+    builder: (ctx) => LayerSheet(maps: maps, location: location, regions: regions, notebooks: notebooks, userLayers: userLayers, groupsMap: groupsMap, onOpenNotebook: onOpenNotebook, onOpenList: onOpenList, focusLayer: focusLayer),
   );
 }
 
 class LayerSheet extends StatelessWidget {
-  const LayerSheet({super.key, required this.maps, required this.location, this.regions, this.notebooks, this.userLayers, this.onOpenNotebook, this.onOpenList, this.pickRepeaters, this.focusLayer});
+  const LayerSheet({super.key, required this.maps, required this.location, this.regions, this.notebooks, this.userLayers, this.groupsMap, this.onOpenNotebook, this.onOpenList, this.pickRepeaters, this.focusLayer});
 
   final MapsState maps;
   final LocationService location;
@@ -45,6 +47,9 @@ class LayerSheet extends StatelessWidget {
 
   /// The repeater lists, also under "My layers", and "Add from a file".
   final UserLayersState? userLayers;
+
+  /// The groups' members: a GROUPS section with a show switch for each group; null where there are none (tests).
+  final GroupsMapState? groupsMap;
 
   /// A notebook under "My layers" (a tap on its name; the switch still shows or hides it), and Show on "Added N repeaters" after
   /// Add from a file: that notebook. Null: the rows only switch.
@@ -73,7 +78,7 @@ class LayerSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final k = context.t;
     return ListenableBuilder(
-      listenable: Listenable.merge([maps, location, ?notebooks, ?userLayers]),
+      listenable: Listenable.merge([maps, location, ?notebooks, ?userLayers, ?groupsMap]),
       builder: (context, _) {
         final base = [for (final l in maps.catalogueLayers) if (l.isBase) l];
         final overlays = [for (final l in maps.catalogueLayers) if (!l.isBase) l];
@@ -178,6 +183,7 @@ class LayerSheet extends StatelessWidget {
                   ),
                 ),
               ],
+              if (groupsMap != null) GroupsLayerSection(state: groupsMap!),
               const Divider(height: 24),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,

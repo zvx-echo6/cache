@@ -1,0 +1,280 @@
+//! The saved state: `groups.json`, written through a temporary file and a rename.
+
+use crate::hexs;
+use crate::key::KeyRing;
+use crate::ops::PendingOp;
+use crate::roster::{Chain, GroupId, Roster};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+/// How exactly a position is shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Precision {
+    Exact,
+    /// Snapped to a grid cell.
+    #[default]
+    Approx,
+}
+
+/// Sharing the position with a group. Off until the person turns it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Location {
+    pub on: bool,
+    pub precision: Precision,
+    /// Paused until this time (Unix seconds); `u64::MAX` is stopped until turned back on.
+    #[serde(default)]
+    pub paused_until: Option<u64>,
+}
+
+/// What a group's position sharing is doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
+    Sharing,
+    /// Paused until this time (Unix seconds; `u64::MAX` is until turned back on).
+    Paused { until: u64 },
+    Off,
+}
+
+impl Location {
+    /// The state at `now` (Unix seconds) for this group alone: off, paused (the pause has not run out) or sharing.
+    pub fn state(&self, now: u64) -> ShareState {
+        match self.paused_until {
+            _ if !self.on => ShareState::Off,
+            Some(until) if until > now => ShareState::Paused { until },
+            _ => ShareState::Sharing,
+        }
+    }
+}
+
+/// Something shared to a group: a request from a member is answered only for what is listed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupShare {
+    #[serde(with = "hexs")]
+    pub group: GroupId,
+    /// "location", "notebook", "places", ...
+    pub kind: String,
+    pub share_id: String,
+}
+
+/// One group as this device holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupState {
+    pub chain: Chain,
+    pub keys: KeyRing,
+    /// Changes waiting to be applied on the head roster.
+    #[serde(default)]
+    pub pending: Vec<PendingOp>,
+    #[serde(default)]
+    pub shares: Vec<GroupShare>,
+    #[serde(default)]
+    pub location: Location,
+}
+
+impl GroupState {
+    /// A group just made: its first roster and key.
+    pub fn new(first: Roster) -> io::Result<Self> {
+        let keys = KeyRing::new(&first);
+        let chain = Chain::new(first).map_err(invalid)?;
+        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default() })
+    }
+
+    pub fn id(&self) -> GroupId {
+        self.chain.head().group
+    }
+
+    /// Whether `kind`/`share_id` is shared to this group.
+    pub fn shared(&self, kind: &str, share_id: &str) -> bool {
+        self.shares.iter().any(|s| s.kind == kind && s.share_id == share_id)
+    }
+
+    /// Lists a share (once).
+    pub fn share(&mut self, kind: &str, share_id: &str) {
+        if !self.shared(kind, share_id) {
+            self.shares.push(GroupShare { group: self.id(), kind: kind.into(), share_id: share_id.into() });
+        }
+    }
+
+    /// Takes a share off the list.
+    pub fn unshare(&mut self, kind: &str, share_id: &str) {
+        self.shares.retain(|s| !(s.kind == kind && s.share_id == share_id));
+    }
+}
+
+/// Everything in `groups.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub groups: Vec<GroupState>,
+    /// Pause all groups until this time (Unix seconds); `u64::MAX` is until turned back on.
+    #[serde(default)]
+    pub paused_until: Option<u64>,
+}
+
+fn invalid<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+impl Saved {
+    /// What sharing to this group is doing at `now` (Unix seconds): off if the group is off, paused if the group or all groups are
+    /// paused (the later end counts), sharing otherwise.
+    pub fn share_state(&self, id: &GroupId, now: u64) -> ShareState {
+        let Some(g) = self.get(id) else { return ShareState::Off };
+        let all = self.paused_until.filter(|&u| u > now);
+        match (g.location.state(now), all) {
+            (ShareState::Off, _) => ShareState::Off,
+            (ShareState::Paused { until }, all) => ShareState::Paused { until: until.max(all.unwrap_or(0)) },
+            (s, None) => s,
+            (_, Some(until)) => ShareState::Paused { until },
+        }
+    }
+
+    pub fn get(&self, id: &GroupId) -> Option<&GroupState> {
+        self.groups.iter().find(|g| &g.id() == id)
+    }
+
+    pub fn get_mut(&mut self, id: &GroupId) -> Option<&mut GroupState> {
+        self.groups.iter_mut().find(|g| &g.id() == id)
+    }
+
+    /// Reads the file. A missing file is a fresh start. A file that cannot be read, does not parse, or holds a chain that does not
+    /// check is an error, so nothing is saved over it.
+    pub fn load(p: &Path) -> io::Result<Self> {
+        let bytes = match std::fs::read(p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let s: Self = serde_json::from_slice(&bytes).map_err(invalid)?;
+        for g in &s.groups {
+            g.chain.verify().map_err(invalid)?;
+        }
+        Ok(s)
+    }
+
+    /// Writes the file through a temporary file and a rename, so it is the old one or the new one, never half of either.
+    pub fn save(&self, p: &Path) -> io::Result<()> {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self).map_err(invalid)?)?;
+        std::fs::rename(&tmp, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::Op;
+    use crate::testutil::*;
+
+    fn sample() -> (Saved, GroupId) {
+        let (a, b) = (key(), key());
+        let chain = two_admins(&a, &b);
+        let mut g = GroupState::new(chain.rosters()[0].clone()).unwrap();
+        g.chain = chain;
+        g.share("location", "loc-1");
+        g.pending.push(PendingOp { by: a.public(), t: 1, op: Op::Remove(b.public()) });
+        let id = g.id();
+        (Saved { groups: vec![g], ..Default::default() }, id)
+    }
+
+    #[test]
+    fn location_is_off_by_default() {
+        let l = Location::default();
+        assert!(!l.on);
+        assert_eq!(l.precision, Precision::Approx);
+    }
+
+    #[test]
+    fn pauses() {
+        let (mut s, id) = sample();
+        let now = 1_000;
+        assert_eq!(s.share_state(&id, now), ShareState::Off);
+        s.get_mut(&id).unwrap().location.on = true;
+        assert_eq!(s.share_state(&id, now), ShareState::Sharing);
+        // A pause counts until it runs out; an expired pause is Sharing again.
+        s.get_mut(&id).unwrap().location.paused_until = Some(now + 3600);
+        assert_eq!(s.share_state(&id, now), ShareState::Paused { until: now + 3600 });
+        assert_eq!(s.share_state(&id, now + 3599), ShareState::Paused { until: now + 3600 });
+        assert_eq!(s.share_state(&id, now + 3600), ShareState::Sharing);
+        assert_eq!(s.share_state(&id, now + 9999), ShareState::Sharing);
+        // Stopped until turned back on never runs out.
+        s.get_mut(&id).unwrap().location.paused_until = Some(u64::MAX);
+        assert_eq!(s.share_state(&id, u64::MAX - 1), ShareState::Paused { until: u64::MAX });
+        // Pause all groups: the later end wins, and an expired one counts for nothing.
+        s.get_mut(&id).unwrap().location.paused_until = None;
+        s.paused_until = Some(now + 60);
+        assert_eq!(s.share_state(&id, now), ShareState::Paused { until: now + 60 });
+        assert_eq!(s.share_state(&id, now + 60), ShareState::Sharing);
+        s.get_mut(&id).unwrap().location.paused_until = Some(now + 600);
+        assert_eq!(s.share_state(&id, now), ShareState::Paused { until: now + 600 });
+        // A group that is off stays off, paused or not.
+        s.get_mut(&id).unwrap().location.on = false;
+        assert_eq!(s.share_state(&id, now), ShareState::Off);
+        // The settings are saved and read back.
+        s.get_mut(&id).unwrap().location.on = true;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("groups.json");
+        s.save(&p).unwrap();
+        assert_eq!(Saved::load(&p).unwrap(), s);
+    }
+
+    #[test]
+    fn shares() {
+        let (mut s, id) = sample();
+        let g = s.get_mut(&id).unwrap();
+        assert!(g.shared("location", "loc-1"));
+        assert!(!g.shared("notebook", "loc-1"));
+        g.share("location", "loc-1");
+        assert_eq!(g.shares.len(), 1);
+        g.unshare("location", "loc-1");
+        assert!(!g.shared("location", "loc-1"));
+    }
+
+    #[test]
+    fn save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sync").join("groups.json");
+        assert_eq!(Saved::load(&p).unwrap(), Saved::default());
+        let (mut s, id) = sample();
+        s.get_mut(&id).unwrap().location = Location { on: true, precision: Precision::Exact, paused_until: None };
+        s.save(&p).unwrap();
+        assert!(!p.with_extension("tmp").exists());
+        let back = Saved::load(&p).unwrap();
+        assert_eq!(back, s);
+        assert!(back.get(&id).unwrap().location.on);
+    }
+
+    #[test]
+    fn crash_during_save_leaves_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("groups.json");
+        let (s, _) = sample();
+        s.save(&p).unwrap();
+        // A save that stopped half way: a torn temporary file next to the good one.
+        let full = serde_json::to_vec(&Saved::default()).unwrap();
+        std::fs::write(p.with_extension("tmp"), &full[..full.len() / 2]).unwrap();
+        assert_eq!(Saved::load(&p).unwrap(), s);
+        // The next save replaces the leftovers.
+        let (s2, _) = sample();
+        s2.save(&p).unwrap();
+        assert_eq!(Saved::load(&p).unwrap(), s2);
+        assert!(!p.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn damaged_files_are_errors_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("groups.json");
+        std::fs::write(&p, b"{ not json").unwrap();
+        assert!(Saved::load(&p).is_err());
+        // A chain with a forged roster does not load.
+        let (s, _) = sample();
+        let mut v: serde_json::Value = serde_json::to_value(&s).unwrap();
+        v["groups"][0]["chain"]["rosters"][1]["epoch"] = 7.into();
+        std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(Saved::load(&p).is_err());
+    }
+}

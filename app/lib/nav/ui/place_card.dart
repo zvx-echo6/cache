@@ -140,8 +140,7 @@ class PlaceCard extends StatelessWidget {
                 ],
                 if (place.summary != null) ...[
                   const SizedBox(height: 8),
-                  // Three lines; "Read about it" is the way to the whole text, so the card never outgrows its height.
-                  Text(aboutSummary(place.summary!), key: const ValueKey('place-card-summary'), maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, height: 1.35, color: k.text)),
+                  PlaceSummary(about: place.about, summary: place.summary!),
                   if (place.wikipediaTitle != null && about != null)
                     ReadAbout(key: ValueKey('read-about-${place.id}'), about: about!, title: place.wikipediaTitle!)
                   else if (place.wikipediaTitle != null)
@@ -296,13 +295,69 @@ class PlaceCard extends StatelessWidget {
   }
 }
 
-/// A place's summary as the card shows it: at most 400 characters (the places data keeps only summaries that fit, S14), cut at a word
-/// with an ellipsis if one ever is longer.
+/// A place's summary as the card shows it when the pack has no `about`: at most 400 characters, cut at a word
+/// with an ellipsis if one is longer; the card's three-line clamp then cuts it.
 String aboutSummary(String s, {int max = 400}) {
   final t = s.trim();
   if (t.length <= max) return t;
   final cut = t.lastIndexOf(' ', max - 1);
   return '${t.substring(0, cut > max ~/ 2 ? cut : max - 1).trimRight()}…';
+}
+
+/// A place's summary on the card. With the data build's clean cut ([about]) it shows that: three lines, and a "More" that opens the
+/// rest of it ("Less" closes it); whether it needs More is measured from the laid-out text, not guessed. Without it (an older pack)
+/// it is [summary] as before: [aboutSummary], three lines with an ellipsis.
+class PlaceSummary extends StatefulWidget {
+  const PlaceSummary({super.key, this.about, required this.summary});
+
+  final String? about;
+  final String summary;
+
+  @override
+  State<PlaceSummary> createState() => _PlaceSummaryState();
+}
+
+class _PlaceSummaryState extends State<PlaceSummary> {
+  bool _open = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = context.t;
+    final style = TextStyle(fontSize: 14, height: 1.35, color: k.text);
+    final cut = widget.about?.trim() ?? '';
+    if (cut.isEmpty) {
+      // Three lines; "Read about it" is the way to the whole text, so the card never outgrows its height.
+      return Text(aboutSummary(widget.summary), key: const ValueKey('place-card-summary'), maxLines: 3, overflow: TextOverflow.ellipsis, style: style);
+    }
+    return LayoutBuilder(builder: (context, c) {
+      final p = TextPainter(
+        text: TextSpan(text: cut, style: DefaultTextStyle.of(context).style.merge(style)),
+        maxLines: 3,
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout(maxWidth: c.maxWidth);
+      final long = p.didExceedMaxLines;
+      p.dispose();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(cut, key: const ValueKey('place-card-summary'), maxLines: _open ? null : 3, overflow: _open ? TextOverflow.clip : TextOverflow.ellipsis, style: style),
+          if (long)
+            Semantics(
+              button: true,
+              child: InkWell(
+                key: const ValueKey('place-card-summary-toggle'),
+                onTap: () => setState(() => _open = !_open),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Text(_open ? 'Less' : 'More', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: k.accent)),
+                ),
+              ),
+            ),
+        ],
+      );
+    });
+  }
 }
 
 /// "Read about it" under a place's summary. The article is looked up when the card opens: in the phone's Wikipedia, the button;

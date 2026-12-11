@@ -16,6 +16,27 @@ use n0_future::Stream;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
+/// One device of the groups this one is in: its id, its public Reticulum identity and the groups (ids) it is in.
+pub type GroupMemberRow = (String, [u8; 64], Vec<[u8; 16]>);
+
+/// A Nearby group invite whose exchange finished: both devices hold the same three words and the same key.
+#[derive(Clone, Debug)]
+pub struct GroupInviteReady {
+    /// This device is the inviter.
+    pub inviter: bool,
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub members: u32,
+    /// The inviting device's name.
+    pub from: String,
+    pub words: [String; 3],
+    /// The other device: its device key (text form), its `cache.sync.v1` destination (hex) and its name.
+    pub peer: String,
+    pub peer_dest: String,
+    pub peer_name: String,
+    pub key: [u8; 32],
+}
 
 /// The three things one linked device asks another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +128,9 @@ pub enum FetchEvent {
     /// The file is bigger than the cap of the entry point the link goes through (either end's judgment): not a failure, it waits
     /// for another way.
     OverCap(String),
+    /// A provider answered that it cannot supply the file (its store lacks it, or its file cannot be read). The fetch goes on with
+    /// the other providers; the engine remembers it so that provider is not asked again until its list of files changes.
+    NotFound { peer: String },
 }
 
 /// Where one entry point stands, as the network says it ([`Transport::entry_status`]).
@@ -235,6 +259,15 @@ pub trait Transport: Send + Sync + 'static {
     /// This device is on mobile data with downloads over it not allowed (or no longer is): a link that uses the cellular connection is
     /// held to Medium while it is. Where no Reticulum runs there is nothing to hold.
     fn set_metered(&self, _on: bool) {}
+    /// Relay for others ([`cache_rns::Config::transport`]): this device acts as a Reticulum transport node. Takes effect by starting the
+    /// node again (the transport identity is set when it is built). Where no Reticulum runs there is nothing to change.
+    /// Entry points use Reticulum's Roaming interface mode (a phone's) for nodes started after this. Where no Reticulum runs there is nothing to set.
+    fn set_entry_roaming(&self, _on: bool) {}
+    /// Reticulum ingress control on the configured TCP clients, for nodes started after this (on by default; only tests turn it off).
+    fn set_ingress_control(&self, _on: bool) {}
+    fn set_relay(&self, _on: bool) -> BoxFut<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Outbound IP permission is independent of whether a local carrier may keep syncing.
     fn ip_allowed(&self) -> bool { true }
     fn set_ip_allowed(&self, _on: bool) -> BoxFut<'_, Result<()>> {
@@ -256,6 +289,54 @@ pub trait Transport: Send + Sync + 'static {
     fn bluetooth_peers(&self) -> usize { 0 }
     fn bluetooth_ready(&self) -> Option<bool> { None }
     fn bluetooth_error(&self) -> Option<String> { None }
+    /// This device's public Reticulum identity (64 bytes), when Reticulum runs: what a group roster holds for it.
+    fn group_rid(&self) -> Option<[u8; 64]> {
+        None
+    }
+    /// The Reticulum destination (hex) of the device whose public identity is `rid` (none where there is no Reticulum).
+    fn group_dest_of(&self, _rid: &[u8; 64]) -> Option<String> {
+        None
+    }
+    /// The devices of the groups this device is in, each with its public identity and its groups: who may use the group paths
+    /// without being linked. The whole list each time; kept to give a Reticulum node that starts again.
+    fn group_set_members(&self, _rows: Vec<GroupMemberRow>) {}
+    /// Devices that just left a roster and must still be reached by this device's own requests (told they were removed, or handed a
+    /// leave note): not members, so nothing they send is answered. The whole list each time.
+    fn group_set_departing(&self, _rows: Vec<GroupMemberRow>) {}
+    /// A request on a group path to a device: over its link when `linked`, otherwise as a group member that is not linked.
+    fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    /// Sends a Cache message (a position bundle, at most 271 bytes) to a group member as one opportunistic LXMF packet; done when its
+    /// delivery receipt comes. Best effort: an error is the member being out of reach for now.
+    fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    /// How many hops away a group member's identity is, when a route is held (0 or 1 is "nearby").
+    fn group_hops<'a>(&'a self, _rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {
+        Box::pin(async { None })
+    }
+    /// Whether every link this device has up is a slow one (Bluetooth, radio); false when none is up.
+    fn group_links_all_slow(&self) -> bool {
+        false
+    }
+    /// The `cache.sync.v1` destinations (hex) heard announced lately whose hash starts with `prefix`, newest first.
+    fn group_heard(&self, _prefix: &[u8]) -> Vec<String> {
+        Vec::new()
+    }
+    /// Announces this device now on every announce site of the fast links (`slow` false: TCP, Wi-Fi) or of the slow ones (`slow` true: Bluetooth, radio), saying on how many interfaces it was tried and accepted (while a group invite code is live, so a joiner can hear it).
+    fn group_announce(&self, _slow: bool) -> BoxFut<'_, (usize, usize)> {
+        Box::pin(async { (0, 0) })
+    }
+    /// A request on an open path to a device that is not linked, at a destination (hex) learned from a code or an invite: finds a
+    /// path, opens a link and asks. Over Reticulum only.
+    fn group_open_request(&self, _dest_hex: &str, _path: &str, _body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!(NO_REACH)) })
+    }
+    /// A group invite over Nearby: the exchange with the listed device `id` (the engine hears of its end through the Serve side).
+    fn nearby_invite(&self, _id: String, _name: String, _kind: Option<String>, _info: serde_json::Value) -> BoxFut<'_, Result<()>> {
+        Box::pin(async { Err(anyhow!("Nearby linking needs Reticulum, which is not running on this device")) })
+    }
     /// Lets a device connect (linked, or about to be).
     fn allow(&self, peer: &str);
     /// Stops letting a device connect.
@@ -329,6 +410,9 @@ pub trait Serve: Send + Sync + 'static {
     }
     /// A window of the file `hash` was refused to `peer`: the file is bigger than the cap of the entry point its route comes in through.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {}
+    /// A window of the file `hash` was answered "missing" to `peer`: this device cannot supply it (never held, or the file it keeps
+    /// only a reference to cannot be read). Called per answer, on the runtime; do not block.
+    fn answered_missing(self: Arc<Self>, _peer: &str, _hash: &str) {}
     /// Tests only: every window is refused as too slow.
     #[cfg(feature = "test-hooks")]
     fn test_refuse_blobs(&self) -> bool {
@@ -357,8 +441,16 @@ pub trait Serve: Send + Sync + 'static {
     fn blobs_ready(&self) -> bool {
         true
     }
+    /// A request on a `/cache/group/` path from a linked device (`linked`) or from a group member that is not linked.
+    fn group_request(self: Arc<Self>, _peer: String, _linked: bool, _path: String, _body: Vec<u8>) -> BoxFut<'static, Result<Vec<u8>>> {
+        Box::pin(async { Err(anyhow!("unknown path")) })
+    }
+    /// A Cache message from a group member came in as LXMF (already checked against the member's identity), with the message's id.
+    fn group_lxmf(self: Arc<Self>, _message_id: [u8; 32], _from: String, _payload: Vec<u8>) {}
     /// A Nearby link both people confirmed, with the other device's destination and signature (hex): keep it.
     fn nearby_linked(&self, peer: &str, name: &str, dest: &str, sig: &str);
+    /// A Nearby group invite's exchange finished on this device.
+    fn group_invite_ready(&self, _ready: GroupInviteReady) {}
 }
 
 

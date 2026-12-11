@@ -53,6 +53,13 @@ class BadLinkCode implements Exception {
 /// Whether [code] is a short link code (`CACHE-`, then groups; not the `CACHE1-` form). Case, spaces and dashes do not matter, as in the engine.
 bool isShortLinkCode(String code) => RegExp(r'^CACHE-[A-Z0-9-]+$').hasMatch(code.replaceAll(RegExp(r'\s'), '').toUpperCase());
 
+/// Whether [code] is a group invite code rather than a device link code. Both start `CACHE-`; the body tells them apart: a group
+/// invite is 16 base32 characters (a 10 byte destination prefix and secret), a device link code is 34 (cache_sync, `SHORT_LEN`).
+bool isGroupInviteCode(String code) {
+  final c = code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
+  return isShortLinkCode(code) && c.length == 'CACHE'.length + 16;
+}
+
 /// The link to show in a QR and to share, for [code] (a short `CACHE-…` or a long `CACHE1-…` link code).
 String buildLinkUrl(String code) => '$kLinkPrefix${code.replaceAll(RegExp(r'\s'), '')}';
 

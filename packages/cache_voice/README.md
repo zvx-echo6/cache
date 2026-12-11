@@ -4,7 +4,7 @@ The text front end of Cache's navigation voice (the Piper voice `en_US-joe-mediu
 sherpa-onnx 2.x no longer contains espeak-ng, so Cache turns text into phonemes itself, exactly as Piper 1.5 does, and gives
 sherpa-onnx one token per phoneme.
 
-A Flutter FFI plugin (Android arm64-v8a; Linux for tests):
+A Flutter FFI plugin (Android arm64-v8a, iPhone arm64; Linux for tests):
 
 * `src/`: a small C API (`cache_voice.h`) plus espeak-ng, built statically into one `libcache_voice.so` (CMake). The API is
   what Piper's `espeakbridge.c` does: init with a data folder and a voice name; text in, clauses out (IPA phonemes, the
@@ -16,8 +16,8 @@ A Flutter FFI plugin (Android arm64-v8a; Linux for tests):
 * `third_party/espeak-ng`: submodule, pinned to the commit libpiper v1.9.0 pins.
 
 The app uses it for the navigation voice (`app/lib/nav/voice`). Beyond the text front end the package holds the speech engine (`PiperEngine`:
-  sherpa-onnx 2.0.4 in a worker isolate, tokens per sentence, silenceScale 1, two threads) and the Android player (`AudioTrackPlayer`, an
-  AudioTrack with the navigation guidance usage and transient ducking audio focus; `android/src/main/kotlin`). `package:cache_voice/prepare.dart`
+  sherpa-onnx 2.0.4 in a worker isolate, tokens per sentence, silenceScale 1, two threads) and the player (`AudioTrackPlayer` in Dart, one method channel for both phones). Android: an
+  AudioTrack with the navigation guidance usage and transient ducking audio focus; `android/src/main/kotlin`). iPhone: AVAudioEngine in the playback category with ducking (`ios/Classes/CacheVoicePlugin.swift`). `package:cache_voice/prepare.dart`
   has the parts with no native code (the web build cannot import dart:ffi).
 
 ## Use
@@ -73,3 +73,7 @@ It contains, and is combined with, code under the GNU General Public License ver
 
 The espeak-ng build options and patches are those of libpiper's (see the comments in `src/CMakeLists.txt` and
 `scripts/build-espeak-data.sh`).
+
+The iPhone library is a static one: `ios/build-native.sh` builds it from the same `src/CMakeLists.txt` and merges it with ucd into
+`ios/native/libcache_voice_all.a` (run it before `pod install`; the CI workflow does). `ios/cache_voice.podspec` links it into the app
+(`-force_load`) and Dart finds it with `DynamicLibrary.process()`.

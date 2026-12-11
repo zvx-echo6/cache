@@ -5,6 +5,7 @@ import 'package:flutter/services.dart' show rootBundle;
 
 import '../../notebook/notebook_map.dart' show repeaterPinName;
 import '../../notebook/pin_image.dart' show PinStyle, iconSizeByZoom, kIconZoomCurve, pinIconSize;
+import '../../groups/groups_map_layers.dart';
 import '../../roads/road_map_layers.dart';
 import '../../theme.dart' show CacheThemeId, isFlatIconTheme;
 import '../layers/layer_def.dart';
@@ -259,6 +260,10 @@ Map<String, dynamic> buildMapStyle({
     'type': 'geojson',
     'data': {'type': 'FeatureCollection', 'features': <Object>[]},
   };
+  sources[kGroupMembersSource] = {
+    'type': 'geojson',
+    'data': {'type': 'FeatureCollection', 'features': <Object>[]},
+  };
   sources[kStackSource] = {
     'type': 'geojson',
     'data': {'type': 'FeatureCollection', 'features': <Object>[]},
@@ -282,6 +287,7 @@ Map<String, dynamic> buildMapStyle({
     all.addAll(roadEventLayers(palette));
     all.addAll(routeLayers);
   }
+  all.addAll(groupMemberLayers(dark: palette.id == CacheThemeId.dark || palette.id == CacheThemeId.tactical));
   all.addAll(_positionLayers(palette));
 
   return {
@@ -791,6 +797,11 @@ List<String> expectedLayerIds(Map<String, dynamic> omtTemplate, List<StyleLayerU
     kMeasurePoints,
     kPinResults,
     kPinSelected,
+    kGroupAreaFill,
+    kGroupAreaLine,
+    kGroupDots,
+    kGroupInitials,
+    kGroupLabels,
     kPositionAccuracyFill,
     kPositionAccuracyLine,
     kPositionDot,

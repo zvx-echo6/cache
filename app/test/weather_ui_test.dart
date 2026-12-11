@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/screens/settings/own_source_pages.dart';
-import 'package:cache/screens/settings/storage_page.dart';
 import 'package:cache/screens/settings/source_page.dart';
 import 'package:cache/screens/settings/weather_page.dart';
 import 'package:cache/settings/data_policy.dart';
@@ -48,7 +47,7 @@ void main() {
       tall(tester);
       final r = await SettingsRig.create(tester);
       await r.show(tester, WeatherPage(deps: r.deps));
-      expect(find.text('Weather and alerts'), findsOneWidget);
+      expect(find.text('Weather settings'), findsOneWidget);
       expect(find.text('Not checked yet'), findsOneWidget, reason: 'the defaults are on from the start');
       expect(find.byKey(const ValueKey('weather-refresh')), findsOneWidget);
       expect(find.text('Update now'), findsNothing);
@@ -606,12 +605,14 @@ void main() {
     });
   });
 
-  group('Storage > Advanced > Source list address', () {
+  group('Weather settings > Advanced > Source list address', () {
     testWidgets('changes where the source list comes from, and Use the default puts it back', (tester) async {
       final r = await SettingsRig.create(tester);
       const mine = 'https://mine.example.org/c/';
       r.web.serve(mine, buildCatalogue(id: 'mine', title: 'Mine', base: mine, connectors: [entry('my-quakes', 'earthquakes', 'My quakes')]));
-      await r.show(tester, IndexingSpeedPage(settings: r.settings, weather: r.weather));
+      await r.show(tester, WeatherPage(deps: r.deps));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(find.byKey(const ValueKey('source-list-address')), 300, scrollable: find.byType(Scrollable).first);
       await tester.pumpAndSettle();
       expect(find.text('Source list address'), findsOneWidget);
       expect(find.textContaining('Default · https://data.cached.info/connectors/catalogue.json'), findsOneWidget);

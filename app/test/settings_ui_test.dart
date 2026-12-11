@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:cache/app_state.dart' show ModelEntry;
+import 'package:cache/layout/layout_state.dart';
 import 'package:cache/screens/settings/api_keys_page.dart';
 import 'package:cache/screens/settings/assistant_page.dart';
 import 'package:cache/screens/settings/notifications_page.dart';
@@ -24,29 +25,38 @@ Switch switchIn(WidgetTester tester, String title) =>
     tester.widget<Switch>(find.descendant(of: rowWith(title), matching: find.byType(Switch)));
 
 void main() {
-  group('the Settings home: every row says its state, from the real state', () {
-    testWidgets('a fresh phone: seven rows, each with its state in one line', (tester) async {
+  group('the Settings home: whole-app rows only, each with its state, from the real state', () {
+    testWidgets('a fresh phone: the rows in their order, each with its state in one line', (tester) async {
       final r = await SettingsRig.create(tester);
+      final layout = LayoutState(settingsDirOverride: r.dir);
+      await tester.runAsync(layout.init);
+      layout.seedModules({});
+      r.layout = layout;
       await r.show(tester, SettingsScreen(deps: r.deps));
       await tester.pump();
-      for (final title in [
-        'Cache model and web search', 'Maps', 'Weather and alerts', 'API keys', 'Notifications', 'Storage', 'Sharing and sync', 'Appearance',
-      ]) {
+      final titles = ['Appearance', 'Notifications', 'Storage', 'Sharing and sync', 'More modules', 'Help', 'Advanced'];
+      for (final title in titles) {
         expect(find.text(title), findsOneWidget, reason: title);
       }
-      // What's new and Credits and licenses moved to Library > Cache Documentation (1.1).
-      for (final gone in ['Library', 'Videos', 'Set up Cache', 'Assistant', 'Credits and licenses', "What's new in $kAppVersion"]) {
+      // in this order, top to bottom
+      final ys = [for (final t in titles) tester.getTopLeft(find.text(t)).dy];
+      expect([...ys]..sort(), ys, reason: 'the rows are in the decided order');
+      // Everything that belongs to one module moved to that module's settings; there is no Location row and no text size.
+      for (final gone in [
+        'Cache model and web search', 'Maps', 'Weather and alerts', 'API keys', 'Library', 'Videos', 'Set up Cache', 'Assistant', 'Location', 'Text size',
+        'Credits and licenses', "What's new in $kAppVersion", 'Run setup again', 'Search by voice from the car',
+      ]) {
         expect(find.text(gone), findsNothing, reason: '$gone is not a Settings row');
       }
-      expect(find.text('Choose a model · web search off'), findsOneWidget);
-      expect(find.text('No regions yet · miles'), findsOneWidget);
-      expect(find.text('All ${r.weather.sourceCounts.working} working'), findsOneWidget, reason: 'Weather and alerts: the defaults are on from the start, not "Nothing on"; web search is not counted');
-      expect(find.text('No keys yet'), findsOneWidget);
-      expect(find.text('Nothing on'), findsNothing);
       expect(find.text('Serious alerts · quiet 10 PM–6 AM'), findsOneWidget);
       expect(find.textContaining('41.0 GB free'), findsOneWidget);
-      expect(find.text('Off'), findsOneWidget, reason: 'Sharing and sync is not set up');
-      expect(find.text('Dark'), findsOneWidget);
+      expect(find.text('No linked devices'), findsOneWidget, reason: 'Sharing and sync is always on: it says who is linked, never on or off');
+      expect(find.text('Off'), findsNothing);
+      expect(find.text('Dark'), findsOneWidget, reason: 'Appearance: the theme is its line');
+      expect(find.text('3 more, all off'), findsOneWidget);
+      expect(find.text('API keys, logs, indexing speed'), findsOneWidget);
+      expect(find.textContaining('The Cache guide'), findsOneWidget);
+      layout.dispose();
       await r.dispose(tester);
     });
 
@@ -66,12 +76,9 @@ void main() {
 
       r.settings.setPopUpFor(PopUpFor.all);
       r.settings.setQuiet(const QuietHours(on: true, from: 23 * 60, to: 5 * 60 + 30));
-      await r.webSearch.saveKey('abc');
-      r.settings.setWebSearchOn(true);
       await tester.runAsync(() => r.app.setTheme(CacheThemeId.tactical));
       await tester.pump();
       expect(find.text('All alerts · quiet 11 PM–5:30 AM'), findsOneWidget);
-      expect(find.text('Choose a model · web search on'), findsOneWidget);
       expect(find.text('Tactical'), findsOneWidget);
       r.settings.setQuiet(r.settings.quiet.copyWith(on: false));
       await tester.pump();
@@ -82,18 +89,13 @@ void main() {
       await r.dispose(tester);
     });
 
-    testWidgets('Sharing and sync is off until set up and opens its page; Weather and alerts opens its page', (tester) async {
+    testWidgets('Sharing and sync is always on, says who is linked, and opens its page', (tester) async {
       final r = await SettingsRig.create(tester);
       await r.show(tester, SettingsScreen(deps: r.deps));
-      expect(find.text('Off'), findsOneWidget, reason: 'sharing is not set up');
+      expect(find.text('No linked devices'), findsOneWidget, reason: 'sharing is not set up yet');
       await tester.tap(find.text('Sharing and sync'));
       await tester.pumpAndSettle();
       expect(find.text('Set up sharing'), findsOneWidget);
-      await tester.pageBack();
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Weather and alerts'));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('weather-refresh')), findsOneWidget, reason: 'the Weather and alerts page');
       await r.dispose(tester);
     });
 
@@ -107,6 +109,31 @@ void main() {
       await tester.pump();
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
       expect(r.app.theme, CacheThemeId.light);
+      await r.dispose(tester);
+    });
+
+    testWidgets('Advanced holds API keys as one list, with the saved count; Help holds the guide', (tester) async {
+      final r = await SettingsRig.create(tester);
+      await r.show(tester, SettingsScreen(deps: r.deps));
+      await tester.tap(find.text('Advanced'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('settings-api-keys')), findsOneWidget);
+      expect(find.text('No keys yet'), findsOneWidget);
+      expect(find.text('BACKGROUND INDEXING SPEED'), findsOneWidget);
+      expect(find.text('Source list address'), findsNothing, reason: 'that is in Weather settings now');
+      await r.webSearch.saveKey('abc');
+      await tester.pump();
+      expect(find.text('1 key saved'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('settings-api-keys')));
+      await tester.pumpAndSettle();
+      expect(find.text('API keys'), findsWidgets);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Help'));
+      await tester.pumpAndSettle();
+      expect(find.text('The Cache guide'), findsOneWidget);
       await r.dispose(tester);
     });
   });
@@ -169,7 +196,7 @@ void main() {
       expect(find.byKey(const ValueKey('key-field')), findsNothing, reason: 'the sheet is not opened by itself');
       await tester.pageBack();
       await tester.pumpAndSettle();
-      expect(find.text('Cache model and web search'), findsOneWidget);
+      expect(find.text('Ask settings'), findsOneWidget);
       await r.dispose(tester);
     });
 
@@ -379,10 +406,10 @@ void main() {
   });
 
   group('Use my location', () {
-    testWidgets('one switch in Cache model and web search, the same as Ask\'s; it never asks', (tester) async {
+    testWidgets('one switch in Ask settings, the same as Ask\'s; it never asks', (tester) async {
       final r = await SettingsRig.create(tester);
       await r.show(tester, AssistantPage(deps: r.deps));
-      expect(find.text('Cache model and web search'), findsOneWidget);
+      expect(find.text('Ask settings'), findsOneWidget);
       await tester.scrollUntilVisible(find.byKey(const ValueKey('use-my-location-row')), 200);
       expect(switchIn(tester, 'Use my location').value, isTrue);
       await tester.runAsync(() async {

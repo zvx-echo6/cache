@@ -112,7 +112,7 @@ List<Widget> mapKeyRows(BuildContext context, SettingsDeps d) {
         if (roads != null) for (final s in roads.sources) if (s.keyAlias != null) ApiKeyShortcutRow(deps: d, providerId: s.keyAlias!),
       ],
     ),
-    const NoteText('Keys are added in Settings > API keys. Without one, the map shows what is in your downloaded regions.'),
+    const NoteText('Keys are added in Settings > Advanced > API keys. Without one, the map shows what is in your downloaded regions.'),
   ];
 }
 

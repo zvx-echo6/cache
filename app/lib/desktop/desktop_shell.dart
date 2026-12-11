@@ -22,6 +22,7 @@ class DesktopShell extends StatefulWidget {
     this.module,
     this.askOn = true,
     this.askDetail,
+    this.hidden = const {},
   });
 
   /// The page: the app's screens, or a picture's screen.
@@ -44,6 +45,9 @@ class DesktopShell extends StatefulWidget {
   final bool askOn;
   final String? askDetail;
 
+  /// Modules switched off (Settings > More modules): not in the sidebar.
+  final Set<ModuleId> hidden;
+
   @override
   State<DesktopShell> createState() => _DesktopShellState();
 }
@@ -57,7 +61,7 @@ class _DesktopShellState extends State<DesktopShell> {
     final wide = isLinuxWide(context);
     final full = wide && !_collapsed;
     final width = full ? DesktopMetrics.sidebarWidth : DesktopMetrics.railWidth;
-    final modules = [for (final m in ModuleId.values) if (m != ModuleId.settings) m];
+    final modules = [for (final m in ModuleId.values) if (m != ModuleId.settings && !widget.hidden.contains(m)) m];
     Widget item({required Key key, required IconData icon, required IconData selectedIcon, required String label, required bool selected, required VoidCallback onTap, ModuleId? module, bool dim = false, String? detail}) {
       final color = selected ? k.accent : (dim ? k.secondary.withValues(alpha: 0.6) : k.secondary);
       final labelColor = selected ? k.accent : (dim ? k.secondary : k.text);

@@ -408,7 +408,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('home-settings')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Cache model and web search'), findsOneWidget);
+    expect(find.text('Notifications'), findsOneWidget);
     expect(find.text('Appearance'), findsOneWidget);
     expect(find.text('Sharing and sync'), findsOneWidget);
     await r.stop(tester);

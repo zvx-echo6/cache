@@ -88,6 +88,42 @@ impl Pair {
         }
         panic!("timed out waiting for {what}\nA: {}\nB: {}", brief(self.a()), brief(self.b()));
     }
+    /// Rounds until a round asks B's device for a summary and nothing else. Until then B has not had a Reticulum path to A (the
+    /// summary is only asked over a path that is known, and A's announce can reach B late on a busy machine), so the files come by
+    /// the whole list and the counts a test compares with are not those of the steady state. Call this after the first sync, before
+    /// taking a count to compare with.
+    fn settle(&self) {
+        for _ in 0..120 {
+            let before = asked(self.b());
+            round(self.a());
+            round(self.b());
+            let after = asked(self.b());
+            if after.0 > before.0 && (after.1, after.2) == (before.1, before.2) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        panic!("timed out waiting for a round that asks only for a summary\nA: {}\nB: {}", brief(self.a()), brief(self.b()));
+    }
+    /// B's mirror of A's folder as (epoch, filter fingerprint): what changes when the folder is taken again from scratch.
+    fn mirror_key(&self) -> String {
+        let m = call(self.b(), "test_mirror", json!({"peer": peer_id(&self.db), "share": "fam"}));
+        format!("{}/{}", m["epoch"], m["fp"])
+    }
+    /// Rounds until B has taken A's folder again from scratch, which shows as a mirror with another epoch or fingerprint than
+    /// `before` (a `mirror_key`). A change on A is seen on A's timing (it rescans on its own rounds), and B takes the folder
+    /// again as a whole list or, when it measures the link as Medium (it can on a busy runner), as pages from an empty mirror: so
+    /// the count of whole lists alone cannot say whether it happened. One round on each side is not always enough either.
+    fn until_retaken(&self, before: &str) {
+        for _ in 0..60 {
+            round(self.a());
+            round(self.b());
+            if self.mirror_key() != before {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
 }
 
 /// Two devices linked over Reticulum, keeping the share `fam`: A has `files`, B has nothing. `extra_a` and `extra_b` are config.
@@ -126,6 +162,7 @@ fn the_mirror_follows_a_device_through_changes_pages_and_a_reset_index() {
     t.check("the first list");
     let first = asked(t.b());
     assert!(first.2 >= 1, "the first contact asks for the whole list: {first:?}");
+    t.settle();
     // The device is known to answer summaries now (and that survives: a mirror is saved).
 
     // Nothing changed: a summary only.
@@ -169,11 +206,10 @@ fn the_mirror_follows_a_device_through_changes_pages_and_a_reset_index() {
     let a = eng(&t.da, "Desk", Some(t.port), None, json!({}));
     t.a = Some(a);
     let before = asked(t.b());
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    round(t.a());
-    round(t.b());
+    let key = t.mirror_key();
+    t.until_retaken(&key);
     let after = asked(t.b());
-    assert!(after.2 > before.2, "another epoch: the whole list again: {before:?} {after:?}");
+    assert!(after.2 > before.2 || after.1 > before.1, "another epoch: the folder again from scratch (whole list, or pages on a Medium link): {before:?} {after:?}");
     // A's own rounds go on by themselves for a moment after it opens (it picks up the other device's delete of b.txt a second or
     // two later, on its own timing; on a slow runner that landed after B's round and the exact comparison failed). The rule holds
     // once the rounds have run: B's mirror follows A's view until the two are equal.
@@ -201,7 +237,7 @@ fn filter_case(change: impl Fn(&SyncEngine), left: &[&str], undo: impl Fn(&SyncE
     let fb = t.fb.clone();
     t.until("the files on B", || fb.join("notes/n1.txt").exists() && fb.join("photos/p2.jpg").exists());
     t.check("the first list");
-    round(t.b());
+    t.settle();
     let calm = asked(t.b());
     // A change that does not touch the view: no whole list.
     std::fs::write(t.fa.join("a.txt"), "kept, edited").unwrap();
@@ -209,11 +245,11 @@ fn filter_case(change: impl Fn(&SyncEngine), left: &[&str], undo: impl Fn(&SyncE
     assert_eq!(asked(t.b()).2, calm.2, "an edit alone does not ask for the whole list");
 
     let before = asked(t.b());
+    let key = t.mirror_key();
     change(t.a());
-    round(t.a());
-    round(t.b());
+    t.until_retaken(&key);
     let after = asked(t.b());
-    assert!(after.2 > before.2, "the view changed: the whole list for the folder: {before:?} {after:?}");
+    assert!(after.2 > before.2 || after.1 > before.1, "the view changed: the folder again from scratch (whole list, or pages on a Medium link): {before:?} {after:?}");
     t.check("after the change");
     let m = call(t.b(), "test_mirror", json!({"peer": peer_id(&t.db), "share": "fam"}));
     for p in left {
@@ -222,11 +258,11 @@ fn filter_case(change: impl Fn(&SyncEngine), left: &[&str], undo: impl Fn(&SyncE
     assert!(m["files"].get("a.txt").is_some());
 
     let before = asked(t.b());
+    let key = t.mirror_key();
     undo(t.a());
-    round(t.a());
-    round(t.b());
+    t.until_retaken(&key);
     let after = asked(t.b());
-    assert!(after.2 > before.2, "and back: {before:?} {after:?}");
+    assert!(after.2 > before.2 || after.1 > before.1, "and back: {before:?} {after:?}");
     t.check("after it was undone");
     let m = call(t.b(), "test_mirror", json!({"peer": peer_id(&t.db), "share": "fam"}));
     for p in left {
@@ -274,15 +310,15 @@ fn a_pattern_that_never_syncs_changed_forces_the_whole_list_and_the_mirror_follo
     let fb = t.fb.clone();
     t.until("the files on B", || fb.join("notes/n1.txt").exists());
     t.check("the first list");
+    t.settle();
     // A starts again with a pattern that keeps notes out of every list.
     t.a.take().unwrap().close();
     t.a = Some(eng(&t.da, "Desk", Some(t.port), None, json!({"exclude": {"fam": ["notes"]}})));
     let before = asked(t.b());
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    round(t.a());
-    round(t.b());
+    let key = t.mirror_key();
+    t.until_retaken(&key);
     let after = asked(t.b());
-    assert!(after.2 > before.2, "{before:?} {after:?}");
+    assert!(after.2 > before.2 || after.1 > before.1, "the folder again from scratch (whole list, or pages on a Medium link): {before:?} {after:?}");
     t.check("with the pattern");
     let m = call(t.b(), "test_mirror", json!({"peer": peer_id(&t.db), "share": "fam"}));
     assert!(m["files"].get("notes/n1.txt").is_none() && m["files"].get("a.txt").is_some());
@@ -379,6 +415,7 @@ fn a_failed_fetch_a_forgotten_entry_and_a_fetch_pattern_come_out_as_with_the_who
     std::fs::write(t.db.join("fail-fetch"), "m.txt").unwrap();
     t.until("the other files on B", || fb.join("a.txt").exists() && fb.join("z.txt").exists());
     assert!(!fb.join("m.txt").exists());
+    t.settle();
     // The mirror holds it, and the next rounds (which ask nothing of A but a summary) retry it, as the whole list did.
     let before = asked(t.b());
     round(t.b());

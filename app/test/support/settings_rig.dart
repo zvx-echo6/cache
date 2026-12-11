@@ -16,6 +16,7 @@ import 'package:cache/screens/videos/library_screen.dart' as videos show Library
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/data_kinds.dart';
 import 'package:cache/settings/data_policy.dart';
+import 'package:cache/layout/layout_state.dart';
 import 'package:cache/settings/hub.dart';
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/settings/storage_usage.dart';
@@ -44,6 +45,17 @@ class FakeAccess implements LocationAccessProbe {
 
   @override
   Future<LocationAccess> read() async => value;
+
+  /// What the phone allows after "all the time" is asked (null: unchanged).
+  LocationAccess? afterUpgrade;
+  int upgrades = 0;
+
+  @override
+  Future<LocationAccess> upgrade() async {
+    upgrades++;
+    if (afterUpgrade != null) value = afterUpgrade!;
+    return value;
+  }
 }
 
 class RigPositionSource implements PositionSource {
@@ -139,6 +151,9 @@ class SettingsRig {
   /// Voice search from the car, for the Settings row (null: no row).
   CarVoiceAccess? carVoice;
 
+  /// The layout, for Settings > More modules (null: no More modules row).
+  LayoutState? layout;
+
   SettingsDeps get deps => SettingsDeps(
     app: app,
     chat: chat,
@@ -150,6 +165,7 @@ class SettingsRig {
     hub: hub,
     onOpenAsk: () => opened.add('ask'),
     carVoice: carVoice,
+    layout: layout,
   );
 
   static Future<SettingsRig> create(

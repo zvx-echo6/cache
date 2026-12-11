@@ -463,6 +463,12 @@ impl PendingLink {
         self.role
     }
 
+    /// A key only the two devices of this exchange hold, derived from its transcript (never shown, never sent). A group invite
+    /// over Nearby is authorised with it: the words show a person the two exchanges are one, and the inviter's tap lets this key work.
+    pub fn invite_key(&self) -> [u8; 32] {
+        blake3::derive_key("cache group invite v1 key", &self.transcript)
+    }
+
     /// The three words to show.
     pub fn words(&self) -> [&'static str; 3] {
         words_of(self.indexes)

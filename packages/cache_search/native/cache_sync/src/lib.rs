@@ -20,6 +20,7 @@ mod diagnostics;
 pub mod entries;
 pub mod identity;
 pub mod index;
+pub mod missing;
 pub mod transport;
 #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
 mod internal_fault;
@@ -29,6 +30,7 @@ mod runtime_tests;
 mod route_health_tests;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod test_round_trace;
+mod groups;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
 #[cfg(target_os = "android")]
@@ -161,6 +163,9 @@ struct ViewInputs {
     gate: Option<SendGate>,
     again: HashSet<String>,
     local_deletes: Vec<String>,
+    /// Hashes whose file this device cannot read (a reference whose source moved, changed or is out of reach): not advertised,
+    /// so no device asks for what this one cannot send ([`Inner::check_unreadable`]).
+    unreadable: HashSet<String>,
 }
 
 impl ViewInputs {
@@ -169,6 +174,7 @@ impl ViewInputs {
             && !excluded(&self.off, path)
             && !self.gate.as_ref().is_some_and(|g| g.holds_back(path))
             && !(e.deleted && (self.again.contains(path) || excluded(&self.local_deletes, path)))
+            && !(!e.deleted && self.unreadable.contains(&e.hash))
     }
 
     /// A hash of the inputs, each part sorted so the same inputs always give the same fingerprint.
@@ -188,13 +194,19 @@ impl ViewInputs {
             None => Vec::new(),
         };
         let again: Vec<String> = self.again.iter().cloned().collect();
-        delta::fingerprint(&[
+        let unreadable: Vec<String> = self.unreadable.iter().cloned().collect();
+        let mut parts = vec![
             ("skip", sorted(&self.skip)),
             ("off", sorted(&self.off)),
             ("gate", gate),
             ("again", sorted(&again)),
             ("local_deletes", sorted(&self.local_deletes)),
-        ])
+        ];
+        // Only when there are some, so a device with nothing unreadable keeps the fingerprint it always had.
+        if !unreadable.is_empty() {
+            parts.push(("unreadable", sorted(&unreadable)));
+        }
+        delta::fingerprint(&parts)
     }
 }
 
@@ -304,6 +316,14 @@ pub struct Config {
     /// `set_policy` `metered` true, but in effect from the start (the app and the background run), not after the first `set_policy`.
     #[serde(default)]
     pub metered: bool,
+    /// "Relay for others" (Ways to connect): this device is a Reticulum transport node, passing announces, path requests and links for
+    /// other devices. On unless the person turns it off (`set_relay` changes it later).
+    #[serde(default = "t")]
+    pub relay_for_others: bool,
+    /// Entry points (rnsds the person entered) use Reticulum's Roaming interface mode, so this device does not carry announces from one
+    /// entry to another. Absent: Roaming on Android and iOS, the native default (all-pass) elsewhere, as for Cache for Linux.
+    #[serde(default)]
+    pub entry_roaming: Option<bool>,
     /// Run Reticulum (Android, Linux and iOS; ignored elsewhere): `true`, `false`, or `"entries"`. Off unless asked, and then nothing
     /// connects (links, sync and Nearby need it). With no
     /// `rns_interfaces`, it listens and finds devices on the local network (Wi-Fi auto) and connects to the entry points that
@@ -382,7 +402,7 @@ impl<'de> Deserialize<'de> for Reticulum {
 }
 
 /// The Reticulum interfaces a test asks for ([`Config::rns_interfaces`]).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RnsInterfaces {
     /// Accept TCP connections on this address.
     #[serde(default)]
@@ -397,9 +417,23 @@ pub struct RnsInterfaces {
     /// production, where a pairing announce is only ever sent on local Wi-Fi/LAN interfaces.
     #[serde(default)]
     pub pair_local_tcp: bool,
+    /// Reticulum's ingress control (held announces on a busy interface) on the TCP client. Always on in production; tests that put
+    /// many engines on one shared hub turn it off. Not a user setting.
+    #[serde(default = "ingress_control_default")]
+    pub ingress_control: bool,
     /// Entry points to connect to besides those in `entry_points.json` (never saved there).
     #[serde(default)]
     pub entries: Vec<entries::EntryPoint>,
+}
+
+fn ingress_control_default() -> bool {
+    true
+}
+
+impl Default for RnsInterfaces {
+    fn default() -> Self {
+        Self { tcp_listen: None, tcp_connect: None, wifi: false, pair_local_tcp: false, ingress_control: true, entries: Vec::new() }
+    }
 }
 
 /// A linked device's Reticulum address, as saved in `sync.json` (absent for links with no Reticulum address yet, and in files
@@ -761,6 +795,23 @@ impl std::fmt::Display for WaitingCap {
 
 impl std::error::Error for WaitingCap {}
 
+/// What a fetch fails with when every device that lists the file has said it cannot supply it, and none has changed its list of
+/// files since: the file stays wanted, nothing is asked, and nothing more is logged (the first answer was).
+#[derive(Debug)]
+struct Unavailable;
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no device that lists it can supply it right now")
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+fn is_unavailable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Unavailable>().is_some())
+}
+
 fn is_waiting(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<Waiting>().is_some() || c.downcast_ref::<WaitingCap>().is_some())
 }
@@ -905,6 +956,10 @@ struct Inner {
     diagnostic_generation: u64,
     dir: PathBuf,
     me: String,
+    /// This device's key: signs rosters and vouches for its Reticulum identity ([`groups`]).
+    device: SecretKey,
+    /// The groups this device is in ([`groups`]).
+    groups: groups::Groups,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -942,6 +997,8 @@ struct Inner {
     /// a link that uses mobile data counts as no faster than Medium, so only notes and files up to 10 MiB go and the big kinds wait
     /// for Wi-Fi ([`Transport::set_metered`]; Wi-Fi, hotspot and Bluetooth links are not affected). Kept here for the status.
     metered: AtomicBool,
+    /// Relay for others ([`Config::relay_for_others`], `set_relay`), kept here for the status.
+    relay_for_others: AtomicBool,
     reserve: AtomicU64,
     round: tokio::sync::Mutex<()>,
     stop: AtomicBool,
@@ -1015,6 +1072,14 @@ struct Inner {
     last_contact: Mutex<HashMap<String, Instant>>,
     /// Folders whose counter or epoch moved and whose linked devices have not been told yet, and the wake that says so.
     notice_dirty: Mutex<HashSet<String>>,
+    /// Files other devices said they do not have, per (device, hash): what stops this device asking again ([`missing`]).
+    missing: Mutex<missing::Memo>,
+    /// Hashes of files whose source this device cannot read: left out of the list it gives out ([`ViewInputs::unreadable`]).
+    unreadable: Mutex<HashSet<String>>,
+    /// Hashes being re-checked now, so a burst of asks for one file is one check.
+    unreadable_checking: Mutex<HashSet<String>>,
+    /// How many "not found" answers this device took from other devices (the tests count asks by it).
+    not_found_taken: AtomicU64,
     notice_wake: Notify,
     /// Per linked device, the folders a notice is waiting to be sent for, and whether a task is sending to it now.
     notice_out: Mutex<HashMap<String, (HashSet<String>, bool)>>,
@@ -1726,6 +1791,7 @@ impl Inner {
             gate: self.send_gate.lock().unwrap().get(share).cloned(),
             again: self.refetch.lock().unwrap().get(share).map(|v| v.iter().cloned().collect()).unwrap_or_default(),
             local_deletes: self.local_deletes.get(share).cloned().unwrap_or_default(),
+            unreadable: self.unreadable.lock().unwrap().clone(),
         }
     }
 
@@ -2140,6 +2206,10 @@ impl Inner {
             changed = true;
         }
         self.store_index(&share.id, &idx, &seen)?;
+        // Files this device stopped offering because it could not read them come back once they can be read.
+        if self.recheck_unreadable().await {
+            changed = true;
+        }
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
         if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
             let _ = std::fs::remove_file(self.moved_path(&share.id));
@@ -3413,6 +3483,124 @@ impl Inner {
         found.into_iter().filter(|id| self.shares_with(share, id)).collect()
     }
 
+    /// A signature of `peer`'s list of files as it bears on `hash`: each folder's epoch and counter (they move with every change
+    /// there), the view fingerprint it gave, and what it lists under that hash (so a list without counters still shows a change).
+    /// Equal signatures mean the device has not changed anything about this file since.
+    fn peer_sig(&self, peer: &str, hash: &str) -> String {
+        let run = self.run.lock().unwrap();
+        let mut h = blake3::Hasher::new();
+        if let Some(i) = run.peers.get(peer).and_then(|s| s.index.as_ref()) {
+            let mut shares: Vec<&RemoteShare> = i.shares.iter().collect();
+            shares.sort_by(|a, b| a.id.cmp(&b.id));
+            for s in shares {
+                h.update(s.id.as_bytes());
+                h.update(s.index.epoch.as_bytes());
+                h.update(&s.index.counter.to_le_bytes());
+                h.update(s.fp.as_deref().unwrap_or("").as_bytes());
+                for (p, e) in s.index.files.iter().filter(|(_, e)| e.hash == hash) {
+                    h.update(p.as_bytes());
+                    h.update(&e.ver.at.to_le_bytes());
+                    h.update(&[e.deleted as u8]);
+                }
+            }
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    /// `peer` said it cannot supply `hash` (a file of `share`). Remembered, and logged once per device and file: the folder's name,
+    /// a short hash prefix, the device and why.
+    fn note_not_found(&self, share: &str, peer: &str, hash: &str) {
+        self.not_found_taken.fetch_add(1, Ordering::Relaxed);
+        let sig = self.peer_sig(peer, hash);
+        let first = self.missing.lock().unwrap().note(peer, hash, sig, Instant::now());
+        if first {
+            say(&format!(
+                "fetch from {} skipped: {share} file {}: the other device's copy can't be read; not asking it again until its list of files changes",
+                self.peer_name(peer),
+                &hash[..hash.len().min(8)]
+            ));
+        }
+    }
+
+    /// Whether `peer` may be asked for `hash` now ([`missing`]).
+    fn may_ask(&self, peer: &str, hash: &str) -> bool {
+        if self.missing.lock().unwrap().is_empty() {
+            return true;
+        }
+        let sig = self.peer_sig(peer, hash);
+        self.missing.lock().unwrap().may_ask(peer, hash, &sig, Instant::now())
+    }
+
+    /// A window of `hash` was answered "missing" to another device: this device's store could not give it. If one of our folders
+    /// lists it, the source is looked at once more. Still unreadable after that, the file is left out of the list this device gives
+    /// out (so the others stop asking), and it comes back when it can be read; if the source only moved (the file lives on at a path
+    /// the folder lists, with the same content) the store is pointed at it again and nothing is dropped.
+    async fn check_unreadable(self: &Arc<Self>, hash: &str) {
+        let Ok(h) = hash.parse::<Hash>() else { return };
+        let shares = self.saved.lock().unwrap().shares.clone();
+        let mut listed: Vec<(Share, String)> = Vec::new();
+        for sh in &shares {
+            for (p, _) in self.load_index(&sh.id).files.iter().filter(|(_, e)| !e.deleted && e.hash == hash) {
+                listed.push((sh.clone(), p.clone()));
+            }
+        }
+        // Not listed here: a file this device never offered (or is still fetching), nothing to leave out.
+        if listed.is_empty() {
+            return;
+        }
+        if self.store.readable(h).await {
+            return;
+        }
+        for (sh, p) in &listed {
+            let Some(full) = safe_join_with(&sh.path, p, self.hidden_ok(&sh.id)) else { continue };
+            if let Ok(added) = self.store.add_path_ref_held(&full).await {
+                if added.hash() == h && self.store.readable(h).await {
+                    return;
+                }
+            }
+        }
+        if self.unreadable.lock().unwrap().insert(hash.to_string()) {
+            for (sh, _) in &listed {
+                self.notice_dirty.lock().unwrap().insert(sh.id.clone());
+            }
+            self.notice_wake.notify_one();
+            let (sh, _) = &listed[0];
+            say(&format!("{}: a file ({}) can't be read here any more, so it is no longer offered to other devices", sh.name, &hash[..hash.len().min(8)]));
+        }
+    }
+
+    /// Takes back into the list the files that can be read again (and forgets the ones no folder lists any more). True when
+    /// anything came back.
+    async fn recheck_unreadable(&self) -> bool {
+        let hashes: Vec<String> = self.unreadable.lock().unwrap().iter().cloned().collect();
+        if hashes.is_empty() {
+            return false;
+        }
+        let shares = self.saved.lock().unwrap().shares.clone();
+        let mut listed: HashSet<String> = HashSet::new();
+        for sh in &shares {
+            listed.extend(self.load_index(&sh.id).files.values().filter(|e| !e.deleted).map(|e| e.hash.clone()));
+        }
+        let mut back = false;
+        for hash in hashes {
+            let ok = match hash.parse::<Hash>() {
+                Ok(h) => !listed.contains(&hash) || self.store.readable(h).await,
+                Err(_) => true,
+            };
+            if ok {
+                self.unreadable.lock().unwrap().remove(&hash);
+                back = true;
+            }
+        }
+        if back {
+            for sh in &shares {
+                self.notice_dirty.lock().unwrap().insert(sh.id.clone());
+            }
+            self.notice_wake.notify_one();
+        }
+        back
+    }
+
     /// Takes from `from` what is newer there. A file that cannot be fetched or deleted is noted and the rest goes on, so one
     /// bad file does not hold up its share; only losing the network stops it. A file with no room for it is passed over and
     /// comes back as the error at the end, so the status still says sync is paused.
@@ -3521,6 +3709,13 @@ impl Inner {
                                 s.remove(&key);
                             }
                         }
+                        // Every device that lists it said it cannot supply it and none has changed its list since: still wanted, not
+                        // asked, not an error (the first answer was logged).
+                        Err(e) if is_unavailable(&e) => {
+                            held = true;
+                            deletes_wait = true;
+                            self.held_from.lock().unwrap().entry(from.to_string()).or_default().insert(key);
+                        }
                         // The link's class holds it back: listed as waiting, still wanted (held like a file not yet fetched, so
                         // the next round asks again), and not an error.
                         Err(e) if is_waiting(&e) => {
@@ -3605,6 +3800,11 @@ impl Inner {
                 bail!("no linked device has {path} right now");
             }
             self.wanted.lock().unwrap().insert(hash);
+            // A device that said it cannot supply this file, and has not changed its list since, is not asked again; the others are.
+            let providers: Vec<String> = providers.into_iter().filter(|p| self.may_ask(p, &entry.hash)).collect();
+            if providers.is_empty() {
+                return Err(anyhow::Error::new(Unavailable));
+            }
             // Only from the devices whose route and link carry it: the others hold it back, and it waits (for Wi-Fi, or a faster link).
             // Not through an entry point whose cap is less than the file: that waits for another way (Wi-Fi). This is looked at first,
             // since a faster connection through the same entry point would not change it.
@@ -3630,6 +3830,7 @@ impl Inner {
             let mut stream = self.net.fetch(self.store.raw(), hash, providers.clone()).await?;
             let mut failed = None;
             let mut too_slow = false;
+            let mut not_found: Vec<String> = Vec::new();
             let mut over_cap = false;
             let mut last_progress = tokio::time::Instant::now();
             let mut last_verified=0;
@@ -3697,6 +3898,10 @@ impl Inner {
                             failed = Some(m);
                             over_cap = true;
                         }
+                        FetchEvent::NotFound { peer } => {
+                            self.note_not_found(&sh.name, &peer, &entry.hash);
+                            not_found.push(peer);
+                        }
                     }},
                     Err(_) => {}
                 }
@@ -3711,7 +3916,7 @@ impl Inner {
                     // Cancel only this stale fetch future. Store-verified chunks survive and the next
                     // fetch chooses the authenticated replacement affinity, with a small first window.
                     drop(stream);
-                    let eligible=providers.iter().filter(|p|!self.over_cap(p,entry.size)&&self.class_allows(self.class_of(p),&sh.id,entry.size)).cloned().collect::<Vec<_>>();
+                    let eligible=providers.iter().filter(|p|!not_found.contains(p)&&!self.over_cap(p,entry.size)&&self.class_allows(self.class_of(p),&sh.id,entry.size)).cloned().collect::<Vec<_>>();
                     if eligible.is_empty(){failed=Some("waiting for an eligible file route".into());too_slow=true;break;}
                     stream=self.net.fetch(self.store.raw(),hash,eligible).await?;
                     transfer_epochs=next_epochs;
@@ -3734,7 +3939,11 @@ impl Inner {
                     // Either end says the link is too slow for it: held back, not failed. What arrived stays in the store.
                     return Err(anyhow::Error::new(Waiting));
                 }
-                let names: Vec<String> = providers.iter().map(|p| self.peer_name(p)).collect();
+                let names: Vec<String> = providers.iter().filter(|p| !not_found.contains(p)).map(|p| self.peer_name(p)).collect();
+                if names.is_empty() {
+                    // Every device said it cannot supply it (each was logged once, when it said so): nothing more to say.
+                    return Err(anyhow::Error::new(Unavailable));
+                }
                 say(&format!("fetch from {} stopped at {}/{} MB: {f} (will retry)", names.join(", "), done / 1_048_576, need / 1_048_576));
                 // What arrived stays in the store (still wanted), so the next round carries on from there.
                 if f == NO_SPACE {
@@ -3742,6 +3951,7 @@ impl Inner {
                 }
                 bail!("{path}: {f} (will resume)");
             }
+            self.missing.lock().unwrap().forget_hash(&entry.hash);
         }
         Ok(hash)
     }
@@ -3979,6 +4189,15 @@ fn rns_ifaces(cfg: &Config, entries: &[entries::EntryPoint]) -> Vec<cache_rns::I
 impl Serve for Inner {
     fn connector_changed(self:Arc<Self>,observed:Instant){let mut pending=self.connector_pending.lock().unwrap();*pending=Some(pending.map_or(observed,|old|old.min(observed)));drop(pending);self.connector_wake.notify_one();}
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
+    fn group_request(self: Arc<Self>, peer: String, linked: bool, path: String, body: Vec<u8>) -> transport::BoxFut<'static, Result<Vec<u8>>> {
+        Box::pin(async move { self.groups_serve(&peer, linked, &path, &body).await })
+    }
+    fn group_lxmf(self: Arc<Self>, message_id: [u8; 32], from: String, payload: Vec<u8>) {
+        self.groups_lxmf(message_id, &from, &payload);
+    }
+    fn group_invite_ready(&self, ready: transport::GroupInviteReady) {
+        self.invite_ready(ready);
+    }
     fn authenticated_contact(&self,peer:&str,via:Option<String>){self.inbound_contact(peer,via,Instant::now());}
     fn authenticated_contact_at(&self,peer:&str,via:Option<String>,observed:Instant){self.inbound_contact(peer,via,observed);}
 
@@ -4081,6 +4300,22 @@ impl Serve for Inner {
     /// one of them. A file no folder lists (or any folder that is not a big kind lists) goes, subject to its size.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {
         self.refused_cap.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn answered_missing(self: Arc<Self>, _peer: &str, hash: &str) {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("no-unreadable-check").exists() {
+            // Tests: this device does not look at its own source, so the other end's memory of the answer shows alone.
+            return;
+        }
+        if self.unreadable.lock().unwrap().contains(hash) || !self.unreadable_checking.lock().unwrap().insert(hash.to_string()) {
+            return;
+        }
+        let hash = hash.to_string();
+        tokio::spawn(async move {
+            self.check_unreadable(&hash).await;
+            self.unreadable_checking.lock().unwrap().remove(&hash);
+        });
     }
 
     #[cfg(feature = "test-hooks")]
@@ -4343,6 +4578,12 @@ impl SyncEngine {
                 };
             }
         });
+        let groups_start = inner.clone();
+        rt.spawn(async move { groups_start.groups_fetch_all().await });
+        let beat_start = inner.clone();
+        rt.spawn(async move { beat_start.beat_loop().await });
+        let notices_start = inner.clone();
+        rt.spawn(async move { notices_start.group_notice_loop().await });
         let inner5 = inner.clone();
         rt.spawn(async move { inner5.notice_loop().await });
         let inner6 = inner.clone();
@@ -4422,11 +4663,14 @@ impl SyncEngine {
         let store = Blobs::new(raw);
         steps.step("blob store opened");
 
+        let (groups_state, groups_note) = groups::Groups::open(&cfg.dir);
         let inner = Arc::new(Inner {
             #[cfg(feature = "diagnostics")]
             diagnostic_generation: _diagnostic_generation,
             dir: cfg.dir.clone(),
             me: net.id(),
+            device: secret.clone(),
+            groups: groups_state,
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -4449,6 +4693,7 @@ impl SyncEngine {
             held_from: Mutex::new(HashMap::new()),
             network: AtomicBool::new(true),
             metered: AtomicBool::new(cfg.metered),
+            relay_for_others: AtomicBool::new(cfg.relay_for_others),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -4486,6 +4731,10 @@ impl SyncEngine {
             test_round_trace: std::sync::OnceLock::new(),
             last_contact: Mutex::new(HashMap::new()),
             notice_dirty: Mutex::new(HashSet::new()),
+            missing: Mutex::new(missing::Memo::default()),
+            unreadable: Mutex::new(HashSet::new()),
+            unreadable_checking: Mutex::new(HashSet::new()),
+            not_found_taken: AtomicU64::new(0),
             notice_wake: Notify::new(),
             notice_out: Mutex::new(HashMap::new()),
             notice_sent: AtomicU64::new(0),
@@ -4516,9 +4765,17 @@ impl SyncEngine {
             store_move: Mutex::new(None),
         });
         inner.save()?;
+        if let Some(n) = groups_note {
+            inner.note(n);
+        }
+        inner.groups_members_changed();
         steps.step("state saved");
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
+        inner.net.set_ingress_control(cfg.rns_interfaces.as_ref().is_none_or(|t| t.ingress_control));
+        inner.net.set_entry_roaming(cfg.entry_roaming.unwrap_or(cfg!(any(target_os = "android", target_os = "ios"))));
+        // Set before the node starts: a node that is not running only keeps the setting.
+        if let Err(e) = inner.net.set_relay(cfg.relay_for_others).await { inner.note(format!("Relay for others: {e:#}")); }
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
         if let Some(m) = &multi {
             // After the store has opened: the node serves from it.
@@ -4669,6 +4926,9 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
+            "group_create" | "groups" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_make_admin" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_positions" => groups::call(self, method, args),
+            #[cfg(feature = "test-hooks")]
+            "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_notices" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {
                 // The short code: this device's Reticulum destination and a one-time secret. Its
                 // name and its signature travel inside the pairing, never in the code.
@@ -4745,6 +5005,11 @@ impl SyncEngine {
                 let dest = s("dest").ok_or_else(|| anyhow!("dest is required"))?;
                 let net = inner.net.clone();
                 Ok(json!({"hops": self.rt.block_on(async move { net.test_route_hops(&dest).await })}))
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_not_found" => {
+                // The "not found" answers this device has taken, the (device, file) answers it remembers, and the files it no longer offers.
+                Ok(json!({"taken": inner.not_found_taken.load(Ordering::Relaxed), "remembered": inner.missing.lock().unwrap().len(), "unreadable": inner.unreadable.lock().unwrap().len()}))
             }
             #[cfg(feature = "test-hooks")]
             "test_quiet" => {
@@ -5285,6 +5550,15 @@ impl SyncEngine {
                 inner.net.announce_location(fix);
                 Ok(json!({"ok": true}))
             }
+            "set_relay" => {
+                let on = args.get("on").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("on is required"))?;
+                if inner.relay_for_others.load(Ordering::Relaxed) != on {
+                    // The node starts again with or without its transport identity; links drop and come back.
+                    self.rt.block_on(inner.net.set_relay(on))?;
+                    inner.relay_for_others.store(on, Ordering::Relaxed);
+                }
+                Ok(json!({"ok": true, "relay": on}))
+            }
             "set_policy" => {
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
                     if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
@@ -5423,12 +5697,15 @@ impl SyncEngine {
             "network": inner.network.load(Ordering::Relaxed),
             "ip_network": inner.net.ip_allowed(),
             "metered": inner.metered.load(Ordering::Relaxed),
+            "relay": inner.relay_for_others.load(Ordering::Relaxed),
             "reserve_bytes": inner.reserve.load(Ordering::Relaxed),
             "free_bytes": Inner::free_bytes(&inner.dir),
             "showing_code": showing_code,
             "peers": peers,
             "shares": shares,
             "offers": offers,
+            "groups_rev": inner.groups.groups_rev(),
+            "positions_rev": inner.groups.positions_rev(),
             "transfer": run.transfer,
             "waiting": waiting,
             "paused": run.paused,
@@ -5441,6 +5718,7 @@ impl SyncEngine {
 
     /// Stops the rounds, closes connections and flushes the store.
     pub fn close(self) {
+        self.inner.positions_flush(true);
         self.inner.stop.store(true, Ordering::Relaxed);
         if let Some(task)=self.inner.route_task.lock().unwrap().take(){task.abort();}
         self.inner.connector_changed.notify_waiters();
@@ -5752,6 +6030,17 @@ mod former_tests {
     /// The background mode (`"reticulum": "entries"`) starts the entry points that are on and no Wi-Fi auto (the background service
     /// holds no multicast lock); the plain mode keeps Wi-Fi auto beside them; the test block still replaces Wi-Fi auto.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+    #[test]
+    fn ingress_control_stays_on_unless_a_test_turns_it_off() {
+        let cfg = |v: Value| -> Config { serde_json::from_value(json!({"dir": "/x", "reticulum": true, "rns_interfaces": v})).unwrap() };
+        let none: Config = serde_json::from_value(json!({"dir": "/x"})).unwrap();
+        assert!(none.rns_interfaces.is_none(), "no block (the product): the node starts with ingress control on ([`set_ingress_control`] gets true)");
+        assert!(RnsInterfaces::default().ingress_control);
+        assert!(cfg(json!({})).rns_interfaces.unwrap().ingress_control);
+        assert!(cfg(json!({"tcp_connect": "127.0.0.1:1"})).rns_interfaces.unwrap().ingress_control);
+        assert!(!cfg(json!({"tcp_connect": "127.0.0.1:1", "ingress_control": false})).rns_interfaces.unwrap().ingress_control);
+    }
+
     #[test]
     fn the_entries_mode_has_the_entries_that_are_on_and_no_wifi_auto() {
         let cfg = |v: Value| -> Config { serde_json::from_value(json!({"dir": "/x", "reticulum": v})).unwrap() };

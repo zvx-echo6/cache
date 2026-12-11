@@ -6,6 +6,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../maps/ui/format.dart';
 import '../../platform.dart' as plat;
 import '../../settings/data_kinds.dart';
+import '../../groups/groups_env.dart';
+import '../../groups/groups_pages.dart';
 import '../../sharing/link_inbox.dart';
 import '../../sharing/link_scan.dart';
 import '../../sharing/link_url.dart';
@@ -23,7 +25,10 @@ import '../../platform/device_lock.dart';
 
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups});
+
+  /// The groups this device is in (the Groups section and their screens); null where the app has none (tests).
+  final GroupsEnv? groups;
 
   /// What an item's row opens (see [ShareItemOpener]); null: rows only toggle sharing.
   final ShareItemOpener? onOpenItem;
@@ -142,10 +147,21 @@ class _SharingPageState extends State<SharingPage> {
         if (mounted) say(context, e.message, action: e.newer ? updateCacheSnackAction(context) : null);
         return;
       }
-      if (mounted) await _enterCode(initial: code);
+      if (!mounted) return;
+      // A group invite's QR and link are made the same way as a device link code; its code goes to the group invite, not to linking.
+      if (isGroupInviteCode(code) && await _openGroupJoin(code)) return;
+      await _enterCode(initial: code);
     } finally {
       _incomingOpen = false;
     }
+  }
+
+  /// Opens "Join a group" with [code] filled in, when this app has groups. False when it has none (the code is then left to linking).
+  Future<bool> _openGroupJoin(String code) async {
+    final env = widget.groups;
+    if (env == null) return false;
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code)));
+    return true;
   }
 
   /// [code] when it can be linked; throws [BadLinkCode] for this device's own code or one already linked, and, when [strict] (a
@@ -268,6 +284,13 @@ class _SharingPageState extends State<SharingPage> {
       ),
     );
     if (code == null || code.isEmpty) return;
+    // A group invite code typed, pasted or scanned here goes to the group invite too.
+    try {
+      final c = linkCodeFrom(code);
+      if (isGroupInviteCode(c) && await _openGroupJoin(c)) return;
+    } on BadLinkCode {
+      // said below, with the same messages as before
+    }
     String? linked;
     await _run(() async {
       // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
@@ -335,7 +358,7 @@ class _SharingPageState extends State<SharingPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
+    final page = ListenableBuilder(
       listenable: s,
       builder: (context, _) {
         if (!s.enabled) {
@@ -491,6 +514,8 @@ class _SharingPageState extends State<SharingPage> {
         );
       },
     );
+    // A Nearby group invite is shown by GroupInviteGate around the whole app (main.dart), not only here.
+    return page;
   }
 }
 
@@ -1077,3 +1102,6 @@ String? syncBackgroundNote({bool? android, bool? ios}) {
   }
   return null;
 }
+
+/// "2 linked devices", "1 linked device", "No linked devices": Settings' line for Sharing and sync.
+String linkedDevicesLine(int n) => n == 0 ? 'No linked devices' : '$n linked ${n == 1 ? 'device' : 'devices'}';

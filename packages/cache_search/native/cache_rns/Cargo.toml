@@ -46,6 +46,8 @@ zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+# LXMF envelope (lxmf.rs): msgpack writer. Version already in Cargo.lock.
+rmp = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Unify BlueZ's existing pinned libdbus dependency with its static build. Loading the core must not require a host

@@ -53,7 +53,7 @@ void main() {
       expect(icon.color, isNotNull);
       expect(find.text('How'), findsOneWidget);
       // above every other row
-      expect(tester.getTopLeft(find.text(_line)).dy, lessThan(tester.getTopLeft(find.text('Cache model and web search')).dy));
+      expect(tester.getTopLeft(find.text(_line)).dy, lessThan(tester.getTopLeft(find.text('Appearance')).dy));
       // no dismiss
       expect(find.byIcon(Icons.close), findsNothing);
       await r.dispose(tester);
@@ -66,7 +66,7 @@ void main() {
       await tester.pump();
       expect(find.text(_line), findsNothing);
       expect(find.byKey(const ValueKey('settings-run-installer')), findsNothing);
-      expect(find.text('Cache model and web search'), findsOneWidget);
+      expect(find.text('Appearance'), findsOneWidget);
       await r.dispose(tester);
     });
 

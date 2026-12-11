@@ -1,0 +1,344 @@
+import 'dart:async';
+
+import 'package:cache/groups/groups_location_feed.dart';
+import 'package:cache/groups/groups_map_layers.dart';
+import 'package:cache/groups/groups_map_state.dart';
+import 'package:cache/groups/groups_map_ui.dart';
+import 'package:cache/groups/groups_text.dart';
+import 'package:cache/location/position_source.dart';
+import 'package:cache/nav/units.dart';
+import 'package:cache/notebook/places.dart' show distanceM;
+import 'package:cache/sharing/groups_models.dart';
+import 'package:cache/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/groups_rig.dart';
+
+Future<void> show(WidgetTester tester, GroupsRig g, Widget page) async {
+  await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: Scaffold(body: page)));
+  await g.settle(tester);
+}
+
+Future<void> tapKey(WidgetTester tester, GroupsRig g, String key) async {
+  final f = find.byKey(ValueKey(key));
+  await tester.ensureVisible(f);
+  await tester.tap(f);
+  await g.settle(tester);
+}
+
+Future<GroupsRig> rigWithMembers(WidgetTester tester) async {
+  final g = await GroupsRig.create(tester);
+  final now = DateTime.now();
+  g.fake
+    ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('iph', 'iPhone'), member('jake', 'Jake\'s phone'), member('kid', 'Kids\' tablet'), member('dad', 'Dad\'s phone'), member('mom', 'Mom\'s phone')])
+    ..add('g2', 'Hunting camp', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('bob', 'Bob')])
+    ..positions['g1'] = [
+      position('me', 'Matt\'s Pixel', me: true),
+      position('iph', 'iPhone', lat: 43.60, lon: -116.20, at: now.subtract(const Duration(seconds: 20))),
+      position('jake', 'Jake\'s phone', precision: 'approx', lat: 43.62, lon: -116.25, acc: 1609, at: now.subtract(const Duration(minutes: 10))),
+      position('kid', 'Kids\' tablet', state: 'last_known', lat: 43.58, lon: -116.30, at: now.subtract(const Duration(hours: 2))),
+      position('dad', 'Dad\'s phone', state: 'paused', lat: null, lon: null, until: now.add(const Duration(hours: 1))),
+      position('mom', 'Mom\'s phone', state: 'off', lat: null, lon: null),
+    ]
+    ..positions['g2'] = [position('bob', 'Bob', lat: 43.7, lon: -116.1, at: now.subtract(const Duration(minutes: 3)))];
+  await g.start(tester);
+  g.map.setActive(true);
+  await g.settle(tester, ms: 80);
+  return g;
+}
+
+void main() {
+  _extraMap();
+  test('a member has one colour and one initial, whatever the list says', () {
+    expect(memberColor('abc'), memberColor('abc'));
+    expect({for (var i = 0; i < 40; i++) memberColor('dev$i')}.length, greaterThan(5));
+    expect(memberInitial('iPhone'), 'I');
+    expect(memberInitial('  jake\'s phone'), 'J');
+    expect(memberInitial(null), 'A', reason: 'an unknown device is "A device"');
+    expect(cssColor(const Color(0xFF26A69A)), '#26A69A');
+  });
+
+  test('the words for a member\'s place are one vocabulary', () {
+    final now = DateTime(2026, 12, 9, 15, 0);
+    GroupPosition p(String state, {String precision = 'exact', DateTime? at, DateTime? until}) =>
+        GroupPosition.fromJson({'dev': 'x', 'state': state, 'precision': precision, 't': at == null ? null : at.millisecondsSinceEpoch ~/ 1000, 'until': until == null ? null : until.millisecondsSinceEpoch ~/ 1000, 'lat': 1, 'lon': 2});
+    expect(memberStatusText(p('live', at: now.subtract(const Duration(minutes: 2))), now), 'Sharing location · 2 min ago');
+    expect(memberStatusText(p('live', at: now.subtract(const Duration(seconds: 5))), now), 'Sharing location · now');
+    expect(memberStatusText(p('live', precision: 'approx', at: now.subtract(const Duration(minutes: 10))), now), 'Sharing approximate location · 10 min ago');
+    expect(memberStatusText(p('last_known', at: DateTime(2026, 12, 9, 13, 5)), now), 'Not heard from since 1:05 PM');
+    expect(memberStatusText(p('paused', until: DateTime(2026, 12, 9, 15, 15)), now), 'Paused until 3:15 PM');
+    expect(memberStatusText(p('paused', until: DateTime(2026, 12, 10, 8)), now), 'Paused until tomorrow 8:00 AM');
+    expect(memberStatusText(p('off'), now), 'Location is off');
+    expect(memberStatusText(null, now), 'Location is off');
+    expect(yourSharingText(const GroupSharing(state: GroupShareState.sharing, precision: GroupPrecision.exact), now), 'Sharing your location');
+    expect(yourSharingText(const GroupSharing(state: GroupShareState.off, precision: GroupPrecision.exact), now), 'Your location is off');
+  });
+
+  testWidgets('the map shows other members with a place: dots, an area for approximate, faded last known; not paused, off or this device', (tester) async {
+    final g = await rigWithMembers(tester);
+    final byName = {for (final m in g.map.members) m.name: m};
+    expect(byName.keys.toSet(), {'iPhone', 'Jake\'s phone', 'Kids\' tablet', 'Bob'});
+    expect(byName['Jake\'s phone']!.approximate, isTrue);
+    expect(byName['Kids\' tablet']!.lastKnown, isTrue);
+
+    final json = g.map.geoJson();
+    final f = (json['features'] as List).cast<Map<String, dynamic>>();
+    Map<String, dynamic> prop(String id, String role) => f.firstWhere((x) => (x['properties'] as Map)['id'] == id && (x['properties'] as Map)['role'] == role)['properties'] as Map<String, dynamic>;
+    // iPhone: a dot with its initial and "now"
+    expect(prop('g1|iph', 'dot'), containsPair('initial', 'I'));
+    expect(prop('g1|iph', 'dot')['label'], 'iPhone · now');
+    expect(prop('g1|iph', 'dot')['color'], cssColor(memberColor('iph')));
+    // Jake: an area (a polygon) and its centre, no dot
+    expect(f.where((x) => (x['properties'] as Map)['id'] == 'g1|jake').map((x) => (x['properties'] as Map)['role']).toSet(), {'area', 'area-centre'});
+    final area = f.firstWhere((x) => (x['properties'] as Map)['id'] == 'g1|jake' && (x['geometry'] as Map)['type'] == 'Polygon');
+    final ring = ((area['geometry'] as Map)['coordinates'] as List).first as List;
+    final far = distanceM(43.62, -116.25, (ring[7] as List)[1] as double, (ring[7] as List)[0] as double);
+    expect(far, closeTo(805, 25), reason: 'the area is as wide as the engine says: a mile across here');
+    expect(prop('g1|jake', 'area')['label'], 'Jake\'s phone · 10 min');
+    // Kids' tablet: faded and "last known"
+    expect(prop('g1|kid', 'dot')['dim'], true);
+    expect(prop('g1|kid', 'dot')['label'], 'Kids\' tablet · last known 2 h');
+    // nothing for paused, off or this device
+    expect(f.any((x) => ['g1|dad', 'g1|mom', 'g1|me'].contains((x['properties'] as Map)['id'])), isFalse);
+    await g.dispose(tester);
+  });
+
+  testWidgets('an approximate member with a small accuracy is still drawn about a mile across', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('j', 'Jake')])
+      ..positions['g1'] = [position('j', 'Jake', precision: 'approx', acc: 50)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    final area = (g.map.geoJson()['features'] as List).cast<Map>().firstWhere((x) => (x['geometry'] as Map)['type'] == 'Polygon');
+    final ring = ((area['geometry'] as Map)['coordinates'] as List).first as List;
+    expect(distanceM(43.6, -116.2, (ring[0] as List)[1] as double, (ring[0] as List)[0] as double), closeTo(kApproxRadiusM, 20));
+    await g.dispose(tester);
+  });
+
+  testWidgets('a group hidden in the layers sheet, or a member hidden from their sheet, leaves the map; Show hidden brings them back', (tester) async {
+    final g = await rigWithMembers(tester);
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    expect(find.text('GROUPS'), findsOneWidget);
+    expect(find.text('Family'), findsOneWidget);
+    expect(find.text('2 sharing'), findsOneWidget, reason: 'iPhone and Jake are live; Kids\' tablet is last known, and this device is not counted');
+    expect(find.text('Hunting camp'), findsOneWidget);
+    expect(find.text('1 sharing'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('group-layer-g1')));
+    await g.settle(tester);
+    expect(g.map.members.map((m) => m.name), ['Bob']);
+    await tester.tap(find.byKey(const ValueKey('group-layer-g1')));
+    await g.settle(tester);
+    g.map.setMemberShown('g1', 'iph', false);
+    await g.settle(tester);
+    expect(g.map.members.map((m) => m.name), isNot(contains('iPhone')));
+    expect(find.text('Show 1 hidden member'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('show-hidden-members')));
+    await g.settle(tester);
+    expect(g.map.members.map((m) => m.name), contains('iPhone'));
+    await g.dispose(tester);
+  });
+
+  testWidgets('the layers section is not there with no groups', (tester) async {
+    final g = await GroupsRig.create(tester);
+    await g.start(tester);
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    expect(find.text('GROUPS'), findsNothing);
+    await g.dispose(tester);
+  });
+
+  testWidgets('the chip says who location is shared with, and what it says follows pause and stop', (tester) async {
+    final g = await rigWithMembers(tester);
+    await show(tester, g, GroupSharingChip(state: g.map, onTap: () {}));
+    expect(find.text('Sharing with Family'), findsOneWidget);
+    g.fake.groups.last['location'] = {'state': 'sharing', 'precision': 'exact', 'paused_until': null};
+    g.fake.bump();
+    await g.sharing.refresh();
+    await g.settle(tester, ms: 80);
+    expect(find.text('Sharing with Family and 1 more'), findsOneWidget);
+    for (final x in g.fake.groups) {
+      x['location'] = {'state': 'off', 'precision': 'exact', 'paused_until': null};
+    }
+    g.fake.bump();
+    await g.sharing.refresh();
+    await g.settle(tester, ms: 80);
+    expect(find.byKey(const ValueKey('group-chip')), findsNothing, reason: 'nothing shared: no chip');
+    await g.dispose(tester);
+  });
+
+  testWidgets('the sharing sheet: pause for an hour, until tomorrow, stop, and pause all', (tester) async {
+    final g = await rigWithMembers(tester);
+    Future<void> open() async {
+      await show(tester, g, Builder(builder: (c) => Center(child: TextButton(key: const ValueKey('open'), onPressed: () => showGroupSharingSheet(c, g.map), child: const Text('open')))));
+      await tapKey(tester, g, 'open');
+    }
+
+    await open();
+    expect(find.text('Sharing with Family'), findsOneWidget);
+    expect(find.text('Right now: sharing your exact location'), findsOneWidget);
+    expect(find.text('Pause for 1 hour'), findsOneWidget);
+    expect(find.text('Until tomorrow'), findsOneWidget);
+    expect(find.text('Stop sharing'), findsOneWidget);
+    expect(find.text('Pause all my groups'), findsOneWidget);
+    await tapKey(tester, g, 'sheet-pause-hour');
+    final secs = g.fake.argsOf['group_set_location']!.last['paused_until']! as int;
+    expect(secs - DateTime.now().millisecondsSinceEpoch ~/ 1000, inInclusiveRange(3590, 3604));
+    expect(g.fake.argsOf['group_set_location']!.last['group'], 'g1');
+
+    await open();
+    expect(find.textContaining('Paused until'), findsWidgets);
+    await tapKey(tester, g, 'sheet-stop');
+    expect(g.fake.argsOf['group_set_location']!.last['on'], false);
+
+    g.fake.groups.first['location'] = {'state': 'sharing', 'precision': 'exact', 'paused_until': null};
+    g.fake.bump();
+    await g.sharing.refresh();
+    await g.settle(tester, ms: 80);
+    await open();
+    await tapKey(tester, g, 'sheet-pause-all');
+    expect(g.fake.argsOf['group_pause_all']!.last['paused_until'], isA<int>());
+    await g.dispose(tester);
+  });
+
+  testWidgets('the member sheet: name, group, the status line, how far, Directions and Hide on map', (tester) async {
+    final g = await rigWithMembers(tester);
+    final m = g.map.members.firstWhere((m) => m.name == 'iPhone');
+    MapMember? asked;
+    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(key: const ValueKey('open'), onPressed: () => showMemberSheet(c, state: g.map, member: m, fmt: const Fmt(UnitSystem.imperial), from: (lat: 43.58, lon: -116.20), onDirections: (x) => asked = x), child: const Text('open')))));
+    await tapKey(tester, g, 'open');
+    expect(find.text('iPhone'), findsOneWidget);
+    expect(find.text('Family'), findsOneWidget);
+    expect(find.text('Sharing location · now'), findsOneWidget);
+    expect(find.textContaining('mi away'), findsOneWidget);
+    await tapKey(tester, g, 'member-directions');
+    expect(asked?.dev, 'iph');
+    await tapKey(tester, g, 'open');
+    await tapKey(tester, g, 'member-hide');
+    expect(g.map.members.map((m) => m.name), isNot(contains('iPhone')));
+    await g.dispose(tester);
+  });
+
+  test('the members layer\'s style: a source and layers for dots, areas, initials and labels, all reading the member\'s colour', () {
+    final ids = [for (final l in groupMemberLayers()) l['id']];
+    expect(ids, [kGroupAreaFill, kGroupAreaLine, kGroupDots, kGroupInitials, kGroupLabels]);
+    for (final l in groupMemberLayers()) {
+      expect(l['source'], kGroupMembersSource);
+    }
+    expect(groupMemberLayers().firstWhere((l) => l['id'] == kGroupDots)['paint'], containsPair('circle-color', ['get', 'color']));
+    expect(groupTapLayers, containsAll([kGroupDots, kGroupAreaFill]));
+  });
+
+  // ---- the location feed ----
+  Fix fix(double lat, double lon, DateTime t) => Fix(lat: lat, lon: lon, accuracyM: 8, time: t);
+
+  test('a fix is due after 100 m and 30 s, or after the 15 minute heartbeat', () {
+    final t0 = DateTime(2026, 12, 9, 12);
+    final a = fix(43.6, -116.2, t0);
+    bool due(Fix f, Duration after, {bool heartbeat = false}) => GroupsLocationFeed.due(last: a, lastAt: t0, fix: f, now: t0.add(after), heartbeat: heartbeat);
+    final near = fix(43.6003, -116.2, t0); // about 33 m
+    final far = fix(43.6012, -116.2, t0); // about 133 m
+    expect(GroupsLocationFeed.due(last: null, lastAt: null, fix: a, now: t0), isTrue, reason: 'the first fix goes at once');
+    expect(due(far, const Duration(seconds: 10)), isFalse, reason: 'moved, but not 30 s yet');
+    expect(due(far, const Duration(seconds: 31)), isTrue);
+    expect(due(near, const Duration(minutes: 5)), isFalse, reason: 'not 100 m');
+    expect(due(a, const Duration(minutes: 14), heartbeat: true), isFalse, reason: 'still, and not 15 minutes');
+    expect(due(a, const Duration(minutes: 15), heartbeat: true), isTrue, reason: 'the heartbeat when still');
+  });
+
+  test('the feed sends while some group is shared with, with the rule, and stops when none is', () async {
+    var now = DateTime(2026, 12, 9, 12);
+    final changes = ChangeNotifier();
+    Fix? current;
+    var sharing = false;
+    final sent = <Fix>[];
+    final timers = <_Tick>[];
+    final feed = GroupsLocationFeed(
+      fixes: changes,
+      currentFix: () => current,
+      sharingOn: () => sharing,
+      send: (f) async => sent.add(f),
+      clock: () => now,
+      every: (d, run) {
+        expect(d, GroupsLocationFeed.kCheckEvery);
+        final t = _Tick(run);
+        timers.add(t);
+        return t;
+      },
+    );
+    Future<void> fixAt(double lat, double lon) async {
+      current = fix(lat, lon, now);
+      changes.notifyListeners();
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    feed.attach();
+    await fixAt(43.6, -116.2);
+    expect(sent, isEmpty, reason: 'nothing is sent while no group is shared with');
+    expect(timers, isEmpty);
+
+    sharing = true;
+    feed.onSharingChanged();
+    await Future<void>.delayed(Duration.zero);
+    expect(sent, hasLength(1), reason: 'sharing just turned on: the fix goes at once');
+    expect(timers, hasLength(1));
+
+    now = now.add(const Duration(seconds: 40));
+    await fixAt(43.6015, -116.2);
+    expect(sent, hasLength(2), reason: 'moved 167 m after 40 s');
+
+    now = now.add(const Duration(seconds: 40));
+    await fixAt(43.6016, -116.2);
+    expect(sent, hasLength(2), reason: 'moved 11 m only');
+
+    now = now.add(const Duration(minutes: 14));
+    timers.single.fire();
+    await Future<void>.delayed(Duration.zero);
+    expect(sent, hasLength(2), reason: 'not 15 minutes since the last send');
+    now = now.add(const Duration(minutes: 2));
+    timers.single.fire();
+    await Future<void>.delayed(Duration.zero);
+    expect(sent, hasLength(3), reason: 'the heartbeat, standing still');
+
+    sharing = false;
+    feed.onSharingChanged();
+    expect(timers.single.cancelled, isTrue);
+    now = now.add(const Duration(minutes: 5));
+    await fixAt(43.7, -116.2);
+    expect(sent, hasLength(3));
+    feed.detach();
+  });
+}
+
+class _Tick implements Timer {
+  _Tick(this.run);
+
+  final void Function() run;
+  bool cancelled = false;
+
+  void fire() => run();
+
+  @override
+  void cancel() => cancelled = true;
+  @override
+  bool get isActive => !cancelled;
+  @override
+  int get tick => 0;
+}
+
+void _extraMap() {
+  testWidgets('an approximate member whose accuracy says the area is wider is drawn that wide', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('j', 'Jake')])
+      ..positions['g1'] = [position('j', 'Jake', precision: 'approx', acc: 4000)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    final area = (g.map.geoJson()['features'] as List).cast<Map>().firstWhere((x) => (x['geometry'] as Map)['type'] == 'Polygon');
+    final ring = ((area['geometry'] as Map)['coordinates'] as List).first as List;
+    expect(distanceM(43.6, -116.2, (ring[0] as List)[1] as double, (ring[0] as List)[0] as double), closeTo(2000, 40));
+    await g.dispose(tester);
+  });
+}

@@ -1,4 +1,4 @@
-# Native layer of Cache voice: espeak-ng (static, English phonemes only) plus the small bridge in cache_voice.c, in ONE shared library.
+# Native layer of Cache voice: espeak-ng (static, English phonemes only) plus the small bridge in cache_voice.c, in ONE shared library (a static one on iPhone).
 # Built by the Android Gradle Plugin for apps, or directly (scripts/build-linux.sh) for Linux tests.
 #
 # espeak-ng is compiled here from the submodule's sources instead of through its own CMake project (which also builds the
@@ -38,7 +38,14 @@ endfunction()
 cv_espeak_config()
 
 set(ES ${ESPEAK_DIR}/src/libespeak-ng)
-add_library(cache_voice SHARED
+# Shared library on Android and Linux; on Apple (iPhone) a static one that the app links in (ios/build-native.sh merges it with ucd)
+# and that Dart finds with DynamicLibrary.process().
+if(APPLE)
+  set(CV_LIBRARY_TYPE STATIC)
+else()
+  set(CV_LIBRARY_TYPE SHARED)
+endif()
+add_library(cache_voice ${CV_LIBRARY_TYPE}
   cache_voice.c
   # espeak-ng's libespeak-ng/CMakeLists.txt list, with USE_ASYNC/MBROLA/KLATT/SPEECHPLAYER off
   ${ES}/common.c ${ES}/mnemonics.c ${ES}/error.c ${ES}/ieee80.c
@@ -62,6 +69,11 @@ target_compile_definitions(cache_voice PRIVATE
 )
 target_compile_options(cache_voice PRIVATE -fwrapv)
 target_link_libraries(cache_voice PRIVATE ucd m)
-# Export only cv_* (cache_voice.map).
-target_link_options(cache_voice PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cache_voice.map")
-set_target_properties(cache_voice PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cache_voice.map)
+# Export only cv_* (cache_voice.map). Not for the static Apple library: it has no link step and the GNU option does not exist there.
+if(APPLE)
+  # The iOS SDK does not declare the endian.h helpers espeak-ng uses (le16toh and the like).
+  target_compile_options(cache_voice PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/cv_apple_endian.h)
+else()
+  target_link_options(cache_voice PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cache_voice.map")
+  set_target_properties(cache_voice PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cache_voice.map)
+endif()

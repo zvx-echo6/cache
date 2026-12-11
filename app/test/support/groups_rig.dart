@@ -1,0 +1,246 @@
+
+import 'package:cache/groups/groups_controller.dart';
+import 'package:cache/groups/groups_env.dart';
+import 'package:cache/groups/groups_map_state.dart';
+import 'package:cache/sharing/link_scan.dart';
+import 'package:cache/sharing/nearby.dart';
+import 'package:cache/sharing/sharing_state.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'settings_rig.dart';
+import 'sync_fake.dart';
+
+/// The engine's group calls, answered from lists a test sets: a fake SharingState's engine for the Groups screens.
+class GroupsFake extends FakeSync {
+  int rev = 1, positionsRev = 1;
+
+  /// The time the fake's codes expire from (a render fixes it).
+  DateTime Function() clock = DateTime.now;
+
+  /// `groups` rows: {group, name, members, admin, version, location: {state, precision, paused_until}, events}.
+  final List<Map<String, Object?>> groups = [];
+  final Map<String, List<Map<String, Object?>>> members = {};
+  final Map<String, List<Map<String, Object?>>> positions = {};
+  final List<Map<String, Object?>> invites = [];
+  final List<Map<String, Object?>> nearby = [];
+
+  /// What `group_make_admin` was asked (the call exists in the engine once the groups-gaps lane lands).
+  final List<Map<String, Object?>> madeAdmin = [];
+
+  /// A refusal the next call of that method throws (the engine's plain message).
+  final Map<String, String> refuse = {};
+
+  void bump() => rev++;
+
+  Map<String, Object?> add(String id, String name, {bool admin = true, String state = 'off', String precision = 'approx', int? pausedUntil, List<Map<String, Object?>>? who}) {
+    final g = <String, Object?>{
+      'group': id,
+      'name': name,
+      'members': who?.length ?? 1,
+      'admin': admin,
+      'version': 1,
+      'location': {'state': state, 'precision': precision, 'paused_until': pausedUntil},
+      'events': <Object?>[],
+    };
+    groups.add(g);
+    members[id] = who ?? [{'dev': 'me', 'name': 'Test phone', 'admin': admin, 'added_at': 1700000000000, 'this_device': true}];
+    bump();
+    return g;
+  }
+
+  Map<String, Object?> _group(Object? id) => groups.firstWhere((g) => g['group'] == id);
+
+  @override
+  Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    final why = refuse.remove(method);
+    if (why != null) throw CacheSearchException('refused', why);
+    switch (method) {
+      case 'status':
+        return {...await super.call(method, args), 'groups_rev': rev, 'positions_rev': positionsRev};
+      case 'groups':
+        calls.add(method);
+        return {'groups': [for (final g in groups) Map<String, Object?>.of(g)]};
+      case 'group_members':
+        calls.add(method);
+        return {'group': args['group'], 'members': members[args['group']] ?? []};
+      case 'group_invites':
+        calls.add(method);
+        return {'invites': invites};
+      case 'group_positions':
+        calls.add(method);
+        return {'group': args['group'], 'rev': positionsRev, 'positions': positions[args['group']] ?? []};
+      case 'group_create':
+        await super.call(method, args);
+        final id = 'g${groups.length + 1}';
+        add(id, args['name'] as String);
+        return {'ok': true, 'group': id};
+      case 'group_set_location':
+        await super.call(method, args);
+        final g = _group(args['group']);
+        final loc = Map<String, Object?>.of(g['location']! as Map<String, Object?>);
+        if (args['on'] == true) loc['state'] = 'sharing';
+        if (args['on'] == false) loc['state'] = 'off';
+        if (args['precision'] != null) loc['precision'] = args['precision'];
+        if (args.containsKey('paused_until')) {
+          loc['paused_until'] = args['paused_until'];
+          if (args['paused_until'] != null) loc['state'] = 'paused';
+        }
+        if (args['on'] == true && args['paused_until'] == null) loc['paused_until'] = null;
+        g['location'] = loc;
+        bump();
+        return {'ok': true, 'group': args['group'], 'location': loc};
+      case 'group_pause_all':
+        await super.call(method, args);
+        for (final g in groups) {
+          final loc = Map<String, Object?>.of(g['location']! as Map<String, Object?>);
+          if (loc['state'] != 'off') {
+            loc['state'] = args['paused_until'] == null ? 'sharing' : 'paused';
+            loc['paused_until'] = args['paused_until'];
+          }
+          g['location'] = loc;
+        }
+        bump();
+        return {'ok': true};
+      case 'group_invite_code':
+        await super.call(method, args);
+        return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
+      case 'group_join_code':
+        await super.call(method, args);
+        final id = 'joined${groups.length}';
+        add(id, 'Family', admin: false, who: [
+          {'dev': 'adm', 'name': 'Matt\'s Pixel', 'admin': true, 'added_at': 1700000000000, 'this_device': false},
+          {'dev': 'me', 'name': 'Test phone', 'admin': false, 'added_at': 1700000000000, 'this_device': true},
+        ]);
+        return {'ok': true, 'group': id};
+      case 'group_invite_nearby':
+        await super.call(method, args);
+        return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': clock().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
+      case 'group_answer':
+        await super.call(method, args);
+        if (args['join'] == true) {
+          final id = 'joined${groups.length}';
+          add(id, 'Family', admin: false, who: [
+            {'dev': 'adm', 'name': 'Matt\'s Pixel', 'admin': true, 'added_at': 1700000000000, 'this_device': false},
+            {'dev': 'me', 'name': 'Test phone', 'admin': false, 'added_at': 1700000000000, 'this_device': true},
+          ]);
+          invites.clear();
+          return {'ok': true, 'group': id};
+        }
+        invites.clear();
+        return {'ok': true};
+      case 'group_leave':
+        await super.call(method, args);
+        groups.removeWhere((g) => g['group'] == args['group']);
+        bump();
+        return {'ok': true};
+      case 'group_remove':
+        await super.call(method, args);
+        members[args['group']]?.removeWhere((m) => m['dev'] == args['dev']);
+        _group(args['group'])['version'] = (_group(args['group'])['version']! as int) + 1;
+        bump();
+        return {'ok': true};
+      case 'group_add_linked':
+        await super.call(method, args);
+        members[args['group']]?.add({'dev': args['peer'], 'name': 'Added', 'admin': false, 'added_at': 1700000000000, 'this_device': false});
+        _group(args['group'])['version'] = (_group(args['group'])['version']! as int) + 1;
+        bump();
+        return {'ok': true};
+      case 'group_make_admin':
+        await super.call(method, args);
+        madeAdmin.add(Map.of(args));
+        for (final m in members[args['group']] ?? const <Map<String, Object?>>[]) {
+          if (m['dev'] == args['dev']) m['admin'] = true;
+        }
+        bump();
+        return {'ok': true};
+      case 'group_report_position':
+        return super.call(method, args);
+      case 'nearby_list':
+        return {'devices': nearby};
+      default:
+        return super.call(method, args);
+    }
+  }
+}
+
+Map<String, Object?> member(String dev, String name, {bool admin = false, bool me = false}) => {'dev': dev, 'name': name, 'admin': admin, 'added_at': 1700000000000, 'this_device': me};
+
+Map<String, Object?> position(String dev, String name, {String state = 'live', String precision = 'exact', double? lat = 43.6, double? lon = -116.2, double acc = 10, DateTime? at, DateTime? until, bool me = false}) => {
+  'dev': dev,
+  'name': name,
+  'this_device': me,
+  'state': state,
+  'precision': precision,
+  'lat': lat,
+  'lon': lon,
+  'acc': acc,
+  't': (at ?? DateTime.now()).millisecondsSinceEpoch ~/ 1000,
+  'until': until == null ? null : until.millisecondsSinceEpoch ~/ 1000,
+  'hops': 0,
+};
+
+/// A SharingState on [GroupsFake], with the groups controller, the screens' environment and the map state over it.
+class GroupsRig {
+  GroupsRig._(this.r);
+
+  final SettingsRig r;
+  final GroupsFake fake = GroupsFake();
+  late final SharingState sharing;
+  late final GroupsController groups;
+  late final GroupsEnv env;
+  late final GroupsMapState map;
+  DateTime clock = DateTime.now();
+
+  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv}) async {
+    final r = await SettingsRig.create(tester);
+    final g = GroupsRig._(r);
+    g.fake.clock = () => g.clock;
+    g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake);
+    await tester.runAsync(g.sharing.setUp);
+    return g;
+  }
+
+  /// Builds the controller and the rest once the fake's groups are set.
+  Future<void> start(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, NearbyController Function()? nearby}) async {
+    groups = GroupsController(sharing, clock: () => clock);
+    env = makeEnv?.call(groups) ?? GroupsEnv(groups: groups, scanner: null, nearby: nearby, confirmLock: null, ios: false);
+    map = GroupsMapState(groups, clock: () => clock);
+    await settle(tester);
+  }
+
+  /// Lets the fake's answers arrive (real time, a moment), then draws a frame.
+  Future<void> settle(WidgetTester tester, {int ms = 40}) async {
+    await tester.runAsync(() => Future<void>.delayed(Duration(milliseconds: ms)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+  }
+
+  Future<void> dispose(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    map.dispose();
+    groups.dispose();
+    sharing.dispose();
+    await r.dispose(tester);
+  }
+}
+
+/// A camera that reads [code] as soon as its screen opens (a test has no camera).
+class FakeLinkScanner implements LinkScanner {
+  FakeLinkScanner(this.code);
+
+  final String code;
+  bool opened = false;
+
+  @override
+  Widget view({required void Function(String text) onText, required void Function(ScanProblem problem) onProblem}) {
+    opened = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => onText(code));
+    return const ColoredBox(color: Colors.black);
+  }
+
+  @override
+  Future<void> openSettings() async {}
+}

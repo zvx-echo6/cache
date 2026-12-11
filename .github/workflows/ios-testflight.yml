@@ -472,6 +472,11 @@ jobs:
       - name: Seed the build hooks
         if: steps.native.outcome == 'success'
         run: bash .github/scripts/seed-native-assets.sh "${{ steps.native.outputs.dir }}" app macos-arm64 ios-arm64
+      - name: Navigation voice native library (espeak-ng)
+        if: hashFiles('packages/cache_voice/ios/build-native.sh') != ''
+        run: |
+          git submodule update --init --depth 1 packages/cache_voice/third_party/espeak-ng
+          packages/cache_voice/ios/build-native.sh "$RUNNER_TEMP/voice-build"
       - name: Flutter packages and Pods
         working-directory: app
         env:

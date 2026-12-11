@@ -91,7 +91,7 @@ class AssistantPage extends StatelessWidget {
               ]);
         final count = deps.chat.store?.list().length ?? 0;
         return SettingsPage(
-          title: 'Cache model and web search',
+          title: 'Ask settings',
           children: [
             SettingsGroup(
               label: 'Model',
@@ -115,6 +115,7 @@ class AssistantPage extends StatelessWidget {
                 ApiKeyShortcutRow(deps: deps, providerId: 'kagi'),
               ],
             ),
+            const NoteText('Keys are added in Settings > Advanced > API keys.'),
             SettingsGroup(label: 'Location', rows: [UseMyLocationRow(location: deps.location)]),
             SettingsGroup(
               label: 'Conversations',

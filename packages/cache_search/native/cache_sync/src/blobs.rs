@@ -51,6 +51,18 @@ impl Blobs {
         self.run(move |s| s.add_path_tagged(&path, ImportMode::Reference, &tag).map(|a| a.hash)).await
     }
 
+    /// Records the file at `path` in place without tagging it; the hash is held against garbage collection until the value is dropped.
+    pub async fn add_path_ref_held(&self, path: &Path) -> Result<cache_store::Added> {
+        let path = path.to_path_buf();
+        self.run(move |s| s.add_path(&path, ImportMode::Reference)).await
+    }
+
+    /// Whether the first piece of the file can really be read and verified now: the file is held, and the file a reference points at
+    /// can be opened and still has the content. (`is_complete` only looks at the stored size and time.)
+    pub async fn readable(&self, hash: Hash) -> bool {
+        self.run(move |s| s.encode_ranges_to_vec(&hash, &cache_store::ChunkRanges::from(cache_store::ChunkNum(0)..cache_store::ChunkNum(1))).map(|_| ())).await.is_ok()
+    }
+
     /// Copies the file at `path` into the store. The hash is held against garbage collection until the returned value is dropped.
     pub async fn add_path_copy_held(&self, path: &Path) -> Result<cache_store::Added> {
         let path = path.to_path_buf();

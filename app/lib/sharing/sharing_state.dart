@@ -17,6 +17,7 @@ import '../platform/app_log.dart';
 import '../platform/multicast_lock.dart';
 import '../platform/bluetooth.dart';
 import 'bluetooth_session.dart';
+import 'groups_models.dart';
 import 'identity_keep.dart';
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
@@ -61,6 +62,7 @@ class SharingState extends ChangeNotifier {
     Timer Function(Duration after, void Function() run)? timer,
     List<String> Function()? drainLog,
     Timer Function(Duration every, void Function() run)? every,
+    Timer Function(Duration every, void Function() run)? positionsEvery,
     CoreTransport? remote,
     InstallMarkerStore? installMarker,
     IdentityKeepStore? identityKeep,
@@ -70,6 +72,7 @@ class SharingState extends ChangeNotifier {
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
        _every = every ?? ((d, run) => Timer.periodic(d, (_) => run())),
+       _positionsEvery = positionsEvery ?? ((d, run) => Timer.periodic(d, (_) => run())),
        // Reticulum runs on Android, Linux and iOS, not in a browser.
        _reticulum = reticulum ?? (!kIsWeb && (Platform.isAndroid || Platform.isLinux || Platform.isIOS)),
        // Android needs a multicast lock held while it runs; nothing else does.
@@ -176,6 +179,7 @@ class SharingState extends ChangeNotifier {
   /// never calls into Dart; the lines are asked for.
   final List<String> Function() _drainLog;
   final Timer Function(Duration every, void Function() run) _every;
+  final Timer Function(Duration every, void Function() run) _positionsEvery;
   /// How often the engine's lines are taken while a start is running (so a start that hangs leaves its last step in the log).
   static const Duration kDrainEvery = Duration(seconds: 1);
 
@@ -542,6 +546,126 @@ class SharingState extends ChangeNotifier {
 
   /// What this device calls the linked device [peer].
   Future<void> renamePeer(String peer, String name) => _call('set_peer_name', {'peer': peer, 'name': name});
+
+  // ---- Groups: the engine's `group_*` calls (see groups_models.dart for the values). The engine needs Reticulum, so these fail
+  // with its reason where there is none; each throws a CacheSearchException with the engine's plain message when refused. ----
+
+  /// The counter `status` gives for what `groups`, `group_members` and `group_invites` answer: a change means ask again. Null before
+  /// the engine has said.
+  int? get groupsRev => (status['groups_rev'] as num?)?.toInt();
+
+  /// The counter `status` gives for what `group_positions` answers.
+  int? get positionsRev => (status['positions_rev'] as num?)?.toInt();
+
+  /// How often [positions] asks the engine whether the positions changed while someone listens.
+  static const kPositionsEvery = Duration(seconds: 2);
+
+  /// The groups this device is in.
+  Future<List<Group>> groups() async => Group.listFrom(await _driver.callQuiet('groups'));
+
+  /// A new group with this device as its only member and admin; its id.
+  Future<String> createGroup(String name) async => (await _call('group_create', {'name': name}))['group'] as String;
+
+  /// The members of [group].
+  Future<List<GroupMember>> groupMembers(String group) async => GroupMember.listFrom(await _driver.callQuiet('group_members', {'group': group}));
+
+  /// Renames [group] (admin only).
+  Future<void> renameGroup(String group, String name) => _call('group_rename', {'group': group, 'name': name});
+
+  /// Adds a linked device [peer] to [group] at once (admin only).
+  Future<void> addLinkedToGroup(String group, String peer) => _call('group_add_linked', {'group': group, 'peer': peer});
+
+  /// A code for [group], good for 15 minutes for any number of devices (admin only).
+  Future<GroupInviteCode> groupInviteCode(String group) async => GroupInviteCode.fromJson(await _call('group_invite_code', {'group': group}));
+
+  /// Joins with a code someone showed; waits while the engine listens for the admin (up to about a minute), then gives the group's id.
+  Future<String> joinGroupWithCode(String code) async => (await _call('group_join_code', {'code': code}))['group'] as String;
+
+  /// Invites the nearby device [nearbyId] (from the Nearby list) to [group] (admin only). Waits for the other device to show the
+  /// words; the person checks they match on both phones, then [confirmGroupInvite].
+  Future<GroupNearbyInvite> inviteNearbyToGroup(String group, String nearbyId) async =>
+      GroupNearbyInvite.fromJson(await _call('group_invite_nearby', {'group': group, 'nearby_id': nearbyId}));
+
+  /// The inviter checked that the three words match: only now will the other device's join be taken.
+  Future<void> confirmGroupInvite(String invite) => _call('group_invite_confirm', {'invite': invite});
+
+  /// The Nearby invites this device was given.
+  Future<List<GroupInvite>> groupInvites() async => GroupInvite.listFrom(await _driver.callQuiet('group_invites'));
+
+  /// Answers a Nearby invite: join (waits for the inviter's tap on the words; gives the group's id) or not now (null).
+  Future<String?> answerGroupInvite(String invite, {required bool join}) async =>
+      (await _call('group_answer', {'invite': invite, 'join': join}))['group'] as String?;
+
+  /// Leaves [group]: dropped here at once. The only admin of a group with other members is refused until another device is made admin.
+  Future<void> leaveGroup(String group) => _call('group_leave', {'group': group});
+
+  /// Takes [dev] out of [group] (admin only; the app asks for the screen lock first).
+  Future<void> removeFromGroup(String group, String dev) => _call('group_remove', {'group': group, 'dev': dev});
+
+  /// What this device shares with [group]; what is left out stays as it was. [pausedUntil] pauses until that time; [clearPause] ends
+  /// a pause (with [pausedUntil] set, the pause wins). Answers the setting as it is now.
+  Future<GroupSharing> setGroupLocation(String group, {bool? on, GroupPrecision? precision, DateTime? pausedUntil, bool clearPause = false}) async {
+    final r = await _call('group_set_location', {
+      'group': group,
+      'on': ?on,
+      if (precision != null) 'precision': precision.wire,
+      if (pausedUntil != null) 'paused_until': pausedUntil.millisecondsSinceEpoch ~/ 1000 else if (clearPause) 'paused_until': null,
+    });
+    return GroupSharing.fromJson(r['location']);
+  }
+
+  /// Pauses location sharing with every group until [until] (the later end counts per group); null ends it.
+  Future<void> pauseAllGroups(DateTime? until) => _call('group_pause_all', {'paused_until': until == null ? null : until.millisecondsSinceEpoch ~/ 1000});
+
+  /// Gives the engine the phone's latest fix (the app feeds fixes, including in the background; the beat decides what is shared).
+  /// [accuracyM] in metres; [at] defaults to now on the engine's side.
+  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at}) => _driver.callQuiet('group_report_position', {
+    'lat': lat,
+    'lon': lon,
+    'acc': accuracyM,
+    if (at != null) 't': at.millisecondsSinceEpoch,
+  });
+
+  /// The positions in [group] now, with the counter they are at.
+  Future<GroupPositions> groupPositions(String group) async => GroupPositions.fromJson(await _driver.callQuiet('group_positions', {'group': group}));
+
+  /// The positions in [group]: the current rows at once, then again whenever the engine's `positions_rev` moves. It asks every
+  /// [kPositionsEvery], and only while the stream has a listener (the first one starts it, the last one leaving stops it). A failed
+  /// ask is an error event; the polling goes on.
+  Stream<List<GroupPosition>> positions(String group) {
+    Timer? timer;
+    int? seen;
+    var busy = false;
+    late final StreamController<List<GroupPosition>> controller;
+    Future<void> poll({required bool first}) async {
+      if (busy || controller.isClosed) return;
+      busy = true;
+      try {
+        final rev = first ? null : (((await _driver.callQuiet('status'))['positions_rev']) as num?)?.toInt();
+        if (first || rev == null || rev != seen) {
+          final got = await groupPositions(group);
+          seen = got.rev;
+          if (controller.hasListener && !controller.isClosed) controller.add(got.positions);
+        }
+      } catch (e, st) {
+        if (controller.hasListener && !controller.isClosed) controller.addError(e, st);
+      } finally {
+        busy = false;
+      }
+    }
+
+    controller = StreamController<List<GroupPosition>>(
+      onListen: () {
+        unawaited(poll(first: true));
+        timer = _positionsEvery(kPositionsEvery, () => unawaited(poll(first: false)));
+      },
+      onCancel: () {
+        timer?.cancel();
+        timer = null;
+      },
+    );
+    return controller.stream;
+  }
 
   /// Sync now: everything ("Sync all now").
   Future<void> syncNow() async {

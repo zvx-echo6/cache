@@ -3,13 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../browse/web/device_api.dart' show readRunInstallerAgain;
-import '../car/car_voice_access.dart';
-import '../discover/discover_state.dart';
-import '../discover/ui/wizard.dart' show openSetupAgain;
-import '../models/model_downloads.dart' show ModelDownloads, modelDownloadLine;
 import '../search/index_overview.dart';
 
-import '../nav/units.dart';
 import '../layout/adaptive.dart';
 import '../linux_ui.dart';
 import '../theme.dart';
@@ -17,19 +12,21 @@ import '../settings/app_settings.dart';
 import '../sharing/sharing_state.dart';
 import '../video/format.dart';
 import 'settings/appearance_page.dart';
-import 'settings/api_keys_page.dart';
-import 'settings/assistant_page.dart';
+import 'settings/advanced_page.dart';
 import 'settings/deps.dart';
-import 'settings/maps_page.dart';
+import 'settings/help_page.dart';
+import 'settings/more_modules_page.dart';
+import '../layout/layout_state.dart';
+import '../layout/modules.dart';
 import 'settings/notifications_page.dart';
 import 'settings/run_installer_card.dart';
 import 'settings/sharing_page.dart';
 import 'settings/storage_page.dart';
-import 'settings/weather_page.dart';
 import 'settings/widgets.dart';
 
-/// Settings: only things that can be changed, each row with its state in one line and opening one page. What's new and Credits
-/// and licences are in Library > Cache Documentation (1.1: each has one home).
+/// Settings: only what belongs to the whole app (Appearance, Notifications, Storage, Sharing and sync, More modules, Help, Advanced),
+/// each row with its state in one line and opening one page. What belongs to one module is in that module's own settings (its gear):
+/// Ask, Maps, Weather, Library, Groups. What's new and Credits and licences are in Library > Cache Documentation.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.deps, this.runInstallerAgain = readRunInstallerAgain});
 
@@ -60,57 +57,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// Settings > More modules, with Groups wired: off stops sharing in every group first, on sets up sharing.
+  Widget _moreModules(LayoutState layout) => buildSettingsMoreModules(d, layout);
+
   /// Opens a Settings page: beside the list on a tablet (the two panes), else as a page of its own.
   Future<void> _open(BuildContext context, String key, Widget page) async {
     await openDetail(context, key: key, builder: (_) => page);
     // Something may have been added or deleted on the page: measure again so every size agrees.
     if (mounted) d.hub.storage.measure();
-  }
-
-  /// "Gemma 4 E2B · web search off".
-  List<Part> _model() {
-    final app = d.app;
-    return joinParts([
-      if (app.loading != null)
-        const [Part('Loading…')]
-      else if (app.active == null && modelDownloadLine() != null)
-        [Part(modelDownloadLine()!)]
-      else if (app.active == null && app.resting != null)
-        // the chosen model, not in memory now (let go, or too big for the memory free at start): still the one chosen
-        [Part(app.headerName(app.resting!))]
-      else if (app.active == null)
-        const [Part('Choose a model', Tone.warn)]
-      else
-        [Part(app.headerName(app.active!))],
-      [Part(d.hub.webSearch.active ? 'web search on' : 'web search off')],
-    ]);
-  }
-
-  /// "Idaho Falls, Twin Falls · miles".
-  List<Part> _maps() {
-    if (d.maps.engine.problem != null) return const [Part('Not available', Tone.warn)];
-    final names = [for (final r in d.hub.regions?.local ?? const []) r.name];
-    final units = unitsForLocale(WidgetsBinding.instance.platformDispatcher.locale) == UnitSystem.imperial ? 'miles' : 'kilometers';
-    return joinParts([
-      [Part(names.isEmpty ? 'No regions yet' : names.join(', '))],
-      [Part(units)],
-    ]);
-  }
-
-  /// "All 6 working" or "2 need attention" (a source that is off is not either).
-  List<Part> _weather() {
-    final n = d.hub.weather.sourceCounts;
-    if (n.attention > 0) return [Part('${n.attention} need${n.attention == 1 ? 's' : ''} attention', Tone.warn)];
-    if (n.working == 0) return const [Part('Nothing on')];
-    return [Part('All ${n.working} working')];
-  }
-
-  /// "2 keys saved", "1 key needs attention", "No keys yet".
-  List<Part> _keys() {
-    final k = d.hub.apiKeys;
-    if (k.needAttention > 0) return [Part('${k.needAttention} ${k.needAttention == 1 ? 'key needs' : 'keys need'} attention', Tone.warn)];
-    final n = k.saved.length;
-    return [Part(n == 0 ? 'No keys yet' : '$n ${n == 1 ? 'key' : 'keys'} saved')];
   }
 
   /// "Serious alerts · quiet 10 PM–7 AM".
@@ -137,22 +91,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ]);
   }
 
-  /// "Linked to iPhone".
+  /// "2 linked devices". Sharing and sync is always on (core), so there is no "on" or "off": only who is linked.
   List<Part> _sharing(SharingState s) {
-    if (!s.enabled) return const [Part('Off')];
-    if (!s.running) return [Part(s.error ?? 'Starting…', s.error == null ? Tone.normal : Tone.warn)];
-    final peers = s.peers;
-    if (peers.isEmpty) return const [Part('Not linked yet')];
-    if (peers.length == 1) return [Part('Linked to ${peers.single['name'] ?? 'one device'}')];
-    return [Part('Linked to ${peers.length} devices')];
+    if (!s.enabled) return const [Part('No linked devices')];
+    if (!s.running && s.error != null) return [Part(s.error!, Tone.warn)];
+    return [Part(linkedDevicesLine(s.peers.length))];
   }
 
-  /// "Off" (not yet asked), "Blocked in the device's settings" (refused before), "On" (both granted). Words copied from the sharing
-  /// row ("Off"), the location row on the assistant page and the source switch ("On").
-  List<Part> _carVoice(CarVoiceAccess v) {
-    if (v.granted) return const [Part('On', Tone.ok)];
-    if (v.blocked) return const [Part("Blocked in the device's settings", Tone.warn)];
-    return const [Part('Off')];
+  /// "3 more, all off" / "3 more, 2 on".
+  String _moreLine(LayoutState layout) {
+    final n = layout.optionalOnCount;
+    return '${OptionalModule.values.length} more, ${n == 0 ? 'all off' : '$n on'}';
   }
 
   @override
@@ -161,8 +110,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return TwoPane(
       id: 'settings',
       listName: 'Settings',
-      initialKey: 'settings-model',
-      initial: (_) => AssistantPage(deps: d),
+      initialKey: 'settings-appearance',
+      initial: (_) => AppearancePage(app: d.app),
       list: Builder(builder: _list),
     );
   }
@@ -171,7 +120,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Settings'), actions: [?paneHideButton(context)]),
       body: ListenableBuilder(
-        listenable: Listenable.merge([d.app, d.maps, d.hub.changes, d.hub.weather, d.hub.apiKeys, ?d.hub.regions, ?ModelDownloads.shared, ?d.carVoice]),
+        listenable: Listenable.merge([d.app, d.maps, d.hub.changes, d.hub.weather, d.hub.apiKeys, ?d.hub.regions]),
         builder: (context, _) => ListView(
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
           children: [
@@ -179,30 +128,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             SettingsGroup(
               rows: [
                 SettingsRow(
-                  key: const ValueKey('settings-model'),
-                  icon: Icons.lightbulb_outline,
-                  title: 'Cache model and web search',
-                  status: _model(),
-                  selected: isPaneSelected(context, 'settings-model'),
-                  onTap: () => _open(context, 'settings-model', AssistantPage(deps: d)),
-                ),
-                SettingsRow(key: const ValueKey('settings-maps'), icon: Icons.map_outlined, title: 'Maps', status: _maps(), selected: isPaneSelected(context, 'settings-maps'),
-                  onTap: () => _open(context, 'settings-maps', MapsPage(deps: d))),
-                SettingsRow(
-                  key: const ValueKey('settings-weather'),
-                  icon: Icons.cloud_outlined,
-                  title: 'Weather and alerts',
-                  status: _weather(),
-                  selected: isPaneSelected(context, 'settings-weather'),
-                  onTap: () => _open(context, 'settings-weather', WeatherPage(deps: d)),
-                ),
-                SettingsRow(
-                  key: const ValueKey('settings-api-keys'),
-                  icon: Icons.key_outlined,
-                  title: 'API keys',
-                  status: _keys(),
-                  selected: isPaneSelected(context, 'settings-api-keys'),
-                  onTap: () => _open(context, 'settings-api-keys', ApiKeysScreen(deps: d)),
+                  key: const ValueKey('settings-appearance'),
+                  icon: Icons.contrast,
+                  title: 'Appearance',
+                  status: [Part(d.app.theme.label)],
+                  selected: isPaneSelected(context, 'settings-appearance'),
+                  onTap: () => _open(context, 'settings-appearance', AppearancePage(app: d.app)),
                 ),
                 SettingsRow(
                   key: const ValueKey('settings-notifications'),
@@ -229,52 +160,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       title: 'Sharing and sync',
                       status: _sharing(sharing),
                       selected: isPaneSelected(context, 'settings-sharing'),
-                  onTap: () => _open(context, 'settings-sharing', SharingPage(sharing: sharing, settingsSync: d.hub.settingsSync, onOpenItem: d.hub.openShareItem)),
+                      onTap: () => _open(context, 'settings-sharing', SharingPage(sharing: sharing, settingsSync: d.hub.settingsSync, onOpenItem: d.hub.openShareItem, groups: d.hub.groups)),
                     ),
                   ),
-                SettingsRow(
-                  key: const ValueKey('settings-appearance'),
-                  icon: Icons.contrast,
-                  title: 'Appearance',
-                  status: [Part(d.app.theme.label)],
-                  selected: isPaneSelected(context, 'settings-appearance'),
-                  onTap: () => _open(context, 'settings-appearance', AppearancePage(app: d.app)),
-                ),
               ],
             ),
-            // Voice search from the car: iPhone with the car screen only. Tapping asks iOS for the microphone and speech recognition; when
-            // one was refused before, it opens iOS's Settings for Cache.
-            if (d.carVoice case final v? when v.available)
+            if (d.layout case final layout?)
               Padding(
                 padding: const EdgeInsets.only(top: 12),
                 child: SettingsGroup(
                   rows: [
-                    SettingsRow(
-                      key: const ValueKey('settings-car-voice'),
-                      icon: Icons.mic_none,
-                      title: 'Search by voice from the car',
-                      status: _carVoice(v),
-                      onTap: () => unawaited(v.rowTapped()),
+                    ListenableBuilder(
+                      listenable: layout,
+                      builder: (context, _) => SettingsRow(
+                        key: const ValueKey('settings-more-modules'),
+                        icon: Icons.apps,
+                        title: 'More modules',
+                        status: [Part(_moreLine(layout))],
+                        selected: isPaneSelected(context, 'settings-more-modules'),
+                        onTap: () => _open(context, 'settings-more-modules', _moreModules(layout)),
+                      ),
                     ),
                   ],
                 ),
               ),
-            // The setup wizard again, with what is chosen now picked (Discover's first-run wizard).
-            if (DiscoverState.shared case final discover?)
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: SettingsGroup(
-                  rows: [
-                    SettingsRow(
-                      key: const ValueKey('settings-setup-again'),
-                      icon: Icons.restart_alt,
-                      title: 'Run setup again',
-                      status: const [Part('Your place, activities and a linked device')],
-                      onTap: () => openSetupAgain(context, discover),
-                    ),
-                  ],
-                ),
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: SettingsGroup(
+                rows: [
+                  SettingsRow(
+                    key: const ValueKey('settings-help'),
+                    icon: Icons.help_outline,
+                    title: 'Help',
+                    status: [Part(helpLine())],
+                    selected: isPaneSelected(context, 'settings-help'),
+                    onTap: () => _open(context, 'settings-help', const HelpPage()),
+                  ),
+                  SettingsRow(
+                    key: const ValueKey('settings-advanced'),
+                    icon: Icons.tune,
+                    title: 'Advanced',
+                    status: const [Part('API keys, logs, indexing speed')],
+                    selected: isPaneSelected(context, 'settings-advanced'),
+                    onTap: () => _open(context, 'settings-advanced', AdvancedPage(deps: d)),
+                  ),
+                ],
               ),
+            ),
             // While search indexes are being made or sealed for sync: the same progress bar as at the top of the Library.
             if (d.hub.indexing case final indexing?)
               Padding(

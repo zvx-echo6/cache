@@ -242,6 +242,8 @@ type AliveMap = Arc<Mutex<HashMap<LinkId, Alive>>>;
 struct Recovery {
     linker: Linker,
     me: DestinationHash,
+    /// The `lxmf.delivery` destination, announced alongside `me`.
+    lxmf: DestinationHash,
     schedule: Arc<Mutex<Schedule>>,
     schedule_generation: u64,
     /// When the node last announced because a link was lost, on each interface (the floor between two).
@@ -280,12 +282,7 @@ impl Recovery {
         };
         ids.sort();
         for (_, id) in ids {
-            let accepted = self
-                .linker
-                .handle
-                .announce_now(AnnounceNow { destination: self.me, target: AnnounceTarget::Interface(id), app_data: AnnounceAppData::Data(Default::default()) })
-                .await
-                .is_ok();
+            let accepted = crate::announce_both(&self.linker.handle, self.me, self.lxmf, AnnounceTarget::Interface(id)).await;
             let mut policy = self.schedule.lock().unwrap();
             if policy.is_node(self.schedule_generation) {
                 policy.announced(id, std::time::Instant::now(), accepted, rand::random());
@@ -335,14 +332,14 @@ impl Recovery {
     }
 }
 
-pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64) {
+pub(crate) async fn run(linker: Linker, me: DestinationHash, lxmf: DestinationHash, schedule: Arc<Mutex<Schedule>>, schedule_generation: u64) {
     let mut tick = tokio::time::interval(SUP_POLL);
     // The devices a move is being made for now, and how the last tries went.
     let working: Arc<Mutex<HashMap<[u8; 32], Attempt>>> = Arc::default();
     let busy: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
     let probing: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
     let wake = linker.state.lock().unwrap().sup_wake.clone();
-    let recovery = Recovery { linker: linker.clone(), me, schedule: schedule.clone(), schedule_generation, last_announce: Arc::default() };
+    let recovery = Recovery { linker: linker.clone(), me, lxmf, schedule: schedule.clone(), schedule_generation, last_announce: Arc::default() };
     let alive: AliveMap = Arc::default();
     let mut rx_seen: HashMap<InterfaceId, u64> = HashMap::new();
     // The interfaces that were online when last looked at, each with the epoch of its attachment (an entry point that reconnected
@@ -373,6 +370,12 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, schedule: Arc<Mutex
             .map(|i| i.snapshot.id)
             .collect();
         rx_seen.retain(|id, _| present.contains(id));
+        // Entry interfaces the entry monitor found lost that this loop never saw online are lost interfaces all the same.
+        let unseen = std::mem::take(&mut linker.state.lock().unwrap().lost_unseen);
+        if !unseen.is_empty() {
+            interface_lost(&recovery, &unseen, &present).await;
+            probe_wanted = true;
+        }
         if let Some(was) = &before {
             let lost: Vec<(InterfaceId, u64)> = was.difference(&online).copied().collect();
             if !lost.is_empty() {

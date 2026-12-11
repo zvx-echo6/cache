@@ -15,6 +15,7 @@ arc-swap = { version = "=1.9.3", optional = true, default-features = false }
 tracing = { version = "=0.1.44", optional = true, default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "=0.3.23", optional = true, default-features = false, features = ["registry"] }
 cache_store = { path = "../cache_store" }
+cache_groups = { path = "../cache_groups" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
 n0-future = "0.3"
 serde.workspace = true

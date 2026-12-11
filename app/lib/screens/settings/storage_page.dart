@@ -14,8 +14,6 @@ import '../../theme.dart';
 import '../../platform/server_log.dart';
 import '../../platform/share_or_copy.dart' show shareTextOrCopy;
 import '../../video/format.dart';
-import '../../weather/catalogue.dart' show isAllowedAddress;
-import '../../weather/weather_state.dart';
 import 'deps.dart';
 import 'widgets.dart';
 
@@ -35,14 +33,10 @@ class _StoragePageState extends State<StoragePage> {
   StorageUsage get u => d.hub.storage;
   bool _cleaning = false;
 
-  /// In a browser: Cache Server's own log, whose level the Advanced row shows.
-  late final ServerLog? _serverLog = linuxUi ? ServerLog() : null;
-
   @override
   void initState() {
     super.initState();
     u.measure();
-    _serverLog?.refresh();
   }
 
   /// A list was opened to delete from: measure again when it closes.
@@ -71,7 +65,7 @@ class _StoragePageState extends State<StoragePage> {
     final k = context.t;
     final s = d.hub.settings;
     return ListenableBuilder(
-      listenable: Listenable.merge([u, s, ?_serverLog]),
+      listenable: Listenable.merge([u, s]),
       builder: (context, _) {
         final kinds = u.kinds;
         final colors = _colors(k);
@@ -154,11 +148,6 @@ class _StoragePageState extends State<StoragePage> {
                   for (var i = 0; i < kinds.length; i++) _kind(kinds[i], colors[i % colors.length]),
                 ],
               ),
-            AdvancedRow(
-              key: const ValueKey('storage-advanced'),
-              status: linuxUi ? 'Log: ${logLevelTitle(_serverLog?.level ?? appLog.level)}' : 'Background indexing: ${s.indexingNormal ? 'Normal' : 'Gentle'} · Log: ${logLevelTitle(appLog.level)}',
-              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => IndexingSpeedPage(settings: s, weather: d.hub.weather, serverLog: _serverLog, recording: d.recording))).then((_) => _serverLog?.refresh()),
-            ),
           ],
         );
       },
@@ -239,12 +228,14 @@ class _Bar extends StatelessWidget {
   }
 }
 
-/// Settings > Storage > Advanced: how fast search indexes are made in the background (either way the work eases off when the
-/// device warms up, the battery is low or the person is using Cache, and stops while the model writes an answer), and Cache's
-/// own log: how much it keeps, Share log and Clear log; and the Source list address, where the list of weather and alerts sources
-/// comes from.
+/// Settings > Advanced (below the API keys row): how fast search indexes are made in the background (either way the work eases off
+/// when the device warms up, the battery is low or the person is using Cache, and stops while the model writes an answer), Technical
+/// recording, and Cache's own log: how much it keeps, Share log and Clear log. [top] is shown above them (the API keys row).
 class IndexingSpeedPage extends StatefulWidget {
-  const IndexingSpeedPage({super.key, required this.settings, this.log, this.weather, this.serverLog, this.recording});
+  const IndexingSpeedPage({super.key, required this.settings, this.log, this.serverLog, this.recording, this.top});
+
+  /// Shown first on the page (the API keys row).
+  final Widget? top;
 
   final AppSettings settings;
   final AppRecording? recording;
@@ -252,8 +243,6 @@ class IndexingSpeedPage extends StatefulWidget {
   /// The log (the app's own by default).
   final AppLog? log;
 
-  /// Weather and alerts, for the Source list address (left out where there is none).
-  final WeatherState? weather;
 
   /// In a browser: Cache Server's own log, which the log rows then use (a browser has no log file). Null on a phone.
   final ServerLog? serverLog;
@@ -284,7 +273,6 @@ String _technicalRecordingStatus(AppRecordingStatus status) {
 
 class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
   AppSettings get settings => widget.settings;
-  WeatherState? get weather => widget.weather;
   late final ServerLog? _server = widget.serverLog ?? (linuxUi ? ServerLog() : null);
 
   @override
@@ -307,20 +295,6 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
     if (context.mounted) say(context, ok ? 'Log cleared' : "Couldn't clear the log.");
   }
 
-  /// Asks for the address of the source list; Use the default puts the published one back. An address that is not https is refused.
-  Future<void> _changeSourceList(BuildContext context, WeatherState w) async {
-    final r = await showDialog<(String, String)>(context: context, builder: (_) => _SourceListDialog(initial: w.catalogueUrl));
-    if (r == null) return;
-    if (r.$1 == 'save') {
-      final u = Uri.tryParse(r.$2);
-      if (u == null || !isAllowedAddress(u)) {
-        if (context.mounted) say(context, 'Enter an address that starts with https://');
-        return;
-      }
-    }
-    await w.setCatalogueUrl(r.$1 == 'default' ? null : r.$2);
-  }
-
   @override
   Widget build(BuildContext context) {
     final k = context.t;
@@ -328,7 +302,7 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
     final server = _server;
     final recording = widget.recording;
     return ListenableBuilder(
-      listenable: Listenable.merge([settings, log, ?server, ?weather, ?recording]),
+      listenable: Listenable.merge([settings, log, ?server, ?recording]),
       builder: (context, _) {
         final level = server?.level ?? log.level;
         Widget choice(String key, String title, String status, bool normal) => SettingsRow(
@@ -342,6 +316,7 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
         return SettingsPage(
           title: 'Advanced',
           children: [
+            ?widget.top,
             if (!linuxUi)
               SettingsGroup(
               label: 'Background indexing speed',
@@ -424,25 +399,6 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
                 ),
               ],
             ),
-            if (weather case final w?) ...[
-              SettingsGroup(
-                label: 'Weather and alerts',
-                rows: [
-                  SettingsRow(
-                    key: const ValueKey('source-list-address'),
-                    icon: Icons.link,
-                    title: 'Source list address',
-                    status: [
-                      Part(settings.catalogueUrl == null ? 'Default · ${w.catalogueUrl}' : w.catalogueUrl),
-                      if (w.catalogueErrors[w.catalogueUrl] case final e?) Part(' · $e', Tone.warn),
-                    ],
-                    statusLines: 3,
-                    onTap: () => _changeSourceList(context, w),
-                  ),
-                ],
-              ),
-              const NoteText('Where Cache gets the list of weather and alerts sources. Change it only if someone gives you another address.'),
-            ],
           ],
         );
       },
@@ -450,33 +406,3 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
   }
 }
 
-/// Asks for the source list's address. Answers ("save", address) or ("default", ""), or nothing when cancelled.
-class _SourceListDialog extends StatefulWidget {
-  const _SourceListDialog({required this.initial});
-
-  final String initial;
-
-  @override
-  State<_SourceListDialog> createState() => _SourceListDialogState();
-}
-
-class _SourceListDialogState extends State<_SourceListDialog> {
-  late final TextEditingController _ctl = TextEditingController(text: widget.initial);
-
-  @override
-  void dispose() {
-    _ctl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Source list address'),
-    content: TextField(key: const ValueKey('source-list-field'), controller: _ctl, keyboardType: TextInputType.url, autocorrect: false, style: const TextStyle(fontFamily: 'monospace', fontSize: 14)),
-    actions: [
-      TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
-      TextButton(key: const ValueKey('source-list-default'), onPressed: () => Navigator.pop(context, ('default', '')), child: const Text('Use the default')),
-      TextButton(key: const ValueKey('source-list-save'), onPressed: () => Navigator.pop(context, ('save', _ctl.text.trim())), child: const Text('Save')),
-    ],
-  );
-}

@@ -123,4 +123,7 @@ class _Geolocator implements LocationAccessProbe {
 
   @override
   Future<LocationAccess> read() => GeolocatorAccessProbe().read();
+
+  @override
+  Future<LocationAccess> upgrade() => GeolocatorAccessProbe().upgrade();
 }

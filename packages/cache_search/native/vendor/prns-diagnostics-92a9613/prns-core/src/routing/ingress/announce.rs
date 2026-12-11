@@ -1712,4 +1712,131 @@ mod tests {
             "a real announce after a forgery spray is processed, not held: garbage never reached the limiter",
         );
     }
+
+    /// A held echo of an announce we are about to retransmit: when it is released it cancels that retransmit (`absorb_echo`) even
+    /// though the announce itself is then ignored (we already hold a better route). The wake the release returns must still carry
+    /// the new scheduled-announces deadline, or the cached schedule drifts from a full recompute.
+    #[test]
+    fn a_released_held_echo_that_is_ignored_still_reports_the_scheduled_announces_wake() {
+        use crate::engine::{WakeSchedule, WakeSchedules};
+        use crate::routing::announce::schedule::ScheduledAnnounceQueue;
+        use crate::wire::DestinationHash;
+
+        let source = InterfaceId::new([0xEE; 8]);
+        let other_source = InterfaceId::new([0xAA; 8]);
+        let interfaces = [routable_descriptor(source), routable_descriptor(other_source)];
+        let attached = AttachedInterfaces::new(&interfaces);
+        let mut relay = transporting_node();
+
+        // A burst of unknown announces latches the ingress control of the first interface.
+        for i in 0..8u8 {
+            let mut wire = flood_announce(10 + i, 10);
+            let _ = relay.ingest_for_test(
+                InboundPacket {
+                    arrived_at: InstantMillis(1_000 + u64::from(i) * 5),
+                    source_interface: source,
+                    bytes: &mut wire,
+                },
+                attached,
+            );
+        }
+        // An echo of D (D not known yet) arrives during the burst and is held.
+        let mut echo = flood_announce(1, 4);
+        let outcome = relay.ingest_for_test(
+            InboundPacket {
+                arrived_at: InstantMillis(1_060),
+                source_interface: source,
+                bytes: &mut echo,
+            },
+            attached,
+        );
+        assert!(
+            matches!(outcome, IngestPacketOutcome::Announce(AnnounceIngest::Held)),
+            "the echo is held for the ingress burst limit, got {outcome:?}"
+        );
+        let before: std::vec::Vec<_> = relay.scheduled_announces.iter().map(|entry| entry.destination).collect();
+        // D is then learned from another interface at 2 hops and queued for rebroadcast.
+        let mut wire = flood_announce(1, 2);
+        let outcome = relay.ingest_for_test(
+            InboundPacket {
+                arrived_at: InstantMillis(1_070),
+                source_interface: other_source,
+                bytes: &mut wire,
+            },
+            attached,
+        );
+        assert!(matches!(
+            outcome,
+            IngestPacketOutcome::Announce(AnnounceIngest::Accepted(_))
+        ));
+        let d = relay
+            .scheduled_announces
+            .iter()
+            .map(|entry| entry.destination)
+            .find(|destination| !before.contains(destination))
+            .expect("D is queued for rebroadcast");
+
+        // Leave D and one later destination (E) queued, D having been emitted once, so the earliest deadline is D's.
+        let others: std::vec::Vec<_> = relay
+            .scheduled_announces
+            .iter()
+            .map(|entry| entry.destination)
+            .filter(|destination| *destination != d)
+            .collect();
+        for other in others {
+            let _ = relay.scheduled_announces.cancel(&other);
+        }
+        let _ = relay.scheduled_announces.schedule(
+            DestinationHash::new([0x55; 16]),
+            InstantMillis(400_000),
+            iface(0xAA),
+            2,
+        );
+        let d_due = relay
+            .scheduled_announces
+            .iter()
+            .find(|entry| entry.destination == d)
+            .map(|entry| entry.due_at)
+            .expect("D is still queued");
+        relay
+            .scheduled_announces
+            .advance_due_retransmits(d_due, 30_000, 2);
+        let d_next = InstantMillis(d_due.0 + 30_000);
+        assert_eq!(relay.scheduled_announces_wake(), WakeSchedule::At(d_next));
+
+        let release = match relay.held_announce_release_wake() {
+            WakeSchedule::At(due) => due,
+            other => panic!("a held announce has an exact release deadline, got {other:?}"),
+        };
+        assert!(
+            release.0 < d_next.0,
+            "the echo is released before D's next retransmit is due"
+        );
+        let mut schedules: WakeSchedules = relay.wake_schedules(attached);
+        let held_before = relay.held_announces.len();
+
+        let delta = relay.fire_due_held_announces(
+            release,
+            attached,
+            &mut |bytes: &mut [u8]| bytes.fill(0xE6),
+            &mut |_| {},
+        );
+
+        assert_eq!(
+            relay.held_announces.len(),
+            held_before - 1,
+            "one held announce (the echo, the lowest hop count) is released"
+        );
+        assert_eq!(
+            relay.scheduled_announce_count(),
+            1,
+            "the echo cancelled D's retransmit; E is all that is left"
+        );
+        schedules.merge(delta);
+        assert_eq!(
+            schedules.scheduled_announces,
+            relay.scheduled_announces_wake(),
+            "the returned wake carries the scheduled-announces deadline the release changed"
+        );
+    }
 }

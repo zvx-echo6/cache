@@ -1,4 +1,5 @@
 import '../../app_state.dart';
+import '../../layout/layout_state.dart';
 import '../../platform/app_recording_base.dart';
 import '../../browse/browse_state.dart';
 import '../../car/car_voice_access.dart';
@@ -23,6 +24,7 @@ class SettingsDeps {
     required this.hub,
     this.onOpenAsk,
     this.carVoice,
+    this.layout,
   });
 
   final AppRecording? recording;
@@ -40,4 +42,7 @@ class SettingsDeps {
 
   /// Voice search from the car, the iPhone's permissions; null leaves its row out (Settings > the row "Search by voice from the car").
   final CarVoiceAccess? carVoice;
+
+  /// The layout, for the module switches (Settings > More modules); null where there is none (tests).
+  final LayoutState? layout;
 }

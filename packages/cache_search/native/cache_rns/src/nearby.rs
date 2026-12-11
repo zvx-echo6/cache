@@ -33,6 +33,34 @@ use personal_rns::routing::links::LinkId;
 use personal_rns::routing::request_handlers::{RequestPathHash, RequestPolicy};
 use tokio::sync::mpsc;
 
+/// What a Nearby group invite tells the invited device (never a secret): the invite's id, the group, and who invites.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InviteInfo {
+    /// A random id (32 hex characters) the inviter made for this invite.
+    pub id: String,
+    /// The group id (32 hex characters).
+    pub group: String,
+    pub name: String,
+    pub members: u32,
+    /// The inviting device's name.
+    pub from: String,
+}
+
+/// A Nearby invite whose exchange finished: both devices hold the same three words and the same key. Nothing was linked.
+#[derive(Clone, Debug)]
+pub struct InviteReady {
+    /// This device is the inviter (it started the exchange).
+    pub inviter: bool,
+    pub info: InviteInfo,
+    pub words: [String; 3],
+    /// The other device's key and its `cache.sync.v1` destination (vouched by that key), and its name.
+    pub peer: PublicKey,
+    pub peer_dest: DestinationHash,
+    pub peer_name: String,
+    /// Known only to the two devices of this exchange ([`pair_core::PendingLink::invite_key`]).
+    pub key: [u8; 32],
+}
+
 /// A destination as a map key (Prns's type is not hashable).
 type Key = [u8; 16];
 
@@ -116,7 +144,7 @@ mod wifi_attachment_tests {
         let node = crate::RnsNode::start(crate::Config {
             device: SecretKey::generate(), interfaces: vec![], peers: vec![],
             wifi_group: Some(group.clone()), paths: vec![], open_paths: vec![],
-            max_bytes: 1024, blobs: None, pair_local_tcp: false,
+            max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
         }, Arc::new(Quiet)).await.unwrap();
         assert!(node.nearby().wifi.lock().unwrap().is_none());
         node.ensure_wifi_auto().unwrap();
@@ -229,6 +257,8 @@ struct Session {
     outbox: Option<mpsc::UnboundedSender<Out>>,
     name: Option<String>,
     kind: Option<String>,
+    /// A group invite rides this exchange instead of a link.
+    invite: Option<InviteInfo>,
 }
 
 struct Page {
@@ -629,10 +659,14 @@ impl Nearby {
             let _ = self.handle.respond_bytes(token, b"busy");
             return;
         }
-        let kind = serde_json::from_slice::<serde_json::Value>(&data)
-            .ok()
+        let body = serde_json::from_slice::<serde_json::Value>(&data).ok();
+        let kind = body
+            .as_ref()
             .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(|s| s.to_string())))
             .filter(|k| matches!(k.as_str(), "phone" | "tablet" | "computer"));
+        let invite = body.as_ref().and_then(|v| v.get("invite")).and_then(|v| serde_json::from_value::<InviteInfo>(v.clone()).ok()).filter(|v| {
+            v.id.len() == 32 && v.group.len() == 32 && v.name.len() <= 256 && v.from.len() <= 256
+        });
         i.gen += 1;
         let gen = i.gen;
         let own = self.own_identity(&i.me);
@@ -645,6 +679,7 @@ impl Nearby {
             outbox: Some(self.spawn_outbox(token.link_id)),
             name: None,
             kind,
+            invite,
         });
         let _ = self.handle.respond_bytes(token, b"ok");
     }
@@ -714,6 +749,7 @@ impl Nearby {
     pub(crate) fn on_message(self: &Arc<Self>, link: LinkId, data: &[u8]) {
         let now = self.now();
         let mut finish = false;
+        let mut ready: Option<InviteReady> = None;
         let out = {
             let mut i = self.inner.lock().unwrap();
             let Some(s) = i.session.as_mut() else { return };
@@ -773,14 +809,59 @@ impl Nearby {
                     let tell = !matches!(e, PairError::Cancelled);
                     self.drop_locked(&mut i, reason_of(&e), tell, true)
                 }
-                None => None,
+                None => {
+                    // A group invite ends here: the words are ready on both sides, and nothing is linked.
+                    if i.session.as_ref().is_some_and(|s| s.invite.is_some() && matches!(s.hs, Hs::Pending(_))) {
+                        ready = self.finish_invite(&mut i);
+                    }
+                    None
+                }
             }
         };
         if let Some(f) = out {
             f.run(&self.handle);
         }
+        if let Some(r) = ready {
+            self.handler.group_invite_ready(r);
+        }
         if finish {
             self.finish();
+        }
+    }
+
+    /// Takes a finished invite exchange out of the session: closes the link, and gives back what the engine keeps. `None` (and the
+    /// session dropped) when the other device's signature over its destination does not check out.
+    fn finish_invite(&self, i: &mut Inner) -> Option<InviteReady> {
+        let s = i.session.take()?;
+        let info = s.invite.clone()?;
+        let inviter = s.role == Role::Initiator;
+        let Hs::Pending(p) = s.hs else { return None };
+        let peer = p.peer().clone();
+        let words = p.words().map(|w| w.to_string());
+        let key = p.invite_key();
+        let good = PublicKey::from_bytes(&peer.device_key).ok().zip(<[u8; 16]>::try_from(peer.rns_dest.as_slice()).ok().map(DestinationHash::new)).filter(|(k, d)| {
+            *k != self.device.public() && check_vouch_destination(k, d, &peer.rns_sig)
+        });
+        if let Some(tx) = &s.outbox {
+            if good.is_none() {
+                let _ = tx.send(Out::Msg(pair_core::Message::Cancel.encode()));
+            }
+            let _ = tx.send(Out::Close);
+        } else if let Some(l) = s.link {
+            self.handle.close_link(l);
+        }
+        match good {
+            Some((k, d)) => {
+                if !inviter {
+                    i.guard.record_success();
+                }
+                i.last = Last::Idle;
+                Some(InviteReady { inviter, info, words, peer: k, peer_dest: d, peer_name: peer.name, key })
+            }
+            None => {
+                i.last = Last::Dropped { reason: Reason::Mismatch, name: Some(peer.name), kind: s.kind };
+                None
+            }
         }
     }
 
@@ -898,10 +979,48 @@ impl Nearby {
                 outbox: None,
                 name: name.clone(),
                 kind: kind.clone(),
+                invite: None,
             });
             (gen, name, kind)
         };
         let _ = (name, kind);
+        let this = self.clone();
+        tokio::spawn(async move { this.run_initiator(gen, dest, me).await });
+        Ok(())
+    }
+
+    /// The inviter picked a device in the list for a group invite: the same exchange as [`Nearby::link`], carrying `info`. When
+    /// both have the words the engine is told ([`Handler::group_invite_ready`]); nothing is linked.
+    pub async fn invite(self: &Arc<Self>, id: &str, me: PairSelf, info: InviteInfo) -> Result<()> {
+        let dest = dest_from_hex(id).ok_or_else(|| anyhow!("that is not a nearby device"))?;
+        let gen = {
+            let mut i = self.inner.lock().unwrap();
+            if i.page.is_none() {
+                bail!("open the link code page first");
+            }
+            if i.session.is_some() {
+                bail!("a link is already in progress");
+            }
+            if !i.heard.get(&key(&dest)).is_some_and(|h| h.named.is_some()) {
+                bail!("that device is not listed nearby");
+            }
+            i.me = me.clone();
+            i.gen += 1;
+            let gen = i.gen;
+            i.last = Last::Idle;
+            i.session = Some(Session {
+                gen,
+                role: Role::Initiator,
+                stage: Stage::Exchanging,
+                hs: Hs::Starting,
+                link: None,
+                outbox: None,
+                name: None,
+                kind: None,
+                invite: Some(info),
+            });
+            gen
+        };
         let this = self.clone();
         tokio::spawn(async move { this.run_initiator(gen, dest, me).await });
         Ok(())
@@ -939,7 +1058,8 @@ impl Nearby {
                 }
             }
         }
-        let body = serde_json::json!({"kind": me.kind}).to_string();
+        let invite = self.inner.lock().unwrap().session.as_ref().filter(|s| s.gen == gen).and_then(|s| s.invite.clone());
+        let body = serde_json::json!({"kind": me.kind, "invite": invite}).to_string();
         let r = tokio::time::timeout(
             ASK_WAIT + Duration::from_secs(1),
             self.handle.request_with_response_timeout(link, RequestPathHash::of(START_PATH), body.as_bytes(), exact(ASK_WAIT)),

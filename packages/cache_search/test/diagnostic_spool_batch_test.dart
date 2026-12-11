@@ -45,6 +45,11 @@ DiagnosticLimits _limits({
   writeTimeout: const Duration(seconds: 2),
 );
 
+/// What the latent-filesystem test adds to the 500 ms stop allowance for the real `fsync`s of the machine it runs on. The test
+/// once measured 524 ms on a shared builder under load, where a real flush alone can take hundreds of ms; the latency the test
+/// injects is checked against 500 ms separately. Bounded, so a writer that waits on something else still fails.
+const _realFlushSlack = Duration(milliseconds: 1500);
+
 Future<DiagnosticBatch> _batch(DiagnosticLimits limits) async {
   final capture = _Capture();
   final recorder = DiagnosticRecorder(
@@ -357,12 +362,13 @@ void main() {
       final writer = FileDiagnosticRecordWriter(directory: dir, limits: limits);
       DiagnosticWriteReceipt? withinBudget, actual;
       final clock = Stopwatch()..start();
+      var injected = Duration.zero;
       await IOOverrides.runWithIOOverrides(
         () async {
           final pending = writer.append(batch);
           try {
             withinBudget = await pending.timeout(
-              const Duration(milliseconds: 500),
+              const Duration(milliseconds: 500) + _realFlushSlack,
             );
           } on TimeoutException {
             /* Still settle the real IO before checking. */
@@ -371,6 +377,7 @@ void main() {
         },
         _FileHooks(dir.path, (path, text, mode, flush) async {
           if (path.endsWith('.jsonl') && mode == FileMode.append && flush) {
+            injected += const Duration(milliseconds: 16);
             await Future<void>.delayed(const Duration(milliseconds: 16));
           }
         }),
@@ -382,6 +389,8 @@ void main() {
         limits: limits,
       ).recover())!;
       expect(actual!.persistence, DiagnosticPersistence.flushed);
+      // The injected latency alone must fit the stop allowance: the slack above is only for the machine's own fsync time.
+      expect(injected, lessThanOrEqualTo(const Duration(milliseconds: 500)));
       expect(
         recovered.records.map((r) => r.toJson()),
         batch.records.map((r) => r.toJson()),

@@ -27,6 +27,7 @@ impl Handler for Rec {
             let who = match asker {
                 Asker::Linked(p) => format!("linked:{}", p.fmt_short()),
                 Asker::Unlinked => "unlinked".to_string(),
+                Asker::Member(p) => format!("member:{}", p.fmt_short()),
             };
             Ok(format!("{path} {who} {}", body.len()).into_bytes())
         })
@@ -63,7 +64,7 @@ fn cfg(device: &SecretKey, iface: Iface, peers: Vec<&SecretKey>) -> Config {
         open_paths: vec!["/cache/pair".into()],
         max_bytes: 64 * 1024 * 1024,
         blobs: None,
-        pair_local_tcp: false,
+        pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
     }
 }
 

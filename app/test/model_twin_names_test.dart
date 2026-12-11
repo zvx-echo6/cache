@@ -12,7 +12,6 @@ import 'package:cache/platform/memory.dart';
 import 'package:cache/screens/ask_screen.dart';
 import 'package:cache/screens/models_screen.dart';
 import 'package:cache/screens/settings/assistant_page.dart';
-import 'package:cache/screens/settings_screen.dart';
 import 'package:cache/theme.dart';
 import 'package:cache_llama/cache_llama.dart';
 import 'package:flutter/material.dart';
@@ -214,7 +213,7 @@ void main() {
       expect(find.textContaining('3.2 GB · Q4_K_M · Tap to use'), findsNWidgets(2));
     });
 
-    testWidgets('Settings > Cache model and web search: the list name as the row, size and quant in its status', (tester) async {
+    testWidgets('Ask settings: the list name as the row, size and quant in its status', (tester) async {
       final r = await SettingsRig.create(tester);
       _wire(r.app, list);
       final e = _entry(r.modelsDir, _stockFile, _stockSize);
@@ -227,16 +226,16 @@ void main() {
       await r.dispose(tester);
     });
 
-    testWidgets('Settings list (one line): the short name, not the list name', (tester) async {
+    testWidgets('Ask settings, a resting model: the model row names it by the list name, with Loads when you open Ask', (tester) async {
       final r = await SettingsRig.create(tester);
       _wire(r.app, list);
       final e = _entry(r.modelsDir, _trevorFile, _trevorSize);
       r.app.models = [e];
       r.app.resting = e;
-      await r.show(tester, SettingsScreen(deps: r.deps));
+      await r.show(tester, AssistantPage(deps: r.deps));
       await tester.pump();
-      expect(find.text('${r.app.plainName(e)} · web search off'), findsOneWidget);
-      expect(find.textContaining('tuned for Cache'), findsNothing);
+      expect(find.text(r.app.displayName(e)), findsOneWidget);
+      expect(find.textContaining('Loads when you open Ask'), findsOneWidget);
       await r.dispose(tester);
     });
   });
@@ -257,7 +256,7 @@ void main() {
       );
     });
 
-    testWidgets('Settings > Cache model and web search: the list name and "3.2 GB · Q4_K_M · Loads when you open Ask"', (tester) async {
+    testWidgets('Ask settings: the list name and "3.2 GB · Q4_K_M · Loads when you open Ask"', (tester) async {
       final r = await SettingsRig.create(tester);
       r.app.followRecommended(cold);
       final e = _entry(r.modelsDir, _stockFile, _stockSize);
