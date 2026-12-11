@@ -116,6 +116,7 @@ import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
 import 'groups/group_change_notices.dart';
 import 'groups/group_invite_notices.dart';
+import 'groups/group_place_notices.dart';
 import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
@@ -525,6 +526,7 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupNotificationAsk? groupNotificationAsk = plat.isIOS ? GroupNotificationAsk(groups: groupsController, access: PlatformNotificationAccess()) : null;
   late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
   late final GroupInviteNotices? groupInviteNotices = plat.isAndroid ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
+  late final GroupPlaceNotices? groupPlaceNotices = plat.isAndroid ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {
@@ -1437,6 +1439,7 @@ class _CacheAppState extends State<CacheApp> {
       groupInviteNotices?.check();
       groupChangeNotices?.check();
       groupNotificationAsk?.check();
+      groupPlaceNotices?.check();
       groupsFeed.attach();
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
@@ -1730,6 +1733,7 @@ class _CacheAppState extends State<CacheApp> {
     groupInviteNotices?.dispose();
     groupChangeNotices?.dispose();
     groupNotificationAsk?.dispose();
+    groupPlaceNotices?.dispose();
     groupsController.dispose();
     sharing.dispose();
     notebookActions.dispose();

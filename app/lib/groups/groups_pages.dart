@@ -21,6 +21,7 @@ import '../sharing/nearby.dart';
 import '../sharing/sharing_state.dart';
 import '../theme.dart';
 import '../weather/alert_notifier.dart' show GroupRequestTap;
+import 'group_place_notices.dart' show ArrivalNoticesRow;
 import 'groups_controller.dart';
 import 'group_requests.dart';
 import 'groups_env.dart';
@@ -516,6 +517,7 @@ class _GroupPageState extends State<GroupPage> {
           ],
         ),
         SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name))))]),
+        ArrivalNoticesRow(key: const ValueKey('arrival-notices-row'), sharing: _s, group: widget.groupId),
         const NoteText('Notebooks, places, library and more are coming.'),
         SettingsGroup(
           rows: [

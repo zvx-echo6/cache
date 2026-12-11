@@ -25,6 +25,7 @@
 //! - Members that are not linked are reached as group members: the engine gives their identities to the node
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
+mod place_events;
 mod positions;
 mod requests;
 pub(crate) use requests::PATH_GROUP_REQ;
@@ -60,6 +61,8 @@ pub(crate) const PATH_GROUP_KEY: &str = "/cache/group/key";
 pub(crate) const PATH_GROUP_GONE: &str = "/cache/group/gone";
 /// A device that is leaving gives an admin its signed leave note.
 pub(crate) const PATH_GROUP_LEAVE: &str = "/cache/group/leave";
+/// A member tells another a location event of its own (arrived, landed, stop).
+pub(crate) const PATH_GROUP_PLACE: &str = "/cache/group/place";
 
 /// An invite code: `CACHE-` and this many base32 characters (a 7 byte destination prefix and a 3 byte secret).
 const CODE_PREFIX: &str = "CACHE-";
@@ -192,6 +195,8 @@ pub(crate) struct Groups {
     notices_err: Mutex<HashMap<u64, String>>,
     /// What this device holds of the groups' live positions, and the settings the beat task reads ([`positions`]).
     pos: positions::Positions,
+    /// Location events: the detectors, the events kept and the events owed to members ([`place_events`]).
+    places: place_events::PlaceWatch,
 }
 
 /// The invite code being shown.
@@ -298,6 +303,7 @@ impl Groups {
                 notices_wake: tokio::sync::Notify::new(),
                 notices_err: Mutex::new(HashMap::new()),
                 pos: Default::default(),
+                places: Default::default(),
             },
             note,
         )
@@ -518,6 +524,8 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_pause_all" => positions::pause_all(inner, args),
         "group_report_position" => positions::report_position(inner, args),
         "group_positions" => positions::positions(inner, args),
+        "group_place_events" => place_events::events(inner, args),
+        "group_place_settings" => place_events::settings(inner, args),
         #[cfg(feature = "test-hooks")]
         "test_group_beat" => positions::test_beat(inner, args),
         #[cfg(feature = "test-hooks")]
@@ -1020,6 +1028,7 @@ impl Inner {
             }
             PATH_GROUP_LEAVE => self.leave_serve(asker, body),
             PATH_GROUP_REQ => self.req_serve(asker, body),
+            PATH_GROUP_PLACE => self.place_serve(asker, body),
             PATH_GROUP_NOTICE => {
                 let n: Notice = serde_json::from_slice(body).map_err(|_| anyhow!("not a notice"))?;
                 let gid = unhex::<16>(&n.group).map_err(|_| anyhow!("not a group id"))?;
@@ -1880,6 +1889,7 @@ impl Inner {
     /// invite code if it was for it. (The keys and the rosters are in `groups.json`, already saved without it.)
     fn forget_group(&self, gid: GroupId) {
         self.groups.pos.forget(&gid);
+        self.place_forget(&gid);
         if let Some(dir) = self.groups.file.parent() {
             let _ = std::fs::remove_dir_all(dir.join("groups").join(hex(&gid)));
         }

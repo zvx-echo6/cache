@@ -1995,4 +1995,86 @@ fn a_nearby_add_is_asked_of_another_member_and_goes_in_alone() {
     for x in [a, b, d] {
         x.close();
     }
+// ---- location events: arrived, landed, stops ----
+
+/// Two towns and one street address, for the detector.
+struct FakePlaces;
+
+impl cache_sync::group_places::PlaceLookup for FakePlaces {
+    fn town(&self, lat: f64, _lon: f64) -> Option<cache_sync::group_places::TownHit> {
+        let (name, region) = if lat < 43.0 { ("Twin Falls", "ID") } else { ("Sioux Falls", "SD") };
+        Some(cache_sync::group_places::TownHit { name: name.into(), region: Some(region.into()), km: 1.0, covered: true })
+    }
+
+    fn address(&self, lat: f64, _lon: f64, _max_m: f64) -> Option<String> {
+        (lat > 43.0).then(|| "350 North Main Avenue, Sioux Falls".to_string())
+    }
+}
+
+fn place_events(e: &SyncEngine, g: &str) -> Vec<Value> {
+    call(e, "group_place_events", json!({"group": g}))["events"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_member_that_shares_tells_the_others_it_arrived_and_where_it_stopped_and_one_that_does_not_share_tells_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, b_id, _c_id]) = family(tmp.path());
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    // A shares exactly with the group; B does not share at all (its detector never runs).
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let (home, far) = ((42.56, -114.46), (43.55, -96.73));
+    let at = |e: &SyncEngine, ms: u64, p: (f64, f64)| {
+        skew(e, ms);
+        call(e, "group_report_position", json!({"lat": p.0, "lon": p.1, "acc": 8.0}));
+    };
+    let min = 60 * 1000;
+    // At home for 20 minutes (settled; the first town says nothing), then 17 hours later in another town.
+    at(&a, 0, home);
+    at(&a, 20 * min, home);
+    at(&b, 0, home);
+    at(&b, 20 * min, home);
+    let there = 20 * min + 17 * 3600 * 1000;
+    at(&a, there, far);
+    assert!(place_events(&a, &g).is_empty(), "nothing yet: it has not been 15 minutes");
+    at(&a, there + 16 * min, far);
+    // A keeps it, and B and C are told over the group path.
+    for (e, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} has the arrival"), 60, || place_events(e, &g).iter().any(|ev| ev["kind"] == "arrived"));
+    }
+    let arrived = place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "arrived").unwrap();
+    assert_eq!((arrived["town"].as_str(), arrived["region"].as_str(), arrived["dev"].as_str(), arrived["name"].as_str(), arrived["mine"].as_bool()), (Some("Sioux Falls"), Some("SD"), Some(a_id.as_str()), Some("Desk"), Some(false)));
+    assert_eq!(place_events(&a, &g).iter().find(|ev| ev["kind"] == "arrived").unwrap()["mine"], true);
+    // A stays on: one stop entry (an exact sharer: the nearest address), updated in place, never a second one.
+    // (the app reports at least every 15 minutes while it shares; a longer silence starts the dwell again)
+    for m in (31..=76).step_by(15) {
+        at(&a, there + m * min, far);
+    }
+    wait("B has the stop", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop"));
+    let stop = place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert_eq!((stop["place"].as_str(), stop["closed"].as_bool(), stop["precision"].as_str()), (Some("350 North Main Avenue, Sioux Falls"), Some(false), Some("exact")));
+    for m in (91..=121).step_by(15) {
+        at(&a, there + m * min, far);
+    }
+    wait("the stop is updated in place on B", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["id"] == stop["id"] && ev["until"] != stop["until"]));
+    assert_eq!(place_events(&b, &g).iter().filter(|ev| ev["kind"] == "stop").count(), 1);
+    // The switch is per group and per phone: on until turned off, kept.
+    assert_eq!(call(&b, "group_place_settings", json!({"group": g}))["arrival_notices"], true);
+    assert_eq!(call(&b, "group_place_settings", json!({"group": g, "arrival_notices": false}))["arrival_notices"], false);
+    assert_eq!(call(&c, "group_place_settings", json!({"group": g}))["arrival_notices"], true);
+    // What B would tell (it is not sharing): nothing, however long it stays, and "since" gives only what changed later.
+    at(&b, there, far);
+    at(&b, there + 3 * 3600 * 1000, far);
+    assert!(place_events(&b, &g).iter().all(|ev| ev["dev"] != b_id.as_str()), "a phone that is not sharing makes no events");
+    let seq = call(&b, "group_place_events", json!({"baseline": true}))["seq"].as_u64().unwrap();
+    assert!(call(&b, "group_place_events", json!({"since": seq}))["events"].as_array().unwrap().is_empty());
+    // A's own switch off: nothing new is worked out for the group.
+    let before = place_events(&a, &g).len();
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    at(&a, there + 6 * 3600 * 1000, home);
+    at(&a, there + 8 * 3600 * 1000, home);
+    assert_eq!(place_events(&a, &g).len(), before);
+    cache_sync::group_places::set_lookup(None);
+    a.close();
+    b.close();
+    c.close();
 }
