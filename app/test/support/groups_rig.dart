@@ -32,6 +32,19 @@ class GroupsFake extends FakeSync {
   /// A refusal the next call of that method throws (the engine's plain message).
   final Map<String, String> refuse = {};
 
+  /// `group_place_events`: the events a test sets (each a map as the engine gives it, with `group` and `seq`); `seq` is the number held now.
+  final List<Map<String, Object?>> placeEvents = [];
+  int placeSeq = 0;
+
+  /// Each group's "Arrival notifications" switch (on until a test or the screen turns it off).
+  final Map<String, bool> arrivalNotices = {};
+
+  /// Adds an event as if a member told it (the engine counts a change of its groups).
+  void addPlaceEvent(Map<String, Object?> e) {
+    placeEvents.add({...e, 'seq': ++placeSeq, 'mine': e['mine'] ?? false});
+    bump();
+  }
+
   void bump() => rev++;
 
   Map<String, Object?> add(String id, String name, {bool admin = true, String state = 'off', String precision = 'approx', int? pausedUntil, List<Map<String, Object?>>? who}) {
@@ -157,6 +170,21 @@ class GroupsFake extends FakeSync {
         return {'ok': true};
       case 'group_report_position':
         return super.call(method, args);
+      case 'group_place_settings':
+        await super.call(method, args);
+        if (args['arrival_notices'] != null) arrivalNotices[args['group']! as String] = args['arrival_notices']! as bool;
+        return {'group': args['group'], 'arrival_notices': arrivalNotices[args['group']] ?? true};
+      case 'group_place_events':
+        {
+          await super.call(method, args);
+          final since = (args['since'] as int?) ?? 0;
+          final only = args['group'];
+          return {
+            'seq': placeSeq,
+            'groups': [for (final g in groups) {'group': g['group'], 'arrival_notices': arrivalNotices[g['group']] ?? true}],
+            'events': args['baseline'] == true ? <Object?>[] : [for (final e in placeEvents) if ((e['seq']! as int) > since && (only == null || e['group'] == only)) e],
+          };
+        }
       case 'nearby_list':
         return {'devices': nearby};
       default:

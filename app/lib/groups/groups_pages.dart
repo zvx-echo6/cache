@@ -19,6 +19,7 @@ import '../sharing/link_url.dart';
 import '../sharing/nearby.dart';
 import '../sharing/sharing_state.dart';
 import '../theme.dart';
+import 'group_place_notices.dart' show ArrivalNoticesRow;
 import 'groups_controller.dart';
 import 'groups_env.dart';
 import 'groups_sheets.dart';
@@ -472,6 +473,7 @@ class _GroupPageState extends State<GroupPage> {
           ],
         ),
         if (!g.isAdmin && admins.isNotEmpty) NoteText('Only admins can add devices. Admin${admins.length > 1 ? 's' : ''}: ${admins.join(', ')}.'),
+        ArrivalNoticesRow(key: const ValueKey('arrival-notices-row'), sharing: _s, group: widget.groupId),
         const NoteText('Notebooks, places, library and more are coming.'),
         SettingsGroup(rows: [SettingsRow(key: const ValueKey('leave-group'), icon: Icons.logout, title: 'Leave group', danger: true, chevron: false, onTap: _busy ? null : () => _leave(g))]),
       ],

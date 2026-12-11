@@ -115,6 +115,7 @@ import 'settings/token_store_open.dart';
 import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
 import 'groups/group_invite_notices.dart';
+import 'groups/group_place_notices.dart';
 import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
@@ -520,6 +521,7 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
   late final GroupInviteNotices? groupInviteNotices = plat.isAndroid ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
+  late final GroupPlaceNotices? groupPlaceNotices = plat.isAndroid ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {
@@ -1429,6 +1431,7 @@ class _CacheAppState extends State<CacheApp> {
       groupsController.addListener(groupsFeed.onSharingChanged);
       groupsController.addListener(groupsBackground.apply);
       groupInviteNotices?.check();
+      groupPlaceNotices?.check();
       groupsFeed.attach();
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
@@ -1720,6 +1723,7 @@ class _CacheAppState extends State<CacheApp> {
     groupsBackground.dispose();
     groupsMap.dispose();
     groupInviteNotices?.dispose();
+    groupPlaceNotices?.dispose();
     groupsController.dispose();
     sharing.dispose();
     notebookActions.dispose();

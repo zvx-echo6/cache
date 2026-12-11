@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import '../groups/group_invite_notices.dart';
+import '../groups/group_place_notices.dart' show GroupPlaceSink;
 import '../platform.dart' as plat;
 import '../settings/app_settings.dart';
 import 'alert_watch.dart';
@@ -57,6 +58,36 @@ class LocalAlertNotifier implements AlertNotifier {
             icon: 'ic_stat_cache',
             category: AndroidNotificationCategory.event,
             timeoutAfter: left != null && left > Duration.zero ? left.inMilliseconds : null,
+          ),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The Android channel for a member arriving or landing ("Group arrivals"): its own, so the person can tune it in system settings.
+  static const kGroupPlaceChannel = 'cache-group-arrivals';
+
+  /// Shows a notification for a member arriving in a town or landing (Android only). Returns false when it could not be shown.
+  Future<bool> showGroupPlace({required String id, required String title, required String body}) async {
+    if (!plat.isAndroid) return false;
+    try {
+      await init();
+      await _plugin.show(
+        id: ('place:$id').hashCode & 0x7fffffff,
+        title: title,
+        body: body,
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            kGroupPlaceChannel,
+            'Group arrivals',
+            channelDescription: 'A member of a group arrives in a town or lands',
+            importance: Importance.defaultImportance,
+            priority: Priority.defaultPriority,
+            icon: 'ic_stat_cache',
+            category: AndroidNotificationCategory.event,
           ),
         ),
       );
@@ -194,4 +225,12 @@ class LocalGroupInviteSink implements GroupInviteSink {
 
   @override
   Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupInvite(id);
+}
+
+/// The phone's notifications for a member arriving in a town or landing ([GroupPlaceNotices] tells it what to show).
+class LocalGroupPlaceSink implements GroupPlaceSink {
+  const LocalGroupPlaceSink();
+
+  @override
+  Future<bool> show({required String id, required String title, required String body}) => LocalAlertNotifier.instance.showGroupPlace(id: id, title: title, body: body);
 }

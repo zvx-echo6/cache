@@ -17,6 +17,7 @@ import '../platform/app_log.dart';
 import '../platform/multicast_lock.dart';
 import '../platform/bluetooth.dart';
 import 'bluetooth_session.dart';
+import '../groups/group_place_events.dart';
 import 'groups_models.dart';
 import 'identity_keep.dart';
 import 'sync_diagnostics.dart';
@@ -625,6 +626,20 @@ class SharingState extends ChangeNotifier {
     'acc': accuracyM,
     if (at != null) 't': at.millisecondsSinceEpoch,
   });
+
+  /// The location events (arrived, landed, stops) of [group], or of every group when it is null: those changed after [since] when it is
+  /// given; with [baseline] none, only the number to ask "since" from later.
+  Future<GroupPlaceEvents> groupPlaceEvents({String? group, int? since, bool baseline = false}) async => GroupPlaceEvents.fromJson(await _driver.callQuiet('group_place_events', {
+    'group': ?group,
+    'since': ?since,
+    if (baseline) 'baseline': true,
+  }));
+
+  /// This phone's "Arrival notifications" switch for [group] (on until turned off); [on] sets it. The answer is what it is now.
+  Future<bool> groupArrivalNotices(String group, {bool? on}) async {
+    final r = await _driver.callQuiet('group_place_settings', {'group': group, 'arrival_notices': ?on});
+    return r['arrival_notices'] != false;
+  }
 
   /// The positions in [group] now, with the counter they are at.
   Future<GroupPositions> groupPositions(String group) async => GroupPositions.fromJson(await _driver.callQuiet('group_positions', {'group': group}));
