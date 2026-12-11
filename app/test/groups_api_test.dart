@@ -102,13 +102,14 @@ void main() {
       expect(code.code, 'CACHE-AAAA-BBBB-CCCC-DDDD');
       expect(code.validFor, const Duration(minutes: 15));
 
-      expect(await s.joinGroupWithCode('CACHE-AAAA-BBBB-CCCC-DDDD'), 'joined');
+      final joined = await s.joinGroupWithCode('CACHE-AAAA-BBBB-CCCC-DDDD');
+      expect(joined.group, 'joined');
       expect(fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
 
       await s.confirmGroupInvite('i1');
       expect(fake.argsOf['group_invite_confirm']!.last, {'invite': 'i1'});
 
-      expect(await s.answerGroupInvite('i1', join: true), 'joined');
+      expect((await s.answerGroupInvite('i1', join: true))!.group, 'joined');
       expect(await s.answerGroupInvite('i1', join: false), isNull);
       expect(fake.argsOf['group_answer']!.map((a) => a['join']), [true, false]);
 

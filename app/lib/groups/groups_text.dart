@@ -117,3 +117,142 @@ String cssColor(Color c) {
   String two(double v) => (v * 255).round().toRadixString(16).padLeft(2, '0');
   return '#${two(c.r)}${two(c.g)}${two(c.b)}'.toUpperCase();
 }
+
+/// "Let Bob's Pixel join Family?", the question every member is asked.
+String joinQuestion(String name, String group) => 'Let ${name.isEmpty ? 'a device' : name} join $group?';
+
+/// What a member sees once the request is answered: "Mom let Bob's Pixel in", "You said no to Bob's Pixel".
+String joinAnswered(JoinRequest r) {
+  final by = r.byMe ? 'You' : (r.byName == null || r.byName!.isEmpty ? 'Someone' : r.byName!);
+  final who = r.name.isEmpty ? 'a device' : r.name;
+  return r.state == JoinRequestState.approved ? '$by let $who in' : '$by said no to $who';
+}
+
+String _who(ActivityEntry e, {String key = 'by_name'}) {
+  if (e.byThisDevice) return 'You';
+  return e.text(key) ?? 'Someone';
+}
+
+String _dev(ActivityEntry e) => e.text('name') ?? 'a device';
+
+/// One line of the activity list, from the entry's kind and what it carries. A kind this version does not know reads as a plain line,
+/// so a log made by a newer Cache still lists.
+String activityText(ActivityEntry e) {
+  switch (e.kind) {
+    case 'join_requested':
+      return '${_dev(e)} asked to join';
+    case 'join_approved':
+      return '${_who(e)} let ${_dev(e)} in';
+    case 'join_rejected':
+      return '${_who(e)} said no to ${_dev(e)}';
+    case 'join_expired':
+      return '${_dev(e)} asked to join, and nobody answered in time';
+    case 'add_requested':
+      return '${_who(e)} asked to add ${_dev(e)}';
+    case 'add_approved':
+      return '${_who(e)} let ${_dev(e)} in';
+    case 'add_rejected':
+      return '${_who(e)} said no to adding ${_dev(e)}';
+    case 'add_expired':
+      return 'Adding ${_dev(e)}: nobody answered in time';
+    case 'remove_requested':
+      return '${_who(e)} asked to remove ${_dev(e)}';
+    case 'remove_approved':
+      return '${_who(e)} approved removing ${_dev(e)}';
+    case 'remove_rejected':
+      return '${_who(e)} said no to removing ${_dev(e)}';
+    case 'remove_expired':
+      return 'Removing ${_dev(e)}: nobody answered in time';
+    case 'rename_requested':
+      return '${_who(e)} asked to rename the group from ${e.text('old') ?? 'its name'} to ${_dev(e)}';
+    case 'rename_approved':
+      return '${_who(e)} approved renaming the group to ${_dev(e)}';
+    case 'rename_rejected':
+      return '${_who(e)} said no to renaming the group to ${_dev(e)}';
+    case 'rename_expired':
+      return 'Renaming the group to ${_dev(e)}: nobody answered in time';
+    case 'you_removed':
+      return 'You were removed from ${e.groupName}${e.text('by_name') == null ? '' : ' by ${e.text('by_name')}'}';
+    case 'joined':
+      return '${_dev(e)} joined';
+    case 'left':
+      return '${_dev(e)} left';
+    case 'removed':
+      return '${_who(e)} removed ${_dev(e)}';
+    case 'renamed':
+      final old = e.text('old');
+      return '${_who(e)} renamed the group${old == null ? '' : ' from $old'} to ${e.text('name') ?? 'a new name'}';
+    default:
+      return e.kind.replaceAll('_', ' ');
+  }
+}
+
+/// The title and body of the notification for a join request or an activity entry; null when it makes none (this device did it, or the
+/// kind is not one people are told about).
+({String title, String body})? groupChangeText(ActivityEntry e) {
+  if (e.byThisDevice) return null;
+  final g = e.groupName;
+  switch (e.kind) {
+    case 'join_requested':
+      return (title: joinQuestion(_dev(e), g), body: 'Anyone in the group can answer.');
+    case 'add_approved' || 'add_rejected' || 'add_expired' || 'remove_approved' || 'remove_rejected' || 'remove_expired' || 'rename_approved' || 'rename_rejected' || 'rename_expired':
+      return (title: g, body: activityText(e));
+    case 'you_removed':
+      return (title: 'You were removed from $g', body: e.text('by_name') == null ? '' : 'by ${e.text('by_name')}');
+    case 'joined':
+      return (title: g, body: '${_dev(e)} joined');
+    case 'left':
+      return (title: g, body: '${_dev(e)} left');
+    case 'removed':
+      return (title: g, body: '${_who(e)} removed ${_dev(e)}');
+    case 'renamed':
+      return (title: e.text('name') ?? g, body: '${_who(e)} renamed the group${e.text('old') == null ? '' : ' from ${e.text('old')}'}');
+    default:
+      return null;
+  }
+}
+
+String _starter(JoinRequest r) => r.hostIsMe ? 'You' : (r.hostName == null || r.hostName!.isEmpty ? 'Someone' : r.hostName!);
+
+String _devName(JoinRequest r) => r.name.isEmpty ? 'a device' : r.name;
+
+/// The question a member is asked about a request: "Let Bob's Pixel join Family?", "Mom wants to remove Old phone from Family",
+/// "Mom wants to rename Family to Trip". (One wording for every kind of change: see [ReqKind] in the engine.)
+String requestQuestion(JoinRequest r) {
+  switch (r.kind) {
+    case 'remove':
+      return '${_starter(r)} wants to remove ${_devName(r)} from ${r.groupName}';
+    case 'rename':
+      return '${_starter(r)} wants to rename ${r.old} to ${r.name}';
+    case 'add':
+      return '${_starter(r)} wants to add ${_devName(r)} to ${r.groupName}';
+    default:
+      return joinQuestion(r.name, r.groupName);
+  }
+}
+
+/// What the member that started a change sees while it waits (it never answers its own change).
+String requestWaiting(JoinRequest r) {
+  switch (r.kind) {
+    case 'remove':
+      return 'You asked to remove ${_devName(r)} from ${r.groupName}. Waiting for another member to say yes.';
+    case 'rename':
+      return 'You asked to rename ${r.old} to ${r.name}. Waiting for another member to say yes.';
+    default:
+      return 'You asked to add ${_devName(r)} to ${r.groupName}. Waiting for another member to say yes.';
+  }
+}
+
+/// What a request's card says once any member answered it.
+String requestAnswered(JoinRequest r) {
+  final by = r.byMe ? 'You' : (r.byName == null || r.byName!.isEmpty ? 'Someone' : r.byName!);
+  final yes = r.state == JoinRequestState.approved;
+  switch (r.kind) {
+    case 'remove':
+      return yes ? '$by approved removing ${_devName(r)}' : '$by said no to removing ${_devName(r)}';
+    case 'rename':
+      return yes ? '$by approved renaming ${r.old} to ${r.name}' : '$by said no to renaming ${r.old}';
+    default:
+      return joinAnswered(r);
+  }
+}

@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import '../layout/adaptive.dart' show showFittedSheet;
 import '../sharing/groups_models.dart';
 import '../theme.dart';
-import 'groups_text.dart';
 
 const _sheetPad = EdgeInsets.fromLTRB(20, 4, 20, 16);
 
@@ -46,7 +45,7 @@ Future<GroupPrecision?> showSharePrompt(BuildContext context, String groupName) 
 }
 
 /// "Remove Kids' tablet from Family?": true to remove (the screen lock is asked by the caller after this).
-Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceName, required String groupName}) async {
+Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceName, required String groupName, bool needsApproval = false}) async {
   final ok = await showFittedSheet<bool>(
     context: context,
     showDragHandle: true,
@@ -59,7 +58,7 @@ Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceNam
           children: [
             Text('Remove $deviceName from $groupName?', key: const ValueKey('remove-title'), style: Theme.of(c).textTheme.titleMedium),
             const SizedBox(height: 8),
-            Text('It keeps what it already has, but gets nothing new from this group.', style: TextStyle(color: c.t.secondary)),
+            Text(needsApproval ? 'Another member has to approve before it happens. It keeps what it already has, but then gets nothing new from this group.' : 'It keeps what it already has, but gets nothing new from this group.', key: const ValueKey('remove-note'), style: TextStyle(color: c.t.secondary)),
             const SizedBox(height: 14),
             Row(
               children: [
@@ -81,84 +80,6 @@ Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceNam
     ),
   );
   return ok ?? false;
-}
-
-/// What the only admin chose on the way out: the only way out is to make another device admin first.
-class OnlyAdminChoice {
-  const OnlyAdminChoice.makeAdmin(this.dev);
-
-  /// The device to make admin before leaving.
-  final String dev;
-}
-
-/// "You're the only admin. Make another device admin before you leave?" Null when the person backs out.
-Future<OnlyAdminChoice?> showOnlyAdminSheet(BuildContext context, {required List<GroupMember> others}) {
-  return showModalBottomSheet<OnlyAdminChoice>(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
-    builder: (c) => _OnlyAdmin(others: others),
-  );
-}
-
-class _OnlyAdmin extends StatefulWidget {
-  const _OnlyAdmin({required this.others});
-
-  final List<GroupMember> others;
-
-  @override
-  State<_OnlyAdmin> createState() => _OnlyAdminState();
-}
-
-class _OnlyAdminState extends State<_OnlyAdmin> {
-  late String _chosen = widget.others.first.dev;
-
-  @override
-  Widget build(BuildContext context) {
-    final k = context.t;
-    final chosen = widget.others.firstWhere((m) => m.dev == _chosen);
-    return SafeArea(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('You\'re the only admin.', key: const ValueKey('only-admin-title'), style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 4),
-            Text('Make another device admin before you leave?', style: TextStyle(color: k.secondary, fontSize: 16)),
-            const SizedBox(height: 8),
-            for (final m in widget.others)
-              ListTile(
-                key: ValueKey('admin-pick-${m.dev}'),
-                contentPadding: EdgeInsets.zero,
-                minTileHeight: 52,
-                leading: const Icon(Icons.smartphone),
-                title: Text(memberName(m.name)),
-                trailing: Icon(m.dev == _chosen ? Icons.radio_button_checked : Icons.radio_button_unchecked, color: m.dev == _chosen ? k.accent : k.secondary),
-                onTap: () => setState(() => _chosen = m.dev),
-              ),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                key: const ValueKey('make-admin-leave'),
-                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-                onPressed: () => Navigator.pop(context, OnlyAdminChoice.makeAdmin(_chosen)),
-                child: Text('Make ${memberName(chosen.name)} admin'),
-              ),
-            ),
-            const SizedBox(height: 4),
-            SizedBox(
-              width: double.infinity,
-              child: TextButton(key: const ValueKey('only-admin-cancel'), onPressed: () => Navigator.pop(context), child: Text('Cancel', style: TextStyle(color: k.secondary))),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 /// The words question for a Nearby invite, in the style of the app's own linking question: a title, "Check that ... shows the same

@@ -57,6 +57,25 @@ pub struct GroupShare {
     pub share_id: String,
 }
 
+/// How many entries of a group's activity log are kept (the oldest go first).
+pub const ACTIVITY_MAX: usize = 500;
+
+/// One line of a group's activity log: something that happened to the group, kept on this device with the group's local state.
+///
+/// `kind` names what happened (`join_requested`, `join_approved`, `join_rejected`, `join_expired`, `joined`, `left`, `removed`,
+/// `renamed`; later kinds are added without changing this shape) and `data` holds what that kind needs (a device id and name, who
+/// did it, ...). A reader that does not know a kind shows it as an unknown event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    /// Counts up for the group on this device (the newest has the highest), so a reader can tell what it has seen.
+    pub n: u64,
+    /// When it happened (Unix ms).
+    pub t: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
 /// One group as this device holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupState {
@@ -69,6 +88,9 @@ pub struct GroupState {
     pub shares: Vec<GroupShare>,
     #[serde(default)]
     pub location: Location,
+    /// What happened to the group, oldest first (at most [`ACTIVITY_MAX`]).
+    #[serde(default)]
+    pub activity: Vec<Activity>,
 }
 
 impl GroupState {
@@ -76,11 +98,22 @@ impl GroupState {
     pub fn new(first: Roster) -> io::Result<Self> {
         let keys = KeyRing::new(&first);
         let chain = Chain::new(first).map_err(invalid)?;
-        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default() })
+        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new() })
     }
 
     pub fn id(&self) -> GroupId {
         self.chain.head().group
+    }
+
+    /// Adds a line to the activity log at `t` (Unix ms) and trims it to [`ACTIVITY_MAX`]; its number.
+    pub fn record(&mut self, t: u64, kind: &str, data: serde_json::Value) -> u64 {
+        let n = self.activity.last().map_or(1, |a| a.n + 1);
+        self.activity.push(Activity { n, t, kind: kind.to_string(), data });
+        if self.activity.len() > ACTIVITY_MAX {
+            let extra = self.activity.len() - ACTIVITY_MAX;
+            self.activity.drain(..extra);
+        }
+        n
     }
 
     /// Whether `kind`/`share_id` is shared to this group.
@@ -178,6 +211,28 @@ mod tests {
         g.pending.push(PendingOp { by: a.public(), t: 1, op: Op::Remove(b.public()) });
         let id = g.id();
         (Saved { groups: vec![g], ..Default::default() }, id)
+    }
+
+    #[test]
+    fn the_activity_log_counts_up_keeps_500_and_survives_a_save() {
+        let (mut s, id) = sample();
+        let g = s.get_mut(&id).unwrap();
+        for i in 0..520u64 {
+            let n = g.record(1000 + i, if i % 2 == 0 { "joined" } else { "some_later_kind" }, serde_json::json!({"i": i}));
+            assert_eq!(n, i + 1);
+        }
+        assert_eq!(g.activity.len(), ACTIVITY_MAX);
+        assert_eq!((g.activity.first().unwrap().n, g.activity.last().unwrap().n), (21, 520));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("groups.json");
+        s.save(&p).unwrap();
+        let back = Saved::load(&p).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.get(&id).unwrap().activity.last().unwrap().kind, "some_later_kind");
+        // A file saved before the log existed loads with an empty one.
+        let old = std::fs::read_to_string(&p).unwrap().replace("\"activity\"", "\"activity_gone\"");
+        std::fs::write(&p, old).unwrap();
+        assert!(Saved::load(&p).unwrap().get(&id).unwrap().activity.is_empty());
     }
 
     #[test]

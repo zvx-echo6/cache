@@ -368,12 +368,12 @@ void main() {
     await g.dispose(tester);
   });
 
-  _both('06b only admin leaving', (tester, theme) async {
+  _both('06b leaving', (tester, theme) async {
     final g = await _family(tester);
     await _show(tester, g, GroupPage(env: g.env, groupId: 'g1'), theme);
     await _scrollEnd(tester, g);
     await _tap(tester, g, 'leave-group');
-    await snap(tester, _out, '06b-only-admin-leaving-${_t(theme)}');
+    await snap(tester, _out, '06b-leaving-${_t(theme)}');
     await g.dispose(tester);
   });
 

@@ -22,7 +22,7 @@ mod converge;
 pub use key::{GroupKey, KeyError, KeyRing};
 pub use ops::{apply, diff, Applied, LeaveNote, Op, PendingOp};
 pub use roster::{Chain, GroupId, Hash, Member, Merge, Roster, RosterError, NAME_MAX};
-pub use store::{GroupShare, GroupState, Location, Precision, Saved, ShareState};
+pub use store::{Activity, GroupShare, GroupState, Location, Precision, Saved, ShareState, ACTIVITY_MAX};
 
 /// The first 8 bytes of a group's id, used on the wire.
 pub fn tag(id: &GroupId) -> [u8; 8] {

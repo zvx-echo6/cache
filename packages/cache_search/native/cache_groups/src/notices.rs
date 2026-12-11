@@ -44,6 +44,12 @@ pub enum Kind {
     Gone,
     /// A signed leave note for an admin; any one of the targets taking it is enough.
     Leave,
+    /// A member is told a device asks to join (the request is in `info`).
+    JoinAsk,
+    /// A member gives the device that holds a join request its answer (`info`).
+    JoinAnswer,
+    /// The device that holds a join request tells a member who answered it, and how (`info`).
+    JoinDecided,
 }
 
 /// A device a notice goes to: its key, and its public Reticulum identity (so it can be reached after it left the roster).
@@ -79,6 +85,9 @@ pub struct Notice {
     /// A device that just joined and the name it gave (advisory), for a roster notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<(String, String)>,
+    /// What a roster notice says of the change (devices removed, by the sender), or the request a join notice is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<serde_json::Value>,
 }
 
 impl Notice {
@@ -98,6 +107,9 @@ pub struct New {
     pub delay_ms: u64,
     pub note: Option<LeaveNote>,
     pub joined: Option<(String, String)>,
+    /// What a roster notice says of the change (who was removed), or the request a join notice is about (advisory for the first, the
+    /// content for the others).
+    pub info: Option<serde_json::Value>,
 }
 
 /// The notices owed.
@@ -148,12 +160,15 @@ impl Queue {
     /// Owes a notice at `now`, first tried `delay_ms` after. One notice of a kind per group and first target: an older one is replaced
     /// (the newer says what the older did, and starts its tries again). Returns its id.
     pub fn add(&mut self, new: New, now: u64) -> u64 {
-        let New { kind, group, targets, delay_ms, note, joined } = new;
+        let New { kind, group, targets, delay_ms, note, joined, info } = new;
         let first = targets.first().map(|t| t.dev);
-        self.items.retain(|n| !(n.kind == kind && n.group == group && n.targets.first().map(|t| t.dev) == first));
+        // Join notices are one for each request (its `req` id), not one for each kind.
+        let req = |i: &Option<serde_json::Value>| i.as_ref().and_then(|v| v.get("req")).cloned();
+        let joinish = matches!(kind, Kind::JoinAsk | Kind::JoinAnswer | Kind::JoinDecided);
+        self.items.retain(|n| !(n.kind == kind && n.group == group && n.targets.first().map(|t| t.dev) == first && (!joinish || req(&n.info) == req(&info))));
         let id = self.next_id;
         self.next_id += 1;
-        self.items.push(Notice { id, kind, group, targets, created_ms: now, next_ms: now.saturating_add(delay_ms), tries: 0, unlisted: 0, note, joined });
+        self.items.push(Notice { id, kind, group, targets, created_ms: now, next_ms: now.saturating_add(delay_ms), tries: 0, unlisted: 0, note, joined, info });
         while self.items.len() > MAX_NOTICES {
             self.items.remove(0);
         }
@@ -251,7 +266,7 @@ mod tests {
         let mut q = Queue::default();
         let g = new_group_id();
         let start = 1_000_000u64;
-        q.add(New { kind: Kind::Gone, group: g, targets: vec![target()], delay_ms: 0, note: None, joined: None }, start);
+        q.add(New { kind: Kind::Gone, group: g, targets: vec![target()], delay_ms: 0, note: None, joined: None, info: None }, start);
         let (mut now, mut tries) = (start, 0u32);
         // Every try fails: the clock jumps from one due time to the next (and to the end of the week, when the next is past it).
         while !q.is_empty() {
@@ -277,7 +292,7 @@ mod tests {
     fn a_notice_still_owed_hours_later_is_due_and_goes_when_taken() {
         let mut q = Queue::default();
         let g = new_group_id();
-        let id = q.add(New { kind: Kind::Roster, group: g, targets: vec![target()], delay_ms: 0, note: None, joined: None }, 0);
+        let id = q.add(New { kind: Kind::Roster, group: g, targets: vec![target()], delay_ms: 0, note: None, joined: None, info: None }, 0);
         assert_eq!(q.due(0).len(), 1);
         q.failed(id, 0);
         assert!(q.due(1000).is_empty(), "not due again at once");
@@ -291,22 +306,22 @@ mod tests {
     fn a_newer_notice_of_the_same_kind_to_the_same_device_replaces_the_older() {
         let mut q = Queue::default();
         let (g, t) = (new_group_id(), target());
-        let a = q.add(New { kind: Kind::Roster, group: g, targets: vec![t.clone()], delay_ms: 0, note: None, joined: None }, 0);
+        let a = q.add(New { kind: Kind::Roster, group: g, targets: vec![t.clone()], delay_ms: 0, note: None, joined: None, info: None }, 0);
         q.failed(a, 0);
-        let b = q.add(New { kind: Kind::Roster, group: g, targets: vec![t.clone()], delay_ms: 0, note: None, joined: None }, 10);
+        let b = q.add(New { kind: Kind::Roster, group: g, targets: vec![t.clone()], delay_ms: 0, note: None, joined: None, info: None }, 10);
         assert_ne!(a, b);
         assert_eq!(q.len(), 1);
         assert_eq!(q.items()[0].tries, 0);
         // A different kind or a different group is kept.
-        q.add(New { kind: Kind::Key, group: g, targets: vec![t.clone()], delay_ms: 0, note: None, joined: None }, 10);
-        q.add(New { kind: Kind::Roster, group: new_group_id(), targets: vec![t], delay_ms: 0, note: None, joined: None }, 10);
+        q.add(New { kind: Kind::Key, group: g, targets: vec![t.clone()], delay_ms: 0, note: None, joined: None, info: None }, 10);
+        q.add(New { kind: Kind::Roster, group: new_group_id(), targets: vec![t], delay_ms: 0, note: None, joined: None, info: None }, 10);
         assert_eq!(q.len(), 3);
     }
 
     #[test]
     fn a_delay_holds_the_first_try_back() {
         let mut q = Queue::default();
-        q.add(New { kind: Kind::Gone, group: new_group_id(), targets: vec![target()], delay_ms: 600_000, note: None, joined: None }, 100);
+        q.add(New { kind: Kind::Gone, group: new_group_id(), targets: vec![target()], delay_ms: 600_000, note: None, joined: None, info: None }, 100);
         assert!(q.due(100).is_empty());
         assert!(q.due(600_099).is_empty());
         assert_eq!(q.due(600_100).len(), 1);
@@ -320,8 +335,8 @@ mod tests {
         let me = key();
         let g = new_group_id();
         let mut q = Queue::default();
-        q.add(New { kind: Kind::Leave, group: g, targets: vec![target(), target()], delay_ms: 0, note: Some(LeaveNote::sign(&me, g, 3, 5)), joined: None }, 5);
-        q.add(New { kind: Kind::Roster, group: g, targets: vec![target()], delay_ms: 0, note: None, joined: Some(("dev".into(), "Phone".into())) }, 5);
+        q.add(New { kind: Kind::Leave, group: g, targets: vec![target(), target()], delay_ms: 0, note: Some(LeaveNote::sign(&me, g, 3, 5)), joined: None, info: None }, 5);
+        q.add(New { kind: Kind::Roster, group: g, targets: vec![target()], delay_ms: 0, note: None, joined: Some(("dev".into(), "Phone".into())), info: None }, 5);
         let id = q.items()[1].id;
         q.failed(id, 9);
         q.save(&p).unwrap();
@@ -337,10 +352,10 @@ mod tests {
         let mut q = Queue::default();
         let (g, h) = (new_group_id(), new_group_id());
         let (gone, admin, member) = (target(), target(), target());
-        q.add(New { kind: Kind::Gone, group: g, targets: vec![gone.clone()], delay_ms: 0, note: None, joined: None }, 0);
-        q.add(New { kind: Kind::Leave, group: g, targets: vec![admin.clone()], delay_ms: 0, note: Some(LeaveNote::sign(&key(), g, 1, 0)), joined: None }, 0);
-        q.add(New { kind: Kind::Key, group: g, targets: vec![member.clone()], delay_ms: 0, note: None, joined: None }, 0);
-        q.add(New { kind: Kind::Roster, group: h, targets: vec![member], delay_ms: 0, note: None, joined: None }, 0);
+        q.add(New { kind: Kind::Gone, group: g, targets: vec![gone.clone()], delay_ms: 0, note: None, joined: None, info: None }, 0);
+        q.add(New { kind: Kind::Leave, group: g, targets: vec![admin.clone()], delay_ms: 0, note: Some(LeaveNote::sign(&key(), g, 1, 0)), joined: None, info: None }, 0);
+        q.add(New { kind: Kind::Key, group: g, targets: vec![member.clone()], delay_ms: 0, note: None, joined: None, info: None }, 0);
+        q.add(New { kind: Kind::Roster, group: h, targets: vec![member], delay_ms: 0, note: None, joined: None, info: None }, 0);
         let d = q.departing();
         assert_eq!(d.len(), 2);
         assert!(d.contains(&gone) && d.contains(&admin));
@@ -351,7 +366,7 @@ mod tests {
     #[test]
     fn tries_that_reached_a_device_that_does_not_list_us_are_counted_in_a_row() {
         let mut q = Queue::default();
-        let id = q.add(New { kind: Kind::Gone, group: new_group_id(), targets: vec![target()], delay_ms: 0, note: None, joined: None }, 0);
+        let id = q.add(New { kind: Kind::Gone, group: new_group_id(), targets: vec![target()], delay_ms: 0, note: None, joined: None, info: None }, 0);
         assert_eq!(q.failed_unlisted(id, 0), 1);
         assert_eq!(q.failed_unlisted(id, 5000), 2);
         assert_eq!(q.items()[0].tries, 2);

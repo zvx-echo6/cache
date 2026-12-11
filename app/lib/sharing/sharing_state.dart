@@ -563,25 +563,39 @@ class SharingState extends ChangeNotifier {
   /// The groups this device is in.
   Future<List<Group>> groups() async => Group.listFrom(await _driver.callQuiet('groups'));
 
-  /// A new group with this device as its only member and admin; its id.
+  /// A new group with this device as its only member; its id.
   Future<String> createGroup(String name) async => (await _call('group_create', {'name': name}))['group'] as String;
 
   /// The members of [group].
   Future<List<GroupMember>> groupMembers(String group) async => GroupMember.listFrom(await _driver.callQuiet('group_members', {'group': group}));
 
-  /// Renames [group] (admin only).
-  Future<void> renameGroup(String group, String name) => _call('group_rename', {'group': group, 'name': name});
+  /// Renames [group] (any member): done at once when no other member could answer, else a request the others answer.
+  Future<GroupChange> renameGroup(String group, String name) async => GroupChange.fromJson(await _call('group_rename', {'group': group, 'name': name}));
 
-  /// Adds a linked device [peer] to [group] at once (admin only).
+  /// Adds a linked device [peer] to [group] at once (any member).
   Future<void> addLinkedToGroup(String group, String peer) => _call('group_add_linked', {'group': group, 'peer': peer});
 
-  /// A code for [group], good for 15 minutes for any number of devices (admin only).
+  /// A code for [group], good for 15 minutes for any number of devices (any member).
   Future<GroupInviteCode> groupInviteCode(String group) async => GroupInviteCode.fromJson(await _call('group_invite_code', {'group': group}));
 
-  /// Joins with a code someone showed; waits while the engine listens for the admin (up to about a minute), then gives the group's id.
-  Future<String> joinGroupWithCode(String code) async => (await _call('group_join_code', {'code': code}))['group'] as String;
+  /// Joins with a code someone showed; waits while the engine listens for the member that made it (up to about a minute). The members
+  /// are asked then: the answer is a request that waits ([GroupJoin.pending], then [groupJoinStatus]), or the group when it is in.
+  Future<GroupJoin> joinGroupWithCode(String code) async => GroupJoin.fromJson(await _call('group_join_code', {'code': code}));
 
-  /// Invites the nearby device [nearbyId] (from the Nearby list) to [group] (admin only). Waits for the other device to show the
+  /// The join requests this device holds: open ones, and answered ones for an hour.
+  Future<List<JoinRequest>> groupJoinRequests() async => JoinRequest.listFrom(await _driver.callQuiet('group_join_requests'));
+
+  /// This device's answer to a join request (the first answer anyone gives counts).
+  Future<void> answerJoinRequest(String request, {required bool approve}) => _call('group_join_answer', {'request': request, 'approve': approve});
+
+  /// How the request this device made stands.
+  Future<JoinStatus> groupJoinStatus(String request) async => JoinStatus.fromJson(await _driver.callQuiet('group_join_status', {'request': request}));
+
+  /// The activity log, newest first: of one [group], or of every group; with [since], only what happened after it.
+  Future<List<ActivityEntry>> groupActivity({String? group, DateTime? since}) async =>
+      ActivityEntry.listFrom(await _driver.callQuiet('group_activity', {'group': ?group, if (since != null) 'since': since.millisecondsSinceEpoch}));
+
+  /// Invites the nearby device [nearbyId] (from the Nearby list) to [group] (any member). Waits for the other device to show the
   /// words; the person checks they match on both phones, then [confirmGroupInvite].
   Future<GroupNearbyInvite> inviteNearbyToGroup(String group, String nearbyId) async =>
       GroupNearbyInvite.fromJson(await _call('group_invite_nearby', {'group': group, 'nearby_id': nearbyId}));
@@ -592,15 +606,19 @@ class SharingState extends ChangeNotifier {
   /// The Nearby invites this device was given.
   Future<List<GroupInvite>> groupInvites() async => GroupInvite.listFrom(await _driver.callQuiet('group_invites'));
 
-  /// Answers a Nearby invite: join (waits for the inviter's tap on the words; gives the group's id) or not now (null).
-  Future<String?> answerGroupInvite(String invite, {required bool join}) async =>
-      (await _call('group_answer', {'invite': invite, 'join': join}))['group'] as String?;
+  /// Answers a Nearby invite: join (waits for the inviter's tap on the words; the group when it is in, or the request that waits
+  /// for another member's yes) or not now (null).
+  Future<GroupJoin?> answerGroupInvite(String invite, {required bool join}) async {
+    final r = await _call('group_answer', {'invite': invite, 'join': join});
+    return join ? GroupJoin.fromJson(r) : null;
+  }
 
-  /// Leaves [group]: dropped here at once. The only admin of a group with other members is refused until another device is made admin.
+  /// Leaves [group]: dropped here at once.
   Future<void> leaveGroup(String group) => _call('group_leave', {'group': group});
 
-  /// Takes [dev] out of [group] (admin only; the app asks for the screen lock first).
-  Future<void> removeFromGroup(String group, String dev) => _call('group_remove', {'group': group, 'dev': dev});
+  /// Takes [dev] out of [group] (the app asks for the screen lock first): done at once when no other member could answer, else a
+  /// request the others answer.
+  Future<GroupChange> removeFromGroup(String group, String dev) async => GroupChange.fromJson(await _call('group_remove', {'group': group, 'dev': dev}));
 
   /// What this device shares with [group]; what is left out stays as it was. [pausedUntil] pauses until that time; [clearPause] ends
   /// a pause (with [pausedUntil] set, the pause wins). Answers the setting as it is now.
