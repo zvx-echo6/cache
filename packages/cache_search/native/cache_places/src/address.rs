@@ -139,6 +139,76 @@ impl Pack {
     }
 }
 
+/// The house number nearest a point (see [`nearest_address`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearAddress {
+    /// "350", "12A".
+    pub number: String,
+    /// The street as it reads best: the expanded form when the row has one, else the source form.
+    pub street: String,
+    pub town: Option<String>,
+    pub state: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    /// How far the number's point is from the asked point, metres.
+    pub metres: f64,
+}
+
+impl NearAddress {
+    /// "350 North State Street, Salt Lake City": the number, the street and the town (no state; the caller adds it when it wants it).
+    pub fn line(&self) -> String {
+        let mut s = format!("{} {}", self.number, self.street);
+        if let Some(t) = &self.town {
+            s.push_str(", ");
+            s.push_str(t);
+        }
+        s
+    }
+}
+
+/// Most street rows read for one nearest-address question.
+const NEAR_ROWS: usize = 200;
+
+impl Pack {
+    /// The street rows whose box meets the box around `(lat, lon)` of `radius_km`, at most `limit`.
+    pub fn streets_near(&self, lat: f64, lon: f64, radius_km: f64, limit: usize) -> Result<Vec<StreetRow>> {
+        let (a, b, c, d) = crate::geo::bbox_around(lat, lon, radius_km);
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {STREET_COLS} FROM addr_rt r JOIN addr_streets s ON s.id = r.id \
+             WHERE r.max_lat >= ?1 AND r.min_lat <= ?2 AND r.max_lon >= ?3 AND r.min_lon <= ?4 LIMIT ?5"
+        ))?;
+        let rows = st.query_map(params![a, b, c, d, limit as i64], street_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+/// The house number whose point is nearest `(lat, lon)` and within `max_m` metres, over the packs that carry addresses (the merged
+/// database); None when no pack has addresses or none is that close. Offline: only the phone's own data is read.
+pub fn nearest_address(packs: &[std::sync::Arc<Pack>], lat: f64, lon: f64, max_m: f64) -> Option<NearAddress> {
+    let mut best: Option<NearAddress> = None;
+    for p in packs.iter().filter(|p| p.is_merged() && p.covers(lat, lon) && p.has_addresses()) {
+        let Ok(rows) = p.streets_near(lat, lon, max_m / 1000.0, NEAR_ROWS) else { continue };
+        for r in rows {
+            for e in r.entries() {
+                let metres = haversine_km(lat, lon, e.lat, e.lon) * 1000.0;
+                if metres <= max_m && best.as_ref().is_none_or(|b| metres < b.metres) {
+                    best = Some(NearAddress {
+                        number: e.number(),
+                        street: r.street_expanded.clone().unwrap_or_else(|| r.street.clone()),
+                        town: r.town().map(str::to_string),
+                        state: r.state.clone(),
+                        lat: e.lat,
+                        lon: e.lon,
+                        metres,
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Rows of the same street, town and postcode that sit within [`JOIN_KM`] of each other become one group; order is kept
 /// (a group is where its first row was).
 pub fn join(rows: Vec<StreetRow>) -> Vec<Vec<StreetRow>> {

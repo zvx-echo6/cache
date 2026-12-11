@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::entries::EntryPoint;
 use crate::transport::{Ask, BoxFut, BoxStream, Delta, EntryStatus, FetchEvent, Serve, Speed, TooSlow, Transport, NO_REACH};
-use crate::groups::{PATH_GROUP_ADD, PATH_GROUP_GONE, PATH_GROUP_IDENTITY, PATH_GROUP_JOIN, PATH_GROUP_KEY, PATH_GROUP_LEAVE, PATH_GROUP_NOTICE};
+use crate::groups::{PATH_GROUP_ADD, PATH_GROUP_GONE, PATH_GROUP_IDENTITY, PATH_GROUP_JOIN, PATH_GROUP_KEY, PATH_GROUP_LEAVE, PATH_GROUP_NOTICE, PATH_GROUP_PLACE};
 use crate::MAX_INDEX;
 #[cfg(feature="diagnostics")]
 use tracing::Instrument;
@@ -257,7 +257,7 @@ impl MultiTransport {
                 .chain(self.entries.lock().unwrap().iter().filter(|e| e.on && ip_at_launch).cloned().map(Iface::Entry)).collect(),
             peers: self.peer_list(),
             wifi_group: None,
-            paths: vec![PATH_INDEX.into(), PATH_SECRETS.into(), PATH_PAIR.into(), PATH_SUMMARY.into(), PATH_DIFF.into(), PATH_NOTICE.into(), PATH_ENTRIES.into(), PATH_GROUP_IDENTITY.into(), PATH_GROUP_ADD.into(), PATH_GROUP_NOTICE.into(), PATH_GROUP_JOIN.into(), PATH_GROUP_KEY.into(), PATH_GROUP_GONE.into(), PATH_GROUP_LEAVE.into(), cache_rns::GROUP_ROSTER_PATH.into()],
+            paths: vec![PATH_INDEX.into(), PATH_SECRETS.into(), PATH_PAIR.into(), PATH_SUMMARY.into(), PATH_DIFF.into(), PATH_NOTICE.into(), PATH_ENTRIES.into(), PATH_GROUP_IDENTITY.into(), PATH_GROUP_ADD.into(), PATH_GROUP_NOTICE.into(), PATH_GROUP_JOIN.into(), PATH_GROUP_KEY.into(), PATH_GROUP_GONE.into(), PATH_GROUP_LEAVE.into(), PATH_GROUP_PLACE.into(), cache_rns::GROUP_ROSTER_PATH.into()],
             open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
             blobs: Some(a.blobs.clone()),
@@ -1244,7 +1244,7 @@ impl Handler for Serving {
                     };
                     serve.clone().group_request(peer, false, path, body).await
                 }
-                PATH_GROUP_IDENTITY | PATH_GROUP_ADD | PATH_GROUP_NOTICE | PATH_GROUP_KEY | PATH_GROUP_GONE | PATH_GROUP_LEAVE | cache_rns::GROUP_ROSTER_PATH => {
+                PATH_GROUP_IDENTITY | PATH_GROUP_ADD | PATH_GROUP_NOTICE | PATH_GROUP_KEY | PATH_GROUP_GONE | PATH_GROUP_LEAVE | PATH_GROUP_PLACE | cache_rns::GROUP_ROSTER_PATH => {
                     // A linked device, or a member of a group that is not linked (the node lets only these through, and members only
                     // on the group paths; the identity and add paths are for linked devices alone, which the engine checks).
                     let (peer, linked) = match asker {

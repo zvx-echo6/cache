@@ -165,6 +165,7 @@ impl crate::handle::Handle {
                 self.register_tool(t);
             }
             self.set_place_source(Some(source));
+            cache_sync::group_places::set_lookup(Some(Arc::new(GroupPlaces { packs: core.packs.clone(), geo: core.geo.clone() })));
             self.ext.map_places = Some(core);
         }
         if let Some(r) = routing {
@@ -733,6 +734,24 @@ impl crate::handle::Handle {
             (None, None) => return Err(Error::bad_json("route_id (or a route object) is required")),
         };
         Ok(route.progress(&req).to_string())
+    }
+}
+
+/// The offline places data as the group location events read it (towns and street addresses of the phone's own regions).
+struct GroupPlaces {
+    packs: Arc<cache_places::PackSet>,
+    geo: Arc<dyn cache_places::Geocoder>,
+}
+
+impl cache_sync::group_places::PlaceLookup for GroupPlaces {
+    fn town(&self, lat: f64, lon: f64) -> Option<cache_sync::group_places::TownHit> {
+        let n = self.geo.reverse(lat, lon)?;
+        let covered = self.packs.current().iter().any(|p| p.covers(lat, lon));
+        Some(cache_sync::group_places::TownHit { name: n.name, region: n.state, km: n.km, covered })
+    }
+
+    fn address(&self, lat: f64, lon: f64, max_m: f64) -> Option<String> {
+        cache_places::address::nearest_address(&self.packs.current(), lat, lon, max_m).map(|a| a.line())
     }
 }
 

@@ -1,0 +1,373 @@
+//! Location events in groups: "arrived in", "landed in" and stops ([`cache_groups::places`]).
+//!
+//! - `group_report_position` hands every fix to [`Inner::place_feed`], which feeds one detector per group, and only for a group this device
+//!   is sharing its location with now (a group that is off or paused has no detector and no saved state: nothing is worked out for it).
+//! - An event is kept by this device ([`EventLog`], `groups/<id>/place-events.json`), handed to the activity sinks
+//!   ([`SyncEngine::add_activity_sink`]), and told to every other member on [`PATH_GROUP_PLACE`] (the same member-to-member requests the
+//!   group notices use: encrypted to the member and signed by this device). What a member cannot be told now is kept in
+//!   `group-place-outbox.json` and tried again with a growing wait for 24 hours.
+//! - A member takes an event only from a device on the group's roster, as that device's own (the device is the sender's, whatever the
+//!   event says), keeps it, and hands it to the sinks.
+//! - `group_place_events{group?, since?, baseline?}` gives what the app (and the activity list) reads; `group_place_settings{group,
+//!   arrival_notices?}` reads and sets this phone's "Arrival notifications" switch for a group (on by default).
+//!
+//! The detector's constants are all in [`cache_groups::places`].
+
+use super::*;
+use cache_groups::places::{self, ActivitySink, Ctx, EventLog, LocationEvent, Tracker};
+use std::sync::atomic::AtomicU64;
+
+/// The body of [`PATH_GROUP_PLACE`].
+#[derive(Serialize, Deserialize)]
+struct PlaceBody {
+    group: String,
+    event: LocationEvent,
+}
+
+/// An event owed to one member.
+#[derive(Clone, Serialize, Deserialize)]
+struct Owed {
+    id: u64,
+    group: String,
+    to: NoticeTarget,
+    event: LocationEvent,
+    /// Unix seconds.
+    created: u64,
+    next: u64,
+    tries: u32,
+}
+
+#[derive(Default)]
+pub(super) struct PlaceWatch {
+    trackers: Mutex<HashMap<GroupId, Tracker>>,
+    logs: Mutex<HashMap<GroupId, EventLog>>,
+    outbox: Mutex<Vec<Owed>>,
+    next_id: AtomicU64,
+    busy: Mutex<HashSet<u64>>,
+    wake: tokio::sync::Notify,
+    last_seq: AtomicU64,
+    sinks: Mutex<Vec<Arc<dyn ActivitySink>>>,
+}
+
+impl SyncEngine {
+    /// Adds a place for location events to go: the group's activity list takes them through this. It is called for each new event
+    /// (made here or told by a member) and again for each update of a stop (same id).
+    pub fn add_activity_sink(&self, sink: Arc<dyn ActivitySink>) {
+        self.inner.groups.places.sinks.lock().unwrap().push(sink);
+    }
+}
+
+impl PlaceWatch {
+    /// A number that only grows, also across restarts (it starts from the clock).
+    fn seq(&self) -> u64 {
+        let now = now_ms();
+        let mut cur = self.last_seq.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(cur + 1);
+            match self.last_seq.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return next,
+                Err(c) => cur = c,
+            }
+        }
+    }
+}
+
+impl Inner {
+    fn place_group_dir(&self, gid: &GroupId) -> Option<PathBuf> {
+        self.groups.file.parent().map(|d| d.join("groups").join(hex(gid)))
+    }
+
+    fn place_outbox_file(&self) -> Option<PathBuf> {
+        self.groups.file.parent().map(|d| d.join("group-place-outbox.json"))
+    }
+
+    fn place_save_outbox(&self, rows: &[Owed]) {
+        let Some(f) = self.place_outbox_file() else { return };
+        let write = || -> std::io::Result<()> {
+            let tmp = f.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_vec(rows).map_err(std::io::Error::other)?)?;
+            std::fs::rename(&tmp, &f)
+        };
+        if let Err(e) = write() {
+            self.note(format!("Could not save the location events owed: {e}"));
+        }
+    }
+
+    /// The phone is at `(lat, lon)` now: the detector of every group this device is sharing its location with works on it; the events
+    /// that result are published. A group that is not being shared with loses its detector and what it had saved.
+    pub(super) fn place_feed(&self, lat: f64, lon: f64, acc_m: f64) {
+        let now = self.code_now() / 1000;
+        let me = self.device.public().to_string();
+        let name = self.saved.lock().unwrap().name.clone();
+        let rows: Vec<(GroupId, ShareState, Precision)> = {
+            let s = self.groups.saved.lock().unwrap();
+            s.groups.iter().map(|g| (g.id(), s.share_state(&g.id(), now), g.location.precision)).collect()
+        };
+        let lookup = places::lookup();
+        let mut made: Vec<(GroupId, LocationEvent)> = Vec::new();
+        {
+            let mut ts = self.groups.places.trackers.lock().unwrap();
+            ts.retain(|id, _| rows.iter().any(|(g, st, _)| g == id && *st == ShareState::Sharing));
+            for (gid, share, precision) in &rows {
+                let file = self.place_group_dir(gid).map(|d| d.join("place-tracker.json"));
+                if *share != ShareState::Sharing {
+                    if let Some(f) = file {
+                        let _ = std::fs::remove_file(f);
+                    }
+                    continue;
+                }
+                let t = ts.entry(*gid).or_insert_with(|| file.as_deref().map(Tracker::load).unwrap_or_default());
+                let ctx = Ctx { dev: &me, name: &name, precision: *precision, places: lookup.as_deref() };
+                for ev in t.feed(&ctx, now, lat, lon, acc_m) {
+                    made.push((*gid, ev));
+                }
+                if let Some(f) = file {
+                    if let Err(e) = t.save(&f) {
+                        self.note(format!("Could not save where a group's location events stand: {e}"));
+                    }
+                }
+            }
+        }
+        for (gid, ev) in made {
+            self.place_publish(gid, ev);
+        }
+    }
+
+    /// Keeps an event this device made, hands it to the sinks, and owes it to every other member.
+    fn place_publish(&self, gid: GroupId, ev: LocationEvent) {
+        self.place_record(gid, ev.clone(), true);
+        let me = self.device.public();
+        let now = self.code_now() / 1000;
+        let targets: Vec<NoticeTarget> = {
+            let s = self.groups.saved.lock().unwrap();
+            let Some(g) = s.get(&gid) else { return };
+            g.chain.head().members.iter().filter(|m| m.dev != me).map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let w = &self.groups.places;
+        let rows = {
+            let mut out = w.outbox.lock().unwrap();
+            for to in targets {
+                // A newer entry of the same stop for the same member replaces the older (it says what the older did).
+                out.retain(|o| !(o.group == hex(&gid) && o.event.id == ev.id && o.to.dev == to.dev));
+                out.push(Owed { id: w.next_id.fetch_add(1, Ordering::Relaxed), group: hex(&gid), to, event: ev.clone(), created: now, next: now, tries: 0 });
+            }
+            out.clone()
+        };
+        self.place_save_outbox(&rows);
+        w.wake.notify_one();
+    }
+
+    /// Stores an event in the group's log and gives it to the sinks (a change only).
+    fn place_record(&self, gid: GroupId, ev: LocationEvent, mine: bool) {
+        let w = &self.groups.places;
+        let changed = {
+            let mut logs = w.logs.lock().unwrap();
+            let file = self.place_group_dir(&gid).map(|d| d.join("place-events.json"));
+            let log = logs.entry(gid).or_insert_with(|| file.as_deref().map(EventLog::load).unwrap_or_default());
+            let changed = log.upsert(ev.clone(), mine, w.seq());
+            if changed {
+                if let Some(f) = &file {
+                    if self.groups.saved.lock().unwrap().get(&gid).is_some() {
+                        if let Err(e) = log.save(f) {
+                            self.note(format!("Could not save a group's location events: {e}"));
+                        }
+                    }
+                }
+            }
+            changed
+        };
+        if changed {
+            for s in w.sinks.lock().unwrap().iter() {
+                s.place_event(&gid, &ev, mine);
+            }
+            self.groups.bump();
+        }
+    }
+
+    /// A member tells this device an event ([`PATH_GROUP_PLACE`]).
+    pub(super) fn place_serve(&self, asker: PublicKey, body: &[u8]) -> Result<Vec<u8>> {
+        let b: PlaceBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a location event"))?;
+        let gid = unhex::<16>(&b.group).map_err(|_| anyhow!("not a group id"))?;
+        {
+            let s = self.groups.saved.lock().unwrap();
+            let g = s.get(&gid).ok_or_else(|| anyhow!("unknown group"))?;
+            if g.chain.head().member(&asker).is_none() {
+                bail!("not a member of that group");
+            }
+        }
+        let ev = b.event.checked(&asker.to_string()).ok_or_else(|| anyhow!("not a location event"))?;
+        self.place_record(gid, ev, false);
+        Ok(b"ok".to_vec())
+    }
+
+    /// The task that tells members the events owed to them. Ends with the engine.
+    pub(crate) async fn place_out_loop(self: Arc<Self>) {
+        if let Some(f) = self.place_outbox_file() {
+            if let Some(rows) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Vec<Owed>>(&b).ok()) {
+                let w = &self.groups.places;
+                w.next_id.store(rows.iter().map(|o| o.id + 1).max().unwrap_or(0), Ordering::Relaxed);
+                *w.outbox.lock().unwrap() = rows;
+            }
+        }
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = self.code_now() / 1000;
+            let w = &self.groups.places;
+            let due: Vec<Owed> = {
+                let mut out = w.outbox.lock().unwrap();
+                let before = out.len();
+                out.retain(|o| now < o.created + places::EVENT_TTL_S);
+                if out.len() != before {
+                    self.place_save_outbox(&out);
+                }
+                out.iter().filter(|o| o.next <= now).cloned().collect()
+            };
+            for o in due {
+                if !w.busy.lock().unwrap().insert(o.id) {
+                    continue;
+                }
+                let inner = self.clone();
+                self.runtime.spawn(async move { inner.place_try(o).await });
+            }
+            let wait = {
+                let out = w.outbox.lock().unwrap();
+                out.iter().map(|o| o.next.saturating_sub(now) * 1000).min().unwrap_or(500).clamp(50, 500)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {}
+                _ = w.wake.notified() => {}
+            }
+        }
+    }
+
+    /// One try of one owed event: sent; dropped when taken or no longer wanted, or its next try put further off.
+    async fn place_try(self: Arc<Self>, o: Owed) {
+        let _slot = self.groups.notices_slots.clone().acquire_owned().await.ok();
+        let wanted = unhex::<16>(&o.group).ok().is_some_and(|gid| {
+            let s = self.groups.saved.lock().unwrap();
+            s.get(&gid).is_some_and(|g| g.chain.head().member(&o.to.dev).is_some())
+        });
+        let sent = if !wanted {
+            Some(true)
+        } else if self.stop.load(Ordering::Relaxed) {
+            None
+        } else {
+            let body = serde_json::to_vec(&PlaceBody { group: o.group.clone(), event: o.event.clone() }).ok();
+            match body {
+                None => Some(true),
+                Some(body) => {
+                    let d = o.to.dev.to_string();
+                    let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
+                    Some(self.net.group_request(&d, linked, PATH_GROUP_PLACE, body).await.is_ok())
+                }
+            }
+        };
+        {
+            let mut out = self.groups.places.outbox.lock().unwrap();
+            match sent {
+                Some(true) => out.retain(|x| x.id != o.id),
+                Some(false) => {
+                    let now = self.code_now() / 1000;
+                    if let Some(x) = out.iter_mut().find(|x| x.id == o.id) {
+                        x.tries += 1;
+                        x.next = now + notices::gap_ms(x.tries).max(3000) / 1000;
+                    }
+                }
+                None => {}
+            }
+            self.place_save_outbox(&out);
+        }
+        self.groups.places.busy.lock().unwrap().remove(&o.id);
+    }
+
+    /// What a group had of events is gone with the group.
+    pub(super) fn place_forget(&self, gid: &GroupId) {
+        let w = &self.groups.places;
+        w.trackers.lock().unwrap().remove(gid);
+        w.logs.lock().unwrap().remove(gid);
+        let mut out = w.outbox.lock().unwrap();
+        out.retain(|o| o.group != hex(gid));
+        self.place_save_outbox(&out);
+    }
+
+    /// The group's log, loaded if need be (the closure reads or changes it).
+    fn with_log<T>(&self, gid: &GroupId, f: impl FnOnce(&mut EventLog, Option<&Path>) -> T) -> T {
+        let mut logs = self.groups.places.logs.lock().unwrap();
+        let file = self.place_group_dir(gid).map(|d| d.join("place-events.json"));
+        let log = logs.entry(*gid).or_insert_with(|| file.as_deref().map(EventLog::load).unwrap_or_default());
+        f(log, file.as_deref())
+    }
+}
+
+/// `group_place_events{group?, since?, baseline?}` -> `{seq, groups: [{group, arrival_notices}], events: [{group, seq, mine, ...}]}`:
+/// the events of one group (or of every group), those changed after `since` when it is given. `seq` is the newest number held now; with
+/// `baseline: true` no events are given, only the number (what a reader that wants only what comes later asks first). An event is
+/// `{id, kind: arrived|landed|stop, dev, name, t, until, closed, town, region, near, place, lat, lon, precision, radius_m}`; a stop with
+/// the same `id` as one given before is its update.
+pub(super) fn events(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+    let only = match args.get("group") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(group_arg(args)?),
+    };
+    let since = args.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
+    let baseline = args.get("baseline").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ids: Vec<GroupId> = inner.groups.saved.lock().unwrap().groups.iter().map(|g| g.id()).filter(|id| only.is_none_or(|o| o == *id)).collect();
+    if let Some(o) = only {
+        if !ids.contains(&o) {
+            bail!("no such group");
+        }
+    }
+    let mut groups = Vec::new();
+    let mut events: Vec<(u64, Value)> = Vec::new();
+    for gid in ids {
+        inner.with_log(&gid, |log, _| {
+            groups.push(json!({"group": hex(&gid), "arrival_notices": log.arrival_notices}));
+            if !baseline {
+                for s in log.since(since) {
+                    let mut v = serde_json::to_value(&s.event).unwrap_or(Value::Null);
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("group".into(), json!(hex(&gid)));
+                        o.insert("seq".into(), json!(s.seq));
+                        o.insert("mine".into(), json!(s.mine));
+                    }
+                    events.push((s.seq, v));
+                }
+            }
+        });
+    }
+    events.sort_by_key(|e| e.0);
+    Ok(json!({"seq": inner.groups.places.last_seq.load(Ordering::Relaxed), "groups": groups, "events": events.into_iter().map(|e| e.1).collect::<Vec<_>>()}))
+}
+
+/// `group_place_settings{group, arrival_notices?}` -> `{group, arrival_notices}`: this phone's switch for notifying about arrivals and
+/// landings in a group (on until turned off).
+pub(super) fn settings(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+    let gid = group_arg(args)?;
+    if inner.groups.saved.lock().unwrap().get(&gid).is_none() {
+        bail!("no such group");
+    }
+    let set = match args.get("arrival_notices") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| anyhow!("arrival_notices must be true or false"))?),
+    };
+    let on = inner.with_log(&gid, |log, file| {
+        if let Some(on) = set {
+            log.arrival_notices = on;
+            if let Some(f) = file {
+                if let Err(e) = log.save(f) {
+                    inner.note(format!("Could not save a group's location events: {e}"));
+                }
+            }
+        }
+        log.arrival_notices
+    });
+    if set.is_some() {
+        inner.groups.bump();
+    }
+    Ok(json!({"group": hex(&gid), "arrival_notices": on}))
+}
