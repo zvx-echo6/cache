@@ -21,6 +21,9 @@ import 'settings/api_keys_page.dart';
 import 'settings/assistant_page.dart';
 import 'settings/deps.dart';
 import 'settings/maps_page.dart';
+import 'settings/more_modules_page.dart';
+import '../layout/layout_state.dart';
+import '../layout/modules.dart';
 import 'settings/notifications_page.dart';
 import 'settings/run_installer_card.dart';
 import 'settings/sharing_page.dart';
@@ -58,6 +61,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
         if (mounted && v != _runInstaller) setState(() => _runInstaller = v);
       }));
     }
+  }
+
+  /// Settings > More modules, with Groups wired: off stops sharing in every group first, on sets up sharing.
+  Widget _moreModules(LayoutState layout) {
+    final groups = d.hub.groups?.groups;
+    final sharing = d.hub.sharing;
+    return buildMoreModulesPage(
+      layout: layout,
+      stopSharing: groups == null
+          ? null
+          : () async {
+              for (final g in groups.groups) {
+                if (g.sharing.isSharing || g.sharing.isPaused) await groups.stop(g.id);
+              }
+            },
+      setUpSharing: sharing == null
+          ? null
+          : () async {
+              if (!sharing.enabled) await sharing.setUp();
+            },
+    );
   }
 
   /// Opens a Settings page: beside the list on a tablet (the two panes), else as a page of its own.
@@ -230,6 +254,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       status: _sharing(sharing),
                       selected: isPaneSelected(context, 'settings-sharing'),
                   onTap: () => _open(context, 'settings-sharing', SharingPage(sharing: sharing, settingsSync: d.hub.settingsSync, onOpenItem: d.hub.openShareItem, groups: d.hub.groups)),
+                    ),
+                  ),
+                if (d.layout case final layout?)
+                  ListenableBuilder(
+                    listenable: layout,
+                    builder: (context, _) => SettingsRow(
+                      key: const ValueKey('settings-more-modules'),
+                      icon: Icons.apps,
+                      title: 'More modules',
+                      status: [Part('${OptionalModule.values.length} more, ${layout.optionalOnCount} on')],
+                      selected: isPaneSelected(context, 'settings-more-modules'),
+                      onTap: () => _open(context, 'settings-more-modules', _moreModules(layout)),
                     ),
                   ),
                 SettingsRow(

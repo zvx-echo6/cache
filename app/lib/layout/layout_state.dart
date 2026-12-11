@@ -144,15 +144,65 @@ class LayoutState extends ChangeNotifier {
   static const List<HomeBlock> defaultBlocks = [HomeBlock.setup, HomeBlock.ask, HomeBlock.weather, HomeBlock.shortcuts];
 
   List<ModuleId> _pinned = List.of(defaultPinned);
+
+  /// The optional modules that are on; null until the first start after this was added (then [seedModules] decides).
+  Set<OptionalModule>? _modulesOn;
   List<HomeBlock> _order = List.of(defaultBlocks);
   final Set<HomeBlock> _off = {};
   final List<Shortcut> _shortcuts = [];
   AppFs? _fs;
 
   /// The modules in the bar between Home and Modules, in bar order (at most [kMaxPinned]).
-  List<ModuleId> get pinned => List.unmodifiable(_pinned);
-  bool isPinned(ModuleId m) => _pinned.contains(m);
-  bool get barFull => _pinned.length >= kMaxPinned;
+  List<ModuleId> get pinned => [for (final m in _pinned) if (moduleOn(m)) m];
+  bool isPinned(ModuleId m) => _pinned.contains(m) && moduleOn(m);
+  bool get barFull => pinned.length >= kMaxPinned;
+
+  // ---- optional modules (Settings > More modules) --------------------------------------------------------
+
+  /// Whether the first-start decision for the optional modules has been made.
+  /// layout.json has been read (switches can be seeded).
+  bool get ready => _fs != null;
+
+  bool get modulesSeeded => _modulesOn != null;
+
+  /// Whether [m] is on. Core modules always are; before the first decision every module counts as on, so nothing flickers away.
+  bool moduleOn(ModuleId m) {
+    final o = OptionalModule.of(m);
+    return o == null || optionalOn(o);
+  }
+
+  bool optionalOn(OptionalModule o) => _modulesOn == null || _modulesOn!.contains(o);
+
+  /// The modules that are on, in the Modules list's order.
+  List<ModuleId> get activeModules => [for (final m in ModuleId.values) if (moduleOn(m)) m];
+
+  /// How many of the optional modules are on (the "3 more, N on" line).
+  int get optionalOnCount => [for (final o in OptionalModule.values) if (optionalOn(o)) o].length;
+
+  /// The first start with switches: [on] are the optional modules whose data is present or in use today (an existing install keeps
+  /// them); empty on a fresh install. Does nothing once decided.
+  void seedModules(Set<OptionalModule> on) {
+    if (_modulesOn != null) return;
+    _modulesOn = Set.of(on);
+    _pinned.removeWhere((m) => !moduleOn(m));
+    _save();
+  }
+
+  /// Turns [o] on or off. Turning on puts its module in the free bar spot when there is one; otherwise it is only in the Modules
+  /// list. Turning off hides it and takes it off the bar (its data stays).
+  void setOptionalOn(OptionalModule o, bool on) {
+    final set = _modulesOn ??= {...OptionalModule.values};
+    if (on ? !set.add(o) : !set.remove(o)) return;
+    final m = o.module;
+    if (m != null) {
+      if (!on) {
+        _pinned.remove(m);
+      } else if (!_pinned.contains(m) && _pinned.length < kMaxPinned) {
+        _pinned.add(m);
+      }
+    }
+    _save();
+  }
 
   /// Every Home block, in the order Home shows them.
   List<HomeBlock> get blockOrder => List.unmodifiable(_order);
@@ -200,6 +250,10 @@ class LayoutState extends ChangeNotifier {
         if (!order.contains(b)) b == HomeBlock.setup ? order.insert(0, b) : order.add(b);
       }
       _pinned = pinned;
+      // A file with no list keeps what this device decided (a linked device that has no switches does not undo them).
+      if (j.containsKey('modulesOn')) {
+        _modulesOn = {for (final n in (j['modulesOn'] as List? ?? const [])) ?OptionalModule.byName(n as String?)};
+      }
       _order = order;
       _off
         ..clear()
@@ -223,6 +277,7 @@ class LayoutState extends ChangeNotifier {
       if (fs == null) return;
       fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode({
         'pinned': [for (final m in _pinned) m.name],
+        if (_modulesOn != null) 'modulesOn': [for (final o in _modulesOn!) o.name],
         'blocks': [for (final b in _order) b.name],
         'off': [for (final b in _off) b.name],
         'shortcuts': [for (final s in _shortcuts) s.toJson()],

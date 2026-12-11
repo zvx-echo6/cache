@@ -36,3 +36,45 @@ enum ModuleId {
 
 /// The most modules the bottom bar holds between Home and Modules.
 const int kMaxPinned = 3;
+
+/// The modules that have a switch in Settings > More modules. Every other module is core and always on.
+/// Groups has no screen of its own yet: it is a switch (and its section in Sharing and sync) and never a tile or a bar button.
+enum OptionalModule {
+  ask('Ask', 'Ask questions and get answers from the model on this device.', 'Needs a model download', ModuleId.ask),
+  groups('Groups', 'Share where you are with people you choose, and keep shared places.', 'Small. Sets up sharing on this device', null),
+  videos('Videos', 'Watch and download videos from PeerTube.', 'Small. Videos you download take space', ModuleId.videos);
+
+  const OptionalModule(this.label, this.blurb, this.sizeLine, this.module);
+
+  final String label;
+  final String blurb;
+  final String sizeLine;
+
+  /// The module's own screen (tile and bar button), null when it has none.
+  final ModuleId? module;
+
+  static OptionalModule? byName(String? n) {
+    for (final m in OptionalModule.values) {
+      if (m.name == n) return m;
+    }
+    return null;
+  }
+
+  /// The switch that governs [m]; null for a core module.
+  static OptionalModule? of(ModuleId m) {
+    for (final o in OptionalModule.values) {
+      if (o.module == m) return o;
+    }
+    return null;
+  }
+}
+
+/// What the More modules page says under its switches.
+const String kCoreModulesNote = 'Maps, First aid, Library, Notebooks, Weather, Search, and Sharing and sync are always on.';
+
+/// The optional modules an existing install keeps on after the update: the ones whose data is present or in use today.
+Set<OptionalModule> modulesInUse({required bool modelOnDevice, required bool anyGroup, required bool videosInUse}) => {
+      if (modelOnDevice) OptionalModule.ask,
+      if (anyGroup) OptionalModule.groups,
+      if (videosInUse) OptionalModule.videos,
+    };

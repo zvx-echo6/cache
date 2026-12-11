@@ -54,6 +54,8 @@ void main() {
     addTearDown(() => PanePrefs.testDir = null);
     layout = LayoutState(settingsDirOverride: dir);
     await tester.runAsync(layout.init);
+    // Ask is switched on here (an install that had it); the tests are about its "needs a model" state.
+    layout.seedModules({OptionalModule.ask});
     nav = NavState(backend: FakeBackend(), location: r.location, speaker: FakeSpeaker(), positionSource: FakeNavPosition(), fmt: const Fmt(UnitSystem.imperial));
   }
 

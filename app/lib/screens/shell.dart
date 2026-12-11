@@ -295,6 +295,24 @@ class _ShellState extends State<Shell> {
     unawaited(widget.app.wake());
   }
 
+  List<Listenable?> get _seedSources => [widget.app, widget.hub.groups?.groups, widget.video];
+
+  /// The first start with module switches: an existing install keeps on the optional modules whose data is present or in use (Ask
+  /// with a downloaded model, Groups with any group, Videos with an instance or a saved video); a fresh install starts them off.
+  /// Waits until everything is known; until then every module counts as on, so nothing is hidden by a guess.
+  void _seedModules() {
+    final layout = widget.layout;
+    if (!layout.ready || layout.modulesSeeded || !widget.app.started) return;
+    final groups = widget.hub.groups?.groups;
+    if (groups != null && !groups.loaded) return;
+    if (!widget.video.ready) return;
+    layout.seedModules(modulesInUse(
+      modelOnDevice: widget.app.models.isNotEmpty,
+      anyGroup: groups != null && groups.groups.isNotEmpty,
+      videosInUse: widget.video.instances.isNotEmpty || widget.video.saved.isNotEmpty,
+    ));
+  }
+
   void _onApp() {
     final app = widget.app;
     final held = _held;
@@ -354,6 +372,11 @@ class _ShellState extends State<Shell> {
     _seenGeneration = widget.app.modelGeneration;
     widget.app.addListener(_onApp);
     widget.chat.addListener(_sendHeld);
+    for (final l in _seedSources) {
+      l?.addListener(_seedModules);
+    }
+    widget.layout.addListener(_seedModules);
+    _seedModules();
     _lifecycle;
     _navEvents = widget.nav.events.listen((e) {
       if (e is AddToHomeRequested && mounted) addToHome(context, widget.layout, Shortcut.place(e.place));
@@ -576,6 +599,10 @@ class _ShellState extends State<Shell> {
     pagePushWatcher.removeListener(_onPagePushed);
     widget.app.removeListener(_onApp);
     widget.chat.removeListener(_sendHeld);
+    for (final l in _seedSources) {
+      l?.removeListener(_seedModules);
+    }
+    widget.layout.removeListener(_seedModules);
     if (openAppPlace == _goToPlace) openAppPlace = null;
     if (appPlaceScreen == _placeScreen) appPlaceScreen = null;
     if (askCacheInstead == _askFromGuide) askCacheInstead = null;
@@ -977,6 +1004,7 @@ class _ShellState extends State<Shell> {
     hub: widget.hub,
     onOpenAsk: _openAskFromSettings,
     carVoice: carVoiceShared,
+    layout: widget.layout,
   );
 
   /// "Set up Cache" on Home: each line opens the screen the feature uses everywhere.
@@ -1425,6 +1453,7 @@ class _ShellState extends State<Shell> {
               module: _onModules ? null : _module,
               askOn: _askOn,
               askDetail: _askOn ? null : askOffDetail(widget.app),
+              hidden: {for (final m in ModuleId.values) if (!layout.moduleOn(m)) m},
               onHome: _goHome,
               onModule: _goModule,
               onModuleOptions: (c, m) => ModulesScreen(layout: layout, app: widget.app, onOpen: _goModule).moduleOptions(c, m),
