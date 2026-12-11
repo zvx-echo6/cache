@@ -19,10 +19,6 @@ use personal_rns::prelude::*;
 /// What the owner asks: a link is on another interface within this long, both ways.
 const BOUND: Duration = Duration::from_secs(30);
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 #[derive(Default)]
 struct Echo {
     closed: Mutex<Vec<PublicKey>>,
@@ -64,9 +60,10 @@ struct Rnsd {
 const NAMES: [(&str, &str); 2] = [("cache-test-one", "pass-one-test-value"), ("cache-test-two", "pass-two-test-value")];
 
 impl Rnsd {
-    fn start(port: u16, which: usize) -> Rnsd {
+    /// Binds its own port (port 0) and returns it with the stand-in: the port is never free in between, so nothing can take it first.
+    fn start(which: usize) -> (Rnsd, u16) {
         let (name, pass) = NAMES[which];
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u16>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
@@ -99,7 +96,8 @@ impl Rnsd {
                         persistence: NoPersistence,
                     });
                     let handle = node.handle();
-                    let server = TcpServer::bind(format!("127.0.0.1:{port}")).await.unwrap();
+                    let server = TcpServer::bind("127.0.0.1:0").await.unwrap();
+                    let port = server.local_addr().unwrap().port();
                     let ctx = IfacContext::derive(Some(name), Some(pass), IfacSize::WIDE).unwrap();
                     let _guard = handle.supervise_with_ifac_name(server, ctx, Some(name.to_string()));
                     let h = handle.clone();
@@ -115,7 +113,7 @@ impl Rnsd {
                                 .await;
                         }
                     });
-                    ready_tx.send(()).unwrap();
+                    ready_tx.send(port).unwrap();
                     tokio::select! {
                         _ = node.run() => {}
                         _ = stop_rx => {}
@@ -123,8 +121,8 @@ impl Rnsd {
                 });
             })
             .unwrap();
-        ready_rx.recv().unwrap();
-        Rnsd { stop: Some(stop_tx) }
+        let port = ready_rx.recv().unwrap();
+        (Rnsd { stop: Some(stop_tx) }, port)
     }
 
     fn stop(&mut self) {
@@ -205,8 +203,9 @@ async fn pair() -> Pair {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a_store = Store::open(&da.path().join("store"), Options::default()).unwrap();
     let b_store = Store::open(&db.path().join("store"), Options::default()).unwrap();
-    let ports = [free_port(), free_port()];
-    let rnsd = [Mutex::new(Some(Rnsd::start(ports[0], 0))), Mutex::new(Some(Rnsd::start(ports[1], 1)))];
+    let ((rnsd0, port0), (rnsd1, port1)) = (Rnsd::start(0), Rnsd::start(1));
+    let ports = [port0, port1];
+    let rnsd = [Mutex::new(Some(rnsd0)), Mutex::new(Some(rnsd1))];
     let a_echo = Arc::new(Echo::default());
     let a = RnsNode::start(config(&ka, &kb, Some(a_store.clone())), a_echo.clone()).await.unwrap();
     let b = RnsNode::start(config(&kb, &ka, Some(b_store.clone())), Arc::new(Echo::default())).await.unwrap();

@@ -370,6 +370,12 @@ pub(crate) async fn run(linker: Linker, me: DestinationHash, lxmf: DestinationHa
             .map(|i| i.snapshot.id)
             .collect();
         rx_seen.retain(|id, _| present.contains(id));
+        // Entry interfaces the entry monitor found lost that this loop never saw online are lost interfaces all the same.
+        let unseen = std::mem::take(&mut linker.state.lock().unwrap().lost_unseen);
+        if !unseen.is_empty() {
+            interface_lost(&recovery, &unseen, &present).await;
+            probe_wanted = true;
+        }
         if let Some(was) = &before {
             let lost: Vec<(InterfaceId, u64)> = was.difference(&online).copied().collect();
             if !lost.is_empty() {

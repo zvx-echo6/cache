@@ -25,6 +25,9 @@ impl<S: StorageLayout> EngineState<S> {
         let mut wake = WakeSchedules::UNCHANGED;
         let mut destination_identity_expiry = None;
         let mut released_any = false;
+        // Every released announce goes through `ingest_announce`, whose echo handling (`absorb_echo`) can cancel a pending
+        // retransmit even when the announce itself is ignored, so the scheduled-announces wake is recomputed after any release.
+        let mut ingested_any = false;
         while let Some(interface) = self.next_due_held_interface(now) {
             let policy = interfaces.descriptor_for(interface).map_or(
                 InterfaceCommonPolicy::RNS_DEFAULT.ingress_control,
@@ -74,6 +77,7 @@ impl<S: StorageLayout> EngineState<S> {
                 &mut |removed| sink(EngineReaction::Journaled(journal_route_removal(removed))),
                 &mut effects,
             );
+            ingested_any = true;
             if let Some(AcceptedAnnounceEffect {
                 observation,
                 rate_accounting,
@@ -107,8 +111,10 @@ impl<S: StorageLayout> EngineState<S> {
         if let Some(expiry) = destination_identity_expiry {
             wake.expired_destination_identities = WakeSchedule::AtMost(expiry);
         }
-        if released_any {
+        if ingested_any {
             wake.scheduled_announces = self.scheduled_announces_wake();
+        }
+        if released_any {
             wake.path_request_timeouts = self.path_request_timeouts_wake();
             wake.expired_routes = self.route_expiry_wake(interfaces);
         }
