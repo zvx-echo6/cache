@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show utf8;
 
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
@@ -159,16 +160,12 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   /// The request waiting for a member's answer (null: none yet), what the group is called, how it stands, and the poll that asks.
   String? _request;
   String _asked = '';
-  JoinWait _wait = JoinWait.waiting;
-  Timer? _poll;
-  static const kPollEvery = Duration(seconds: 3);
   String? _problem;
 
   LinkScanner? get _scanner => widget.env.scanner ?? defaultLinkScanner();
 
   @override
   void dispose() {
-    _poll?.cancel();
     _code.dispose();
     super.dispose();
   }
@@ -196,9 +193,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
           _busy = false;
           _request = r.request;
           _asked = r.groupName;
-          _wait = JoinWait.waiting;
         });
-        _poll = Timer.periodic(kPollEvery, (_) => unawaited(_check()));
         return;
       }
       await _open(r.group!);
@@ -212,34 +207,16 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     }
   }
 
+  /// The members said yes: the group page.
   Future<void> _open(String id) async {
-    _poll?.cancel();
+    await widget.env.groups.refresh();
+    if (!mounted) return;
     await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => GroupPage(env: widget.env, groupId: id, askToShare: true)));
   }
 
-  /// Asks the engine how the request stands; once it is answered or has run out, the polling stops.
-  Future<void> _check() async {
-    final r = _request;
-    if (r == null) return;
-    try {
-      final s = await widget.env.groups.joinStatus(r);
-      if (!mounted) return;
-      if (s.state == JoinWait.joined && s.group != null) {
-        await widget.env.groups.refresh();
-        if (mounted) await _open(s.group!);
-      } else if (s.state != JoinWait.waiting) {
-        _poll?.cancel();
-        setState(() => _wait = s.state);
-      }
-    } catch (_) {
-      // The engine did not answer this time; the next poll asks again.
-    }
-  }
-
-  /// "Try again" on the rejected and expired screens: back to the code.
+  /// "Back" on the rejected and expired screens: back to the code.
   void _again() => setState(() {
     _request = null;
-    _wait = JoinWait.waiting;
     _code.clear();
   });
 
@@ -249,48 +226,13 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     return c;
   }
 
-  Widget _waitingCard(BuildContext context) {
-    final k = context.t;
-    final String title, body;
-    switch (_wait) {
-      case JoinWait.rejected:
-        title = 'Not accepted';
-        body = 'A member of ${_asked.isEmpty ? 'the group' : _asked} said no, so you were not added.';
-      case JoinWait.expired:
-        title = 'Nobody answered';
-        body = 'Nobody in ${_asked.isEmpty ? 'the group' : _asked} said yes within an hour. Ask a member to show you a new code.';
-      default:
-        title = 'Waiting for a yes';
-        body = 'Waiting for someone in ${_asked.isEmpty ? 'the group' : _asked} to say yes. You can leave this page open; it asks again by itself. A request lasts 1 hour.';
-    }
-    final open = _wait == JoinWait.waiting;
-    return Container(
-      key: ValueKey('join-${_wait.name}'),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(20)),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 6),
-          Text(body, style: TextStyle(color: k.secondary)),
-          const SizedBox(height: 14),
-          if (open)
-            const LinearProgressIndicator()
-          else
-            FilledButton(key: const ValueKey('join-again'), onPressed: _again, child: const Text('Back')),
-        ],
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final scanner = _scanner;
     return SettingsPage(
       title: 'Join a group',
-      children: _request != null ? [_waitingCard(context)] : [
+      children: _request != null ? [JoinWaitingCard(env: widget.env, request: _request!, groupName: _asked, onJoined: _open, onBack: _again)] : [
         NoteText(scanner != null ? 'Scan the QR code on a member\'s phone, or type the invite code.' : 'Type the invite code a member shows you.'),
         if (scanner != null)
           FilledButton.icon(
@@ -468,12 +410,52 @@ class _GroupPageState extends State<GroupPage> {
     );
     if (!mounted || act == null) return;
     if (act == 'remove') {
-      if (!await confirmRemoveSheet(context, deviceName: memberName(m.name), groupName: g.name) || !mounted) return;
+      if (!await confirmRemoveSheet(context, deviceName: memberName(m.name), groupName: g.name, needsApproval: g.memberCount > 2) || !mounted) return;
       final lock = await (widget.env.confirmLock ?? (t, d) => DeviceLock.confirm(title: t, description: d))('Remove ${memberName(m.name)}?', 'Confirm with your screen lock to remove this device from ${g.name}.');
       if (lock == DeviceLockResult.cancelled || !mounted) return;
-      await _run(() => _g.remove(widget.groupId, m.dev));
+      final ch = await _run(() => _g.remove(widget.groupId, m.dev));
+      if (ch != null && ch.pending && mounted) say(context, 'Asked the other members to approve removing ${memberName(m.name)}.');
       await _loadMembers();
     }
+  }
+
+  /// "Rename group": the name field; alone it is done at once, else the other members are asked.
+  Future<void> _rename(Group g) async {
+    final field = TextEditingController(text: g.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (d) => StatefulBuilder(
+        builder: (d, set) {
+          final text = field.text.trim();
+          final tooLong = utf8.encode(text).length > 64;
+          return AlertDialog(
+            title: const Text('Rename group'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  key: const ValueKey('rename-field'),
+                  controller: field,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.sentences,
+                  onChanged: (_) => set(() {}),
+                  decoration: InputDecoration(border: const OutlineInputBorder(), errorText: tooLong ? 'That name is too long.' : null),
+                ),
+                if (g.memberCount > 1) const Padding(padding: EdgeInsets.only(top: 8), child: Text('Another member has to approve the new name.', key: ValueKey('rename-note'))),
+              ],
+            ),
+            actions: [
+              TextButton(key: const ValueKey('rename-cancel'), onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
+              FilledButton(key: const ValueKey('rename-save'), onPressed: text.isEmpty || tooLong || text == g.name ? null : () => Navigator.pop(d, text), child: const Text('Rename')),
+            ],
+          );
+        },
+      ),
+    );
+    if (name == null || !mounted) return;
+    final ch = await _run(() => _g.rename(widget.groupId, name));
+    if (ch != null && ch.pending && mounted) say(context, 'Asked the other members to approve renaming the group.');
   }
 
   Future<void> _leave(Group g) async {
@@ -535,7 +517,12 @@ class _GroupPageState extends State<GroupPage> {
         ),
         SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name))))]),
         const NoteText('Notebooks, places, library and more are coming.'),
-        SettingsGroup(rows: [SettingsRow(key: const ValueKey('leave-group'), icon: Icons.logout, title: 'Leave group', danger: true, chevron: false, onTap: _busy ? null : () => _leave(g))]),
+        SettingsGroup(
+          rows: [
+            SettingsRow(key: const ValueKey('rename-group'), icon: Icons.edit_outlined, title: 'Rename group', onTap: _busy ? null : () => _rename(g)),
+            SettingsRow(key: const ValueKey('leave-group'), icon: Icons.logout, title: 'Leave group', danger: true, chevron: false, onTap: _busy ? null : () => _leave(g)),
+          ],
+        ),
       ],
     );
   }
@@ -1066,11 +1053,15 @@ class _InviteDialogState extends State<_InviteDialog> {
     final env = widget.env;
     if (join) setState(() => _waiting = true);
     try {
-      final id = await env.groups.sharing.answerGroupInvite(widget.invite.id, join: join);
+      final r = await env.groups.sharing.answerGroupInvite(widget.invite.id, join: join);
       await env.groups.refresh();
       if (!mounted) return;
       nav.pop();
-      if (join && id != null) await nav.push(MaterialPageRoute<void>(builder: (_) => GroupPage(env: env, groupId: id, askToShare: true)));
+      if (r != null && r.pending) {
+        await nav.push(MaterialPageRoute<void>(builder: (_) => JoinWaitingPage(env: env, request: r.request!, groupName: r.groupName)));
+      } else if (r?.group != null) {
+        await nav.push(MaterialPageRoute<void>(builder: (_) => GroupPage(env: env, groupId: r!.group!, askToShare: true)));
+      }
     } catch (e) {
       if (!mounted) return;
       nav.pop();

@@ -31,6 +31,9 @@ class GroupsFake extends FakeSync {
   final List<Map<String, Object?>> joinRequests = [];
   final List<Map<String, Object?>> activity = [];
   String joinState = 'waiting';
+
+  /// A removal or a rename is asked of the other members (the engine's `pending`) instead of being done at once.
+  bool changeWaits = false;
   String? joinedGroup;
 
   /// What `group_make_admin` was asked (the call exists in the engine once the groups-gaps lane lands).
@@ -152,6 +155,7 @@ class GroupsFake extends FakeSync {
         return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': clock().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
       case 'group_answer':
         await super.call(method, args);
+        if (args['join'] == true && changeWaits) return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family'};
         if (args['join'] == true) {
           final id = 'joined${groups.length}';
           add(id, 'Family', admin: false, who: [
@@ -168,8 +172,15 @@ class GroupsFake extends FakeSync {
         groups.removeWhere((g) => g['group'] == args['group']);
         bump();
         return {'ok': true};
+      case 'group_rename':
+        await super.call(method, args);
+        if (changeWaits) return {'ok': true, 'pending': true, 'request': 'c1'};
+        _group(args['group'])['name'] = args['name'];
+        bump();
+        return {'ok': true, 'direct': true};
       case 'group_remove':
         await super.call(method, args);
+        if (changeWaits) return {'ok': true, 'pending': true, 'request': 'c1'};
         members[args['group']]?.removeWhere((m) => m['dev'] == args['dev']);
         _group(args['group'])['version'] = (_group(args['group'])['version']! as int) + 1;
         bump();

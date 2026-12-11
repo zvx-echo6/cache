@@ -96,6 +96,44 @@ void main() {
     ask.dispose();
     await g.dispose(tester);
   });
+
+  test('the activity and notification words for removals, renames, adds and being removed', () {
+    ActivityEntry e(String kind, Map<String, Object?> data) => entry(kind, data);
+    expect(activityText(e('remove_requested', {'name': 'Old phone', 'by_name': 'Mom'})), 'Mom asked to remove Old phone');
+    expect(activityText(e('remove_approved', {'name': 'Old phone', 'by_name': 'Dad'})), 'Dad approved removing Old phone');
+    expect(activityText(e('remove_rejected', {'name': 'Old phone', 'by_name': 'Dad'})), 'Dad said no to removing Old phone');
+    expect(activityText(e('remove_expired', {'name': 'Old phone'})), 'Removing Old phone: nobody answered in time');
+    expect(activityText(e('rename_requested', {'old': 'Family', 'name': 'Trip', 'by_name': 'Mom'})), 'Mom asked to rename the group from Family to Trip');
+    expect(activityText(e('rename_approved', {'name': 'Trip', 'by_name': 'Dad'})), 'Dad approved renaming the group to Trip');
+    expect(activityText(e('add_approved', {'name': 'Watch', 'by_name': 'Dad'})), 'Dad let Watch in');
+    expect(activityText(e('add_requested', {'name': 'Watch', 'self': true})), 'You asked to add Watch');
+    expect(activityText(e('you_removed', {'by_name': 'Mom'})), 'You were removed from Family by Mom');
+    // Outcomes are told to the members who did not do them; a request is told by its own notification, not as a change.
+    expect(groupChangeText(e('remove_approved', {'name': 'Old phone', 'by_name': 'Dad'}))!.body, 'Dad approved removing Old phone');
+    expect(groupChangeText(e('remove_approved', {'name': 'Old phone', 'by_name': 'Dad', 'self': true})), isNull);
+    expect(groupChangeText(e('rename_expired', {'name': 'Trip'}))!.body, 'Renaming the group to Trip: nobody answered in time');
+    final gone = groupChangeText(e('you_removed', {'by_name': 'Mom'}))!;
+    expect((gone.title, gone.body), ('You were removed from Family', 'by Mom'));
+    expect(groupChangeText(e('remove_requested', {'name': 'Old phone', 'by_name': 'Mom'})), isNull);
+  });
+
+  testWidgets('a removal request is announced to a member who can answer it, not to the member that started it', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kid'), member('mom', 'Mom')]);
+    await g.start(tester);
+    final sink = _Sink();
+    final n = GroupChangeNotices(groups: g.groups, sink: sink, inBackground: () => true);
+    g.fake.joinRequests.addAll([
+      {...joinRequest('x1', 'Kid'), 'kind': 'remove', 'host_name': 'Mom'},
+      {...joinRequest('x2', 'Old phone'), 'kind': 'remove', 'host_is_me': true},
+    ]);
+    g.fake.bump();
+    await g.groups.refresh();
+    await g.settle(tester);
+    expect(sink.shown.map((s) => (s.title, s.request)), [('Mom wants to remove Kid from Family', 'x1')]);
+    n.dispose();
+    await g.dispose(tester);
+  });
 }
 
 class _Access implements NotificationAccess {

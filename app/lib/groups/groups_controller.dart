@@ -118,9 +118,9 @@ class GroupsController extends ChangeNotifier {
 
   Future<void> leave(String group) => _then(sharing.leaveGroup(group));
 
-  Future<void> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
+  Future<GroupChange> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
 
-  Future<void> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
+  Future<GroupChange> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
 
   Future<void> setOn(String group, {required bool on}) => _then(sharing.setGroupLocation(group, on: on, clearPause: on));
 

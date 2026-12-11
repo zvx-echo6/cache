@@ -45,7 +45,7 @@ Future<GroupPrecision?> showSharePrompt(BuildContext context, String groupName) 
 }
 
 /// "Remove Kids' tablet from Family?": true to remove (the screen lock is asked by the caller after this).
-Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceName, required String groupName}) async {
+Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceName, required String groupName, bool needsApproval = false}) async {
   final ok = await showFittedSheet<bool>(
     context: context,
     showDragHandle: true,
@@ -58,7 +58,7 @@ Future<bool> confirmRemoveSheet(BuildContext context, {required String deviceNam
           children: [
             Text('Remove $deviceName from $groupName?', key: const ValueKey('remove-title'), style: Theme.of(c).textTheme.titleMedium),
             const SizedBox(height: 8),
-            Text('It keeps what it already has, but gets nothing new from this group.', style: TextStyle(color: c.t.secondary)),
+            Text(needsApproval ? 'Another member has to approve before it happens. It keeps what it already has, but then gets nothing new from this group.' : 'It keeps what it already has, but gets nothing new from this group.', key: const ValueKey('remove-note'), style: TextStyle(color: c.t.secondary)),
             const SizedBox(height: 14),
             Row(
               children: [

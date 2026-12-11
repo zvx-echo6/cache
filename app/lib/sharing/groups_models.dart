@@ -394,6 +394,9 @@ class JoinRequest {
     required this.state,
     required this.byMe,
     required this.hostIsMe,
+    this.kind = 'join',
+    this.old = '',
+    this.hostName,
     this.byName,
     this.answered,
     this.expires,
@@ -414,6 +417,15 @@ class JoinRequest {
   final String? byName;
   final bool byMe;
 
+  /// What is asked: join (a code), add (a Nearby device), remove, or rename.
+  final String kind;
+
+  /// A rename: the name the group has now (`name` is the new one).
+  final String old;
+
+  /// The member that started it (null: this device) and its name. A change's starter never answers it.
+  final String? hostName;
+
   /// This device made the code and holds the request.
   final bool hostIsMe;
 
@@ -432,10 +444,16 @@ class JoinRequest {
       byName: j['by_name'] as String?,
       byMe: j['by_me'] == true,
       hostIsMe: j['host_is_me'] == true,
+      kind: j['kind'] as String? ?? 'join',
+      old: j['old'] as String? ?? '',
+      hostName: j['host_name'] as String?,
       answered: j['answered'] as bool?,
       expires: _fromMillis(j['expires']),
     );
   }
+
+  /// This device may answer it: the starter of a change never does (a join by code is started by the joiner, so its host does).
+  bool get canAnswer => kind == 'join' || !hostIsMe;
 
   static List<JoinRequest> listFrom(Map<String, dynamic> answer) => [for (final r in (answer['requests'] as List?) ?? const []) JoinRequest.fromJson(r)];
 }
@@ -477,4 +495,14 @@ class ActivityEntry {
 
   /// The rows of the `group_activity` answer (newest first, as the engine gives them).
   static List<ActivityEntry> listFrom(Map<String, dynamic> answer) => [for (final a in (answer['activity'] as List?) ?? const []) ActivityEntry.fromJson(a)];
+}
+
+/// What `group_remove` and `group_rename` gave: the change was made at once (nobody else could answer it), or a request now waits.
+class GroupChange {
+  const GroupChange({required this.pending, this.request});
+
+  final bool pending;
+  final String? request;
+
+  factory GroupChange.fromJson(Map<String, dynamic> j) => GroupChange(pending: j['pending'] == true, request: j['request'] as String?);
 }

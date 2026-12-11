@@ -69,9 +69,9 @@ class GroupChangeNotices {
     _toldRequests.removeWhere((id) => !open.containsKey(id) && !groups.requests.any((r) => r.id == id));
     if (!_inBackground()) return;
     for (final r in open.values) {
-      if (r.answered != null || !_toldRequests.add(r.id)) continue;
+      if (r.answered != null || !r.canAnswer || !_toldRequests.add(r.id)) continue;
       _upRequests.add(r.id);
-      unawaited(sink.show(id: requestId(r.id), title: joinQuestion(r.name, r.groupName), body: 'Anyone in the group can answer.', request: r.id));
+      unawaited(sink.show(id: requestId(r.id), title: requestQuestion(r), body: 'Anyone else in the group can answer.', request: r.id));
     }
   }
 
@@ -93,7 +93,7 @@ class GroupChangeNotices {
         }
         if (_inBackground()) {
           for (final e in fresh) {
-            if (e.kind == 'join_requested') continue; // told by the request's own notification, with its buttons
+            if (e.kind.endsWith('_requested')) continue; // told by the request's own notification, with its buttons
             final t = groupChangeText(e);
             if (t != null) unawaited(sink.show(id: 'change-${e.group}-${e.n}', title: t.title, body: t.body));
           }

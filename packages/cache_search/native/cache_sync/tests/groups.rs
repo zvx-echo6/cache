@@ -151,18 +151,18 @@ fn a_rename_reaches_the_other_members_and_any_member_may_make_one() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, c, g, [_, b_id, c_id]) = family(tmp.path());
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|e| group_of(e, &g).is_some_and(|x| x["version"] == 3)));
-    call(&a, "group_rename", json!({"group": g, "name": "Family trip"}));
+    call(&a, "test_group_rename_now", json!({"group": g, "name": "Family trip"}));
     for e in [&b, &c] {
         wait("the new name", 60, || group_of(e, &g).is_some_and(|x| x["name"] == "Family trip" && x["version"] == 4));
     }
     assert_eq!(head(&a, &g), head(&b, &g));
     assert_eq!(head(&a, &g), head(&c, &g));
     // A name that is too long or empty is refused.
-    assert!(a.call("group_rename", &json!({"group": g, "name": "x".repeat(65)})).is_err());
-    assert!(a.call("group_rename", &json!({"group": g, "name": "  "})).is_err());
+    assert!(a.call("test_group_rename_now", &json!({"group": g, "name": "x".repeat(65)})).is_err());
+    assert!(a.call("test_group_rename_now", &json!({"group": g, "name": "  "})).is_err());
 
     // Every member is equal: B (not the creator) renames the group, and adding a device that is a member already changes nothing.
-    call(&b, "group_rename", json!({"group": g, "name": "Family trip 2"}));
+    call(&b, "test_group_rename_now", json!({"group": g, "name": "Family trip 2"}));
     for e in [&a, &c] {
         wait("B's new name", 60, || group_of(e, &g).is_some_and(|x| x["name"] == "Family trip 2" && x["version"] == 5));
     }
@@ -190,7 +190,7 @@ fn without_reticulum_every_group_call_says_so() {
         ("group_create", json!({"name": "Family"})),
         ("groups", json!({})),
         ("group_members", json!({"group": g})),
-        ("group_rename", json!({"group": g, "name": "x"})),
+        ("test_group_rename_now", json!({"group": g, "name": "x"})),
         ("group_add_linked", json!({"group": g, "peer": "nobody"})),
     ] {
         let err = e.call(m, &a).unwrap_err().to_string();
@@ -726,11 +726,11 @@ fn a_member_removes_a_device_which_drops_the_group_and_is_refused_after() {
     let dfile = tmp.path().join("d/groups.json");
     let before_removal = std::fs::read(&dfile).unwrap();
     // A device cannot remove itself that way, nor a device that is not in the group.
-    let e = a.call("group_remove", &json!({"group": g, "dev": id_of(&a)})).unwrap_err().to_string();
+    let e = a.call("test_group_remove_now", &json!({"group": g, "dev": id_of(&a)})).unwrap_err().to_string();
     assert!(e.contains("leave"), "{e}");
-    assert!(a.call("group_remove", &json!({"group": g, "dev": "00".repeat(32)})).is_err());
+    assert!(a.call("test_group_remove_now", &json!({"group": g, "dev": "00".repeat(32)})).is_err());
     // B, not the member that made the group, removes D: every member can.
-    let done = call(&b, "group_remove", json!({"group": g, "dev": d_id}));
+    let done = call(&b, "test_group_remove_now", json!({"group": g, "dev": d_id}));
     assert_eq!((done["version"].as_u64(), done["epoch"].as_u64()), (Some(5), Some(1)));
     // D is told and drops the group, though it is linked to no one.
     wait("D drops the group", 120, || group_of(&d, &g).is_none());
@@ -785,7 +785,7 @@ fn a_removed_linked_device_is_refused_by_the_engine_too() {
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
     let bfile = tmp.path().join("b/groups.json");
     let before = std::fs::read(&bfile).unwrap();
-    call(&a, "group_remove", json!({"group": g, "dev": b_id}));
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": b_id}));
     wait("B drops the group", 120, || group_of(&b, &g).is_none());
     converged(&[(&a, "A"), (&c, "C")], &g, 4, 2);
     b.close();
@@ -844,9 +844,9 @@ fn a_removal_and_a_rename_made_at_the_same_time_converge_and_the_removal_stays()
     let iso_port = common::free_port();
     let _iso = common::rnsd::server(iso_port, None);
     let b = engine_on(&tmp.path().join("b"), "Phone", format!("127.0.0.1:{iso_port}"));
-    call(&b, "group_remove", json!({"group": g, "dev": c_id}));
+    call(&b, "test_group_remove_now", json!({"group": g, "dev": c_id}));
     assert_eq!(group_of(&b, &g).unwrap()["version"], 4);
-    call(&a, "group_rename", json!({"group": g, "name": "Renamed"}));
+    call(&a, "test_group_rename_now", json!({"group": g, "name": "Renamed"}));
     wait("C holds A's rename", 60, || group_of(&c, &g).is_some_and(|y| y["name"] == "Renamed" && y["version"] == 4));
     // B comes back: A's roster wins (A is the more senior), B re-applies its removal on it, and both end on one roster.
     b.close();
@@ -1160,7 +1160,7 @@ fn a_removed_member_loses_its_place_at_once_and_hears_nothing_more() {
         report(e, la, lo);
     }
     wait("everyone lists D and D lists everyone", 60, || es[..3].iter().all(|e| row_of(e, &g, &ids[3]).is_some_and(|r| r["state"] == "live")) && rows(&es[3], &g).len() == 4);
-    call(&es[0], "group_remove", json!({"group": g, "dev": ids[3]}));
+    call(&es[0], "test_group_remove_now", json!({"group": g, "dev": ids[3]}));
     // At the device that removed it, at once.
     assert!(row_of(&es[0], &g, &ids[3]).is_none());
     for (i, e) in es[1..3].iter().enumerate() {
@@ -1229,7 +1229,7 @@ fn status_gives_groups_rev_that_moves_when_the_groups_change() {
     let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
     let r1 = rev(&a);
     assert!(r1 > r0, "a new group moves it");
-    call(&a, "group_rename", json!({"group": g, "name": "Family trip"}));
+    call(&a, "test_group_rename_now", json!({"group": g, "name": "Family trip"}));
     let r2 = rev(&a);
     assert!(r2 > r1, "a rename moves it");
     call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
@@ -1269,7 +1269,7 @@ fn a_removal_notice_survives_a_restart_and_reaches_a_device_that_comes_back_hour
     let d_id = id_of(&d);
     // D goes off before it is removed, and stays off for the whole window the old retry had (about 4 minutes) and for hours more.
     d.close();
-    call(&a, "group_remove", json!({"group": g, "dev": d_id}));
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": d_id}));
     converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
     let n = owes(&a, "gone", &d_id).expect("A owes D the farewell");
     assert_eq!(n["group"], g.as_str());
@@ -1304,7 +1304,7 @@ fn a_notice_nobody_takes_is_dropped_after_seven_days_and_not_before() {
     let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), private_hub());
     let d_id = id_of(&d);
     d.close();
-    call(&a, "group_remove", json!({"group": g, "dev": d_id}));
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": d_id}));
     converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
     assert!(owes(&a, "gone", &d_id).is_some());
     // Six days and twenty hours on: still owed.
@@ -1327,7 +1327,7 @@ fn a_stale_removed_device_learns_of_it_from_any_member_it_meets_not_only_the_adm
     let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
     let d_id = id_of(&d);
     d.close();
-    call(&a, "group_remove", json!({"group": g, "dev": d_id}));
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": d_id}));
     converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
     // B (not the admin that signed it) learned of the removal and owes D the farewell too, after a wait of its own.
     let n = owes(&b, "gone", &d_id).expect("B owes D the farewell");
@@ -1740,4 +1740,259 @@ fn a_request_survives_the_hosts_restart_and_a_nearby_invite_asks_nobody() {
 /// How many times the log of `e` says that the device called `name` joined.
 fn joined_count(e: &SyncEngine, g: &str, name: &str) -> usize {
     log_of(e, g).iter().filter(|a| a["kind"] == "joined" && a["data"]["name"] == name).count()
+}
+
+// ---- one rule for every group change: the starter never answers, the target never answers, the first answer wins ----
+
+/// Waits until `x` holds the request `req` as `state` (and the request is listed at all).
+fn request_state(x: &SyncEngine, req: &str, state: &str) -> bool {
+    request_in(x, req).is_some_and(|r| r["state"] == state)
+}
+
+/// Family on a private hub with every member holding all three; none of the three is waiting on anything.
+fn settled_family(tmp: &Path) -> (SyncEngine, SyncEngine, SyncEngine, String, [String; 3]) {
+    let (a, b, c, g, ids) = family_on(tmp, private_hub());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    (a, b, c, g, ids)
+}
+
+#[test]
+fn the_rule_the_starter_never_answers_two_members_answering_at_once_end_on_one_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, _) = settled_family(tmp.path());
+    // A asks to rename the group: B and C are asked; A is not (it started it).
+    let asked = call(&a, "group_rename", json!({"group": g, "name": "Trip"}));
+    assert_eq!(asked["pending"], true, "{asked}");
+    let req = asked["request"].as_str().unwrap().to_string();
+    assert_eq!(group_of(&a, &g).unwrap()["name"], "Family", "nothing changed yet");
+    for (x, who) in [(&b, "B"), (&c, "C")] {
+        wait(&format!("{who} lists it"), 60, || request_state(x, &req, "pending"));
+        let r = request_in(x, &req).unwrap();
+        assert_eq!((r["kind"].as_str(), r["old"].as_str(), r["name"].as_str(), r["host_name"].as_str(), r["host_is_me"].as_bool()), (Some("rename"), Some("Family"), Some("Trip"), Some("Desk"), Some(false)), "{who}: {r}");
+    }
+    assert_eq!(request_in(&a, &req).unwrap()["host_is_me"], true);
+    // The starter cannot answer its own request.
+    let e = a.call("group_join_answer", &json!({"request": req, "approve": true})).unwrap_err().to_string();
+    assert!(e.contains("does not answer"), "{e}");
+    assert_eq!(group_of(&a, &g).unwrap()["name"], "Family");
+    // B says yes and C says no at once: the starter takes the first it gets, and only that.
+    std::thread::scope(|s| {
+        s.spawn(|| call(&b, "group_join_answer", json!({"request": req, "approve": true})));
+        s.spawn(|| call(&c, "group_join_answer", json!({"request": req, "approve": false})));
+    });
+    let mut state = String::new();
+    wait("the starter decided", 90, || {
+        state = request_in(&a, &req).map(|r| r["state"].as_str().unwrap().to_string()).unwrap_or_default();
+        state == "approved" || state == "rejected"
+    });
+    for (x, who) in [(&b, "B"), (&c, "C")] {
+        wait(&format!("{who} shows the answer"), 90, || request_state(x, &req, &state));
+        assert_eq!(request_in(x, &req).unwrap()["by"], request_in(&a, &req).unwrap()["by"], "{who} names who the starter does");
+    }
+    let name = if state == "approved" { "Trip" } else { "Family" };
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} holds the name {name}"), 90, || group_of(x, &g).is_some_and(|y| y["name"] == name));
+        let k = kinds_of(x, &g);
+        assert_eq!(k.iter().filter(|k| *k == "rename_requested").count(), 1, "{who}: {k:?}");
+        assert_eq!(k.iter().filter(|k| k.starts_with("rename_approved") || k.starts_with("rename_rejected")).count(), 1, "{who}: {k:?}");
+    }
+    assert_eq!(head(&a, &g), head(&b, &g));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_removal_is_asked_of_the_others_not_of_the_device_and_is_done_when_one_of_them_says_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [_, _, c_id]) = settled_family(tmp.path());
+    let asked = call(&a, "group_remove", json!({"group": g, "dev": c_id}));
+    assert_eq!(asked["pending"], true, "{asked}");
+    let req = asked["request"].as_str().unwrap().to_string();
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 3, "nobody is removed by asking");
+    wait("B lists it", 60, || request_state(&b, &req, "pending"));
+    let r = request_in(&b, &req).unwrap();
+    assert_eq!((r["kind"].as_str(), r["name"].as_str(), r["host_name"].as_str()), (Some("remove"), Some("Tablet"), Some("Desk")), "{r}");
+    // The device it is about is never shown it and cannot answer it.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(requests_of(&c).is_empty(), "{:?}", requests_of(&c));
+    assert!(c.call("group_join_answer", &json!({"request": req, "approve": true})).is_err());
+    assert!(!kinds_of(&c, &g).iter().any(|k| k.starts_with("remove_")), "{:?}", kinds_of(&c, &g));
+    // The starter cannot answer; a no changes nothing; a second request then a yes does it.
+    assert!(a.call("group_join_answer", &json!({"request": req, "approve": true})).is_err());
+    call(&b, "group_join_answer", json!({"request": req, "approve": false}));
+    wait("A shows the no", 60, || request_state(&a, &req, "rejected"));
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 3);
+    let again = call(&a, "group_remove", json!({"group": g, "dev": c_id}));
+    let req2 = again["request"].as_str().unwrap().to_string();
+    assert_ne!(req, req2);
+    wait("B lists the second", 60, || request_state(&b, &req2, "pending"));
+    call(&b, "group_join_answer", json!({"request": req2, "approve": true}));
+    wait("C drops the group", 120, || group_of(&c, &g).is_none());
+    converged(&[(&a, "A"), (&b, "B")], &g, 4, 2);
+    // Every remaining member's log: asked, approved by B, removed; and the removed device was told by whom.
+    for (x, who) in [(&a, "A"), (&b, "B")] {
+        wait(&format!("{who} logged the removal"), 60, || kinds_of(x, &g).iter().any(|k| k == "removed") && kinds_of(x, &g).iter().any(|k| k == "remove_approved"));
+        let k = kinds_of(x, &g);
+        assert!(k.iter().any(|k| k == "remove_requested") && k.iter().any(|k| k == "remove_approved") && k.iter().any(|k| k == "remove_rejected"), "{who}: {k:?}");
+    }
+    let gone = call(&c, "group_activity", json!({}))["activity"].as_array().unwrap().iter().find(|a| a["kind"] == "you_removed").cloned().expect("C is told it was removed");
+    assert_eq!((gone["group_name"].as_str(), gone["data"]["by_name"].as_str()), (Some("Family"), Some("Desk")), "{gone}");
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_removal_nobody_answers_expires_after_a_day_and_the_starter_is_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [_, _, c_id]) = settled_family(tmp.path());
+    let req = call(&a, "group_remove", json!({"group": g, "dev": c_id}))["request"].as_str().unwrap().to_string();
+    wait("B lists it", 60, || request_state(&b, &req, "pending"));
+    for x in [&a, &b] {
+        skew(x, 23 * HOUR_MS);
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(request_state(&a, &req, "pending"), "still open after 23 hours");
+    for x in [&a, &b] {
+        skew(x, 24 * HOUR_MS + 60_000);
+    }
+    for (x, who) in [(&a, "A"), (&b, "B")] {
+        wait(&format!("{who} expired it"), 30, || request_in(x, &req).is_none() && kinds_of(x, &g).iter().any(|k| k == "remove_expired"));
+    }
+    let late = call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    assert_eq!(late["state"], "expired");
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 3);
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_removal_with_nobody_else_to_ask_goes_through_at_once_and_everyone_is_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b) = (engine_on(&tmp.path().join("a"), "Desk", hub.clone()), engine_on(&tmp.path().join("b"), "Phone", hub));
+    let (_, b_id) = link(&a, &b, "Desk", "Phone");
+    let g = call(&a, "group_create", json!({"name": "Pair"}))["group"].as_str().unwrap().to_string();
+    add(&a, &g, &b_id);
+    wait("B holds the group", 60, || group_of(&b, &g).is_some_and(|y| y["members"] == 2));
+    // Two members: nobody but the one removed could answer, so the removal is done now (the screen lock was the app's confirm).
+    let done = call(&a, "group_remove", json!({"group": g, "dev": b_id}));
+    assert_eq!(done["direct"], true, "{done}");
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 1);
+    assert!(requests_of(&a).is_empty());
+    // The group keeps its name and its log, which says who was removed.
+    assert_eq!(group_of(&a, &g).unwrap()["name"], "Pair");
+    let ka = kinds_of(&a, &g);
+    assert!(ka.iter().any(|k| k == "removed") && !ka.iter().any(|k| k == "remove_requested"), "{ka:?}");
+    // The removed device drops it and is told, with who did it.
+    wait("B drops the group", 120, || group_of(&b, &g).is_none());
+    wait("B is told", 30, || call(&b, "group_activity", json!({}))["activity"].as_array().unwrap().iter().any(|a| a["kind"] == "you_removed"));
+    let gone = call(&b, "group_activity", json!({}))["activity"].as_array().unwrap().iter().find(|a| a["kind"] == "you_removed").cloned().unwrap();
+    assert_eq!((gone["group_name"].as_str(), gone["data"]["by_name"].as_str()), (Some("Pair"), Some("Desk")), "{gone}");
+    a.close();
+    b.close();
+}
+
+#[test]
+fn a_rename_in_a_group_of_two_waits_for_the_other_and_alone_it_goes_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b) = (engine_on(&tmp.path().join("a"), "Desk", hub.clone()), engine_on(&tmp.path().join("b"), "Phone", hub));
+    let (_, b_id) = link(&a, &b, "Desk", "Phone");
+    let g = call(&a, "group_create", json!({"name": "Pair"}))["group"].as_str().unwrap().to_string();
+    // Alone: at once, and the log says so.
+    let at_once = call(&a, "group_rename", json!({"group": g, "name": "Duo"}));
+    assert_eq!(at_once["direct"], true, "{}", at_once);
+    assert_eq!(group_of(&a, &g).unwrap()["name"], "Duo");
+    assert!(kinds_of(&a, &g).iter().any(|k| k == "renamed"));
+    add(&a, &g, &b_id);
+    wait("B holds the group", 60, || group_of(&b, &g).is_some_and(|y| y["members"] == 2));
+    // Two members: the other one is asked.
+    let asked = call(&a, "group_rename", json!({"group": g, "name": "Pair again"}));
+    assert_eq!(asked["pending"], true);
+    let req = asked["request"].as_str().unwrap().to_string();
+    assert_eq!(group_of(&a, &g).unwrap()["name"], "Duo");
+    wait("B lists it", 60, || request_state(&b, &req, "pending"));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    for (x, who) in [(&a, "A"), (&b, "B")] {
+        wait(&format!("{who} holds the new name"), 90, || group_of(x, &g).is_some_and(|y| y["name"] == "Pair again"));
+    }
+    // The same name asked again is no change.
+    assert!(call(&a, "group_rename", json!({"group": g, "name": "Pair again"}))["pending"].is_null());
+    a.close();
+    b.close();
+}
+
+/// Three engines on a loopback Nearby link: A listens, B and D connect.
+fn nearby_trio(tmp: &Path) -> (SyncEngine, SyncEngine, SyncEngine) {
+    let port = common::free_port();
+    let mk = |dir: std::path::PathBuf, name: &str, kind: &str, listen: Option<u16>, connect: Option<u16>| {
+        let cfg: Config = serde_json::from_value(json!({
+            "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
+            "interval_secs": 5, "reserve_bytes": 0, "reticulum": true, "device_kind": kind,
+            "rns_interfaces": {
+                "tcp_listen": listen.map(|p| format!("127.0.0.1:{p}")),
+                "tcp_connect": connect.map(|p| format!("127.0.0.1:{p}")),
+                "pair_local_tcp": true,
+            },
+        }))
+        .unwrap();
+        SyncEngine::open(cfg).unwrap()
+    };
+    let a = mk(tmp.join("a"), "Desk", "computer", Some(port), None);
+    let b = mk(tmp.join("b"), "Phone", "phone", None, Some(port));
+    let d = mk(tmp.join("d"), "Watch", "phone", None, Some(port));
+    for e in [&a, &b, &d] {
+        call(e, "pairing_open", json!({}));
+    }
+    (a, b, d)
+}
+
+/// A invites the Nearby device `who` to `g` and `joiner` taps Join; returns what `joiner`'s answer was.
+fn invite_nearby_and_join(a: &SyncEngine, joiner: &SyncEngine, g: &str, who: &str) -> Value {
+    let sent = call(a, "group_invite_nearby", json!({"group": g, "nearby_id": nearby_id(a, who)}));
+    let invite = sent["invite"].as_str().unwrap().to_string();
+    wait("the invite is listed", 30, || !invites_of(joiner).is_empty());
+    std::thread::scope(|s| {
+        let join = s.spawn(|| call(joiner, "group_answer", json!({"invite": invite, "join": true})));
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        call(a, "group_invite_confirm", json!({"invite": invite}));
+        join.join().unwrap()
+    })
+}
+
+#[test]
+fn a_nearby_add_is_asked_of_another_member_and_goes_in_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, d) = nearby_trio(tmp.path());
+    let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    // Alone, A's tap puts B in.
+    let first = invite_nearby_and_join(&a, &b, &g, "Phone");
+    assert_eq!(first["group"], g.as_str(), "{first}");
+    wait("A holds two", 30, || group_of(&a, &g).is_some_and(|x| x["members"] == 2));
+    // With two members, adding D is asked of B (A started it and cannot answer).
+    let second = invite_nearby_and_join(&a, &d, &g, "Watch");
+    assert_eq!(second["pending"], true, "{second}");
+    let req = second["request"].as_str().unwrap().to_string();
+    assert_eq!(call(&d, "group_join_status", json!({"request": req}))["state"], "waiting");
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 2);
+    wait("B lists it", 60, || request_state(&b, &req, "pending"));
+    let r = request_in(&b, &req).unwrap();
+    assert_eq!((r["kind"].as_str(), r["name"].as_str(), r["host_name"].as_str()), (Some("add"), Some("Watch"), Some("Desk")), "{r}");
+    assert!(a.call("group_join_answer", &json!({"request": req, "approve": true})).is_err(), "the member that picked the device cannot approve it");
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 120, || call(&d, "group_join_status", json!({"request": req}))["state"] == "joined");
+    for (x, who) in [(&a, "A"), (&b, "B"), (&d, "D")] {
+        wait(&format!("{who} holds three"), 60, || group_of(x, &g).is_some_and(|y| y["members"] == 3));
+    }
+    for (x, who) in [(&a, "A"), (&b, "B")] {
+        wait(&format!("{who} logged it"), 30, || kinds_of(x, &g).iter().any(|k| k == "add_approved"));
+        assert!(kinds_of(x, &g).iter().any(|k| k == "add_requested"), "{who}");
+    }
+    for x in [a, b, d] {
+        x.close();
+    }
 }

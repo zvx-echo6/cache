@@ -569,8 +569,8 @@ class SharingState extends ChangeNotifier {
   /// The members of [group].
   Future<List<GroupMember>> groupMembers(String group) async => GroupMember.listFrom(await _driver.callQuiet('group_members', {'group': group}));
 
-  /// Renames [group] (any member).
-  Future<void> renameGroup(String group, String name) => _call('group_rename', {'group': group, 'name': name});
+  /// Renames [group] (any member): done at once when no other member could answer, else a request the others answer.
+  Future<GroupChange> renameGroup(String group, String name) async => GroupChange.fromJson(await _call('group_rename', {'group': group, 'name': name}));
 
   /// Adds a linked device [peer] to [group] at once (any member).
   Future<void> addLinkedToGroup(String group, String peer) => _call('group_add_linked', {'group': group, 'peer': peer});
@@ -606,15 +606,19 @@ class SharingState extends ChangeNotifier {
   /// The Nearby invites this device was given.
   Future<List<GroupInvite>> groupInvites() async => GroupInvite.listFrom(await _driver.callQuiet('group_invites'));
 
-  /// Answers a Nearby invite: join (waits for the inviter's tap on the words; gives the group's id) or not now (null).
-  Future<String?> answerGroupInvite(String invite, {required bool join}) async =>
-      (await _call('group_answer', {'invite': invite, 'join': join}))['group'] as String?;
+  /// Answers a Nearby invite: join (waits for the inviter's tap on the words; the group when it is in, or the request that waits
+  /// for another member's yes) or not now (null).
+  Future<GroupJoin?> answerGroupInvite(String invite, {required bool join}) async {
+    final r = await _call('group_answer', {'invite': invite, 'join': join});
+    return join ? GroupJoin.fromJson(r) : null;
+  }
 
   /// Leaves [group]: dropped here at once.
   Future<void> leaveGroup(String group) => _call('group_leave', {'group': group});
 
-  /// Takes [dev] out of [group] (any member; the app asks for the screen lock first).
-  Future<void> removeFromGroup(String group, String dev) => _call('group_remove', {'group': group, 'dev': dev});
+  /// Takes [dev] out of [group] (the app asks for the screen lock first): done at once when no other member could answer, else a
+  /// request the others answer.
+  Future<GroupChange> removeFromGroup(String group, String dev) async => GroupChange.fromJson(await _call('group_remove', {'group': group, 'dev': dev}));
 
   /// What this device shares with [group]; what is left out stays as it was. [pausedUntil] pauses until that time; [clearPause] ends
   /// a pause (with [pausedUntil] set, the pause wins). Answers the setting as it is now.

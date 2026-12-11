@@ -546,7 +546,7 @@ void _always() {
       await g.settle(tester);
       expect(find.byKey(ValueKey('join-$end')), findsOneWidget);
       expect(find.text(end == 'rejected' ? 'Not accepted' : 'Nobody answered'), findsOneWidget);
-      expect(find.textContaining(end == 'rejected' ? 'said no' : 'within an hour'), findsOneWidget);
+      expect(find.textContaining(end == 'rejected' ? 'said no' : 'in time'), findsOneWidget);
       expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing);
       // Back returns to the code.
       await tapKey(tester, g, 'join-again');
@@ -619,6 +619,119 @@ void _always() {
     final top = tester.getTopLeft(find.byKey(const ValueKey('activity-9'))).dy;
     expect(top, lessThan(tester.getTopLeft(find.byKey(const ValueKey('activity-1'))).dy));
     expect(find.textContaining('PM'), findsWidgets, reason: 'each line has its time');
+    await g.dispose(tester);
+  });
+
+  testWidgets('a removal, a rename and an add are asked with their own words; the starter sees a waiting card with no buttons', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.joinRequests.addAll([
+      {...joinRequest('r1', 'Kids\' tablet'), 'kind': 'remove', 'host_name': 'Mom'},
+      {...joinRequest('r2', 'Trip'), 'kind': 'rename', 'old': 'Family', 'host_name': 'Mom'},
+      {...joinRequest('r3', 'Watch'), 'kind': 'add', 'host_name': 'Mom'},
+      {...joinRequest('r4', 'Old phone'), 'kind': 'remove', 'host_is_me': true},
+    ]);
+    await g.start(tester);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    expect(find.text('Mom wants to remove Kids\' tablet from Family'), findsOneWidget);
+    expect(find.text('Mom wants to rename Family to Trip'), findsOneWidget);
+    expect(find.text('Mom wants to add Watch to Family'), findsOneWidget);
+    expect(find.byKey(const ValueKey('request-approve')), findsNWidgets(3), reason: 'the starter\'s own card has no buttons');
+    expect(find.textContaining('You asked to remove Old phone from Family. Waiting for another member to say yes.'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const ValueKey('card-r1')));
+    await tester.tap(find.descendant(of: find.byKey(const ValueKey('card-r1')), matching: find.byKey(const ValueKey('request-approve'))));
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_join_answer']!.last, {'request': 'r1', 'approve': true});
+    expect(find.text('You approved removing Kids\' tablet'), findsOneWidget);
+    await g.dispose(tester);
+
+    final h = await GroupsRig.create(tester);
+    h.fake.add('g1', 'Family', who: family());
+    h.fake.joinRequests.addAll([
+      {...joinRequest('a', 'Old phone', state: 'approved', byName: 'Dad'), 'kind': 'remove'},
+      {...joinRequest('b', 'Trip', state: 'rejected', byName: 'Dad'), 'kind': 'rename', 'old': 'Family'},
+    ]);
+    await h.start(tester);
+    await show(tester, h, GroupsScreen(env: h.env));
+    expect(find.text('Dad approved removing Old phone'), findsOneWidget);
+    expect(find.text('Dad said no to renaming Family'), findsOneWidget);
+    await h.dispose(tester);
+  });
+
+  testWidgets('Remove is offered in a group of two (done at once) and in a bigger one (the sheet says another member approves, then a waiting note)', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Pair', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kids\' tablet', admin: true)]);
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: (t, d) async => DeviceLockResult.ok));
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'member-kid');
+    expect(find.byKey(const ValueKey('member-remove')), findsOneWidget, reason: 'offered in a group of two');
+    await tapKey(tester, g, 'member-remove');
+    expect(find.byKey(const ValueKey('remove-note')), findsOneWidget);
+    expect(find.textContaining('Another member has to approve'), findsNothing, reason: 'nobody else to approve in a pair');
+    await tapKey(tester, g, 'remove-confirm');
+    expect(g.fake.argsOf['group_remove']!.last, {'group': 'g1', 'dev': 'kid'});
+    expect(find.text('Kids\' tablet'), findsNothing, reason: 'removed at once');
+    await g.dispose(tester);
+
+    final h = await GroupsRig.create(tester);
+    h.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('mom', 'Mom\'s phone', admin: true), member('kid', 'Kids\' tablet', admin: true)]);
+    h.fake.changeWaits = true;
+    await h.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: (t, d) async => DeviceLockResult.ok));
+    await show(tester, h, GroupPage(env: h.env, groupId: 'g1'));
+    await tapKey(tester, h, 'member-kid');
+    await tapKey(tester, h, 'member-remove');
+    expect(find.textContaining('Another member has to approve before it happens.'), findsOneWidget);
+    await tapKey(tester, h, 'remove-confirm');
+    expect(find.text('Asked the other members to approve removing Kids\' tablet.'), findsOneWidget);
+    expect(find.text('Kids\' tablet'), findsOneWidget, reason: 'still a member until someone approves');
+    await h.dispose(tester);
+  });
+
+  testWidgets('Rename group: the row, the name field (64 bytes), alone at once, with others a request', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Solo');
+    await g.start(tester);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'rename-group');
+    expect(find.byKey(const ValueKey('rename-field')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rename-note')), findsNothing, reason: 'alone: nobody to approve');
+    await tester.enterText(find.byKey(const ValueKey('rename-field')), 'é' * 40);
+    await tester.pump();
+    expect(find.text('That name is too long.'), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.byKey(const ValueKey('rename-save'))).onPressed, isNull);
+    await tester.enterText(find.byKey(const ValueKey('rename-field')), 'Solo trip');
+    await tester.pump();
+    await tapKey(tester, g, 'rename-save');
+    expect(g.fake.argsOf['group_rename']!.last, {'group': 'g1', 'name': 'Solo trip'});
+    expect(find.text('Solo trip'), findsWidgets);
+    await g.dispose(tester);
+
+    final h = await GroupsRig.create(tester);
+    h.fake.add('g1', 'Family', who: family());
+    h.fake.changeWaits = true;
+    await h.start(tester);
+    await show(tester, h, GroupPage(env: h.env, groupId: 'g1'));
+    await tapKey(tester, h, 'rename-group');
+    expect(find.byKey(const ValueKey('rename-note')), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('rename-field')), 'Trip');
+    await tester.pump();
+    await tapKey(tester, h, 'rename-save');
+    expect(find.text('Asked the other members to approve renaming the group.'), findsOneWidget);
+    await h.dispose(tester);
+  });
+
+  testWidgets('a Nearby invite that another member has to approve leads to the waiting page, then the group', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+    g.fake.changeWaits = true;
+    await g.start(tester);
+    await show(tester, g, GroupInviteGate(env: g.env, child: SharingPage(sharing: g.sharing, groups: g.env)));
+    await tapKey(tester, g, 'words-ok');
+    await g.settle(tester);
+    expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget);
+    expect(find.textContaining('Waiting for someone in Family to say yes'), findsOneWidget);
+    await letIn(tester, g);
+    expect(find.byKey(const ValueKey('share-prompt-title')), findsOneWidget);
     await g.dispose(tester);
   });
 }

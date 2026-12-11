@@ -109,7 +109,7 @@ void main() {
       await s.confirmGroupInvite('i1');
       expect(fake.argsOf['group_invite_confirm']!.last, {'invite': 'i1'});
 
-      expect(await s.answerGroupInvite('i1', join: true), 'joined');
+      expect((await s.answerGroupInvite('i1', join: true))!.group, 'joined');
       expect(await s.answerGroupInvite('i1', join: false), isNull);
       expect(fake.argsOf['group_answer']!.map((a) => a['join']), [true, false]);
 
