@@ -19,7 +19,9 @@ import '../sharing/link_url.dart';
 import '../sharing/nearby.dart';
 import '../sharing/sharing_state.dart';
 import '../theme.dart';
+import '../weather/alert_notifier.dart' show GroupRequestTap;
 import 'groups_controller.dart';
+import 'group_requests.dart';
 import 'groups_env.dart';
 import 'groups_sheets.dart';
 import 'groups_text.dart';
@@ -43,6 +45,7 @@ class GroupsSection extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            for (final r in g.requests) Padding(padding: const EdgeInsets.only(bottom: 12), child: JoinRequestCard(key: ValueKey('card-${r.id}'), request: r, groups: g, showGroup: true)),
             SettingsGroup(
               label: 'Groups',
               rows: [
@@ -131,14 +134,14 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
           onSubmitted: (_) => _create(),
           decoration: const InputDecoration(hintText: 'Group name', border: OutlineInputBorder()),
         ),
-        const NoteText('Your device will be this group\'s admin. Admins add and remove devices; anyone can leave.'),
+        const NoteText('Everyone in the group can add people and remove devices. Anyone can leave.'),
         FilledButton(key: const ValueKey('group-create'), onPressed: _busy || _name.text.trim().isEmpty ? null : _create, child: _busy ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2.5)) : const Text('Create')),
       ],
     );
   }
 }
 
-/// "Join a group": scan the admin's QR code or type the code; then a confirm, the wait while the engine finds the admin, and the group
+/// "Join a group": scan a member's QR code or type the code; then a confirm, the wait while the engine finds a member, and the group
 /// page with the question about sharing the location.
 class JoinGroupPage extends StatefulWidget {
   const JoinGroupPage({super.key, required this.env, this.initialCode});
@@ -153,12 +156,19 @@ class JoinGroupPage extends StatefulWidget {
 class _JoinGroupPageState extends State<JoinGroupPage> {
   late final _code = TextEditingController(text: widget.initialCode ?? '');
   bool _busy = false;
+  /// The request waiting for a member's answer (null: none yet), what the group is called, how it stands, and the poll that asks.
+  String? _request;
+  String _asked = '';
+  JoinWait _wait = JoinWait.waiting;
+  Timer? _poll;
+  static const kPollEvery = Duration(seconds: 3);
   String? _problem;
 
   LinkScanner? get _scanner => widget.env.scanner ?? defaultLinkScanner();
 
   @override
   void dispose() {
+    _poll?.cancel();
     _code.dispose();
     super.dispose();
   }
@@ -179,9 +189,19 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
       _problem = null;
     });
     try {
-      final id = await widget.env.groups.join(_checked(_code.text));
+      final r = await widget.env.groups.join(_checked(_code.text));
       if (!mounted) return;
-      await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => GroupPage(env: widget.env, groupId: id, askToShare: true)));
+      if (r.pending) {
+        setState(() {
+          _busy = false;
+          _request = r.request;
+          _asked = r.groupName;
+          _wait = JoinWait.waiting;
+        });
+        _poll = Timer.periodic(kPollEvery, (_) => unawaited(_check()));
+        return;
+      }
+      await _open(r.group!);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -192,10 +212,76 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     }
   }
 
+  Future<void> _open(String id) async {
+    _poll?.cancel();
+    await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => GroupPage(env: widget.env, groupId: id, askToShare: true)));
+  }
+
+  /// Asks the engine how the request stands; once it is answered or has run out, the polling stops.
+  Future<void> _check() async {
+    final r = _request;
+    if (r == null) return;
+    try {
+      final s = await widget.env.groups.joinStatus(r);
+      if (!mounted) return;
+      if (s.state == JoinWait.joined && s.group != null) {
+        await widget.env.groups.refresh();
+        if (mounted) await _open(s.group!);
+      } else if (s.state != JoinWait.waiting) {
+        _poll?.cancel();
+        setState(() => _wait = s.state);
+      }
+    } catch (_) {
+      // The engine did not answer this time; the next poll asks again.
+    }
+  }
+
+  /// "Try again" on the rejected and expired screens: back to the code.
+  void _again() => setState(() {
+    _request = null;
+    _wait = JoinWait.waiting;
+    _code.clear();
+  });
+
   static String _checked(String text) {
     final c = linkCodeFrom(text.trim());
     if (!isShortLinkCode(c)) throw const BadLinkCode('That is not a group invite code. It starts with CACHE-.');
     return c;
+  }
+
+  Widget _waitingCard(BuildContext context) {
+    final k = context.t;
+    final String title, body;
+    switch (_wait) {
+      case JoinWait.rejected:
+        title = 'Not accepted';
+        body = 'A member of ${_asked.isEmpty ? 'the group' : _asked} said no, so you were not added.';
+      case JoinWait.expired:
+        title = 'Nobody answered';
+        body = 'Nobody in ${_asked.isEmpty ? 'the group' : _asked} said yes within an hour. Ask a member to show you a new code.';
+      default:
+        title = 'Waiting for a yes';
+        body = 'Waiting for someone in ${_asked.isEmpty ? 'the group' : _asked} to say yes. You can leave this page open; it asks again by itself. A request lasts 1 hour.';
+    }
+    final open = _wait == JoinWait.waiting;
+    return Container(
+      key: ValueKey('join-${_wait.name}'),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(20)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 6),
+          Text(body, style: TextStyle(color: k.secondary)),
+          const SizedBox(height: 14),
+          if (open)
+            const LinearProgressIndicator()
+          else
+            FilledButton(key: const ValueKey('join-again'), onPressed: _again, child: const Text('Back')),
+        ],
+      ),
+    );
   }
 
   @override
@@ -204,8 +290,8 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     final scanner = _scanner;
     return SettingsPage(
       title: 'Join a group',
-      children: [
-        NoteText(scanner != null ? 'Scan the QR code on the admin\'s phone, or type the invite code.' : 'Type the invite code the admin shows you.'),
+      children: _request != null ? [_waitingCard(context)] : [
+        NoteText(scanner != null ? 'Scan the QR code on a member\'s phone, or type the invite code.' : 'Type the invite code a member shows you.'),
         if (scanner != null)
           FilledButton.icon(
             key: const ValueKey('join-scan'),
@@ -255,7 +341,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   }
 }
 
-/// A group: this device's location with it, then the members, add (admins), and leave.
+/// A group: this device's location with it, then the members, invite, and leave.
 class GroupPage extends StatefulWidget {
   const GroupPage({super.key, required this.env, required this.groupId, this.askToShare = false});
 
@@ -361,6 +447,8 @@ class _GroupPageState extends State<GroupPage> {
 
   Future<void> _pause(Duration d) => _run(() => _g.pause(widget.groupId, _g.now.add(d)));
 
+  Future<void> _invitePeople() => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => InviteCodePage(env: widget.env, groupId: widget.groupId)));
+
   Future<void> _addDevices() => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => AddDevicesPage(env: widget.env, groupId: widget.groupId)));
 
   Future<void> _memberTapped(GroupMember m, Group g) async {
@@ -373,18 +461,13 @@ class _GroupPageState extends State<GroupPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Padding(padding: const EdgeInsets.fromLTRB(24, 0, 24, 8), child: Text(memberName(m.name), style: Theme.of(c).textTheme.titleLarge)),
-            if (!m.isAdmin) ListTile(key: const ValueKey('member-make-admin'), minTileHeight: 56, leading: const Icon(Icons.admin_panel_settings_outlined), title: const Text('Make admin'), onTap: () => Navigator.pop(c, 'admin')),
             ListTile(key: const ValueKey('member-remove'), minTileHeight: 56, leading: Icon(Icons.person_remove_outlined, color: c.t.emergency), title: Text('Remove from ${g.name}', style: TextStyle(color: c.t.emergency)), onTap: () => Navigator.pop(c, 'remove')),
           ],
         ),
       ),
     );
     if (!mounted || act == null) return;
-    if (act == 'admin') {
-      await _run(() => _g.makeAdmin(widget.groupId, m.dev));
-      await _loadMembers();
-      if (mounted) say(context, '${memberName(m.name)} is now an admin');
-    } else if (act == 'remove') {
+    if (act == 'remove') {
       if (!await confirmRemoveSheet(context, deviceName: memberName(m.name), groupName: g.name) || !mounted) return;
       final lock = await (widget.env.confirmLock ?? (t, d) => DeviceLock.confirm(title: t, description: d))('Remove ${memberName(m.name)}?', 'Confirm with your screen lock to remove this device from ${g.name}.');
       if (lock == DeviceLockResult.cancelled || !mounted) return;
@@ -394,32 +477,18 @@ class _GroupPageState extends State<GroupPage> {
   }
 
   Future<void> _leave(Group g) async {
-    final onlyAdmin = g.isAdmin && _members.length > 1 && _members.where((m) => m.isAdmin).length == 1;
-    if (onlyAdmin) {
-      final others = [for (final m in _members) if (!m.thisDevice) m];
-      final c = await showOnlyAdminSheet(context, others: others);
-      if (c == null || !mounted) return;
-      {
-        final ok = await _run(() async {
-          await _g.makeAdmin(widget.groupId, c.dev);
-          return true;
-        });
-        if (ok != true || !mounted) return;
-      }
-    } else {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: Text('Leave ${g.name}?'),
-          content: const Text('You stop seeing the group\'s members and they stop seeing you.'),
-          actions: [
-            TextButton(key: const ValueKey('leave-cancel'), onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
-            FilledButton(key: const ValueKey('leave-confirm'), onPressed: () => Navigator.pop(c, true), child: const Text('Leave')),
-          ],
-        ),
-      );
-      if (ok != true || !mounted) return;
-    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('Leave ${g.name}?'),
+        content: const Text('You stop seeing the group\'s members and they stop seeing you.'),
+        actions: [
+          TextButton(key: const ValueKey('leave-cancel'), onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          FilledButton(key: const ValueKey('leave-confirm'), onPressed: () => Navigator.pop(c, true), child: const Text('Leave')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
     final left = await _run(() async {
       await _g.leave(widget.groupId);
       return true;
@@ -434,8 +503,6 @@ class _GroupPageState extends State<GroupPage> {
       return SettingsPage(title: 'Group', children: [NoteText(_g.loaded ? 'You are no longer in this group.' : 'Loading…')]);
     }
     final now = _g.now;
-    final onlyYou = _members.length <= 1;
-    final admins = [for (final m in _members) if (m.isAdmin) memberName(m.name)];
     return SettingsPage(
       title: g.name,
       children: [
@@ -450,28 +517,23 @@ class _GroupPageState extends State<GroupPage> {
           onStop: () => _run(() => _g.stop(widget.groupId)),
           onResume: () => _turnOn(g.sharing.precision),
         ),
-        if (onlyYou && g.isAdmin)
-          FilledButton.icon(
-            key: const ValueKey('add-devices-big'),
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
-            onPressed: _addDevices,
-            icon: const Icon(Icons.add),
-            label: const Text('Add devices'),
-          ),
+        for (final r in _g.requests.where((r) => r.group == widget.groupId)) JoinRequestCard(key: ValueKey('card-${r.id}'), request: r, groups: _g),
+        FilledButton.icon(
+          key: const ValueKey('invite-people'),
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
+          onPressed: _invitePeople,
+          icon: const Icon(Icons.person_add_alt_1),
+          label: const Text('Invite people'),
+        ),
+        SettingsGroup(rows: [SettingsRow(key: const ValueKey('add-device-nearby'), icon: Icons.bluetooth_searching, title: 'Add a device nearby', onTap: _addDevices)]),
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                const Expanded(child: GroupLabel('Members')),
-                if (g.isAdmin && !onlyYou)
-                  TextButton(key: const ValueKey('add-devices-small'), style: TextButton.styleFrom(visualDensity: VisualDensity.compact, minimumSize: const Size(48, 36)), onPressed: _addDevices, child: const Text('+ Add')),
-              ],
-            ),
+            const GroupLabel('Members'),
             SettingsGroup(rows: [for (final m in _members) _memberRow(m, g, now)]),
           ],
         ),
-        if (!g.isAdmin && admins.isNotEmpty) NoteText('Only admins can add devices. Admin${admins.length > 1 ? 's' : ''}: ${admins.join(', ')}.'),
+        SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name))))]),
         const NoteText('Notebooks, places, library and more are coming.'),
         SettingsGroup(rows: [SettingsRow(key: const ValueKey('leave-group'), icon: Icons.logout, title: 'Leave group', danger: true, chevron: false, onTap: _busy ? null : () => _leave(g))]),
       ],
@@ -501,10 +563,10 @@ class _GroupPageState extends State<GroupPage> {
       key: ValueKey('member-${m.dev}'),
       icon: Icons.smartphone,
       title: m.thisDevice ? '${memberName(m.name)} (this device)' : memberName(m.name),
-      status: [if (m.isAdmin) const Part('Admin · '), Part(line, tone)],
+      status: [Part(line, tone)],
       statusLines: 2,
-      chevron: g.isAdmin && !m.thisDevice,
-      onTap: g.isAdmin && !m.thisDevice ? () => _memberTapped(m, g) : null,
+      chevron: !m.thisDevice,
+      onTap: m.thisDevice ? null : () => _memberTapped(m, g),
     );
   }
 }
@@ -908,13 +970,16 @@ class _InviteCodePageState extends State<InviteCodePage> {
 /// Shows a Nearby invite this device was given ("Matt's Pixel invites you to Family", the three words, Not now or Join) over whatever it
 /// wraps, once for each invite. Join waits for the inviter to check the words, then opens the group with the share prompt.
 class GroupInviteGate extends StatefulWidget {
-  const GroupInviteGate({super.key, required this.env, required this.child, this.taps});
+  const GroupInviteGate({super.key, required this.env, required this.child, this.taps, this.requestTaps});
 
   final GroupsEnv env;
   final Widget child;
 
   /// The ids of invites whose notification was tapped: the invite shows again if its prompt is not up (null: no notifications).
   final Stream<String>? taps;
+
+  /// Taps on a join request's notification or its Approve and Reject buttons (null: no notifications).
+  final Stream<GroupRequestTap>? requestTaps;
 
   @override
   State<GroupInviteGate> createState() => _GroupInviteGateState();
@@ -924,12 +989,14 @@ class _GroupInviteGateState extends State<GroupInviteGate> {
   final Set<String> _shown = {};
   bool _up = false;
   StreamSubscription<String>? _tapSub;
+  StreamSubscription<GroupRequestTap>? _reqSub;
 
   @override
   void initState() {
     super.initState();
     widget.env.groups.addListener(_check);
     _tapSub = widget.taps?.listen(_tapped);
+    _reqSub = widget.requestTaps?.listen(_requestTapped);
     WidgetsBinding.instance.addPostFrameCallback((_) => _check());
   }
 
@@ -937,7 +1004,27 @@ class _GroupInviteGateState extends State<GroupInviteGate> {
   void dispose() {
     widget.env.groups.removeListener(_check);
     _tapSub?.cancel();
+    _reqSub?.cancel();
     super.dispose();
+  }
+
+  /// A join request's notification: a button sends its answer; the notification itself shows the question over the page.
+  Future<void> _requestTapped(GroupRequestTap tap) async {
+    final g = widget.env.groups;
+    if (g.requests.every((r) => r.id != tap.request)) await g.refresh();
+    if (!mounted) return;
+    final r = g.requests.where((r) => r.id == tap.request && r.state == JoinRequestState.pending).firstOrNull;
+    if (r == null) return;
+    if (tap.approve != null) {
+      try {
+        await g.answerRequest(r.id, approve: tap.approve!);
+      } catch (_) {}
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (c) => Dialog(child: Padding(padding: const EdgeInsets.all(8), child: ListenableBuilder(listenable: g, builder: (_, _) => JoinRequestCard(request: g.requests.where((x) => x.id == r.id).firstOrNull ?? r, groups: g)))),
+    );
   }
 
   /// A notification was tapped: the prompt for that invite, when it is still live and no prompt is up.

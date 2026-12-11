@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../groups/group_change_notices.dart';
 import '../groups/group_invite_notices.dart';
 import '../platform.dart' as plat;
 import '../settings/app_settings.dart';
@@ -75,6 +76,60 @@ class LocalAlertNotifier implements AlertNotifier {
     } catch (_) {}
   }
 
+  final StreamController<GroupRequestTap> _requestTaps = StreamController<GroupRequestTap>.broadcast();
+
+  /// A join request's notification, or one of its Approve and Reject buttons, was tapped while the app was running.
+  Stream<GroupRequestTap> get groupRequestTaps => _requestTaps.stream;
+
+  /// The Android channel for what happens in the person's groups ("Group changes").
+  static const kGroupChangeChannel = 'cache-group-changes';
+
+  /// Shows a notification for a change in a group (Android only). With [request] it asks about that join request and carries the
+  /// buttons Approve and Reject (they open Cache and send the answer). Returns false when it could not be shown.
+  Future<bool> showGroupChange({required String id, required String title, required String body, String? request}) async {
+    if (!plat.isAndroid) return false;
+    try {
+      await init();
+      await _plugin.show(
+        id: id.hashCode & 0x7fffffff,
+        title: title,
+        body: body,
+        payload: request == null ? null : groupRequestPayload(request),
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            kGroupChangeChannel,
+            'Group changes',
+            channelDescription: 'Someone asks to join a group, joins, leaves, is removed, or the group is renamed',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: 'ic_stat_cache',
+            category: AndroidNotificationCategory.event,
+            actions: request == null
+                ? null
+                : const [
+                    AndroidNotificationAction(kRequestApprove, 'Approve', showsUserInterface: true),
+                    AndroidNotificationAction(kRequestReject, 'Reject', showsUserInterface: true),
+                  ],
+          ),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Takes a group change's notification away.
+  Future<void> cancelGroupChange(String id) async {
+    if (!plat.isAndroid) return;
+    try {
+      await init();
+      await _plugin.cancel(id: id.hashCode & 0x7fffffff);
+    } catch (_) {}
+  }
+
+  static const kRequestApprove = 'approve', kRequestReject = 'reject';
+
   static const _loud = AndroidNotificationDetails(
     'cache-alerts',
     'Alerts',
@@ -115,6 +170,11 @@ class LocalAlertNotifier implements AlertNotifier {
         ),
       ),
       onDidReceiveNotificationResponse: (r) {
+        final request = groupRequestFromPayload(r.payload);
+        if (request != null) {
+          _requestTaps.add(GroupRequestTap(request, r.actionId == kRequestApprove ? true : (r.actionId == kRequestReject ? false : null)));
+          return;
+        }
         final invite = groupInviteFromPayload(r.payload);
         if (invite != null) {
           _inviteTaps.add(invite);
@@ -194,4 +254,33 @@ class LocalGroupInviteSink implements GroupInviteSink {
 
   @override
   Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupInvite(id);
+}
+
+/// The payload of a join request's notification, and the request id read back from it (null for any other payload).
+String groupRequestPayload(String request) => 'group-request:$request';
+
+String? groupRequestFromPayload(String? payload) {
+  const p = 'group-request:';
+  if (payload == null || !payload.startsWith(p) || payload.length == p.length) return null;
+  return payload.substring(p.length);
+}
+
+/// A tap on a join request's notification: [approve] is true for its Approve button, false for Reject, null for the notification itself.
+class GroupRequestTap {
+  const GroupRequestTap(this.request, this.approve);
+
+  final String request;
+  final bool? approve;
+}
+
+/// The phone's notifications for group changes ([GroupChangeNotices] tells it what to show).
+class LocalGroupChangeSink implements GroupChangeSink {
+  const LocalGroupChangeSink();
+
+  @override
+  Future<bool> show({required String id, required String title, required String body, String? request}) =>
+      LocalAlertNotifier.instance.showGroupChange(id: id, title: title, body: body, request: request);
+
+  @override
+  Future<void> cancel(String id) => LocalAlertNotifier.instance.cancelGroupChange(id);
 }

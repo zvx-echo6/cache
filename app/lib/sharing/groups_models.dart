@@ -107,7 +107,7 @@ class Group {
   final String name;
   final int memberCount;
 
-  /// This device is an admin of the group (only an admin renames, adds, invites and removes).
+  /// This device can sign changes to the group (the engine makes every member able to; an older group is made so when one runs).
   final bool isAdmin;
 
   /// The version of the group's member list.
@@ -202,7 +202,7 @@ class GroupInvite {
   static List<GroupInvite> listFrom(Map<String, dynamic> answer) => [for (final i in (answer['invites'] as List?) ?? const []) GroupInvite.fromJson(i)];
 }
 
-/// An invite code an admin shows (`group_invite_code`): good for [validFor] from when it was made, for any number of devices.
+/// An invite code a member shows (`group_invite_code`): good for [validFor] from when it was made, for any number of devices.
 class GroupInviteCode {
   const GroupInviteCode({required this.code, required this.expires, required this.validFor});
 
@@ -323,4 +323,158 @@ class GroupPositions {
   final List<GroupPosition> positions;
 
   factory GroupPositions.fromJson(Map<String, dynamic> j) => GroupPositions(rev: (j['rev'] as num?)?.toInt() ?? 0, positions: GroupPosition.listFrom(j));
+}
+
+/// What `group_join_code` gave: the group joined at once, or (a code asks the members first) the request that waits for an answer.
+class GroupJoin {
+  const GroupJoin({this.group, this.request, this.groupName = ''});
+
+  /// The group's id when this device is in (a request that was answered returns through [JoinStatus] instead).
+  final String? group;
+
+  /// The request waiting for an answer from the group's members.
+  final String? request;
+  final String groupName;
+
+  bool get pending => group == null && request != null;
+
+  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '');
+}
+
+/// How a request this device made stands (`group_join_status`).
+enum JoinWait {
+  waiting,
+  joined,
+  rejected,
+  expired;
+
+  static JoinWait parse(Object? v) => switch (v) {
+    'joined' => joined,
+    'rejected' => rejected,
+    'expired' => expired,
+    _ => waiting,
+  };
+}
+
+class JoinStatus {
+  const JoinStatus({required this.state, this.group, this.groupName = '', this.byName});
+
+  final JoinWait state;
+
+  /// The group's id once [state] is joined.
+  final String? group;
+  final String groupName;
+
+  /// Who said no (when the engine knows the name).
+  final String? byName;
+
+  factory JoinStatus.fromJson(Map<String, dynamic> j) => JoinStatus(state: JoinWait.parse(j['state']), group: j['group'] as String?, groupName: j['group_name'] as String? ?? '', byName: j['by_name'] as String?);
+}
+
+/// Where a join request stands on a member's phone.
+enum JoinRequestState {
+  pending,
+  approved,
+  rejected;
+
+  static JoinRequestState parse(Object? v) => switch (v) {
+    'approved' => approved,
+    'rejected' => rejected,
+    _ => pending,
+  };
+}
+
+/// A device asks to join a group (one row of `group_join_requests`): every member sees it, any member answers, the first answer wins.
+class JoinRequest {
+  const JoinRequest({
+    required this.id,
+    required this.group,
+    required this.groupName,
+    required this.name,
+    required this.state,
+    required this.byMe,
+    required this.hostIsMe,
+    this.byName,
+    this.answered,
+    this.expires,
+  });
+
+  /// What `group_join_answer` takes as `request`.
+  final String id;
+
+  /// The group's id (hex) and its name.
+  final String group;
+  final String groupName;
+
+  /// The name the asking device gave.
+  final String name;
+  final JoinRequestState state;
+
+  /// Who answered (when it is answered) and whether this device did.
+  final String? byName;
+  final bool byMe;
+
+  /// This device made the code and holds the request.
+  final bool hostIsMe;
+
+  /// This device sent its answer (true: yes) and waits for it to go through.
+  final bool? answered;
+  final DateTime? expires;
+
+  factory JoinRequest.fromJson(Object? json) {
+    final j = _map(json);
+    return JoinRequest(
+      id: j['request'] as String? ?? '',
+      group: j['group'] as String? ?? '',
+      groupName: j['group_name'] as String? ?? '',
+      name: j['name'] as String? ?? '',
+      state: JoinRequestState.parse(j['state']),
+      byName: j['by_name'] as String?,
+      byMe: j['by_me'] == true,
+      hostIsMe: j['host_is_me'] == true,
+      answered: j['answered'] as bool?,
+      expires: _fromMillis(j['expires']),
+    );
+  }
+
+  static List<JoinRequest> listFrom(Map<String, dynamic> answer) => [for (final r in (answer['requests'] as List?) ?? const []) JoinRequest.fromJson(r)];
+}
+
+/// One line of a group's activity log (`group_activity`): [kind] says what happened and [data] holds what that kind needs. Kinds are
+/// open: a reader shows one it does not know as a plain line (see `activityText`).
+class ActivityEntry {
+  const ActivityEntry({required this.group, required this.groupName, required this.n, required this.at, required this.kind, required this.data});
+
+  final String group;
+  final String groupName;
+
+  /// Counts up in the group on this device.
+  final int n;
+  final DateTime at;
+  final String kind;
+  final Map<String, dynamic> data;
+
+  /// A text value of [data], null when it is missing or empty.
+  String? text(String key) {
+    final v = data[key];
+    return v is String && v.isNotEmpty ? v : null;
+  }
+
+  /// This device did it (it added, removed or renamed): no notification is made for it.
+  bool get byThisDevice => data['self'] == true;
+
+  factory ActivityEntry.fromJson(Object? json) {
+    final j = _map(json);
+    return ActivityEntry(
+      group: j['group'] as String? ?? '',
+      groupName: j['group_name'] as String? ?? '',
+      n: (j['n'] as num?)?.toInt() ?? 0,
+      at: _fromMillis(j['t']) ?? DateTime.fromMillisecondsSinceEpoch(0),
+      kind: j['kind'] as String? ?? '',
+      data: _map(j['data']),
+    );
+  }
+
+  /// The rows of the `group_activity` answer (newest first, as the engine gives them).
+  static List<ActivityEntry> listFrom(Map<String, dynamic> answer) => [for (final a in (answer['activity'] as List?) ?? const []) ActivityEntry.fromJson(a)];
 }

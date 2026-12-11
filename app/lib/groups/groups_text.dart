@@ -117,3 +117,67 @@ String cssColor(Color c) {
   String two(double v) => (v * 255).round().toRadixString(16).padLeft(2, '0');
   return '#${two(c.r)}${two(c.g)}${two(c.b)}'.toUpperCase();
 }
+
+/// "Let Bob's Pixel join Family?", the question every member is asked.
+String joinQuestion(String name, String group) => 'Let ${name.isEmpty ? 'a device' : name} join $group?';
+
+/// What a member sees once the request is answered: "Mom let Bob's Pixel in", "You said no to Bob's Pixel".
+String joinAnswered(JoinRequest r) {
+  final by = r.byMe ? 'You' : (r.byName == null || r.byName!.isEmpty ? 'Someone' : r.byName!);
+  final who = r.name.isEmpty ? 'a device' : r.name;
+  return r.state == JoinRequestState.approved ? '$by let $who in' : '$by said no to $who';
+}
+
+String _who(ActivityEntry e, {String key = 'by_name'}) {
+  if (e.byThisDevice) return 'You';
+  return e.text(key) ?? 'Someone';
+}
+
+String _dev(ActivityEntry e) => e.text('name') ?? 'a device';
+
+/// One line of the activity list, from the entry's kind and what it carries. A kind this version does not know reads as a plain line,
+/// so a log made by a newer Cache still lists.
+String activityText(ActivityEntry e) {
+  switch (e.kind) {
+    case 'join_requested':
+      return '${_dev(e)} asked to join';
+    case 'join_approved':
+      return '${_who(e)} let ${_dev(e)} in';
+    case 'join_rejected':
+      return '${_who(e)} said no to ${_dev(e)}';
+    case 'join_expired':
+      return '${_dev(e)} asked to join, and nobody answered in time';
+    case 'joined':
+      return '${_dev(e)} joined';
+    case 'left':
+      return '${_dev(e)} left';
+    case 'removed':
+      return '${_who(e)} removed ${_dev(e)}';
+    case 'renamed':
+      final old = e.text('old');
+      return '${_who(e)} renamed the group${old == null ? '' : ' from $old'} to ${e.text('name') ?? 'a new name'}';
+    default:
+      return e.kind.replaceAll('_', ' ');
+  }
+}
+
+/// The title and body of the notification for a join request or an activity entry; null when it makes none (this device did it, or the
+/// kind is not one people are told about).
+({String title, String body})? groupChangeText(ActivityEntry e) {
+  if (e.byThisDevice) return null;
+  final g = e.groupName;
+  switch (e.kind) {
+    case 'join_requested':
+      return (title: joinQuestion(_dev(e), g), body: 'Anyone in the group can answer.');
+    case 'joined':
+      return (title: g, body: '${_dev(e)} joined');
+    case 'left':
+      return (title: g, body: '${_dev(e)} left');
+    case 'removed':
+      return (title: g, body: '${_who(e)} removed ${_dev(e)}');
+    case 'renamed':
+      return (title: e.text('name') ?? g, body: '${_who(e)} renamed the group${e.text('old') == null ? '' : ' from ${e.text('old')}'}');
+    default:
+      return null;
+  }
+}

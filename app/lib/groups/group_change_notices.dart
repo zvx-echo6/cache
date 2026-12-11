@@ -1,0 +1,123 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+
+import '../sharing/groups_models.dart';
+import 'groups_controller.dart';
+import 'groups_text.dart';
+
+/// Where a group change's notification goes (the phone's notifications; a fake in tests).
+abstract class GroupChangeSink {
+  /// Shows the notification [id]. [request] is the join request it asks about (it then carries Approve and Reject); null for the
+  /// others. Returns false when it could not be shown.
+  Future<bool> show({required String id, required String title, required String body, String? request});
+
+  /// Takes the notification [id] away (nothing happens when there is none).
+  Future<void> cancel(String id);
+}
+
+/// Tells the person what happened in their groups while Cache is in the background (Android): someone asks to join (with Approve and
+/// Reject), someone joined, left, was removed, or the group was renamed. It reads what [GroupsController] and the engine's activity log
+/// already hold; nothing new listens or polls, so it works wherever the app's process is alive (the connection service keeps it so
+/// while sharing runs with a linked device) and not when the system has stopped the app.
+///
+/// One notification for each request and each entry, never repeated. A request's notification goes when the request is answered or has
+/// run out, or when the person comes back to Cache (its card is on the group page). What this device did itself is not announced.
+class GroupChangeNotices {
+  GroupChangeNotices({required this.groups, required this.sink, bool Function()? inBackground}) : _inBackground = inBackground ?? _systemBackground {
+    _mark = groups.now;
+    groups.addListener(check);
+  }
+
+  final GroupsController groups;
+  final GroupChangeSink sink;
+  final bool Function() _inBackground;
+
+  /// Entries older than this were there before this started, or were told about already.
+  late DateTime _mark;
+  final Set<String> _upRequests = {}, _toldRequests = {};
+  bool _busy = false, _again = false, _disposed = false;
+
+  static bool _systemBackground() {
+    final s = WidgetsBinding.instance.lifecycleState;
+    return s != null && s != AppLifecycleState.resumed;
+  }
+
+  /// The id of the notification for a join request.
+  static String requestId(String request) => 'request-$request';
+
+  /// Looks at what the controller holds and at the engine's log now.
+  void check() {
+    if (_disposed) return;
+    _requests();
+    if (_busy) {
+      _again = true;
+      return;
+    }
+    unawaited(_entries());
+  }
+
+  void _requests() {
+    final open = {for (final r in groups.openRequests()) r.id: r};
+    for (final id in _upRequests.toList()) {
+      if (!open.containsKey(id)) {
+        _upRequests.remove(id);
+        unawaited(sink.cancel(requestId(id)));
+      }
+    }
+    _toldRequests.removeWhere((id) => !open.containsKey(id) && !groups.requests.any((r) => r.id == id));
+    if (!_inBackground()) return;
+    for (final r in open.values) {
+      if (r.answered != null || !_toldRequests.add(r.id)) continue;
+      _upRequests.add(r.id);
+      unawaited(sink.show(id: requestId(r.id), title: joinQuestion(r.name, r.groupName), body: 'Anyone in the group can answer.', request: r.id));
+    }
+  }
+
+  Future<void> _entries() async {
+    _busy = true;
+    try {
+      do {
+        _again = false;
+        List<ActivityEntry> rows;
+        try {
+          rows = await groups.sharing.groupActivity(since: _mark);
+        } catch (_) {
+          return;
+        }
+        if (_disposed) return;
+        final fresh = [for (final e in rows.reversed) if (e.n > 0 && !_seen(e)) e];
+        for (final e in fresh) {
+          _mark = e.at.isAfter(_mark) ? e.at : _mark;
+        }
+        if (_inBackground()) {
+          for (final e in fresh) {
+            if (e.kind == 'join_requested') continue; // told by the request's own notification, with its buttons
+            final t = groupChangeText(e);
+            if (t != null) unawaited(sink.show(id: 'change-${e.group}-${e.n}', title: t.title, body: t.body));
+          }
+        }
+      } while (_again && !_disposed);
+    } finally {
+      _busy = false;
+    }
+  }
+
+  final Set<String> _done = {};
+
+  bool _seen(ActivityEntry e) => !_done.add('${e.group}/${e.n}');
+
+  /// Cache came to the front: the request cards are on screen, so the request notifications go.
+  void onFront() {
+    for (final id in _upRequests.toList()) {
+      unawaited(sink.cancel(requestId(id)));
+    }
+    _upRequests.clear();
+    _mark = groups.now;
+  }
+
+  void dispose() {
+    _disposed = true;
+    groups.removeListener(check);
+  }
+}
