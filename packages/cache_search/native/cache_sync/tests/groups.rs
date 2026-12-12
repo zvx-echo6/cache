@@ -3296,3 +3296,34 @@ fn events_made_while_cache_was_closed_are_not_told_once_the_group_is_no_longer_g
         x.close();
     }
 }
+
+/// After a restart a member's place comes back only with its member's signature: saved with it, it is shown (and passed on) as before;
+/// saved without it (as an older Cache saved places, some passed on unsigned), it is not shown from what was saved.
+#[test]
+fn after_a_restart_a_place_comes_back_only_with_its_members_signature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    for x in [a, c] {
+        x.close();
+    }
+    b.close();
+    let file = tmp.path().join("b/groups").join(&g).join("positions.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let entries: Vec<String> = saved["records"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(!entries.is_empty() && entries.iter().all(|e| e.len() == 2 * (4 + 14 + 64)), "saved with the signature: {entries:?}");
+    // B alone (A and C are closed: nothing new is heard).
+    let open = || engine_on(&tmp.path().join("b"), "Phone", private_hub());
+    let b = open();
+    wait("B shows A again", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    b.close();
+    // As an older Cache saved it: no signature.
+    let old: Vec<String> = entries.iter().map(|e| e[..2 * (4 + 14)].to_string()).collect();
+    std::fs::write(&file, serde_json::to_vec(&json!({"records": old})).unwrap()).unwrap();
+    let b = open();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(row_of(&b, &g, &a_id).is_none(), "{:?}", row_of(&b, &g, &a_id));
+    b.close();
+}

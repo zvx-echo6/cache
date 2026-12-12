@@ -278,9 +278,18 @@ impl Table {
         t
     }
 
-    /// A new roster: records of members no longer in it are dropped at once.
+    /// A new roster: records of members no longer in it are dropped at once. A tag two members of the roster share (a tag is 4 bytes of
+    /// the key's hash, so a member could make a key to match another's) says nothing for sure about either: it is left out, so no record
+    /// with it is held, taken or passed on.
     pub fn set_roster(&mut self, roster: impl IntoIterator<Item = MemberTag>) {
-        self.roster = roster.into_iter().collect();
+        let (mut seen, mut shared) = (BTreeSet::new(), BTreeSet::new());
+        for t in roster {
+            if !seen.insert(t) {
+                shared.insert(t);
+            }
+        }
+        seen.retain(|t| !shared.contains(t));
+        self.roster = seen;
         let r = &self.roster;
         self.entries.retain(|t, _| r.contains(t));
         self.sigs.retain(|t, _| r.contains(t));
@@ -355,16 +364,28 @@ impl Table {
         self.entries.iter().map(|(tag, e)| Record { tag: *tag, pos: e.pos }).collect()
     }
 
+    /// [`Table::records`], each with its member's signature when it is held with one.
+    pub fn records_signed(&self) -> Vec<MaybeSigned> {
+        self.entries.iter().map(|(tag, e)| (Record { tag: *tag, pos: e.pos }, self.sigs.get(tag).copied())).collect()
+    }
+
     /// Puts back records [`Table::records`] gave, at `now` (Unix seconds), into an empty or a younger table: a record is taken when
     /// it is for a member of the roster (not this device), not more than 60 s ahead of `now`, and newer than the one held. They go back
     /// as they were saved (the hop count is not raised) and are not news. How old a record is does not decide here: one older than 30
     /// minutes is kept and shown as last known, and is never passed on (see [`Table::bundle_for`]). Returns how many were taken.
     pub fn restore(&mut self, records: &[Record], now: u64) -> usize {
+        let with: Vec<MaybeSigned> = records.iter().map(|r| (*r, None)).collect();
+        self.restore_signed(&with, now)
+    }
+
+    /// [`Table::restore`], each record with its member's signature when it was saved with one (the caller has checked it): it is kept, so
+    /// the record is passed on after a restart as before it.
+    pub fn restore_signed(&mut self, records: &[MaybeSigned], now: u64) -> usize {
         // "Not news" is a learned beat NEWS_BEATS back: the table's own beat must be at least that far on.
         self.beat = self.beat.max(NEWS_BEATS);
         let learned = self.beat - NEWS_BEATS;
         let mut taken = 0;
-        for r in records {
+        for (r, sig) in records {
             if r.tag == self.own || !self.roster.contains(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
                 continue;
             }
@@ -372,7 +393,10 @@ impl Table {
                 continue;
             }
             self.entries.insert(r.tag, Entry { pos: r.pos, prev: None, learned });
-            self.sigs.remove(&r.tag);
+            match sig {
+                Some(s) => self.sigs.insert(r.tag, *s),
+                None => self.sigs.remove(&r.tag),
+            };
             taken += 1;
         }
         taken
@@ -1036,5 +1060,28 @@ mod tests {
         // A newer record without a signature replaces the signed one, and is not passed on either.
         t.ingest_signed(&[(rec(2, 9_995, 0), None)], NOW);
         assert_eq!(t.sig(&tg(2)), None);
+    }
+
+    #[test]
+    fn a_tag_two_members_share_is_left_out_and_nothing_with_it_is_taken() {
+        let t = 9000;
+        let mut a = Table::new(tg(0), [tg(0), tg(1), tg(2), tg(2)]);
+        assert_eq!(a.others(), vec![tg(1)]);
+        assert_eq!(a.ingest(&[rec(1, t, 0), rec(2, t, 0)], NOW), 1);
+        assert!(a.get(&tg(2)).is_none());
+        assert_eq!(a.restore(&[rec(2, t + 1, 0)], NOW), 0);
+        // The other member goes: the tag is one member's again.
+        a.set_roster([tg(0), tg(1), tg(2)]);
+        assert_eq!(a.ingest(&[rec(2, t, 0)], NOW), 1);
+    }
+
+    #[test]
+    fn restored_records_keep_the_signatures_they_were_saved_with() {
+        let t = 9000;
+        let mut a = Table::new(tg(0), (0..=3).map(tg));
+        let saved: Vec<MaybeSigned> = vec![(rec(1, t, 0), Some([7; 64])), (rec(2, t, 0), None)];
+        assert_eq!(a.restore_signed(&saved, NOW), 2);
+        assert_eq!((a.sig(&tg(1)), a.sig(&tg(2))), (Some([7; 64]), None));
+        assert_eq!(a.records_signed(), saved);
     }
 }

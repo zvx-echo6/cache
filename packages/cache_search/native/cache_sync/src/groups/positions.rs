@@ -37,7 +37,8 @@ const NEW_MEMBER_BEAT_MS: u64 = 8_000;
 /// How often at most a group's table is written to `positions.json`.
 const POSITIONS_SAVE_MS: u64 = 60 * 1000;
 
-/// `positions.json`: each record as hex of the member tag (4 bytes) and the record as it came (14 bytes).
+/// `positions.json`: each record as hex of the member tag (4 bytes), the record as it came (14 bytes) and its member's signature (64
+/// bytes, see [`bundle::record_signed_by`]) when it is held with one.
 #[derive(Serialize, Deserialize)]
 struct SavedPositions {
     records: Vec<String>,
@@ -158,7 +159,7 @@ impl Inner {
                     // Every record is passed on with its member's own signature (and only then): see `positions_take`.
                     table.set_signed(true);
                     // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
-                    let back = self.positions_load(&g.id(), &mut table);
+                    let back = self.positions_load(g, &mut table);
                     changed |= back > 0;
                     pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, dirty: false, saved_ms: self.code_now() });
                 }
@@ -178,21 +179,29 @@ impl Inner {
     }
 
     /// Puts the saved positions of a group into `table`; how many came back. A file that is missing or does not read is no positions
-    /// (it is only a cache of what members said, and the next bundles rebuild it).
-    fn positions_load(&self, gid: &GroupId, table: &mut Table) -> usize {
-        let Some(file) = self.positions_file(gid) else { return 0 };
+    /// (it is only a cache of what members said, and the next bundles rebuild it). Only a record saved with its member's signature, which
+    /// still checks against that member's key in the roster, comes back (with the signature, so it is passed on as before): one saved
+    /// without (by an older Cache, which took records passed on unsigned, so one could have been made up by the member that passed it on)
+    /// is not shown as live, paused or off from what was saved; the member's next record brings it back.
+    fn positions_load(&self, g: &GroupState, table: &mut Table) -> usize {
+        let gid = g.id();
+        let Some(file) = self.positions_file(&gid) else { return 0 };
+        let devs: HashMap<MemberTag, PublicKey> = g.chain.head().members.iter().map(|m| (member_tag(&m.dev), m.dev)).collect();
+        const PLAIN: usize = 4 + cache_groups::position::POSITION_LEN;
         let Ok(bytes) = std::fs::read(&file) else { return 0 };
         let Ok(saved) = serde_json::from_slice::<SavedPositions>(&bytes) else { return 0 };
-        let records: Vec<bundle::Record> = saved
+        let records: Vec<bundle::MaybeSigned> = saved
             .records
             .iter()
             .filter_map(|h| {
-                let raw = data_encoding::HEXLOWER.decode(h.as_bytes()).ok().filter(|r| r.len() == 4 + cache_groups::position::POSITION_LEN)?;
-                let pos = cache_groups::position::Position::from_bytes(raw[4..].try_into().ok()?).ok()?;
-                Some(bundle::Record { tag: raw[..4].try_into().ok()?, pos })
+                let raw = data_encoding::HEXLOWER.decode(h.as_bytes()).ok().filter(|r| r.len() == PLAIN + 64)?;
+                let pos = cache_groups::position::Position::from_bytes(raw[4..PLAIN].try_into().ok()?).ok()?;
+                let r = bundle::Record { tag: raw[..4].try_into().ok()?, pos };
+                let sig: bundle::RecordSig = raw[PLAIN..].try_into().ok()?;
+                bundle::record_signed_by(devs.get(&r.tag)?, &gid, &r, &sig).then_some((r, Some(sig)))
             })
             .collect();
-        table.restore(&records, self.code_now() / 1000)
+        table.restore_signed(&records, self.code_now() / 1000)
     }
 
     /// Saves the tables that changed (at most once a minute for each, through a temporary file and a rename), or every changed one now
@@ -208,7 +217,12 @@ impl Inner {
                 }
                 p.dirty = false;
                 p.saved_ms = now;
-                let records = p.table.records().iter().map(|r| format!("{}{}", data_encoding::HEXLOWER.encode(&r.tag), data_encoding::HEXLOWER.encode(&r.pos.to_bytes()))).collect();
+                let records = p
+                    .table
+                    .records_signed()
+                    .iter()
+                    .map(|(r, sig)| format!("{}{}{}", data_encoding::HEXLOWER.encode(&r.tag), data_encoding::HEXLOWER.encode(&r.pos.to_bytes()), sig.map(|s| data_encoding::HEXLOWER.encode(&s)).unwrap_or_default()))
+                    .collect();
                 todo.push((*id, SavedPositions { records }));
             }
         }
