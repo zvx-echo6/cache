@@ -142,7 +142,7 @@ class LocalAlertNotifier implements AlertNotifier {
       await _plugin.show(
         id: id.hashCode & 0x7fffffff,
         title: title,
-        body: body,
+        body: body.isEmpty ? null : body,
         payload: request == null ? null : groupRequestPayload(request),
         notificationDetails: NotificationDetails(
           android: AndroidNotificationDetails(

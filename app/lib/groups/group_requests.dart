@@ -56,8 +56,10 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
         children: [
           Text(title, style: Theme.of(context).textTheme.titleMedium),
           if (open && r.canAnswer) ...[
-            const SizedBox(height: 4),
-            Text('Anyone else in the group can answer. The first answer counts.', style: TextStyle(color: k.secondary)),
+            if (widget.groups.othersCanAnswer(r)) ...[
+              const SizedBox(height: 4),
+              Text('Anyone else in the group can answer. The first answer counts.', style: TextStyle(color: k.secondary)),
+            ],
             const SizedBox(height: 12),
             Row(
               children: [

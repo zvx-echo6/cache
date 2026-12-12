@@ -71,7 +71,7 @@ class GroupChangeNotices {
     for (final r in open.values) {
       if (r.answered != null || !r.canAnswer || !_toldRequests.add(r.id)) continue;
       _upRequests.add(r.id);
-      unawaited(sink.show(id: requestId(r.id), title: requestQuestion(r), body: 'Anyone else in the group can answer.', request: r.id));
+      unawaited(sink.show(id: requestId(r.id), title: requestQuestion(r), body: groups.othersCanAnswer(r) ? 'Anyone else in the group can answer.' : '', request: r.id));
     }
   }
 

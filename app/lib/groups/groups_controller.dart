@@ -84,9 +84,11 @@ class GroupsController extends ChangeNotifier {
             // an engine without the list: nothing waits
           }
           if (_disposed) return;
+          final here = {for (final x in g) x.id};
+          _hideDecided({for (final x in groups) if (!here.contains(x.id)) x.id});
           groups = g;
           invites = i;
-          requests = q;
+          requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
           joining = j;
           error = null;
         } catch (e) {
@@ -130,7 +132,32 @@ class GroupsController extends ChangeNotifier {
   /// A group's activity, newest first.
   Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
-  Future<void> leave(String group) => _then(sharing.leaveGroup(group));
+  Future<void> leave(String group) {
+    _hideDecided({group});
+    return _then(sharing.leaveGroup(group));
+  }
+
+  /// Ids of answered requests of a group this device left or was removed from: the engine keeps them for an hour, and they must not show
+  /// again if the device is let back in.
+  final Set<String> _hiddenRequests = {};
+
+  void _hideDecided(Set<String> gone) {
+    for (final r in requests) {
+      if (gone.contains(r.group) && r.state != JoinRequestState.pending) _hiddenRequests.add(r.id);
+    }
+  }
+
+  /// Whether a member other than this device can also answer [r]: not its starter (for a change) and not the device a removal is about.
+  bool othersCanAnswer(JoinRequest r) {
+    final g = byId(r.group);
+    if (g == null) return false;
+    final out = <String>{};
+    if (r.kind != 'join') {
+      if (r.host.isNotEmpty) out.add(r.host);
+      if (r.kind == 'remove' && r.dev.isNotEmpty) out.add(r.dev);
+    }
+    return g.memberCount - 1 - out.length > 0;
+  }
 
   Future<GroupChange> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
 
