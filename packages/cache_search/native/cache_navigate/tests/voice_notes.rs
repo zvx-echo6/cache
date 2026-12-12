@@ -133,7 +133,22 @@ fn before_needs_the_top_score() {
 
 #[test]
 fn places_on_the_new_road_are_not_used() {
-    assert!(turn_note(&run("right", NOON, vec![chain("s", "Shell", "fuel", 40.0, 8.0)], &[])).is_none());
+    // 50 m out along it and 30 m off it: beyond the corner, on the new road
+    assert!(turn_note(&run("right", NOON, vec![chain("s", "Shell", "fuel", 40.0, 30.0)], &[])).is_none());
+    // 90 m out along it, 5 m off: too far from the junction for a corner
+    assert!(turn_note(&run("right", NOON, vec![chain("s", "Shell", "fuel", 90.0, 5.0)], &[])).is_none());
+}
+
+#[test]
+fn at_is_within_25_m_of_the_road_turned_onto_near_the_junction() {
+    // 41 m from the junction point, 10 m off the outgoing road: at (design 3.4)
+    let n = run("right", NOON, vec![chain("s", "Shell", "fuel", 40.0, 10.0)], &[]);
+    assert_eq!(turn_note(&n).unwrap()["relation"], "at");
+    // 70 m along the outgoing road is outside the 60 m that counts as near the junction (and past the 60 m radius for a 2)
+    assert!(turn_note(&run("right", NOON, vec![place("p", "Elm Park", "park", 70.0, 10.0)], &[])).is_none());
+    // a left turn mirrors it
+    let n = run("left", NOON, vec![chain("s", "Shell", "fuel", -40.0, -10.0)], &[]);
+    assert_eq!(turn_note(&n).unwrap()["relation"], "at");
 }
 
 #[test]

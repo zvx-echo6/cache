@@ -17,8 +17,10 @@ pub const RADIUS_M: f64 = 60.0;
 pub const BIG_RADIUS_M: f64 = 90.0;
 /// A place must be within this of either road's line near the junction.
 pub const ROAD_M: f64 = 35.0;
-/// "At the corner": within this of the junction.
+/// "At the corner": within this of the junction point, or of the road being turned onto near the junction (design 3.4).
 pub const CORNER_M: f64 = 25.0;
+/// How much of the road being turned onto counts as "near the junction" for "at".
+const CORNER_SPAN_M: f64 = 60.0;
 /// Two places spoken the same way within this of each other are not told apart.
 pub const CLASH_M: f64 = 100.0;
 /// A place needs this effective score.
@@ -148,6 +150,25 @@ fn seg_dist(p: P, a: P, b: P) -> f64 {
     let len2 = dx * dx + dy * dy;
     let t = if len2 <= 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
     ((p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)).abs()
+}
+
+/// The first `max_m` metres of a line.
+fn first_metres(line: &[P], max_m: f64) -> Vec<P> {
+    let mut out: Vec<P> = Vec::new();
+    let mut used = 0.0;
+    for p in line {
+        if let Some(last) = out.last() {
+            let seg = (p.0 - last.0).hypot(p.1 - last.1);
+            if used + seg > max_m {
+                let f = (max_m - used) / seg;
+                out.push((last.0 + f * (p.0 - last.0), last.1 + f * (p.1 - last.1)));
+                return out;
+            }
+            used += seg;
+        }
+        out.push(*p);
+    }
+    out
 }
 
 fn poly_dist(p: P, line: &[P]) -> f64 {
@@ -419,6 +440,7 @@ impl Selector<'_> {
         let local = Local::new(jlat, jlon);
         let (before, after, u) = self.roads(begin, &local)?;
         let ahead: Vec<P> = vec![(0.0, 0.0), (u.0 * 60.0, u.1 * 60.0)];
+        let corner = first_metres(&after, CORNER_SPAN_M);
         let ctx = self.ctx(at_s, jlat, jlon);
         let turn_side = if ty.ends_with("left") { 1 } else { -1 };
         // left of the way of travel is positive
@@ -452,7 +474,7 @@ impl Selector<'_> {
             if d1.min(d2).min(d3) > ROAD_M {
                 continue;
             }
-            let rel = if dj <= CORNER_M {
+            let rel = if dj <= CORNER_M || poly_dist(c.xy, &corner) <= CORNER_M {
                 Rel::At
             } else if d1 <= d2 && d1 <= d3 {
                 Rel::After
