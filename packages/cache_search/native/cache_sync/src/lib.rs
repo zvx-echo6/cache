@@ -5625,7 +5625,8 @@ impl SyncEngine {
                 }
                 let free = st.index.as_ref().and_then(|i| i.free_bytes);
                 json!({
-                    "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": inner.net.current_via(&p.id).or_else(|| if st.connection_state==ConnectionState::Idle {st.via.clone().or(p.via.clone())} else {st.via.clone()}), "live": st.connection_state==ConnectionState::Connected && st.last_seen.is_some(), "error": st.error,
+                // cache patch (linux-ble-peer, 2026-12-12): the open link's interface only counts while the peer is Connected.
+                    "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": inner.net.current_via(&p.id).filter(|_| st.connection_state==ConnectionState::Connected).or_else(|| if st.connection_state==ConnectionState::Idle {st.via.clone().or(p.via.clone())} else {st.via.clone()}), "live": st.connection_state==ConnectionState::Connected && st.last_seen.is_some(), "error": st.error,
                     "connection_state":st.connection_state,
                     "last_inbound_ms":st.inbound_seen,"inbound_via":st.inbound_via,
                     "recovery_late":st.recovery_late,"recovery_elapsed_ms":st.recovery_elapsed_ms,
