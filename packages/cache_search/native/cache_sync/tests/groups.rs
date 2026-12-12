@@ -956,10 +956,12 @@ fn five_engines_see_each_others_positions_within_two_beats() {
     for e in &es {
         call(e, "test_group_beat", json!({"fanout": 3}));
     }
-    // Off to begin with: every engine lists only itself, and says so.
+    // Off to begin with: every engine lists itself as off (others may already list each other as off: that is what an off record says).
     for e in &es {
         let r = rows(e, &g);
-        assert_eq!((r.len(), r[0]["state"].clone(), r[0]["this_device"].clone()), (1, json!("off"), json!(true)));
+        let me = r.iter().find(|r| r["this_device"] == json!(true)).unwrap();
+        assert_eq!(me["state"], json!("off"));
+        assert!(r.iter().all(|r| r["state"] == "off"), "{r:?}");
     }
     share_all(&es, &g, "exact");
     let t0 = std::time::Instant::now();
@@ -1049,7 +1051,7 @@ fn approximate_positions_never_carry_more_than_the_grid() {
     // The other side of it: any two points of one cell read the same, and they are all within a cell of the truth.
     assert!(cache_groups::position::distance_m((e7lat, e7lon), (clat, clon)) < 1600.0);
     // C shares but has no fix, so there is nothing of it to list.
-    assert!(row_of(&es[1], &g, &ids[2]).is_none());
+    assert!(row_of(&es[1], &g, &ids[2]).is_none_or(|r| r["state"] == "off" && r["lat"].is_null()));
     // Switching A to exact (the clocks go on 35 s so the 30 s rule allows a send) gives the exact place.
     call(&es[0], "group_set_location", json!({"group": g, "precision": "exact"}));
     for e in &es {
@@ -1061,21 +1063,32 @@ fn approximate_positions_never_carry_more_than_the_grid() {
 }
 
 #[test]
-fn with_sharing_off_nothing_is_sent_and_turning_it_off_says_so_once() {
+fn with_sharing_off_a_member_says_so_once_and_the_others_show_it_as_off() {
     let tmp = tempfile::tempdir().unwrap();
     let (es, g, ids) = five(tmp.path());
-    // Never turned on: positions are fed in, beats go by, and nothing leaves any device.
+    // Never turned on: fixes are fed in and beats go by. Each device says once that it is not sharing (the off record, no place in it),
+    // so every member lists every other as off, and nobody lists a place.
     for (i, e) in es.iter().enumerate() {
         let (la, lo) = place(i, 0.0);
         report(e, la, lo);
     }
-    std::thread::sleep(std::time::Duration::from_millis(4 * R_MS + 500));
-    for e in &es {
-        let s = stats(e);
-        assert_eq!((s["sent"].as_u64(), s["received"].as_u64()), (Some(0), Some(0)), "{s}");
-        assert_eq!(rows(e, &g).len(), 1);
+    common::wait_dbg("every member lists every other as off", 30, || es.iter().enumerate().all(|(i, e)| ids.iter().enumerate().filter(|(j, _)| *j != i).all(|(_, id)| row_of(e, &g, id).is_some_and(|r| r["state"] == "off"))), || diag(&es, &g));
+    for (i, e) in es.iter().enumerate() {
+        for r in rows(e, &g) {
+            assert_eq!(r["state"], "off", "{r}");
+            assert!(r["lat"].is_null() && r["lon"].is_null(), "an off record carries no place: {r}");
+            assert_eq!(r["this_device"].as_bool(), Some(r["dev"] == ids[i].as_str()));
+        }
+        assert_eq!(rows(e, &g).len(), 5);
     }
-    // A turns sharing on: B hears it. Then off: B is told it is off, once, and A sends nothing more.
+    // Said once: nothing more is sent while it stays off.
+    std::thread::sleep(std::time::Duration::from_millis(2 * R_MS));
+    let after: Vec<u64> = es.iter().map(|e| stats(e)["sent"].as_u64().unwrap()).collect();
+    std::thread::sleep(std::time::Duration::from_millis(4 * R_MS));
+    for (e, a) in es.iter().zip(after) {
+        assert_eq!(stats(e)["sent"].as_u64().unwrap(), a, "nothing more once it said so");
+    }
+    // A turns sharing on: B's row of A is replaced by the live one. Then off again: B is told it is off, once.
     call(&es[0], "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
     wait("B sees A live", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
     call(&es[0], "group_set_location", json!({"group": g, "on": false}));
@@ -1087,6 +1100,36 @@ fn with_sharing_off_nothing_is_sent_and_turning_it_off_says_so_once() {
     let after = stats(&es[0])["sent"].as_u64().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(4 * R_MS));
     assert_eq!(stats(&es[0])["sent"].as_u64().unwrap(), after, "nothing more once it said so");
+    close_all(es);
+}
+
+#[test]
+fn a_device_that_joins_with_sharing_off_is_listed_as_off_by_the_members_it_joined() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let es: Vec<SyncEngine> = ["Desk", "Phone"].iter().zip("ab".chars()).map(|(n, d)| engine_on(&tmp.path().join(d.to_string()), n, hub.clone())).collect();
+    let g = call(&es[0], "group_create", json!({"name": "Trip"}))["group"].as_str().unwrap().to_string();
+    let (_, b_id) = link(&es[0], &es[1], "Desk", "Phone");
+    let a_id = id_of(&es[0]);
+    for e in &es {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    // A shares; B is added with sharing off (the default) and never turns it on.
+    call(&es[0], "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    add(&es[0], &g, &b_id);
+    wait("both hold two members", 90, || es.iter().all(|e| group_of(e, &g).is_some_and(|x| x["members"] == 2)));
+    let (la, lo) = place(0, 0.0);
+    report(&es[0], la, lo);
+    // A lists B as off (not nothing, which the app would call "waiting"); B lists A live.
+    common::wait_dbg("A lists B as off", 30, || row_of(&es[0], &g, &b_id).is_some_and(|r| r["state"] == "off" && r["lat"].is_null()), || diag(&es, &g));
+    wait("B lists A live", 30, || row_of(&es[1], &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    // B turns sharing on: the live row replaces the off one at A. Then off again: A lists it off again.
+    call(&es[1], "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let (lb, lob) = place(1, 0.0);
+    report(&es[1], lb, lob);
+    wait("A lists B live", 30, || row_of(&es[0], &g, &b_id).is_some_and(|r| r["state"] == "live"));
+    call(&es[1], "group_set_location", json!({"group": g, "on": false}));
+    wait("A lists B off again", 30, || row_of(&es[0], &g, &b_id).is_some_and(|r| r["state"] == "off"));
     close_all(es);
 }
 
@@ -1195,6 +1238,11 @@ fn a_bundle_from_a_stranger_or_for_another_group_or_malformed_is_dropped_without
     let (es, g, ids) = five(tmp.path());
     let sender: cache_store::keys::PublicKey = ids[0].parse().unwrap();
     let gid: [u8; 16] = data_encoding::HEXLOWER.decode(g.as_bytes()).unwrap().try_into().unwrap();
+    // Every device says once that it is not sharing (the off record); let those arrive first, so the counts below are what the test sends.
+    wait("B lists the others as off", 30, || ids[..1].iter().chain(&ids[2..]).all(|id| row_of(&es[1], &g, id).is_some_and(|r| r["state"] == "off")));
+    std::thread::sleep(std::time::Duration::from_millis(4 * R_MS));
+    let base = stats(&es[1]);
+    // The good record is made now, after the off records: a record is newer than the one it replaces.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let rec = Record { tag: member_tag(&sender), pos: Position::sharing(436_000_000, -1_162_000_000, rel_time(now).unwrap(), 3, cache_groups::Precision::Exact) };
     let plain = encode(&Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
@@ -1209,11 +1257,11 @@ fn a_bundle_from_a_stranger_or_for_another_group_or_malformed_is_dropped_without
     let elsewhere = encode(&Header { flags: 0, group: cache_groups::tag(&[7u8; 16]), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
     take(&elsewhere, &ids[0]);
     let s = stats(&es[1]);
-    assert_eq!((s["dropped"].as_u64(), s["received"].as_u64()), (Some(4), Some(0)), "{s}");
-    assert!(row_of(&es[1], &g, &ids[0]).is_none());
+    assert_eq!((s["dropped"].as_u64().unwrap() - base["dropped"].as_u64().unwrap(), s["received"].as_u64()), (4, base["received"].as_u64()), "{s}");
+    assert_ne!(row_of(&es[1], &g, &ids[0]).map(|r| r["state"].clone()), Some(json!("live")), "nothing of the bad bundles was merged");
     // The good bundle from a member merges (the control).
     take(&plain, &ids[0]);
-    assert_eq!(stats(&es[1])["received"], 1);
+    assert_eq!(stats(&es[1])["received"].as_u64().unwrap(), base["received"].as_u64().unwrap() + 1);
     let r = row_of(&es[1], &g, &ids[0]).unwrap();
     assert_eq!(r["state"], "live");
     close_all(es);

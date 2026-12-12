@@ -73,7 +73,7 @@ String memberStatusText(GroupPosition? p, DateTime now) {
     case GroupPositionState.paused:
       return p.until == null ? 'Paused' : 'Paused until ${untilText(p.until!, now)}';
     case GroupPositionState.off:
-      return 'Location is off';
+      return 'Not sharing location';
   }
 }
 

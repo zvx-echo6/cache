@@ -153,8 +153,9 @@ impl Beat {
     /// One beat at `now` (Unix seconds). Returns the bundles to send, each with its target; the caller frames them with a
     /// [`crate::bundle::Header`] and sends them.
     ///
-    /// - Off: nothing at all, except one notice that sharing is off if this device had been sending (so members see why the updates
-    ///   stopped); a device that was never sharing sends nothing.
+    /// - Off: nothing at all, except one notice that sharing is off (so members see "not sharing", not "waiting for location"). It goes
+    ///   when the last thing sent was not already "off", and when nothing was sent yet (joined with sharing off, a member came that has
+    ///   not been told, or the engine restarted). It is the same 14-byte Off record, with no place in it.
     /// - Own record due (see [`own_record`]): it goes first in every bundle.
     /// - Otherwise a bundle is sent only if the table holds news.
     pub fn run(&mut self, table: &mut Table, i: &Inputs) -> Vec<(MemberTag, Vec<Record>)> {
@@ -162,9 +163,10 @@ impl Beat {
         table.next_beat();
         self.beats = self.beats.wrapping_add(1);
         let own: Option<Position> = if share == ShareState::Off {
-            // The one notice: the last thing sent was not already "off".
+            // The one notice: the last thing sent was not already "off", or nothing was sent yet (no member holds a word from this device).
             match (self.last.as_ref(), rel_time(now)) {
                 (Some(l), Some(t)) if l.state != SenderState::Off => Some(Position::off(t)),
+                (None, Some(t)) => Some(Position::off(t)),
                 _ => return Vec::new(),
             }
         } else {
@@ -316,9 +318,10 @@ mod tests {
         let mut b = Beat::new(0);
         let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
         let ex = Precision::Exact;
-        // Off: nothing, even with news waiting.
+        // Off: the one notice (nothing was sent yet), then nothing, even with news waiting.
         t.ingest(&[Record { tag: tg(1), pos: Position::sharing(1, 1, (NOW - EPOCH_2026) as u32, 1, ex) }], NOW);
-        assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW)).is_empty());
+        assert_eq!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW - 100)).len(), 3);
+        assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW - 99)).is_empty());
         // Sharing: three bundles, own first.
         let out = b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 1));
         assert_eq!(out.len(), 3);
@@ -342,23 +345,29 @@ mod tests {
     }
 
     #[test]
-    fn turning_sharing_off_sends_one_notice_and_a_device_that_never_shared_sends_none() {
+    fn turning_sharing_off_sends_one_notice_and_so_does_a_device_that_never_shared() {
         let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
-        // Never shared: nothing, however many beats.
+        // Never shared (joined with sharing off): one Off notice with no place in it, then nothing however many beats.
         let mut t = Table::new(tg(0), (0..5).map(tg));
         let mut b = Beat::new(0);
-        for i in 0..5 {
+        let out = b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW));
+        assert_eq!(out.len(), 3);
+        for (_, r) in &out {
+            assert_eq!((r.len(), r[0].tag, r[0].pos.state, r[0].pos.fix()), (1, tg(0), SenderState::Off, None));
+            assert_eq!((r[0].pos.lat, r[0].pos.lon, r[0].pos.accuracy), (0, 0, 0));
+        }
+        for i in 1..5 {
             assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + i)).is_empty());
         }
         // Shared, then off: one notice (no fix) to the targets, then silence.
-        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 10)).len(), 3);
-        let out = b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 20));
+        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 40)).len(), 3);
+        let out = b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 50));
         assert_eq!(out.len(), 3);
         for (_, r) in &out {
             assert_eq!((r[0].tag, r[0].pos.state, r[0].pos.fix()), (tg(0), SenderState::Off, None));
         }
         for i in 0..5 {
-            assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 30 + i)).is_empty());
+            assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 60 + i)).is_empty());
         }
         // On again: the fix goes out at once.
         let out = b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 100));
