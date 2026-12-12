@@ -6,6 +6,7 @@ import '../../car/car_voice_access.dart';
 import '../../chat/chat_controller.dart';
 import '../../location/location_service.dart';
 import '../../maps/maps_state.dart';
+import '../../nav/notification_access.dart';
 import '../../settings/hub.dart';
 import '../../sources/sources_state.dart';
 import '../../video/video_state.dart';
@@ -25,6 +26,7 @@ class SettingsDeps {
     this.onOpenAsk,
     this.carVoice,
     this.layout,
+    this.notificationAccess,
   });
 
   final AppRecording? recording;
@@ -45,4 +47,7 @@ class SettingsDeps {
 
   /// The layout, for the module switches (Settings > More modules); null where there is none (tests).
   final LayoutState? layout;
+
+  /// The phone's notification permission (iPhone), for the line in Settings > Notifications; null: no line.
+  final NotificationAccess? notificationAccess;
 }

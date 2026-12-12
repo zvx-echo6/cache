@@ -9,6 +9,7 @@ import '../firstaid/cpr_prefs.dart';
 import '../groups/groups_pages.dart' show GroupsScreen;
 import '../firstaid/first_aid_screen.dart';
 import '../car/car_voice_access.dart' show carVoiceShared;
+import '../nav/notification_access.dart' show PlatformNotificationAccess;
 import '../car/phone_drive.dart';
 import '../browse/browse_screen.dart';
 import '../browse/browse_state.dart';
@@ -1024,6 +1025,7 @@ class _ShellState extends State<Shell> {
     hub: widget.hub,
     onOpenAsk: _openAskFromSettings,
     carVoice: carVoiceShared,
+    notificationAccess: plat.isIOS ? PlatformNotificationAccess() : null,
     layout: widget.layout,
   );
 

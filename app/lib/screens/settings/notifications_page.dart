@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../nav/notification_access.dart';
 import '../../settings/app_settings.dart';
 import '../../theme.dart';
 import 'deps.dart';
@@ -16,8 +17,35 @@ class NotificationsPage extends StatefulWidget {
   State<NotificationsPage> createState() => _NotificationsPageState();
 }
 
-class _NotificationsPageState extends State<NotificationsPage> {
+class _NotificationsPageState extends State<NotificationsPage> with WidgetsBindingObserver {
   SettingsDeps get d => widget.deps;
+
+  /// Where the phone's permission stands (iPhone); null: not known, so no line is shown.
+  NotificationPermission? _permission;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _readPermission();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Back from the phone's own Settings: the answer may have changed there.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _readPermission();
+  }
+
+  Future<void> _readPermission() async {
+    final p = await d.notificationAccess?.status();
+    if (mounted && p != _permission) setState(() => _permission = p);
+  }
 
   /// None asks once: Cache will then not interrupt even for an evacuation.
   Future<void> _choose(PopUpFor v) async {
@@ -61,6 +89,25 @@ class _NotificationsPageState extends State<NotificationsPage> {
               ),
             ],
           ),
+          if (_permission != null)
+            SettingsGroup(
+              label: 'Phone permission',
+              rows: [
+                SettingsRow(
+                  key: const ValueKey('notification-permission'),
+                  leading: const AlertGlyph(Icons.notifications_none),
+                  title: 'Notifications from Cache',
+                  status: [
+                    Part(switch (_permission!) {
+                      NotificationPermission.allowed => 'Allowed',
+                      NotificationPermission.notAllowed => 'Not allowed',
+                      NotificationPermission.notAsked => 'Not asked yet',
+                    }, _permission == NotificationPermission.notAllowed ? Tone.warn : Tone.normal),
+                  ],
+                ),
+              ],
+            ),
+          if (_permission == NotificationPermission.notAllowed) const NoteText('Notifications are off for Cache. Allow notifications for Cache in iOS Settings, under Notifications, to get group and alert pop-ups.', key: ValueKey('notification-permission-help')),
           const NoteText('Every alert is listed in Weather either way.'),
         ],
       ),

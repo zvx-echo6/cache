@@ -2238,6 +2238,67 @@ fn a_no_and_a_time_out_are_still_there_after_a_restart_until_dismissed() {
     }
 }
 
+
+#[test]
+fn a_request_that_was_yes_leaves_no_card_after_the_device_leaves_also_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("the host lists the request", 60, || request_state(&a, &req, "pending"));
+    wait("B lists the request", 60, || request_state(&b, &req, "pending"));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 90, || call(&d, "group_join_status", json!({"request": req}))["state"] == "joined");
+    wait("D holds the group", 60, || group_of(&d, &g).is_some_and(|y| y["members"] == 4));
+    let listed = |e: &SyncEngine| call(e, "group_joining", json!({}))["joining"].as_array().unwrap().clone();
+    assert!(listed(&d).is_empty());
+    call(&d, "group_leave", json!({"group": g}));
+    assert!(group_of(&d, &g).is_none());
+    assert!(listed(&d).is_empty(), "{:?}", listed(&d));
+    // The other members go on: the card does not come back while another member leaves, either.
+    call(&c, "group_leave", json!({"group": g}));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(listed(&d).is_empty());
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(listed(&d).is_empty(), "{:?}", listed(&d));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_waiting_request_can_be_cancelled_and_is_not_asked_again_also_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("the host lists the request", 60, || request_state(&a, &req, "pending"));
+    assert_eq!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().len(), 1);
+    call(&d, "group_join_dismiss", json!({"request": req}));
+    assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty());
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty());
+    // A yes that comes after the cancel does not make the device ask again: it stays out of the group.
+    wait("B lists the request", 60, || request_state(&b, &req, "pending"));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert!(group_of(&d, &g).is_none());
+    assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty());
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
 #[test]
 fn the_removed_notice_is_kept_across_a_restart_and_listed_once() {
     let tmp = tempfile::tempdir().unwrap();

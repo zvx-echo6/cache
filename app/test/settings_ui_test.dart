@@ -4,6 +4,7 @@ import 'package:cache/app_state.dart' show ModelEntry;
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/screens/settings/api_keys_page.dart';
 import 'package:cache/screens/settings/assistant_page.dart';
+import 'package:cache/nav/notification_access.dart';
 import 'package:cache/screens/settings/notifications_page.dart';
 import 'package:cache/screens/settings/storage_page.dart';
 import 'package:cache/screens/settings_screen.dart';
@@ -328,6 +329,29 @@ void main() {
   });
 
   group('Notifications', () {
+    testWidgets('the phone permission is shown (allowed, not asked, not allowed) and not allowed says where to turn it on', (tester) async {
+      for (final (p, text, help) in [
+        (NotificationPermission.allowed, 'Allowed', false),
+        (NotificationPermission.notAsked, 'Not asked yet', false),
+        (NotificationPermission.notAllowed, 'Not allowed', true),
+      ]) {
+        final r = await SettingsRig.create(tester);
+        r.notificationAccess = _FixedAccess(p);
+        await r.show(tester, NotificationsPage(deps: r.deps));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('notification-permission')), findsOneWidget);
+        expect(find.text(text), findsOneWidget);
+        expect(find.byKey(const ValueKey('notification-permission-help')), help ? findsOneWidget : findsNothing);
+        if (help) expect(find.textContaining('Allow notifications for Cache in iOS Settings'), findsOneWidget);
+        await r.dispose(tester);
+      }
+      final r = await SettingsRig.create(tester);
+      await r.show(tester, NotificationsPage(deps: r.deps));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('notification-permission')), findsNothing, reason: 'no line where the phone cannot say');
+      await r.dispose(tester);
+    });
+
     testWidgets('one "Pop up for" choice with !!, ! and dash; None warns once; quiet hours are stored', (tester) async {
       final r = await SettingsRig.create(tester);
       await r.show(tester, NotificationsPage(deps: r.deps));
@@ -509,4 +533,16 @@ void main() {
       await r.dispose(tester);
     });
   });
+}
+
+class _FixedAccess implements NotificationAccess {
+  _FixedAccess(this.p);
+
+  final NotificationPermission p;
+
+  @override
+  Future<bool> request() async => p == NotificationPermission.allowed;
+
+  @override
+  Future<NotificationPermission?> status() async => p;
 }
