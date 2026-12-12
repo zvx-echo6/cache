@@ -5,6 +5,7 @@ import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/nav_backend.dart';
 import 'package:cache/nav/nav_position.dart';
 import 'package:cache/nav/speaker.dart';
+import 'package:cache/nav/voice_guidance/voice_note.dart';
 import 'package:cache_search/cache_search.dart';
 
 /// polyline6 encoder, so the tests can write the geometry the core writes.
@@ -162,6 +163,17 @@ class FakeBackend implements MapBackend {
   Future<MapProgress> Function(MapRoute route, double lat, double lon)? onProgress;
   final List<(String, double, double)> saved = [];
   bool saveFails = false;
+
+  /// The notes [voiceNotes] returns, and the options each call sent.
+  List<VoiceNote> voiceNotesToReturn = [];
+  final List<Map<String, dynamic>> voiceNoteOptions = [];
+
+  @override
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, Map<String, dynamic> options) async {
+    calls.add('voiceNotes:');
+    voiceNoteOptions.add(options);
+    return voiceNotesToReturn;
+  }
 
   /// The link of a chip by (kind, name): what the places build would have linked it to. Absent: no link.
   final Map<(String, String), MapPlace> links = {};

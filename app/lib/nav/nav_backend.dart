@@ -1,5 +1,7 @@
 import 'package:cache_search/cache_search.dart';
 
+import 'voice_guidance/voice_note.dart';
+
 /// The map's three calls to the core, behind a seam so the screens and tests do not need a native library. The real one is
 /// [CoreMapBackend] (cs_map_search, cs_map_route, cs_map_progress); tests give a fake.
 abstract class MapBackend {
@@ -18,6 +20,11 @@ abstract class MapBackend {
   Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via, String mode, String? landAccess, int alternatives, bool avoidHighways, bool avoidTolls});
 
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset, bool sendRoute});
+
+  /// The voice notes for a route (turn and arrival landmarks): the core's `map_voice_notes`. [options] is as the contract
+  /// has it: `depart_epoch_s`, `travel` (drive, bike, walk, offroad_drive, offroad_foot) and `hidden_place_ids`. No notes when the core
+  /// has nothing for the route.
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, Map<String, dynamic> options);
 
   /// Saves a place to the user's saved places.
   Future<void> savePlace({required String name, required double lat, required double lon, String? label});
@@ -68,6 +75,11 @@ class CoreMapBackend implements MapBackend {
   @override
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset = false, bool sendRoute = false}) =>
       _core().mapProgress(route, lat: lat, lon: lon, accuracyM: accuracyM, now: now, reset: reset, sendRoute: sendRoute);
+
+  // The core's map_voice_notes is being added by the vg-core lane (a binding on SearchCore); until it lands here the real backend
+  // has no notes, so the prompts are the plain ones.
+  @override
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, Map<String, dynamic> options) async => const [];
 
   @override
   Future<void> savePlace({required String name, required double lat, required double lon, String? label}) async {

@@ -2,6 +2,7 @@ import 'package:cache_search/cache_search.dart';
 
 import 'street_names.dart';
 import 'units.dart';
+import 'voice_guidance/voice_scheduler.dart';
 
 /// The picture for a maneuver: Valhalla's maneuver type names (and "via" for a stop) choose it.
 enum TurnIcon { start, straight, slightLeft, left, sharpLeft, slightRight, right, sharpRight, uTurn, roundabout, merge, ramp, exit, ferry, via, arrive, offroad }
@@ -41,11 +42,15 @@ String _sentence(String clause) => clause.isEmpty ? clause : '${clause[0].toUppe
 /// distance to it falls through three stages (far, near, at it), a stage is never said twice, and a stage that was already
 /// passed when the first fix came is skipped. Off-road legs are announced when they begin, with the way to head.
 class GuidanceEngine {
-  GuidanceEngine({required this.fmt, required this.mode, required this.destination});
+  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice});
 
   final Fmt fmt;
   final String mode;
   final String destination;
+
+  /// The voice layer (landmarks and, later, the other notes). Null: the prompts are exactly the plain ones. It outlives a
+  /// re-route (a new engine is made, the same scheduler is kept), so what was said stays said.
+  final VoiceScheduler? voice;
 
   final Map<int, int> _stage = {};
   int? _lastCurrent;
@@ -88,8 +93,33 @@ class GuidanceEngine {
     return '$lead $where $firstStep';
   }
 
-  /// The prompts due for this update, in the order to say them.
-  List<String> update(MapProgress p) {
+  /// Seconds until the next turn prompt is due at [speedMps] (null: none ahead or not moving), for the voice layer's spacing.
+  double? secondsToNextPrompt(MapProgress p, double? speedMps) {
+    final next = p.next;
+    if (next == null || speedMps == null || speedMps < 0.5) return null;
+    final said = _stage[next.index] ?? -1;
+    final st = stages;
+    if (said + 1 >= st.length) return null;
+    final gap = next.distanceM - st[said + 1];
+    return gap <= 0 ? 0 : gap / speedMps;
+  }
+
+  /// The one extra line of its own to say now (hazards and callouts: later phases), or null.
+  String? extraLine(List<VoiceExtra> candidates, MapProgress p, {DateTime? now, double? speedMps}) {
+    final v = voice;
+    if (v == null || !p.onRoute || p.arrived) return null;
+    return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: p.distanceAlongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
+  }
+
+  /// The arrival's words as a clause a landmark can end. Valhalla's "Your destination is on the right." says the side, and is used
+  /// at every stage; an arrival with no side keeps the near prompt's "you reach your destination".
+  String _arrivalClause(ProgressManeuver m, bool atIt) {
+    final said = _asClause(m.spokenInstruction);
+    return atIt || said.startsWith('your destination') ? said : clauseFor(m);
+  }
+
+  /// The prompts due for this update, in the order to say them. [now] and [speedMps] are for the voice layer (spacing, budget).
+  List<String> update(MapProgress p, {DateTime? now, double? speedMps}) {
     final out = <String>[];
     if (p.arrived) {
       if (!_arrivedSaid) {
@@ -119,13 +149,32 @@ class GuidanceEngine {
     if (due <= said) return out;
     _stage[next.index] = due;
     final clause = clauseFor(next);
-    if (due == st.length - 1 && !next.isArrival) {
-      out.add(_sentence(clause));
-    } else if (next.isArrival && due == st.length - 1) {
-      out.add(_sentence(_asClause(next.spokenInstruction)));
+    final atIt = due == st.length - 1;
+    final String plain;
+    if (atIt && !next.isArrival) {
+      plain = _sentence(clause);
+    } else if (next.isArrival && atIt) {
+      plain = _sentence(_asClause(next.spokenInstruction));
     } else {
-      out.add(_sentence('in ${fmt.spoken(d)}, $clause'));
+      plain = _sentence('in ${fmt.spoken(d)}, $clause');
     }
+    final v = voice;
+    if (v == null || next.isOffroad) {
+      out.add(plain);
+      return out;
+    }
+    // Voice off is silence: the stage is still counted as passed, nothing is said, shown or recorded.
+    if (!v.voiceOn) return out;
+    final stage = due == 0 ? PromptStage.far : (atIt ? PromptStage.at : PromptStage.near);
+    out.add(v.promptLine(
+      next: next,
+      stage: stage,
+      alongM: p.distanceAlongM,
+      clause: next.isArrival ? _arrivalClause(next, atIt) : clause,
+      distance: fmt.spoken(d),
+      plain: plain,
+      now: now ?? DateTime.now(),
+    ));
     return out;
   }
 }
