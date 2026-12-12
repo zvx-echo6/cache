@@ -63,7 +63,7 @@ String devicesText(int n) => n == 1 ? '1 device' : '$n devices';
 
 /// What a member's row says about their place. [thisDevice] speaks of "your".
 String memberStatusText(GroupPosition? p, DateTime now) {
-  if (p == null) return 'Location is off';
+  if (p == null) return 'Waiting for location';
   switch (p.state) {
     case GroupPositionState.live:
       final what = p.precision == GroupPrecision.approx ? 'Sharing approximate location' : 'Sharing location';

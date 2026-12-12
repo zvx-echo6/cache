@@ -258,7 +258,8 @@ void main() {
     await letIn(tester, g);
     await tapKey(tester, g, 'share-not-now');
     expect(g.fake.calls, isNot(contains('group_set_location')));
-    expect(find.text('Location is off'), findsWidgets, reason: 'this device and the other member: off');
+    expect(find.text('Location is off'), findsOneWidget, reason: 'this device: off');
+    expect(find.text('Waiting for location'), findsOneWidget, reason: 'the other member: nothing heard yet');
     await g.dispose(tester);
   });
 
@@ -303,6 +304,27 @@ void main() {
     expect(find.text('Mom let you in'), findsOneWidget);
     expect(find.text('You joined'), findsOneWidget);
     expect(find.text('You created the group'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a request this device made is shown again after a restart: waiting, then let in; a refused one can be closed', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.joining.addAll([
+      {'request': 'r1', 'group_name': 'Family', 'state': 'waiting', 'group': null},
+      {'request': 'r2', 'group_name': 'Club', 'state': 'rejected', 'group': null},
+    ]);
+    await g.start(tester);
+    await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
+    expect(find.byKey(const ValueKey('joining-r1')), findsOneWidget);
+    expect(find.textContaining('Waiting for someone in Family to say yes'), findsOneWidget);
+    expect(find.text('Not accepted'), findsOneWidget, reason: 'the refusal is there, not lost');
+    expect(find.textContaining('A member of Club said no'), findsOneWidget);
+    await tapKey(tester, g, 'join-again');
+    expect(g.fake.argsOf['group_join_dismiss']!.last, {'request': 'r2'});
+    expect(find.byKey(const ValueKey('joining-r2')), findsNothing);
+    // The member says yes: the card goes and the group is listed.
+    g.fake.joining.removeWhere((r) => r['request'] == 'r1');
+    await letIn(tester, g);
     await g.dispose(tester);
   });
 

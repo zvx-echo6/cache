@@ -140,9 +140,75 @@ pub(super) struct Request {
     pub answered: Option<bool>,
 }
 
+/// What a device keeps of its own side of the groups across a restart (`group-local.json`): the requests it made and waits on, the groups it
+/// was taken out of (for the notice and the activity list), and who removed whom (told to a member that learns of it by its roster).
+#[derive(Serialize, Deserialize, Default)]
+pub(super) struct Local {
+    #[serde(default)]
+    pub joining: Vec<SavedJoining>,
+    #[serde(default)]
+    pub gone: Vec<SavedGone>,
+    #[serde(default)]
+    pub removed: HashMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(super) struct SavedJoining {
+    pub id: String,
+    pub dest: String,
+    pub group_name: String,
+    pub expires: u64,
+    pub state: String,
+    pub group: Option<String>,
+    pub by_name: Option<String>,
+    pub asked: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(super) struct SavedGone {
+    pub group: String,
+    pub name: String,
+    pub t: u64,
+    pub by: String,
+    /// The name of the member that took this device out, as far as it was known then (so it still reads after a restart).
+    #[serde(default)]
+    pub by_name: Option<String>,
+}
+
+/// How long a finished request of this device (and a removal notice) is kept: a day for requests, 30 days for removals.
+const JOINING_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
+const GONE_KEEP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const REMOVED_LOG_MAX: usize = 200;
+
+pub(super) fn joining_state(s: &str) -> &'static str {
+    match s {
+        "joined" => "joined",
+        "rejected" => "rejected",
+        "expired" => "expired",
+        _ => "waiting",
+    }
+}
+
+impl Local {
+    /// Reads the file; a file that does not read is set aside and the device starts with nothing kept.
+    pub(super) fn open(file: &Path) -> Self {
+        match std::fs::read(file) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
+                let _ = std::fs::rename(file, file.with_extension(format!("json.damaged.{}", now_ms())));
+                Local::default()
+            }),
+            Err(_) => Local::default(),
+        }
+    }
+}
+
 /// A device that asked to join and waits for the answer.
 pub(super) struct Joining {
     pub id: String,
+    /// The member that holds the request (the destination the polls go to), kept so a restart can go on asking.
+    pub dest: String,
+    /// When this device asked (Unix ms).
+    pub asked: u64,
     pub group_name: String,
     pub expires: u64,
     pub state: &'static str,
@@ -602,8 +668,37 @@ impl Inner {
     /// The device that asked to join, after the host said "wait": polls the host with the request id until it is answered.
     pub(super) fn start_joining(self: &Arc<Self>, dest: String, id: String, group_name: String, expires: u64) {
         let asked = now_ms();
-        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), group_name, expires, state: "waiting", group: None, by_name: None });
+        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), dest: dest.clone(), asked, group_name, expires, state: "waiting", group: None, by_name: None });
         self.groups.bump();
+        self.save_local();
+        self.spawn_join_poll(dest, id, expires, asked);
+    }
+
+    /// At start: a device that was still waiting for a yes when it was closed goes on asking (a request lasts up to a day).
+    pub(crate) fn resume_joining(self: &Arc<Self>) {
+        let waiting: Vec<(String, String, u64, u64)> = self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting").map(|j| (j.dest.clone(), j.id.clone(), j.expires, j.asked)).collect();
+        for (dest, id, expires, asked) in waiting {
+            self.spawn_join_poll(dest, id, expires, asked);
+        }
+    }
+
+    /// Writes `group-local.json`: what this device keeps of its own side (see [`Local`]).
+    pub(super) fn save_local(&self) {
+        let now = now_ms();
+        let local = Local {
+            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting" || now < j.asked.saturating_add(JOINING_KEEP_MS)).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked }).collect(),
+            gone: self.groups.gone.lock().unwrap().iter().map(|(g, name, t, by)| SavedGone { group: hex(g), name: name.clone(), t: *t, by: by.clone(), by_name: self.shown_name(by) }).collect(),
+            removed: self.groups.removed_log.lock().unwrap().clone(),
+        };
+        let file = &self.groups.local_file;
+        let tmp = file.with_extension("tmp");
+        let ok = serde_json::to_vec(&local).ok().is_some_and(|b| std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, file).is_ok());
+        if !ok {
+            self.note("Could not save what this device keeps of its groups");
+        }
+    }
+
+    fn spawn_join_poll(self: &Arc<Self>, dest: String, id: String, expires: u64, asked: u64) {
         let inner = self.clone();
         self.runtime.spawn(async move {
             // The key is only used to build the proof, which a poll does not need: the request id is what the host checks.
@@ -615,7 +710,9 @@ impl Inner {
                     x.group = group;
                     x.by_name = by;
                 }
+                drop(j);
                 inner.groups.bump();
+                inner.save_local();
             };
             loop {
                 if inner.stop.load(Ordering::Relaxed) {
@@ -753,4 +850,29 @@ pub(super) fn activity(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Ok(json!({"activity": rows.into_iter().map(|r| r.1).collect::<Vec<_>>()}))
+}
+
+/// `group_joining`: the requests this device made and has not finished with: waiting, or answered (a yes whose group is not taken in
+/// yet, a no, a time-out), so the screen can show them again after a restart. A request whose group is held here is not listed.
+pub(super) fn joining(inner: &Arc<Inner>) -> Value {
+    let s = inner.groups.saved.lock().unwrap();
+    let rows: Vec<Value> = inner
+        .groups
+        .joining
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|j| !j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()))
+        .map(|j| json!({"request": j.id, "group_name": j.group_name, "state": j.state, "group": j.group, "by_name": j.by_name, "expires": j.expires, "asked": j.asked}))
+        .collect();
+    json!({"joining": rows})
+}
+
+/// `group_join_dismiss{request}`: this device is done with a request it made (the "not accepted" or "nobody answered" card is closed).
+pub(super) fn join_dismiss(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+    let id = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?;
+    inner.groups.joining.lock().unwrap().retain(|j| j.id != id || j.state == "waiting");
+    inner.groups.bump();
+    inner.save_local();
+    Ok(json!({"ok": true}))
 }

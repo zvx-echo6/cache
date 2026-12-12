@@ -506,3 +506,22 @@ class GroupChange {
 
   factory GroupChange.fromJson(Map<String, dynamic> j) => GroupChange(pending: j['pending'] == true, request: j['request'] as String?);
 }
+
+/// A request this device made to join a group and has not finished with (one row of `group_joining`): it survives a restart, so the
+/// screen can show again that it waits, was refused or ran out.
+class PendingJoin {
+  const PendingJoin({required this.request, required this.groupName, required this.state, this.group, this.byName});
+
+  final String request;
+  final String groupName;
+  final JoinWait state;
+  final String? group;
+  final String? byName;
+
+  factory PendingJoin.fromJson(Object? json) {
+    final j = _map(json);
+    return PendingJoin(request: j['request'] as String? ?? '', groupName: j['group_name'] as String? ?? '', state: JoinWait.parse(j['state']), group: j['group'] as String?, byName: j['by_name'] as String?);
+  }
+
+  static List<PendingJoin> listFrom(Map<String, dynamic> answer) => [for (final a in (answer['joining'] as List?) ?? const []) PendingJoin.fromJson(a)];
+}

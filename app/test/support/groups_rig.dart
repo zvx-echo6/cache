@@ -32,6 +32,9 @@ class GroupsFake extends FakeSync {
   final List<Map<String, Object?>> activity = [];
   String joinState = 'waiting';
 
+  /// `group_joining` rows: requests this device made that survived a restart.
+  final List<Map<String, Object?>> joining = [];
+
   /// A removal or a rename is asked of the other members (the engine's `pending`) instead of being done at once.
   bool changeWaits = false;
   String? joinedGroup;
@@ -142,6 +145,14 @@ class GroupsFake extends FakeSync {
           ]);
         }
         return {'state': joinState, 'group': joinState == 'joined' ? joinedGroup : null, 'group_name': 'Family', 'by_name': joinState == 'rejected' ? 'Mom' : null};
+      case 'group_joining':
+        calls.add(method);
+        return {'joining': [for (final r in joining) Map<String, Object?>.of(r)]};
+      case 'group_join_dismiss':
+        await super.call(method, args);
+        joining.removeWhere((r) => r['request'] == args['request']);
+        bump();
+        return {'ok': true};
       case 'group_join_requests':
         calls.add(method);
         return {'requests': [for (final r in joinRequests) Map<String, Object?>.of(r)]};

@@ -47,6 +47,10 @@ class GroupsSection extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            for (final p in g.joining) Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: JoinWaitingCard(key: ValueKey('joining-${p.request}'), env: env, request: p.request, groupName: p.groupName, initial: p.state, onJoined: (_) => g.refresh(), onBack: () => g.dismissJoining(p.request)),
+            ),
             for (final r in g.requests) Padding(padding: const EdgeInsets.only(bottom: 12), child: JoinRequestCard(key: ValueKey('card-${r.id}'), request: r, groups: g, showGroup: true)),
             SettingsGroup(
               label: 'Groups',
@@ -176,16 +180,35 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
 
   bool get _valid => isShortLinkCode(_code.text.trim());
 
+  /// The name a scanned QR or an opened link carried, and the code it came with (a different code typed later does not use it).
+  String? _linkName, _linkNameFor;
+
+  /// The name for the code now in the box: the one the page was given, or the one its link or QR carried for this same code.
+  String get _knownName {
+    final c = _code.text.trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
+    if (_linkName != null && _linkNameFor == c) return _linkName!;
+    final given = widget.groupName?.trim() ?? '';
+    final first = (widget.initialCode ?? '').trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
+    return given.isNotEmpty && (widget.initialCode == null || first == c) ? given : '';
+  }
+
   String get _confirmTitle {
-    final n = widget.groupName?.trim() ?? '';
+    final n = _knownName;
     return n.isEmpty ? 'Join this group?' : 'Join $n?';
   }
 
   Future<void> _scan() async {
     final scanner = _scanner;
     if (scanner == null) return;
-    final read = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner)));
-    if (read != null && mounted) setState(() => _code.text = read);
+    String? name;
+    final read = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner, onGroupName: (n) => name = n)));
+    if (read != null && mounted) {
+      setState(() {
+        _code.text = read;
+        _linkName = name;
+        _linkNameFor = read.replaceAll(RegExp(r'\s'), '').toUpperCase();
+      });
+    }
   }
 
   Future<void> _join() async {
@@ -924,7 +947,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
             decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(20)),
             child: Column(
               children: [
-                LinkQr(link: buildLinkUrl(code.code)),
+                LinkQr(link: buildLinkUrl(code.code, groupName: widget.env.groups.byId(widget.groupId)?.name)),
                 const SizedBox(height: 16),
                 FittedBox(
                   fit: BoxFit.scaleDown,
@@ -953,7 +976,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
                 child: OutlinedButton(
                   key: const ValueKey('share-link'),
                   style: pill,
-                  onPressed: () => shareOrCopy(context, buildLinkUrl(code.code), share: widget.env.share ?? _systemShare, copied: 'Link copied'),
+                  onPressed: () => shareOrCopy(context, buildLinkUrl(code.code, groupName: widget.env.groups.byId(widget.groupId)?.name), share: widget.env.share ?? _systemShare, copied: 'Link copied'),
                   child: const Text('Share link'),
                 ),
               ),

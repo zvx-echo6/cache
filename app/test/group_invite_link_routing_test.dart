@@ -43,6 +43,36 @@ void main() {
     await g.dispose(tester);
   });
 
+  test('the link carries the group name as ?n=, clipped to 64 bytes; an older build reads it without the name and keeps the code', () {
+    final link = buildLinkUrl(_group, groupName: 'Family trip & Co');
+    expect(link, 'cachelink://link/$_group?n=Family+trip+%26+Co');
+    expect(linkGroupNameFrom(link), 'Family trip & Co');
+    // linkCodeFrom is what every build runs on a link: it cuts from the first ? so the code stands alone.
+    expect(linkCodeFrom(link), _group);
+    expect(buildLinkUrl(_group), 'cachelink://link/$_group', reason: 'no name: the link is as it was');
+    expect(buildLinkUrl(_group, groupName: '  '), buildLinkUrl(_group));
+    expect(linkGroupNameFrom(buildLinkUrl(_group)), isNull);
+    expect(linkGroupNameFrom(_group), isNull, reason: 'a typed code never carries a name');
+    final long = 'é' * 50;
+    final clipped = linkGroupNameFrom(buildLinkUrl(_group, groupName: long))!;
+    expect(clipped, 'é' * 32);
+    expect(clipLinkName('a' * 100).length, 64);
+    expect(linkGroupNameFrom('cachelink://link/$_group?n=%E0%A4%A'), isNull, reason: 'a damaged name is no name');
+  });
+
+  testWidgets('a group invite link with a name opens the join confirm naming the group', (tester) async {
+    final g = await _open(tester, buildLinkUrl(_group, groupName: 'Family trip'));
+    expect(find.text('Join Family trip?'), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a link with no name still says "this group", and so does the typed code', (tester) async {
+    final g = await _open(tester, buildLinkUrl(_group));
+    expect(find.text('Join this group?'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
   testWidgets('a device link code from outside still opens "Enter a link code"', (tester) async {
     final g = await _open(tester, buildLinkUrl(_device));
     expect(_linkDialog, findsOneWidget);

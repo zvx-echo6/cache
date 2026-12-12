@@ -182,6 +182,10 @@ pub(crate) struct Groups {
     requests: Mutex<Vec<requests::Request>>,
     requests_file: PathBuf,
     joining: Mutex<Vec<requests::Joining>>,
+    /// `group-local.json`: the requests this device made, the groups it was taken out of, and who removed whom, kept across a restart.
+    local_file: PathBuf,
+    /// Devices removed from a group and the member that removed each (device id to member id), told to a member that learns of it by its roster.
+    removed_log: Mutex<HashMap<String, String>>,
     /// What this device still owes other devices (a roster notice, a key, a farewell, a leave note), kept in `group-notices.json`
     /// and tried again for 7 days ([`cache_groups::notices`]). The devices a farewell or a leave note is owed to stay reachable for
     /// this device's own requests though they are on no roster ([`crate::transport::Transport::group_set_departing`]).
@@ -266,6 +270,17 @@ impl Groups {
                 Saved::default()
             }
         };
+        let local_file = dir.join("group-local.json");
+        let local = requests::Local::open(&local_file);
+        let now = now_ms();
+        let joining: Vec<requests::Joining> = local
+            .joining
+            .into_iter()
+            .filter(|j| j.state == "waiting" || now < j.asked.saturating_add(24 * 60 * 60 * 1000))
+            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name })
+            .collect();
+        let hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
+        let gone: Vec<(GroupId, String, u64, String)> = local.gone.into_iter().filter(|g| now < g.t.saturating_add(30 * 24 * 60 * 60 * 1000)).filter_map(|g| Some((unhex::<16>(&g.group).ok()?, g.name, g.t, g.by))).collect();
         // What is still owed to other devices. A file that does not read is set aside (never deleted) and the queue starts empty.
         let notices_file = dir.join("group-notices.json");
         let queue = match notices::Queue::load(&notices_file) {
@@ -290,12 +305,14 @@ impl Groups {
                 invites_out: Mutex::new(Vec::new()),
                 invites_in: Mutex::new(Vec::new()),
                 events: Mutex::new(HashMap::new()),
-                hints: Mutex::new(HashMap::new()),
+                hints: Mutex::new(hints),
                 removed_hints: Mutex::new(HashMap::new()),
-                gone: Mutex::new(Vec::new()),
+                gone: Mutex::new(gone),
+                local_file,
+                removed_log: Mutex::new(local.removed),
                 requests: Mutex::new(requests::open(&dir.join("group-requests.json"))),
                 requests_file: dir.join("group-requests.json"),
-                joining: Mutex::new(Vec::new()),
+                joining: Mutex::new(joining),
                 notices: Mutex::new(queue),
                 notices_file,
                 notices_busy: Mutex::new(HashSet::new()),
@@ -360,6 +377,9 @@ struct AddBody {
 #[derive(Serialize, Deserialize)]
 struct Rosters {
     rosters: Vec<Roster>,
+    /// Who removed which device (device id to member id), when the answering member knows.
+    #[serde(default)]
+    removed: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -523,6 +543,8 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_join_answer" => requests::answer_request(inner, args),
         "group_join_status" => requests::join_status(inner, args),
         "group_activity" => requests::activity(inner, args),
+        "group_joining" => Ok(requests::joining(inner)),
+        "group_join_dismiss" => requests::join_dismiss(inner, args),
         "group_set_location" => positions::set_location(inner, args),
         "group_pause_all" => positions::pause_all(inner, args),
         "group_report_position" => positions::report_position(inner, args),
@@ -808,6 +830,17 @@ impl Inner {
         let body = serde_json::to_vec(&json!({"group": hex(&group)}))?;
         let reply = self.net.group_request(from, linked, PATH_GROUP_ROSTER, body).await?;
         let got: Rosters = serde_json::from_slice(&reply).map_err(|_| anyhow!("the member list could not be read"))?;
+        // What the member says about who removed whom (advisory, for the log): only from a member this device lists.
+        let from_member = from.parse::<PublicKey>().ok().is_some_and(|f| self.groups.saved.lock().unwrap().get(&group).is_some_and(|g| g.chain.head().member(&f).is_some()));
+        if from_member {
+            let mut h = self.groups.removed_hints.lock().unwrap();
+            for (d, b) in got.removed.iter().filter(|(d, b)| d.parse::<PublicKey>().is_ok() && b.parse::<PublicKey>().is_ok()) {
+                if h.len() >= HINTS_MAX {
+                    h.clear();
+                }
+                h.insert(d.clone(), b.clone());
+            }
+        }
         self.adopt_rosters(group, &got.rosters)
     }
 
@@ -853,6 +886,7 @@ impl Inner {
                         gone.drain(..n - 20);
                     }
                 }
+                self.save_local();
                 self.note("Removed from a group");
                 return Ok(true);
             }
@@ -1019,7 +1053,9 @@ impl Inner {
                 if g.chain.head().member(&asker).is_none() {
                     bail!("not a member of that group");
                 }
-                Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters()}))?)
+                // Who removed the devices that are not listed any more, as far as this device knows (advisory, for the other's log).
+                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| g.chain.head().member(&d).is_none())).map(|(d, b)| (d.clone(), b.clone())).collect();
+                Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed}))?)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
             PATH_GROUP_GONE => {
@@ -1322,6 +1358,18 @@ impl Inner {
         self.groups.hints.lock().unwrap().get(dev).cloned().or_else(|| self.saved.lock().unwrap().peers.iter().find(|p| p.id == dev).map(|p| p.name.clone()))
     }
 
+    /// Keeps who removed `dev` (kept across a restart), so a member that only learns of the removal from a roster can still say "removed".
+    pub(super) fn note_removed(&self, dev: &str, by: &str) {
+        {
+            let mut l = self.groups.removed_log.lock().unwrap();
+            if l.len() >= 200 {
+                l.clear();
+            }
+            l.insert(dev.to_string(), by.to_string());
+        }
+        self.save_local();
+    }
+
     /// Adds to a group's list of what happened to its members (the newest last; the oldest go first), and to the group's activity log.
     fn push_event(&self, group: GroupId, kind: &'static str, dev: &str, name: Option<String>) {
         self.push_event_by(group, kind, dev, name, false);
@@ -1340,6 +1388,9 @@ impl Inner {
         }
         // A member that was removed (a member told this device so) is "removed", by that member; any other that is gone, "left".
         let removed_by = if kind == "left" { self.groups.removed_hints.lock().unwrap().remove(dev) } else { None };
+        if let Some(by) = &removed_by {
+            self.note_removed(dev, by);
+        }
         let me = self.device.public().to_string();
         let (logged, by_me) = match (&removed_by, kind) {
             (Some(_), _) => ("removed", removed_by.as_deref() == Some(me.as_str())),
@@ -1673,6 +1724,7 @@ fn remove_now(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         (version, epoch, gone, rotated)
     };
     inner.groups.removed_hints.lock().unwrap().insert(dev.to_string(), me.to_string());
+    inner.note_removed(&dev.to_string(), &me.to_string());
     inner.finish_change(gid, gone, rotated);
     Ok(json!({"ok": true, "version": version, "epoch": epoch}))
 }
