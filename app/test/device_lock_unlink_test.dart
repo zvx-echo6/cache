@@ -59,7 +59,7 @@ void main() {
       final asked = fakeLock('none');
       final sync = await open(tester);
       await unlinkTapped(tester);
-      expect(asked.single, {'title': 'Unlink Desk?', 'description': "Confirm it's you to unlink this device."});
+      expect(asked.single, {'title': 'Unlink Desk?', 'description': "Confirm it's you to unlink Desk."});
       expect(sync.argsOf['unlink']!.single, {'peer': 'p1'});
       expect(find.text('Not unlinked'), findsNothing);
       await tester.pumpWidget(const SizedBox());
