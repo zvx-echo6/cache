@@ -551,12 +551,12 @@ class _CacheAppState extends State<CacheApp> {
         : null,
   );
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
-  /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
+  /// Tells about a Nearby group invite while Cache is in the background (Android and iPhone); built when the app starts (see initState).
   /// Tells about a change in a group (a request to join, someone joined, left, was removed, a rename) while Cache is in the background (Android).
   /// Asks for notification permission (iPhone) when this device first shares its location with a group.
   late final GroupNotificationAsk? groupNotificationAsk = plat.isIOS ? GroupNotificationAsk(groups: groupsController, access: PlatformNotificationAccess()) : null;
   late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
-  late final GroupInviteNotices? groupInviteNotices = (plat.isAndroid || plat.isWeb) ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
+  late final GroupInviteNotices? groupInviteNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
   late final GroupPlaceNotices? groupPlaceNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
@@ -1900,7 +1900,7 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (a browser too: it shows the same prompt).
-  Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, taps: (plat.isAndroid || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
+  Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, taps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
 }
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {
