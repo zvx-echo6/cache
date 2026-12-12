@@ -759,6 +759,40 @@ void main() {
     }
   });
 
+  test('a browser may make and run groups, send them nothing it should not, and still cannot reach the keys or the engine\'s test hooks', () async {
+    final h = host();
+    await h.setUp();
+    final c = opened.single;
+    expect(SharingHost.browserMethods, containsAll(SharingHost.groupMethods));
+    final calls = {
+      'group_create': {'name': 'Family'},
+      'groups': <String, Object?>{},
+      'group_members': {'group': 'g1'},
+      'group_invite_code': {'group': 'g1'},
+      'group_join_code': {'code': 'abc'},
+      'group_answer': {'invite': 'i1', 'accept': true},
+      'group_join_answer': {'request': 'r1', 'approve': false},
+      'group_remove': {'group': 'g1', 'device': 'd1'},
+      'group_rename': {'group': 'g1', 'name': 'Kin'},
+      'group_leave': {'group': 'g1'},
+      'group_set_location': {'group': 'g1', 'mode': 'exact'},
+      'group_pause_all': {'until': 1},
+      'group_positions': {'group': 'g1'},
+      'group_activity': {'group': 'g1'},
+      'group_place_settings': {'group': 'g1', 'arrival_notices': true},
+    };
+    for (final e in calls.entries) {
+      final r = await h.invoke('sharing.call', {'method': e.key, 'args': e.value});
+      expect(r, containsPair('ok', true), reason: e.key);
+      expect(c.argsOf(e.key).last, e.value, reason: '${e.key} reaches the engine with the browser\'s own arguments');
+    }
+    // what a browser still may not do: the keys, a member's admin flag, the test hooks, and a position for the server
+    for (final m in ['set_secrets', 'take_secrets', 'group_make_admin', 'group_report_position', 'test_group_beat', 'test_group_remove_now', 'test_group_add_plain']) {
+      await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
+      expect(c.names(m), isEmpty, reason: '$m never reaches the engine');
+    }
+  });
+
   test('a browser\'s set_link tells the settings sync which link it changed and what that link was before; nothing else does', () async {
     final h = host();
     final heard = <(String, Map<String, dynamic>?)>[];

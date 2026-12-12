@@ -1,0 +1,74 @@
+import 'dart:io';
+
+import 'package:test/test.dart';
+
+import '../bin/sharing_host.dart';
+
+/// The parity guard. The app reaches the sharing engine through `sharing.call`; in a browser (the Linux server's web layout) the
+/// host refuses every method that is not in [SharingHost.browserMethods]. That list is kept by hand, so a method added for the
+/// phones (Groups was the first big case) silently did not work on Linux. This test reads the app's own call sites and fails
+/// unless every engine method the app calls is either allowed for a browser or named below as server-only, with the reason.
+///
+/// A new method that fails this test needs a deliberate decision: allow it in `browserMethods` (the device's own say), or add it to
+/// [serverOnly] with the reason a browser cannot or must not use it.
+const Map<String, String> serverOnly = {
+  // Served by the host from its cached state, before the allow-list is looked at.
+  'status': 'the host answers it from its cache for everyone',
+  // Called only when the app is not talking to a server (SharingState.onFront returns early when onServer).
+  'network_changed': 'a phone nudge after the app comes to the front; the server app never sends it (onServer returns first)',
+  // The phone's technical recording writes through the sync engine; the server records through its own recording.* ops.
+  'diagnostics': 'phone technical recording only (main.dart: not built in a browser or on a server)',
+  // Internal acceptance build only; its page is hidden on a server and in a browser (sharing_page.dart).
+  'internal_fault': 'internal acceptance builds on a phone only; hidden in a browser',
+  // Keys: the host handles these itself and never gives a browser the values.
+  'set_secrets': 'keys are handled on the server only (SharingHost.secretMethods)',
+  'take_secrets': 'keys are handled on the server only (SharingHost.secretMethods)',
+  // Decision for Matt: a browser's position is the browser's, not this server's. The web app does not feed one (main.dart groupsEnv has no
+  // location in a browser), so the call is never made; allow it only with the approved static-location feature (a fixed place for a device
+  // without GPS).
+  'group_report_position': 'a browser sends no position for the server; wait for static-location (Matt to decide)',
+};
+
+/// The engine method names the app's sharing code asks for: `_call('x'`, `_driver.call('x'` / `callQuiet('x'` and any
+/// `callQuiet('x'` anywhere in the app. Calls on the native engine (`c.call`, `core.call`) are phone-side and not read.
+Map<String, Set<String>> appCalls(Directory lib) {
+  final out = <String, Set<String>>{};
+  // `_call` is the sharing code's own name for it (sharing/ only: other files have unrelated `_call`s of their own).
+  final sharingRe = RegExp(r"""(?:\b_call|_driver\.call(?:Quiet)?)\(\s*'([a-z][a-z_0-9]*)'""");
+  final anywhereRe = RegExp(r"""\bcallQuiet\(\s*'([a-z][a-z_0-9]*)'""");
+  for (final f in lib.listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
+    final text = f.readAsStringSync();
+    final rel = f.path.substring(lib.path.length + 1);
+    for (final m in [...anywhereRe.allMatches(text), if (rel.startsWith('sharing/')) ...sharingRe.allMatches(text)]) {
+      (out[m.group(1)!] ??= {}).add(rel);
+    }
+  }
+  return out;
+}
+
+void main() {
+  final lib = Directory('../../app/lib');
+
+  test('the guard finds the app call sites it is meant to guard', () {
+    final calls = appCalls(lib);
+    expect(calls.keys, containsAll(['link_code', 'group_create', 'group_members', 'group_positions', 'entry_point_set']));
+    expect(calls.length, greaterThan(25), reason: 'if the call-site pattern stopped matching, the guard would pass on nothing');
+  });
+
+  test('every engine method the app calls through sharing is allowed for a browser or named server-only with a reason', () {
+    final calls = appCalls(lib);
+    final gap = [for (final e in calls.entries) if (!SharingHost.browserMethods.contains(e.key) && !serverOnly.containsKey(e.key)) '${e.key} (${e.value.join(', ')})']..sort();
+    expect(gap, isEmpty, reason: 'These methods are called by the app but a browser is refused them ("Not available from a browser"), so the feature fails on Linux. Allow them in SharingHost.browserMethods or add them to serverOnly with a reason:\n${gap.join('\n')}');
+  });
+
+  test('server-only methods are never also allowed for a browser, and each has a reason', () {
+    for (final m in serverOnly.keys.where((m) => m != 'status')) {
+      expect(SharingHost.browserMethods, isNot(contains(m)), reason: '$m is listed server-only');
+    }
+    expect(SharingHost.browserMethods.intersection(SharingHost.secretMethods), isEmpty);
+    expect(serverOnly.keys, containsAll(SharingHost.secretMethods));
+    for (final r in serverOnly.values) {
+      expect(r.trim(), isNotEmpty);
+    }
+  });
+}

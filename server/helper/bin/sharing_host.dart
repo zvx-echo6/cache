@@ -838,11 +838,30 @@ class SharingHost {
   /// `key_names` and `set_key_on` are not the engine's: the host answers them itself, from [keyNames] and [setKeyOn] (the settings
   /// sync's key list and tick). They give a browser the names of the keys that can go to a linked device and which are ticked, and
   /// take a tick; a key's value is in neither.
-  static const Set<String> browserMethods = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', ...nearbyMethods, ...entryPointMethods};
+  static const Set<String> browserMethods = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', ...nearbyMethods, ...entryPointMethods, ...groupMethods};
 
   /// Entry-point settings belong to this Cache device. The browser may edit them through the engine's validation;
   /// reads use the shared, public cache. Credentials submitted for a private network are never returned to a browser.
   static const Set<String> entryPointMethods = {'entry_points', 'entry_point_set', 'entry_point_on', 'entry_point_remove'};
+
+  /// The Groups calls the app makes (the same ones the phones make; the browser is this device's own screen, so it has the device's own
+  /// say, as with linking and Nearby). Each was decided on its own:
+  ///  - reads: `groups`, `group_members`, `group_invites`, `group_join_requests`, `group_joining`, `group_join_status`,
+  ///    `group_activity`, `group_positions`, `group_place_events`;
+  ///  - make, join and invite: `group_create`, `group_invite_code`, `group_join_code`, `group_invite_nearby`, `group_invite_confirm`,
+  ///    `group_add_linked`, `group_answer` (an invite), `group_join_answer` (a request to join), `group_join_dismiss`;
+  ///  - change: `group_rename`, `group_remove`, `group_leave`. The phones ask for the screen lock before a removal; a browser has no
+  ///    lock (`DeviceLock` answers "none" on the web), so it keeps the app's plain confirm for devices without a lock. Being signed in
+  ///    to the server is the proof here, as it is for `unlink`;
+  ///  - location settings: `group_set_location`, `group_pause_all`, `group_place_settings`. A browser may switch sharing on and off, but it
+  ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart).
+  /// Not allowed: `group_make_admin` (the app no longer calls it: every member is equal) and the `test_*` hooks.
+  static const Set<String> groupMethods = {
+    'groups', 'group_members', 'group_invites', 'group_join_requests', 'group_joining', 'group_join_status', 'group_activity',
+    'group_positions', 'group_place_events', 'group_create', 'group_invite_code', 'group_join_code', 'group_invite_nearby',
+    'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
+    'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings',
+  };
 
   /// The Nearby linking calls (while a browser's "Show my link code" page is open): the device's own say, like the rest.
   static const Set<String> nearbyMethods = {'pairing_open', 'pairing_close', 'nearby_list', 'nearby_link', 'nearby_state', 'nearby_answer'};
