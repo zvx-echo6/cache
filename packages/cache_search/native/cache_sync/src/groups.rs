@@ -551,6 +551,23 @@ pub(crate) fn check_identity(peer: &PublicKey, stored_dest: &str, reply: &[u8], 
     }
 }
 
+/// What a device that is no longer in a group is told of it (a farewell, or a reply to a device that asks for the rosters after it
+/// was removed): the rosters up to the one that took it out, and only the proofs about the devices and names those show, never what
+/// came after (later members, a later name). None when the rosters held no longer go back to the change (it is told nothing then).
+fn farewell(g: &GroupState, dev: &PublicKey) -> Option<(Vec<Roster>, Proofs)> {
+    let rs = g.chain.rosters();
+    let end = (1..rs.len()).rev().find(|&i| rs[i].member(dev).is_none() && rs[i - 1].member(dev).is_some())?;
+    let given = &rs[..=end];
+    let version = given[end].version;
+    let devs: HashSet<PublicKey> = given.iter().flat_map(|r| r.members.iter().map(|m| m.dev)).collect();
+    let names: HashSet<&str> = given.iter().map(|r| r.name.as_str()).collect();
+    let proofs = Proofs {
+        approvals: g.proofs.approvals.iter().filter(|a| a.base < version && a.dev.map_or_else(|| names.contains(a.name.as_str()), |d| devs.contains(&d))).cloned().collect(),
+        leaves: g.proofs.leaves.iter().filter(|l| l.version < version && devs.contains(&l.dev)).cloned().collect(),
+    };
+    Some((given.to_vec(), proofs))
+}
+
 /// The group calls (the call arms in `SyncEngine::call`).
 pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> {
     let inner = &e.inner;
@@ -652,6 +669,15 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
                 Ok(r) => json!({"ok": true, "reply": String::from_utf8_lossy(&r)}),
                 Err(err) => json!({"ok": false, "error": format!("{err:#}")}),
             })
+        }
+        #[cfg(feature = "test-hooks")]
+        "test_group_farewell" => {
+            // What this device would tell `dev` of the group it is no longer in: `{rosters, proofs}`, or null.
+            let gid = group_arg(args)?;
+            let dev: PublicKey = args.get("dev").and_then(|v| v.as_str()).and_then(|d| d.parse().ok()).ok_or_else(|| anyhow!("dev is required"))?;
+            let s = inner.groups.saved.lock().unwrap();
+            let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
+            Ok(farewell(g, &dev).map_or(Value::Null, |(rosters, proofs)| json!({"rosters": rosters, "proofs": proofs})))
         }
         #[cfg(feature = "test-hooks")]
         "test_group_chain" => {
@@ -1231,10 +1257,16 @@ impl Inner {
                 let s = self.groups.saved.lock().unwrap();
                 let g = s.get(&gid).ok_or_else(|| anyhow!("unknown group"))?;
                 if g.chain.head().member(&asker).is_none() {
+                    // A device that was a member and was removed (or left) while it was away, and whose farewell no longer comes (it is
+                    // given up after 7 days): it is told now, with the same farewell, so it drops the group instead of holding it on.
+                    if let Some((rosters, proofs)) = farewell(g, &asker) {
+                        return Ok(serde_json::to_vec(&json!({"rosters": rosters, "removed": {}, "proofs": proofs}))?);
+                    }
                     bail!("not a member of that group");
                 }
-                // Who removed the devices that are not listed any more, as far as this device knows (advisory, for the other's log).
-                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| g.chain.head().member(&d).is_none())).map(|(d, b)| (d.clone(), b.clone())).collect();
+                // Who removed the devices that were in this group and are not listed any more, as far as this device knows (advisory,
+                // for the other's log): never a device removed from another group.
+                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| g.chain.head().member(&d).is_none() && g.chain.rosters().iter().any(|r| r.member(&d).is_some()))).map(|(d, b)| (d.clone(), b.clone())).collect();
                 Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed, "proofs": g.proofs}))?)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
@@ -2172,7 +2204,10 @@ impl Inner {
                         let key = g.keys.current().cloned()?;
                         serde_json::to_vec(&KeyBody { group: hex(&n.group), rosters: g.chain.rosters().to_vec(), epoch: None, key: Some(key), removed: n.info.as_ref().and_then(|i| i.get("removed")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(), proofs: g.proofs.clone() }).ok().map(|b| (PATH_GROUP_KEY, b))
                     }
-                    NoticeKind::Gone if !listed => serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters: g.chain.rosters().to_vec(), proofs: g.proofs.clone() }).ok().map(|b| (PATH_GROUP_GONE, b)),
+                    NoticeKind::Gone if !listed => {
+                        let (rosters, proofs) = farewell(g, &target.dev)?;
+                        serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters, proofs }).ok().map(|b| (PATH_GROUP_GONE, b))
+                    }
                     _ => None,
                 }
             })

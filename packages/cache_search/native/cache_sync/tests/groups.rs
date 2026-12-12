@@ -788,7 +788,7 @@ fn a_member_removes_a_device_which_drops_the_group_and_is_refused_after() {
 }
 
 #[test]
-fn a_removed_linked_device_is_refused_by_the_engine_too() {
+fn a_removed_linked_device_is_told_only_its_farewell_and_refused_the_rest() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, c, g, [a_id, b_id, _]) = family(tmp.path());
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
@@ -800,11 +800,17 @@ fn a_removed_linked_device_is_refused_by_the_engine_too() {
     b.close();
     std::fs::write(&bfile, before).unwrap();
     let b = engine(&tmp.path().join("b"), "Phone");
-    assert!(group_of(&b, &g).is_some());
-    // B is still linked to A (removing from a group unlinks nothing), but the group paths refuse it.
+    // B comes back holding the group as it was; asking for the rosters at start, it is told it is out, and drops the group again.
+    wait("B drops the group again", 120, || group_of(&b, &g).is_none());
+    // B is still linked to A (removing from a group unlinks nothing). Asking for the rosters, it is given only the farewell: the
+    // rosters up to the one without it, and nothing else (no key, no removals, no names). The key path refuses it.
     let r = call(&b, "test_group_raw", json!({"peer": a_id, "path": "/cache/group/roster", "body": {"group": g}}));
-    assert_eq!(r["ok"], false, "{r}");
-    assert!(r["error"].as_str().unwrap().contains("not a member"), "{r}");
+    assert_eq!(r["ok"], true, "{r}");
+    let reply: Value = serde_json::from_str(r["reply"].as_str().unwrap()).unwrap();
+    let rosters = reply["rosters"].as_array().unwrap();
+    assert_eq!(rosters.last().unwrap()["version"], 4, "{reply}");
+    assert!(rosters.last().unwrap()["members"].as_array().unwrap().iter().all(|m| m["dev"] != b_id.as_str()));
+    assert!(reply.get("key").is_none() && reply["removed"].as_object().unwrap().is_empty() && reply.get("names").is_none(), "{reply}");
     let r = call(&b, "test_group_raw", json!({"peer": a_id, "path": "/cache/group/key", "body": {"group": g, "epoch": 1}}));
     assert!(r["error"].as_str().unwrap().contains("not a member"), "{r}");
     for x in [a, b, c] {
@@ -2793,6 +2799,81 @@ fn a_place_passed_on_by_another_member_is_taken_only_with_its_members_signature(
     take(&off);
     assert_eq!(row_of(&b, &g, &a_id).unwrap()["state"], "off");
     for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// A device removed while it was away, and away longer than its farewell is owed (7 days), learns of it when it comes back and asks a
+/// member for the rosters; and what it is told (then, or in a farewell) goes only up to its removal: never a later name or member.
+#[test]
+fn a_device_removed_while_away_for_weeks_learns_it_on_return_and_is_told_nothing_that_came_later() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
+    let d_id = id_of(&d);
+    d.close();
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": d_id}));
+    converged(&[(&a, "A"), (&b, "B"), (&c, "C")], &g, 5, 3);
+    // After the removal, the group gets a new name.
+    call(&a, "test_group_rename_now", json!({"group": g, "name": "Later name"}));
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} holds version 6"), 60, || group_of(x, &g).is_some_and(|y| y["version"] == 6));
+    }
+    // What D would be told: the rosters up to version 5 (the one without it), none with the later name, and no proof about it.
+    for x in [&a, &b] {
+        let f = call(x, "test_group_farewell", json!({"group": g, "dev": d_id}));
+        let rosters = f["rosters"].as_array().unwrap();
+        assert_eq!(rosters.last().unwrap()["version"], 5, "{f}");
+        let text = f.to_string();
+        assert!(!text.contains("Later name"), "{text}");
+    }
+    // A week and more on, nobody owes D the farewell any more.
+    for x in [&a, &b, &c] {
+        skew(x, 8 * 24 * HOUR_MS);
+    }
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} drops the farewell"), 60, || owes(x, "gone", &d_id).is_none());
+    }
+    // D comes back still holding the group as it was; asking the members for the rosters at start, it is told, and drops it.
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    wait("D drops the group", 120, || group_of(&d, &g).is_none());
+    assert!(!std::fs::read_to_string(tmp.path().join("d/groups.json")).unwrap_or_default().contains("Later name"));
+    assert_eq!(group_of(&b, &g).unwrap()["members"], 3);
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// Who removed whom, given with the rosters of a group, names only devices that were in that group: a device removed from another
+/// group the same member is in is not told to this group's members.
+#[test]
+fn the_removals_given_with_a_groups_rosters_are_only_that_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, _c, g, [a_id, b_id, _]) = family_on(tmp.path(), hub.clone());
+    let e = engine_on(&tmp.path().join("e"), "Laptop", hub);
+    let (_, e_id) = link(&a, &e, "Desk", "Laptop");
+    let work = call(&a, "group_create", json!({"name": "Work"}))["group"].as_str().unwrap().to_string();
+    add(&a, &work, &b_id);
+    add(&a, &work, &e_id);
+    wait("E holds Work", 60, || group_of(&e, &work).is_some());
+    call(&a, "test_group_remove_now", json!({"group": work, "dev": e_id}));
+    wait("B holds Work without E", 60, || group_of(&b, &work).is_some_and(|y| y["members"] == 2));
+    let removed = |group: &str| {
+        // (Retried: under load a request can time out.)
+        let mut r = Value::Null;
+        for _ in 0..5 {
+            r = call(&b, "test_group_raw", json!({"peer": a_id, "path": "/cache/group/roster", "body": {"group": group}}));
+            if r["ok"] == true {
+                break;
+            }
+        }
+        assert_eq!(r["ok"], true, "{r}");
+        serde_json::from_str::<Value>(r["reply"].as_str().unwrap()).unwrap()["removed"].clone()
+    };
+    assert_eq!(removed(&work)[&e_id], a_id.as_str(), "Work's own removal is given");
+    assert!(removed(&g).get(&e_id).is_none(), "Family is not told of a removal from Work");
+    for x in [a, b, e] {
         x.close();
     }
 }
