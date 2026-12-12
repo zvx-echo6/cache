@@ -1,8 +1,10 @@
 import 'package:flutter/widgets.dart' show BuildContext;
 
 import '../location/location_service.dart';
+import '../nav/notification_access.dart' show NotificationPermission;
 import '../sharing/groups_models.dart' show FixedLocation;
 import '../platform/device_lock.dart';
+import '../platform/fresh_auth.dart' show FreshAuthAnswer;
 import '../settings/location_access.dart';
 import '../sharing/link_scan.dart';
 import '../sharing/nearby.dart';
@@ -20,10 +22,12 @@ class GroupsEnv {
     this.share,
     this.nearby,
     this.confirmLock,
+    this.serverPassword,
     this.ios,
     this.background,
     this.openPlace,
     this.askNotifications,
+    this.notificationStatus,
     this.fixedLocation = false,
     this.pickSpot,
   });
@@ -48,6 +52,10 @@ class GroupsEnv {
   /// The screen lock before a device is removed; the real one when null.
   final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
 
+  /// Cache on Linux (a browser): checks the server's sign-in password typed again before a removal (no screen lock there); null on a
+  /// phone, where [confirmLock] is asked.
+  final Future<FreshAuthAnswer> Function(String password)? serverPassword;
+
   /// The iPhone wording of the location explainer; null: this platform's.
   final bool? ios;
 
@@ -57,8 +65,13 @@ class GroupsEnv {
   /// Opens a place event (a row of the Activity) on the Maps tab: a pin for an exact sharer, an area for an approximate one; null in tests.
   final void Function(GroupPlaceEvent event)? openPlace;
 
-  /// Asks for notification permission (iPhone; null: nothing to ask), run right before this device first shares its location with a group.
+  /// Asks for notification permission (null: nothing to ask): after a create or a join (see [notificationStatus]) and right before this
+  /// device first shares its location with a group.
   final Future<void> Function()? askNotifications;
+
+  /// Where the phone's notification permission stands, read without asking; null where the platform cannot say (a browser, tests):
+  /// then the Groups screens do not explain it first (the browser asks on its own once there is a group).
+  final Future<NotificationPermission?> Function()? notificationStatus;
 
   /// Cache on Linux (a browser): the device has no GPS, so a group's "Your location" shows the place the server was told it is in, with
   /// "Set this device's location", where a phone would ask for the location permission.

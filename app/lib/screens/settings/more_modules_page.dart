@@ -14,7 +14,7 @@ import 'deps.dart';
 import 'widgets.dart';
 
 /// What Groups' turn-off sheet says (picture 13 of the lean modules design).
-const String kGroupsOffConfirm = 'This stops sharing your location in every group first. Your groups and their places stay until you delete them.';
+const String kGroupsOffConfirm = "This stops sharing your location with every group. You stay in your groups, but you won't see requests or arrivals until you turn Groups back on.";
 
 /// What the page says under its switches about what turning a module off does.
 const String kOffKeepsNote = 'Turning a module off hides it. What it saved stays until you delete it.';
@@ -110,8 +110,9 @@ class MoreModulesPage extends StatelessWidget {
   }
 }
 
-/// Turning Groups off: asks (picture 13), then stops sharing your location in every group through [stopSharing] before the switch
-/// goes off. Your groups and their places stay. True when the module may turn off.
+/// Turning Groups off: asks (picture 13), then turns Groups off in the engine through [stopSharing] (nothing goes out to any group, and
+/// that holds across a restart) before the switch goes off. The groups stay. True when the module may turn off. When the engine cannot be
+/// told now (sharing not running), the switch still goes off and the app tells the engine once it runs (GroupsController.reconcileModule).
 Future<bool> confirmGroupsOff(BuildContext context, Future<void> Function() stopSharing) async {
   final ok = await showDialog<bool>(
     context: context,
@@ -125,7 +126,11 @@ Future<bool> confirmGroupsOff(BuildContext context, Future<void> Function() stop
     ),
   );
   if (ok != true) return false;
-  await stopSharing();
+  try {
+    await stopSharing();
+  } catch (_) {
+    // Told again once sharing runs: see GroupsController.reconcileModule.
+  }
   return true;
 }
 
@@ -354,15 +359,16 @@ MoreModulesPage buildSettingsMoreModules(SettingsDeps d, LayoutState layout) {
     ask: AskModule(deps: d),
     stopSharing: groups == null
         ? null
-        : () async {
-            for (final g in groups.groups) {
-              if (g.sharing.isSharing || g.sharing.isPaused) await groups.stop(g.id);
-            }
-          },
+        : () => groups.setEnabled(false),
     setUpSharing: sharing == null
         ? null
         : () async {
             if (!sharing.enabled) await sharing.setUp();
+            try {
+              await groups?.setEnabled(true);
+            } catch (_) {
+              // Told once sharing runs: see GroupsController.reconcileModule.
+            }
           },
   );
 }

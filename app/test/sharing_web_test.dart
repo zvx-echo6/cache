@@ -5,6 +5,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/screens/settings/ways_to_connect_page.dart';
 import 'package:cache/screens/settings/widgets.dart' show SettingsRow;
@@ -521,7 +522,7 @@ void main() {
     _tall(tester);
     final host = _host();
     final s = _web(host, dir);
-    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: SharingPage(sharing: s)));
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: SharingPage(sharing: s, serverPassword: (p) async => p == "pw" ? const FreshAuthAnswer(FreshAuthOutcome.ok, "tok1") : const FreshAuthAnswer(FreshAuthOutcome.wrong))));
     await tester.pump();
     expect(find.text('Set up sharing'), findsOneWidget);
     // On a server the setup line says what setting up does there (the phone's says "this device's identity").
@@ -582,7 +583,12 @@ void main() {
     await _tap(tester, find.byKey(const ValueKey('device-unlink')));
     expect(find.text('Unlink Desk?'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('confirm-unlink')));
-    // The screen-lock question goes through a platform channel (none answers here), which takes a real moment.
+    await _settle(tester);
+    // A browser has no screen lock: the server's sign-in password is typed again, and its one-use token goes with the unlink.
+    expect(find.text('Cache Server password'), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('owner-password')), 'pw');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('owner-confirm')));
     await tester.runAsync(() async {
       for (var i = 0; i < 200 && !(host.sync.argsOf['unlink'] != null); i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -590,6 +596,7 @@ void main() {
     });
     await _settle(tester);
     expect(host.sync.argsOf['unlink']!.single, {'peer': 'peer1'});
+    expect(host.opArgs[host.ops.lastIndexOf('sharing.call')], containsPair('fresh', 'tok1'));
     expect(s.peers, isEmpty);
 
     await tester.pumpWidget(const SizedBox());

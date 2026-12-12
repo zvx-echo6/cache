@@ -55,6 +55,7 @@ import 'background/fgs_refused_note.dart';
 import 'background/sync_background.dart';
 import 'library/cds_shelf_source.dart' show libraryDeviceIdShared;
 import 'library/library_device.dart';
+import 'layout/modules.dart' show OptionalModule;
 import 'layout/layout_state.dart';
 import 'layout/modal_watch.dart';
 import 'location/location_service.dart';
@@ -125,6 +126,8 @@ import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
 import 'groups/groups_pages.dart';
+import 'groups/groups_text.dart' show kDefaultAndroidName, kDefaultIPhoneName;
+import 'platform/fresh_auth.dart' show confirmServerPassword;
 import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
@@ -487,7 +490,7 @@ class _CacheAppState extends State<CacheApp> {
     policy: policy,
     supportDir: () async => Directory(await appSupportPath()),
     // Ignored in a browser: Cache Server names itself.
-    deviceName: plat.isAndroid ? 'Android device' : (plat.isIOS ? 'iPhone' : plat.hostName),
+    deviceName: plat.isAndroid ? kDefaultAndroidName : (plat.isIOS ? kDefaultIPhoneName : plat.hostName),
     // In a browser the engine runs on Cache Server and this asks its sharing host; nothing else of the phone's driver applies there
     // (the network rule, the folders, background rounds).
     remote: plat.isWeb ? HttpTransport() : null,
@@ -521,16 +524,21 @@ class _CacheAppState extends State<CacheApp> {
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
   late final GroupsController groupsController = GroupsController(sharing);
-  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anySharing);
+  // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
+  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
   late final GroupsEnv groupsEnv = GroupsEnv(
     groups: groupsController,
     // A browser is not a phone: this server has no position of its own to give a group, and no background location service.
     location: plat.isWeb ? null : location,
     background: plat.isWeb ? null : groupsBackground,
     openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps),
-    askNotifications: () async => plat.isWeb ? askBrowserNotifications() : groupNotificationAsk?.ask(),
+    // Android 13 and later and the iPhone ask the person; a browser asks on its own (see _askBrowserForGroups).
+    askNotifications: () async => plat.isWeb ? askBrowserNotifications() : (plat.isIOS ? groupNotificationAsk?.ask() : PlatformNotificationAccess().request()),
+    notificationStatus: (plat.isAndroid || plat.isIOS) ? () => PlatformNotificationAccess().status() : null,
     // Cache on Linux has no GPS: a group shows the place the server was told it is in, picked on the map (the notebooks' own picker) or typed.
     fixedLocation: plat.isWeb,
+    // A browser has no screen lock: a removal asks for Cache Server's sign-in password again.
+    serverPassword: plat.isWeb ? (p) => confirmServerPassword(p) : null,
     pickSpot: plat.isWeb
         ? (context, start) async {
             final map = placeNotebookDeps.pickerMap;
@@ -555,9 +563,18 @@ class _CacheAppState extends State<CacheApp> {
   /// Tells about a change in a group (a request to join, someone joined, left, was removed, a rename) while Cache is in the background (Android).
   /// Asks for notification permission (iPhone) when this device first shares its location with a group.
   late final GroupNotificationAsk? groupNotificationAsk = plat.isIOS ? GroupNotificationAsk(groups: groupsController, access: PlatformNotificationAccess()) : null;
-  late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
-  late final GroupInviteNotices? groupInviteNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
-  late final GroupPlaceNotices? groupPlaceNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
+  late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink(), muted: _groupsMuted) : null;
+  late final GroupInviteNotices? groupInviteNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink(), muted: _groupsMuted) : null;
+  late final GroupPlaceNotices? groupPlaceNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink(), muted: _groupsMuted) : null;
+
+  /// The Groups module is off: its notifications say nothing (the engine sends nothing to the groups either; see _groupsModuleToEngine).
+  bool _groupsMuted() => layout.modulesSeeded && !layout.optionalOn(OptionalModule.groups);
+
+  /// Keeps the engine's durable Groups off the same as the module switch (sharing started, or the switch moved while it could not be told).
+  void _groupsModuleToEngine() {
+    if (!layout.modulesSeeded) return;
+    unawaited(groupsController.reconcileModule(moduleOn: layout.optionalOn(OptionalModule.groups)));
+  }
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {
@@ -566,7 +583,8 @@ class _CacheAppState extends State<CacheApp> {
       return screen != null && (away == null || screen.time.isAfter(away.time)) ? screen : (away ?? screen);
     },
     sharingOn: () => groupsController.anySharing,
-    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time),
+    // A fix sent while Cache is not in front is a background one: the engine gives it only to groups that chose to keep sharing then.
+    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: !_atFront),
   );
   late final PlaceNameCache _placeNames = PlaceNameCache(weather, settings);
 
@@ -803,7 +821,8 @@ class _CacheAppState extends State<CacheApp> {
   bool? _syncScheduledFor, _syncMobile;
   bool _sharingReadByBackground = false;
 
-  /// The Android service that keeps Reticulum connected while Cache is in the background: on while sharing runs with a linked device.
+  /// The Android service that keeps Reticulum connected while Cache is in the background: on while sharing runs with a linked device or
+  /// this device is in a group.
   final ConnectionKeep _connectionKeep = ConnectionKeep();
 
   void _onSharingForConnection() {
@@ -812,6 +831,7 @@ class _CacheAppState extends State<CacheApp> {
       reticulum: sharing.reticulumOn,
       sharingRunning: sharing.running && !sharing.onServer,
       linkedDevices: sharing.peers.length,
+      groups: groupsController.groups.length,
     )));
   }
 
@@ -1471,6 +1491,8 @@ class _CacheAppState extends State<CacheApp> {
       groupChangeNotices?.check();
       groupPlaceNotices?.check();
       groupsController.addListener(_askBrowserForGroups);
+      sharing.addListener(_groupsModuleToEngine);
+      layout.addListener(_groupsModuleToEngine);
     }
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
@@ -1485,6 +1507,9 @@ class _CacheAppState extends State<CacheApp> {
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
       sharing.addListener(_onSharingForConnection);
+      groupsController.addListener(_onSharingForConnection);
+      sharing.addListener(_groupsModuleToEngine);
+      layout.addListener(_groupsModuleToEngine);
       settings.addListener(_onSharingForBackground);
       Future.wait([settingsRead, supportRead]).then((_) => sharing.init()).whenComplete(() {
         _sharingReadByBackground = true;
@@ -1716,6 +1741,9 @@ class _CacheAppState extends State<CacheApp> {
     _recordingOwnerAlive = false;
     sharing.removeListener(_onSharingForRecording);
     sharing.removeListener(_onSharingForConnection);
+    groupsController.removeListener(_onSharingForConnection);
+    sharing.removeListener(_groupsModuleToEngine);
+    layout.removeListener(_groupsModuleToEngine);
     unawaited(_connectionKeep.apply(false));
     if (widget.recording == null) _recording.dispose();
     WidgetsBinding.instance.removeObserver(_noRoutePushes);

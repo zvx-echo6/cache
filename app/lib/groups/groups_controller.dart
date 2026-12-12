@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../sharing/groups_models.dart';
 import '../sharing/sharing_state.dart';
+import 'groups_text.dart' show isDefaultName;
 
 /// The groups this device is in, kept up to date for the screens: the list, what the engine says changed (`groups_rev`), the Nearby
 /// invites this device was given, and every group action the screens take (each refreshes the list after it).
@@ -41,8 +42,21 @@ class GroupsController extends ChangeNotifier {
 
   Group? byId(String id) => groups.where((g) => g.id == id).firstOrNull;
 
+  /// The name each group had while this device was in it (the page of a group it was removed from still names it).
+  final Map<String, String> _names = {};
+  String? byIdEver(String id) => _names[id];
+
+  /// Groups this device left itself in this run (its page says "You left", not "removed").
+  final Set<String> leftGroups = {};
+
+  /// Answered requests whose card a page already showed: an answer shows for one visit, then lives in Activity only.
+  final Set<String> answeredShown = {};
+
   /// Any group this device is sharing its location with now.
   bool get anySharing => groups.any((g) => g.sharing.isSharing);
+
+  /// Any group this device shares with now that also gets its position while Cache is closed (the background service runs only then).
+  bool get anyBackground => groups.any((g) => g.sharing.isSharing && g.sharing.background);
 
   void _onSharing() {
     if (_disposed) return;
@@ -87,6 +101,9 @@ class GroupsController extends ChangeNotifier {
           final here = {for (final x in g) x.id};
           _hideDecided({for (final x in groups) if (!here.contains(x.id)) x.id});
           groups = g;
+          for (final x in g) {
+            _names[x.id] = x.name;
+          }
           invites = i;
           requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
           joining = j;
@@ -133,6 +150,7 @@ class GroupsController extends ChangeNotifier {
   Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
   Future<void> leave(String group) {
+    leftGroups.add(group);
     _hideDecided({group});
     return _then(sharing.leaveGroup(group));
   }
@@ -159,14 +177,40 @@ class GroupsController extends ChangeNotifier {
     return g.memberCount - 1 - out.length > 0;
   }
 
-  Future<GroupChange> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
+  /// Removes [dev] from [group]. [fresh]: a browser's proof that the sign-in password was just typed.
+  Future<GroupChange> remove(String group, String dev, {String? fresh}) => _then(sharing.removeFromGroup(group, dev, fresh: fresh));
 
   Future<GroupChange> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
 
   Future<void> setOn(String group, {required bool on}) => _then(sharing.setGroupLocation(group, on: on, clearPause: on));
 
   /// Starts sharing with [group] at [precision] (the share prompt after joining, the switch on the group page).
-  Future<void> start(String group, GroupPrecision precision) => _then(sharing.setGroupLocation(group, on: true, precision: precision, clearPause: true));
+  /// [background]: the person's answer to "Keep sharing when Cache is closed?" for this group (null: left as it is).
+  Future<void> start(String group, GroupPrecision precision, {bool? background}) => _then(sharing.setGroupLocation(group, on: true, precision: precision, clearPause: true, background: background));
+
+  /// "Keep sharing when Cache is closed" for [group] alone.
+  Future<void> setBackground(String group, bool on) => _then(sharing.setGroupLocation(group, background: on));
+
+  DateTime? _moduleTriedAt;
+
+  /// Keeps the engine's Groups off ([SharingState.groupsOff], kept across a restart) the same as the Groups module switch: called when
+  /// either may have changed (sharing started, the switch moved). A refused call is tried again a minute later at the earliest. Nothing
+  /// is sent while sharing is not running, or when the engine does not say (an older engine).
+  Future<void> reconcileModule({required bool moduleOn}) async {
+    if (_disposed || !sharing.running) return;
+    final off = sharing.groupsOff;
+    if (off == null || off == !moduleOn) return;
+    final last = _moduleTriedAt;
+    if (last != null && now.difference(last) < const Duration(minutes: 1)) return;
+    _moduleTriedAt = now;
+    try {
+      await setEnabled(moduleOn);
+      _moduleTriedAt = null;
+    } catch (_) {}
+  }
+
+  /// Turns the Groups module off or on in the engine: off, nothing goes out to any group (each group keeps its own choice for later).
+  Future<void> setEnabled(bool on) => _then(sharing.setGroupsEnabled(on));
 
   Future<void> setPrecision(String group, GroupPrecision p) => _then(sharing.setGroupLocation(group, precision: p));
 
@@ -180,6 +224,23 @@ class GroupsController extends ChangeNotifier {
   Future<void> pauseAll(DateTime? until) => _then(sharing.pauseAllGroups(until));
 
   Future<List<GroupMember>> members(String group) => sharing.groupMembers(group);
+
+  /// The notifications question was offered in this run (it is offered again only right after a create or a join).
+  bool notificationsOffered = false;
+
+  /// What this device is called in its groups: the one device name Sharing and sync shows too.
+  String get myName => sharing.name;
+
+  /// The person chose this device's name (it is not the one Cache gave it): "Your name in groups" starts with it.
+  bool get hasOwnName => !isDefaultName(sharing.name) && sharing.name != sharing.deviceName;
+
+  /// Sets this device's name (the same one Sharing and sync shows). Nothing is sent when it is empty or unchanged.
+  Future<void> setMyName(String name) async {
+    final n = name.trim();
+    if (n.isEmpty || n == sharing.name) return;
+    await sharing.rename(n);
+    notifyListeners();
+  }
 
   /// The time "Until tomorrow" ends: 8 AM tomorrow, this phone's time.
   static DateTime tomorrowMorning(DateTime now) {

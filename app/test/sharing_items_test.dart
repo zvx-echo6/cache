@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache/platform/device_lock.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/data_kinds.dart';
 import 'package:cache/sharing/share_items.dart';
@@ -352,7 +353,7 @@ void main() {
       'free_bytes': 612 << 30,
     });
     await tester.runAsync(s.refresh);
-    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: SharingPage(sharing: s)));
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: SharingPage(sharing: s, confirmLock: (t, d) async => DeviceLockResult.ok)));
     await tester.pump();
 
     await tester.tap(find.byKey(const ValueKey('peer-p1')));

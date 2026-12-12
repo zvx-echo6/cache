@@ -542,7 +542,8 @@ class SharingState extends ChangeNotifier {
   /// Links with the device that showed [code]: its key and its name.
   Future<({String peer, String name})> link(String code) => _driver.link(code);
 
-  Future<void> unlink(String peer) => _call('unlink', {'peer': peer});
+  /// Unlinks [peer]. [fresh]: a browser's one-use proof that the sign-in password was just typed (see [SharingDriver.callFresh]).
+  Future<void> unlink(String peer, {String? fresh}) => _driver.callFresh('unlink', {'peer': peer}, fresh);
   Future<void> rename(String name) => _call('set_name', {'name': name});
 
   /// What this device calls the linked device [peer].
@@ -557,6 +558,13 @@ class SharingState extends ChangeNotifier {
 
   /// The counter `status` gives for what `group_positions` answers.
   int? get positionsRev => (status['positions_rev'] as num?)?.toInt();
+
+  /// The Groups module is off on this device (the engine's `groups_off`, kept by the engine across a restart): no position or Activity
+  /// goes out to any group, whatever each group's own choice (kept for when it comes back on). Null before the engine has said.
+  bool? get groupsOff => status['groups_off'] as bool?;
+
+  /// Turns Groups off or on in the engine (durable; see [groupsOff]).
+  Future<void> setGroupsEnabled(bool on) => _call('groups_set_enabled', {'on': on});
 
   /// How often [positions] asks the engine whether the positions changed while someone listens.
   static const kPositionsEvery = Duration(seconds: 2);
@@ -625,14 +633,17 @@ class SharingState extends ChangeNotifier {
 
   /// Takes [dev] out of [group] (the app asks for the screen lock first): done at once when no other member could answer, else a
   /// request the others answer.
-  Future<GroupChange> removeFromGroup(String group, String dev) async => GroupChange.fromJson(await _call('group_remove', {'group': group, 'dev': dev}));
+  Future<GroupChange> removeFromGroup(String group, String dev, {String? fresh}) async =>
+      GroupChange.fromJson(await _driver.callFresh('group_remove', {'group': group, 'dev': dev}, fresh));
 
   /// What this device shares with [group]; what is left out stays as it was. [pausedUntil] pauses until that time; [clearPause] ends
   /// a pause (with [pausedUntil] set, the pause wins). Answers the setting as it is now.
-  Future<GroupSharing> setGroupLocation(String group, {bool? on, GroupPrecision? precision, DateTime? pausedUntil, bool clearPause = false}) async {
+  /// [background]: whether positions go to the group while Cache is closed ("Yes, keep sharing") or only while it is open.
+  Future<GroupSharing> setGroupLocation(String group, {bool? on, GroupPrecision? precision, DateTime? pausedUntil, bool clearPause = false, bool? background}) async {
     final r = await _call('group_set_location', {
       'group': group,
       'on': ?on,
+      'background': ?background,
       if (precision != null) 'precision': precision.wire,
       if (pausedUntil != null) 'paused_until': pausedUntil.millisecondsSinceEpoch ~/ 1000 else if (clearPause) 'paused_until': null,
     });
@@ -644,7 +655,10 @@ class SharingState extends ChangeNotifier {
 
   /// Gives the engine the phone's latest fix (the app feeds fixes, including in the background; the beat decides what is shared).
   /// [accuracyM] in metres; [at] defaults to now on the engine's side.
-  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at}) => _driver.callQuiet('group_report_position', {
+  /// [background]: the fix came while Cache was closed or in the back; the engine gives it only to groups whose person chose "Yes, keep
+  /// sharing".
+  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at, bool background = false}) => _driver.callQuiet('group_report_position', {
+    if (background) 'background': true,
     'lat': lat,
     'lon': lon,
     'acc': accuracyM,
@@ -808,6 +822,10 @@ abstract class SharingDriver {
 
   /// [call] without the status refresh after it (the Nearby page's 500 ms polling).
   Future<Map<String, dynamic>> callQuiet(String method, [Map<String, Object?> args = const {}]);
+
+  /// [call] with Cache Server's one-use proof that the owner just typed the sign-in password ([fresh]; a browser's removal or unlink).
+  /// The phone's engine needs none (its screen lock was asked): there it is [call].
+  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh);
   Future<({String peer, String name})> link(String code);
   Future<void> setShared(DataKind k, bool on);
   Future<void> setItem(DataKind k, ShareItem it, bool on);
@@ -1483,6 +1501,9 @@ class _PhoneDriver implements SharingDriver {
   }
 
   @override
+  Future<Map<String, dynamic>> callFresh(String m, Map<String, Object?> a, String? fresh) => call(m, a);
+
+  @override
   Future<Map<String, dynamic>> callQuiet(String m, [Map<String, Object?> a = const {}]) async {
     final c = _core;
     if (c == null) throw const CacheSearchException('sync', 'Sharing is not set up');
@@ -1704,6 +1725,14 @@ class _WebDriver implements SharingDriver {
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
     if (!_running) throw const CacheSearchException('sync', 'Sharing is not set up');
     final r = await _op('sharing.call', {'method': method, 'args': args});
+    await refresh();
+    return r;
+  }
+
+  @override
+  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh) async {
+    if (!_running) throw const CacheSearchException('sync', 'Sharing is not set up');
+    final r = await _op('sharing.call', {'method': method, 'args': args, 'fresh': ?fresh});
     await refresh();
     return r;
   }

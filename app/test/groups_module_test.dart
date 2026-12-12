@@ -55,7 +55,7 @@ void main() {
     expect(bar(), ['Home', 'Maps', 'Library', 'Groups', 'Modules'], reason: 'Groups fills the free bar spot by itself');
     await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Groups')));
     await g.settle(tester);
-    expect(find.text('GROUPS'), findsOneWidget);
+    expect(find.text('YOUR GROUPS'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('Create a group'), findsOneWidget);
     // it stays in the Modules list too

@@ -66,13 +66,14 @@ void main() {
     expect(memberStatusText(p('live', at: now.subtract(const Duration(minutes: 2))), now), 'Sharing location · 2 min ago');
     expect(memberStatusText(p('live', at: now.subtract(const Duration(seconds: 5))), now), 'Sharing location · now');
     expect(memberStatusText(p('live', precision: 'approx', at: now.subtract(const Duration(minutes: 10))), now), 'Sharing approximate location · 10 min ago');
-    expect(memberStatusText(p('last_known', at: DateTime(2026, 12, 9, 13, 5)), now), 'Not heard from since 1:05 PM');
+    expect(memberStatusText(p('last_known', at: DateTime(2026, 12, 9, 13, 5)), now), 'Last shared 1:05 PM');
+    expect(memberStatusText(p('last_known', at: DateTime(2026, 12, 8, 13, 5)), now), 'Last shared yesterday 1:05 PM');
     expect(memberStatusText(p('paused', until: DateTime(2026, 12, 9, 15, 15)), now), 'Paused until 3:15 PM');
     expect(memberStatusText(p('paused', until: DateTime(2026, 12, 10, 8)), now), 'Paused until tomorrow 8:00 AM');
     expect(memberStatusText(p('off'), now), 'Not sharing location');
-    expect(memberStatusText(null, now), 'Waiting for location', reason: 'nothing heard yet is not "off"');
+    expect(memberStatusText(null, now), 'No location update received yet', reason: 'nothing heard yet is not "off"');
     expect(yourSharingText(const GroupSharing(state: GroupShareState.sharing, precision: GroupPrecision.exact), now), 'Sharing your location');
-    expect(yourSharingText(const GroupSharing(state: GroupShareState.off, precision: GroupPrecision.exact), now), 'Your location is off');
+    expect(yourSharingText(const GroupSharing(state: GroupShareState.off, precision: GroupPrecision.exact), now), "You're not sharing your location");
   });
 
   testWidgets('the map shows other members with a place: dots, an area for approximate, faded last known; not paused, off or this device', (tester) async {
@@ -168,7 +169,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('the sharing sheet: pause for an hour, until tomorrow, stop, and pause all', (tester) async {
+  testWidgets('the sharing sheet: each group\'s state, Pause for 1 hour, Until 8 AM tomorrow, Stop; Share again now while paused', (tester) async {
     final g = await rigWithMembers(tester);
     Future<void> open() async {
       await show(tester, g, Builder(builder: (c) => Center(child: TextButton(key: const ValueKey('open'), onPressed: () => showGroupSharingSheet(c, g.map), child: const Text('open')))));
@@ -177,28 +178,76 @@ void main() {
 
     await open();
     expect(find.text('Sharing with Family'), findsOneWidget);
-    expect(find.text('Right now: sharing your exact location'), findsOneWidget);
+    expect(find.text('Family: Sharing your location'), findsOneWidget, reason: 'each group says what it is doing');
     expect(find.text('Pause for 1 hour'), findsOneWidget);
-    expect(find.text('Until tomorrow'), findsOneWidget);
+    expect(find.text('Until 8 AM tomorrow'), findsOneWidget);
     expect(find.text('Stop sharing'), findsOneWidget);
-    expect(find.text('Pause all my groups'), findsOneWidget);
+    expect(find.text('Pause all my groups'), findsNothing, reason: 'the actions already cover every group shared with');
+    expect(find.byKey(const ValueKey('sheet-resume')), findsNothing, reason: 'nothing paused');
     await tapKey(tester, g, 'sheet-pause-hour');
     final secs = g.fake.argsOf['group_set_location']!.last['paused_until']! as int;
     expect(secs - DateTime.now().millisecondsSinceEpoch ~/ 1000, inInclusiveRange(3590, 3604));
     expect(g.fake.argsOf['group_set_location']!.last['group'], 'g1');
+    expect(find.byKey(const ValueKey('sharing-sheet-title')), findsNothing, reason: 'it went through: the sheet closes');
 
     await open();
-    expect(find.textContaining('Paused until'), findsWidgets);
-    await tapKey(tester, g, 'sheet-stop');
-    expect(g.fake.argsOf['group_set_location']!.last['on'], false);
+    expect(find.textContaining('Family: Paused until'), findsOneWidget);
+    expect(find.text('Share again now'), findsOneWidget);
+    expect(find.byKey(const ValueKey('sheet-pause-hour')), findsNothing, reason: 'nothing is sharing to pause');
+    await tapKey(tester, g, 'sheet-resume');
+    expect(g.fake.argsOf['group_set_location']!.last, containsPair('on', true));
 
-    g.fake.groups.first['location'] = {'state': 'sharing', 'precision': 'exact', 'paused_until': null};
+    // Two groups: one sharing, one paused. Stop fails: the sheet stays, names the group, and Try again goes through.
+    g.fake.groups.last['location'] = {'state': 'paused', 'precision': 'exact', 'paused_until': DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000};
     g.fake.bump();
     await g.sharing.refresh();
     await g.settle(tester, ms: 80);
     await open();
-    await tapKey(tester, g, 'sheet-pause-all');
-    expect(g.fake.argsOf['group_pause_all']!.last['paused_until'], isA<int>());
+    expect(find.text('Resume all groups'), findsOneWidget);
+    g.fake.refuse['group_set_location'] = 'no route';
+    await tapKey(tester, g, 'sheet-stop');
+    expect(find.byKey(const ValueKey('sharing-sheet-title')), findsOneWidget, reason: 'a failed action keeps the sheet open');
+    expect(find.text('Still sharing with Family. Try again.'), findsOneWidget, reason: 'the fake refuses once: Hunting camp stopped, Family did not');
+    await tapKey(tester, g, 'sheet-try-again');
+    expect(g.fake.argsOf['group_set_location']!.last['on'], false);
+    expect(find.byKey(const ValueKey('sharing-sheet-title')), findsNothing);
+    await g.dispose(tester);
+  });
+
+  test('the failed line names the groups', () {
+    expect(sheetFailedText(['Family'], stillSharing: true), 'Still sharing with Family. Try again.');
+    expect(sheetFailedText(['A', 'B', 'C'], stillSharing: true), 'Still sharing with A, B and C. Try again.');
+    expect(sheetFailedText(['A'], stillSharing: false), 'That did not go through for A. Try again.');
+  });
+
+  testWidgets('an approximate member\'s sheet offers Show approximate area, not Directions', (tester) async {
+    final g = await rigWithMembers(tester);
+    final m = g.map.members.firstWhere((m) => m.name == 'Jake\'s phone');
+    MapMember? area;
+    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(key: const ValueKey('open'), onPressed: () => showMemberSheet(c, state: g.map, member: m, fmt: const Fmt(UnitSystem.imperial), onDirections: (_) {}, onShowArea: (x) => area = x), child: const Text('open')))));
+    await tapKey(tester, g, 'open');
+    expect(find.byKey(const ValueKey('member-directions')), findsNothing);
+    await tapKey(tester, g, 'member-show-area');
+    expect(area?.dev, 'jake');
+    final b = groupAreaBox(m.position);
+    expect(b.north, greaterThan(43.62));
+    expect(b.south, lessThan(43.62));
+    await g.dispose(tester);
+  });
+
+  testWidgets('two members with the same name are numbered on the map, the same way as on the group page', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final now = DateTime.now();
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', me: true), member('a2', 'Android phone'), member('a1', 'Android phone')])
+      ..positions['g1'] = [
+        position('a2', 'Android phone', lat: 43.6, lon: -116.2, at: now),
+        position('a1', 'Android phone', lat: 43.7, lon: -116.1, at: now),
+      ];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    expect({for (final m in g.map.members) m.dev: m.name}, {'a1': 'Android phone (1)', 'a2': 'Android phone (2)'});
     await g.dispose(tester);
   });
 

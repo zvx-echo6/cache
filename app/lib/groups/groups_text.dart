@@ -54,7 +54,7 @@ String yourSharingText(GroupSharing s, DateTime now) {
     case GroupShareState.paused:
       return s.pausedUntil == null ? 'Sharing is paused' : 'Paused until ${untilText(s.pausedUntil!, now)}';
     case GroupShareState.off:
-      return 'Your location is off';
+      return "You're not sharing your location";
   }
 }
 
@@ -63,13 +63,13 @@ String devicesText(int n) => n == 1 ? '1 device' : '$n devices';
 
 /// What a member's row says about their place. [thisDevice] speaks of "your".
 String memberStatusText(GroupPosition? p, DateTime now) {
-  if (p == null) return 'Waiting for location';
+  if (p == null) return 'No location update received yet';
   switch (p.state) {
     case GroupPositionState.live:
       final what = p.precision == GroupPrecision.approx ? 'Sharing approximate location' : 'Sharing location';
       return '$what · ${agoText(p.at, now)}';
     case GroupPositionState.lastKnown:
-      return p.at == null ? 'Not heard from for a while' : 'Not heard from since ${clockText(p.at!)}';
+      return p.at == null ? 'Last shared a while ago' : 'Last shared ${pastText(p.at!, now)}';
     case GroupPositionState.paused:
       return p.until == null ? 'Paused' : 'Paused until ${untilText(p.until!, now)}';
     case GroupPositionState.off:
@@ -79,6 +79,38 @@ String memberStatusText(GroupPosition? p, DateTime now) {
 
 /// A member's name, or what to call one this device does not know yet.
 String memberName(String? name) => (name == null || name.trim().isEmpty) ? 'A device' : name.trim();
+
+/// The names Cache gives a device before its owner names it (see main.dart's `deviceName`; a browser's server names itself).
+const String kDefaultAndroidName = 'Android device';
+const String kDefaultIPhoneName = 'iPhone';
+const Set<String> kDefaultDeviceNames = {kDefaultAndroidName, kDefaultIPhoneName, 'Cache device'};
+
+/// The name is one Cache gave the device, not one a person chose (or there is none): such members can't be told apart.
+bool isDefaultName(String? name) => name == null || name.trim().isEmpty || kDefaultDeviceNames.contains(name.trim());
+
+/// What each member is called on the screens, by device: their name, and where two others share one, a number after it ("iPhone (1)",
+/// "iPhone (2)", in the order of their device keys, so every screen numbers them the same). This device is left out of the numbering:
+/// its own row says "(you)".
+Map<String, String> memberLabels(Iterable<({String dev, String? name, bool me})> members) {
+  final byName = <String, List<String>>{};
+  final out = <String, String>{};
+  for (final m in members) {
+    final n = memberName(m.name);
+    out[m.dev] = n;
+    if (!m.me) (byName[n.toLowerCase()] ??= []).add(m.dev);
+  }
+  for (final devs in byName.values) {
+    if (devs.length < 2) continue;
+    devs.sort();
+    for (final (i, d) in devs.indexed) {
+      out[d] = '${out[d]} (${i + 1})';
+    }
+  }
+  return out;
+}
+
+/// The line under a request from a device that never set a name.
+const String kUnnamedRequestNote = "This phone hasn't set a name. Only approve if you're expecting someone to join right now.";
 
 /// The capital letter that stands for a member: the first letter or digit of the name.
 String memberInitial(String? name) {
@@ -212,7 +244,7 @@ String activityText(ActivityEntry e) {
   switch (e.kind) {
     case 'join_requested':
       return (title: joinQuestion(_dev(e), g), body: 'Anyone in the group can answer.');
-    case 'add_approved' || 'add_rejected' || 'add_expired' || 'remove_approved' || 'remove_rejected' || 'remove_expired' || 'rename_approved' || 'rename_rejected' || 'rename_expired':
+    case 'join_rejected' || 'join_expired' || 'add_approved' || 'add_rejected' || 'add_expired' || 'remove_approved' || 'remove_rejected' || 'remove_expired' || 'rename_approved' || 'rename_rejected' || 'rename_expired':
       return (title: g, body: activityText(e));
     case 'you_removed':
       return (title: 'You were removed from $g', body: e.text('by_name') == null ? '' : 'by ${e.text('by_name')}');
@@ -272,4 +304,134 @@ String requestAnswered(JoinRequest r) {
     default:
       return joinAnswered(r);
   }
+}
+
+/// The note on "Create a group".
+const String kCreateNote = 'Everyone in the group is equal. Anyone can invite or remove someone, and another member says yes first. Anyone can leave.';
+
+/// While a typed or scanned code looks for the group (on a slow link the engine can take several minutes).
+const String kLookingForGroup = 'Looking for the group… this can take a few minutes on a slow connection.';
+
+/// Why Groups asks for notifications.
+const String kNotificationsWhy = 'Cache tells you when someone asks to join, leaves, or renames the group.';
+
+/// The note under "Your name in new groups" (on a group's own row): groups already joined keep the name the member joined with.
+String ownNameNote(String inThisGroup) => 'Groups you are already in keep the name you joined with. Here you are $inThisGroup.';
+
+/// What this device's own row in a group says about its location: the same words as the other members' rows ("Not sharing location"),
+/// and never "now" before a location was actually sent.
+String ownStatusText(GroupSharing s, GroupPosition? mine, DateTime now) {
+  switch (s.state) {
+    case GroupShareState.sharing:
+      final what = s.precision == GroupPrecision.approx ? 'Sharing approximate location' : 'Sharing location';
+      final at = mine?.hasPlace == true ? mine!.at : null;
+      return at == null ? '$what · No location sent yet' : '$what · Last shared ${agoText(at, now)}';
+    case GroupShareState.paused:
+      return s.pausedUntil == null ? 'Paused' : 'Paused until ${untilText(s.pausedUntil!, now)}';
+    case GroupShareState.off:
+      return 'Not sharing location';
+  }
+}
+
+/// A removal needs a positive screen-lock answer (a phone) or the sign-in password typed again (Cache on Linux).
+const String kNoLockToRemove = 'Set up a screen lock before removing a member.';
+const String kNoPasswordToRemove = 'Set a sign-in password for Cache Server before removing a member.';
+
+/// What the remove sheet says will happen. In a group of two nobody else can answer, so it happens at once; the sheet says that plainly.
+String removeNote(String name, String group, {required bool needsApproval, required bool onlyTwo, bool browser = false}) {
+  const what = 'Anything already on their phone stays there.';
+  final stops = 'They stop seeing $group, and $group stops seeing them. $what';
+  if (needsApproval) return 'Another member has to say yes before it happens. $stops';
+  if (onlyTwo) return 'You are the only two members. Removing $name takes effect when you ${browser ? 'confirm' : 'unlock'}. $stops';
+  return stops;
+}
+
+/// The snack after "Stop": what stopping does and does not do.
+const String kStoppedNote = "You've stopped sending your location. Offline members may still see your last shared location.";
+
+/// The group page once this device is no longer in the group.
+String removedText(String group, {String? by, bool left = false}) {
+  if (left) return 'You left $group.';
+  final who = by == null || by.trim().isEmpty ? 'You were removed from $group.' : '$by removed you from $group.';
+  return "$who You can't see its members any more, and they can't see you.";
+}
+
+/// The line under "Share my location" on a group's page. Off says what is true: nothing new is sent (members who were offline may still
+/// have the last place).
+String yourLocationLine(GroupSharing s, String group, DateTime now) {
+  if (s.isSharing) return 'Only people in $group see it.';
+  if (s.isPaused) {
+    return s.pausedUntil == null ? 'Paused. Nobody in $group sees where you are.' : 'Paused until ${untilText(s.pausedUntil!, now)}. Nobody in $group sees where you are.';
+  }
+  return "Off. You're not sending your location to $group.";
+}
+
+/// The line under "Keep sharing when Cache is closed". Off is the start for every group, including the ones shared with before the
+/// choice was made for each group, so it says how to get it back.
+String backgroundLine(bool on, String group) =>
+    on ? '$group sees where you are even when Cache is closed.' : 'Off. $group sees where you are only while Cache is open. Turn this on to keep sharing when Cache is closed.';
+
+/// The hint on the inviter's Nearby page: what the other person opens.
+const String kInviterNearbyHint = 'Ask them to open Groups > Join a group > Find a phone nearby on their phone, and keep it open.';
+
+/// Under "Your linked devices" on the add page: they are asked first, like anyone else.
+const String kLinkedJoinNote = 'Each device is asked on its own screen first. Then someone else in the group says yes.';
+
+/// The snack once linked devices were asked.
+String linkedAskedText(int n) => n == 1 ? 'Asked 1 device. Accept it on that device.' : 'Asked $n devices. Accept it on each device.';
+
+/// Under an invite code: until when it works, and that a member says yes to each request.
+String inviteCodeNote(DateTime until, DateTime now) => 'Anyone with this code can ask to join until ${untilText(until, now)}. Someone in the group says yes to each one.';
+
+/// What "Send a link" sends: the link, and the code with where to type it for someone whose app does not open links.
+String inviteMessage({required String group, required String link, required String code, required DateTime until, required DateTime now}) =>
+    'Join my group "$group" in Cache: $link\nNo link? Open Cache > Groups > Join a group > Enter code and type $code. Works until ${untilText(until, now)}.';
+
+/// The card of a request this device made, while it waits: who to ask, that the page need not stay open, and when it ends.
+String waitingText(String group, DateTime? expires, DateTime now) {
+  final ends = expires == null ? '' : ' The request ends at ${untilText(expires, now)}.';
+  return 'Ask someone in $group to open Cache and tap Approve. You can close this page; the answer shows in Groups.$ends';
+}
+
+/// The Groups screen while there are none: what Groups is for.
+const String kGroupsIntro = 'Share where you are with family or friends. No account or server. Everyone in a group is equal.';
+
+/// "Find a phone nearby" (the person joining): what to ask the inviter to tap.
+const String kJoinNearbyHint = 'Ask someone in the group to tap Invite people > Invite a phone next to you on their phone.';
+
+/// "2 members" / "1 member".
+String membersText(int n) => n == 1 ? '1 member' : '$n members';
+
+/// The notification when this device's own request to join is answered or runs out.
+({String title, String body}) ownJoinText(PendingJoin p) {
+  final g = p.groupName.isEmpty ? 'the group' : p.groupName;
+  switch (p.state) {
+    case JoinWait.joined:
+      return (title: "You're in $g", body: 'Open Cache to choose whether to share your location.');
+    case JoinWait.rejected:
+      return (title: 'Not accepted', body: p.byName == null ? 'A member of $g said no, so you were not added.' : '${p.byName} said no, so you were not added to $g.');
+    case JoinWait.expired:
+    case JoinWait.waiting:
+      return (title: 'Nobody answered', body: 'Nobody in $g said yes in time. Ask a member to try again.');
+  }
+}
+
+/// A past time as people say it: "1:05 PM" today, "yesterday 1:05 PM", "Wed 1:05 PM" this week, else "Dec 9, 1:05 PM".
+String pastText(DateTime t, DateTime now) {
+  final l = t.toLocal(), n = now.toLocal();
+  final days = DateTime(n.year, n.month, n.day).difference(DateTime(l.year, l.month, l.day)).inDays;
+  if (days <= 0) return clockText(t);
+  if (days == 1) return 'yesterday ${clockText(t)}';
+  if (days < 7) {
+    const wd = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    return '${wd[l.weekday - 1]} ${clockText(t)}';
+  }
+  const mo = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return '${mo[l.month - 1]} ${l.day}, ${clockText(t)}';
+}
+
+/// The map sheet's line when an action did not go through for some groups: "Still sharing with Family. Try again."
+String sheetFailedText(List<String> groups, {required bool stillSharing}) {
+  final who = groups.length <= 1 ? (groups.isEmpty ? 'a group' : groups.single) : '${groups.sublist(0, groups.length - 1).join(', ')} and ${groups.last}';
+  return stillSharing ? 'Still sharing with $who. Try again.' : 'That did not go through for $who. Try again.';
 }

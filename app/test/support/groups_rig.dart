@@ -2,6 +2,7 @@
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/groups_map_state.dart';
+import 'package:cache/platform/device_lock.dart';
 import 'package:cache/sharing/link_scan.dart';
 import 'package:cache/sharing/nearby.dart';
 import 'package:cache/sharing/sharing_state.dart';
@@ -15,6 +16,9 @@ import 'sync_fake.dart';
 /// The engine's group calls, answered from lists a test sets: a fake SharingState's engine for the Groups screens.
 class GroupsFake extends FakeSync {
   int rev = 1, positionsRev = 1;
+
+  /// The engine's durable Groups off (`status.groups_off`); null: an engine that does not say.
+  bool? groupsOff;
 
   /// The server's fixed place (Cache on Linux): {lat, lon, label?}, or null.
   Map<String, Object?>? deviceLocation;
@@ -87,7 +91,7 @@ class GroupsFake extends FakeSync {
     if (why != null) throw CacheSearchException('refused', why);
     switch (method) {
       case 'status':
-        return {...await super.call(method, args), 'groups_rev': rev, 'positions_rev': positionsRev};
+        return {...await super.call(method, args), 'groups_rev': rev, 'positions_rev': positionsRev, 'groups_off': ?groupsOff};
       case 'groups':
         calls.add(method);
         return {'groups': [for (final g in groups) Map<String, Object?>.of(g)]};
@@ -112,6 +116,7 @@ class GroupsFake extends FakeSync {
         if (args['on'] == true) loc['state'] = 'sharing';
         if (args['on'] == false) loc['state'] = 'off';
         if (args['precision'] != null) loc['precision'] = args['precision'];
+        if (args['background'] != null) loc['background'] = args['background'];
         if (args.containsKey('paused_until')) {
           loc['paused_until'] = args['paused_until'];
           if (args['paused_until'] != null) loc['state'] = 'paused';
@@ -213,9 +218,12 @@ class GroupsFake extends FakeSync {
         bump();
         return {'ok': true};
       case 'group_add_linked':
+        // The linked device is asked first (an invite it answers), then another member says yes: nothing changes here yet.
         await super.call(method, args);
-        members[args['group']]?.add({'dev': args['peer'], 'name': 'Added', 'admin': false, 'added_at': 1700000000000, 'this_device': false});
-        _group(args['group'])['version'] = (_group(args['group'])['version']! as int) + 1;
+        return {'ok': true, 'pending': true, 'invite': 'linv1', 'expires': clock().millisecondsSinceEpoch + 600000};
+      case 'groups_set_enabled':
+        await super.call(method, args);
+        groupsOff = args['on'] != true;
         bump();
         return {'ok': true};
       case 'group_make_admin':
@@ -303,7 +311,7 @@ class GroupsRig {
   /// Builds the controller and the rest once the fake's groups are set.
   Future<void> start(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, NearbyController Function()? nearby}) async {
     groups = GroupsController(sharing, clock: () => clock);
-    env = makeEnv?.call(groups) ?? GroupsEnv(groups: groups, scanner: null, nearby: nearby, confirmLock: null, ios: false);
+    env = makeEnv?.call(groups) ?? GroupsEnv(groups: groups, scanner: null, nearby: nearby, confirmLock: (_, _) async => DeviceLockResult.ok, ios: false);
     map = GroupsMapState(groups, clock: () => clock);
     await settle(tester);
   }

@@ -127,7 +127,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, stopSharing: () async => stopped++)));
     await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
     await tester.pumpAndSettle();
-    expect(find.text('This stops sharing your location in every group first. Your groups and their places stay until you delete them.'), findsOneWidget);
+    expect(find.text(kGroupsOffConfirm), findsOneWidget);
+    expect(kGroupsOffConfirm, contains('You stay in your groups'));
     await tester.tap(find.byKey(const ValueKey('groups-off-cancel')));
     await tester.pumpAndSettle();
     expect(stopped, 0);
