@@ -9,6 +9,8 @@ import '../guidance.dart';
 import '../nav_state.dart';
 import '../street_names.dart';
 import '../units.dart';
+import '../voice_guidance/voice_icons.dart';
+import '../voice_guidance/voice_scheduler.dart' show VoiceDisplay;
 import 'lane_strip.dart';
 
 IconData iconForTurn(TurnIcon t) => switch (t) {
@@ -77,6 +79,7 @@ class GuidanceBanner extends StatelessWidget {
           icon: iconForTurn(icon),
           big: fmt.distance(next.distanceM),
           small: next.isOffroad ? offroadHint(next, fmt) : next.shownInstruction,
+          landmark: next.isOffroad ? null : nav.landmark,
           then: !showThen || p.then == null || p.then!.isArrival && next.isArrival ? null : 'Then ${_thenText(p.then!)}',
         );
       }
@@ -102,7 +105,7 @@ class GuidanceBanner extends StatelessWidget {
     return t.isEmpty ? t : t[0].toLowerCase() + t.substring(1);
   }
 
-  Widget _row(BuildContext context, {required IconData icon, required String big, required String small, String? then}) {
+  Widget _row(BuildContext context, {required IconData icon, required String big, required String small, String? then, VoiceDisplay? landmark}) {
     final k = context.t;
     return _layout(
       context,
@@ -111,12 +114,13 @@ class GuidanceBanner extends StatelessWidget {
       big: big,
       small: small,
       then: then,
+      landmark: landmark,
     );
   }
 
   /// The icon, then "0.4 mi · Turn left onto Road 1" on one line (on two only when the street's name is long), then the small
   /// "Then ..." line.
-  Widget _layout(BuildContext context, {required Widget icon, required Color tint, required String big, required String small, String? then, Key? key}) {
+  Widget _layout(BuildContext context, {required Widget icon, required Color tint, required String big, required String small, String? then, VoiceDisplay? landmark, Key? key}) {
     final k = context.t;
     final text = small.endsWith('.') ? small.substring(0, small.length - 1) : small;
     return Row(
@@ -144,6 +148,17 @@ class GuidanceBanner extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(height: 1.15, color: k.text),
               ),
+              // The landmark of the turn, from the near prompt on (it is shown only when it was said): the place's map icon, then its words.
+              if (landmark != null)
+                Row(
+                  key: const ValueKey('banner-landmark'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(landmarkIcon(landmark.kindId), size: 15, color: k.secondary),
+                    const SizedBox(width: 4),
+                    Flexible(child: Text(landmark.text, key: const ValueKey('banner-landmark-text'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, height: 1.2, color: k.secondary))),
+                  ],
+                ),
               if (then != null && then.isNotEmpty)
                 Text(then, key: const ValueKey('banner-then'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, height: 1.2, color: k.secondary)),
             ],

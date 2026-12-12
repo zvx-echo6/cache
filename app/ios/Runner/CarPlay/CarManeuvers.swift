@@ -259,7 +259,7 @@ final class CarGuidance: CarLinkListener {
   /// The next turn and the one after. The turn card is made again only when the turns change; in between only the distance
   /// to the next turn is told, and only when the number on the screen would change.
   private func showTurns(_ t: CarTrip, _ step: CarStep, _ session: CPNavigationSession) {
-    var turns: String = "\(step.turn)|\(step.type)|\(step.cue)"
+    var turns: String = "\(step.turn)|\(step.type)|\(step.cue)|\(step.cueVariants.joined(separator: "/"))"
     if !secondRowFits {
       turns += "||alone"
     } else if !step.lanes.isEmpty {
@@ -387,7 +387,8 @@ final class CarGuidance: CarLinkListener {
     // carries the new colour whatever CarPlay keeps of the template's.
     maneuver.cardBackgroundColor = color
     let blank = step.cue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    maneuver.instructionVariants = [blank ? " " : step.cue]
+    // Longest first, the cue as it is without a landmark last: CarPlay shows the first that fits its panel.
+    maneuver.instructionVariants = step.cueVariants.isEmpty ? [blank ? " " : step.cue] : step.cueVariants
     maneuver.symbolImage = CarIcons.maneuver(step.turn)
     return maneuver
   }

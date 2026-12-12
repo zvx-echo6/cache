@@ -19,6 +19,10 @@ import 'nav_backend.dart';
 import 'nav_position.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
+import 'voice_guidance/voice_hidden_places.dart';
+import 'voice_guidance/voice_level.dart';
+import 'voice_guidance/voice_note.dart';
+import 'voice_guidance/voice_scheduler.dart';
 import 'travel_prefs.dart';
 import 'units.dart';
 
@@ -112,6 +116,9 @@ class NavState extends ChangeNotifier {
     this.prefs,
     this.diagnostics,
     this.supportsLiveNavigation = true,
+    this.voiceLevel,
+    this.hiddenPlaces,
+    this.placesBuild,
   }) : _clock = clock ?? DateTime.now {
     location.addListener(_onLocation);
     restored = _restore();
@@ -120,6 +127,18 @@ class NavState extends ChangeNotifier {
   /// Where the way of travel and its options are remembered across restarts; null remembers nothing (tests).
   final TravelPrefs? prefs;
   final DiagnosticRecorderGetter? diagnostics;
+
+  /// The Voice guidance step in force for a way of travel (the engine's id: drive, walk...); null: Landmarks.
+  final VoiceLevel Function(String mode)? voiceLevel;
+
+  /// The places said to be the wrong landmark, on this phone only; null keeps none (tests).
+  final VoiceHiddenPlaces? hiddenPlaces;
+
+  /// The name of the places build on the phone, so a hidden place is forgotten when the places are updated; null: not known.
+  final String? Function()? placesBuild;
+
+  /// The voice layer: landmarks folded into the turn prompts. It lives for the drive, and a re-route keeps what it has said.
+  final VoiceScheduler voice = VoiceScheduler();
 
   /// The app enables live guidance only on a native phone. A Linux host/browser
   /// still plans routes and shows their turns, without taking a GPS stream.
@@ -400,7 +419,7 @@ class NavState extends ChangeNotifier {
         _routeFrom = GeoPoint(f.lat, f.lon);
         _sendRoute = true;
         _routeStarted = true;
-        _engine = GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName);
+        _engine = _makeEngine(r);
         progress = null;
         _routeStops = _aheadIndexes();
         added = true;
@@ -1051,7 +1070,9 @@ class NavState extends ChangeNotifier {
       _lastReroute = null;
       _passedStops.clear();
       _routeStops = _aheadIndexes();
-      _engine = GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName);
+      voice.reset();
+      _speedMps = _speedAlongM = _speedAt = null;
+      _engine = _makeEngine(r);
       onFollow?.call(FollowMode.headingUp);
       notifyListeners();
       final name = r.destinationName.isEmpty ? 'your destination' : r.destinationName;
@@ -1265,7 +1286,10 @@ class NavState extends ChangeNotifier {
           _say(_engine!.opening(r, p.current));
         }
       }
-      for (final line in _engine!.update(p)) {
+      _trackSpeed(p);
+      voice.voiceOn = voiceOn;
+      voice.level = voiceLevel?.call(r.mode) ?? VoiceLevel.landmarks;
+      for (final line in _engine!.update(p, now: _clock(), speedMps: _speedMps)) {
         _say(line);
       }
       if (p.arrived) {
@@ -1363,7 +1387,7 @@ class NavState extends ChangeNotifier {
         _routeFrom = GeoPoint(f.lat, f.lon);
         _sendRoute = true;
         _routeStarted = true;
-        _engine = GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName);
+        _engine = _makeEngine(r);
         progress = null;
         _routeStops = _aheadIndexes();
         logInfo('Guidance: off the route, the new route goes through ${stopsAhead.length} of ${stops.length} stops');
@@ -1403,12 +1427,76 @@ class NavState extends ChangeNotifier {
     }
   }
 
+  GuidanceEngine _makeEngine(MapRoute r) {
+    unawaited(_loadVoiceNotes(r));
+    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: voice);
+  }
+
+  /// The core's voice notes for the route (the first one, a re-route, an added stop). Until they come, and when none do, the
+  /// prompts are the plain ones.
+  Future<void> _loadVoiceNotes(MapRoute r) async {
+    try {
+      final build = placesBuild?.call();
+      final hidden = await hiddenPlaces?.idsFor(build) ?? <String>{};
+      final notes = await backend.voiceNotes(r, {
+        'depart_epoch_s': _clock().millisecondsSinceEpoch ~/ 1000,
+        'travel': _voiceTravel(r.mode),
+        'hidden_place_ids': hidden.toList()..sort(),
+      });
+      if (route?.routeId == r.routeId) voice.setNotes(notes);
+    } catch (_) {
+      // No notes is a plain route: the prompts are as they were.
+    }
+  }
+
+  /// The way of travel as the voice note contract names it.
+  static String _voiceTravel(String mode) => switch (mode) {
+        'offroad_moto' || 'offroad_4w' || 'offroad_sxs' => 'offroad_drive',
+        'drive' || 'bike' || 'walk' || 'offroad_foot' => mode,
+        _ => 'drive',
+      };
+
+  double? _speedMps;
+  double? _speedAlongM;
+  DateTime? _speedAt;
+
+  /// The speed along the route, from how far the matched position moved since the last answer (smoothed); null until known.
+  void _trackSpeed(MapProgress p) {
+    final at = _clock();
+    final lastAt = _speedAt, lastAlong = _speedAlongM;
+    _speedAt = at;
+    _speedAlongM = p.distanceAlongM;
+    if (lastAt == null || lastAlong == null) return;
+    final dt = at.difference(lastAt).inMilliseconds / 1000;
+    if (dt < 0.5) return;
+    final v = ((p.distanceAlongM - lastAlong) / dt).clamp(0.0, 80.0);
+    _speedMps = _speedMps == null ? v : _speedMps! * 0.6 + v * 0.4;
+  }
+
+  /// The landmark the banner and the car show for the turn ahead: from the near prompt on, and only if it was said.
+  VoiceDisplay? get landmark {
+    final n = progress?.next;
+    return guiding && n != null ? voice.displayFor(n.index) : null;
+  }
+
+  /// The landmarks spoken on this drive, for the drive summary (see [wrongLandmark]).
+  List<VoiceNote> get spokenLandmarks => List.unmodifiable(voice.spoken);
+
+  /// "Landmark was wrong": the place is not used again on this phone until the places are updated.
+  Future<void> wrongLandmark(VoiceNote n) async {
+    final id = n.place?.id;
+    if (id == null || id.isEmpty) return;
+    await hiddenPlaces?.hide(id, build: placesBuild?.call());
+    notifyListeners();
+  }
+
   void _say(String text) {
     if (voiceOn) unawaited(speaker.speak(text));
   }
 
   void toggleVoice() {
     voiceOn = !voiceOn;
+    voice.voiceOn = voiceOn;
     if (!voiceOn) unawaited(speaker.stop());
     notifyListeners();
   }
