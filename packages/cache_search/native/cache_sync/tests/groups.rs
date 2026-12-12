@@ -2072,6 +2072,8 @@ fn a_nearby_add_is_asked_of_another_member_and_goes_in_alone() {
 // ---- location events: arrived, landed, stops ----
 
 /// Two towns and one street address, for the detector.
+/// The place lookup the tests use. It is one for the whole test run (the engine has one), so a test installs it and never takes it
+/// away: the tests run at once, and one that took it away would leave another without its towns.
 struct FakePlaces;
 
 impl cache_sync::group_places::PlaceLookup for FakePlaces {
@@ -2147,7 +2149,6 @@ fn a_member_that_shares_tells_the_others_it_arrived_and_where_it_stopped_and_one
     at(&a, there + 6 * 3600 * 1000, home);
     at(&a, there + 8 * 3600 * 1000, home);
     assert_eq!(place_events(&a, &g).len(), before);
-    cache_sync::group_places::set_lookup(None);
     a.close();
     b.close();
     c.close();
@@ -2201,7 +2202,6 @@ fn location_events_are_rows_of_the_activity_list_and_a_member_that_stops_sharing
     wait("B has the second stop", 60, || place_events(&b, &g).iter().filter(|ev| ev["kind"] == "stop").count() == 2);
     call(&a, "group_pause_all", json!({"paused_until": u64::MAX}));
     wait("B sees the second stop closed", 60, || place_events(&b, &g).iter().filter(|ev| ev["kind"] == "stop" && ev["closed"] == true && ev["stopped"] == true).count() == 2);
-    cache_sync::group_places::set_lookup(None);
     a.close();
     b.close();
     c.close();
@@ -2751,7 +2751,6 @@ fn a_location_event_waiting_for_a_member_follows_what_the_sharer_shares_now() {
     assert_eq!(stop["place"], "a stop in Sioux Falls", "the close keeps the place C was told: {stop}");
     std::thread::sleep(std::time::Duration::from_secs(5));
     assert!(place_events(&c, &g).iter().all(|ev| ev["town"] != "Twin Falls"), "nothing new is told after sharing was turned off");
-    cache_sync::group_places::set_lookup(None);
     for x in [a, b, c] {
         x.close();
     }
@@ -2934,9 +2933,12 @@ fn an_approved_change_that_cannot_be_made_is_not_announced_and_the_request_stays
     for (x, who) in [(&a, "A"), (&c, "C")] {
         wait(&format!("{who} lists three"), 60, || members_of(x, &g) == 3);
     }
-    // B comes back and learns D left; then C's answer reaches it (its next try is due): B can no longer remove D.
-    let b = engine_on(&tmp.path().join("b"), "Phone", hub);
+    // B comes back and learns D left (from A; C, which owes B the answer, is off meanwhile so the answer cannot come first); then C is
+    // back and its answer reaches B (its next try is due): B can no longer remove D.
+    c.close();
+    let b = engine_on(&tmp.path().join("b"), "Phone", hub.clone());
     wait("B lists three", 60, || members_of(&b, &g) == 3);
+    let c = engine_on(&tmp.path().join("c"), "Tablet", hub);
     skew(&c, HOUR_MS);
     wait("B logs that the removal was not made", 60, || kinds_of(&b, &g).iter().any(|k| k == "remove_failed"));
     assert!(pending_at(&b, &req), "the request is open again at B");
