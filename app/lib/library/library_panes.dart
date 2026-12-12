@@ -211,7 +211,13 @@ class LibraryPanesState extends State<LibraryPanes> {
       children.add(
         KeyedSubtree(
           key: ValueKey('library-pane:${level < 0 ? 'placeholder' : (pages[level]?.key ?? 'root')}'),
-          child: SizedBox(width: widths[i], height: height, child: ColoredBox(color: k.background, child: page)),
+          // Each pane is a semantics container of its own: a pane's page route has a barrier, which blocks the semantics of whatever was
+          // painted before it in its container, so without this the panes to its left and the sidebar left the screen reader's tree.
+          child: Semantics(
+            container: true,
+            explicitChildNodes: true,
+            child: SizedBox(width: widths[i], height: height, child: ColoredBox(color: k.background, child: page)),
+          ),
         ),
       );
     }
