@@ -390,3 +390,12 @@ fn boise_sample_junction() {
     assert_eq!(n["phrase"], "the University of Idaho Boise");
     assert_eq!((n["relation"].as_str(), n["side"].as_str()), (Some("after"), None));
 }
+
+#[test]
+fn a_one_off_restaurant_is_never_named() {
+    let n = run("right", NOON, vec![place("d", "Joe's Diner", "restaurant", 12.0, -40.0)], &[]);
+    assert_eq!(turn_note(&n).unwrap()["phrase"], "the restaurant");
+    assert!(!voice::kinds()["restaurant"].own_name);
+    // a kind known by its own name still is (a stadium)
+    assert!(voice::kinds()["stadium_arena"].own_name);
+}
