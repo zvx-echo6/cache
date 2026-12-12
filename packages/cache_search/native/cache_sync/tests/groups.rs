@@ -2179,3 +2179,151 @@ fn a_member_that_joins_later_hears_where_the_others_are_without_waiting_for_a_he
         e.close();
     }
 }
+
+// ---- what a device keeps across a restart, removed or left, and changes during a removal ----
+
+#[test]
+fn a_device_that_waits_for_a_yes_goes_on_waiting_after_a_restart_and_is_let_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let r = call(&d, "group_join_code", json!({"code": code}));
+    assert_eq!(r["pending"], true, "{r}");
+    let req = r["request"].as_str().unwrap().to_string();
+    // D is closed while it waits, and started again.
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let listed = call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!((listed[0]["request"].as_str(), listed[0]["state"].as_str(), listed[0]["group_name"].as_str()), (Some(req.as_str()), Some("waiting"), Some("Family")), "{listed:?}");
+    assert_eq!(call(&d, "group_join_status", json!({"request": req}))["state"], "waiting");
+    // A member says yes: the restarted device is let in, and its own log starts with what happened.
+    wait("the host lists the request", 60, || request_state(&a, &req, "pending"));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 90, || call(&d, "group_join_status", json!({"request": req}))["state"] == "joined");
+    wait("D holds the group", 60, || group_of(&d, &g).is_some_and(|y| y["members"] == 4));
+    assert_eq!(kinds_of(&d, &g), ["join_requested", "join_approved", "joined"]);
+    assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty(), "a request whose group is held is not listed");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_no_and_a_time_out_are_still_there_after_a_restart_until_dismissed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("the host lists the request", 60, || request_state(&a, &req, "pending"));
+    call(&a, "group_join_answer", json!({"request": req, "approve": false}));
+    wait("D is told no", 60, || call(&d, "group_join_status", json!({"request": req}))["state"] == "rejected");
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let listed = call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().clone();
+    assert_eq!((listed.len(), listed[0]["state"].as_str()), (1, Some("rejected")), "{listed:?}");
+    assert_eq!(call(&d, "group_join_status", json!({"request": req}))["state"], "rejected");
+    call(&d, "group_join_dismiss", json!({"request": req}));
+    assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty());
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn the_removed_notice_is_kept_across_a_restart_and_listed_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
+    call(&b, "test_group_remove_now", json!({"group": g, "dev": id_of(&d)}));
+    wait("D drops the group", 120, || group_of(&d, &g).is_none());
+    let gone = |e: &SyncEngine| call(e, "group_activity", json!({}))["activity"].as_array().unwrap().iter().filter(|a| a["kind"] == "you_removed").cloned().collect::<Vec<_>>();
+    assert_eq!(gone(&d).len(), 1);
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let after = gone(&d);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!((after[0]["group_name"].as_str(), after[0]["data"]["by"].as_str()), (Some("Family"), Some(id_of(&b).as_str())), "{after:?}");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_member_that_only_learns_of_a_removal_from_its_roster_still_logs_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, _, c_id]) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let bfile = tmp.path().join("b/groups.json");
+    let before = std::fs::read(&bfile).unwrap();
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": c_id}));
+    wait("C drops the group", 120, || group_of(&c, &g).is_none());
+    wait("B logged the removal", 60, || kinds_of(&b, &g).iter().any(|k| k == "removed"));
+    // B is put back to what it knew before and started again: it learns of the removal only from A's roster (nobody told it, and it
+    // has no hint in memory).
+    b.close();
+    std::fs::write(&bfile, before).unwrap();
+    let b = engine_on(&tmp.path().join("b"), "Phone", hub);
+    assert_eq!(group_of(&b, &g).unwrap()["members"], 3);
+    wait("B learns of the removal", 120, || group_of(&b, &g).is_some_and(|y| y["members"] == 2));
+    wait("B logged C going", 60, || kinds_of(&b, &g).iter().any(|k| k == "removed" || k == "left"));
+    let k = kinds_of(&b, &g);
+    assert!(k.iter().any(|k| k == "removed") && !k.iter().any(|k| k == "left"), "{k:?}");
+    let line = log_of(&b, &g).into_iter().find(|l| l["kind"] == "removed").unwrap();
+    assert_eq!((line["data"]["dev"].as_str(), line["data"]["by"].as_str()), (Some(c_id.as_str()), Some(a_id.as_str())), "{line}");
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+#[test]
+fn a_rename_and_a_join_request_arriving_while_a_removal_is_open_end_on_one_roster() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, b_id, c_id]) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // A asks to remove C; B asks to rename; D asks to join; all three are open together.
+    let rm = call(&a, "group_remove", json!({"group": g, "dev": c_id}))["request"].as_str().unwrap().to_string();
+    let rn = call(&b, "group_rename", json!({"group": g, "name": "Trip"}))["request"].as_str().unwrap().to_string();
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let jn = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("B lists the removal", 60, || request_state(&b, &rm, "pending"));
+    wait("A lists the rename", 60, || request_state(&a, &rn, "pending"));
+    wait("A lists the join", 60, || request_state(&a, &jn, "pending"));
+    // The answers go at once.
+    std::thread::scope(|s| {
+        s.spawn(|| call(&b, "group_join_answer", json!({"request": rm, "approve": true})));
+        s.spawn(|| call(&a, "group_join_answer", json!({"request": rn, "approve": true})));
+        s.spawn(|| call(&a, "group_join_answer", json!({"request": jn, "approve": true})));
+    });
+    wait("C drops the group", 120, || group_of(&c, &g).is_none());
+    wait("D is in", 120, || call(&d, "group_join_status", json!({"request": jn}))["state"] == "joined");
+    // One roster on A, B and D: C is out, D is in, and the name that was approved stands.
+    wait("one roster", 180, || {
+        let heads: Vec<Value> = [&a, &b, &d].iter().filter_map(|e| call(e, "test_group_chain", json!({"group": g}))["rosters"].as_array().and_then(|r| r.last().cloned())).collect();
+        heads.len() == 3 && heads[0] == heads[1] && heads[1] == heads[2]
+    });
+    let mut names: Vec<String> = Vec::new();
+    for (x, who) in [(&a, "A"), (&b, "B"), (&d, "D")] {
+        let h = head(x, &g);
+        let devs: Vec<&str> = h["members"].as_array().unwrap().iter().map(|m| m["dev"].as_str().unwrap()).collect();
+        assert!(devs.contains(&a_id.as_str()) && devs.contains(&b_id.as_str()) && devs.contains(&id_of(&d).as_str()) && !devs.contains(&c_id.as_str()), "{who}: {devs:?}");
+        names.push(h["name"].as_str().unwrap().to_string());
+    }
+    // The name is one name on all three (an approved rename that met the removal at the same moment may be the one that was dropped).
+    assert!(names.iter().all(|n| *n == names[0]) && (names[0] == "Trip" || names[0] == "Family"), "{names:?}");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}

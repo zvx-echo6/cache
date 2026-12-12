@@ -589,6 +589,12 @@ class SharingState extends ChangeNotifier {
   /// This device's answer to a join request (the first answer anyone gives counts).
   Future<void> answerJoinRequest(String request, {required bool approve}) => _call('group_join_answer', {'request': request, 'approve': approve});
 
+  /// The requests this device made to join a group and has not finished with (they survive a restart).
+  Future<List<PendingJoin>> groupJoining() async => PendingJoin.listFrom(await _driver.callQuiet('group_joining'));
+
+  /// This device is done with a request it made (the card for a no or a time-out is closed).
+  Future<void> dismissJoin(String request) => _call('group_join_dismiss', {'request': request});
+
   /// How the request this device made stands.
   Future<JoinStatus> groupJoinStatus(String request) async => JoinStatus.fromJson(await _driver.callQuiet('group_join_status', {'request': request}));
 

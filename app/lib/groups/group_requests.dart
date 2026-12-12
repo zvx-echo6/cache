@@ -166,7 +166,10 @@ class _ActivityPageState extends State<ActivityPage> {
 /// A device that asked to join (a code, or a Nearby invite another member's yes is needed for) waits here: it asks the engine how the
 /// request stands every few seconds, and says so when it is answered or has run out.
 class JoinWaitingCard extends StatefulWidget {
-  const JoinWaitingCard({super.key, required this.env, required this.request, required this.groupName, required this.onJoined, required this.onBack});
+  const JoinWaitingCard({super.key, required this.env, required this.request, required this.groupName, required this.onJoined, required this.onBack, this.initial = JoinWait.waiting});
+
+  /// How the request stood when the card was made (after a restart it may already be refused or have run out).
+  final JoinWait initial;
 
   final GroupsEnv env;
   final String request;
@@ -185,12 +188,13 @@ class JoinWaitingCard extends StatefulWidget {
 }
 
 class _JoinWaitingCardState extends State<JoinWaitingCard> {
-  JoinWait _wait = JoinWait.waiting;
+  late JoinWait _wait = widget.initial == JoinWait.joined ? JoinWait.waiting : widget.initial;
   Timer? _poll;
 
   @override
   void initState() {
     super.initState();
+    if (_wait != JoinWait.waiting) return;
     _poll = Timer.periodic(JoinWaitingCard.kPollEvery, (_) => unawaited(_check()));
   }
 

@@ -27,6 +27,9 @@ class GroupsController extends ChangeNotifier {
   /// Devices asking to join a group this device is in; every member sees them and any member answers.
   List<JoinRequest> requests = const [];
 
+  /// Requests this device made to join a group that it waits on or was answered (kept by the engine across a restart).
+  List<PendingJoin> joining = const [];
+
   /// Set once the first answer is in (so the page can tell "looking" from "no groups").
   bool loaded = false;
 
@@ -48,6 +51,7 @@ class GroupsController extends ChangeNotifier {
         groups = const [];
         invites = const [];
         requests = const [];
+        joining = const [];
         loaded = false;
         _seenRev = null;
         notifyListeners();
@@ -73,10 +77,17 @@ class GroupsController extends ChangeNotifier {
           final g = await sharing.groups();
           final i = await sharing.groupInvites();
           final q = await sharing.groupJoinRequests();
+          List<PendingJoin> j = const [];
+          try {
+            j = await sharing.groupJoining();
+          } catch (_) {
+            // an engine without the list: nothing waits
+          }
           if (_disposed) return;
           groups = g;
           invites = i;
           requests = q;
+          joining = j;
           error = null;
         } catch (e) {
           if (_disposed) return;
@@ -103,6 +114,9 @@ class GroupsController extends ChangeNotifier {
 
   /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
   Future<GroupJoin> join(String code) => _then(sharing.joinGroupWithCode(code.trim()));
+
+  /// Closes the card of a request that was refused or ran out.
+  Future<void> dismissJoining(String request) => _then(sharing.dismissJoin(request));
 
   /// How the request this device made stands.
   Future<JoinStatus> joinStatus(String request) => sharing.groupJoinStatus(request);

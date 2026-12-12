@@ -23,6 +23,28 @@ const kLinkScheme = 'cachelink';
 /// What comes before the payload in the link a device shows.
 const kLinkPrefix = '$kLinkScheme://link/';
 
+/// A group invite link may carry the group's name after the code as `?n=<name>` (UTF-8, URL-encoded, at most [kLinkNameMaxBytes] bytes).
+/// Builds before this read a link by cutting everything from the first `?` or `#`, so they take such a link as the plain code; the typed
+/// code never carries a name.
+const kLinkNameKey = 'n';
+const kLinkNameMaxBytes = 64;
+
+/// [name] cut to at most [kLinkNameMaxBytes] bytes of UTF-8 on a character boundary, trimmed.
+String clipLinkName(String? name) {
+  final t = (name ?? '').trim();
+  if (utf8.encode(t).length <= kLinkNameMaxBytes) return t;
+  final out = StringBuffer();
+  var bytes = 0;
+  for (final r in t.runes) {
+    final c = String.fromCharCode(r);
+    final n = utf8.encode(c).length;
+    if (bytes + n > kLinkNameMaxBytes) break;
+    bytes += n;
+    out.write(c);
+  }
+  return out.toString().trim();
+}
+
 /// The longest payload read. A code is at most about 1,100 characters (a computer with many addresses); anything longer is
 /// refused before it is decoded.
 const kLinkMaxPayload = 2048;
@@ -61,7 +83,27 @@ bool isGroupInviteCode(String code) {
 }
 
 /// The link to show in a QR and to share, for [code] (a short `CACHE-…` or a long `CACHE1-…` link code).
-String buildLinkUrl(String code) => '$kLinkPrefix${code.replaceAll(RegExp(r'\s'), '')}';
+String buildLinkUrl(String code, {String? groupName}) {
+  final base = '$kLinkPrefix${code.replaceAll(RegExp(r'\s'), '')}';
+  final n = clipLinkName(groupName);
+  return n.isEmpty ? base : '$base?$kLinkNameKey=${Uri.encodeQueryComponent(n)}';
+}
+
+/// The group name a link carries (see [kLinkNameKey]); null when it carries none, or [text] is a bare code.
+String? linkGroupNameFrom(String text) {
+  final t = text.replaceAll(RegExp(r'\s'), '');
+  final q = t.indexOf('?');
+  if (q < 0) return null;
+  var query = t.substring(q + 1);
+  final h = query.indexOf('#');
+  if (h >= 0) query = query.substring(0, h);
+  try {
+    final n = clipLinkName(Uri.splitQueryString(query)[kLinkNameKey]);
+    return n.isEmpty ? null : n;
+  } on Object {
+    return null;
+  }
+}
 
 final _payload = RegExp(r'^[A-Za-z0-9-]+$');
 
