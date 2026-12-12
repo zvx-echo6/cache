@@ -25,7 +25,7 @@ struct PlaceBody {
 }
 
 /// An event owed to one member.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Owed {
     id: u64,
     group: String,
@@ -35,6 +35,9 @@ struct Owed {
     created: u64,
     next: u64,
     tries: u32,
+    /// Made from fixes taken while Cache was closed: told only while the group is given sharing while Cache is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    background: bool,
 }
 
 #[derive(Default)]
@@ -176,7 +179,7 @@ impl Inner {
             }
         }
         for (gid, ev) in made {
-            self.place_publish(gid, ev);
+            self.place_publish(gid, ev, background);
         }
     }
 
@@ -226,7 +229,41 @@ impl Inner {
             }
         }
         for (gid, ev) in made {
-            self.place_publish(gid, ev);
+            self.place_publish(gid, ev, false);
+        }
+        self.place_owed_follow();
+    }
+
+    /// The events still owed follow this device's choice now, for good: a later choice never gives back what an earlier one held back
+    /// (switching back to Exact does not release exact history queued while Approximate; sharing again does not release what was queued
+    /// before it stopped). For a group shared Approximately now, an owed event becomes what an Approximate sharer tells; for a group not
+    /// shared now (or an event made while Cache was closed, for a group no longer given that), an ended stop is kept only as its close
+    /// (by its id, said with the place each member was told, see [`Told`]) and anything else is dropped. Called after every change of
+    /// the choice and with each fix (through [`Self::place_unshared`]).
+    fn place_owed_follow(&self) {
+        let now = self.code_now() / 1000;
+        let rows: HashMap<String, (bool, Precision, bool)> = {
+            let s = self.groups.saved.lock().unwrap();
+            s.groups.iter().map(|g| (hex(&g.id()), (s.share_state(&g.id(), now) == ShareState::Sharing, g.location.precision, g.location.background))).collect()
+        };
+        let mut out = self.groups.places.outbox.lock().unwrap();
+        let before = out.clone();
+        out.retain_mut(|o| {
+            let Some(&(sharing, precision, bg_ok)) = rows.get(&o.group) else { return false };
+            if !sharing || (o.background && !bg_ok) {
+                if o.event.kind == places::Kind::Stop && o.event.closed {
+                    o.event = o.event.clone().place_left_out();
+                    return true;
+                }
+                return false;
+            }
+            if precision == Precision::Approx {
+                o.event = o.event.clone().coarsened();
+            }
+            true
+        });
+        if *out != before {
+            self.place_save_outbox(&out);
         }
     }
 
@@ -245,7 +282,7 @@ impl Inner {
     }
 
     /// Keeps an event this device made, hands it to the sinks, and owes it to every other member.
-    fn place_publish(&self, gid: GroupId, ev: LocationEvent) {
+    fn place_publish(&self, gid: GroupId, ev: LocationEvent, background: bool) {
         self.place_record(gid, ev.clone(), true);
         let me = self.device.public();
         let now = self.code_now() / 1000;
@@ -263,7 +300,7 @@ impl Inner {
             for to in targets {
                 // A newer entry of the same stop for the same member replaces the older (it says what the older did).
                 out.retain(|o| !(o.group == hex(&gid) && o.event.id == ev.id && o.to.dev == to.dev));
-                out.push(Owed { id: w.next_id.fetch_add(1, Ordering::Relaxed), group: hex(&gid), to, event: ev.clone(), created: now, next: now, tries: 0 });
+                out.push(Owed { id: w.next_id.fetch_add(1, Ordering::Relaxed), group: hex(&gid), to, event: ev.clone(), created: now, next: now, tries: 0, background });
             }
             out.clone()
         };
@@ -380,7 +417,7 @@ impl Inner {
             let now = self.code_now() / 1000;
             let s = self.groups.saved.lock().unwrap();
             let g = s.get(&gid).filter(|g| g.chain.head().member(&o.to.dev).is_some())?;
-            let sharing = s.share_state(&gid, now) == ShareState::Sharing;
+            let sharing = s.share_state(&gid, now) == ShareState::Sharing && (!o.background || g.location.background);
             if o.event.is_stop_close() || (!sharing && o.event.kind == places::Kind::Stop && o.event.closed) {
                 // A stop that ended after sharing stopped (or while it is stopped) is still closed for the member, by its id, with the
                 // place it was told of the stop (never 0,0, which an older Cache would show as a pin; never a place it was not told).

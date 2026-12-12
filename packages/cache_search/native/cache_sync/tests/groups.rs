@@ -3237,3 +3237,62 @@ fn a_stop_ended_by_sharing_stopping_is_closed_with_the_place_each_member_was_tol
         x.close();
     }
 }
+
+/// A family whose C is away, with A sharing Exactly (and while Cache is closed when `background`), and a stop A made far from home
+/// that B was told and C is owed. Gives the engines, the group and the fake clock's time there.
+fn a_stop_owed_to_c(tmp: &Path, background: bool) -> (SyncEngine, SyncEngine, String, u64) {
+    let (a, b, c, g, _) = family(tmp);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some_and(|y| y["version"] == 3));
+    c.close();
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact", "background": background}));
+    let (home, far) = ((42.56, -114.46), (43.55, -96.73));
+    let min = 60 * 1000;
+    let at = |ms: u64, p: (f64, f64)| {
+        skew(&a, ms);
+        call(&a, "group_report_position", json!({"lat": p.0, "lon": p.1, "acc": 8.0, "background": background}));
+    };
+    at(0, home);
+    at(20 * min, home);
+    let there = 20 * min + 17 * 3600 * 1000;
+    for m in (0..=76).step_by(15) {
+        at(there + m * min, far);
+    }
+    wait("B has the stop", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["precision"] == "exact"));
+    (a, b, g, there)
+}
+
+/// What is owed to a member follows the sharer's choice for good: a stop owed while A shared Exactly is told Approximately after A
+/// switched to Approximate, even when A has switched back to Exact before the member is back.
+#[test]
+fn switching_back_to_exact_does_not_release_exact_history_owed_while_approximate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    call(&a, "group_set_location", json!({"group": g, "precision": "exact"}));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C has the stop", 120, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop"));
+    let stop = place_events(&c, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert_eq!((stop["precision"].as_str(), stop["place"].as_str()), (Some("approx"), Some("a stop in Sioux Falls")), "{stop}");
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// An event made from fixes taken while Cache was closed is told only while the group is given sharing while Cache is closed: once A
+/// takes that back, what was owed of it is not told.
+#[test]
+fn events_made_while_cache_was_closed_are_not_told_once_the_group_is_no_longer_given_that() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), true);
+    call(&a, "group_set_location", json!({"group": g, "background": false}));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(15));
+    assert!(place_events(&c, &g).iter().all(|ev| ev["kind"] != "stop"), "{:?}", place_events(&c, &g));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
