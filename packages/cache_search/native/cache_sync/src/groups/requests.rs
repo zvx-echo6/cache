@@ -148,8 +148,6 @@ pub(super) struct Joining {
     pub state: &'static str,
     pub group: Option<String>,
     pub by_name: Option<String>,
-    /// When this device asked (Unix ms).
-    pub asked: u64,
 }
 
 fn load(p: &Path) -> std::io::Result<Vec<Request>> {
@@ -357,7 +355,7 @@ impl Inner {
         };
         if head.member(&dev).is_some() {
             // In already (approved, or a retry): the same reply as ever.
-            let by = self.groups.requests.lock().unwrap().iter().filter(|r| r.host == me.to_string() && r.dev == dev.to_string() && r.group == hex(&gid) && r.state == ReqState::Approved).last().and_then(|r| r.by_name.clone());
+            let by = self.groups.requests.lock().unwrap().iter().rfind(|r| r.host == me.to_string() && r.dev == dev.to_string() && r.group == hex(&gid) && r.state == ReqState::Approved).and_then(|r| r.by_name.clone());
             return self.admit(gid, dev, rid, vouch, name, by);
         }
         if head.member(&me).is_none() {
@@ -604,7 +602,7 @@ impl Inner {
     /// The device that asked to join, after the host said "wait": polls the host with the request id until it is answered.
     pub(super) fn start_joining(self: &Arc<Self>, dest: String, id: String, group_name: String, expires: u64) {
         let asked = now_ms();
-        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), group_name, expires, state: "waiting", group: None, by_name: None, asked });
+        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), group_name, expires, state: "waiting", group: None, by_name: None });
         self.groups.bump();
         let inner = self.clone();
         self.runtime.spawn(async move {
