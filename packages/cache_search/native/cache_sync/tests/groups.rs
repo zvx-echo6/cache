@@ -2250,6 +2250,7 @@ fn a_request_that_was_yes_leaves_no_card_after_the_device_leaves_also_after_a_re
     let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
     let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
     wait("the host lists the request", 60, || request_state(&a, &req, "pending"));
+    wait("B lists the request", 60, || request_state(&b, &req, "pending"));
     call(&b, "group_join_answer", json!({"request": req, "approve": true}));
     wait("D is in", 90, || call(&d, "group_join_status", json!({"request": req}))["state"] == "joined");
     wait("D holds the group", 60, || group_of(&d, &g).is_some_and(|y| y["members"] == 4));
@@ -2289,6 +2290,7 @@ fn a_waiting_request_can_be_cancelled_and_is_not_asked_again_also_after_a_restar
     let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
     assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty());
     // A yes that comes after the cancel does not make the device ask again: it stays out of the group.
+    wait("B lists the request", 60, || request_state(&b, &req, "pending"));
     call(&b, "group_join_answer", json!({"request": req, "approve": true}));
     std::thread::sleep(std::time::Duration::from_secs(8));
     assert!(group_of(&d, &g).is_none());
