@@ -519,15 +519,22 @@ class _CacheAppState extends State<CacheApp> {
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
   late final GroupsController groupsController = GroupsController(sharing);
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anySharing);
-  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground, openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps), askNotifications: () async => groupNotificationAsk?.ask());
+  late final GroupsEnv groupsEnv = GroupsEnv(
+    groups: groupsController,
+    // A browser is not a phone: this server has no position of its own to give a group, and no background location service.
+    location: plat.isWeb ? null : location,
+    background: plat.isWeb ? null : groupsBackground,
+    openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps),
+    askNotifications: () async => plat.isWeb ? askBrowserNotifications() : groupNotificationAsk?.ask(),
+  );
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
   /// Tells about a change in a group (a request to join, someone joined, left, was removed, a rename) while Cache is in the background (Android).
   /// Asks for notification permission (iPhone) when this device first shares its location with a group.
   late final GroupNotificationAsk? groupNotificationAsk = plat.isIOS ? GroupNotificationAsk(groups: groupsController, access: PlatformNotificationAccess()) : null;
-  late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
-  late final GroupInviteNotices? groupInviteNotices = plat.isAndroid ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
-  late final GroupPlaceNotices? groupPlaceNotices = (plat.isAndroid || plat.isIOS) ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
+  late final GroupChangeNotices? groupChangeNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupChangeNotices(groups: groupsController, sink: const LocalGroupChangeSink()) : null;
+  late final GroupInviteNotices? groupInviteNotices = (plat.isAndroid || plat.isWeb) ? GroupInviteNotices(groups: groupsController, sink: const LocalGroupInviteSink()) : null;
+  late final GroupPlaceNotices? groupPlaceNotices = (plat.isAndroid || plat.isIOS || plat.isWeb) ? GroupPlaceNotices(groups: groupsController, sink: const LocalGroupPlaceSink()) : null;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {
@@ -893,8 +900,8 @@ class _CacheAppState extends State<CacheApp> {
     webSearch: webSearch,
     weather: weather,
     sharing: sharing,
-    groups: plat.isWeb ? null : groupsEnv,
-    groupsMap: plat.isWeb ? null : groupsMap,
+    groups: groupsEnv,
+    groupsMap: groupsMap,
     settingsSync: settingsSync,
     regions: regions,
     indexing: plat.isWeb ? sources.serverIndex : indexing,
@@ -1434,6 +1441,14 @@ class _CacheAppState extends State<CacheApp> {
     // Saved videos came or went: their captions' indexes are fetched and built too.
     video.addListener(_syncIndexesOnly);
     video.addListener(_kickIndexing);
+    if (plat.isWeb) {
+      // A browser tells about group changes, invites and arrivals through its own notifications (weather/browser_notification.dart) while
+      // its tab is hidden; it asks for the permission once there is a group. It sends no position (see groupsEnv).
+      groupInviteNotices?.check();
+      groupChangeNotices?.check();
+      groupPlaceNotices?.check();
+      groupsController.addListener(_askBrowserForGroups);
+    }
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
@@ -1603,6 +1618,14 @@ class _CacheAppState extends State<CacheApp> {
   int? _backendGeneration;
   bool? _scheduledFor;
   bool _askedNotifications = false;
+  bool _askedGroupNotifications = false;
+
+  /// In a browser: the notification permission is asked for the first time there is a group to tell about.
+  void _askBrowserForGroups() {
+    if (_askedGroupNotifications || groupsController.groups.isEmpty) return;
+    _askedGroupNotifications = true;
+    unawaited(askBrowserNotifications());
+  }
   String? _lastPlaceSaved;
 
   /// Background updates run while something is switched on; the first time, notification permission is asked for (alert pop-ups).
@@ -1730,6 +1753,7 @@ class _CacheAppState extends State<CacheApp> {
     maps.dispose();
     webSearch.dispose();
     weather.dispose();
+    groupsController.removeListener(_askBrowserForGroups);
     groupsFeed.detach();
     groupsBackground.dispose();
     groupsMap.dispose();
@@ -1852,8 +1876,8 @@ class _CacheAppState extends State<CacheApp> {
     );
   }
 
-  /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (not in a browser: no groups there).
-  Widget _withGroupInvites(Widget home) => plat.isWeb ? home : GroupInviteGate(env: groupsEnv, taps: plat.isAndroid ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
+  /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (a browser too: it shows the same prompt).
+  Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, taps: (plat.isAndroid || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
 }
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {

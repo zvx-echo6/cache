@@ -40,6 +40,8 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// Shows a notification for a Nearby group invite (Android only). [expires] ends it by itself. Returns false when it could not be shown.
   Future<bool> showGroupInvite({required String id, required String title, required String body, DateTime? expires}) async {
+    // A browser shows its own notification (browser_notification.dart); a tap brings the invite up like the phone's does.
+    if (plat.isWeb) return showBrowserNotification(title: title, body: body, tag: groupInvitePayload(id), quiet: false, extreme: false, onTap: () => _inviteTaps.add(id));
     if (!plat.isAndroid) return false;
     try {
       await init();
@@ -73,6 +75,7 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// Shows a notification for a member arriving in a town or landing (Android and iPhone; on the iPhone the notification permission is the one the group changes ask for). Returns false when it could not be shown.
   Future<bool> showGroupPlace({required String id, required String title, required String body}) async {
+    if (plat.isWeb) return showBrowserNotification(title: title, body: body, tag: 'place:$id', quiet: false, extreme: false, onTap: () {});
     if (!plat.isAndroid && !plat.isIOS) return false;
     try {
       await init();
@@ -119,6 +122,19 @@ class LocalAlertNotifier implements AlertNotifier {
   /// Shows a notification for a change in a group (Android only). With [request] it asks about that join request and carries the
   /// buttons Approve and Reject (they open Cache and send the answer). Returns false when it could not be shown.
   Future<bool> showGroupChange({required String id, required String title, required String body, String? request}) async {
+    // A browser has no action buttons here: a tap on a join request opens the app, where the request's card has Approve and Reject.
+    if (plat.isWeb) {
+      return showBrowserNotification(
+        title: title,
+        body: body,
+        tag: id,
+        quiet: false,
+        extreme: false,
+        onTap: () {
+          if (request != null) _requestTaps.add(GroupRequestTap(request, null));
+        },
+      );
+    }
     if (!plat.isAndroid && !plat.isIOS) return false;
     try {
       await init();
