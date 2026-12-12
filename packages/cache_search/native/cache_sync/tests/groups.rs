@@ -3162,3 +3162,26 @@ fn a_removal_with_an_approval_the_others_would_refuse_is_not_made_and_the_key_st
         x.close();
     }
 }
+
+/// Turning Groups off is kept only once it is saved: when the save fails the call fails and nothing changes, and a retry saves it (it
+/// is not told "already off" without writing).
+#[test]
+fn turning_groups_off_when_it_cannot_be_saved_changes_nothing_and_a_retry_saves_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let open = || {
+        let cfg: Config = serde_json::from_value(json!({"dir": dir, "name": "Desk", "reticulum": false, "interval_secs": 5, "reserve_bytes": 0})).unwrap();
+        SyncEngine::open(cfg).unwrap()
+    };
+    let a = open();
+    // A folder where the save writes its temporary file: the save fails.
+    std::fs::create_dir_all(dir.join("groups.tmp")).unwrap();
+    assert!(a.call("groups_set_enabled", &json!({"on": false})).is_err());
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], false, "not off when it was not saved");
+    std::fs::remove_dir(dir.join("groups.tmp")).unwrap();
+    assert_eq!(call(&a, "groups_set_enabled", json!({"on": false})), json!({"ok": true, "off": true}));
+    a.close();
+    let a = open();
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], true, "the retry was saved");
+    a.close();
+}

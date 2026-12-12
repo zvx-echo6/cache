@@ -671,8 +671,12 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         if s.off == !on {
             return Ok(json!({"ok": true, "off": s.off}));
         }
+        // Saved first: the flag changes here only once it is on disk, so a save that fails leaves it as it was and a retry writes it.
         s.off = !on;
-        inner.groups.save(&s)?;
+        if let Err(e) = inner.groups.save(&s) {
+            s.off = on;
+            return Err(e);
+        }
     }
     if !on {
         *inner.groups.pos.fix.lock().unwrap() = None;
