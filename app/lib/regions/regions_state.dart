@@ -542,14 +542,19 @@ class RegionsState extends ChangeNotifier {
     this.spaceOf,
     this.syncedWithOtherDevice,
     DateTime Function()? clock,
+    RegionsShareStore? shareStore,
   }) : _ownsPackDownloader = packDownloader == null,
        _clock = clock ?? DateTime.now,
+       _shareOverride = shareStore,
        _opener = opener ?? openRealRegions,
        _packDownloader = packDownloader ?? ZimDownloader(diagnostics: diagnostics);
 
   final DataPolicy policy;
   final DiagnosticRecorderGetter? diagnostics;
   final DateTime Function() _clock;
+
+  /// The tests' stand-in for the share files (the browser's, on the VM).
+  final RegionsShareStore? _shareOverride;
 
   /// Whether a region deleted here is deleted on other devices too: the Maps share is on and at least one device is linked. It
   /// decides whether the delete asks with the line "Deleting this will delete this from all synced devices." (null: not synced).
@@ -620,7 +625,7 @@ class RegionsState extends ChangeNotifier {
   String? _routingKey;
 
   /// This device's share of its regions with linked devices (regions_share.dart), once the region engine has opened and named it.
-  RegionsShare? _share;
+  RegionsShareStore? _share;
 
   /// The regions linked devices share and nobody has deleted since (a delete shared by any device, this one's too, ends one added before it).
   List<PeerRegion> _peers = const [];
@@ -692,7 +697,8 @@ class RegionsState extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (!plat.isWeb) _share = RegionsShare(Directory('${(await supportDir()).path}/regions'));
+    // A browser reads and writes the same share files through the server's files.
+    _share = _shareOverride ?? (plat.isWeb ? AppFsRegionsShare(_webFs) : RegionsShare(Directory('${(await supportDir()).path}/regions')));
     await _applyPolicy();
     unawaited(migrateOldDownloads().catchError((_) {}));
     _net = policy.probe.changes.listen((_) => _applyPolicy().catchError((_) {}));
@@ -1675,7 +1681,7 @@ class RegionsState extends ChangeNotifier {
     }
     if (everywhere) {
       try {
-        _share?.recordDelete(id);
+        await _share?.recordDelete(id);
       } catch (_) {}
     }
     _peers = [for (final p in _peers) if (p.id != id) p];
@@ -2164,8 +2170,8 @@ class RegionsState extends ChangeNotifier {
     final sh = _share;
     if (sh == null || _applying) return;
     try {
-      final peers = sh.readPeers();
-      final deletes = sh.readDeletes();
+      final peers = await sh.readPeers();
+      final deletes = await sh.readDeletes();
       _peers = [for (final p in peers) if (!deletes.any((d) => d.id == p.id && d.ends(p.added))) p];
       // A region of kind "area" that an earlier version adopted from a store this device did not download (the other device's file
       // landed in its live store) is the other device's: it is listed once, with the region that device shares; and one whose areas
@@ -2192,7 +2198,7 @@ class RegionsState extends ChangeNotifier {
           _applying = false;
         }
       }
-      sh.writeOwn(_shareOut());
+      await sh.writeOwn(_shareOut());
     } catch (_) {}
   }
 

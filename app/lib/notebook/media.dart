@@ -9,7 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../app_fs.dart';
-import '../browse/web/local_files.dart' show pickLocalFile, pickLocalFiles;
+import '../browse/web/local_files.dart' show LocalFile, pickLocalFile, pickLocalFiles;
 import '../platform.dart' as plat;
 import '../pdf/pdf_address.dart' show looksLikePdf;
 import 'save_bytes.dart';
@@ -75,16 +75,21 @@ Future<NbPhoto?> addPhoto(NotebookState nb, {required bool camera}) async {
   return storePhoto(nb, await x.readAsBytes());
 }
 
+/// A file from the computer the browser is on (chosen, or dropped on the entry) kept in the Notebook's media folder on the server.
+Future<NbFile> attachLocalFile(NotebookState nb, LocalFile picked) async {
+  final bytes = await picked.readAll();
+  final id = newMediaId();
+  await nb.webFs.writeBytesAtomic(AppRoot.support, NotebookState.attachedRel(id), bytes);
+  return NbFile(id: id, name: picked.name, bytes: bytes.length);
+}
+
 /// A file from the phone (a scan, a PDF) copied into the Notebook's media folder with its own name.
 Future<NbFile?> addFile(NotebookState nb) async {
   if (plat.isWeb) {
     // The browser's own chooser (call it straight from the tap); the bytes are written on the server.
     final picked = await pickLocalFile();
     if (picked == null) return null;
-    final bytes = await picked.readAll();
-    final id = newMediaId();
-    await nb.webFs.writeBytesAtomic(AppRoot.support, NotebookState.attachedRel(id), bytes);
-    return NbFile(id: id, name: picked.name, bytes: bytes.length);
+    return attachLocalFile(nb, picked);
   }
   final picked = await FilePicker.pickFile();
   if (picked == null || picked.path == null) return null;

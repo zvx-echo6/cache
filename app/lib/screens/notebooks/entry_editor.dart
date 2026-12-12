@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../browse/web/file_drop_zone.dart';
+import '../../browse/web/local_files.dart' show LocalFile;
 import '../../layout/adaptive.dart' show ReadingWidth;
 import '../../notebook/markdown_text.dart';
 import '../../notebook/media.dart';
@@ -19,7 +21,10 @@ import 'quick_add_sheet.dart' show deleteWithUndo;
 /// formatted as it is typed; a checklist is `- [ ]` lines in it); then only what applies: the notebook's fields when it has
 /// some, photos, the documents once something is attached, the place, Private. Saves as you type: a new entry is an unfinished draft until Done; [x] keeps it.
 class EntryEditor extends StatefulWidget {
-  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.onShowOnMap});
+  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.onShowOnMap, this.dropListener});
+
+  /// The tests' stand-in for the browser's drop listener; null listens to the page.
+  final DropListenerMaker? dropListener;
 
   /// Obsidian and Logseq: an entry imported from a note by its tag offers "Stop syncing this note"; one that stopped shows the
   /// sync-off icon. Null leaves both out.
@@ -208,6 +213,21 @@ class _EntryEditorState extends State<EntryEditor> {
     }
   }
 
+  /// Files dropped on the page are attached as the Attach file chooser attaches them (a folder dropped brings its files).
+  Future<void> _dropped(List<LocalFile> files) async {
+    try {
+      for (final file in files) {
+        final f = await attachLocalFile(widget.notebook, file);
+        if (!mounted) return;
+        _addedFiles.add(f);
+        _files = [..._files, f];
+        _changed();
+      }
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not attach the file: $e')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final k = context.t;
@@ -217,7 +237,11 @@ class _EntryEditorState extends State<EntryEditor> {
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _close(done: false);
       },
-      child: Scaffold(
+      child: FileDropZone(
+        label: 'Drop to attach to this entry',
+        onFiles: _dropped,
+        makeListener: widget.dropListener ?? realDropListener,
+        child: Scaffold(
         appBar: AppBar(
           leading: IconButton(key: const ValueKey('editor-close'), tooltip: 'Close', icon: const Icon(Icons.close), onPressed: () => _close(done: false)),
           title: InkWell(
@@ -378,6 +402,7 @@ class _EntryEditorState extends State<EntryEditor> {
         ),
         ),
       ),
+        ),
     );
   }
 }
