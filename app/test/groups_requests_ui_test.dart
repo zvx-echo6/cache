@@ -29,9 +29,9 @@ class _Sink implements GroupChangeSink {
 void main() {
   testWidgets('the approve card says "Anyone else can answer" only when another member can answer too', (tester) async {
     final g = await GroupsRig.create(tester);
-    // Two members: this device is the only one who can answer.
-    g.fake.add('g1', 'LinkTest', who: [member('me', 'Pixel', admin: true, me: true), member('iph', 'iPhone')]);
-    g.fake.joinRequests.add(joinRequest('r1', 'Android device'));
+    // This device is the only member: nobody else can answer.
+    g.fake.add('g1', 'LinkTest', who: [member('me', 'Pixel', admin: true, me: true)]);
+    g.fake.joinRequests.add(joinRequest('r1', 'Android device', groupName: 'LinkTest'));
     await g.start(tester);
     await _show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     expect(find.text('Let Android device join LinkTest?'), findsOneWidget);
@@ -58,7 +58,7 @@ void main() {
 
   testWidgets('the notification for a request carries the "anyone else" line only when another member can answer', (tester) async {
     final g = await GroupsRig.create(tester);
-    g.fake.add('g1', 'LinkTest', who: [member('me', 'Pixel', admin: true, me: true), member('iph', 'iPhone')]);
+    g.fake.add('g1', 'LinkTest', who: [member('me', 'Pixel', admin: true, me: true)]);
     g.fake.add('g2', 'Trio', who: [member('me', 'Pixel', admin: true, me: true), member('mom', 'Mom'), member('kid', 'Kid')]);
     await g.start(tester);
     final sink = _Sink();
@@ -117,6 +117,7 @@ void main() {
     g.fake.add('g1', 'LinkTest', who: [member('me', 'iPhone', me: true), member('px', 'Pixel', admin: true)]);
     g.fake.bump();
     await g.groups.refresh();
+    await g.settle(tester);
     expect(g.groups.requests, isEmpty);
     await g.dispose(tester);
   });
