@@ -525,3 +525,31 @@ class PendingJoin {
 
   static List<PendingJoin> listFrom(Map<String, dynamic> answer) => [for (final a in (answer['joining'] as List?) ?? const []) PendingJoin.fromJson(a)];
 }
+
+/// The place a device without GPS (Cache on Linux) has been told it is in (`device_location`): shared with groups like a phone's
+/// position.
+class FixedLocation {
+  const FixedLocation({required this.lat, required this.lon, this.label});
+
+  final double lat;
+  final double lon;
+  final String? label;
+
+  /// The coordinates as shown when there is no name.
+  String get coords => '${lat.toStringAsFixed(5)}, ${lon.toStringAsFixed(5)}';
+
+  /// The name, or the coordinates.
+  String get display => (label != null && label!.trim().isNotEmpty) ? label! : coords;
+
+  static FixedLocation? fromJson(Object? json) {
+    if (json is! Map || json['lat'] is! num || json['lon'] is! num) return null;
+    final l = json['label'];
+    return FixedLocation(lat: (json['lat'] as num).toDouble(), lon: (json['lon'] as num).toDouble(), label: l is String && l.isNotEmpty ? l : null);
+  }
+
+  @override
+  bool operator ==(Object other) => other is FixedLocation && other.lat == lat && other.lon == lon && other.label == label;
+
+  @override
+  int get hashCode => Object.hash(lat, lon, label);
+}

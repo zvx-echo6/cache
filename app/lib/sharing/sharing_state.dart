@@ -651,6 +651,17 @@ class SharingState extends ChangeNotifier {
     if (at != null) 't': at.millisecondsSinceEpoch,
   });
 
+  /// Cache on Linux only (a browser): the fixed place the server has been told it is in, or null. The server gives it to the groups
+  /// it shares with as this device's position; a phone uses its GPS and never asks.
+  Future<FixedLocation?> deviceLocation() async => FixedLocation.fromJson((await _call('device_location'))['location']);
+
+  /// Cache on Linux only: sets the server's fixed place. Answers it as saved (the server checks the ranges and the name's length).
+  Future<FixedLocation?> setDeviceLocation(double lat, double lon, {String? label}) async =>
+      FixedLocation.fromJson((await _call('device_location_set', {'lat': lat, 'lon': lon, if (label != null && label.trim().isNotEmpty) 'label': label.trim()}))['location']);
+
+  /// Cache on Linux only: forgets the server's fixed place (the groups stop being given one).
+  Future<void> clearDeviceLocation() => _call('device_location_clear');
+
   /// The location events (arrived, landed, stops) of [group], or of every group when it is null: those changed after [since] when it is
   /// given; with [baseline] none, only the number to ask "since" from later.
   Future<GroupPlaceEvents> groupPlaceEvents({String? group, int? since, bool baseline = false}) async => GroupPlaceEvents.fromJson(await _driver.callQuiet('group_place_events', {

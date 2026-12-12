@@ -23,10 +23,9 @@ const Map<String, String> serverOnly = {
   // Keys: the host handles these itself and never gives a browser the values.
   'set_secrets': 'keys are handled on the server only (SharingHost.secretMethods)',
   'take_secrets': 'keys are handled on the server only (SharingHost.secretMethods)',
-  // Decision for Matt: a browser's position is the browser's, not this server's. The web app does not feed one (main.dart groupsEnv has no
-  // location in a browser), so the call is never made; allow it only with the approved static-location feature (a fixed place for a device
-  // without GPS).
-  'group_report_position': 'a browser sends no position for the server; wait for static-location (Matt to decide)',
+  // A browser's position is the browser's, not this server's, so a browser never sends one. The server gives its own fixed place (static-location:
+  // device_location_set, allowed below) to the engine itself, through the trusted path, for a device without GPS.
+  'group_report_position': 'a browser sends no position; the host reports the server\'s fixed place (device_location_set) itself, trusted',
 };
 
 /// The engine method names the app's sharing code asks for: `_call('x'`, `_driver.call('x'` / `callQuiet('x'` and any
@@ -59,6 +58,15 @@ void main() {
     final calls = appCalls(lib);
     final gap = [for (final e in calls.entries) if (!SharingHost.browserMethods.contains(e.key) && !serverOnly.containsKey(e.key)) '${e.key} (${e.value.join(', ')})']..sort();
     expect(gap, isEmpty, reason: 'These methods are called by the app but a browser is refused them ("Not available from a browser"), so the feature fails on Linux. Allow them in SharingHost.browserMethods or add them to serverOnly with a reason:\n${gap.join('\n')}');
+  });
+
+  test('the fixed-location methods are allowed for a browser on purpose, and the app calls each of them', () {
+    final calls = appCalls(lib);
+    expect(SharingHost.deviceLocationMethods, {'device_location', 'device_location_set', 'device_location_clear'});
+    for (final m in SharingHost.deviceLocationMethods) {
+      expect(SharingHost.browserMethods, contains(m));
+      expect(calls.keys, contains(m), reason: '$m is called by the app (sharing_state.dart)');
+    }
   });
 
   test('server-only methods are never also allowed for a browser, and each has a reason', () {

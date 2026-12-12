@@ -16,6 +16,9 @@ import 'sync_fake.dart';
 class GroupsFake extends FakeSync {
   int rev = 1, positionsRev = 1;
 
+  /// The server's fixed place (Cache on Linux): {lat, lon, label?}, or null.
+  Map<String, Object?>? deviceLocation;
+
   /// The time the fake's codes expire from (a render fixes it).
   DateTime Function() clock = DateTime.now;
 
@@ -225,6 +228,18 @@ class GroupsFake extends FakeSync {
         return {'ok': true};
       case 'group_report_position':
         return super.call(method, args);
+      case 'device_location':
+        calls.add(method);
+        return {'location': deviceLocation};
+      case 'device_location_set':
+        await super.call(method, args);
+        final label = args['label'];
+        deviceLocation = {'lat': args['lat'], 'lon': args['lon'], if (label is String && label.isNotEmpty) 'label': label};
+        return {'ok': true, 'location': deviceLocation};
+      case 'device_location_clear':
+        await super.call(method, args);
+        deviceLocation = null;
+        return {'ok': true, 'location': null};
       case 'group_place_settings':
         await super.call(method, args);
         if (args['arrival_notices'] != null) arrivalNotices[args['group']! as String] = args['arrival_notices']! as bool;
