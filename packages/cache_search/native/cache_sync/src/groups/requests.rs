@@ -302,7 +302,14 @@ impl Inner {
             ReqKind::Remove => (dev, "", head.member(&dev?)?.added_at),
             _ => (dev, "", 0),
         };
-        Some(Approval::sign(&self.device, gid, r.kind.approval_kind(), dev, name, since, head.version, &r.id))
+        #[allow(unused_mut)]
+        let mut base = head.version;
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("group-approval-base-off").exists() {
+            // Test hook: an approval made against a roster far from this one (too far for any member to take).
+            base += 100;
+        }
+        Some(Approval::sign(&self.device, gid, r.kind.approval_kind(), dev, name, since, base, &r.id))
     }
 
     /// The members that are not `skip`, as targets for a notice.
@@ -464,10 +471,18 @@ impl Inner {
             s.get(&gid).ok_or_else(|| anyhow!("no such group"))?.chain.head().clone()
         };
         if head.member(&dev).is_some() {
+            #[cfg(feature = "test-hooks")]
+            if let Ok(d) = std::fs::read_to_string(self.dir.join("group-remove-during-ask")) {
+                // Test hook: the device is removed between the look above and the answer.
+                let _ = remove_now(self, &json!({"group": hex(&gid), "dev": d.trim()}), None);
+            }
             // In already: the group as it is now. The caller checked the device's own signature, so this is the member asking; nothing
-            // changes.
+            // changes. Looked at again under the lock the answer is made under: a device removed meanwhile is not added back, it asks
+            // like any other.
             let by = self.groups.requests.lock().unwrap().iter().rfind(|r| r.host == me.to_string() && r.dev == dev.to_string() && r.group == hex(&gid) && r.state == ReqState::Approved).and_then(|r| r.by_name.clone());
-            return self.admit(gid, dev, rid, vouch, name, by, None).map(|r| r.0);
+            if let Some(reply) = self.group_for_member(gid, &dev, by)? {
+                return Ok(reply);
+            }
         }
         if head.member(&me).is_none() {
             bail!("this device is not in that group");
@@ -611,6 +626,13 @@ impl Inner {
             }
             if r.state != ReqState::Pending {
                 return Ok(false);
+            }
+            // The device left or was removed after the request was made: the request no longer stands (joining again needs a new one).
+            if r.spent && matches!(r.kind, ReqKind::Join | ReqKind::Add) {
+                r.state = ReqState::Expired;
+                r.decided = Some(self.code_now());
+                self.save_requests(&reqs);
+                bail!("that request no longer stands: the device left or was removed after it asked");
             }
             // A yes carries the member's signed approval, which goes with the change so every member can check it. A yes without one (an
             // older Cache) cannot be used: the request stays open for another member.

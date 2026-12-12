@@ -468,6 +468,9 @@ fn withdraw_sig_bytes(dest: &[u8; 16], dev: &PublicKey, request: &str) -> Vec<u8
     d
 }
 
+/// What a change is refused with when the approval it would carry does not fit the group as this device holds it now.
+const NOT_FITTING: &str = "that approval does not fit the group as it is now (it is too old, or for another membership)";
+
 /// What an older Cache that asks to join, or polls, without a signature is told.
 pub(crate) const UPDATE_TO_JOIN: &str = "Update Cache on this device to join this group";
 
@@ -575,6 +578,15 @@ pub(crate) fn check_identity(peer: &PublicKey, stored_dest: &str, reply: &[u8], 
         Some(d) if d.eq_ignore_ascii_case(stored_dest) => Ok((rid, vouch)),
         _ => bail!("the device's identity does not match its Reticulum address"),
     }
+}
+
+/// The proofs `g` holds and `approval`, for the change about to be made with it.
+fn proofs_with(g: &GroupState, approval: Option<&Approval>) -> Proofs {
+    let mut known = g.proofs.clone();
+    if let Some(a) = approval {
+        known.extend(&Proofs { approvals: vec![a.clone()], leaves: Vec::new() });
+    }
+    known
 }
 
 /// The names to give with a group's rosters (to a member, or a device joining): the names this device holds for the head's members,
@@ -837,6 +849,10 @@ fn rename_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
             return Ok(json!({"ok": true, "version": head.version}));
         }
         let next = head.next(&name, head.epoch, head.members.clone(), &inner.device, now_ms());
+        // Checked here as every member will check it (see `cache_groups::approval`): a change they would refuse is not made.
+        if approval.is_some() && !inner.approvals_lax() {
+            proofs_with(g, approval).check(&head, &next).map_err(|_| anyhow!(NOT_FITTING))?;
+        }
         g.chain.push(next).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
         g.chain.trim(CHAIN_KEEP);
         if let Some(a) = approval {
@@ -1896,6 +1912,20 @@ impl Inner {
         Ok(reply)
     }
 
+    /// The group as it is now for `dev`, when the head lists it (checked and built under one lock, so a removal made meanwhile is never
+    /// undone: nothing is added here). None when it is not a member.
+    pub(super) fn group_for_member(&self, gid: GroupId, dev: &PublicKey, by: Option<String>) -> Result<Option<Vec<u8>>> {
+        let me = self.device.public();
+        let my_name = self.saved.lock().unwrap().name.clone();
+        let s = self.groups.saved.lock().unwrap();
+        let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
+        if g.chain.head().member(dev).is_none() {
+            return Ok(None);
+        }
+        let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
+        Ok(Some(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs.clone(), names: names_to_give(g, &me, &my_name) })?))
+    }
+
     /// Signs the next roster with `dev` in it (nothing changes when it is a member already) and gives back the rosters and the key, and
     /// when the membership the device has in the head began (its `added_at`: what an approved request's admission is bound to).
     #[allow(clippy::too_many_arguments)]
@@ -1918,6 +1948,10 @@ impl Inner {
             if added {
                 let op = PendingOp { by: me, t: now, op: Op::Add(member) };
                 let applied = apply(&head, &[op], &[], &self.device, now).map_err(|err| anyhow!("could not make the new member list: {err}"))?.ok_or_else(|| anyhow!("nothing to add"))?;
+                // Checked here as every member will check it (see `cache_groups::approval`): an add they would refuse is not made.
+                if approval.is_some() && !self.approvals_lax() {
+                    proofs_with(g, approval).check(&head, &applied.roster).map_err(|_| anyhow!(NOT_FITTING))?;
+                }
                 g.chain.push(applied.roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
                 g.chain.trim(CHAIN_KEEP);
                 if let Some(a) = approval {
@@ -2069,6 +2103,13 @@ fn remove_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
             bail!("that device is not in the group");
         }
         let op = PendingOp { by: me, t: now_ms(), op: Op::Remove(dev) };
+        // Checked here as every member will check it (see `cache_groups::approval`): a removal they would refuse (an approval too old,
+        // or for another membership) is not made, so this device never rotates the key for a roster the others do not take.
+        if approval.is_some() && !inner.approvals_lax() {
+            if let Some(next) = apply(&head, std::slice::from_ref(&op), &[], &inner.device, now_ms()).map_err(|e| anyhow!("could not make the new member list: {e}"))? {
+                proofs_with(g, approval).check(&head, &next.roster).map_err(|_| anyhow!(NOT_FITTING))?;
+            }
+        }
         let (gone, rotated) = inner.commit_ops(g, &[op], &[])?.ok_or_else(|| anyhow!("nothing to remove"))?;
         if let Some(a) = approval {
             g.proofs.extend(&Proofs { approvals: vec![a.clone()], leaves: Vec::new() });

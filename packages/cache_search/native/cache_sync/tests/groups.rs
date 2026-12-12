@@ -3089,3 +3089,74 @@ fn clearing_the_location_drops_the_fix_at_once_and_closes_a_stop_without_its_pla
         x.close();
     }
 }
+
+/// A member that asks to join again (it is one already) is given the group as it is; if it is removed between the host's look and
+/// its answer, it is not added back: it asks like any other device.
+#[test]
+fn a_member_removed_while_it_asks_again_is_not_added_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), private_hub());
+    let d_id = id_of(&d);
+    let hook = tmp.path().join("a/group-remove-during-ask");
+    std::fs::write(&hook, &d_id).unwrap();
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let r = call(&d, "group_join_code", json!({"code": code}));
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(r["pending"], true, "D asks like any other device: {r}");
+    wait("A lists three", 60, || members_of(&a, &g) == 3);
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(members_of(&a, &g), 3, "D is not added back");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// A request to join made before the device was removed no longer stands: a yes to it afterwards lets nobody in.
+#[test]
+fn a_yes_to_a_request_made_before_the_device_was_removed_lets_nobody_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let (_, d_id) = link(&b, &d, "Phone", "Dancer");
+    // D asks A (with A's code) and waits; meanwhile B adds D (linked to it), and A removes D.
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("C holds the request", 60, || pending_at(&c, &req));
+    add(&b, &g, &d_id);
+    wait("A lists four", 60, || members_of(&a, &g) == 4);
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": d_id}));
+    wait("A lists three", 60, || members_of(&a, &g) == 3);
+    // C says yes to the old request: A does not add D back.
+    call(&c, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("A closes the request", 60, || !pending_at(&a, &req));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(members_of(&a, &g), 3);
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// The device that holds a removal checks it as every member will before it makes it: an approval too far from the roster (which the
+/// others would refuse) is not used, the key is not changed, and the request stays open.
+#[test]
+fn a_removal_with_an_approval_the_others_would_refuse_is_not_made_and_the_key_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), private_hub());
+    strict(tmp.path(), &["a", "b", "c", "d"]);
+    let d_id = id_of(&d);
+    let epoch = head(&a, &g)["epoch"].clone();
+    let req = call(&a, "group_remove", json!({"group": g, "dev": d_id}))["request"].as_str().unwrap().to_string();
+    wait("C holds the request", 60, || pending_at(&c, &req));
+    std::fs::write(tmp.path().join("c/group-approval-base-off"), "").unwrap();
+    call(&c, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("A logs that the removal was not made", 60, || kinds_of(&a, &g).iter().any(|k| k == "remove_failed"));
+    assert_eq!(members_of(&a, &g), 4);
+    assert_eq!(head(&a, &g)["epoch"], epoch, "the key did not change");
+    assert!(pending_at(&a, &req));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
