@@ -88,6 +88,10 @@ class DemoMapBackend implements MapBackend {
   }
 
   @override
+  Future<Map<String, dynamic>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async =>
+      {'version': 1, 'notes': <Map<String, dynamic>>[]};
+
+  @override
   Future<void> savePlace({required String name, required double lat, required double lon, String? label}) async {}
 
   @override

@@ -25,6 +25,7 @@ pub mod poi;
 pub mod source;
 pub mod schema;
 pub mod share;
+pub mod voice;
 
 pub use feed::{FeedSlot, PlacesFeed, PrepareAnswer};
 pub use geocoder::{GeoHit, Geocoder, HitKind, Nearest, PackGeocoder};

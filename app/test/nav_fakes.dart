@@ -204,6 +204,15 @@ class FakeBackend implements MapBackend {
     return progressQueue.removeAt(0);
   }
 
+  /// What [voiceNotes] answers; the notes of a canned test route.
+  Map<String, dynamic> voiceNotesReply = {'version': 1, 'notes': <Map<String, dynamic>>[]};
+
+  @override
+  Future<Map<String, dynamic>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async {
+    calls.add('voice_notes:$departEpochS:$travel:${hiddenPlaceIds.join(',')}');
+    return voiceNotesReply;
+  }
+
   @override
   Future<void> savePlace({required String name, required double lat, required double lon, String? label}) async {
     if (saveFails) throw const CacheSearchException('unsupported', 'no');

@@ -215,6 +215,9 @@ class SearchEngine {
   /// cs_map_progress: `{"route_id"|"route", "lat", "lon", ...}` as the raw JSON object.
   Map<String, dynamic> mapProgressRaw(Map<String, dynamic> request) => _object(_ok(_map.mapProgress(_h, jsonEncode(request))));
 
+  /// cs_map_voice_notes: `{"route": <route object>, "options": {"depart_epoch_s", "travel", "hidden_place_ids"}}` as the raw JSON object.
+  Map<String, dynamic> mapVoiceNotesRaw(Map<String, dynamic> request) => _object(_ok(_map.mapVoiceNotes(_h, jsonEncode(request))));
+
   MapSearchResponse mapSearch(Map<String, dynamic> request) => MapSearchResponse.fromJson(mapSearchRaw(request));
   MapRoute mapRoute(Map<String, dynamic> request) => MapRoute.fromJson(mapRouteRaw(request));
   MapProgress mapProgress(Map<String, dynamic> request) => MapProgress.fromJson(mapProgressRaw(request));

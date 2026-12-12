@@ -19,6 +19,10 @@ abstract class MapBackend {
 
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset, bool sendRoute});
 
+  /// The landmarks to name on [route] (the core's `map_voice_notes`), as its JSON: `{"version": 1, "notes": [...]}`. [departEpochS]
+  /// is when the trip starts, in Unix seconds. The app's own `VoiceNote` model parses the notes.
+  Future<Map<String, dynamic>> voiceNotes(MapRoute route, {required int departEpochS, String travel, List<String> hiddenPlaceIds});
+
   /// Saves a place to the user's saved places.
   Future<void> savePlace({required String name, required double lat, required double lon, String? label});
 
@@ -68,6 +72,10 @@ class CoreMapBackend implements MapBackend {
   @override
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset = false, bool sendRoute = false}) =>
       _core().mapProgress(route, lat: lat, lon: lon, accuracyM: accuracyM, now: now, reset: reset, sendRoute: sendRoute);
+
+  @override
+  Future<Map<String, dynamic>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) =>
+      _core().mapVoiceNotes(route, departEpochS: departEpochS, travel: travel, hiddenPlaceIds: hiddenPlaceIds);
 
   @override
   Future<void> savePlace({required String name, required double lat, required double lon, String? label}) async {

@@ -287,6 +287,23 @@ pub fn card_fields(raw: &str, lat: f64, lon: f64, now: i64) -> Option<Vec<(&'sta
     Some(out)
 }
 
+/// Whether a place with this `opening_hours` value is open at Unix time `t`, at its own position's local time. `None` when the
+/// value is not a plain weekly pattern the card can answer for (see [`analyze`]), when it is not `exact`, or when the zone of the
+/// position is unknown: an answer is given only when it can be trusted.
+pub fn open_at(raw: &str, lat: f64, lon: f64, t: i64) -> Option<bool> {
+    let r = analyze(raw).ok().filter(|r| r.exact)?;
+    let (_, off_min) = zone_at(lat, lon, t)?;
+    let local = t + off_min as i64 * 60;
+    let day = local.div_euclid(86_400);
+    let minute = (local.rem_euclid(86_400) / 60) as u32;
+    // 1970-01-01 was a Thursday; the week here starts on Monday.
+    let wd = (day + 3).rem_euclid(7) as usize;
+    let prev = (wd + 6) % 7;
+    let today = r.week[wd].iter().any(|[a, b]| minute >= *a as u32 && minute < *b as u32);
+    let from_yesterday = r.week[prev].iter().any(|[_, b]| *b as u32 > 1440 && minute + 1440 < *b as u32);
+    Some(today || from_yesterday)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +375,27 @@ mod tests {
         assert_eq!(o, -420);
         // North Idaho is on Pacific time.
         assert_eq!(zone_name_at(47.68, -116.78), Some("America/Los_Angeles"));
+    }
+
+    #[test]
+    fn open_at_reads_the_local_week() {
+        // Boise is on Mountain time (UTC-7 in December). 2026-12-14 is a Monday: 19:00 UTC is noon there, 07:30 UTC is 00:30.
+        let (lat, lon) = (43.6, -116.2);
+        let (noon, night) = (1_797_274_800, 1_797_233_400);
+        assert_eq!(open_at("Mo-Fr 09:00-17:00", lat, lon, noon), Some(true));
+        assert_eq!(open_at("Mo-Fr 09:00-17:00", lat, lon, night), Some(false));
+        assert_eq!(open_at("Su 09:00-17:00", lat, lon, noon), Some(false));
+        // 21:00 UTC Monday is 14:00; the same hour on Saturday (2026-12-19 21:00 UTC = 1_797_714_000) is a closed day
+        assert_eq!(open_at("Mo-Fr 09:00-17:00", lat, lon, 1_797_282_000), Some(true));
+        assert_eq!(open_at("Mo-Fr 09:00-17:00", lat, lon, 1_797_714_000), Some(false));
+        // a range past midnight runs on into the next morning: Saturday 01:00 local (2026-12-19 08:00 UTC) is still Friday's
+        assert_eq!(open_at("Fr 18:00-02:00", lat, lon, 1_797_667_200), Some(true));
+        assert_eq!(open_at("Fr 18:00-02:00", lat, lon, 1_797_681_600), Some(false));
+        // 24/7
+        assert_eq!(open_at("24/7", lat, lon, night), Some(true));
+        // what cannot be said exactly is not said
+        assert_eq!(open_at("Mo-Fr 09:00-17:00; PH off", lat, lon, noon), None);
+        assert_eq!(open_at("sunrise-sunset", lat, lon, noon), None);
+        assert_eq!(open_at("not hours", lat, lon, noon), None);
     }
 }
