@@ -400,7 +400,13 @@ class JoinRequest {
     this.byName,
     this.answered,
     this.expires,
+    this.host = '',
+    this.dev = '',
   });
+
+  /// The device id of the member that started it ('' when unknown) and of the device it is about (a removal's target; '' otherwise).
+  final String host;
+  final String dev;
 
   /// What `group_join_answer` takes as `request`.
   final String id;
@@ -449,6 +455,8 @@ class JoinRequest {
       hostName: j['host_name'] as String?,
       answered: j['answered'] as bool?,
       expires: _fromMillis(j['expires']),
+      host: j['host'] as String? ?? '',
+      dev: j['dev'] as String? ?? '',
     );
   }
 
