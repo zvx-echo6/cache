@@ -151,6 +151,45 @@ impl ModelStore {
     }
 }
 
+/// The version in a `cache-classifier-<version>.bin` file name.
+fn model_version(name: &str) -> Option<u32> {
+    name.strip_prefix("cache-classifier-")?.strip_suffix(".bin")?.parse().ok()
+}
+
+/// Puts the classifier models the app ships (`<web>/assets/assets/models/cache-classifier-<N>.bin`) into `<data>/models/`, the way the
+/// phone apps copy theirs out of their assets. A model is copied only when no file of the same or a higher version is there already, so
+/// nothing is overwritten or downgraded. It is written under a temporary name and renamed, so a half-written model never appears.
+/// Returns the file names it seeded.
+pub fn seed_models(data: &Path, web: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(web.join("assets").join("assets").join("models")) else { return vec![] };
+    let dest = data.join("models");
+    let mut seeded = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(n) = model_version(&name) else { continue };
+        if !e.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let have = std::fs::read_dir(&dest).ok().and_then(|d| d.flatten().filter_map(|f| model_version(&f.file_name().to_string_lossy())).max());
+        if have.is_some_and(|h| h >= n) {
+            continue;
+        }
+        let tmp = dest.join(format!("{name}.tmp"));
+        let done = std::fs::create_dir_all(&dest).and_then(|_| std::fs::copy(e.path(), &tmp)).and_then(|_| std::fs::rename(&tmp, dest.join(&name)));
+        match done {
+            Ok(()) => {
+                eprintln!("cache: classifier model {name} installed into {}", dest.display());
+                seeded.push(name);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("cache: could not install classifier model {name}: {err}");
+            }
+        }
+    }
+    seeded
+}
+
 /// Three letters of a title for a call number, skipping a leading "The", "A" or "An": `The Water Purification Handbook` is `WAT`.
 pub fn call_letters(title: &str) -> String {
     let words: Vec<&str> = title.split_whitespace().collect();
@@ -351,5 +390,35 @@ mod tests {
         assert_eq!(store.current().unwrap().version(), 2);
         std::fs::remove_file(d.0.join("models/cache-classifier-2.bin")).unwrap();
         assert!(store.current().is_none());
+    }
+
+    #[test]
+    fn seeding_copies_the_shipped_model_once_and_never_downgrades() {
+        let d = crate::TempDir::new("seed");
+        let web = d.0.join("web");
+        let shipped = web.join("assets/assets/models");
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(shipped.join("cache-classifier-2.bin"), b"two").unwrap();
+        std::fs::write(shipped.join("notes.txt"), b"x").unwrap();
+        let data = d.0.join("data");
+        // an empty data folder gets the model, and no temporary file is left
+        assert_eq!(seed_models(&data, &web), vec!["cache-classifier-2.bin".to_string()]);
+        assert_eq!(std::fs::read(data.join("models/cache-classifier-2.bin")).unwrap(), b"two");
+        let mut left: Vec<String> = std::fs::read_dir(data.join("models")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, vec!["cache-classifier-2.bin".to_string()]);
+        // the same version again changes nothing
+        std::fs::write(data.join("models/cache-classifier-2.bin"), b"mine").unwrap();
+        assert!(seed_models(&data, &web).is_empty());
+        assert_eq!(std::fs::read(data.join("models/cache-classifier-2.bin")).unwrap(), b"mine");
+        // a higher version already there is left alone and the older one is not added
+        let d2 = data.join("other");
+        std::fs::create_dir_all(d2.join("models")).unwrap();
+        std::fs::write(d2.join("models/cache-classifier-5.bin"), b"five").unwrap();
+        assert!(seed_models(&d2, &web).is_empty());
+        assert_eq!(std::fs::read(d2.join("models/cache-classifier-5.bin")).unwrap(), b"five");
+        assert!(!d2.join("models/cache-classifier-2.bin").exists());
+        // no shipped folder is not an error
+        assert!(seed_models(&data, &d.0.join("nowhere")).is_empty());
     }
 }

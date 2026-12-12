@@ -175,6 +175,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
     }
 
     config::make_folders(&data).map_err(|e| format!("{}: {e}", data.display()))?;
+    cache_server::libbuild::classify::seed_models(&data, &web);
     let tls_config = if use_tls {
         tls::ensure_cert(&data).map_err(|e| format!("certificate: {e}"))?;
         Some(tokio_rustls::TlsAcceptor::from(tls::server_config(&data).map_err(|e| format!("certificate: {e}"))?))
