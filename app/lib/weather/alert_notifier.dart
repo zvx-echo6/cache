@@ -38,11 +38,11 @@ class LocalAlertNotifier implements AlertNotifier {
   /// The Android channel for group invites ("Group invites"): its own, so the person can tune it in system settings.
   static const kGroupInviteChannel = 'cache-group-invites';
 
-  /// Shows a notification for a Nearby group invite (Android only). [expires] ends it by itself. Returns false when it could not be shown.
+  /// Shows a notification for a Nearby group invite (Android and iPhone). [expires] ends it by itself on Android; on the iPhone it stays until the invite is answered or cancelled. Returns false when it could not be shown.
   Future<bool> showGroupInvite({required String id, required String title, required String body, DateTime? expires}) async {
     // A browser shows its own notification (browser_notification.dart); a tap brings the invite up like the phone's does.
     if (plat.isWeb) return showBrowserNotification(title: title, body: body, tag: groupInvitePayload(id), quiet: false, extreme: false, onTap: () => _inviteTaps.add(id));
-    if (!plat.isAndroid) return false;
+    if (!plat.isAndroid && !plat.isIOS) return false;
     try {
       await init();
       final left = expires?.difference(DateTime.now());
@@ -62,6 +62,7 @@ class LocalAlertNotifier implements AlertNotifier {
             category: AndroidNotificationCategory.event,
             timeoutAfter: left != null && left > Duration.zero ? left.inMilliseconds : null,
           ),
+          iOS: DarwinNotificationDetails(presentSound: true, interruptionLevel: InterruptionLevel.active),
         ),
       );
       return true;
@@ -104,7 +105,7 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// Takes a group invite's notification away.
   Future<void> cancelGroupInvite(String id) async {
-    if (!plat.isAndroid) return;
+    if (!plat.isAndroid && !plat.isIOS) return;
     try {
       await init();
       await _plugin.cancel(id: id.hashCode & 0x7fffffff);
