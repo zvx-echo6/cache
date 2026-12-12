@@ -141,11 +141,10 @@ fn a_group_is_made_and_linked_devices_are_added_at_once() {
         }
         assert!(m.iter().all(|r| r["added_at"].as_u64().unwrap() > 0));
     }
-    // B knows names only of devices it is linked to: A (linked) and itself.
-    let mb = call(&b, "group_members", json!({"group": g}))["members"].as_array().unwrap().clone();
-    let name_of = |id: &str| mb.iter().find(|r| r["dev"] == id).unwrap()["name"].clone();
-    assert_eq!(name_of(&a_id), "Desk");
-    assert_eq!(name_of(&c_id), Value::Null);
+    // B names A (linked) by its link, and C (not linked to B) by the name C joined with, kept with the group.
+    let name_at_b = |id: &str| call(&b, "group_members", json!({"group": g}))["members"].as_array().unwrap().iter().find(|r| r["dev"] == id).unwrap()["name"].clone();
+    assert_eq!(name_at_b(&a_id), "Desk");
+    wait("B names C", 30, || name_at_b(&c_id) == "Tablet");
     // B asks C, which it is not linked to, for the roster: answered as a group member.
     let r = call(&b, "test_group_fetch", json!({"group": g, "from": c_id}));
     assert_eq!(r["ok"], true);
@@ -2874,6 +2873,36 @@ fn the_removals_given_with_a_groups_rosters_are_only_that_groups() {
     assert_eq!(removed(&work)[&e_id], a_id.as_str(), "Work's own removal is given");
     assert!(removed(&g).get(&e_id).is_none(), "Family is not told of a removal from Work");
     for x in [a, b, e] {
+        x.close();
+    }
+}
+
+/// A member this device is not linked to is shown by the name it gave when it joined, after a restart too; and a device that joins
+/// learns the names of members it is not linked to.
+#[test]
+fn members_not_linked_to_this_device_are_shown_by_the_name_they_joined_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, d, g) = family_and_dancer_on(tmp.path(), hub.clone());
+    let name_at = |e: &SyncEngine, dev: &str| -> Option<Value> {
+        call(e, "group_members", json!({"group": g}))["members"].as_array().unwrap().iter().find(|m| m["dev"] == dev).cloned()
+    };
+    let d_id = id_of(&d);
+    // B and C are not linked to D: they name it as it named itself on joining.
+    for (x, who) in [(&b, "B"), (&c, "C")] {
+        wait(&format!("{who} names D"), 60, || name_at(x, &d_id).is_some_and(|m| m["name"] == "Dancer"));
+    }
+    // D is linked to nobody: it names every member.
+    for (x, name) in [(&a, "Desk"), (&b, "Phone"), (&c, "Tablet")] {
+        let row = name_at(&d, &id_of(x)).unwrap();
+        assert_eq!(row["name"], name, "{row}");
+        assert_eq!(row["same_name"], false);
+    }
+    // After a restart, B still names D.
+    b.close();
+    let b = engine_on(&tmp.path().join("b"), "Phone", hub);
+    assert_eq!(name_at(&b, &d_id).unwrap()["name"], "Dancer");
+    for x in [a, b, c, d] {
         x.close();
     }
 }

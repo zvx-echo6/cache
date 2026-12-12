@@ -504,6 +504,7 @@ impl Inner {
         self.expire_requests();
         let dev_s = dev.to_string();
         let expired = || Ok(br#"{"expired":true}"#.to_vec());
+        let my_name = self.saved.lock().unwrap().name.clone();
         let found = self.groups.requests.lock().unwrap().iter().find(|r| r.id == id && r.dev == dev_s && r.host == me && matches!(r.kind, ReqKind::Join | ReqKind::Add)).cloned();
         let Some(r) = found else { return expired() };
         let Ok(gid) = unhex::<16>(&r.group) else { return expired() };
@@ -522,7 +523,7 @@ impl Inner {
                     return expired();
                 }
                 let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
-                Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs.clone() })?)
+                Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs.clone(), names: names_to_give(g, &self.device.public(), &my_name) })?)
             }
         }
     }

@@ -4,8 +4,9 @@ use crate::hexs;
 use crate::key::KeyRing;
 use crate::approval::Proofs;
 use crate::ops::PendingOp;
-use crate::roster::{Chain, GroupId, Roster};
+use crate::roster::{Chain, GroupId, Roster, NAME_MAX};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -81,6 +82,9 @@ pub struct Activity {
     pub data: serde_json::Value,
 }
 
+/// The most names a group keeps ([`GroupState::names`]).
+pub const NAMES_MAX: usize = 256;
+
 /// One group as this device holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupState {
@@ -100,6 +104,10 @@ pub struct GroupState {
     /// ([`crate::approval`]).
     #[serde(default, skip_serializing_if = "Proofs::is_empty")]
     pub proofs: Proofs,
+    /// The names members gave when they joined (device id to name), as far as this device heard them: a member it is not linked to
+    /// is shown by its name, not as "a device". Advisory (each device names itself); at most [`NAMES_MAX`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
 }
 
 impl GroupState {
@@ -107,11 +115,27 @@ impl GroupState {
     pub fn new(first: Roster) -> io::Result<Self> {
         let keys = KeyRing::new(&first);
         let chain = Chain::new(first).map_err(invalid)?;
-        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default() })
+        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default(), names: BTreeMap::new() })
     }
 
     pub fn id(&self) -> GroupId {
         self.chain.head().group
+    }
+
+    /// Keeps the name `dev` gave: a name already held is kept unless `own` (the device itself said it). Whether it changed. A name that
+    /// is empty or longer than [`NAME_MAX`] bytes, or one past [`NAMES_MAX`] names, is not kept.
+    pub fn learn_name(&mut self, dev: &str, name: &str, own: bool) -> bool {
+        let name = name.trim();
+        if name.is_empty() || name.len() > NAME_MAX || (!self.names.contains_key(dev) && self.names.len() >= NAMES_MAX) {
+            return false;
+        }
+        match self.names.get(dev) {
+            Some(n) if n == name || !own => false,
+            _ => {
+                self.names.insert(dev.to_string(), name.to_string());
+                true
+            }
+        }
     }
 
     /// Adds a line to the activity log at `t` (Unix ms) and trims it to [`ACTIVITY_MAX`]; its number.
@@ -372,5 +396,22 @@ mod tests {
         v["groups"][0]["chain"]["rosters"][1]["epoch"] = 7.into();
         std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(Saved::load(&p).is_err());
+    }
+
+    /// A name heard for a member is kept (and saved with the group); another device cannot change it, the member itself can; an empty
+    /// or overlong name is not kept.
+    #[test]
+    fn a_members_name_is_kept_and_only_the_member_itself_changes_it() {
+        let (mut s, id) = sample();
+        let g = s.get_mut(&id).unwrap();
+        assert!(g.learn_name("dev1", " Sam's phone ", false));
+        assert!(!g.learn_name("dev1", "Not Sam", false));
+        assert!(g.learn_name("dev1", "Sam", true));
+        assert!(!g.learn_name("dev2", "   ", false));
+        assert!(!g.learn_name("dev2", &"x".repeat(NAME_MAX + 1), false));
+        assert_eq!(g.names.get("dev1").map(String::as_str), Some("Sam"));
+        assert_eq!(g.names.len(), 1);
+        let back: GroupState = serde_json::from_value(serde_json::to_value(&*g).unwrap()).unwrap();
+        assert_eq!(back.names, g.names);
     }
 }

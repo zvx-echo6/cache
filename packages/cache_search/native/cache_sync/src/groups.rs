@@ -38,7 +38,7 @@ use cache_groups::{apply, Approval, ApprovalKind, Chain, GroupId, GroupKey, Grou
 use cache_store::keys::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -285,7 +285,13 @@ impl Groups {
             .filter(|j| j.state != "joined" && (j.state == "waiting" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
             .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name })
             .collect();
-        let hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
+        let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
+        // The names members gave, kept with each group, so a member this device is not linked to is named in what it shows.
+        for g in &saved.groups {
+            for (d, n) in &g.names {
+                hints.entry(d.clone()).or_insert_with(|| n.clone());
+            }
+        }
         let gone: Vec<(GroupId, String, u64, String)> = local.gone.into_iter().filter(|g| now < g.t.saturating_add(30 * 24 * 60 * 60 * 1000)).filter_map(|g| Some((unhex::<16>(&g.group).ok()?, g.name, g.t, g.by))).collect();
         // What is still owed to other devices. A file that does not read is set aside (never deleted) and the queue starts empty.
         let notices_file = dir.join("group-notices.json");
@@ -386,6 +392,9 @@ struct AddBody {
     /// The approvals and leave notes of recent changes ([`cache_groups::approval`]).
     #[serde(default, skip_serializing_if = "Proofs::is_empty")]
     proofs: Proofs,
+    /// The names the members gave (device id to name; [`names_to_give`]), so the device that joins shows them by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    names: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -396,6 +405,9 @@ struct Rosters {
     removed: HashMap<String, String>,
     #[serde(default)]
     proofs: Proofs,
+    /// The names the members gave ([`names_to_give`]).
+    #[serde(default)]
+    names: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -549,6 +561,17 @@ pub(crate) fn check_identity(peer: &PublicKey, stored_dest: &str, reply: &[u8], 
         Some(d) if d.eq_ignore_ascii_case(stored_dest) => Ok((rid, vouch)),
         _ => bail!("the device's identity does not match its Reticulum address"),
     }
+}
+
+/// The names to give with a group's rosters (to a member, or a device joining): the names this device holds for the head's members,
+/// and its own. Never a name for a device the head does not list.
+fn names_to_give(g: &GroupState, me: &PublicKey, my_name: &str) -> BTreeMap<String, String> {
+    let head = g.chain.head();
+    let mut out: BTreeMap<String, String> = g.names.iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| d != *me && head.member(&d).is_some())).map(|(d, n)| (d.clone(), n.clone())).collect();
+    if !my_name.trim().is_empty() && head.member(me).is_some() {
+        out.insert(me.to_string(), my_name.to_string());
+    }
+    out
 }
 
 /// What a device that is no longer in a group is told of it (a farewell, or a reply to a device that asks for the rosters after it
@@ -744,15 +767,24 @@ fn list(inner: &Arc<Inner>) -> Value {
 fn members(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let gid = group_arg(args)?;
     let me = inner.device.public();
-    let head = inner.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().clone()).ok_or_else(|| anyhow!("no such group"))?;
+    let (head, names) = inner.groups.saved.lock().unwrap().get(&gid).map(|g| (g.chain.head().clone(), g.names.clone())).ok_or_else(|| anyhow!("no such group"))?;
     let saved = inner.saved.lock().unwrap();
-    let rows: Vec<Value> = head
+    // A member's name: this device's own; a linked device's; else the name it gave when it joined (kept with the group).
+    let named: Vec<(&Member, Option<String>)> = head
         .members
         .iter()
         .map(|m| {
             let id = m.dev.to_string();
-            let name = if m.dev == me { Some(saved.name.clone()) } else { saved.peers.iter().find(|p| p.id == id).map(|p| p.name.clone()) };
-            json!({"dev": id, "name": name, "admin": m.admin, "added_at": m.added_at, "this_device": m.dev == me})
+            let name = if m.dev == me { Some(saved.name.clone()) } else { saved.peers.iter().find(|p| p.id == id).map(|p| p.name.clone()).or_else(|| names.get(&id).cloned()) };
+            (m, name)
+        })
+        .collect();
+    // `same_name`: another member has the same name, so the app tells them apart.
+    let rows: Vec<Value> = named
+        .iter()
+        .map(|(m, name)| {
+            let same = name.as_ref().is_some_and(|n| named.iter().filter(|(_, o)| o.as_ref().is_some_and(|o| o.trim().eq_ignore_ascii_case(n.trim()))).count() > 1);
+            json!({"dev": m.dev.to_string(), "name": name, "same_name": same, "admin": m.admin, "added_at": m.added_at, "this_device": m.dev == me})
         })
         .collect();
     Ok(json!({"members": rows}))
@@ -850,7 +882,7 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
         (chain, g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?)
     };
     // The device takes it at once, without being asked; only then is the new roster kept here.
-    let body = serde_json::to_vec(&AddBody { rosters: chain.rosters().to_vec(), key, by: None, proofs: Proofs::default() })?;
+    let body = serde_json::to_vec(&AddBody { rosters: chain.rosters().to_vec(), key, by: None, proofs: Proofs::default(), names: BTreeMap::new() })?;
     e.rt.block_on(net.group_request(&peer, true, PATH_GROUP_ADD, body)).map_err(|err| anyhow!("the device did not take the group: {err:#}"))?;
     let version = {
         let mut s = inner.groups.saved.lock().unwrap();
@@ -1026,7 +1058,11 @@ impl Inner {
                 h.insert(d.clone(), b.clone());
             }
         }
-        self.adopt_rosters(group, &got.rosters, &got.proofs)
+        let adopted = self.adopt_rosters(group, &got.rosters, &got.proofs)?;
+        if from_member {
+            self.learn_names(group, from.parse::<PublicKey>().ok().as_ref(), &got.names);
+        }
+        Ok(adopted)
     }
 
     /// Takes in rosters another device gave: a run that follows on from one held here, checked link by link. Whether the head changed.
@@ -1254,6 +1290,7 @@ impl Inner {
             PATH_GROUP_ROSTER => {
                 let q: Query = serde_json::from_slice(body).map_err(|_| anyhow!("not a roster request"))?;
                 let gid = unhex::<16>(&q.group).map_err(|_| anyhow!("not a group id"))?;
+                let my_name = self.saved.lock().unwrap().name.clone();
                 let s = self.groups.saved.lock().unwrap();
                 let g = s.get(&gid).ok_or_else(|| anyhow!("unknown group"))?;
                 if g.chain.head().member(&asker).is_none() {
@@ -1267,7 +1304,7 @@ impl Inner {
                 // Who removed the devices that were in this group and are not listed any more, as far as this device knows (advisory,
                 // for the other's log): never a device removed from another group.
                 let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| g.chain.head().member(&d).is_none() && g.chain.rosters().iter().any(|r| r.member(&d).is_some()))).map(|(d, b)| (d.clone(), b.clone())).collect();
-                Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed, "proofs": g.proofs}))?)
+                Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed, "proofs": g.proofs, "names": names_to_give(g, &self.device.public(), &my_name)}))?)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
             PATH_GROUP_GONE => {
@@ -1387,11 +1424,12 @@ impl Inner {
                     let keys = cache_groups::KeyRing::from_keys(group, vec![add.key]);
                     let mut chain = chain;
                     chain.trim(CHAIN_KEEP);
-                    s.groups.push(GroupState { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Default::default(), activity: Vec::new(), proofs: add.proofs.clone() });
+                    s.groups.push(GroupState { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Default::default(), activity: Vec::new(), proofs: add.proofs.clone(), names: BTreeMap::new() });
                 }
             }
             self.groups.save(&s)?;
         }
+        self.learn_names(group, None, &add.names);
         self.groups_members_changed();
         self.note("Added to a group");
         Ok(group)
@@ -1576,6 +1614,40 @@ impl Inner {
         self.groups.hints.lock().unwrap().get(dev).cloned().or_else(|| self.saved.lock().unwrap().peers.iter().find(|p| p.id == dev).map(|p| p.name.clone()))
     }
 
+    /// Keeps the names given for the members of `group` (each device's own name, when `from` is that device, replaces the one held).
+    /// Names for devices the head does not list, or for this device, are not taken. Never call it with the groups lock held.
+    pub(super) fn learn_names(&self, group: GroupId, from: Option<&PublicKey>, names: &BTreeMap<String, String>) {
+        if names.is_empty() {
+            return;
+        }
+        let me = self.device.public();
+        let mut learned = Vec::new();
+        {
+            let mut s = self.groups.saved.lock().unwrap();
+            let Some(g) = s.get_mut(&group) else { return };
+            let head = g.chain.head().clone();
+            for (d, n) in names {
+                let Ok(dev) = d.parse::<PublicKey>() else { continue };
+                if dev == me || head.member(&dev).is_none() {
+                    continue;
+                }
+                if g.learn_name(d, n, from == Some(&dev)) {
+                    learned.push((d.clone(), g.names[d].clone()));
+                }
+            }
+            if !learned.is_empty() {
+                let _ = self.groups.save(&s);
+            }
+        }
+        let mut h = self.groups.hints.lock().unwrap();
+        for (d, n) in learned {
+            if h.len() >= HINTS_MAX {
+                h.clear();
+            }
+            h.insert(d, n);
+        }
+    }
+
     /// Keeps who removed `dev` (kept across a restart), so a member that only learns of the removal from a roster can still say "removed".
     pub(super) fn note_removed(&self, dev: &str, by: &str) {
         {
@@ -1595,6 +1667,10 @@ impl Inner {
 
     /// [`Inner::push_event`], with whether this device did it (it added the device): the log says so, and no notification is made for it.
     fn push_event_by(&self, group: GroupId, kind: &'static str, dev: &str, name: Option<String>, by_me: bool) {
+        // The name a device gave when it joined is kept with the group (and given to members that join later).
+        if let ("joined", Some(n)) = (kind, &name) {
+            self.learn_names(group, None, &BTreeMap::from([(dev.to_string(), n.clone())]));
+        }
         {
             let mut ev = self.groups.events.lock().unwrap();
             let q = ev.entry(group).or_default();
@@ -1804,6 +1880,7 @@ impl Inner {
         let me = self.device.public();
         let now = now_ms();
         let member = Member { dev, rid, vouch, admin: true, added_at: now, seniority: 0 };
+        let my_name = self.saved.lock().unwrap().name.clone();
         if !member.vouch_ok() {
             bail!("the device's identity is not signed by its device key");
         }
@@ -1827,7 +1904,7 @@ impl Inner {
             let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
             let version = g.chain.head().version;
             let since = g.chain.head().member(&dev).map_or(0, |m| m.added_at);
-            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs.clone() })?;
+            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs.clone(), names: names_to_give(g, &me, &my_name) })?;
             if added {
                 self.groups.save(&s)?;
             }
