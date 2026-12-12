@@ -175,10 +175,8 @@ pub(super) struct SavedGone {
     pub by_name: Option<String>,
 }
 
-/// How long a finished request of this device (and a removal notice) is kept: a day for requests, 30 days for removals.
+/// How long a finished request of this device is kept (a day; a removal notice is kept 30 days, see `Groups::open`).
 const JOINING_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
-const GONE_KEEP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-const REMOVED_LOG_MAX: usize = 200;
 
 pub(super) fn joining_state(s: &str) -> &'static str {
     match s {
