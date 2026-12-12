@@ -616,6 +616,8 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         #[cfg(feature = "test-hooks")]
         "test_group_take" => positions::test_take(inner, args),
         #[cfg(feature = "test-hooks")]
+        "test_group_signed_record" => positions::test_signed_record(inner, args),
+        #[cfg(feature = "test-hooks")]
         "test_group_notices" => {
             // What this device still owes: `{notices: [{kind, group, to: [dev..], tries, created_ms, next_ms}]}`.
             let q = inner.groups.notices.lock().unwrap();

@@ -13,7 +13,9 @@
 //! - A bundle that arrives is merged newest-wins ([`cache_groups::bundle::Table::ingest`]) if its sender is on the roster of the group it
 //!   names and it decodes; anything else is dropped without an answer. Bundles carry no group-key seal: each travels as an
 //!   opportunistic LXMF message encrypted to the one recipient and signed by the sender, and the receiver checks the sender
-//!   against the roster.
+//!   against the roster. Each record in it is also signed by the member it is about ([`bundle::encode_signed`], 3 to a bundle): a
+//!   record passed on by another member is taken only with that signature, checked against the roster, so no member can make up
+//!   another's place. Records from an older Cache (unsigned) are taken only from the member they are about, and never passed on.
 //! - A member that is no longer on the roster loses its records at once (every roster change reaches [`Inner::positions_sync`]).
 //! - The newest record of each member is saved in `groups/<id>/positions.json` (at most once a minute, and when the engine closes) and
 //!   put back at start: after a restart a member is shown as live while its record is under 30 minutes old, and as last known after.
@@ -153,6 +155,8 @@ impl Inner {
                 None => {
                     let seed = beat::slot_offset_ms(&g.id(), &self.device.public(), 1 << 40);
                     let mut table = Table::new(me, tags);
+                    // Every record is passed on with its member's own signature (and only then): see `positions_take`.
+                    table.set_signed(true);
                     // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
                     let back = self.positions_load(&g.id(), &mut table);
                     changed |= back > 0;
@@ -340,6 +344,7 @@ impl Inner {
             f
         });
         let before;
+        let sigs: HashMap<MemberTag, bundle::RecordSig>;
         let out = {
             let mut pg = self.groups.pos.groups.lock().unwrap();
             let Some(p) = pg.get_mut(&gid) else { return };
@@ -351,7 +356,9 @@ impl Inner {
             };
             before = p.beat.last;
             let inputs = Inputs { share: snap.share, fix, precision: snap.precision, one_hop: &one_hop, pick: rand::random(), now };
-            p.beat.run(&mut p.table, &inputs)
+            let out = p.beat.run(&mut p.table, &inputs);
+            sigs = out.iter().flat_map(|(_, rs)| rs.iter()).filter_map(|r| p.table.sig(&r.tag).map(|s| (r.tag, s))).collect();
+            out
         };
         let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: snap.version as u32, epoch: snap.epoch as u16 };
         let me_tag = member_tag(&me);
@@ -359,7 +366,16 @@ impl Inner {
         let mut sends = Vec::new();
         for (tag, records) in out {
             let Some((_, rid)) = snap.others.iter().find(|(t, _)| *t == tag) else { continue };
-            let Ok(plain) = bundle::encode(&header, &records) else { continue };
+            // Each record goes with the signature of the member it is about: this device signs its own; the others' came with theirs
+            // (the table passes on no record without one).
+            let signed: Vec<(bundle::Record, bundle::RecordSig)> = records
+                .iter()
+                .filter_map(|r| if r.tag == me_tag { Some((*r, bundle::sign_record(&self.device, &gid, r))) } else { sigs.get(&r.tag).map(|s| (*r, *s)) })
+                .collect();
+            if signed.is_empty() {
+                continue;
+            }
+            let Ok(plain) = bundle::encode_signed(&header, &signed) else { continue };
             carried_own |= records.iter().any(|r| r.tag == me_tag);
             self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
@@ -405,16 +421,33 @@ impl Inner {
             };
             g.id()
         };
-        let Ok((_, records)) = bundle::decode(payload) else {
+        let Ok((_, records)) = bundle::decode_any(payload) else {
             pos.dropped.fetch_add(1, Ordering::Relaxed);
             return;
+        };
+        let tag = member_tag(sender);
+        // A record is taken from the member it is about (the sender, proved by the LXMF signature), or passed on by another member when it
+        // carries the signature of the member it is about, checked against that member's key in the roster. A record passed on without
+        // one (an older Cache passes records on unsigned), or with one that does not check, is dropped: the member passing it on could
+        // have made it up. A record from its own member with a signature that does not check is dropped too, so it is never passed on.
+        let records: Vec<(bundle::Record, Option<bundle::RecordSig>)> = {
+            let s = self.groups.saved.lock().unwrap();
+            let Some(g) = s.get(&gid) else { return };
+            let devs: HashMap<MemberTag, PublicKey> = g.chain.head().members.iter().map(|m| (member_tag(&m.dev), m.dev)).collect();
+            records
+                .into_iter()
+                .filter(|(r, sig)| match (sig, devs.get(&r.tag)) {
+                    (Some(sig), Some(dev)) => bundle::record_signed_by(dev, &gid, r, sig),
+                    (None, _) => r.tag == tag,
+                    (Some(_), None) => false,
+                })
+                .collect()
         };
         let mut pg = pos.groups.lock().unwrap();
         let Some(p) = pg.get_mut(&gid) else { return };
         pos.received.fetch_add(1, Ordering::Relaxed);
-        let tag = member_tag(sender);
         let first = p.table.get(&tag).is_none();
-        if p.table.ingest(&records, self.code_now() / 1000) > 0 {
+        if p.table.ingest_signed(&records, self.code_now() / 1000) > 0 {
             pos.bump();
             p.dirty = true;
             // The first word from a member: it holds the group now, so what this device sent it before (if anything) may have been lost.
@@ -673,4 +706,27 @@ pub(super) fn test_take(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let payload = data_encoding::HEXLOWER.decode(args.get("payload").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("payload is required"))?.as_bytes())?;
     inner.groups_lxmf(rand::random(), from, &payload);
     Ok(json!({}))
+}
+
+/// Tests only: this device's own record for a group, signed, as one signed bundle: `{group, state: "sharing"|"off", lat?, lon?}` ->
+/// `{payload}` (hex), the time now. A test hands it to another device as if a third member had passed it on.
+#[cfg(feature = "test-hooks")]
+pub(super) fn test_signed_record(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+    use cache_groups::position::{rel_time, Position};
+    let gid = group_arg(args)?;
+    let (version, epoch) = {
+        let s = inner.groups.saved.lock().unwrap();
+        let h = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?.chain.head().clone();
+        (h.version, h.epoch)
+    };
+    let t = rel_time(inner.code_now() / 1000).ok_or_else(|| anyhow!("bad time"))?;
+    let num = |k: &str| args.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let pos = match args.get("state").and_then(|v| v.as_str()) {
+        Some("off") => Position::off(t),
+        _ => Position::sharing(e7(num("lat")), e7(num("lon")), t, 3, Precision::Exact),
+    };
+    let rec = bundle::Record { tag: member_tag(&inner.device.public()), pos };
+    let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: version as u32, epoch: epoch as u16 };
+    let payload = bundle::encode_signed(&header, &[(rec, bundle::sign_record(&inner.device, &gid, &rec))]).map_err(|e| anyhow!("{e:?}"))?;
+    Ok(json!({"payload": data_encoding::HEXLOWER.encode(&payload)}))
 }

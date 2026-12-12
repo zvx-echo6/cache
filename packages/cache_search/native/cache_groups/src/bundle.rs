@@ -3,7 +3,7 @@
 use crate::position::{cell, distance_m, unix_time, Position, PositionError, MOVE_M, POSITION_LEN};
 use crate::store::Precision;
 use std::cmp::Reverse;
-use cache_store::keys::PublicKey;
+use cache_store::keys::{PublicKey, SecretKey, Signature};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Version in the high nibble of the first byte.
@@ -31,6 +31,21 @@ pub const MAX_SNAPSHOT_RECORDS: usize = 2000;
 /// Rings of the "near the target" rank, in metres: a record whose fix is closer than 1.6 km to the target ranks first, then 3.2, 6.4 and
 /// 12.8 km; anything farther, without a fix, or with no known position for the target shares the last ring.
 pub const RING_M: [f64; 4] = [1600.0, 3200.0, 6400.0, 12_800.0];
+
+/// Version of a bundle whose records are each signed by the member they are about ([`encode_signed`]).
+pub const SIGNED_VERSION: u8 = 2;
+/// A signed record: the member tag, the position, and the member's signature.
+pub const SIGNED_RECORD_LEN: usize = RECORD_LEN + 64;
+/// Records in a full signed bundle: (271 - 15) / 82, rounded down.
+pub const MAX_SIGNED_RECORDS: usize = (MAX_PAYLOAD - HEADER_LEN) / SIGNED_RECORD_LEN;
+/// The start of what a record's signature covers.
+const RECORD_SIGN_PREFIX: &[u8] = b"cache group position v2";
+
+/// A member's signature of one of its own records ([`sign_record`]).
+pub type RecordSig = [u8; 64];
+
+/// A record as read from a bundle, with its signature when the bundle is a signed one (version 2).
+pub type MaybeSigned = (Record, Option<RecordSig>);
 
 /// A member's tag on the wire: the first 4 bytes of blake3 of the device key.
 pub type MemberTag = [u8; 4];
@@ -92,13 +107,91 @@ pub fn encode(h: &Header, records: &[Record]) -> Result<Vec<u8>, BundleError> {
     Ok(v)
 }
 
+/// What a record's signature covers: the group (all 16 bytes), the member tag and the record with its hop count left out (the hop count
+/// is raised on the way and is the one thing a member passing the record on changes). The time in it orders a member's records.
+fn record_message(group: &[u8; 16], r: &Record) -> Vec<u8> {
+    let mut pos = r.pos;
+    pos.hops = 0;
+    let mut m = RECORD_SIGN_PREFIX.to_vec();
+    m.extend_from_slice(group);
+    m.extend_from_slice(&r.tag);
+    m.extend_from_slice(&pos.to_bytes());
+    m
+}
+
+/// `key`'s signature of its own record `r` in the group `group`.
+pub fn sign_record(key: &SecretKey, group: &[u8; 16], r: &Record) -> RecordSig {
+    key.sign(&record_message(group, r)).to_bytes()
+}
+
+/// Whether `sig` is `dev`'s signature of the record `r` in `group`, and `r` is `dev`'s own (its tag).
+pub fn record_signed_by(dev: &PublicKey, group: &[u8; 16], r: &Record, sig: &RecordSig) -> bool {
+    r.tag == member_tag(dev) && dev.verify(&record_message(group, r), &Signature::from_bytes(sig)).is_ok()
+}
+
+/// A signed bundle (version 2): the header, then 1 to 3 records of 82 bytes (tag, position, the member's signature).
+pub fn encode_signed(h: &Header, records: &[(Record, RecordSig)]) -> Result<Vec<u8>, BundleError> {
+    if records.is_empty() {
+        return Err(BundleError::Empty);
+    }
+    if records.len() > MAX_SIGNED_RECORDS {
+        return Err(BundleError::TooMany);
+    }
+    if h.flags != 0 {
+        return Err(BundleError::BadFlags);
+    }
+    let mut v = Vec::with_capacity(HEADER_LEN + records.len() * SIGNED_RECORD_LEN);
+    v.push(SIGNED_VERSION << 4);
+    v.extend_from_slice(&h.group);
+    v.extend_from_slice(&h.roster_version.to_be_bytes());
+    v.extend_from_slice(&h.epoch.to_be_bytes());
+    for (r, s) in records {
+        v.extend_from_slice(&r.tag);
+        v.extend_from_slice(&r.pos.to_bytes());
+        v.extend_from_slice(s);
+    }
+    debug_assert!(v.len() <= MAX_PAYLOAD);
+    Ok(v)
+}
+
+/// Reads a bundle of either version: a version 1 bundle's records come without signatures, a version 2 bundle's with them (whether a
+/// signature is right is for the receiver to check, with the roster). Anything malformed is an error and nothing from it is used.
+pub fn decode_any(b: &[u8]) -> Result<(Header, Vec<MaybeSigned>), BundleError> {
+    if b.first().is_some_and(|v| v >> 4 == VERSION) {
+        let (h, recs) = decode(b)?;
+        return Ok((h, recs.into_iter().map(|r| (r, None)).collect()));
+    }
+    if b.len() < HEADER_LEN {
+        return Err(BundleError::TooShort);
+    }
+    if b.len() > MAX_PAYLOAD || !(b.len() - HEADER_LEN).is_multiple_of(SIGNED_RECORD_LEN) {
+        return Err(BundleError::BadLength);
+    }
+    if b[0] >> 4 != SIGNED_VERSION {
+        return Err(BundleError::BadVersion);
+    }
+    if b[0] & 0x0f != 0 {
+        return Err(BundleError::BadFlags);
+    }
+    let h = peek_header(b)?;
+    let mut out = Vec::new();
+    for c in b[HEADER_LEN..].as_chunks::<SIGNED_RECORD_LEN>().0 {
+        let pos = Position::from_bytes(c[4..RECORD_LEN].try_into().unwrap()).map_err(BundleError::Record)?;
+        out.push((Record { tag: c[..4].try_into().unwrap(), pos }, Some(c[RECORD_LEN..].try_into().unwrap())));
+    }
+    if out.is_empty() {
+        return Err(BundleError::Empty);
+    }
+    Ok((h, out))
+}
+
 /// The header alone, from the first 15 bytes of a bundle, or a snapshot frame.
 /// Whether the rest is well formed is for [`decode`] to say.
 pub fn peek_header(b: &[u8]) -> Result<Header, BundleError> {
     if b.len() < HEADER_LEN {
         return Err(BundleError::TooShort);
     }
-    if b[0] >> 4 != VERSION {
+    if b[0] >> 4 != VERSION && b[0] >> 4 != SIGNED_VERSION {
         return Err(BundleError::BadVersion);
     }
     Ok(Header {
@@ -168,6 +261,10 @@ pub struct Table {
     own: MemberTag,
     roster: BTreeSet<MemberTag>,
     entries: BTreeMap<MemberTag, Entry>,
+    /// The member's own signature of the record held for it, when it came with one ([`Table::ingest_signed`]).
+    sigs: BTreeMap<MemberTag, RecordSig>,
+    /// Signed bundles: only records with their member's signature are passed on, at most [`MAX_SIGNED_RECORDS`] a bundle.
+    signed: bool,
     /// (target, member) -> (beat, t) of the last record sent.
     sent: HashMap<(MemberTag, MemberTag), (u32, u32)>,
     beat: u32,
@@ -176,7 +273,7 @@ pub struct Table {
 impl Table {
     /// `roster` is every member tag of the current roster; this device's own may be in it.
     pub fn new(own: MemberTag, roster: impl IntoIterator<Item = MemberTag>) -> Self {
-        let mut t = Self { own, roster: BTreeSet::new(), entries: BTreeMap::new(), sent: HashMap::new(), beat: 0 };
+        let mut t = Self { own, roster: BTreeSet::new(), entries: BTreeMap::new(), sigs: BTreeMap::new(), signed: false, sent: HashMap::new(), beat: 0 };
         t.set_roster(roster);
         t
     }
@@ -186,7 +283,19 @@ impl Table {
         self.roster = roster.into_iter().collect();
         let r = &self.roster;
         self.entries.retain(|t, _| r.contains(t));
+        self.sigs.retain(|t, _| r.contains(t));
         self.sent.retain(|(a, b), _| r.contains(a) && r.contains(b));
+    }
+
+    /// Signed bundles from now on: a bundle passes on only records that came with their member's signature, at most
+    /// [`MAX_SIGNED_RECORDS`] (this device's own is signed by the caller).
+    pub fn set_signed(&mut self, on: bool) {
+        self.signed = on;
+    }
+
+    /// The member's own signature of the record held for it, if it came with one.
+    pub fn sig(&self, tag: &MemberTag) -> Option<RecordSig> {
+        self.sigs.get(tag).copied()
     }
 
     /// Starts the next beat.
@@ -205,8 +314,15 @@ impl Table {
     /// Dropped: a tag not in the roster, this device's own tag, a `t` more than 60 s ahead of `now`. A record that is not newer
     /// than the one held is ignored; on an equal `t`, fewer hops wins. The hop count is raised by one on the way in.
     pub fn ingest(&mut self, records: &[Record], now: u64) -> usize {
+        let with: Vec<(Record, Option<RecordSig>)> = records.iter().map(|r| (*r, None)).collect();
+        self.ingest_signed(&with, now)
+    }
+
+    /// [`Table::ingest`], each record with its member's signature when it has one (the caller has checked it): a record taken keeps it,
+    /// to pass it on.
+    pub fn ingest_signed(&mut self, records: &[(Record, Option<RecordSig>)], now: u64) -> usize {
         let mut taken = 0;
-        for r in records {
+        for (r, sig) in records {
             if r.tag == self.own || !self.roster.contains(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
                 continue;
             }
@@ -223,6 +339,10 @@ impl Table {
                     None => (self.beat, None),
                 };
                 self.entries.insert(r.tag, Entry { pos, prev, learned });
+                match sig {
+                    Some(s) => self.sigs.insert(r.tag, *s),
+                    None => self.sigs.remove(&r.tag),
+                };
                 taken += 1;
             }
         }
@@ -252,6 +372,7 @@ impl Table {
                 continue;
             }
             self.entries.insert(r.tag, Entry { pos: r.pos, prev: None, learned });
+            self.sigs.remove(&r.tag);
             taken += 1;
         }
         taken
@@ -319,7 +440,8 @@ impl Table {
     /// A record is left out if it is older than 30 minutes, has reached 8 hops, is the target's own, or the same or a newer one was
     /// sent to this target within the last 3 beats. What is returned is counted as sent to `target`.
     pub fn bundle_for(&mut self, target: &MemberTag, own: Option<&Position>, now: u64) -> Vec<Record> {
-        let mut out = Vec::with_capacity(MAX_RECORDS);
+        let cap = if self.signed { MAX_SIGNED_RECORDS } else { MAX_RECORDS };
+        let mut out = Vec::with_capacity(cap);
         if let Some(p) = own {
             out.push(Record { tag: self.own, pos: *p });
         }
@@ -331,6 +453,9 @@ impl Table {
             if tag == target || e.pos.hops >= MAX_HOPS || now.saturating_sub(unix_time(e.pos.t)) > MAX_AGE_S {
                 continue;
             }
+            if self.signed && !self.sigs.contains_key(tag) {
+                continue;
+            }
             if self.sent.get(&(*target, *tag)).is_some_and(|&(b, t)| beat - b < RESEND_BEATS && t >= e.pos.t) {
                 continue;
             }
@@ -338,7 +463,7 @@ impl Table {
             ranked.push((key, Record { tag: *tag, pos: e.pos }));
         }
         ranked.sort_by_key(|a| a.0);
-        out.extend(ranked.into_iter().map(|(_, r)| r).take(MAX_RECORDS - out.len()));
+        out.extend(ranked.into_iter().map(|(_, r)| r).take(cap - out.len()));
         for r in out.iter().filter(|r| r.tag != self.own) {
             self.sent.insert((*target, r.tag), (beat, r.pos.t));
         }
@@ -819,5 +944,97 @@ mod tests {
         assert_eq!(d.last_known(&tg(3), NOW), Some(true));
         assert!(d.bundle_for(&tg(9), None, NOW).is_empty());
         assert!(d.snapshot(&hdr(), None, NOW).is_none());
+    }
+
+    // ---- signed records (version 2) ----
+
+    const GROUP: [u8; 16] = [9; 16];
+
+    /// A member key and one of its records, signed.
+    fn signed(pos: Position) -> (SecretKey, Record, RecordSig) {
+        let k = SecretKey::generate();
+        let r = Record { tag: member_tag(&k.public()), pos };
+        let s = sign_record(&k, &GROUP, &r);
+        (k, r, s)
+    }
+
+    #[test]
+    fn a_signed_record_checks_only_for_its_own_member_group_and_bytes_and_the_hop_count_may_change() {
+        let (k, r, s) = signed(Position::sharing(436_000_000, -1_162_000_000, 100, 3, Precision::Exact));
+        assert!(record_signed_by(&k.public(), &GROUP, &r, &s));
+        // Passed on: only the hop count changes, and it is not signed.
+        let mut relayed = r;
+        relayed.pos.hops = 4;
+        assert!(record_signed_by(&k.public(), &GROUP, &relayed, &s));
+        // Another member's key, another group, another place: refused.
+        let other = SecretKey::generate().public();
+        assert!(!record_signed_by(&other, &GROUP, &r, &s));
+        assert!(!record_signed_by(&k.public(), &[8; 16], &r, &s));
+        let mut moved = r;
+        moved.pos.lat += 1;
+        assert!(!record_signed_by(&k.public(), &GROUP, &moved, &s));
+        // A record signed by one member, put under another's tag, is refused for both.
+        let mut retagged = r;
+        retagged.tag = member_tag(&other);
+        assert!(!record_signed_by(&other, &GROUP, &retagged, &s));
+    }
+
+    #[test]
+    fn a_tampered_off_record_is_refused() {
+        let (k, r, s) = signed(Position::off(100));
+        assert!(record_signed_by(&k.public(), &GROUP, &r, &s));
+        // The same member made to look sharing, or the off made newer, by a member passing it on.
+        let mut b = r.pos.to_bytes();
+        b[12] ^= 0x40;
+        let p = Position::from_bytes(&b).unwrap();
+        assert_ne!(p.state, r.pos.state);
+        assert!(!record_signed_by(&k.public(), &GROUP, &Record { tag: r.tag, pos: p }, &s));
+        let mut later = r;
+        later.pos.t += 60;
+        assert!(!record_signed_by(&k.public(), &GROUP, &later, &s));
+    }
+
+    #[test]
+    fn a_signed_bundle_holds_three_records_reads_back_and_an_older_reader_drops_it() {
+        assert_eq!((SIGNED_RECORD_LEN, MAX_SIGNED_RECORDS), (82, 3));
+        let recs: Vec<(Record, RecordSig)> = (0..3).map(|i| signed(Position::sharing(1000 * i as i32, 5, 100 + i, 3, Precision::Exact))).map(|(_, r, s)| (r, s)).collect();
+        let b = encode_signed(&hdr(), &recs).unwrap();
+        assert_eq!(b.len(), 15 + 3 * 82);
+        assert!(b.len() <= MAX_PAYLOAD);
+        let (h, got) = decode_any(&b).unwrap();
+        assert_eq!(h, hdr());
+        assert_eq!(got, recs.iter().map(|(r, s)| (*r, Some(*s))).collect::<Vec<_>>());
+        assert_eq!(peek_header(&b).unwrap(), hdr());
+        // A reader of version 1 only (an older Cache) drops it whole, as it drops anything it cannot read.
+        assert!(decode(&b).is_err());
+        // Four do not fit; a version 1 bundle reads with no signatures; a cut or padded one is refused.
+        let four: Vec<_> = (0..4).map(|_| recs[0]).collect();
+        assert_eq!(encode_signed(&hdr(), &four), Err(BundleError::TooMany));
+        let v1 = encode(&hdr(), &[rec(1, 100, 0)]).unwrap();
+        assert_eq!(decode_any(&v1).unwrap().1, vec![(rec(1, 100, 0), None)]);
+        assert_eq!(decode_any(&b[..b.len() - 1]), Err(BundleError::BadLength));
+        let mut long = b.clone();
+        long.push(0);
+        assert_eq!(decode_any(&long), Err(BundleError::BadLength));
+    }
+
+    #[test]
+    fn a_signed_table_passes_on_only_records_with_their_signature_three_at_most() {
+        let mut t = table();
+        t.set_signed(true);
+        let unsigned = rec(1, 9_990, 0);
+        let signed_recs: Vec<(Record, Option<RecordSig>)> = (2..=6).map(|n| (rec(n, 9_990, 0), Some([n; 64]))).collect();
+        t.ingest_signed(&[(unsigned, None)], NOW);
+        t.ingest_signed(&signed_recs, NOW);
+        assert_eq!(t.sig(&tg(1)), None);
+        assert_eq!(t.sig(&tg(2)), Some([2; 64]));
+        let own = Position::sharing(1, 1, 100, 3, Precision::Exact);
+        let out = t.bundle_for(&tg(9), Some(&own), NOW);
+        assert_eq!(out.len(), 3, "own and two others: {out:?}");
+        assert_eq!(out[0].tag, tg(0));
+        assert!(out.iter().all(|r| r.tag != tg(1)), "the unsigned record is not passed on");
+        // A newer record without a signature replaces the signed one, and is not passed on either.
+        t.ingest_signed(&[(rec(2, 9_995, 0), None)], NOW);
+        assert_eq!(t.sig(&tg(2)), None);
     }
 }

@@ -1230,7 +1230,7 @@ fn a_removed_member_loses_its_place_at_once_and_hears_nothing_more() {
         let (la, lo) = place(i, 0.02);
         report(e, la, lo);
     }
-    wait("B sees A at the new place", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| (r["lat"].as_f64().unwrap() - place(0, 0.02).0).abs() < 1e-4));
+    wait("B sees A at the new place", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["lat"].as_f64().is_some_and(|la| (la - place(0, 0.02).0).abs() < 1e-4)));
     std::thread::sleep(std::time::Duration::from_millis(3 * R_MS));
     assert_eq!(stats(&es[3])["received"], before["received"], "D received nothing new");
     assert!(row_of(&es[1], &g, &ids[3]).is_none());
@@ -2747,6 +2747,51 @@ fn a_location_event_waiting_for_a_member_follows_what_the_sharer_shares_now() {
     std::thread::sleep(std::time::Duration::from_secs(5));
     assert!(place_events(&c, &g).iter().all(|ev| ev["town"] != "Twin Falls"), "nothing new is told after sharing was turned off");
     cache_sync::group_places::set_lookup(None);
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// A member's place can be passed on by another member only with the signature of the member it is about: a record passed on with it
+/// is shown; one passed on without it (as an older Cache passes them), with a forged one, or changed after it was signed (an off record
+/// made to say more) is not.
+#[test]
+fn a_place_passed_on_by_another_member_is_taken_only_with_its_members_signature() {
+    use cache_groups::bundle::{encode, encode_signed, member_tag, sign_record, Header, Record};
+    use cache_groups::position::{rel_time, Position};
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, c_id]) = beating_family(tmp.path());
+    let about: cache_store::keys::PublicKey = a_id.parse().unwrap();
+    let gid: [u8; 16] = data_encoding::HEXLOWER.decode(g.as_bytes()).unwrap().try_into().unwrap();
+    wait("B lists A as off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    std::thread::sleep(std::time::Duration::from_millis(2 * R_MS));
+    let take = |payload: &[u8]| call(&b, "test_group_take", json!({"from": c_id, "payload": data_encoding::HEXLOWER.encode(payload)}));
+    let live = || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live");
+    let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 3, epoch: 0 };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let rec = Record { tag: member_tag(&about), pos: Position::sharing(436_000_000, -1_162_000_000, rel_time(now).unwrap(), 3, cache_groups::Precision::Exact) };
+    // C passes on a record about A without a signature, and with one C made up: neither is taken.
+    take(&encode(&header, &[rec]).unwrap());
+    let forger = cache_store::keys::SecretKey::generate();
+    take(&encode_signed(&header, &[(rec, sign_record(&forger, &gid, &rec))]).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!live(), "{:?}", row_of(&b, &g, &a_id));
+    // A's own signed record, passed on by C: taken, and shown where A is.
+    let signed = call(&a, "test_group_signed_record", json!({"group": g, "lat": 43.61, "lon": -116.2}))["payload"].as_str().unwrap().to_string();
+    take(&data_encoding::HEXLOWER.decode(signed.as_bytes()).unwrap());
+    assert!(live(), "{:?}", row_of(&b, &g, &a_id));
+    assert!((row_of(&b, &g, &a_id).unwrap()["lat"].as_f64().unwrap() - 43.61).abs() < 1e-6);
+    // A's off record, a little later, changed by C to say A shares (the state bits): refused; as A signed it: taken.
+    skew(&a, 20_000);
+    let off = call(&a, "test_group_signed_record", json!({"group": g, "state": "off"}))["payload"].as_str().unwrap().to_string();
+    let off = data_encoding::HEXLOWER.decode(off.as_bytes()).unwrap();
+    let mut tampered = off.clone();
+    tampered[15 + 4 + 12] ^= 0x40;
+    take(&tampered);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!((row_of(&b, &g, &a_id).unwrap()["lat"].as_f64().unwrap() - 43.61).abs() < 1e-6, "the changed record was not taken");
+    take(&off);
+    assert_eq!(row_of(&b, &g, &a_id).unwrap()["state"], "off");
     for x in [a, b, c] {
         x.close();
     }
