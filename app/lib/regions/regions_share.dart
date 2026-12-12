@@ -6,9 +6,11 @@
 // applied by each device to its own copy (never written into another device's file); a region added after the delete is newer and
 // stays. No Flutter and no package:cache_search imports.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../app_fs_base.dart';
 import '../files.dart';
 
 /// The folder beside the region engine's database.
@@ -84,8 +86,122 @@ class RegionDelete {
 /// A device name as a file name: letters, digits, `-` and `_`.
 bool safeDevice(String s) => s.isNotEmpty && s.length <= 64 && RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(s);
 
+/// What a region state needs of the share files: the phone's [RegionsShare] (plain files, answers at once) and the browser's
+/// [AppFsRegionsShare] (the server's files, answers later).
+abstract class RegionsShareStore {
+  FutureOr<bool> writeOwn(Map<String, Map<String, dynamic>> regions);
+  FutureOr<List<PeerRegion>> readPeers();
+  FutureOr<List<RegionDelete>> readDeletes({bool peers = true});
+  FutureOr<void> recordDelete(String id, {int? at});
+}
+
+List<PeerRegion> _peersOf(String dev, Map<String, dynamic>? j) {
+  final out = <PeerRegion>[];
+  final regions = j?['regions'];
+  if (regions is! Map) return out;
+  for (final e in regions.entries) {
+    if (e.value is! Map) continue;
+    try {
+      out.add(PeerRegion.fromJson(dev, e.key as String, (e.value as Map).cast<String, dynamic>()));
+    } catch (_) {}
+  }
+  return out;
+}
+
+List<RegionDelete> _deletesOf(Map<String, dynamic>? j) => [
+  for (final d in (j?['deletes'] as List? ?? const []))
+    if (d is Map && d['id'] is String && d['at'] is num) RegionDelete(d['id'] as String, (d['at'] as num).toInt()),
+];
+
+/// The browser's share files: the same files [RegionsShare] reads and writes on a phone, reached through the server's fs.*
+/// operations ([AppFs]): `<support>/regions/regions-share/` on Cache Server, which the Maps share syncs with the linked devices.
+class AppFsRegionsShare implements RegionsShareStore {
+  AppFsRegionsShare(this.fs);
+
+  final AppFs fs;
+
+  static const String _dir = 'regions/$kRegionsShareDir';
+
+  Future<String?> _ownId() async {
+    try {
+      final t = (await fs.readString(AppRoot.support, 'regions/$kShareIdFile'))?.trim();
+      return t != null && safeDevice(t) ? t : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? _lastWritten;
+
+  Future<Map<String, dynamic>?> _json(String path) async {
+    try {
+      final text = await fs.readString(AppRoot.support, path);
+      return text == null ? null : (jsonDecode(text) as Map).cast<String, dynamic>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<AppFsEntry>> _files() async {
+    try {
+      return [for (final e in await fs.list(AppRoot.support, _dir)) if (!e.isDir) e];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  @override
+  Future<bool> writeOwn(Map<String, Map<String, dynamic>> regions) async {
+    final id = await _ownId();
+    if (id == null) return false;
+    final text = jsonEncode({'v': 1, 'regions': regions});
+    final path = '$_dir/$id.json';
+    if (_lastWritten == text && await fs.exists(AppRoot.support, path)) return false;
+    await fs.mkdir(AppRoot.support, _dir);
+    await fs.writeStringAtomic(AppRoot.support, path, text);
+    _lastWritten = text;
+    return true;
+  }
+
+  @override
+  Future<List<PeerRegion>> readPeers() async {
+    final own = await _ownId();
+    final devs = <String>[];
+    for (final e in await _files()) {
+      if (!e.name.endsWith('.json') || e.name.endsWith('.deletes.json')) continue;
+      final dev = e.name.substring(0, e.name.length - 5);
+      if (safeDevice(dev) && dev != own) devs.add(dev);
+    }
+    devs.sort();
+    return [for (final dev in devs) ..._peersOf(dev, await _json('$_dir/$dev.json'))];
+  }
+
+  @override
+  Future<List<RegionDelete>> readDeletes({bool peers = true}) async {
+    final own = await _ownId();
+    final out = <RegionDelete>[];
+    for (final e in await _files()) {
+      if (!e.name.endsWith('.deletes.json')) continue;
+      final dev = e.name.substring(0, e.name.length - '.deletes.json'.length);
+      if (!safeDevice(dev) || (dev != own && !peers)) continue;
+      out.addAll(_deletesOf(await _json('$_dir/${e.name}')));
+    }
+    return out;
+  }
+
+  @override
+  Future<void> recordDelete(String id, {int? at}) async {
+    final dev = await _ownId();
+    if (dev == null) return;
+    final mine = (await readDeletes(peers: false)).where((d) => d.id != id).toList();
+    mine.add(RegionDelete(id, at ?? DateTime.now().millisecondsSinceEpoch));
+    await fs.mkdir(AppRoot.support, _dir);
+    await fs.writeStringAtomic(AppRoot.support, '$_dir/$dev.deletes.json', jsonEncode({'deletes': [for (final d in mine) {'id': d.id, 'at': d.at}]}));
+  }
+}
+
 /// This device's share files in the region engine's folder [regionsDir].
-class RegionsShare {
+class RegionsShare implements RegionsShareStore {
   RegionsShare(this.regionsDir);
 
   final Directory regionsDir;
@@ -109,6 +225,7 @@ class RegionsShare {
   // plain synchronous file calls, so none waits for an event loop turn that is not coming.
 
   /// Writes this device's regions, [regions] by id, when they differ from what was last written. Returns whether a file was written.
+  @override
   bool writeOwn(Map<String, Map<String, dynamic>> regions) {
     final id = ownId;
     if (id == null) return false;
@@ -123,6 +240,7 @@ class RegionsShare {
 
   /// The regions the other devices share, in device order (a name that is not a device, a conflict copy, a hidden or half-written
   /// file is not read).
+  @override
   List<PeerRegion> readPeers() {
     final own = ownId;
     final out = <PeerRegion>[];
@@ -138,20 +256,13 @@ class RegionsShare {
     }
     files.sort((a, b) => a.$1.compareTo(b.$1));
     for (final (dev, f) in files) {
-      final j = _json(f);
-      final regions = j?['regions'];
-      if (regions is! Map) continue;
-      for (final e in regions.entries) {
-        if (e.value is! Map) continue;
-        try {
-          out.add(PeerRegion.fromJson(dev, e.key as String, (e.value as Map).cast<String, dynamic>()));
-        } catch (_) {}
-      }
+      out.addAll(_peersOf(dev, _json(f)));
     }
     return out;
   }
 
   /// Every region delete shared: this device's own and, with [peers], the other devices'.
+  @override
   List<RegionDelete> readDeletes({bool peers = true}) {
     final own = ownId;
     final out = <RegionDelete>[];
@@ -162,15 +273,13 @@ class RegionsShare {
       if (!name.endsWith('.deletes.json')) continue;
       final dev = name.substring(0, name.length - '.deletes.json'.length);
       if (!safeDevice(dev) || (dev != own && !peers)) continue;
-      final j = _json(e);
-      for (final d in (j?['deletes'] as List? ?? const [])) {
-        if (d is Map && d['id'] is String && d['at'] is num) out.add(RegionDelete(d['id'] as String, (d['at'] as num).toInt()));
-      }
+      out.addAll(_deletesOf(_json(e)));
     }
     return out;
   }
 
   /// Notes that this device deleted region [id] now, so every linked device deletes it too.
+  @override
   void recordDelete(String id, {int? at}) {
     final dev = ownId;
     if (dev == null) return;

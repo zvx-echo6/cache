@@ -16,6 +16,8 @@ import 'package:cache/regions/ui/region_actions.dart';
 import 'package:cache/regions/ui/region_download.dart';
 import 'package:cache/regions/ui/region_page.dart';
 import 'package:cache/regions/ui/regions_list_sheet.dart';
+import 'package:cache/app_fs.dart' show createAppFs;
+import 'package:cache/regions/regions_share.dart' show AppFsRegionsShare;
 import 'package:cache/regions/regions_state.dart';
 import 'package:cache/regions/ui/regions_screen.dart';
 import 'package:cache/screens/maps_screen.dart';
@@ -59,6 +61,7 @@ class _Rig {
     bool placesBuildOnlyWithRegion = false,
     Future<void> Function()? onPlacesChanged,
     bool Function()? synced,
+    bool appFsShare = false,
     Future<List<int>> Function(Uri u, Future<List<int>> Function(Uri u) inner)? wrapFetch,
   }) async {
     final r = _Rig();
@@ -80,6 +83,7 @@ class _Rig {
       },
       onPlacesChanged: onPlacesChanged,
       syncedWithOtherDevice: synced,
+      shareStore: appFsShare ? AppFsRegionsShare(createAppFs(supportOverride: r.s.dir)) : null,
       // The outline back-fill does nothing from 1 to 8 AM local: a test must not depend on the hour it runs in (the CI runners use UTC).
       clock: () => DateTime(2026, 11, 25, 12),
     );
@@ -242,6 +246,48 @@ void main() {
       await r.dispose(tester);
     });
 
+
+    // The browser reads and writes the same files through the server's files (AppFsRegionsShare); the VM stands in with its own folder.
+    testWidgets('the browser\'s share: a region only a linked device shares is listed, and this device shares its own', (tester) async {
+      final r = await _Rig.boot(tester, appFsShare: true);
+      File('${r.s.dir.path}/regions/.share-id')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('linux1');
+      await tester.runAsync(() => r.regions.download(r.county, routing: true, map: false));
+      r.core.finish(_county);
+      await r.refreshUntil(tester, () => r.regions.regionOf(_county)?.phase == RegionPhase.ready);
+      peerFile(r, 'phone1', {'us-ut': {'name': 'Utah', 'added': 1000, 'routing': true, 'routingPart': {'state': 'ready', 'bytes': 77}}});
+      await r.refreshUntil(tester, () => r.regions.regionOf('us-ut') != null);
+      expect({for (final l in r.regions.local) l.id}, {_county, 'us-ut'});
+      expect(r.regions.regionOf('us-ut')!.name, 'Utah');
+      expect(r.core.regions.keys, [_county], reason: 'nothing of the other device\'s went into this engine');
+      final mine = readJson('${r.s.dir.path}/regions/regions-share/linux1.json');
+      expect((mine['regions'] as Map).keys, [_county]);
+      await r.dispose(tester);
+    });
+
+    testWidgets('the browser\'s share: deleting a shared region records the delete under this device\'s name, and a phone\'s delete ends the own copy', (tester) async {
+      final r = await _Rig.boot(tester, appFsShare: true);
+      File('${r.s.dir.path}/regions/.share-id')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('linux1');
+      peerFile(r, 'phone1', {'us-ut': {'name': 'Utah', 'added': 1000, 'routing': true, 'routingPart': {'state': 'ready'}}});
+      await r.refreshUntil(tester, () => r.regions.regionOf('us-ut') != null);
+      expect(r.regions.regionOf('us-ut'), isNotNull);
+      await tester.runAsync(() => r.regions.remove('us-ut'));
+      final deletes = (readJson('${r.s.dir.path}/regions/regions-share/linux1.deletes.json')['deletes'] as List).cast<Map>();
+      expect(deletes.single['id'], 'us-ut');
+      expect(r.regions.regionOf('us-ut'), isNull);
+      // a delete the phone shares ends this device's own copy
+      await tester.runAsync(() => r.regions.download(r.county, routing: true, map: false));
+      r.core.finish(_county);
+      await r.refreshUntil(tester, () => r.regions.regionOf(_county)?.phase == RegionPhase.ready);
+      peerDeletes(r, 'phone1', [(_county, DateTime.now().millisecondsSinceEpoch + 1000)]);
+      await r.refreshUntil(tester, () => r.regions.regionOf(_county) == null);
+      expect(r.regions.regionOf(_county), isNull);
+      expect(r.core.regions, isEmpty);
+      await r.dispose(tester);
+    });
 
     testWidgets('a refresh that finishes after the state was disposed (a screen left mid-refresh) ends quietly: no notify after dispose', (tester) async {
       final r = await _Rig.boot(tester);
