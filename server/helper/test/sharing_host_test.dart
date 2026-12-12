@@ -37,6 +37,9 @@ class FakeCore implements SyncCoreLike {
   bool bluetoothReadyOnStart = false;
   Completer<void>? bluetoothStatusGate;
 
+  /// `groups` rows: {group, location: {state, precision}}.
+  List<Map<String, dynamic>> groupRows = [];
+
   List<String> names(String m) => [for (final c in calls) if (c.$1 == m) c.$1];
   List<Map<String, Object?>> argsOf(String m) => [for (final c in calls) if (c.$1 == m) c.$2];
 
@@ -61,6 +64,8 @@ class FakeCore implements SyncCoreLike {
         return {'ok': true, 'peer': 'peer-1', 'name': 'Phone'};
       case 'link_code':
         return {'code': 'CACHE1-abc', 'valid_secs': 900};
+      case 'groups':
+        return {'ok': true, 'groups': [for (final g in groupRows) ({...g})]};
       case 'entry_points':
         return {'entries': [for (final e in entries) {...e}]};
       case 'bluetooth_status':
@@ -791,6 +796,143 @@ void main() {
       await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
       expect(c.names(m), isEmpty, reason: '$m never reaches the engine');
     }
+  });
+
+  Map<String, dynamic> row(String id, String state, [String precision = 'exact']) => {
+        'group': id,
+        'location': {'state': state, 'precision': precision, 'paused_until': null},
+      };
+
+  test('a browser may read, set and clear the server\'s fixed location, which is checked and kept with the host\'s settings', () async {
+    final h = host(poll: const Duration(hours: 1));
+    await h.setUp();
+    Future<Object?> call(String m, [Map<String, Object?> a = const {}]) => h.invoke('sharing.call', {'method': m, 'args': a});
+    expect(await call('device_location'), {'location': null});
+    expect(await call('device_location_set', {'lat': 43.615, 'lon': -116.2023, 'label': '  Home  '}), {
+      'ok': true,
+      'location': {'lat': 43.615, 'lon': -116.2023, 'label': 'Home'},
+    });
+    expect(await call('device_location'), {'location': {'lat': 43.615, 'lon': -116.2023, 'label': 'Home'}});
+    expect(flag()['location'], {'lat': 43.615, 'lon': -116.2023, 'label': 'Home'});
+    expect(flag()['enabled'], isTrue, reason: 'the other settings stay');
+    // no label is fine; a blank one is none
+    expect(await call('device_location_set', {'lat': 0, 'lon': 180, 'label': ' '}), containsPair('location', {'lat': 0.0, 'lon': 180.0}));
+    // checked
+    for (final bad in <Map<String, Object?>>[
+      {'lat': 90.1, 'lon': 0},
+      {'lat': -90.1, 'lon': 0},
+      {'lat': 0, 'lon': 180.5},
+      {'lat': 0, 'lon': -181},
+      {'lat': '43', 'lon': 1},
+      {'lat': 1},
+      {'lat': double.nan, 'lon': 1},
+      {'lat': 1, 'lon': 1, 'label': 5},
+      {'lat': 1, 'lon': 1, 'label': 'x' * 81},
+      <String, Object?>{},
+    ]) {
+      await expectLater(call('device_location_set', bad), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')), reason: '$bad');
+    }
+    expect((await call('device_location') as Map)['location'], containsPair('lat', 0.0), reason: 'a refused call changes nothing');
+    // kept across a restart of the host
+    await h.stop();
+    final again = host(poll: const Duration(hours: 1));
+    await again.init();
+    expect(await again.invoke('sharing.call', {'method': 'device_location', 'args': {}}), {'location': containsPair('lon', 180.0)});
+    // cleared
+    expect(await again.invoke('sharing.call', {'method': 'device_location_clear', 'args': {}}), {'ok': true, 'location': null});
+    expect(await again.invoke('sharing.call', {'method': 'device_location', 'args': {}}), {'location': null});
+    expect(flag().containsKey('location'), isFalse);
+    // a browser still cannot send a position itself
+    await expectLater(call('group_report_position', {'lat': 1, 'lon': 1}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')));
+  });
+
+  test('the fixed location is given to the engine as the device\'s position only while a group is being shared with, on a change and on the heartbeat', () async {
+    var now = DateTime.utc(2026, 12, 11, 12);
+    final h = SharingHost(
+      dataDir: data,
+      supportDir: support,
+      docsDir: docs,
+      pollEvery: const Duration(milliseconds: 15),
+      reportEvery: const Duration(minutes: 5),
+      clock: () => now,
+      opener: (cfg) async {
+        final c = FakeCore(disk, cfg);
+        opened.add(c);
+        return c;
+      },
+    );
+    hosts.add(h);
+    await h.setUp();
+    final c = opened.single;
+    List<Map<String, Object?>> reports() => c.argsOf('group_report_position');
+    Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 120));
+    Future<Object?> call(String m, [Map<String, Object?> a = const {}]) => h.invoke('sharing.call', {'method': m, 'args': a});
+
+    // nothing is set: nothing is given, even with a group on
+    c.groupRows = [row('g1', 'sharing')];
+    await settle();
+    expect(reports(), isEmpty, reason: 'no fixed location, no position');
+    expect(c.names('groups'), isEmpty, reason: 'and the engine is not even asked');
+
+    // set, with every group off or paused: nothing is given
+    c.groupRows = [row('g1', 'off'), row('g2', 'paused')];
+    await call('device_location_set', {'lat': 43.615, 'lon': -116.2023, 'label': 'Home'});
+    await settle();
+    expect(reports(), isEmpty, reason: 'nobody is being shared with');
+
+    // a group turned on: given at once, once (the engine snaps it to the group\'s precision)
+    c.groupRows = [row('g1', 'sharing', 'approx'), row('g2', 'paused')];
+    await settle();
+    expect(reports(), hasLength(1));
+    expect(reports().single, {'lat': 43.615, 'lon': -116.2023, 'acc': 10});
+    await settle();
+    expect(reports(), hasLength(1), reason: 'not again until something changes or the heartbeat');
+
+    // another group on, or a precision change: given again
+    c.groupRows = [row('g1', 'sharing', 'approx'), row('g2', 'sharing', 'exact')];
+    await settle();
+    expect(reports(), hasLength(2));
+    c.groupRows = [row('g1', 'sharing', 'exact'), row('g2', 'sharing', 'exact')];
+    await settle();
+    expect(reports(), hasLength(3));
+
+    // the heartbeat
+    now = now.add(const Duration(minutes: 4));
+    await settle();
+    expect(reports(), hasLength(3));
+    now = now.add(const Duration(minutes: 2));
+    await settle();
+    expect(reports(), hasLength(4), reason: 'the heartbeat gives the position again so the engine\'s copy does not go stale');
+
+    // a new place is given at once
+    await call('device_location_set', {'lat': 44.0, 'lon': -116.0});
+    expect(reports().last, {'lat': 44.0, 'lon': -116.0, 'acc': 10});
+    expect(reports(), hasLength(5));
+
+    // everything paused or off: nothing more, however long
+    c.groupRows = [row('g1', 'paused'), row('g2', 'off')];
+    now = now.add(const Duration(minutes: 30));
+    await settle();
+    expect(reports(), hasLength(5));
+
+    // cleared: nothing more, even with a group on
+    await call('device_location_clear');
+    c.groupRows = [row('g1', 'sharing')];
+    now = now.add(const Duration(minutes: 30));
+    await settle();
+    expect(reports(), hasLength(5));
+  });
+
+  test('a fixed location is given on the first poll after the host starts, with no browser open', () async {
+    File('${data.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true, 'ask_since': 1, 'location': {'lat': 1.5, 'lon': 2.5}}));
+    final h = host(poll: const Duration(milliseconds: 15), opener: (cfg) async {
+      final c = FakeCore(disk, cfg)..groupRows = [row('g1', 'sharing', 'approx')];
+      opened.add(c);
+      return c;
+    });
+    await h.init();
+    await until(() => opened.single.argsOf('group_report_position').isNotEmpty);
+    expect(opened.single.argsOf('group_report_position').first, {'lat': 1.5, 'lon': 2.5, 'acc': 10});
   });
 
   test('a browser\'s set_link tells the settings sync which link it changed and what that link was before; nothing else does', () async {

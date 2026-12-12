@@ -39,6 +39,8 @@ class SharingHost {
     this.pollEvery = const Duration(seconds: 2),
     this.bluetoothRetryEvery = const Duration(seconds: 30),
     this.bluetoothNow,
+    this.reportEvery = const Duration(minutes: 5),
+    this.clock,
     this.log,
     this.drainLog,
     this.engineLog,
@@ -59,6 +61,11 @@ class SharingHost {
   /// Failed, peerless Bluetooth sessions are retried by the host, never by a browser tab.
   final Duration bluetoothRetryEvery;
   final DateTime Function()? bluetoothNow;
+
+  /// How often the fixed location is given to the engine again while some group is shared with (a fix the engine holds goes stale after
+  /// ten minutes); [clock] is the host's clock (tests).
+  final Duration reportEvery;
+  final DateTime Function()? clock;
   final void Function(String message)? log;
 
   /// Takes the engine's buffered lines ([SyncCore.takeLog]; the real one when null). The engine never calls into Dart, so the lines
@@ -86,6 +93,9 @@ class SharingHost {
   Future<void> _bluetoothChain = Future.value();
   Timer? _poll;
   bool _polling = false;
+  DeviceLocation? _fixed;
+  DateTime? _reportedAt;
+  String? _reportedFor;
   int _ticks = 0;
   int? _askSince;
   final Map<String, Set<String>> _off = {};
@@ -149,6 +159,7 @@ class SharingHost {
           final j = jsonDecode(f.readAsStringSync());
           if (j is! Map) return;
           _bluetoothWanted = j['bluetooth'] == true;
+          _fixed = DeviceLocation.fromJson(j['location']);
           final off = j['off'];
           if (off is Map) {
             _off
@@ -179,6 +190,7 @@ class SharingHost {
     final text = jsonEncode({
       'enabled': _enabled,
       if (_bluetoothWanted) 'bluetooth': true,
+      if (_fixed != null) 'location': _fixed!.toJson(),
       'ask_since': ?_askSince,
       if (_off.values.any((v) => v.isNotEmpty)) 'off': {for (final e in _off.entries) if (e.value.isNotEmpty) e.key: [...e.value]..sort()},
     });
@@ -322,6 +334,65 @@ class SharingHost {
     }
   }
 
+  // ---- this server's fixed location
+
+  /// Sets (or, with null, clears) the fixed location: `{lat, lon, label?}`. Latitude is -90 to 90, longitude -180 to 180 and a label is
+  /// at most 80 characters. Kept in `sharing.json`; given to the engine at once when sharing is running.
+  Future<Map<String, dynamic>> _setLocation(Map<String, dynamic>? a) async {
+    DeviceLocation? next;
+    if (a != null) {
+      final lat = a['lat'], lon = a['lon'];
+      if (lat is! num || lon is! num || !lat.isFinite || !lon.isFinite || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        throw const CacheSearchException('bad_args', 'That is not a place on Earth: latitude is -90 to 90 and longitude -180 to 180');
+      }
+      final label = a['label'];
+      if (label != null && label is! String) throw const CacheSearchException('bad_args', '"label" must be text');
+      final text = (label as String?)?.trim();
+      if (text != null && text.length > 80) throw const CacheSearchException('bad_args', 'The name is too long (80 characters at most)');
+      next = DeviceLocation(lat.toDouble(), lon.toDouble(), text == null || text.isEmpty ? null : text);
+    }
+    await _locked(() async {
+      _fixed = next;
+      _reportedAt = null;
+      _reportedFor = null;
+      _save();
+    });
+    await _reportFixed();
+    return {'ok': true, 'location': next?.toJson()};
+  }
+
+  /// Gives the engine the fixed location as this device's position (what a phone's tracker does with its GPS; the engine snaps it to
+  /// each group's own precision and shares it only with groups that are on and not paused). Nothing is given while none is set or no
+  /// group is being shared with; otherwise when what is shared changes (a group turned on, its precision changed) and every
+  /// [reportEvery].
+  Future<void> _reportFixed() async {
+    final c = _core, p = _fixed;
+    if (c == null || p == null) return;
+    try {
+      final now = (clock ?? DateTime.now)();
+      final r = await c.call('groups');
+      final list = r['groups'];
+      final sharing = <String>[
+        if (list is List)
+          for (final g in list)
+            if (g is Map && g['location'] is Map && (g['location'] as Map)['state'] == 'sharing') '${g['group']}:${(g['location'] as Map)['precision']}',
+      ]..sort();
+      if (sharing.isEmpty) {
+        _reportedFor = '';
+        return;
+      }
+      final sig = sharing.join(',');
+      final last = _reportedAt;
+      if (sig == _reportedFor && last != null && now.difference(last) < reportEvery) return;
+      if (!identical(c, _core) || _fixed != p) return;
+      await c.call('group_report_position', {'lat': p.lat, 'lon': p.lon, 'acc': 10});
+      _reportedAt = now;
+      _reportedFor = sig;
+    } catch (e) {
+      log?.call('sharing: the fixed location could not be given to the groups: $e');
+    }
+  }
+
   // ---- the status cache
 
   Future<void> _tick() async {
@@ -329,6 +400,7 @@ class SharingHost {
     _polling = true;
     try {
       await _refresh();
+      await _reportFixed();
       // The photos an entry refers to change with the notebooks: the gate is kept current (the phone's every 30 s).
       if (++_ticks % 15 == 0) await refreshGate();
     } finally {
@@ -838,7 +910,7 @@ class SharingHost {
   /// `key_names` and `set_key_on` are not the engine's: the host answers them itself, from [keyNames] and [setKeyOn] (the settings
   /// sync's key list and tick). They give a browser the names of the keys that can go to a linked device and which are ticked, and
   /// take a tick; a key's value is in neither.
-  static const Set<String> browserMethods = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', ...nearbyMethods, ...entryPointMethods, ...groupMethods};
+  static const Set<String> browserMethods = {'link_code', 'unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'key_names', 'set_key_on', 'set_include_keys', ...nearbyMethods, ...entryPointMethods, ...groupMethods, ...deviceLocationMethods};
 
   /// Entry-point settings belong to this Cache device. The browser may edit them through the engine's validation;
   /// reads use the shared, public cache. Credentials submitted for a private network are never returned to a browser.
@@ -854,7 +926,8 @@ class SharingHost {
   ///    lock (`DeviceLock` answers "none" on the web), so it keeps the app's plain confirm for devices without a lock. Being signed in
   ///    to the server is the proof here, as it is for `unlink`;
   ///  - location settings: `group_set_location`, `group_pause_all`, `group_place_settings`. A browser may switch sharing on and off, but it
-  ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart).
+  ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart); the host gives the engine this server's
+  ///    own fixed place itself ([deviceLocationMethods]).
   /// Not allowed: `group_make_admin` (the app no longer calls it: every member is equal) and the `test_*` hooks.
   static const Set<String> groupMethods = {
     'groups', 'group_members', 'group_invites', 'group_join_requests', 'group_joining', 'group_join_status', 'group_activity',
@@ -862,6 +935,10 @@ class SharingHost {
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
     'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings',
   };
+
+  /// This server's fixed location (a Linux machine has no GPS): read, set from a browser and cleared. The host keeps it with its settings
+  /// and gives it to the engine as the device's position (see [_reportFixed]); a browser never sends a position itself.
+  static const Set<String> deviceLocationMethods = {'device_location', 'device_location_set', 'device_location_clear'};
 
   /// The Nearby linking calls (while a browser's "Show my link code" page is open): the device's own say, like the rest.
   static const Set<String> nearbyMethods = {'pairing_open', 'pairing_close', 'nearby_list', 'nearby_link', 'nearby_state', 'nearby_answer'};
@@ -903,6 +980,9 @@ class SharingHost {
       final why = secretMethods.contains(method) ? 'Keys are handled on the server only' : 'Not available from a browser';
       throw CacheSearchException('forbidden', '$why: $method');
     }
+    if (method == 'device_location') return {'location': _fixed?.toJson()};
+    if (method == 'device_location_set') return _setLocation(args);
+    if (method == 'device_location_clear') return _setLocation(null);
     if (method == 'entry_points') {
       _needCore();
       if (_entriesError != null) throw CacheSearchException('sync', _entriesError!);
@@ -1167,3 +1247,28 @@ const String kBookshelvesLogDir = 'log';
 
 /// What never syncs in the server's models folder: a download in progress (`<file>.part`).
 const List<String> kServerModelsNotShared = ['*.part', '**/*.part'];
+
+/// A fixed place for this device: the Linux server has no GPS, so a person says where it is.
+class DeviceLocation {
+  const DeviceLocation(this.lat, this.lon, [this.label]);
+
+  final double lat;
+  final double lon;
+  final String? label;
+
+  Map<String, Object?> toJson() => {'lat': lat, 'lon': lon, if (label != null) 'label': label};
+
+  static DeviceLocation? fromJson(Object? j) {
+    if (j is! Map) return null;
+    final lat = j['lat'], lon = j['lon'];
+    if (lat is! num || lon is! num || lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+    final label = j['label'];
+    return DeviceLocation(lat.toDouble(), lon.toDouble(), label is String && label.isNotEmpty ? label : null);
+  }
+
+  @override
+  bool operator ==(Object other) => other is DeviceLocation && other.lat == lat && other.lon == lon && other.label == label;
+
+  @override
+  int get hashCode => Object.hash(lat, lon, label);
+}

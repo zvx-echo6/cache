@@ -1,4 +1,7 @@
+import 'package:flutter/widgets.dart' show BuildContext;
+
 import '../location/location_service.dart';
+import '../sharing/groups_models.dart' show FixedLocation;
 import '../platform/device_lock.dart';
 import '../settings/location_access.dart';
 import '../sharing/link_scan.dart';
@@ -21,6 +24,8 @@ class GroupsEnv {
     this.background,
     this.openPlace,
     this.askNotifications,
+    this.fixedLocation = false,
+    this.pickSpot,
   });
 
   final GroupsController groups;
@@ -54,4 +59,11 @@ class GroupsEnv {
 
   /// Asks for notification permission (iPhone; null: nothing to ask), run right before this device first shares its location with a group.
   final Future<void> Function()? askNotifications;
+
+  /// Cache on Linux (a browser): the device has no GPS, so a group's "Your location" shows the place the server was told it is in, with
+  /// "Set this device's location", where a phone would ask for the location permission.
+  final bool fixedLocation;
+
+  /// Picks a point on the map (the app's own "Choose on map" picker) for the device's location; null: only coordinates can be typed.
+  final Future<FixedLocation?> Function(BuildContext context, FixedLocation? start)? pickSpot;
 }

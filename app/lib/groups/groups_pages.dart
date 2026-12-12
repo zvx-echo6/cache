@@ -21,6 +21,7 @@ import '../sharing/nearby.dart';
 import '../sharing/sharing_state.dart';
 import '../theme.dart';
 import '../weather/alert_notifier.dart' show GroupRequestTap;
+import 'device_location_page.dart';
 import 'group_place_notices.dart' show ArrivalNoticesRow;
 import 'groups_controller.dart';
 import 'group_requests.dart';
@@ -339,11 +340,29 @@ class _GroupPageState extends State<GroupPage> {
   int _membersFor = -1;
   bool _busy = false;
 
+  /// Cache on Linux: the place the server was told it is in (null: none, or not read yet: [_placeRead]).
+  FixedLocation? _place;
+  bool _placeRead = false;
+
+  Future<void> _loadPlace() async {
+    try {
+      final p = await _s.deviceLocation();
+      if (mounted) setState(() => _place = p);
+    } catch (_) {}
+    if (mounted) setState(() => _placeRead = true);
+  }
+
+  Future<void> _setPlace() async {
+    final saved = await Navigator.of(context).push<bool>(MaterialPageRoute(builder: (_) => DeviceLocationPage(env: widget.env, current: _place)));
+    if (saved == true) await _loadPlace();
+  }
+
   @override
   void initState() {
     super.initState();
     _g.addListener(_changed);
-    _sub = _s.positions(widget.groupId).listen((rows) {
+    if (widget.env.fixedLocation) _loadPlace();
+    _sub =_s.positions(widget.groupId).listen((rows) {
       if (mounted) setState(() => _positions = {for (final p in rows) p.dev: p});
     }, onError: (Object _) {});
     _loadMembers();
@@ -531,6 +550,10 @@ class _GroupPageState extends State<GroupPage> {
           onTomorrow: () => _run(() => _g.pause(widget.groupId, GroupsController.tomorrowMorning(now))),
           onStop: () => _run(() => _g.stop(widget.groupId)),
           onResume: () => _turnOn(g.sharing.precision),
+          fixedLocation: widget.env.fixedLocation,
+          place: _place,
+          placeRead: _placeRead,
+          onPlace: _setPlace,
         ),
         for (final r in _g.requests.where((r) => r.group == widget.groupId)) JoinRequestCard(key: ValueKey('card-${r.id}'), request: r, groups: _g),
         FilledButton.icon(
@@ -605,11 +628,21 @@ class _YourLocation extends StatelessWidget {
     required this.onTomorrow,
     required this.onStop,
     required this.onResume,
+    this.fixedLocation = false,
+    this.place,
+    this.placeRead = false,
+    this.onPlace,
   });
 
   final Group group;
   final bool busy;
   final DateTime now;
+
+  /// Cache on Linux: no GPS, so the place the server was told it is in is shown and changed here.
+  final bool fixedLocation;
+  final FixedLocation? place;
+  final bool placeRead;
+  final VoidCallback? onPlace;
   final void Function(bool on) onSwitch;
   final void Function(GroupPrecision p) onPrecision;
   final void Function(Duration d) onPause;
@@ -648,6 +681,31 @@ class _YourLocation extends StatelessWidget {
               Switch(key: const ValueKey('share-switch'), value: on, onChanged: busy ? null : onSwitch),
             ],
           ),
+          if (fixedLocation && placeRead) ...[
+            const SizedBox(height: 10),
+            InkWell(
+              key: const ValueKey('device-location'),
+              onTap: busy ? null : onPlace,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    Icon(Icons.place_outlined, color: k.secondary),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: place == null
+                          ? Text("Set this device's location", style: TextStyle(fontSize: 15, color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w500))
+                          : Text.rich(TextSpan(children: [
+                              TextSpan(text: "This device's location: ${place!.display} · "),
+                              TextSpan(text: 'Change', style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w500)),
+                            ]), style: const TextStyle(fontSize: 15)),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (place == null && s.isSharing) Text('This device has no GPS, so nothing is shared with ${group.name} until you set where it is.', style: small),
+          ],
           if (s.isPaused) ...[
             const SizedBox(height: 12),
             SizedBox(width: double.infinity, child: OutlinedButton(key: const ValueKey('resume'), style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)), onPressed: busy ? null : onResume, child: const Text('Share again now'))),

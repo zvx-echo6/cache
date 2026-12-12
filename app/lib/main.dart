@@ -82,6 +82,9 @@ import 'net/fetch.dart' show fetchText;
 import 'net/signed_out.dart';
 import 'notebook/notebook_publisher.dart';
 import 'notebook/notebook_model.dart';
+import 'notebook/pin_image.dart' show PinStyle;
+import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
+import 'sharing/groups_models.dart' show FixedLocation;
 import 'notebook/notebook_state.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
@@ -526,6 +529,26 @@ class _CacheAppState extends State<CacheApp> {
     background: plat.isWeb ? null : groupsBackground,
     openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps),
     askNotifications: () async => plat.isWeb ? askBrowserNotifications() : groupNotificationAsk?.ask(),
+    // Cache on Linux has no GPS: a group shows the place the server was told it is in, picked on the map (the notebooks' own picker) or typed.
+    fixedLocation: plat.isWeb,
+    pickSpot: plat.isWeb
+        ? (context, start) async {
+            final map = placeNotebookDeps.pickerMap;
+            if (map == null) return null;
+            final got = await Navigator.of(context).push<NbPlace>(MaterialPageRoute(
+              fullscreenDialog: true,
+              builder: (ctx) => MapSpotPicker(
+                map: map,
+                places: notebookPlaces,
+                start: start == null ? null : NbPlace(lat: start.lat, lon: start.lon),
+                icon: Icons.place,
+                tint: Theme.of(ctx).colorScheme.primary,
+                pinStyle: PinStyle.icon,
+              ),
+            ));
+            return got == null ? null : FixedLocation(lat: got.lat, lon: got.lon, label: got.label);
+          }
+        : null,
   );
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
