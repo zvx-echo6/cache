@@ -15,3 +15,11 @@ A record of changes Cache made to this folder that must be kept (or re-applied) 
   - Write requests with a non-zero offset are refused (`InvalidOffset`).
 - **Tests:** three unit tests at the end of the `tests` module of `linux.rs` (`fun_*`).
 - **On a vendor bump:** re-apply the marked spots, then run `cargo test --locked -p cache_rns --features linux-bluetooth -p prns-interfaces-tokio --lib` and `cargo clippy --locked -p cache_rns --features linux-bluetooth --lib -- -D warnings` from `packages/cache_search/native`. The `current_sha256` values in `PROVENANCE.json` for `linux.rs` were not updated by this patch.
+
+## linux-ble-peer, 2026-12-12 (follow-up): three fixes for BlueZ notifying every subscribed phone
+
+- **File:** `prns-interfaces-tokio/src/bluetooth_auto/linux.rs`. Why: with `Fun`, BlueZ sends each notification to all subscribed phones, and the receiver's `Reassembler` (prns-core `framing.rs`) has no link id and treats seq 0 as a reset.
+- **Whole frames:** `GattSink::send_frame` encodes every fragment of a frame first, and `CharacteristicWriter::write_fragments` holds the notifier lock across all of them, so two links' fragments never interleave. The notifier is wrapped in `FunNotifier` (BlueZ, or a channel in tests) behind `SharedNotifier`.
+- **No broadcast Close:** `AcceptedLink::control_send` does not send `Control::Close` (it would reach, and could abort, another phone's handshake). The link is dropped or the handshake times out instead. Other control messages are unchanged.
+- **Narrow claim:** `FunGatt::claim` gives a device writers only for the profile it wrote to (`fun_profile`: Native is control and data, Columba is rx and tx), so a Native phone leaves no half-open Columba entry in `pending_columba`.
+- **Tests:** `concurrent_frames_on_one_notifier_never_interleave_their_fragments`, `a_close_is_not_notified_to_every_subscribed_phone`, `a_device_gets_writers_only_for_the_profile_it_wrote_to`.
