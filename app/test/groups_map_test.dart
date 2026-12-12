@@ -69,7 +69,7 @@ void main() {
     expect(memberStatusText(p('last_known', at: DateTime(2026, 12, 9, 13, 5)), now), 'Not heard from since 1:05 PM');
     expect(memberStatusText(p('paused', until: DateTime(2026, 12, 9, 15, 15)), now), 'Paused until 3:15 PM');
     expect(memberStatusText(p('paused', until: DateTime(2026, 12, 10, 8)), now), 'Paused until tomorrow 8:00 AM');
-    expect(memberStatusText(p('off'), now), 'Location is off');
+    expect(memberStatusText(p('off'), now), 'Not sharing location');
     expect(memberStatusText(null, now), 'Waiting for location', reason: 'nothing heard yet is not "off"');
     expect(yourSharingText(const GroupSharing(state: GroupShareState.sharing, precision: GroupPrecision.exact), now), 'Sharing your location');
     expect(yourSharingText(const GroupSharing(state: GroupShareState.off, precision: GroupPrecision.exact), now), 'Your location is off');

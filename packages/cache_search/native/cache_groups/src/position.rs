@@ -217,9 +217,14 @@ pub struct LastSent {
 /// Whether a new fix makes the own position due at `now` (Unix seconds), ignoring the share state.
 ///
 /// Due when it has moved at least 100 m (Approximate: changed grid cell) and at least 30 s have passed since the last send, or
-/// 15 min have passed with no send. Nothing sent yet, a change of precision, or a last send that was not a fix is due at once.
+/// 15 min have passed with no send. Nothing sent yet, a change of precision, or a last send that was an Off notice is due at once.
 pub fn fix_due(last: Option<&LastSent>, fix: &Fix, precision: Precision, now: u64) -> bool {
     let Some(l) = last else { return true };
+    // Sharing turned on again after an Off notice: the 30 s rule is for a moving device, not for the person switching it on (the notice is
+    // sent at the first beat after sharing is switched off or the group is joined, so a quick switch-on would otherwise wait for it).
+    if l.state == SenderState::Off {
+        return true;
+    }
     let age = now.saturating_sub(l.at);
     if age >= HEARTBEAT_S {
         return true;
@@ -236,7 +241,7 @@ pub fn fix_due(last: Option<&LastSent>, fix: &Fix, precision: Precision, now: u6
 
 /// The own record to send at `now` (Unix seconds), or `None` if nothing is due.
 ///
-/// - Off: nothing is ever sent.
+/// - Off: nothing (the one Off notice is made by [`crate::beat::Beat::run`], which knows what was sent before).
 /// - Paused: a record with state Paused (no fix, the end of the pause) on the heartbeat, and at once when the state has just changed
 ///   from sharing, so members see "Paused until ..." instead of a stale position.
 /// - Sharing: the fix (snapped when Approximate) if [`fix_due`].
@@ -386,6 +391,10 @@ mod tests {
         assert!(!fix_due(Some(&last), &m50, ex, t0 + 60));
         assert!(!fix_due(Some(&last), &m50, ex, t0 + 899));
         assert!(fix_due(Some(&last), &m50, ex, t0 + 900));
+        // After an Off notice sharing turned on again is due at once (no 30 s wait), at any precision.
+        let off = LastSent { state: SenderState::Off, ..last };
+        assert!(fix_due(Some(&off), &a, ex, t0 + 1));
+        assert!(fix_due(Some(&off), &a, Precision::Approx, t0 + 1));
         // Not moved at all: also the heartbeat.
         assert!(!fix_due(Some(&last), &a, ex, t0 + 600));
         assert!(fix_due(Some(&last), &a, ex, t0 + 900));

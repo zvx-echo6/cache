@@ -119,6 +119,19 @@ void main() {
     await g.dispose(tester);
   });
 
+  testWidgets('a member that is not sharing reads "Not sharing location"; one not heard from yet reads "Waiting for location"', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', state: 'off', precision: 'exact', who: family())
+      ..positions['g1'] = [position('iph', 'iPhone', state: 'off', lat: null, lon: null, at: DateTime.now().subtract(const Duration(minutes: 2)))];
+    await g.start(tester);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    expect(find.text('Not sharing location'), findsOneWidget, reason: 'iPhone sent its off record');
+    expect(find.text('Location is off'), findsOneWidget, reason: 'this device keeps its own wording');
+    expect(find.text('Waiting for location'), findsOneWidget, reason: 'Kids\' tablet: nothing heard yet');
+    await g.dispose(tester);
+  });
+
   testWidgets('every member sees Invite people and Add a device nearby, and no mention of admins', (tester) async {
     final g = await GroupsRig.create(tester);
     // An older group, as an engine that has not made everyone equal yet lists it: the other member is an admin, this device is not.
