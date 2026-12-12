@@ -12,6 +12,7 @@ import '../units.dart';
 import '../voice_guidance/voice_icons.dart';
 import '../voice_guidance/voice_scheduler.dart' show VoiceDisplay;
 import 'lane_strip.dart';
+import 'landmark_review.dart';
 
 IconData iconForTurn(TurnIcon t) => switch (t) {
       TurnIcon.start => Icons.navigation,
@@ -256,11 +257,23 @@ class GuidanceBar extends StatelessWidget {
       // Inside the guidance card the elevation handle is above, so no top padding.
       padding: EdgeInsets.fromLTRB(8, bare ? 0 : 4, 8, 4),
       child: nav.arrived
-            ? Row(
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  const SizedBox(width: 8),
-                  Expanded(child: Text('You have arrived', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: k.text))),
-                  FilledButton(key: const ValueKey('guidance-done'), onPressed: nav.finish, child: const Text('Done')),
+                  Row(
+                    children: [
+                      const SizedBox(width: 8),
+                      Expanded(child: Text('You have arrived', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: k.text))),
+                      FilledButton(key: const ValueKey('guidance-done'), onPressed: nav.finish, child: const Text('Done')),
+                    ],
+                  ),
+                  // The drive summary: the landmarks the voice named, each with "Landmark was wrong".
+                  if (nav.spokenLandmarks.isNotEmpty)
+                    TextButton(
+                      key: const ValueKey('landmark-review-open'),
+                      onPressed: () => showLandmarkReview(context, nav),
+                      child: Text(nav.spokenLandmarks.length == 1 ? '1 landmark said on this drive' : '${nav.spokenLandmarks.length} landmarks said on this drive'),
+                    ),
                 ],
               )
             : Row(

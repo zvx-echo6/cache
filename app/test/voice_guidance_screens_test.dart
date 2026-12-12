@@ -187,6 +187,42 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('the drive summary at arrival lists the landmarks said, and Landmark was wrong hides the place on this phone', (tester) async {
+      backend.voiceNotesToReturn = [shell()];
+      await tester.runAsync(() async {
+        await startGuiding();
+        await at(turn1 - 250);
+        backend.progressQueue.add(MapProgress.fromJson(fakeProgressJson(routeJson, 1.0, arrived: true)));
+        gps.controller.add(fixAt(42.5, -113.5));
+        await settle();
+      });
+      expect(nav.arrived, isTrue);
+      await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: Scaffold(body: ListenableBuilder(listenable: nav, builder: (_, _) => GuidanceBar(nav: nav, fmt: fmt)))));
+      expect(find.text('1 landmark said on this drive'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('landmark-review-open')));
+      await tester.pumpAndSettle();
+      expect(find.text('After the Shell'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('landmark-wrong-lm:1')));
+      await tester.pump();
+      await tester.runAsync(() => settle());
+      await tester.pump();
+      expect(find.byKey(const ValueKey('landmark-hidden-lm:1')), findsOneWidget);
+      expect(await tester.runAsync(() => hidden.idsFor('places-2026-12')), {'p1'});
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('no landmark said: the arrival bar is as it was', (tester) async {
+      await tester.runAsync(() async {
+        await startGuiding();
+        backend.progressQueue.add(MapProgress.fromJson(fakeProgressJson(routeJson, 1.0, arrived: true)));
+        gps.controller.add(fixAt(42.5, -113.5));
+        await settle();
+      });
+      await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: Scaffold(body: ListenableBuilder(listenable: nav, builder: (_, _) => GuidanceBar(nav: nav, fmt: fmt)))));
+      expect(find.text('You have arrived'), findsOneWidget);
+      expect(find.byKey(const ValueKey('landmark-review-open')), findsNothing);
+    });
+
     test('the car step carries variants, longest first, with today\'s cue last; no variants without a landmark', () async {
       backend.voiceNotesToReturn = [shell()];
       await startGuiding();

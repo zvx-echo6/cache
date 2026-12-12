@@ -1438,6 +1438,7 @@ class NavState extends ChangeNotifier {
     try {
       final build = placesBuild?.call();
       final hidden = await hiddenPlaces?.idsFor(build) ?? <String>{};
+      if (hiddenPlaces != null) _wrongIds..clear()..addAll(hidden);
       final notes = await backend.voiceNotes(r, {
         'depart_epoch_s': _clock().millisecondsSinceEpoch ~/ 1000,
         'travel': _voiceTravel(r.mode),
@@ -1482,10 +1483,17 @@ class NavState extends ChangeNotifier {
   /// The landmarks spoken on this drive, for the drive summary (see [wrongLandmark]).
   List<VoiceNote> get spokenLandmarks => List.unmodifiable(voice.spoken);
 
+  /// The places said to be wrong on this phone (the drive summary shows them as hidden).
+  final Set<String> _wrongIds = {};
+
+  bool isHiddenLandmark(VoiceNote n) => _wrongIds.contains(n.place?.id);
+
   /// "Landmark was wrong": the place is not used again on this phone until the places are updated.
   Future<void> wrongLandmark(VoiceNote n) async {
     final id = n.place?.id;
     if (id == null || id.isEmpty) return;
+    _wrongIds.add(id);
+    notifyListeners();
     await hiddenPlaces?.hide(id, build: placesBuild?.call());
     notifyListeners();
   }

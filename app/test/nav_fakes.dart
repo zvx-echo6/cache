@@ -170,7 +170,6 @@ class FakeBackend implements MapBackend {
 
   @override
   Future<List<VoiceNote>> voiceNotes(MapRoute route, Map<String, dynamic> options) async {
-    calls.add('voiceNotes:');
     voiceNoteOptions.add(options);
     return voiceNotesToReturn;
   }
