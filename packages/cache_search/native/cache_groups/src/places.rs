@@ -139,6 +139,14 @@ impl LocationEvent {
         self
     }
 
+    /// The close of a stop said with the place of `told` (what the member was told of the stop): the point, area and words it has, so
+    /// it learns nothing new from the close, and an older Cache (which shows the point it is given) does not show a pin at 0,0.
+    pub fn with_place_of(mut self, told: &LocationEvent) -> Self {
+        (self.lat, self.lon, self.radius_m, self.precision) = (told.lat, told.lon, told.radius_m, told.precision);
+        (self.place, self.town, self.region, self.near) = (told.place.clone(), told.town.clone(), told.region.clone(), told.near);
+        self
+    }
+
     /// The event as an Approximate sharer tells it: the point snapped to its grid cell with the cell's radius, and a stop's place said as
     /// the town only. An Approximate event is given back as it is.
     pub fn coarsened(mut self) -> Self {

@@ -47,7 +47,21 @@ pub(super) struct PlaceWatch {
     wake: tokio::sync::Notify,
     last_seq: AtomicU64,
     sinks: Mutex<Vec<Arc<dyn ActivitySink>>>,
+    /// What each member was last told of each stop, as it was sent ([`Told`]).
+    told: Mutex<Vec<Told>>,
 }
+
+/// A stop as a member was told it. The close of a stop after sharing stopped is said with this place (the member learns nothing new;
+/// an older Cache, which shows the point it is given, keeps the pin it had), and is not sent to a member never told the stop.
+#[derive(Clone, Serialize, Deserialize)]
+struct Told {
+    group: String,
+    to: String,
+    event: LocationEvent,
+}
+
+/// How many [`Told`] are kept (the newest).
+const TOLD_KEPT: usize = 1024;
 
 impl SyncEngine {
     /// Adds a place for location events to go: the group's activity list takes them through this. It is called for each new event
@@ -79,6 +93,34 @@ impl Inner {
 
     fn place_outbox_file(&self) -> Option<PathBuf> {
         self.groups.file.parent().map(|d| d.join("group-place-outbox.json"))
+    }
+
+    fn place_told_file(&self) -> Option<PathBuf> {
+        self.groups.file.parent().map(|d| d.join("group-place-told.json"))
+    }
+
+    /// What `to` was last told of the stop `id` in `group`.
+    fn place_told(&self, group: &str, to: &str, id: &str) -> Option<LocationEvent> {
+        self.groups.places.told.lock().unwrap().iter().rfind(|t| t.group == group && t.to == to && t.event.id == id).map(|t| t.event.clone())
+    }
+
+    /// `to` was told `event` (a stop) in `group`: kept, and saved.
+    fn place_note_told(&self, group: &str, to: &str, event: &LocationEvent) {
+        let mut told = self.groups.places.told.lock().unwrap();
+        told.retain(|t| !(t.group == group && t.to == to && t.event.id == event.id));
+        told.push(Told { group: group.to_string(), to: to.to_string(), event: event.clone() });
+        let n = told.len().saturating_sub(TOLD_KEPT);
+        told.drain(..n);
+        if let Some(f) = self.place_told_file() {
+            let tmp = f.with_extension("tmp");
+            let write = || -> std::io::Result<()> {
+                std::fs::write(&tmp, serde_json::to_vec(&*told).map_err(std::io::Error::other)?)?;
+                std::fs::rename(&tmp, &f)
+            };
+            if let Err(e) = write() {
+                self.note(format!("Could not save the stops told: {e}"));
+            }
+        }
     }
 
     fn place_save_outbox(&self, rows: &[Owed]) {
@@ -261,6 +303,14 @@ impl Inner {
     /// A member tells this device an event ([`PATH_GROUP_PLACE`]).
     pub(super) fn place_serve(&self, asker: PublicKey, body: &[u8]) -> Result<Vec<u8>> {
         let b: PlaceBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a location event"))?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(d) = self.groups.file.parent().filter(|d| d.join("group-place-raw").exists()) {
+            // Test hook: every event told, as it came.
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("group-place-raw.jsonl")) {
+                let _ = writeln!(f, "{}", serde_json::to_string(&b.event).unwrap_or_default());
+            }
+        }
         let gid = unhex::<16>(&b.group).map_err(|_| anyhow!("not a group id"))?;
         {
             let s = self.groups.saved.lock().unwrap();
@@ -281,6 +331,11 @@ impl Inner {
                 let w = &self.groups.places;
                 w.next_id.store(rows.iter().map(|o| o.id + 1).max().unwrap_or(0), Ordering::Relaxed);
                 *w.outbox.lock().unwrap() = rows;
+            }
+        }
+        if let Some(f) = self.place_told_file() {
+            if let Some(rows) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Vec<Told>>(&b).ok()) {
+                *self.groups.places.told.lock().unwrap() = rows;
             }
         }
         loop {
@@ -325,15 +380,20 @@ impl Inner {
             let now = self.code_now() / 1000;
             let s = self.groups.saved.lock().unwrap();
             let g = s.get(&gid).filter(|g| g.chain.head().member(&o.to.dev).is_some())?;
-            if o.event.is_stop_close() {
-                return Some(o.event.clone());
+            let sharing = s.share_state(&gid, now) == ShareState::Sharing;
+            if o.event.is_stop_close() || (!sharing && o.event.kind == places::Kind::Stop && o.event.closed) {
+                // A stop that ended after sharing stopped (or while it is stopped) is still closed for the member, by its id, with the
+                // place it was told of the stop (never 0,0, which an older Cache would show as a pin; never a place it was not told).
+                // A member never told the stop is not told its close. A close kept from an older Cache is told the same way.
+                drop(s);
+                return self.place_told(&o.group, &o.to.dev.to_string(), &o.event.id).map(|t| o.event.clone().place_left_out().with_place_of(&t));
             }
-            if s.share_state(&gid, now) != ShareState::Sharing {
-                // A stop that ended is still closed for the member (by its id, without the place); anything else is not told.
-                return (o.event.kind == places::Kind::Stop && o.event.closed).then(|| o.event.clone().place_left_out());
+            if !sharing {
+                return None;
             }
             Some(if g.location.precision == Precision::Approx { o.event.clone().coarsened() } else { o.event.clone() })
         });
+        let told = event.clone().filter(|e| e.kind == places::Kind::Stop && !e.is_stop_close());
         let sent = if event.is_none() {
             Some(true)
         } else if self.stop.load(Ordering::Relaxed) {
@@ -351,6 +411,9 @@ impl Inner {
         };
         {
             let mut out = self.groups.places.outbox.lock().unwrap();
+            if let (Some(true), Some(ev)) = (sent, &told) {
+                self.place_note_told(&o.group, &o.to.dev.to_string(), ev);
+            }
             match sent {
                 Some(true) => out.retain(|x| x.id != o.id),
                 Some(false) => {

@@ -3185,3 +3185,55 @@ fn turning_groups_off_when_it_cannot_be_saved_changes_nothing_and_a_retry_saves_
     assert_eq!(call(&a, "status", json!({}))["groups_off"], true, "the retry was saved");
     a.close();
 }
+
+/// The events a member was told, as they came (the test hook `group-place-raw`).
+fn place_raw(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("group-place-raw.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// A stop that ends because sharing stopped is closed for each member with the place that member was told of it: never 0,0 (which an
+/// older Cache would show as a pin) and never a place it was not told. A member that was never told the stop is not told its close.
+#[test]
+fn a_stop_ended_by_sharing_stopping_is_closed_with_the_place_each_member_was_told_and_never_0_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, _) = family(tmp.path());
+    wait("C holds the group", 60, || group_of(&c, &g).is_some_and(|y| y["version"] == 3));
+    c.close();
+    for w in ["b", "c"] {
+        std::fs::write(tmp.path().join(w).join("group-place-raw"), "").unwrap();
+    }
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let (home, far) = ((42.56, -114.46), (43.55, -96.73));
+    let min = 60 * 1000;
+    let at = |ms: u64, p: (f64, f64)| {
+        skew(&a, ms);
+        call(&a, "group_report_position", json!({"lat": p.0, "lon": p.1, "acc": 8.0}));
+    };
+    at(0, home);
+    at(20 * min, home);
+    let there = 20 * min + 17 * 3600 * 1000;
+    for m in (0..=76).step_by(15) {
+        at(there + m * min, far);
+    }
+    wait("B has the stop, open", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == false));
+    let open = place_raw(&tmp.path().join("b")).into_iter().rfind(|ev| ev["kind"] == "stop").unwrap();
+    // Sharing stops while A is there: the stop ends.
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    let closed = |ev: &Value| ev["kind"] == "stop" && ev["closed"] == true && ev["id"] == open["id"];
+    wait("B is told the stop closed", 60, || place_raw(&tmp.path().join("b")).iter().any(closed));
+    let close = place_raw(&tmp.path().join("b")).into_iter().find(closed).unwrap();
+    assert_eq!((&close["lat"], &close["lon"], &close["place"]), (&open["lat"], &open["lon"], &open["place"]), "{close}");
+    assert_ne!(close["lat"], 0.0);
+    let held = place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert_eq!((held["closed"].as_bool(), held["place"].as_str()), (Some(true), open["place"].as_str()), "{held}");
+    // C, which was away all along, comes back: told nothing of the stop.
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C answers", 60, || group_of(&c, &g).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(15));
+    assert!(place_raw(&tmp.path().join("c")).iter().all(|ev| ev["kind"] != "stop"), "{:?}", place_raw(&tmp.path().join("c")));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
