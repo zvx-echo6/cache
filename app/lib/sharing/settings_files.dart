@@ -21,6 +21,22 @@ import '../files.dart';
 /// `CacheThemeId` names, the first is the default (theme.dart).
 const List<String> kThemeNames = ['dark', 'light', 'parchment', 'tactical'];
 
+/// The Voice guidance steps and the groups of ways of travel they are kept for, by name (nav/voice_guidance/voice_level.dart; a test keeps them equal).
+const List<String> kVoiceLevelNames = ['directionsOnly', 'landmarks', 'callouts', 'copilot', 'rally'];
+const List<String> kVoiceGroupNames = ['foot', 'offroadVehicle', 'road'];
+
+/// A map of group name to step name with only names that are known, sorted by group.
+Map<String, String> _voiceLevels(Object? v) {
+  final out = <String, String>{};
+  if (v is Map) {
+    for (final g in kVoiceGroupNames) {
+      final l = v[g];
+      if (l is String && kVoiceLevelNames.contains(l)) out[g] = l;
+    }
+  }
+  return out;
+}
+
 /// `ModuleId` names (layout/modules.dart).
 const List<String> kModuleNames = ['ask', 'library', 'maps', 'videos', 'weather', 'groups', 'discover', 'notebooks', 'firstAid', 'settings'];
 
@@ -75,6 +91,7 @@ final Map<String, SettingsFileSpec> kSettingsFileMap = {
   'alerts.pop_up': const SettingsFileSpec('preferences.json', ['popUpFor']),
   'alerts.quiet_hours': const SettingsFileSpec('preferences.json', ['quiet']),
   'maps.layers_on': const SettingsFileSpec('maps.json', ['enabled']),
+  'maps.voice_guidance': const SettingsFileSpec('maps.json', ['voice_guidance']),
   'ask.model': const SettingsFileSpec('settings.json', ['lastModel']),
   'ask.web_search': const SettingsFileSpec('preferences.json', ['webSearchOn']),
 };
@@ -214,6 +231,8 @@ class SettingsFiles {
       case 'maps.layers_on':
         final e = (await _json('maps.json'))['enabled'];
         return e is List ? ({for (final x in e) if (x is String) x}.toList()..sort()) : <String>[];
+      case 'maps.voice_guidance':
+        return _voiceLevels((await _json('maps.json'))['voice_guidance']);
       case 'ask.web_search':
         return (await _json('preferences.json'))['webSearchOn'] == true;
     }
@@ -275,6 +294,16 @@ class SettingsFiles {
         return _update('maps.json', (j) {
           j['enabled'] = next;
           // The phone reads maps.json with the opacities there: a file made here has them empty.
+          j.putIfAbsent('opacity', () => <String, dynamic>{});
+        });
+      case 'maps.voice_guidance':
+        final next = _voiceLevels(value);
+        return _update('maps.json', (j) {
+          if (next.isEmpty) {
+            j.remove('voice_guidance');
+          } else {
+            j['voice_guidance'] = next;
+          }
           j.putIfAbsent('opacity', () => <String, dynamic>{});
         });
       case 'ask.web_search':

@@ -10,6 +10,7 @@ import '../notebook/pin_image.dart' show PinStyle;
 import 'geo.dart';
 import 'layers/layer_def.dart';
 import 'layers/layer_engine.dart';
+import '../nav/voice_guidance/voice_level.dart';
 import 'network_access.dart';
 import 'palette/map_palette.dart';
 import 'style/protomaps_layout.dart';
@@ -102,6 +103,46 @@ class MapsState extends ChangeNotifier {
   /// The map icons last chosen, newest first (the icon picker's Recent). Per device, not synced.
   RecentIcons recentIcons = const RecentIcons();
 
+  /// The Voice guidance step the person chose for each group of ways of travel (the [VoiceTravelGroup] key to the [VoiceLevel] name);
+  /// a group with none uses its default. Synced with the other Maps settings.
+  final Map<String, String> _voiceLevels = {};
+
+  /// What was chosen, by group key, sorted (what a linked device takes).
+  Map<String, String> get voiceLevelsChosen => {for (final k in (_voiceLevels.keys.toList()..sort())) k: _voiceLevels[k]!};
+
+  /// The step in force for [g]: the one chosen, else the default, brought down to the highest step that is offered and built.
+  VoiceLevel voiceLevelFor(VoiceTravelGroup g) => g.effective(VoiceLevel.parse(_voiceLevels[g.key]));
+
+  /// The step in force for a way of travel by the engine's id (drive, walk, offroad_moto...).
+  VoiceLevel voiceLevelForMode(String mode) => voiceLevelFor(VoiceTravelGroup.of(mode));
+
+  void setVoiceLevel(VoiceTravelGroup g, VoiceLevel l) {
+    if (_voiceLevels[g.key] == l.key) return;
+    _voiceLevels[g.key] = l.key;
+    _save();
+    notifyListeners();
+  }
+
+  /// Takes exactly the choices in [v] (a map of group key to level name), as a linked device has them; names not known are left out.
+  void setVoiceLevels(Object? v) {
+    final next = _voiceLevelsFrom(v);
+    if (next.length == _voiceLevels.length && next.entries.every((e) => _voiceLevels[e.key] == e.value)) return;
+    _voiceLevels
+      ..clear()
+      ..addAll(next);
+    _save();
+    notifyListeners();
+  }
+
+  static Map<String, String> _voiceLevelsFrom(Object? v) {
+    final groups = {for (final g in VoiceTravelGroup.values) g.key};
+    return {
+      if (v is Map)
+        for (final e in v.entries)
+          if (e.key is String && groups.contains(e.key) && VoiceLevel.parse(e.value) != null) e.key as String: e.value as String,
+    };
+  }
+
   void setPinStyle(PinStyle s) {
     if (s == pinStyle) return;
     pinStyle = s;
@@ -160,6 +201,9 @@ class MapsState extends ChangeNotifier {
         final defs = j['definitions'];
         if (defs is Map) _definitions..clear()..addAll({for (final e in defs.entries) e.key as String: e.value == true});
         pinStyle = PinStyle.byName(j['pin_style']);
+        _voiceLevels
+          ..clear()
+          ..addAll(_voiceLevelsFrom(j['voice_guidance']));
         final ri = j['recent_icons'];
         if (ri is List) recentIcons = RecentIcons([for (final x in ri) if (x is String) x].take(12).toList());
         final c = j['camera'];
@@ -173,7 +217,7 @@ class MapsState extends ChangeNotifier {
   }
 
   /// Takes the layers that are on from maps.json again (a change from a linked device was applied to the file on the server) and
-  /// tells listeners, without saving. Only that field is read: the camera, the opacities and the rest stay as they are in memory.
+  /// tells listeners, without saving. Only the layers and the Voice guidance choices are read: the camera, the opacities and the rest stay as they are in memory.
   /// Async only for the file read; a file that is missing or unreadable changes nothing.
   Future<void> reload() async {
     final fs = _fs;
@@ -181,10 +225,14 @@ class MapsState extends ChangeNotifier {
     try {
       final text = await fs.readString(AppRoot.support, _name);
       if (text == null) return;
-      final on = ((jsonDecode(text) as Map<String, dynamic>)['enabled'] as List).cast<String>();
+      final file = jsonDecode(text) as Map<String, dynamic>;
+      final on = (file['enabled'] as List).cast<String>();
       _enabled
         ..clear()
         ..addAll(on);
+      _voiceLevels
+        ..clear()
+        ..addAll(_voiceLevelsFrom(file['voice_guidance']));
     } catch (_) {
       return;
     }
@@ -516,6 +564,7 @@ class MapsState extends ChangeNotifier {
         'definitions': _definitions,
         'seen': _seen.toList(),
         'pin_style': pinStyle.name,
+        if (_voiceLevels.isNotEmpty) 'voice_guidance': voiceLevelsChosen,
         'recent_icons': recentIcons.ids,
         if (savedCamera != null)
           'camera': {'lat': savedCamera!.lat, 'lon': savedCamera!.lon, 'zoom': savedCamera!.zoom},

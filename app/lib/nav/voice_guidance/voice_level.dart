@@ -61,7 +61,10 @@ enum VoiceTravelGroup {
 
   /// The steps this group may choose from, in order, with the ones not built yet left out. Rally only off-road on a vehicle; on
   /// foot the top is Landmarks and callouts.
-  List<VoiceLevel> get offered {
+  List<VoiceLevel> get offered => offeredFor(allBuilt: kVoiceStepsBeyondLandmarksBuilt);
+
+  /// [offered] with the steps beyond Landmarks counted as built or not (tests).
+  List<VoiceLevel> offeredFor({required bool allBuilt}) {
     final top = switch (this) {
       road => VoiceLevel.copilot,
       offroadVehicle => VoiceLevel.rally,
@@ -69,7 +72,7 @@ enum VoiceTravelGroup {
     };
     return [
       for (final l in VoiceLevel.values)
-        if (l.index <= top.index && (kVoiceStepsBeyondLandmarksBuilt || l.index <= VoiceLevel.landmarks.index)) l,
+        if (l.index <= top.index && (allBuilt || l.index <= VoiceLevel.landmarks.index)) l,
     ];
   }
 

@@ -17,6 +17,7 @@ import '../../regions/ui/region_page.dart';
 import '../../regions/ui/regions_screen.dart';
 import 'deps.dart';
 import 'road_pages.dart';
+import 'voice_guidance_rows.dart';
 import 'widgets.dart';
 
 /// Settings > Maps: one line per region on the phone (map downloads from before regions are part of their region, or one line per
@@ -125,6 +126,7 @@ class _MapsPageState extends State<MapsPage> {
               ],
             ),
             const NoteText('On the map, in places and in the long-press ring. Kept on this device.'),
+            ...voiceGuidanceSection(context, maps),
             ...roadEventsSection(context, widget.deps),
             ...mapKeyRows(context, widget.deps),
             SettingsGroup(
