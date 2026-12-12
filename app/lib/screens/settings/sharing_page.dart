@@ -858,7 +858,7 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
   /// phone's own screen lock (with none set, the confirm alone is enough).
   Future<void> _unlink(String name) async {
     if (!await confirmUnlink(context, name)) return;
-    final lock = await DeviceLock.confirm(title: 'Unlink $name?', description: "Confirm it's you to unlink this device.");
+    final lock = await DeviceLock.confirm(title: 'Unlink $name?', description: "Confirm it's you to unlink $name.");
     if (!mounted) return;
     if (lock == DeviceLockResult.cancelled) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Not unlinked')));

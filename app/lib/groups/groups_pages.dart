@@ -463,7 +463,7 @@ class _GroupPageState extends State<GroupPage> {
     if (!mounted || act == null) return;
     if (act == 'remove') {
       if (!await confirmRemoveSheet(context, deviceName: memberName(m.name), groupName: g.name, needsApproval: g.memberCount > 2) || !mounted) return;
-      final lock = await (widget.env.confirmLock ?? (t, d) => DeviceLock.confirm(title: t, description: d))('Remove ${memberName(m.name)}?', 'Confirm with your screen lock to remove this device from ${g.name}.');
+      final lock = await (widget.env.confirmLock ?? (t, d) => DeviceLock.confirm(title: t, description: d))('Remove ${memberName(m.name)}?', 'Confirm with your screen lock to remove ${memberName(m.name)} from ${g.name}.');
       if (lock == DeviceLockResult.cancelled || !mounted) return;
       final ch = await _run(() => _g.remove(widget.groupId, m.dev));
       if (ch != null && ch.pending && mounted) say(context, 'Asked the other members to approve removing ${memberName(m.name)}.');
