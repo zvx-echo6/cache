@@ -316,6 +316,11 @@ class MainActivity : FlutterActivity() {
                             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_CODE_NOTIFICATIONS)
                         }
                     }
+                    // Where the permission stands, without asking (lib/nav/notification_access.dart): the Groups screens explain
+                    // notifications first only when the system would still ask.
+                    "notificationStatus" -> result.success(
+                        if (Build.VERSION.SDK_INT < 33 || notificationsGranted()) "allowed" else "notAsked"
+                    )
                     else -> result.notImplemented()
                 }
             }
