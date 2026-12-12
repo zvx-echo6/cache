@@ -14,12 +14,18 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=cache_search.map");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CACHE_ZIG_LINK");
+    println!("cargo:rerun-if-env-changed=CACHE_ZIMX_CXX");
     println!("cargo:rustc-check-cfg=cfg(zimx)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os == "linux" || os == "android" {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
         println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={dir}/cache_search.map");
-        println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs,ALL");
+        // zig's linker (cargo-zigbuild, CACHE_ZIG_LINK=1) rejects --exclude-libs; the version script's `local: *` already
+        // keeps every non-cs_* symbol, including those of static dependencies, out of the dynamic symbol table.
+        if std::env::var_os("CACHE_ZIG_LINK").is_none() {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs,ALL");
+        }
     }
     if std::env::var_os("CARGO_FEATURE_XAPIAN").is_some() && (os == "windows" || os == "android" || os == "ios" || os == "linux") {
         build_zimx(&os);
@@ -42,8 +48,13 @@ fn build_zimx(os: &str) {
     let include = if os == "ios" { dir.join("Headers") } else { dir.join("include") };
     assert!(include.join("zim").join("archive.h").is_file(), "LIBZIM_DIR={}: no include/zim/archive.h", dir.display());
 
-    cc::Build::new()
-        .cpp(true)
+    let mut zimx = cc::Build::new();
+    // The prebuilt libzim is libstdc++ (std::), while zig compiles C++ against its own libc++ (std::__1), so the shim would not
+    // link at run time. Under cargo-zigbuild set CACHE_ZIMX_CXX=g++ (the host compiler) to compile only this file with libstdc++.
+    if let Some(cxx) = std::env::var_os("CACHE_ZIMX_CXX") {
+        zimx.compiler(cxx);
+    }
+    zimx.cpp(true)
         .std("c++17")
         .include(&include)
         .file(shim.join("zimx.cpp"))
