@@ -352,6 +352,9 @@ struct IdentityReply {
 struct AddBody {
     rosters: Vec<Roster>,
     key: GroupKey,
+    /// The name of the member that said yes, for the log of the device that joined (none: not known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -584,9 +587,12 @@ fn create(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let rid = inner.group_rid()?;
     let id = cache_groups::new_group_id();
     let first = Roster::create(id, &name, &inner.device, rid, now_ms());
-    let state = GroupState::new(first)?;
+    let mut state = GroupState::new(first)?;
+    let me = inner.device.public().to_string();
+    let who = inner.saved.lock().unwrap().name.clone();
     {
         let mut s = inner.groups.saved.lock().unwrap();
+        state.record(now_ms(), "created", json!({"dev": me, "name": who, "self": true, "you": true}));
         s.groups.push(state);
         inner.groups.save(&s)?;
     }
@@ -731,7 +737,7 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
         (chain, g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?)
     };
     // The device takes it at once, without being asked; only then is the new roster kept here.
-    let body = serde_json::to_vec(&AddBody { rosters: chain.rosters().to_vec(), key })?;
+    let body = serde_json::to_vec(&AddBody { rosters: chain.rosters().to_vec(), key, by: None })?;
     e.rt.block_on(net.group_request(&peer, true, PATH_GROUP_ADD, body)).map_err(|err| anyhow!("the device did not take the group: {err:#}"))?;
     let version = {
         let mut s = inner.groups.saved.lock().unwrap();
@@ -1073,6 +1079,33 @@ impl Inner {
         });
     }
 
+    /// [`Inner::take_group`] for a device that asked to join (a code, a Nearby invite): when the group is new here, its log starts with what
+    /// happened to this device: that it asked (`asked_at`, Unix ms, when a member had to say yes), who said yes, and that it joined.
+    pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>) -> Result<GroupId> {
+        let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
+        let gid = self.take_group(body)?;
+        let me = self.device.public().to_string();
+        let name = self.saved.lock().unwrap().name.clone();
+        let now = now_ms();
+        {
+            let mut s = self.groups.saved.lock().unwrap();
+            if let Some(g) = s.get_mut(&gid).filter(|g| g.activity.is_empty()) {
+                let mut t = now;
+                if let Some(asked) = asked_at {
+                    t = asked.min(now);
+                    g.record(t, "join_requested", json!({"dev": me, "name": name, "kind": "join", "self": true, "you": true}));
+                    t = now.max(t + 1);
+                    g.record(t, "join_approved", json!({"dev": me, "name": name, "kind": "join", "by_name": by, "self": false, "you": true}));
+                    t += 1;
+                }
+                g.record(t, "joined", json!({"dev": me, "name": name, "self": true, "you": true}));
+                let _ = self.groups.save(&s);
+            }
+        }
+        self.groups.bump();
+        Ok(gid)
+    }
+
     /// A linked device hands over a group: its rosters and the key. The rosters are checked in full, this device must be in the
     /// head roster with the identity it has, and the key must be bound to one of the rosters.
     fn take_group(self: &Arc<Self>, body: &[u8]) -> Result<GroupId> {
@@ -1275,7 +1308,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
-            break Ok(json!({"ok": true, "group": hex(&i2.take_group(&reply)?)}));
+            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None)?)}));
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -1372,7 +1405,7 @@ impl Inner {
                             self.start_joining(dest.clone(), id.clone(), group_name.clone(), expires);
                             return Ok(json!({"ok": true, "pending": true, "request": id, "group_name": group_name, "expires": expires}));
                         }
-                        let group = self.take_group(&reply)?;
+                        let group = self.take_joined(&reply, None)?;
                         return Ok(json!({"ok": true, "group": hex(&group)}));
                     }
                     Err(err) => {
@@ -1474,7 +1507,7 @@ impl Inner {
     }
 
     /// Signs the next roster with `dev` in it (nothing changes when it is a member already) and gives back the rosters and the key.
-    fn admit(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str) -> Result<Vec<u8>> {
+    fn admit(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, by: Option<String>) -> Result<Vec<u8>> {
         let me = self.device.public();
         let now = now_ms();
         let member = Member { dev, rid, vouch, admin: true, added_at: now, seniority: 0 };
@@ -1497,7 +1530,7 @@ impl Inner {
             }
             let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
             let version = g.chain.head().version;
-            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key })?;
+            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by })?;
             if added {
                 self.groups.save(&s)?;
             }

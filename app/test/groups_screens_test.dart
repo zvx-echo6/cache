@@ -1,4 +1,5 @@
 import 'package:cache/groups/groups_env.dart';
+import 'package:cache/groups/group_requests.dart' show ActivityPage;
 import 'package:cache/groups/groups_pages.dart';
 import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart' show LocationPermissionState;
@@ -258,6 +259,50 @@ void main() {
     await tapKey(tester, g, 'share-not-now');
     expect(g.fake.calls, isNot(contains('group_set_location')));
     expect(find.text('Location is off'), findsWidgets, reason: 'this device and the other member: off');
+    await g.dispose(tester);
+  });
+
+  for (final key in ['share-exact', 'share-approx']) {
+    testWidgets('the share sheet asks for notification permission before sharing starts, whichever precision is chosen ($key)', (tester) async {
+      final g = await GroupsRig.create(tester);
+      var asked = 0;
+      g.fake.add('g1', 'Family', who: family());
+      await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, scanner: null, confirmLock: null, ios: true, askNotifications: () async => asked++));
+      await show(tester, g, GroupPage(env: g.env, groupId: 'g1', askToShare: true));
+      expect(asked, 0, reason: 'nothing is asked before the choice');
+      await tapKey(tester, g, key);
+      expect(asked, 1);
+      expect(g.fake.argsOf['group_set_location']!.last['on'], true);
+      await g.dispose(tester);
+    });
+  }
+
+  testWidgets('the confirm names the group when the invite said, and says "this group" when it did not', (tester) async {
+    for (final (name, title) in [(null, 'Join this group?'), ('Family', 'Join Family?')]) {
+      final g = await GroupsRig.create(tester);
+      await g.start(tester);
+      await show(tester, g, JoinGroupPage(env: g.env, initialCode: 'CACHE-AAAA-BBBB-CCCC-DDDD', groupName: name));
+      expect(find.text(title), findsOneWidget);
+      expect(find.byKey(const ValueKey('join-confirm-title')), findsOneWidget);
+      await g.dispose(tester);
+    }
+  });
+
+  testWidgets('the activity list tells the device\'s own story: it made the group, or asked, was let in and joined', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.activity.addAll([
+      activityRow(1, 'join_requested', {'name': 'Matt\'s Pixel', 'self': true, 'you': true}),
+      activityRow(2, 'join_approved', {'name': 'Matt\'s Pixel', 'by_name': 'Mom', 'you': true}),
+      activityRow(3, 'joined', {'name': 'Matt\'s Pixel', 'self': true, 'you': true}),
+      activityRow(4, 'created', {'name': 'Matt\'s Pixel', 'self': true, 'you': true}),
+    ]);
+    await g.start(tester);
+    await show(tester, g, ActivityPage(groups: g.groups, groupId: 'g1', groupName: 'Family'));
+    expect(find.text('You asked to join'), findsOneWidget);
+    expect(find.text('Mom let you in'), findsOneWidget);
+    expect(find.text('You joined'), findsOneWidget);
+    expect(find.text('You created the group'), findsOneWidget);
     await g.dispose(tester);
   });
 

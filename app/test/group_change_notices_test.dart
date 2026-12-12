@@ -79,6 +79,36 @@ void main() {
     await g.dispose(tester);
   });
 
+  testWidgets('a request that came while Cache was in front is announced when Cache goes to the back, once, and goes when Cache comes back', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kid')]);
+    await g.start(tester);
+    var back = false;
+    final sink = _Sink();
+    final n = GroupChangeNotices(groups: g.groups, sink: sink, inBackground: () => back);
+    // The join request arrives with Cache in front: its card is on the screen, so no notification.
+    g.fake.joinRequests.add(joinRequest('r1', 'Bob\'s Pixel'));
+    g.fake.bump();
+    await g.groups.refresh();
+    await g.settle(tester);
+    expect(sink.shown, isEmpty);
+    // Nothing else changes; Cache goes to the back: now it is announced, with its buttons.
+    back = true;
+    n.onBack();
+    await g.settle(tester);
+    expect(sink.shown.map((s) => (s.title, s.request)), [('Let Bob\'s Pixel join Family?', 'r1')]);
+    n.onBack();
+    await g.settle(tester);
+    expect(sink.shown.length, 1, reason: 'once');
+    // Back in front: the card is there, the notification goes.
+    back = false;
+    n.onFront();
+    await g.settle(tester);
+    expect(sink.cancelled, [GroupChangeNotices.requestId('r1')]);
+    n.dispose();
+    await g.dispose(tester);
+  });
+
   testWidgets('notification permission is asked when location sharing in a group first turns on, and not before', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kid')]);

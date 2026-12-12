@@ -146,10 +146,13 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
 /// "Join a group": scan a member's QR code or type the code; then a confirm, the wait while the engine finds a member, and the group
 /// page with the question about sharing the location.
 class JoinGroupPage extends StatefulWidget {
-  const JoinGroupPage({super.key, required this.env, this.initialCode});
+  const JoinGroupPage({super.key, required this.env, this.initialCode, this.groupName});
 
   final GroupsEnv env;
   final String? initialCode;
+
+  /// What the group is called, when the invite said (the code alone does not): the confirm names it. Null: "this group".
+  final String? groupName;
 
   @override
   State<JoinGroupPage> createState() => _JoinGroupPageState();
@@ -172,6 +175,11 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   }
 
   bool get _valid => isShortLinkCode(_code.text.trim());
+
+  String get _confirmTitle {
+    final n = widget.groupName?.trim() ?? '';
+    return n.isEmpty ? 'Join this group?' : 'Join $n?';
+  }
 
   Future<void> _scan() async {
     final scanner = _scanner;
@@ -262,7 +270,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Join this group?', style: Theme.of(context).textTheme.titleLarge),
+                Text(_confirmTitle, key: const ValueKey('join-confirm-title'), style: Theme.of(context).textTheme.titleLarge),
                 const SizedBox(height: 6),
                 Text(_busy ? 'Looking for the group… this can take up to a minute.' : 'Your location stays off until you turn it on.', style: TextStyle(color: k.secondary)),
                 const SizedBox(height: 14),
@@ -384,6 +392,7 @@ class _GroupPageState extends State<GroupPage> {
       // "All the time" is a second step, after "while using" (Android 11 and later and iPhone both work that way): Continue goes on to it.
       if (wantsAlways && await probe.read() == LocationAccess.whileUsing) await probe.upgrade();
     }
+    await env.askNotifications?.call();
     await _run(() => _g.start(widget.groupId, precision));
     env.background?.apply();
   }
