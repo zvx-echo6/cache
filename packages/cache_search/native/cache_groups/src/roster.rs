@@ -44,6 +44,8 @@ pub enum RosterError {
     Gap,
     /// The rosters given do not follow on from any roster this device holds.
     UnknownBase,
+    /// A change that another member must approve came without its proof (see [`crate::approval`]).
+    NotApproved,
 }
 
 impl fmt::Display for RosterError {
@@ -303,6 +305,12 @@ impl Chain {
     /// The run is checked link by link. The valid roster with the highest version is adopted; at the same version the tie rule
     /// decides ([`Roster::beats`]). When the head is replaced, what the dropped rosters did comes back as `lost_ops`.
     pub fn merge(&mut self, incoming: &[Roster]) -> Result<Merge, RosterError> {
+        self.merge_checked(incoming, |_, _| Ok(()))
+    }
+
+    /// [`Chain::merge`], with `check(parent, roster)` run on every roster that is new here, after its link checks (the proofs of
+    /// [`crate::approval::Proofs::check`]): a roster it refuses refuses the whole run.
+    pub fn merge_checked(&mut self, incoming: &[Roster], check: impl Fn(&Roster, &Roster) -> Result<(), RosterError>) -> Result<Merge, RosterError> {
         let first = incoming.first().ok_or(RosterError::Gap)?;
         if incoming.windows(2).any(|w| w[1].parent != w[0].hash()) {
             return Err(RosterError::Gap);
@@ -318,6 +326,7 @@ impl Chain {
         let mut prev = &self.rosters[b];
         for r in new {
             r.verify(Some(prev))?;
+            check(prev, r)?;
             prev = r;
         }
         let (mine, theirs) = (self.head(), new.last().expect("not empty"));

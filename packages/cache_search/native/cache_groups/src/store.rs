@@ -2,6 +2,7 @@
 
 use crate::hexs;
 use crate::key::KeyRing;
+use crate::approval::Proofs;
 use crate::ops::PendingOp;
 use crate::roster::{Chain, GroupId, Roster};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,10 @@ pub struct Location {
     /// Paused until this time (Unix seconds); `u64::MAX` is stopped until turned back on.
     #[serde(default)]
     pub paused_until: Option<u64>,
+    /// The person chose to keep sharing with this group while Cache is closed. Off (the default, and what groups saved before this
+    /// choice existed read as): only fixes taken while Cache is open are shared with the group, and only they make its location events.
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// What a group's position sharing is doing right now.
@@ -91,6 +96,10 @@ pub struct GroupState {
     /// What happened to the group, oldest first (at most [`ACTIVITY_MAX`]).
     #[serde(default)]
     pub activity: Vec<Activity>,
+    /// The approvals and leave notes of recent changes, given with the rosters so other members can check them
+    /// ([`crate::approval`]).
+    #[serde(default, skip_serializing_if = "Proofs::is_empty")]
+    pub proofs: Proofs,
 }
 
 impl GroupState {
@@ -98,7 +107,7 @@ impl GroupState {
     pub fn new(first: Roster) -> io::Result<Self> {
         let keys = KeyRing::new(&first);
         let chain = Chain::new(first).map_err(invalid)?;
-        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new() })
+        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default() })
     }
 
     pub fn id(&self) -> GroupId {
@@ -152,6 +161,9 @@ pub struct Saved {
     /// Pause all groups until this time (Unix seconds); `u64::MAX` is until turned back on.
     #[serde(default)]
     pub paused_until: Option<u64>,
+    /// Groups is turned off on this device: nothing is shared with any group (each group's own choice is kept for when it is on again).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 fn invalid<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
@@ -163,6 +175,9 @@ impl Saved {
     /// paused (the later end counts), sharing otherwise.
     pub fn share_state(&self, id: &GroupId, now: u64) -> ShareState {
         let Some(g) = self.get(id) else { return ShareState::Off };
+        if self.off {
+            return ShareState::Off;
+        }
         let all = self.paused_until.filter(|&u| u > now);
         match (g.location.state(now), all) {
             (ShareState::Off, _) => ShareState::Off,
@@ -320,7 +335,7 @@ mod tests {
         let p = dir.path().join("sync").join("groups.json");
         assert_eq!(Saved::load(&p).unwrap(), Saved::default());
         let (mut s, id) = sample();
-        s.get_mut(&id).unwrap().location = Location { on: true, precision: Precision::Exact, paused_until: None };
+        s.get_mut(&id).unwrap().location = Location { on: true, precision: Precision::Exact, paused_until: None, background: false };
         s.save(&p).unwrap();
         assert!(!p.with_extension("tmp").exists());
         let back = Saved::load(&p).unwrap();

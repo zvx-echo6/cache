@@ -9,12 +9,20 @@ use common::{call, wait, wait_dbg};
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Most tests change groups with the test hooks that do it at once, with no other member's approval: their engines adopt rosters without
+/// the approval proofs (`group-approvals-lax`, a test build only). The tests of the approvals turn it off with [`strict`].
+fn lax(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("group-approvals-lax"), "").unwrap();
+}
+
 fn engine(dir: &Path, name: &str) -> SyncEngine {
     engine_on(dir, name, common::hub())
 }
 
 /// An engine on the stand-in rnsd at `hub`.
 fn engine_on(dir: &Path, name: &str, hub: String) -> SyncEngine {
+    lax(dir);
     let cfg: Config = serde_json::from_value(json!({
         "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": hub, "ingress_control": false },
         "interval_secs": 5, "reserve_bytes": 0,
@@ -45,13 +53,13 @@ fn peer_id(e: &SyncEngine, name: &str) -> String {
 fn add(a: &SyncEngine, group: &str, peer: &str) -> Value {
     let mut last = String::new();
     for _ in 0..30 {
-        match a.call("group_add_linked", &json!({"group": group, "peer": peer})) {
+        match a.call("test_group_add_linked_now", &json!({"group": group, "peer": peer})) {
             Ok(v) => return v,
             Err(e) => last = format!("{e:#}"),
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    panic!("group_add_linked: {last}");
+    panic!("test_group_add_linked_now: {last}");
 }
 
 fn group_of(e: &SyncEngine, id: &str) -> Option<Value> {
@@ -117,7 +125,7 @@ fn a_group_is_made_and_linked_devices_are_added_at_once() {
     }
     let ga = group_of(&a, &g).unwrap();
     assert_eq!((ga["name"].as_str(), ga["members"].as_u64(), ga["admin"].as_bool(), ga["version"].as_u64()), (Some("Family"), Some(3), Some(true), Some(3)));
-    assert_eq!(ga["location"], json!({"state": "off", "precision": "approx", "paused_until": null}));
+    assert_eq!(ga["location"], json!({"state": "off", "precision": "approx", "paused_until": null, "background": false}));
     // The same roster on all three, down to the signature.
     let (ha, hb, hc) = (head(&a, &g), head(&b, &g), head(&c, &g));
     assert_eq!(ha, hb);
@@ -253,7 +261,7 @@ fn an_identity_that_does_not_match_the_stored_address_is_refused() {
     // B answers the identity request with an identity its key vouches for but that its address was not made from.
     std::fs::write(tmp.path().join("b/group-identity-wrong"), "").unwrap();
     let mut last = String::new();
-    wait("A to have asked B and been refused", 90, || match a.call("group_add_linked", &json!({"group": g, "peer": b_id})) {
+    wait("A to have asked B and been refused", 90, || match a.call("test_group_add_linked_now", &json!({"group": g, "peer": b_id})) {
         Ok(v) => panic!("the add must be refused: {v}"),
         Err(e) => {
             last = format!("{e:#}");
@@ -506,6 +514,7 @@ fn every_member_makes_a_code_and_invites() {
 fn nearby_pair(tmp: &Path) -> (SyncEngine, SyncEngine) {
     let port = common::free_port();
     let mk = |dir: std::path::PathBuf, name: &str, kind: &str, listen: Option<u16>, connect: Option<u16>| {
+        lax(&dir);
         let cfg: Config = serde_json::from_value(json!({
             "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
             "interval_secs": 5, "reserve_bytes": 0, "reticulum": true, "device_kind": kind,
@@ -1987,6 +1996,7 @@ fn a_rename_in_a_group_of_two_waits_for_the_other_and_alone_it_goes_through() {
 fn nearby_trio(tmp: &Path) -> (SyncEngine, SyncEngine, SyncEngine) {
     let port = common::free_port();
     let mk = |dir: std::path::PathBuf, name: &str, kind: &str, listen: Option<u16>, connect: Option<u16>| {
+        lax(&dir);
         let cfg: Config = serde_json::from_value(json!({
             "dir": dir, "name": name, "relay": false, "dht": false, "mdns": false, "lookup": false,
             "interval_secs": 5, "reserve_bytes": 0, "reticulum": true, "device_kind": kind,
@@ -2433,6 +2443,311 @@ fn a_rename_and_a_join_request_arriving_while_a_removal_is_open_end_on_one_roste
     // The name is one name on all three (an approved rename that met the removal at the same moment may be the one that was dropped).
     assert!(names.iter().all(|n| *n == names[0]) && (names[0] == "Trip" || names[0] == "Family"), "{names:?}");
     for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+// ---- Security fixes (independent review, 2026-12-12) ----
+
+/// The engines in `tmp` named `who` (their folders) check every roster change for its approvals again (see [`lax`]).
+fn strict(tmp: &Path, who: &[&str]) {
+    for w in who {
+        let _ = std::fs::remove_file(tmp.join(w).join("group-approvals-lax"));
+    }
+}
+
+fn dest_of(e: &SyncEngine) -> String {
+    call(e, "test_group_dest", json!({}))["dest"].as_str().expect("a group destination").to_string()
+}
+
+/// A joined device that is removed cannot take the group back by asking again with its old (approved) request, and no other device
+/// can use that request either: the poll only reads, and gives the group only to the device it was made for while that membership
+/// stands.
+#[test]
+fn a_removed_device_cannot_come_back_with_its_old_approved_request_and_nobody_else_can_use_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    let e = engine_on(&tmp.path().join("e"), "Stranger", hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("C lists the request", 60, || request_state(&c, &req, "pending"));
+    call(&c, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 90, || group_of(&d, &g).is_some_and(|x| x["members"] == 4));
+    let host = dest_of(&a);
+    // Another device asks with D's request id (every member saw it): it is given nothing, and nothing changes.
+    let other = call(&e, "test_group_join_poll", json!({"dest": host, "request": req}));
+    assert!(other.get("key").is_none() && other.get("rosters").is_none(), "{other}");
+    // A removes D.
+    call(&a, "test_group_remove_now", json!({"group": g, "dev": id_of(&d)}));
+    wait("D dropped the group", 90, || group_of(&d, &g).is_none());
+    // D asks again with its old request: it is told the request is over, and is not let back in.
+    let again = call(&d, "test_group_join_poll", json!({"dest": host, "request": req}));
+    assert_eq!(again["expired"], true, "{again}");
+    assert!(again.get("key").is_none(), "{again}");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 3, "D is not let back in");
+    assert!(group_of(&d, &g).is_none());
+    for x in [a, b, c, d, e] {
+        x.close();
+    }
+}
+
+/// A Cache from before join requests were signed is told to update: an unsigned request could be sent by anyone that knows the device's
+/// public id (it is in every roster).
+#[test]
+fn an_unsigned_join_request_is_told_to_update_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, d, g, _hub) = admin_and_stranger(tmp.path());
+    std::fs::write(tmp.path().join("d/group-join-unsigned"), "").unwrap();
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let err = d.call("group_join_code", &json!({"code": code})).unwrap_err().to_string();
+    assert!(err.contains("Update Cache on this device to join this group"), "{err}");
+    assert!(requests_of(&a).is_empty(), "nothing was asked");
+    // The same device, signing its request, asks as usual.
+    std::fs::remove_file(tmp.path().join("d/group-join-unsigned")).unwrap();
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    assert_eq!(call(&d, "group_join_code", json!({"code": code}))["pending"], true);
+    a.close();
+    d.close();
+}
+
+/// An answer to a request is used only for the group the request is in: a member of another group cannot answer it by naming its own.
+#[test]
+fn an_answer_that_names_another_group_is_not_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = format!("127.0.0.1:{port}");
+    let (a, d, x) = (engine_on(&tmp.path().join("a"), "Desk", at.clone()), engine_on(&tmp.path().join("d"), "Dancer", at.clone()), engine_on(&tmp.path().join("x"), "Other", at));
+    let (a_id, x_id) = link(&a, &x, "Desk", "Other");
+    let g1 = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    let g2 = call(&a, "group_create", json!({"name": "Work"}))["group"].as_str().unwrap().to_string();
+    add(&a, &g2, &x_id);
+    wait("X holds Work", 60, || group_of(&x, &g2).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g1}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    // X (in Work, not in Family) says yes to D's Family request, naming Work.
+    let sent = call(&x, "test_group_raw", json!({"peer": a_id, "path": "/cache/group/req", "body": {"group": g2, "req": req, "op": "answer", "approve": true}}));
+    assert_eq!(sent["ok"], true, "{sent}");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(request_state(&a, &req, "pending"), "{:?}", request_in(&a, &req));
+    assert_eq!(group_of(&a, &g1).unwrap()["members"], 1, "D was not let in");
+    assert_eq!(call(&d, "group_join_status", json!({"request": req}))["state"], "waiting");
+    for e in [a, d, x] {
+        e.close();
+    }
+}
+
+/// Adding a linked device asks it first: it gets an invite it says yes to on its own screen (no words to compare: the devices are
+/// linked), and then another member approves, as for any add. Nothing is added before both.
+#[test]
+fn a_linked_device_is_invited_says_yes_itself_and_another_member_approves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let (_, d_id) = link(&a, &d, "Desk", "Dancer");
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let mut sent = Value::Null;
+    wait("the invite reached D", 60, || match a.call("group_add_linked", &json!({"group": g, "peer": d_id})) {
+        Ok(v) => {
+            sent = v;
+            true
+        }
+        Err(_) => false,
+    });
+    assert_eq!(sent["pending"], true, "{sent}");
+    let invite = sent["invite"].as_str().unwrap().to_string();
+    wait("D lists the invite", 30, || !invites_of(&d).is_empty());
+    let i = invites_of(&d).remove(0);
+    assert_eq!((i["linked"].as_bool(), i["invite"].as_str(), i["name"].as_str()), (Some(true), Some(invite.as_str()), Some("Family")), "{i}");
+    assert_eq!(i["words"], json!([]));
+    assert!(group_of(&d, &g).is_none(), "nothing is added before D says yes");
+    assert_eq!(group_of(&a, &g).unwrap()["members"], 3);
+    // D says yes: an add request, asked of the members other than A.
+    let asked = call(&d, "group_answer", json!({"invite": invite, "join": true}));
+    assert_eq!(asked["pending"], true, "{asked}");
+    let req = asked["request"].as_str().unwrap().to_string();
+    wait("B lists the add", 60, || request_state(&b, &req, "pending"));
+    assert_eq!(request_in(&b, &req).unwrap()["kind"], "add");
+    assert!(group_of(&d, &g).is_none());
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 90, || group_of(&d, &g).is_some_and(|x| x["members"] == 4));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// Every member checks that a change it is given was approved by another member: a change one member signed alone (as an older Cache,
+/// or a member that skips the asking, could) is not adopted, while a rename, a join and a removal that were approved are.
+#[test]
+fn a_change_one_member_signed_alone_is_not_adopted_and_approved_changes_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [_, _, c_id]) = family_on(tmp.path(), hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    strict(tmp.path(), &["a", "b", "c", "d"]);
+    // A rename asked by A and approved by B reaches C, which checks B's approval.
+    let req = call(&a, "group_rename", json!({"group": g, "name": "Trip"}))["request"].as_str().unwrap().to_string();
+    wait("B lists the rename", 60, || request_state(&b, &req, "pending"));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+        wait(&format!("{who} holds Trip"), 90, || group_of(x, &g).is_some_and(|y| y["name"] == "Trip"));
+    }
+    // A code's joiner let in by the member that gave the code: the others take it in.
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let jr = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("A lists the join", 60, || request_state(&a, &jr, "pending"));
+    call(&a, "group_join_answer", json!({"request": jr, "approve": true}));
+    for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C"), (&d, "D")] {
+        wait(&format!("{who} holds four"), 90, || group_of(x, &g).is_some_and(|y| y["members"] == 4));
+    }
+    // A removal asked by A and approved by D reaches B and C.
+    let rr = call(&a, "group_remove", json!({"group": g, "dev": c_id}))["request"].as_str().unwrap().to_string();
+    wait("D lists the removal", 60, || request_state(&d, &rr, "pending"));
+    call(&d, "group_join_answer", json!({"request": rr, "approve": true}));
+    for (x, who) in [(&a, "A"), (&b, "B"), (&d, "D")] {
+        wait(&format!("{who} holds three"), 90, || group_of(x, &g).is_some_and(|y| y["members"] == 3));
+    }
+    wait("C dropped the group", 90, || group_of(&c, &g).is_none());
+    // A renames the group on its own: B and D do not take it.
+    let v = group_of(&a, &g).unwrap()["version"].as_u64().unwrap();
+    call(&a, "test_group_rename_now", json!({"group": g, "name": "Mine"}));
+    assert_eq!(group_of(&a, &g).unwrap()["version"], v + 1);
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    for (x, who) in [(&b, "B"), (&d, "D")] {
+        let y = group_of(x, &g).unwrap();
+        assert_eq!((y["name"].as_str(), y["version"].as_u64()), (Some("Trip"), Some(v)), "{who}: {y}");
+    }
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// A, B and C in "Family" on a hub of their own, beating fast.
+fn beating_family(tmp: &Path) -> (SyncEngine, SyncEngine, SyncEngine, String, [String; 3]) {
+    let (a, b, c, g, ids) = family_on(tmp, private_hub());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    for e in [&a, &b, &c] {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    (a, b, c, g, ids)
+}
+
+/// Sharing while Cache is closed is the person's choice for each group: a fix taken in the background reaches only a group given it.
+#[test]
+fn a_fix_taken_while_cache_is_closed_reaches_only_a_group_given_sharing_in_the_background() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["background"], false, "off until chosen");
+    let near = |r: &Value, p: (f64, f64)| (r["lat"].as_f64().unwrap_or(0.0) - p.0).abs() < 1e-4 && (r["lon"].as_f64().unwrap_or(0.0) - p.1).abs() < 1e-4;
+    let (open, closed) = ((43.61, -116.20), (43.71, -116.30));
+    report(&a, open.0, open.1);
+    wait("B sees A where Cache was open", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && near(&r, open)));
+    // Cache is closed: the background fix is not told to the group, and A's own row says what the group is shown.
+    call(&a, "group_report_position", json!({"lat": closed.0, "lon": closed.1, "acc": 6.0, "background": true}));
+    std::thread::sleep(std::time::Duration::from_millis(5 * R_MS));
+    assert!(row_of(&b, &g, &a_id).is_some_and(|r| near(&r, open)), "{:?}", row_of(&b, &g, &a_id));
+    assert!(row_of(&a, &g, &a_id).is_some_and(|r| near(&r, open)));
+    // The person gives this group sharing while Cache is closed: the latest fix is told.
+    let set = call(&a, "group_set_location", json!({"group": g, "background": true}));
+    assert_eq!(set["location"]["background"], true, "{set}");
+    wait("B sees A where Cache was closed", 30, || row_of(&b, &g, &a_id).is_some_and(|r| near(&r, closed)));
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["background"], true);
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// Groups turned off on a device: nothing is shared with any group, fixes are not taken, the members see it as off, and it stays off
+/// across a restart (each group's own choice is kept for when it is on again).
+#[test]
+fn turning_groups_off_stops_all_sharing_and_lasts_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], false);
+    assert_eq!(call(&a, "groups_set_enabled", json!({"on": false})), json!({"ok": true, "off": true}));
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], true);
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["state"], "off");
+    assert_eq!(call(&a, "groups", json!({}))["off"], true);
+    assert_eq!(call(&a, "group_report_position", json!({"lat": 43.7, "lon": -116.3, "acc": 6.0})), json!({"ok": true, "ignored": "groups_off"}));
+    wait("B sees A off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    a.close();
+    // After a restart (here without Reticulum, where it can still be turned on and off) it is still off.
+    let cfg: Config = serde_json::from_value(json!({"dir": tmp.path().join("a"), "name": "Desk", "reticulum": false, "interval_secs": 5, "reserve_bytes": 0})).unwrap();
+    let a = SyncEngine::open(cfg).unwrap();
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], true, "still off after a restart");
+    assert_eq!(call(&a, "groups_set_enabled", json!({"on": true})), json!({"ok": true, "off": false}));
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], false);
+    a.close();
+    for x in [b, c] {
+        x.close();
+    }
+}
+
+
+/// A location event waiting for a member that was away is told as the sharer shares now: no finer than the grid after a switch to
+/// Approximate, and not at all after sharing was turned off (an ended stop is still closed, by its id, without its place).
+#[test]
+fn a_location_event_waiting_for_a_member_follows_what_the_sharer_shares_now() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, _) = family(tmp.path());
+    wait("C holds the group", 60, || group_of(&c, &g).is_some_and(|y| y["version"] == 3));
+    c.close();
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let (home, far) = ((42.56, -114.46), (43.55, -96.73));
+    let min = 60 * 1000;
+    let at = |ms: u64, p: (f64, f64)| {
+        skew(&a, ms);
+        call(&a, "group_report_position", json!({"lat": p.0, "lon": p.1, "acc": 8.0}));
+    };
+    at(0, home);
+    at(20 * min, home);
+    let there = 20 * min + 17 * 3600 * 1000;
+    for m in (0..=76).step_by(15) {
+        at(there + m * min, far);
+    }
+    at(there + 77 * min, far);
+    // B was there: the exact stop.
+    wait("B has the stop", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop"));
+    assert_eq!(place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap()["precision"], "exact");
+    // A shares Approximately now; C comes back and is told the stop and the arrival as an Approximate sharer tells them.
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C has the stop", 120, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop"));
+    let stop = place_events(&c, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert_eq!((stop["precision"].as_str(), stop["place"].as_str()), (Some("approx"), Some("a stop in Sioux Falls")), "{stop}");
+    assert!((stop["lat"].as_f64().unwrap() - far.0).abs() > 1e-5 || (stop["lon"].as_f64().unwrap() - far.1).abs() > 1e-5, "{stop}");
+    wait("C has the arrival", 60, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "arrived"));
+    assert_eq!(place_events(&c, &g).into_iter().find(|ev| ev["kind"] == "arrived").unwrap()["precision"], "approx");
+    // C is away again; A goes home (the stop ends, an arrival in Twin Falls), then turns sharing off before C is back.
+    c.close();
+    let back = there + 20 * 3600 * 1000;
+    at(back, home);
+    at(back + 16 * min, home);
+    wait("B has the arrival home", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "arrived" && ev["town"] == "Twin Falls"));
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, back + 3 * 3600 * 1000);
+    wait("C sees the stop closed", 120, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == true));
+    let stop = place_events(&c, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert_eq!(stop["place"], "a stop in Sioux Falls", "the close keeps the place C was told: {stop}");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(place_events(&c, &g).iter().all(|ev| ev["town"] != "Twin Falls"), "nothing new is told after sharing was turned off");
+    cache_sync::group_places::set_lookup(None);
+    for x in [a, b, c] {
         x.close();
     }
 }

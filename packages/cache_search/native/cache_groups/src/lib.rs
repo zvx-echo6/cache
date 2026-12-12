@@ -8,6 +8,7 @@
 //! - [`notices`]: the notices a device still owes other devices (`group-notices.json`), retried with back-off for 7 days.
 //! - [`store`]: `groups.json`, written through a temporary file and a rename.
 
+pub mod approval;
 pub mod beat;
 pub mod bundle;
 pub mod key;
@@ -21,6 +22,7 @@ pub mod store;
 #[cfg(test)]
 mod converge;
 
+pub use approval::{Approval, ApprovalKind, Proofs};
 pub use key::{GroupKey, KeyError, KeyRing};
 pub use ops::{apply, diff, Applied, LeaveNote, Op, PendingOp};
 pub use roster::{Chain, GroupId, Hash, Member, Merge, Roster, RosterError, NAME_MAX};

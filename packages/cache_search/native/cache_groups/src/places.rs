@@ -126,6 +126,37 @@ impl LocationEvent {
         })
     }
 
+    /// A close of a stop because the member stopped or paused sharing: it says only which stop ended and when; the receiver keeps the
+    /// place it was told before (see [`EventLog::upsert`]). It carries no place of its own.
+    pub fn is_stop_close(&self) -> bool {
+        self.kind == Kind::Stop && self.closed && self.stopped
+    }
+
+    /// A stop closed after sharing stopped, as it is told: which stop ended and when, with no place (see [`Self::is_stop_close`]).
+    pub fn place_left_out(mut self) -> Self {
+        self.stopped = true;
+        (self.lat, self.lon, self.radius_m, self.place, self.town, self.region, self.near) = (0.0, 0.0, 0.0, None, None, None, false);
+        self
+    }
+
+    /// The event as an Approximate sharer tells it: the point snapped to its grid cell with the cell's radius, and a stop's place said as
+    /// the town only. An Approximate event is given back as it is.
+    pub fn coarsened(mut self) -> Self {
+        if self.precision == Precision::Approx || self.is_stop_close() {
+            return self;
+        }
+        (self.lat, self.lon, self.radius_m) = shown(self.lat, self.lon, Precision::Approx);
+        self.precision = Precision::Approx;
+        if self.kind == Kind::Stop && !self.is_stop_close() {
+            self.place = Some(match &self.town {
+                Some(t) if !self.near => format!("a stop in {t}"),
+                Some(t) => format!("a stop near {t}"),
+                None => "a stop".to_string(),
+            });
+        }
+        self
+    }
+
     /// Whether the event is one members are notified of (an arrival or a landing; a stop never is).
     pub fn notifies(&self) -> bool {
         matches!(self.kind, Kind::Arrived | Kind::Landed)
@@ -339,9 +370,8 @@ impl Tracker {
     pub fn stop_sharing(&mut self, ctx: &Ctx) -> Option<LocationEvent> {
         let a = self.anchor.take();
         self.settled = None;
-        let mut ev = Self::close(ctx, &a?)?;
-        ev.stopped = true;
-        Some(ev)
+        // Only which stop ended and when: the place was told when the stop was, and is not sent again after sharing stopped.
+        Some(Self::close(ctx, &a?)?.place_left_out())
     }
 
     /// The phone left the circle (or was not heard from for too long): an open stop is closed at the last time it was there.
@@ -455,15 +485,22 @@ impl EventLog {
     }
 
     /// Adds an event, or replaces the one with the same id and traveller (a stop updated); a stop that is closed is not reopened by a
-    /// late update. Returns whether anything changed.
-    pub fn upsert(&mut self, event: LocationEvent, mine: bool, seq: u64) -> bool {
+    /// late update. A close because sharing stopped ([`LocationEvent::is_stop_close`]) closes the stop held, which keeps its place; one
+    /// for a stop not held is not kept. Returns whether anything changed.
+    pub fn upsert(&mut self, mut event: LocationEvent, mine: bool, seq: u64) -> bool {
         match self.items.iter_mut().find(|s| s.event.id == event.id && s.event.dev == event.dev) {
             Some(s) => {
+                if event.is_stop_close() {
+                    let old = &s.event;
+                    (event.lat, event.lon, event.radius_m, event.precision) = (old.lat, old.lon, old.radius_m, old.precision);
+                    (event.place, event.town, event.region, event.near) = (old.place.clone(), old.town.clone(), old.region.clone(), old.near);
+                }
                 if (s.event.closed && !event.closed) || s.event == event {
                     return false;
                 }
                 *s = Stored { seq, mine, event };
             }
+            None if event.is_stop_close() => return false,
             None => {
                 self.items.push(Stored { seq, mine, event });
                 while self.items.len() > EVENTS_KEPT {
@@ -472,6 +509,11 @@ impl EventLog {
             }
         }
         true
+    }
+
+    /// The event held with this id from this traveller.
+    pub fn find(&self, id: &str, dev: &str) -> Option<&LocationEvent> {
+        self.items.iter().find(|s| s.event.id == id && s.event.dev == dev).map(|s| &s.event)
     }
 
     pub fn items(&self) -> &[Stored] {
@@ -783,5 +825,44 @@ mod tests {
         s.place_event(&[7; 16], &e, false);
         assert_eq!(s.0.lock().unwrap().len(), 1);
         assert!(e.notifies());
+    }
+
+    #[test]
+    fn a_close_for_stopped_sharing_carries_no_place_and_the_receiver_keeps_the_one_it_had() {
+        let mut t = Tracker::default();
+        let c = ctx(Precision::Exact);
+        let ev = dwell(&mut t, &c, T0, 90 * MIN, 10 * MIN, HOME.0, HOME.1);
+        let open = ev.iter().find(|e| e.kind == Kind::Stop).unwrap().clone();
+        let closed = t.stop_sharing(&c).unwrap();
+        assert!(closed.is_stop_close());
+        assert_eq!((closed.lat, closed.lon, closed.radius_m), (0.0, 0.0, 0.0));
+        assert!(closed.place.is_none() && closed.town.is_none() && closed.region.is_none());
+        // A member that holds the stop closes it where it was.
+        let mut log = EventLog::default();
+        assert!(log.upsert(open.clone(), false, 1));
+        assert!(log.upsert(closed.clone(), false, 2));
+        let held = log.find(&open.id, &open.dev).unwrap();
+        assert!(held.closed && held.stopped);
+        assert_eq!((held.lat, held.lon, held.place.as_deref(), held.until), (open.lat, open.lon, open.place.as_deref(), closed.until));
+        // One that never had the stop keeps nothing (there is no place to show).
+        let mut log = EventLog::default();
+        assert!(!log.upsert(closed, false, 1));
+        assert!(log.items().is_empty());
+    }
+
+    #[test]
+    fn an_exact_event_coarsened_says_no_more_than_an_approximate_sharer_would() {
+        let mut t = Tracker::default();
+        let exact = ctx(Precision::Exact);
+        let ev = dwell(&mut t, &exact, T0, 90 * MIN, 10 * MIN, HOME.0, HOME.1);
+        let stop = ev.iter().find(|e| e.kind == Kind::Stop).unwrap().clone();
+        let mut t = Tracker::default();
+        let approx = ctx(Precision::Approx);
+        let want = dwell(&mut t, &approx, T0, 90 * MIN, 10 * MIN, HOME.0, HOME.1).into_iter().find(|e| e.kind == Kind::Stop).unwrap();
+        let c = stop.clone().coarsened();
+        assert_eq!((c.precision, c.lat, c.lon, c.radius_m, c.place.as_deref()), (Precision::Approx, want.lat, want.lon, want.radius_m, want.place.as_deref()));
+        assert_ne!(stop.place, c.place, "the address is not told");
+        // An approximate event, and a close, are left as they are.
+        assert_eq!(want.clone().coarsened(), want);
     }
 }

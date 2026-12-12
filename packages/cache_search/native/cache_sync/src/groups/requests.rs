@@ -58,12 +58,25 @@ impl ReqKind {
         }
     }
 
-    fn from_text(s: &str) -> Self {
+    /// The kind a message names; a message with none is a join (the first requests had no kind). A kind this Cache does not know (a
+    /// newer Cache's) is `None`, and the message is refused rather than read as something else.
+    fn from_text(s: &str) -> Option<Self> {
         match s {
-            "add" => ReqKind::Add,
-            "remove" => ReqKind::Remove,
-            "rename" => ReqKind::Rename,
-            _ => ReqKind::Join,
+            "" | "join" => Some(ReqKind::Join),
+            "add" => Some(ReqKind::Add),
+            "remove" => Some(ReqKind::Remove),
+            "rename" => Some(ReqKind::Rename),
+            _ => None,
+        }
+    }
+
+    /// What a member's yes to this kind approves.
+    fn approval_kind(self) -> ApprovalKind {
+        match self {
+            ReqKind::Join => ApprovalKind::Join,
+            ReqKind::Add => ApprovalKind::Add,
+            ReqKind::Remove => ApprovalKind::Remove,
+            ReqKind::Rename => ApprovalKind::Rename,
         }
     }
 
@@ -75,6 +88,15 @@ impl ReqKind {
             ReqKind::Remove => by != host && by != dev,
         }
     }
+}
+
+/// Whether `a` is `by`'s signed yes to the request `r` of the group `gid`: the same group, kind, request, device (or new name).
+fn approval_fits(gid: GroupId, r: &Request, by: PublicKey, a: &Approval) -> bool {
+    let target_ok = match r.kind {
+        ReqKind::Rename => a.dev.is_none() && a.name == r.name,
+        _ => a.dev.map(|d| d.to_string()).as_deref() == Some(r.dev.as_str()),
+    };
+    a.by == by && a.group == gid && a.kind == r.kind.approval_kind() && a.req == r.id && target_ok && a.verify()
 }
 
 /// A member asks, answers or reports the answer of a join request (the one path they all use).
@@ -138,6 +160,13 @@ pub(super) struct Request {
     /// This device sent its answer to the host (true: approve) and waits for the host's word.
     #[serde(default)]
     pub answered: Option<bool>,
+    /// A join or an add this device approved and carried out: when the membership it made began (the member's `added_at`). The
+    /// device that asked is given the group only while that same membership stands; none when no admission was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<u64>,
+    /// The admission is spent: the device left or was removed after it, so the request never gives the group again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spent: bool,
 }
 
 /// What a device keeps of its own side of the groups across a restart (`group-local.json`): the requests it made and waits on, the groups it
@@ -261,6 +290,20 @@ impl Inner {
         }
     }
 
+    /// This device's signed yes to the request `r` (see [`cache_groups::approval`]): made against the roster it holds now, and for a
+    /// removal bound to the membership being removed. None when the group or the device is not held here.
+    fn sign_approval(&self, gid: GroupId, r: &Request) -> Option<Approval> {
+        let s = self.groups.saved.lock().unwrap();
+        let head = s.get(&gid)?.chain.head();
+        let dev: Option<PublicKey> = r.dev.parse().ok();
+        let (dev, name, since) = match r.kind {
+            ReqKind::Rename => (None, r.name.as_str(), 0),
+            ReqKind::Remove => (dev, "", head.member(&dev?)?.added_at),
+            _ => (dev, "", 0),
+        };
+        Some(Approval::sign(&self.device, gid, r.kind.approval_kind(), dev, name, since, head.version, &r.id))
+    }
+
     /// The members that are not `skip`, as targets for a notice.
     fn others(&self, gid: GroupId, skip: &[PublicKey]) -> Vec<NoticeTarget> {
         let s = self.groups.saved.lock().unwrap();
@@ -342,6 +385,8 @@ impl Inner {
             by_name: None,
             decided: None,
             answered: None,
+            admitted: None,
+            spent: false,
         }
     }
 
@@ -380,7 +425,7 @@ impl Inner {
                 Some(d) => a["dev"] = json!(d.to_string()),
                 None => a["name"] = json!(name),
             }
-            let mut r = if kind == ReqKind::Remove { remove_now(self, &a)? } else { rename_now(self, &a)? };
+            let mut r = if kind == ReqKind::Remove { remove_now(self, &a, None)? } else { rename_now(self, &a, None)? };
             r["direct"] = json!(true);
             return Ok(r);
         }
@@ -410,7 +455,7 @@ impl Inner {
     /// one asked about. Gives the answer the joiner is polled with: `wait`, `rejected`, `expired`, or (approved) the rosters and the key.
     /// A Nearby add that no other member could answer (the inviting member is alone) goes straight in.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn request_for_join(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, poll: Option<&str>, kind: ReqKind) -> Result<Vec<u8>> {
+    pub(super) fn request_for_join(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, kind: ReqKind) -> Result<Vec<u8>> {
         let me = self.device.public();
         self.expire_requests();
         let head = {
@@ -418,55 +463,104 @@ impl Inner {
             s.get(&gid).ok_or_else(|| anyhow!("no such group"))?.chain.head().clone()
         };
         if head.member(&dev).is_some() {
-            // In already (approved, or a retry): the same reply as ever.
+            // In already: the group as it is now. The caller checked the device's own signature, so this is the member asking; nothing
+            // changes.
             let by = self.groups.requests.lock().unwrap().iter().rfind(|r| r.host == me.to_string() && r.dev == dev.to_string() && r.group == hex(&gid) && r.state == ReqState::Approved).and_then(|r| r.by_name.clone());
-            return self.admit(gid, dev, rid, vouch, name, by);
+            return self.admit(gid, dev, rid, vouch, name, by, None).map(|r| r.0);
         }
         if head.member(&me).is_none() {
             bail!("this device is not in that group");
         }
         let dev_s = dev.to_string();
-        let found = {
-            let reqs = self.groups.requests.lock().unwrap();
-            reqs.iter().find(|r| r.host == me.to_string() && r.dev == dev_s && r.group == hex(&gid) && match poll {
-                Some(id) => r.id == id,
-                None => r.state == ReqState::Pending,
-            }).cloned()
-        };
+        let found = self.groups.requests.lock().unwrap().iter().find(|r| r.host == me.to_string() && r.dev == dev_s && r.group == hex(&gid) && r.state == ReqState::Pending).cloned();
         let reply = |r: &Request| json!({"wait": true, "request": r.id, "group_name": head.name, "expires": r.expires});
-        match found {
-            Some(r) => match r.state {
-                ReqState::Pending => Ok(serde_json::to_vec(&reply(&r))?),
-                ReqState::Approved => self.admit(gid, dev, rid, vouch, name, r.by_name.clone()),
-                ReqState::Rejected => Ok(serde_json::to_vec(&json!({"rejected": true, "by": r.by_name}))?),
-                ReqState::Expired => Ok(serde_json::to_vec(&json!({"expired": true}))?),
-            },
-            None if poll.is_some() => Ok(serde_json::to_vec(&json!({"expired": true}))?),
-            None => {
-                let targets = if kind == ReqKind::Join { self.others(gid, &[me, dev]) } else { self.approvers(gid, me, None) };
-                if kind != ReqKind::Join && targets.is_empty() {
-                    return self.admit(gid, dev, rid, vouch, name, None);
+        if let Some(r) = found {
+            return Ok(serde_json::to_vec(&reply(&r))?);
+        }
+        let targets = if kind == ReqKind::Join { self.others(gid, &[me, dev]) } else { self.approvers(gid, me, None) };
+        if kind != ReqKind::Join && targets.is_empty() {
+            return self.admit(gid, dev, rid, vouch, name, None, None).map(|r| r.0);
+        }
+        let mut r = self.new_request(gid, kind, &dev_s, name, "");
+        r.rid = hex(&rid);
+        r.vouch = hex(&vouch);
+        {
+            let mut reqs = self.groups.requests.lock().unwrap();
+            reqs.push(r.clone());
+            self.save_requests(&reqs);
+        }
+        self.record_activity(gid, &format!("{}_requested", kind.prefix()), self.request_data(&r));
+        self.note(format!("{name} asks to join a group"));
+        self.send_ask(gid, &r, targets);
+        Ok(serde_json::to_vec(&reply(&r))?)
+    }
+
+    /// A device that asked to join polls with its request id (signed by it; the caller checked). Only reads: `wait`, `rejected`, `expired`,
+    /// or, for an approved request, the group as it is now. The group is given only to the device the request was made for, and only
+    /// while the membership the approval made stands (the same `added_at` and identity) and the admission is not spent: a device that was
+    /// removed or left after it is told `expired`, and joining again needs a new request and a new approval.
+    pub(super) fn join_poll(self: &Arc<Self>, id: &str, dev: PublicKey) -> Result<Vec<u8>> {
+        let me = self.device.public().to_string();
+        self.expire_requests();
+        let dev_s = dev.to_string();
+        let expired = || Ok(br#"{"expired":true}"#.to_vec());
+        let found = self.groups.requests.lock().unwrap().iter().find(|r| r.id == id && r.dev == dev_s && r.host == me && matches!(r.kind, ReqKind::Join | ReqKind::Add)).cloned();
+        let Some(r) = found else { return expired() };
+        let Ok(gid) = unhex::<16>(&r.group) else { return expired() };
+        let s = self.groups.saved.lock().unwrap();
+        let Some(g) = s.get(&gid) else { return expired() };
+        let head = g.chain.head();
+        match r.state {
+            ReqState::Pending => Ok(serde_json::to_vec(&json!({"wait": true, "request": r.id, "group_name": head.name, "expires": r.expires}))?),
+            ReqState::Rejected => Ok(serde_json::to_vec(&json!({"rejected": true, "by": r.by_name}))?),
+            ReqState::Expired => expired(),
+            // Approved a moment ago and still being carried out (or the change could not be made): nothing to give yet.
+            ReqState::Approved if r.admitted.is_none() && !r.spent => Ok(serde_json::to_vec(&json!({"wait": true, "request": r.id, "group_name": head.name, "expires": r.expires}))?),
+            ReqState::Approved => {
+                let holds = !r.spent && r.admitted.is_some_and(|since| head.member(&dev).is_some_and(|m| m.added_at == since && hex(&m.rid) == r.rid));
+                if !holds {
+                    return expired();
                 }
-                let mut r = self.new_request(gid, kind, &dev_s, name, "");
-                r.rid = hex(&rid);
-                r.vouch = hex(&vouch);
-                {
-                    let mut reqs = self.groups.requests.lock().unwrap();
-                    reqs.push(r.clone());
-                    self.save_requests(&reqs);
-                }
-                self.record_activity(gid, &format!("{}_requested", kind.prefix()), self.request_data(&r));
-                self.note(format!("{name} asks to join a group"));
-                self.send_ask(gid, &r, targets);
-                Ok(serde_json::to_vec(&reply(&r))?)
+                let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
+                Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs.clone() })?)
             }
+        }
+    }
+
+    /// Devices that went from a group (left or removed): every admission made for them there is spent, so an old approval never brings
+    /// them back.
+    pub(super) fn spend_admissions(&self, gid: &GroupId, devs: &[PublicKey]) {
+        if devs.is_empty() {
+            return;
+        }
+        let g = hex(gid);
+        let ds: Vec<String> = devs.iter().map(|d| d.to_string()).collect();
+        let mut reqs = self.groups.requests.lock().unwrap();
+        let mut changed = false;
+        for r in reqs.iter_mut().filter(|r| r.group == g && ds.contains(&r.dev) && matches!(r.kind, ReqKind::Join | ReqKind::Add) && !r.spent) {
+            r.spent = true;
+            changed = true;
+        }
+        if changed {
+            self.save_requests(&reqs);
+        }
+    }
+
+    /// A group is gone from this device (left, removed): the requests it held for it go too.
+    pub(super) fn drop_requests(&self, gid: &GroupId) {
+        let g = hex(gid);
+        let mut reqs = self.groups.requests.lock().unwrap();
+        let before = reqs.len();
+        reqs.retain(|r| r.group != g);
+        if reqs.len() != before {
+            self.save_requests(&reqs);
         }
     }
 
     /// The host decides a request, once: the first answer it gets counts (`Ok(false)`: it was decided already). An approval does the
     /// change (adds the device, removes it, renames the group); either way the other members are told who answered. An answer from a
     /// member that may not answer (the starter of a change, or the device a removal is about) is refused.
-    pub(super) fn decide_request(self: &Arc<Self>, id: &str, approve: bool, by: PublicKey) -> Result<bool> {
+    pub(super) fn decide_request(self: &Arc<Self>, gid: GroupId, id: &str, approve: bool, by: PublicKey, approval: Option<Approval>) -> Result<bool> {
         let me = self.device.public();
         self.expire_requests();
         let r = {
@@ -475,11 +569,20 @@ impl Inner {
             if r.host != me.to_string() {
                 bail!("this device does not hold that request");
             }
+            // The answer is for the group the request is in: a member of another group cannot answer it by naming its own group.
+            if r.group != hex(&gid) {
+                bail!("that request is not in that group");
+            }
             if !r.kind.may_answer(&r.host, &r.dev, &by.to_string()) {
                 bail!("the member that asked for a change does not answer it, and neither does the device it is about");
             }
             if r.state != ReqState::Pending {
                 return Ok(false);
+            }
+            // A yes carries the member's signed approval, which goes with the change so every member can check it. A yes without one (an
+            // older Cache) cannot be used: the request stays open for another member.
+            if approve && !approval.as_ref().is_some_and(|a| approval_fits(gid, r, by, a)) {
+                bail!("an approval from an older Cache cannot be used; update Cache on that device, or another member can answer");
             }
             r.state = if approve { ReqState::Approved } else { ReqState::Rejected };
             r.by = Some(by.to_string());
@@ -489,7 +592,6 @@ impl Inner {
             self.save_requests(&reqs);
             r
         };
-        let gid = unhex::<16>(&r.group)?;
         let dev: Option<PublicKey> = r.dev.parse().ok();
         let mut data = self.request_data(&r);
         data["by"] = json!(by.to_string());
@@ -497,25 +599,24 @@ impl Inner {
         data["self"] = json!(by == me);
         self.record_activity(gid, &format!("{}_{}", r.kind.prefix(), if approve { "approved" } else { "rejected" }), data);
         if approve {
-            match (r.kind, dev) {
-                (ReqKind::Join | ReqKind::Add, Some(dev)) => {
-                    if let (Ok(rid), Ok(vouch)) = (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
-                        if let Err(e) = self.admit(gid, dev, rid, vouch, &r.name, None) {
-                            self.note(format!("Could not add {} to the group: {e:#}", r.name));
+            let done: Result<()> = match (r.kind, dev) {
+                (ReqKind::Join | ReqKind::Add, Some(dev)) => match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
+                    (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, approval.as_ref()).map(|(_, since)| {
+                        // The admission is bound to the membership just made: the device is given the group only while it stands.
+                        let mut reqs = self.groups.requests.lock().unwrap();
+                        if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id) {
+                            x.admitted = Some(since);
                         }
-                    }
-                }
-                (ReqKind::Remove, Some(dev)) => {
-                    if let Err(e) = remove_now(self, &json!({"group": r.group, "dev": dev.to_string()})) {
-                        self.note(format!("Could not remove {} from the group: {e:#}", r.name));
-                    }
-                }
-                (ReqKind::Rename, _) => {
-                    if let Err(e) = rename_now(self, &json!({"group": r.group, "name": r.name})) {
-                        self.note(format!("Could not rename the group: {e:#}"));
-                    }
-                }
-                _ => {}
+                        self.save_requests(&reqs);
+                    }),
+                    _ => Err(anyhow!("the request does not say who the device is")),
+                },
+                (ReqKind::Remove, Some(dev)) => remove_now(self, &json!({"group": r.group, "dev": dev.to_string()}), approval.as_ref()).map(|_| ()),
+                (ReqKind::Rename, _) => rename_now(self, &json!({"group": r.group, "name": r.name}), approval.as_ref()).map(|_| ()),
+                _ => Err(anyhow!("not a change that can be made")),
+            };
+            if let Err(e) = done {
+                self.note(format!("Could not carry out the approved change ({}): {e:#}", r.kind.prefix()));
             }
         }
         let info = json!({"req": r.id, "kind": r.kind.prefix(), "approve": approve, "by": by.to_string(), "by_name": r.by_name, "dev": r.dev, "name": r.name, "old": r.old, "host": r.host, "group_name": self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone())});
@@ -542,8 +643,14 @@ impl Inner {
             g.chain.head().name.clone()
         };
         let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let kind = ReqKind::from_text(&text("kind"));
-        match v.get("op").and_then(|o| o.as_str()).unwrap_or("") {
+        let op = v.get("op").and_then(|o| o.as_str()).unwrap_or("");
+        // An answer names no kind (the request held here has it); a question or a decision of a kind this Cache does not know is refused.
+        let kind = match ReqKind::from_text(&text("kind")) {
+            Some(k) => k,
+            None if op == "answer" => ReqKind::Join,
+            None => bail!("Update Cache to review this request"),
+        };
+        match op {
             "ask" => {
                 let dev_ok = kind == ReqKind::Rename || text("dev").parse::<PublicKey>().is_ok();
                 if text("host") != asker.to_string() || !dev_ok || text("name").len() > NAME_MAX {
@@ -561,7 +668,7 @@ impl Inner {
                         let created = v.get("created").and_then(|x| x.as_u64()).unwrap_or_else(|| self.code_now());
                         let expires = v.get("expires").and_then(|x| x.as_u64()).unwrap_or(created + kind.window()).min(self.code_now() + kind.window());
                         let state = if self.code_now() >= expires { ReqState::Expired } else { ReqState::Pending };
-                        let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created, expires, state, by: None, by_name: None, decided: (state == ReqState::Expired).then_some(expires), answered: None };
+                        let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created, expires, state, by: None, by_name: None, decided: (state == ReqState::Expired).then_some(expires), answered: None, admitted: None, spent: false };
                         reqs.push(r.clone());
                         self.save_requests(&reqs);
                         (state == ReqState::Pending).then_some(r)
@@ -575,7 +682,8 @@ impl Inner {
             }
             "answer" => {
                 let approve = v.get("approve").and_then(|x| x.as_bool()).unwrap_or(false);
-                if let Err(e) = self.decide_request(&id, approve, asker) {
+                let approval = v.get("approval").and_then(|a| serde_json::from_value::<Approval>(a.clone()).ok());
+                if let Err(e) = self.decide_request(gid, &id, approve, asker, approval) {
                     // Not held here any more, or not allowed to answer: nothing to do, and nothing to try again.
                     self.note(format!("A request answer could not be used: {e:#}"));
                 }
@@ -588,7 +696,7 @@ impl Inner {
                     let mut reqs = self.groups.requests.lock().unwrap();
                     match reqs.iter_mut().find(|r| r.id == id) {
                         Some(r) => {
-                            if r.host != asker.to_string() {
+                            if r.host != asker.to_string() || r.group != hex(&gid) {
                                 bail!("not the device that holds that request");
                             }
                             if r.state == ReqState::Approved || r.state == ReqState::Rejected {
@@ -604,7 +712,7 @@ impl Inner {
                         None => {
                             // The question never arrived here: the answer still tells who answered.
                             let now = self.code_now();
-                            let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created: now, expires: now, state: if approve { ReqState::Approved } else { ReqState::Rejected }, by: Some(by.clone()), by_name: self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from)), decided: Some(now), answered: None };
+                            let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created: now, expires: now, state: if approve { ReqState::Approved } else { ReqState::Rejected }, by: Some(by.clone()), by_name: self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from)), decided: Some(now), answered: None, admitted: None, spent: false };
                             reqs.push(r.clone());
                             Some(r)
                         }
@@ -824,7 +932,9 @@ pub(super) fn answer_request(inner: &Arc<Inner>, args: &Value) -> Result<Value> 
         bail!("the member that asked for a change does not answer it, and neither does the device it is about");
     }
     if r.host == me.to_string() {
-        inner.decide_request(&id, approve, me)?;
+        let gid = unhex::<16>(&r.group)?;
+        let approval = if approve { inner.sign_approval(gid, &r) } else { None };
+        inner.decide_request(gid, &id, approve, me, approval)?;
         let now = inner.groups.requests.lock().unwrap().iter().find(|x| x.id == id).map(|x| (x.state.text(), x.by_name.clone()));
         let (state, by_name) = now.unwrap_or(("expired", None));
         return Ok(json!({"ok": true, "state": state, "by_name": by_name}));
@@ -843,7 +953,12 @@ pub(super) fn answer_request(inner: &Arc<Inner>, args: &Value) -> Result<Value> 
         }
         inner.save_requests(&reqs);
     }
-    inner.owe_notices(vec![NewNotice { kind: NoticeKind::JoinAnswer, group: gid, targets: vec![target], delay_ms: 0, note: None, joined: None, info: Some(json!({"req": id, "approve": approve})) }]);
+    // A yes goes with this device's signed approval, which the host keeps with the change for every member to check.
+    let mut info = json!({"req": id, "approve": approve});
+    if approve {
+        info["approval"] = json!(inner.sign_approval(gid, &r).ok_or_else(|| anyhow!("no such group"))?);
+    }
+    inner.owe_notices(vec![NewNotice { kind: NoticeKind::JoinAnswer, group: gid, targets: vec![target], delay_ms: 0, note: None, joined: None, info: Some(info) }]);
     Ok(json!({"ok": true, "state": "sent"}))
 }
 

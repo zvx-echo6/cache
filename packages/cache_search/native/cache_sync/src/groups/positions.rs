@@ -47,6 +47,8 @@ pub(super) struct Positions {
     groups: Mutex<HashMap<GroupId, PosGroup>>,
     /// The phone's latest fix and when it was taken (Unix ms).
     fix: Mutex<Option<(Fix, u64)>>,
+    /// The latest fix taken while Cache was open: what a group that was not given sharing while Cache is closed is told.
+    fg: Mutex<Option<(Fix, u64)>>,
     /// Counts up whenever what `group_positions` would say changes (the app polls it in `status`).
     rev: AtomicU64,
     /// Tests only: a fixed beat length (ms) and a fan-out, instead of `R(N)` and 3. Zero is "not set".
@@ -86,6 +88,15 @@ impl Positions {
     }
 
     /// A group is gone from this device: its positions with it.
+    /// The fix a group is told: the latest, or for a group given sharing only while Cache is open, the latest taken while it was.
+    fn fix_for(&self, background: bool) -> Option<(Fix, u64)> {
+        if background {
+            *self.fix.lock().unwrap()
+        } else {
+            *self.fg.lock().unwrap()
+        }
+    }
+
     pub(super) fn forget(&self, gid: &GroupId) {
         if self.groups.lock().unwrap().remove(gid).is_some() {
             self.bump();
@@ -288,6 +299,7 @@ impl Inner {
         struct Snap {
             share: ShareState,
             precision: Precision,
+            background: bool,
             others: Vec<(MemberTag, [u8; 64])>,
             n: usize,
             version: u64,
@@ -300,6 +312,7 @@ impl Inner {
             Snap {
                 share: s.share_state(&gid, now),
                 precision: g.location.precision,
+                background: g.location.background,
                 others: head.members.iter().filter(|m| m.dev != me).map(|m| (member_tag(&m.dev), m.rid)).collect(),
                 n: head.members.len(),
                 version: head.version,
@@ -319,7 +332,7 @@ impl Inner {
             };
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), look).await;
         }
-        let fix = (*self.groups.pos.fix.lock().unwrap()).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, _)| {
+        let fix = self.groups.pos.fix_for(snap.background).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, _)| {
             if snap.precision == Precision::Approx {
                 // The cell is about 1.6 km across: no better accuracy is claimed.
                 f.accuracy = f.accuracy.max(approx_floor_class());
@@ -427,9 +440,10 @@ fn pause_end(u: Option<u64>, now: u64) -> Option<u64> {
     u.filter(|&u| u > now)
 }
 
-/// `group_set_location{group, on?, precision?, paused_until?}`: what this device shares with one group. What is left out stays as it
-/// was; `paused_until` is a time in Unix seconds (`u64::MAX`: until turned back on) or `null` to end a pause. A group starts off, with
-/// Approximate precision.
+/// `group_set_location{group, on?, precision?, paused_until?, background?}`: what this device shares with one group. What is left out
+/// stays as it was; `paused_until` is a time in Unix seconds (`u64::MAX`: until turned back on) or `null` to end a pause; `background`
+/// is whether the group is also told where the phone is while Cache is closed (the person's choice for this group; off until chosen,
+/// so only fixes reported while Cache is open reach it). A group starts off, with Approximate precision.
 pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let gid = group_arg(args)?;
     let on = match args.get("on") {
@@ -443,6 +457,10 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         Some(_) => bail!("precision must be \"exact\" or \"approx\""),
     };
     let paused = opt_u64(args, "paused_until")?;
+    let background = match args.get("background") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| anyhow!("background must be true or false"))?),
+    };
     let now = inner.code_now() / 1000;
     {
         let mut s = inner.groups.saved.lock().unwrap();
@@ -455,6 +473,9 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         }
         if let Some(p) = paused {
             g.location.paused_until = pause_end(p, now);
+        }
+        if let Some(b) = background {
+            g.location.background = b;
         }
         inner.groups.save(&s)?;
     }
@@ -493,11 +514,14 @@ fn list_one(inner: &Arc<Inner>, gid: &GroupId) -> Value {
         ShareState::Off => ("off", None),
     };
     let precision = s.get(gid).map(|g| precision_name(g.location.precision)).unwrap_or("approx");
-    json!({"ok": true, "group": hex(gid), "location": {"state": state, "precision": precision, "paused_until": until}})
+    let background = s.get(gid).is_some_and(|g| g.location.background);
+    json!({"ok": true, "group": hex(gid), "location": {"state": state, "precision": precision, "paused_until": until, "background": background}})
 }
 
-/// `group_report_position{lat, lon, acc, t?, moving?}`: the phone's latest fix (degrees, accuracy in metres, `t` in Unix ms; now if
-/// left out). It is only held here: the beat decides at the device's slot whether it changes the position this device shares, and
+/// `group_report_position{lat, lon, acc, t?, moving?, background?}`: the phone's latest fix (degrees, accuracy in metres, `t` in Unix ms;
+/// now if left out; `background: true` when Cache is closed and the fix came from the background location service). A background fix
+/// is shared only with the groups that were given sharing while Cache is closed. With Groups turned off the fix is not taken at all
+/// (`{ok, ignored: "groups_off"}`). It is only held here: the beat decides at the device's slot whether it changes the position this device shares, and
 /// snaps it first when a group is Approximate. A fix older than ten minutes is not shared. `moving` is accepted and not used (the
 /// movement rule works from the fixes themselves).
 pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
@@ -507,14 +531,22 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
         bail!("that is not a place on Earth");
     }
     let acc = args.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+    if inner.groups.is_off() {
+        return Ok(json!({"ok": true, "ignored": "groups_off"}));
+    }
     let now = inner.code_now();
     // A time in the future is taken as now.
     let t = args.get("t").and_then(|v| v.as_u64()).unwrap_or(now).min(now);
-    *inner.groups.pos.fix.lock().unwrap() = Some((Fix { lat: e7(lat), lon: e7(lon), accuracy: accuracy_class(acc) }, t));
+    let fix = Some((Fix { lat: e7(lat), lon: e7(lon), accuracy: accuracy_class(acc) }, t));
+    *inner.groups.pos.fix.lock().unwrap() = fix;
+    if !background {
+        *inner.groups.pos.fg.lock().unwrap() = fix;
+    }
     inner.groups.pos.bump();
     // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the app told the
     // engine (a heartbeat resends the last fix, whose own time may be old).
-    inner.place_feed(lat, lon, acc);
+    inner.place_feed(lat, lon, acc, background);
     Ok(json!({"ok": true}))
 }
 
@@ -529,13 +561,13 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let gid = group_arg(args)?;
     let me = inner.device.public();
     let now = inner.code_now() / 1000;
-    let (members, share, precision) = {
+    let (members, share, precision, background) = {
         let s = inner.groups.saved.lock().unwrap();
         let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
         let members: Vec<PublicKey> = g.chain.head().members.iter().map(|m| m.dev).collect();
-        (members, s.share_state(&gid, now), g.location.precision)
+        (members, s.share_state(&gid, now), g.location.precision, g.location.background)
     };
-    let fix = (*inner.groups.pos.fix.lock().unwrap()).filter(|(_, t)| now.saturating_sub(t / 1000) <= FIX_MAX_AGE_S);
+    let fix = inner.groups.pos.fix_for(background).filter(|(_, t)| now.saturating_sub(t / 1000) <= FIX_MAX_AGE_S);
     let heard: HashMap<MemberTag, cache_groups::position::Position> = {
         let pg = inner.groups.pos.groups.lock().unwrap();
         pg.get(&gid).map(|p| p.table.known().map(|(t, pos)| (*t, *pos)).collect()).unwrap_or_default()
@@ -581,6 +613,29 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         });
     }
     Ok(json!({"group": hex(&gid), "rev": inner.groups.pos.rev(), "positions": rows}))
+}
+
+/// `groups_set_enabled{on}`: turns Groups off (or back on) on this device, kept across restarts. Off: nothing is shared with any group (each
+/// group's own choice is kept for when it is on again), the fixes held are dropped, an open stop is closed for the members as "stopped
+/// sharing", and fixes reported are not taken. What members send is still taken. Gives `{ok, off}`.
+pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+    let on = args.get("on").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("on must be true or false"))?;
+    {
+        let mut s = inner.groups.saved.lock().unwrap();
+        if s.off == !on {
+            return Ok(json!({"ok": true, "off": s.off}));
+        }
+        s.off = !on;
+        inner.groups.save(&s)?;
+    }
+    if !on {
+        *inner.groups.pos.fix.lock().unwrap() = None;
+        *inner.groups.pos.fg.lock().unwrap() = None;
+    }
+    inner.place_unshared();
+    inner.groups.pos.bump();
+    inner.groups.pos.wake.notify_one();
+    Ok(json!({"ok": true, "off": !on}))
 }
 
 // ---- test hooks ----

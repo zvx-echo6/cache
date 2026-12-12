@@ -94,27 +94,31 @@ impl Inner {
     }
 
     /// The phone is at `(lat, lon)` now: the detector of every group this device is sharing its location with works on it; the events
-    /// that result are published. A group that is not being shared with loses its detector and what it had saved.
-    pub(super) fn place_feed(&self, lat: f64, lon: f64, acc_m: f64) {
+    /// that result are published. A group that is not being shared with loses its detector and what it had saved. A `background` fix
+    /// (Cache is closed) is used only for the groups given sharing while Cache is closed; the others keep their detector as it was.
+    pub(super) fn place_feed(&self, lat: f64, lon: f64, acc_m: f64, background: bool) {
         self.place_unshared();
         let now = self.code_now() / 1000;
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
-        let rows: Vec<(GroupId, ShareState, Precision)> = {
+        let rows: Vec<(GroupId, ShareState, Precision, bool)> = {
             let s = self.groups.saved.lock().unwrap();
-            s.groups.iter().map(|g| (g.id(), s.share_state(&g.id(), now), g.location.precision)).collect()
+            s.groups.iter().map(|g| (g.id(), s.share_state(&g.id(), now), g.location.precision, g.location.background)).collect()
         };
         let lookup = places::lookup();
         let mut made: Vec<(GroupId, LocationEvent)> = Vec::new();
         {
             let mut ts = self.groups.places.trackers.lock().unwrap();
-            ts.retain(|id, _| rows.iter().any(|(g, st, _)| g == id && *st == ShareState::Sharing));
-            for (gid, share, precision) in &rows {
+            ts.retain(|id, _| rows.iter().any(|(g, st, _, _)| g == id && *st == ShareState::Sharing));
+            for (gid, share, precision, bg_ok) in &rows {
                 let file = self.place_group_dir(gid).map(|d| d.join("place-tracker.json"));
                 if *share != ShareState::Sharing {
                     if let Some(f) = file {
                         let _ = std::fs::remove_file(f);
                     }
+                    continue;
+                }
+                if background && !bg_ok {
                     continue;
                 }
                 let t = ts.entry(*gid).or_insert_with(|| file.as_deref().map(Tracker::load).unwrap_or_default());
@@ -221,8 +225,8 @@ impl Inner {
             let mut logs = w.logs.lock().unwrap();
             let file = self.place_group_dir(&gid).map(|d| d.join("place-events.json"));
             let log = logs.entry(gid).or_insert_with(|| file.as_deref().map(EventLog::load).unwrap_or_default());
-            let changed = log.upsert(ev.clone(), mine, w.seq());
-            if changed {
+            let changed = log.upsert(ev.clone(), mine, w.seq()).then(|| log.find(&ev.id, &ev.dev).cloned().unwrap_or_else(|| ev.clone()));
+            if changed.is_some() {
                 if let Some(f) = &file {
                     if self.groups.saved.lock().unwrap().get(&gid).is_some() {
                         if let Err(e) = log.save(f) {
@@ -233,7 +237,8 @@ impl Inner {
             }
             changed
         };
-        if changed {
+        // What is held (a close for stopped sharing keeps the place told before).
+        if let Some(ev) = changed {
             self.place_activity(&gid, &ev, mine);
             for s in w.sinks.lock().unwrap().iter() {
                 s.place_event(&gid, &ev, mine);
@@ -303,16 +308,27 @@ impl Inner {
     /// One try of one owed event: sent; dropped when taken or no longer wanted, or its next try put further off.
     async fn place_try(self: Arc<Self>, o: Owed) {
         let _slot = self.groups.notices_slots.clone().acquire_owned().await.ok();
-        let wanted = unhex::<16>(&o.group).ok().is_some_and(|gid| {
+        // What the member is told follows this device's choice now, not when the event was made: nothing while it is not sharing with the
+        // group (only the close of a stop, which says no place), and no more than the grid when it shares Approximately now.
+        let event = unhex::<16>(&o.group).ok().and_then(|gid| {
+            let now = self.code_now() / 1000;
             let s = self.groups.saved.lock().unwrap();
-            s.get(&gid).is_some_and(|g| g.chain.head().member(&o.to.dev).is_some())
+            let g = s.get(&gid).filter(|g| g.chain.head().member(&o.to.dev).is_some())?;
+            if o.event.is_stop_close() {
+                return Some(o.event.clone());
+            }
+            if s.share_state(&gid, now) != ShareState::Sharing {
+                // A stop that ended is still closed for the member (by its id, without the place); anything else is not told.
+                return (o.event.kind == places::Kind::Stop && o.event.closed).then(|| o.event.clone().place_left_out());
+            }
+            Some(if g.location.precision == Precision::Approx { o.event.clone().coarsened() } else { o.event.clone() })
         });
-        let sent = if !wanted {
+        let sent = if event.is_none() {
             Some(true)
         } else if self.stop.load(Ordering::Relaxed) {
             None
         } else {
-            let body = serde_json::to_vec(&PlaceBody { group: o.group.clone(), event: o.event.clone() }).ok();
+            let body = event.and_then(|event| serde_json::to_vec(&PlaceBody { group: o.group.clone(), event }).ok());
             match body {
                 None => Some(true),
                 Some(body) => {
