@@ -14,12 +14,12 @@ enum DeviceLockResult {
 }
 
 /// Asks for the phone's screen lock before something that must not be done by whoever picks the phone up,
-/// such as unlinking a device. Android only for now; everywhere else it answers [DeviceLockResult.none].
+/// such as unlinking a device. Android and iOS; on the web and desktop it answers [DeviceLockResult.none].
 class DeviceLock {
   static const MethodChannel _channel = MethodChannel('co.cache/device_lock');
 
   static Future<DeviceLockResult> confirm({required String title, required String description}) async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return DeviceLockResult.none;
+    if (kIsWeb || (defaultTargetPlatform != TargetPlatform.android && defaultTargetPlatform != TargetPlatform.iOS)) return DeviceLockResult.none;
     try {
       final answer = await _channel.invokeMethod<String>('confirm', {'title': title, 'description': description});
       return switch (answer) {

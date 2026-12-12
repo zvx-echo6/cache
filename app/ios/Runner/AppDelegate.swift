@@ -2,6 +2,7 @@ import AVFoundation
 import CarPlay
 import CoreBluetooth
 import Flutter
+import LocalAuthentication
 import Darwin
 import MapLibre
 import os
@@ -273,6 +274,36 @@ private final class BluetoothAccess: NSObject, CBCentralManagerDelegate {
         }
       default:
         result(FlutterMethodNotImplemented)
+      }
+    }
+    // The phone's own screen lock (lib/platform/device_lock.dart), asked before a device is removed or unlinked: "ok", "cancelled",
+    // or "none" when no passcode is set. Face ID, Touch ID or the passcode, whatever the phone has (LocalAuthentication, a system
+    // framework). Answers the same strings as the Android side.
+    let deviceLock = FlutterMethodChannel(name: "co.cache/device_lock", binaryMessenger: messenger)
+    deviceLock.setMethodCallHandler { call, result in
+      guard call.method == "confirm" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let args = call.arguments as? [String: Any]
+      let reason = (args?["description"] as? String) ?? (args?["title"] as? String) ?? "Confirm it's you."
+      let context = LAContext()
+      var unavailable: NSError?
+      guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &unavailable) else {
+        // No passcode set means no lock to ask; any other reason it cannot be asked counts as not proven.
+        result(unavailable?.code == LAError.passcodeNotSet.rawValue ? "none" : "cancelled")
+        return
+      }
+      context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
+        DispatchQueue.main.async {
+          if success {
+            result("ok")
+          } else if (error as NSError?)?.code == LAError.passcodeNotSet.rawValue {
+            result("none")
+          } else {
+            result("cancelled")
+          }
+        }
       }
     }
     // The install marker (lib/sharing/install_marker.dart): the device-only install id in the Keychain, and the backup-exclusion flag on
