@@ -28,6 +28,10 @@ use std::sync::atomic::AtomicU64;
 /// A fix older than this (seconds) is not sent: the app is expected to feed one at least every few minutes while sharing.
 pub(super) const FIX_MAX_AGE_S: u64 = 10 * 60;
 
+/// How long after a member joined this device sends its own place again (ms): the new member polls for the answer every 3 s, so it holds
+/// the group well before this.
+const NEW_MEMBER_BEAT_MS: u64 = 8_000;
+
 /// How often at most a group's table is written to `positions.json`.
 const POSITIONS_SAVE_MS: u64 = 60 * 1000;
 
@@ -119,9 +123,17 @@ impl Inner {
             match pg.get_mut(&g.id()) {
                 Some(p) => {
                     let held = p.table.known().count();
+                    let others = p.table.others().len();
                     p.table.set_roster(tags);
-                    // The number of members changes the beat length, so the next beat is worked out again.
-                    p.next_ms = 0;
+                    if p.table.others().len() > others {
+                        // A member came: it has not been told where this device is (what was sent before it was in the group is not what it
+                        // holds), so the own record is due again, a little later so the new member has taken the group by then.
+                        p.beat.last = None;
+                        p.next_ms = self.code_now() + NEW_MEMBER_BEAT_MS;
+                    } else {
+                        // The number of members changes the beat length, so the next beat is worked out again.
+                        p.next_ms = 0;
+                    }
                     if p.table.known().count() != held {
                         changed = true;
                         p.dirty = true;
@@ -387,9 +399,15 @@ impl Inner {
         let mut pg = pos.groups.lock().unwrap();
         let Some(p) = pg.get_mut(&gid) else { return };
         pos.received.fetch_add(1, Ordering::Relaxed);
+        let tag = member_tag(sender);
+        let first = p.table.get(&tag).is_none();
         if p.table.ingest(&records, self.code_now() / 1000) > 0 {
             pos.bump();
             p.dirty = true;
+            // The first word from a member: it holds the group now, so what this device sent it before (if anything) may have been lost.
+            if first && p.table.get(&tag).is_some() {
+                p.beat.last = None;
+            }
         }
     }
 }

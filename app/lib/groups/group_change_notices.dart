@@ -108,6 +108,10 @@ class GroupChangeNotices {
 
   bool _seen(ActivityEntry e) => !_done.add('${e.group}/${e.n}');
 
+  /// Cache left the front (the screen locked, another app, the home screen): what came while it was in front and was not answered goes
+  /// to the notifications now. Nothing else would look: the controller only tells when the engine's answer changes.
+  void onBack() => check();
+
   /// Cache came to the front: the request cards are on screen, so the request notifications go.
   void onFront() {
     for (final id in _upRequests.toList()) {
@@ -136,9 +140,18 @@ class GroupNotificationAsk {
   bool _asked = false;
 
   void check() {
-    if (_asked || !groups.anySharing) return;
+    if (!groups.anySharing) return;
+    unawaited(ask());
+  }
+
+  /// Asks once for each run, whichever way sharing was turned on (the sheet's Exact or Approximate, the group page's switch); the phone
+  /// shows its own prompt only if the person has not answered it before.
+  Future<void> ask() async {
+    if (_asked) return;
     _asked = true;
-    unawaited(access.request().then((_) {}, onError: (_) {}));
+    try {
+      await access.request();
+    } catch (_) {}
   }
 
   void dispose() => groups.removeListener(check);

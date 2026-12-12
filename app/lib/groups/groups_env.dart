@@ -20,6 +20,7 @@ class GroupsEnv {
     this.ios,
     this.background,
     this.openPlace,
+    this.askNotifications,
   });
 
   final GroupsController groups;
@@ -50,4 +51,7 @@ class GroupsEnv {
 
   /// Opens a place event (a row of the Activity) on the Maps tab: a pin for an exact sharer, an area for an approximate one; null in tests.
   final void Function(GroupPlaceEvent event)? openPlace;
+
+  /// Asks for notification permission (iPhone; null: nothing to ask), run right before this device first shares its location with a group.
+  final Future<void> Function()? askNotifications;
 }

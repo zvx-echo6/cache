@@ -1609,6 +1609,15 @@ fn a_code_asks_every_member_and_any_member_can_say_yes() {
         assert_eq!((ap["data"]["name"].as_str(), ap["data"]["by_name"].as_str()), (Some("Dancer"), Some("Tablet")), "{who}: {ap}");
         assert!(log_of(x, &g).windows(2).all(|w| w[0]["n"].as_u64() < w[1]["n"].as_u64()), "{who}: numbered in order");
     }
+    // D's own log tells what happened to D: it asked, Tablet let it in, it joined (and the group was made by A: "created", first).
+    let dk = kinds_of(&d, &g);
+    assert_eq!(dk, ["join_requested", "join_approved", "joined"], "{dk:?}");
+    let dl = log_of(&d, &g);
+    assert_eq!((dl[1]["data"]["by_name"].as_str(), dl[1]["data"]["you"].as_bool(), dl[2]["data"]["name"].as_str(), dl[2]["data"]["self"].as_bool()), (Some("Tablet"), Some(true), Some("Dancer"), Some(true)), "{dl:?}");
+    assert!(dl.windows(2).all(|w| w[0]["t"].as_u64() < w[1]["t"].as_u64()), "{dl:?}");
+    let ak = kinds_of(&a, &g);
+    assert_eq!(ak.first().map(String::as_str), Some("created"), "{ak:?}");
+    assert_eq!(log_of(&a, &g)[0]["data"]["name"], "Desk");
     // Asking again with the same code after being let in changes nothing.
     assert_eq!(group_of(&a, &g).unwrap()["version"], 4);
     for x in [a, b, c, d] {
@@ -2133,4 +2142,40 @@ fn location_events_are_rows_of_the_activity_list_and_a_member_that_stops_sharing
     a.close();
     b.close();
     c.close();
+}
+
+#[test]
+fn a_member_that_joins_later_hears_where_the_others_are_without_waiting_for_a_heartbeat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, b_id, c_id]) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let es = [a, b, c];
+    for e in es.iter().chain([&d]) {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    for e in &es {
+        call(e, "group_set_location", json!({"group": g, "on": true, "precision": "approx"}));
+    }
+    for (i, e) in es.iter().enumerate() {
+        let (la, lo) = place(i, 0.0);
+        report(e, la, lo);
+    }
+    wait("the three list each other live", 60, || es.iter().enumerate().all(|(i, e)| [&a_id, &b_id, &c_id].iter().enumerate().filter(|(j, _)| *j != i).all(|(_, id)| row_of(e, &g, id).is_some_and(|r| r["state"] == "live"))));
+    // Everything settles: nobody sends again until a place moves (or the fifteen-minute heartbeat).
+    std::thread::sleep(std::time::Duration::from_secs(4 * R_MS / 1000));
+    // D joins, and does not share. It is shown where all three are, long before any heartbeat.
+    let code = call(&es[0], "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    join_by(&d, &es[0], &code);
+    wait_dbg(
+        "D lists A, B and C live",
+        40,
+        || [&a_id, &b_id, &c_id].iter().all(|id| row_of(&d, &g, id).is_some_and(|r| r["state"] == "live")),
+        || format!("{:?}", rows(&d, &g)),
+    );
+    d.close();
+    for e in es {
+        e.close();
+    }
 }

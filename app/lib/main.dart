@@ -519,7 +519,7 @@ class _CacheAppState extends State<CacheApp> {
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
   late final GroupsController groupsController = GroupsController(sharing);
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anySharing);
-  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground, openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps));
+  late final GroupsEnv groupsEnv = GroupsEnv(groups: groupsController, location: location, background: groupsBackground, openPlace: (e) => openPlaceEventOnMap(e, nav: nav, maps: maps), askNotifications: () async => groupNotificationAsk?.ask());
   late final GroupsMapState groupsMap = GroupsMapState(groupsController);
   /// Tells about a Nearby group invite while Cache is in the background (Android); built when the app starts (see initState).
   /// Tells about a change in a group (a request to join, someone joined, left, was removed, a rename) while Cache is in the background (Android).
@@ -1186,6 +1186,8 @@ class _CacheAppState extends State<CacheApp> {
           case AppLifecycleState.paused:
             promptReadAhead.toBackground();
             _modelRelease.toBackground();
+            // A join request or change that came while Cache was in front and was not answered: told in the notifications now.
+            groupChangeNotices?.onBack();
           case AppLifecycleState.resumed:
             _modelRelease.toFront();
             // Where the phone's window stands is asked again: a missed message must not leave the phone's map still.

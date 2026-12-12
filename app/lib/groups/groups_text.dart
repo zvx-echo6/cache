@@ -139,6 +139,19 @@ String _dev(ActivityEntry e) => e.text('name') ?? 'a device';
 /// One line of the activity list, from the entry's kind and what it carries. A kind this version does not know reads as a plain line,
 /// so a log made by a newer Cache still lists.
 String activityText(ActivityEntry e) {
+  // What happened to this device itself (the group it made, its own join): the entries the engine writes with `you`.
+  if (e.data['you'] == true) {
+    switch (e.kind) {
+      case 'created':
+        return 'You created the group';
+      case 'join_requested':
+        return 'You asked to join';
+      case 'join_approved':
+        return e.text('by_name') == null ? 'Someone let you in' : '${e.text('by_name')} let you in';
+      case 'joined':
+        return 'You joined';
+    }
+  }
   switch (e.kind) {
     case 'join_requested':
       return '${_dev(e)} asked to join';

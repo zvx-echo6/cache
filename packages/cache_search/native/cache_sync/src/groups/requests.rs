@@ -355,7 +355,8 @@ impl Inner {
         };
         if head.member(&dev).is_some() {
             // In already (approved, or a retry): the same reply as ever.
-            return self.admit(gid, dev, rid, vouch, name);
+            let by = self.groups.requests.lock().unwrap().iter().rfind(|r| r.host == me.to_string() && r.dev == dev.to_string() && r.group == hex(&gid) && r.state == ReqState::Approved).and_then(|r| r.by_name.clone());
+            return self.admit(gid, dev, rid, vouch, name, by);
         }
         if head.member(&me).is_none() {
             bail!("this device is not in that group");
@@ -372,7 +373,7 @@ impl Inner {
         match found {
             Some(r) => match r.state {
                 ReqState::Pending => Ok(serde_json::to_vec(&reply(&r))?),
-                ReqState::Approved => self.admit(gid, dev, rid, vouch, name),
+                ReqState::Approved => self.admit(gid, dev, rid, vouch, name, r.by_name.clone()),
                 ReqState::Rejected => Ok(serde_json::to_vec(&json!({"rejected": true, "by": r.by_name}))?),
                 ReqState::Expired => Ok(serde_json::to_vec(&json!({"expired": true}))?),
             },
@@ -380,7 +381,7 @@ impl Inner {
             None => {
                 let targets = if kind == ReqKind::Join { self.others(gid, &[me, dev]) } else { self.approvers(gid, me, None) };
                 if kind != ReqKind::Join && targets.is_empty() {
-                    return self.admit(gid, dev, rid, vouch, name);
+                    return self.admit(gid, dev, rid, vouch, name, None);
                 }
                 let mut r = self.new_request(gid, kind, &dev_s, name, "");
                 r.rid = hex(&rid);
@@ -435,7 +436,7 @@ impl Inner {
             match (r.kind, dev) {
                 (ReqKind::Join | ReqKind::Add, Some(dev)) => {
                     if let (Ok(rid), Ok(vouch)) = (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
-                        if let Err(e) = self.admit(gid, dev, rid, vouch, &r.name) {
+                        if let Err(e) = self.admit(gid, dev, rid, vouch, &r.name, None) {
                             self.note(format!("Could not add {} to the group: {e:#}", r.name));
                         }
                     }
@@ -600,6 +601,7 @@ impl Inner {
 
     /// The device that asked to join, after the host said "wait": polls the host with the request id until it is answered.
     pub(super) fn start_joining(self: &Arc<Self>, dest: String, id: String, group_name: String, expires: u64) {
+        let asked = now_ms();
         self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), group_name, expires, state: "waiting", group: None, by_name: None });
         self.groups.bump();
         let inner = self.clone();
@@ -638,7 +640,7 @@ impl Inner {
                     set("expired", None, None);
                     return;
                 }
-                match inner.take_group(&reply) {
+                match inner.take_joined(&reply, Some(asked)) {
                     Ok(g) => {
                         set("joined", Some(hex(&g)), None);
                         return;
