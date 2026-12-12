@@ -27,6 +27,7 @@ import 'package:cache/video/token_store.dart';
 import 'package:cache/video/video_state.dart';
 import 'package:cache/weather/places.dart';
 import 'package:cache/weather/weather_state.dart';
+import 'package:cache/nav/notification_access.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -151,6 +152,9 @@ class SettingsRig {
   /// Voice search from the car, for the Settings row (null: no row).
   CarVoiceAccess? carVoice;
 
+  /// The phone's notification permission, for the Notifications line (null: no line).
+  NotificationAccess? notificationAccess;
+
   /// The layout, for Settings > More modules (null: no More modules row).
   LayoutState? layout;
 
@@ -165,6 +169,7 @@ class SettingsRig {
     hub: hub,
     onOpenAsk: () => opened.add('ask'),
     carVoice: carVoice,
+    notificationAccess: notificationAccess,
     layout: layout,
   );
 

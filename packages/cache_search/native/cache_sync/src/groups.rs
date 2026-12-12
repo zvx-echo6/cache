@@ -276,7 +276,7 @@ impl Groups {
         let joining: Vec<requests::Joining> = local
             .joining
             .into_iter()
-            .filter(|j| j.state == "waiting" || now < j.asked.saturating_add(24 * 60 * 60 * 1000))
+            .filter(|j| j.state != "joined" && (j.state == "waiting" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
             .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name })
             .collect();
         let hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
@@ -877,6 +877,7 @@ impl Inner {
                 self.groups.save(&s)?;
                 drop(s);
                 self.forget_group(group);
+                self.clear_joining(&group);
                 self.groups_members_changed();
                 {
                     let mut gone = self.groups.gone.lock().unwrap();
@@ -1120,6 +1121,8 @@ impl Inner {
     pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>) -> Result<GroupId> {
         let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
         let gid = self.take_group(body)?;
+        let group_name = self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone()).unwrap_or_default();
+        self.settle_joining(&gid, &group_name);
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
         let now = now_ms();
@@ -1687,6 +1690,7 @@ fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         (note, admins)
     };
     inner.forget_group(gid);
+    inner.clear_joining(&gid);
     inner.groups_members_changed();
     if !admins.is_empty() {
         // The admins stay reachable for this device's own requests until the note is taken (they may still list this device as a

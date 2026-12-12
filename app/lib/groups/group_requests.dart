@@ -204,6 +204,15 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
     super.dispose();
   }
 
+  /// Stops asking about this request (the engine does not ask again) and leaves the card.
+  Future<void> _cancel() async {
+    _poll?.cancel();
+    try {
+      await widget.env.groups.dismissJoining(widget.request);
+    } catch (_) {}
+    widget.onBack();
+  }
+
   Future<void> _check() async {
     try {
       final s = await widget.env.groups.joinStatus(widget.request);
@@ -248,7 +257,12 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
           const SizedBox(height: 6),
           Text(body, style: TextStyle(color: k.secondary)),
           const SizedBox(height: 14),
-          if (open) const LinearProgressIndicator() else FilledButton(key: const ValueKey('join-again'), onPressed: widget.onBack, child: const Text('Back')),
+          if (open) ...[
+            const LinearProgressIndicator(),
+            const SizedBox(height: 8),
+            TextButton(key: const ValueKey('join-cancel'), onPressed: _cancel, child: const Text('Cancel')),
+          ] else
+            FilledButton(key: const ValueKey('join-again'), onPressed: widget.onBack, child: const Text('Back')),
         ],
       ),
     );

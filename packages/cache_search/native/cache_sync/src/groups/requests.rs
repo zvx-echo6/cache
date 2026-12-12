@@ -680,11 +680,34 @@ impl Inner {
         }
     }
 
+    /// A group was taken in by this device: the requests it made for it are settled (`joined`). A request is matched by the group id when
+    /// it is known, else by the group's name among those still waiting.
+    pub(super) fn settle_joining(&self, gid: &GroupId, name: &str) {
+        let hexed = hex(gid);
+        {
+            let mut j = self.groups.joining.lock().unwrap();
+            for x in j.iter_mut().filter(|x| x.state == "waiting" && (x.group.as_deref() == Some(hexed.as_str()) || (x.group.is_none() && x.group_name == name))) {
+                x.state = "joined";
+                x.group = Some(hexed.clone());
+            }
+        }
+        self.groups.bump();
+        self.save_local();
+    }
+
+    /// A group is gone from this device (left, removed, or dropped): no request for it is kept, and none waits for it any more.
+    pub(super) fn clear_joining(&self, gid: &GroupId) {
+        let hexed = hex(gid);
+        self.groups.joining.lock().unwrap().retain(|x| x.group.as_deref() != Some(hexed.as_str()));
+        self.groups.bump();
+        self.save_local();
+    }
+
     /// Writes `group-local.json`: what this device keeps of its own side (see [`Local`]).
     pub(super) fn save_local(&self) {
         let now = now_ms();
         let local = Local {
-            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting" || now < j.asked.saturating_add(JOINING_KEEP_MS)).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked }).collect(),
+            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked }).collect(),
             gone: self.groups.gone.lock().unwrap().iter().map(|(g, name, t, by)| SavedGone { group: hex(g), name: name.clone(), t: *t, by: by.clone(), by_name: self.shown_name(by) }).collect(),
             removed: self.groups.removed_log.lock().unwrap().clone(),
         };
@@ -703,7 +726,7 @@ impl Inner {
             let key = [0u8; 32];
             let set = |state: &'static str, group: Option<String>, by: Option<String>| {
                 let mut j = inner.groups.joining.lock().unwrap();
-                if let Some(x) = j.iter_mut().find(|x| x.id == id) {
+                if let Some(x) = j.iter_mut().find(|x| x.id == id && x.state == "waiting") {
                     x.state = state;
                     x.group = group;
                     x.by_name = by;
@@ -716,12 +739,19 @@ impl Inner {
                 if inner.stop.load(Ordering::Relaxed) {
                     return;
                 }
+                // Cancelled, or settled another way (the group was taken in, or this device left it): no more asking.
+                if !inner.groups.joining.lock().unwrap().iter().any(|x| x.id == id && x.state == "waiting") {
+                    return;
+                }
                 if inner.code_now() >= expires + 60_000 {
                     set("expired", None, None);
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
                 let Ok(reply) = inner.join_request(&dest, key, None, false, Some(&id)).await else { continue };
+                if !inner.groups.joining.lock().unwrap().iter().any(|x| x.id == id && x.state == "waiting") {
+                    return;
+                }
                 let v: Option<Value> = serde_json::from_slice(&reply).ok();
                 let flag = |k: &str| v.as_ref().and_then(|v| v.get(k)).cloned();
                 if flag("wait") == Some(json!(true)) {
@@ -860,16 +890,18 @@ pub(super) fn joining(inner: &Arc<Inner>) -> Value {
         .lock()
         .unwrap()
         .iter()
+        .filter(|j| j.state != "joined")
         .filter(|j| !j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()))
         .map(|j| json!({"request": j.id, "group_name": j.group_name, "state": j.state, "group": j.group, "by_name": j.by_name, "expires": j.expires, "asked": j.asked}))
         .collect();
     json!({"joining": rows})
 }
 
-/// `group_join_dismiss{request}`: this device is done with a request it made (the "not accepted" or "nobody answered" card is closed).
+/// `group_join_dismiss{request}`: this device is done with a request it made: the "not accepted" or "nobody answered" card is closed, or
+/// a request that still waits is cancelled (it is not asked about again; the host's copy runs out by itself).
 pub(super) fn join_dismiss(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let id = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?;
-    inner.groups.joining.lock().unwrap().retain(|j| j.id != id || j.state == "waiting");
+    inner.groups.joining.lock().unwrap().retain(|j| j.id != id);
     inner.groups.bump();
     inner.save_local();
     Ok(json!({"ok": true}))

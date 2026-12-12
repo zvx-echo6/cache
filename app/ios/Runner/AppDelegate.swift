@@ -261,6 +261,17 @@ private final class BluetoothAccess: NSObject, CBCentralManagerDelegate {
       case "request":
         // iOS has no app-level Internet permission prompt.
         result(true)
+      case "notificationStatus":
+        // Read without asking: the answer the person gave before (or that none was given yet).
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+          DispatchQueue.main.async {
+            switch settings.authorizationStatus {
+            case .notDetermined: result("notAsked")
+            case .denied: result("notAllowed")
+            default: result("allowed")
+            }
+          }
+        }
       case "notifications":
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { granted, error in
           DispatchQueue.main.async {

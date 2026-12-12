@@ -328,6 +328,18 @@ void main() {
     await g.dispose(tester);
   });
 
+  testWidgets('a waiting request has a Cancel: it is closed in the engine and the card goes', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'waiting', 'group': null});
+    await g.start(tester);
+    await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
+    expect(find.byKey(const ValueKey('join-cancel')), findsOneWidget);
+    await tapKey(tester, g, 'join-cancel');
+    expect(g.fake.argsOf['group_join_dismiss']!.last, {'request': 'r1'});
+    expect(find.byKey(const ValueKey('joining-r1')), findsNothing);
+    await g.dispose(tester);
+  });
+
   testWidgets('a code that is not a group code is not offered for joining; a refused join says why', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);

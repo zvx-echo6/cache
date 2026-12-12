@@ -170,6 +170,9 @@ class _Access implements NotificationAccess {
   int asked = 0;
 
   @override
+  Future<NotificationPermission?> status() async => null;
+
+  @override
   Future<bool> request() async {
     asked++;
     return true;
