@@ -212,6 +212,7 @@ pub(super) fn joining_state(s: &str) -> &'static str {
         "joined" => "joined",
         "rejected" => "rejected",
         "expired" => "expired",
+        "cancelling" => "cancelling",
         _ => "waiting",
     }
 }
@@ -558,6 +559,37 @@ impl Inner {
         }
     }
 
+    /// The device that asked withdraws its request (signed by it; see `join_serve`). An open request is closed (`{"withdrawn": true}`),
+    /// and the members are told so their cards go. A request answered already is answered as a poll would be: a yes gives the device the
+    /// group (which it then leaves), a no or a time-out says so.
+    pub(super) fn withdraw_request(self: &Arc<Self>, id: &str, dev: PublicKey) -> Result<Vec<u8>> {
+        let me = self.device.public();
+        self.expire_requests();
+        let dev_s = dev.to_string();
+        let closed = {
+            let mut reqs = self.groups.requests.lock().unwrap();
+            let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev_s && r.host == me.to_string() && matches!(r.kind, ReqKind::Join | ReqKind::Add)) else {
+                return Ok(br#"{"expired":true}"#.to_vec());
+            };
+            if r.state != ReqState::Pending {
+                None
+            } else {
+                r.state = ReqState::Expired;
+                r.decided = Some(self.code_now());
+                let r = r.clone();
+                self.save_requests(&reqs);
+                Some(r)
+            }
+        };
+        let Some(r) = closed else { return self.join_poll(id, dev) };
+        let Ok(gid) = unhex::<16>(&r.group) else { return Ok(br#"{"withdrawn":true}"#.to_vec()) };
+        self.record_activity(gid, &format!("{}_withdrawn", r.kind.prefix()), self.request_data(&r));
+        let info = json!({"req": r.id, "kind": r.kind.prefix(), "approve": false, "withdrawn": true, "by": "", "dev": r.dev, "name": r.name, "old": r.old, "host": r.host, "group_name": self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone())});
+        let targets = self.others(gid, &[me]);
+        self.owe_notices(targets.into_iter().map(|t| NewNotice { kind: NoticeKind::JoinDecided, group: gid, targets: vec![t], delay_ms: 0, note: None, joined: None, info: Some(info.clone()) }).collect());
+        Ok(br#"{"withdrawn":true}"#.to_vec())
+    }
+
     /// The host decides a request, once: the first answer it gets counts (`Ok(false)`: it was decided already). An approval does the
     /// change (adds the device, removes it, renames the group); either way the other members are told who answered. An answer from a
     /// member that may not answer (the starter of a change, or the device a removal is about) is refused.
@@ -617,7 +649,26 @@ impl Inner {
                 _ => Err(anyhow!("not a change that can be made")),
             };
             if let Err(e) = done {
+                // The decision stands only with its change: the request is open again (another answer, or this one again, can make it),
+                // nobody is told it was approved, and the log says the change was not made.
+                {
+                    let mut reqs = self.groups.requests.lock().unwrap();
+                    if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id && x.state == ReqState::Approved && x.admitted.is_none()) {
+                        x.state = ReqState::Pending;
+                        x.by = None;
+                        x.by_name = None;
+                        x.decided = None;
+                    }
+                    self.save_requests(&reqs);
+                }
+                let mut data = self.request_data(&r);
+                data["by"] = json!(by.to_string());
+                data["by_name"] = json!(r.by_name);
+                data["self"] = json!(by == me);
+                data["error"] = json!(format!("{e:#}"));
+                self.record_activity(gid, &format!("{}_failed", r.kind.prefix()), data);
                 self.note(format!("Could not carry out the approved change ({}): {e:#}", r.kind.prefix()));
+                bail!("the change could not be made ({e:#}); the request is still open");
             }
         }
         let info = json!({"req": r.id, "kind": r.kind.prefix(), "approve": approve, "by": by.to_string(), "by_name": r.by_name, "dev": r.dev, "name": r.name, "old": r.old, "host": r.host, "group_name": self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone())});
@@ -692,6 +743,8 @@ impl Inner {
             }
             "decided" => {
                 let approve = v.get("approve").and_then(|x| x.as_bool()).unwrap_or(false);
+                // The device withdrew its request (it no longer wants to join): the card goes, and the log says so.
+                let withdrawn = v.get("withdrawn").and_then(|x| x.as_bool()).unwrap_or(false);
                 let by = text("by");
                 let changed = {
                     let mut reqs = self.groups.requests.lock().unwrap();
@@ -703,13 +756,14 @@ impl Inner {
                             if r.state == ReqState::Approved || r.state == ReqState::Rejected {
                                 None
                             } else {
-                                r.state = if approve { ReqState::Approved } else { ReqState::Rejected };
+                                r.state = if withdrawn { ReqState::Expired } else if approve { ReqState::Approved } else { ReqState::Rejected };
                                 r.by = Some(by.clone());
                                 r.by_name = self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from));
                                 r.decided = Some(self.code_now());
                                 Some(r.clone())
                             }
                         }
+                        None if withdrawn => None,
                         None => {
                             // The question never arrived here: the answer still tells who answered.
                             let now = self.code_now();
@@ -721,6 +775,10 @@ impl Inner {
                 };
                 if let Some(r) = changed {
                     self.save_requests(&self.groups.requests.lock().unwrap());
+                    if withdrawn {
+                        self.record_activity(gid, &format!("{}_withdrawn", kind.prefix()), self.request_data(&r));
+                        return Ok(b"ok".to_vec());
+                    }
                     let mut data = self.request_data(&r);
                     data["by"] = json!(by);
                     data["by_name"] = json!(r.by_name);
@@ -783,19 +841,19 @@ impl Inner {
 
     /// At start: a device that was still waiting for a yes when it was closed goes on asking (a request lasts up to a day).
     pub(crate) fn resume_joining(self: &Arc<Self>) {
-        let waiting: Vec<(String, String, u64, u64)> = self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting").map(|j| (j.dest.clone(), j.id.clone(), j.expires, j.asked)).collect();
+        let waiting: Vec<(String, String, u64, u64)> = self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting" || j.state == "cancelling").map(|j| (j.dest.clone(), j.id.clone(), j.expires, j.asked)).collect();
         for (dest, id, expires, asked) in waiting {
             self.spawn_join_poll(dest, id, expires, asked);
         }
     }
 
-    /// A group was taken in by this device: the requests it made for it are settled (`joined`). A request is matched by the group id when
-    /// it is known, else by the group's name among those still waiting.
-    pub(super) fn settle_joining(&self, gid: &GroupId, name: &str) {
+    /// A group was taken in by this device: the requests it made for it are settled (`joined`): the one it was polled for (`request`),
+    /// and any other whose group id is known to be this one. Never by the group's name: two groups can have the same name.
+    pub(super) fn settle_joining(&self, gid: &GroupId, request: Option<&str>) {
         let hexed = hex(gid);
         {
             let mut j = self.groups.joining.lock().unwrap();
-            for x in j.iter_mut().filter(|x| x.state == "waiting" && (x.group.as_deref() == Some(hexed.as_str()) || (x.group.is_none() && x.group_name == name))) {
+            for x in j.iter_mut().filter(|x| x.state == "waiting" && (x.group.as_deref() == Some(hexed.as_str()) || Some(x.id.as_str()) == request)) {
                 x.state = "joined";
                 x.group = Some(hexed.clone());
             }
@@ -816,7 +874,7 @@ impl Inner {
     pub(super) fn save_local(&self) {
         let now = now_ms();
         let local = Local {
-            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked }).collect(),
+            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked }).collect(),
             gone: self.groups.gone.lock().unwrap().iter().map(|(g, name, t, by)| SavedGone { group: hex(g), name: name.clone(), t: *t, by: by.clone(), by_name: self.shown_name(by) }).collect(),
             removed: self.groups.removed_log.lock().unwrap().clone(),
         };
@@ -844,27 +902,64 @@ impl Inner {
                 inner.groups.bump();
                 inner.save_local();
             };
+            // The request is still followed: waiting for an answer, or being withdrawn (`Some(true)`); none: finished.
+            let following = || inner.groups.joining.lock().unwrap().iter().find(|x| x.id == id).and_then(|x| match x.state {
+                "waiting" => Some(false),
+                "cancelling" => Some(true),
+                _ => None,
+            });
+            // A withdrawn request is done with: it is forgotten.
+            let forget = || {
+                inner.groups.joining.lock().unwrap().retain(|x| x.id != id);
+                inner.groups.bump();
+                inner.save_local();
+            };
             loop {
                 if inner.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                // Cancelled, or settled another way (the group was taken in, or this device left it): no more asking.
-                if !inner.groups.joining.lock().unwrap().iter().any(|x| x.id == id && x.state == "waiting") {
-                    return;
-                }
+                // Settled another way (the group was taken in, or this device left it): no more asking.
+                let Some(withdrawing) = following() else { return };
                 if inner.code_now() >= expires + 60_000 {
-                    set("expired", None, None);
+                    if withdrawing {
+                        forget();
+                    } else {
+                        set("expired", None, None);
+                    }
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
-                let Ok(reply) = inner.join_request(&dest, key, None, false, Some(&id)).await else { continue };
-                if !inner.groups.joining.lock().unwrap().iter().any(|x| x.id == id && x.state == "waiting") {
-                    return;
+                let withdrawing = following() == Some(true);
+                let Ok(reply) = inner.join_request(&dest, key, None, false, Some(&id), withdrawing).await else { continue };
+                // Cancelled while the poll was out: the next round withdraws it.
+                let Some(withdrawing_now) = following() else { return };
+                if withdrawing_now && !withdrawing {
+                    continue;
                 }
                 let v: Option<Value> = serde_json::from_slice(&reply).ok();
                 let flag = |k: &str| v.as_ref().and_then(|v| v.get(k)).cloned();
                 if flag("wait") == Some(json!(true)) {
+                    // (A host that does not know withdrawals reads one as a poll: the request runs out there by itself.)
                     continue;
+                }
+                if withdrawing {
+                    // Withdrawn, or answered no, or run out: nothing more to do. A yes that came first: the device takes the group and
+                    // leaves it at once, so it is not left listed in a group it does not hold.
+                    if flag("withdrawn") != Some(json!(true)) && flag("rejected") != Some(json!(true)) && flag("expired") != Some(json!(true)) {
+                        match inner.take_joined(&reply, Some(asked), Some(&id)) {
+                            Ok(g) => {
+                                if let Err(e) = super::leave(&inner, &json!({"group": hex(&g)})) {
+                                    inner.note(format!("Could not leave the group after the request was cancelled: {e:#}"));
+                                }
+                            }
+                            Err(e) => {
+                                inner.note(format!("The group could not be taken in to leave it: {e:#}"));
+                                continue;
+                            }
+                        }
+                    }
+                    forget();
+                    return;
                 }
                 if flag("rejected") == Some(json!(true)) {
                     set("rejected", None, flag("by").and_then(|b| b.as_str().map(String::from)));
@@ -874,7 +969,7 @@ impl Inner {
                     set("expired", None, None);
                     return;
                 }
-                match inner.take_joined(&reply, Some(asked)) {
+                match inner.take_joined(&reply, Some(asked), Some(&id)) {
                     Ok(g) => {
                         set("joined", Some(hex(&g)), None);
                         return;
@@ -1006,7 +1101,7 @@ pub(super) fn joining(inner: &Arc<Inner>) -> Value {
         .lock()
         .unwrap()
         .iter()
-        .filter(|j| j.state != "joined")
+        .filter(|j| j.state != "joined" && j.state != "cancelling")
         .filter(|j| !j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()))
         .map(|j| json!({"request": j.id, "group_name": j.group_name, "state": j.state, "group": j.group, "by_name": j.by_name, "expires": j.expires, "asked": j.asked}))
         .collect();
@@ -1014,10 +1109,18 @@ pub(super) fn joining(inner: &Arc<Inner>) -> Value {
 }
 
 /// `group_join_dismiss{request}`: this device is done with a request it made: the "not accepted" or "nobody answered" card is closed, or
-/// a request that still waits is cancelled (it is not asked about again; the host's copy runs out by itself).
+/// a request that still waits is cancelled: it is no longer listed, and is withdrawn at the host (in the background, until the request runs
+/// out), so no member can still let the device in. A yes that came first is undone: the device takes the group and leaves it.
 pub(super) fn join_dismiss(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let id = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?;
-    inner.groups.joining.lock().unwrap().retain(|j| j.id != id);
+    {
+        let mut j = inner.groups.joining.lock().unwrap();
+        if let Some(x) = j.iter_mut().find(|j| j.id == id && j.state == "waiting") {
+            x.state = "cancelling";
+        } else {
+            j.retain(|j| j.id != id);
+        }
+    }
     inner.groups.bump();
     inner.save_local();
     Ok(json!({"ok": true}))

@@ -282,7 +282,7 @@ impl Groups {
         let joining: Vec<requests::Joining> = local
             .joining
             .into_iter()
-            .filter(|j| j.state != "joined" && (j.state == "waiting" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
+            .filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
             .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name })
             .collect();
         let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
@@ -452,6 +452,20 @@ struct JoinReq {
     /// host ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sig: Option<String>,
+    /// A device that asked, and no longer wants to join, withdraws the request it polls (`request`): the device key's signature over
+    /// [`withdraw_sig_bytes`], hex. Signed apart from `sig`, so an older host, which ignores this field, still reads it as a poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdraw: Option<String>,
+}
+
+/// What the signature of a withdrawal covers: a fixed prefix, the host's destination, the device and the request id.
+fn withdraw_sig_bytes(dest: &[u8; 16], dev: &PublicKey, request: &str) -> Vec<u8> {
+    let mut d = b"cache group withdraw v1".to_vec();
+    for part in [&dest[..], dev.to_string().as_bytes(), request.as_bytes()] {
+        d.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        d.extend_from_slice(part);
+    }
+    d
 }
 
 /// What an older Cache that asks to join, or polls, without a signature is told.
@@ -633,7 +647,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             let dest = args.get("dest").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("dest is required"))?.to_string();
             let req = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?.to_string();
             let i2 = inner.clone();
-            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req)).await })?;
+            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false).await })?;
             Ok(serde_json::from_slice(&reply).unwrap_or_else(|_| json!({"bytes": reply.len()})))
         }
         "group_make_admin" => make_admin(inner, args),
@@ -1366,11 +1380,11 @@ impl Inner {
 
     /// [`Inner::take_group`] for a device that asked to join (a code, a Nearby invite): when the group is new here, its log starts with what
     /// happened to this device: that it asked (`asked_at`, Unix ms, when a member had to say yes), who said yes, and that it joined.
-    pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>) -> Result<GroupId> {
+    /// `request`: the id of the request this device made and polled for it (none: a code or an invite answered at once).
+    pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>) -> Result<GroupId> {
         let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
         let gid = self.take_group(body)?;
-        let group_name = self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone()).unwrap_or_default();
-        self.settle_joining(&gid, &group_name);
+        self.settle_joining(&gid, request);
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
         let now = now_ms();
@@ -1575,7 +1589,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         inner.groups.bump();
         let (i2, id2) = (inner.clone(), id);
         inner.runtime.spawn(async move {
-            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None).await;
+            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false).await;
         });
         return Ok(json!({"ok": true}));
     }
@@ -1586,7 +1600,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     let got = e.rt.block_on(async move {
         let start = std::time::Instant::now();
         loop {
-            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None).await?;
+            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false).await?;
             if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
                 if let Some(req) = v.get("request").and_then(|x| x.as_str()) {
                     let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
@@ -1600,7 +1614,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
-            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None)?)}));
+            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None, None)?)}));
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -1719,7 +1733,8 @@ impl Inner {
     }
 
     /// Asks the admin at `dest_hex` (an open path) to take this device in, or to drop an invite.
-    async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>) -> Result<Vec<u8>> {
+    /// With `withdraw` (and `request`): withdraws that request instead (a host that does not know withdrawals reads it as a poll).
+    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool) -> Result<Vec<u8>> {
         let dest = rns_dest_bytes(dest_hex).ok_or_else(|| anyhow!("bad destination"))?;
         let rid = self.group_rid()?;
         let vouch = self.device.sign(&rid).to_bytes();
@@ -1734,7 +1749,8 @@ impl Inner {
             // Test hook: asks as a Cache from before join requests were signed.
             sig = None;
         }
-        let body = serde_json::to_vec(&JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig })?;
+        let withdraw = request.filter(|_| withdraw).map(|id| hex(&self.device.sign(&withdraw_sig_bytes(&dest, &dev, id)).to_bytes()));
+        let body = serde_json::to_vec(&JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw })?;
         self.net.group_open_request(dest_hex, PATH_GROUP_JOIN, body).await
     }
 
@@ -1748,7 +1764,7 @@ impl Inner {
             let heard: Vec<String> = self.net.group_heard(&prefix).into_iter().filter(|d| my_dest.as_deref() != Some(d.as_str())).collect();
             let todo: Vec<&String> = heard.iter().filter(|d| !refused.contains(*d)).collect();
             for dest in todo {
-                match self.join_request(dest, key, None, false, None).await {
+                match self.join_request(dest, key, None, false, None, false).await {
                     Ok(reply) => {
                         // "Wait": the members are asked; this device is polled for an answer in the background.
                         if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
@@ -1758,7 +1774,7 @@ impl Inner {
                             self.start_joining(dest.clone(), id.clone(), group_name.clone(), expires);
                             return Ok(json!({"ok": true, "pending": true, "request": id, "group_name": group_name, "expires": expires}));
                         }
-                        let group = self.take_joined(&reply, None)?;
+                        let group = self.take_joined(&reply, None, None)?;
                         return Ok(json!({"ok": true, "group": hex(&group)}));
                     }
                     Err(err) => {
@@ -1808,6 +1824,12 @@ impl Inner {
         if let Some(poll) = req.request.as_deref() {
             if !signed {
                 bail!(UPDATE_TO_JOIN);
+            }
+            // A withdrawal: the device no longer wants to join (it cancelled while waiting).
+            if let Some(w) = req.withdraw.as_deref() {
+                let w = unhex::<64>(w).map_err(|_| anyhow!("that request is not signed by the device it names"))?;
+                dev.verify(&withdraw_sig_bytes(&my_dest, &dev, poll), &cache_store::keys::Signature::from_bytes(&w)).map_err(|_| anyhow!("that request is not signed by the device it names"))?;
+                return self.withdraw_request(poll, dev);
             }
             return self.join_poll(poll, dev);
         }
