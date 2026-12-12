@@ -318,6 +318,11 @@ impl Tracker {
         if acc_m > STOP_RADIUS_M {
             return Vec::new();
         }
+        // A fix taken before the last one fed (`now` is when the fix was taken) tells nothing new: the same fix given again (a heartbeat)
+        // does not make a stay longer.
+        if self.anchor.as_ref().is_some_and(|a| now < a.seen) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let here = |a: &Anchor| distance_m((e7(a.lat), e7(a.lon)), (e7(lat), e7(lon)));
         let same = self.anchor.as_ref().is_some_and(|a| here(a) <= STOP_RADIUS_M && now.saturating_sub(a.seen) <= GAP_RESET_S);
@@ -645,6 +650,23 @@ mod tests {
         let left = t.feed(&c, T0 + 3 * 3600 + 10 * MIN, HOME.0 + 0.05, HOME.1, 8.0);
         assert_eq!(left.len(), 1);
         assert_eq!((left[0].id.as_str(), left[0].closed, left[0].until), (stops[0].id.as_str(), true, Some(T0 + 180 * MIN)));
+    }
+
+    /// The fix is fed with the time it was taken: the same fix given again (a heartbeat while the phone has no newer one) does not make a
+    /// stay longer, and a fix older than the last one fed is ignored.
+    #[test]
+    fn the_same_fix_given_again_or_an_older_one_does_not_make_a_stay_longer() {
+        let mut t = Tracker::default();
+        let c = ctx(Precision::Exact);
+        assert!(t.feed(&c, T0, HOME.0, HOME.1, 8.0).is_empty());
+        for _ in 0..20 {
+            assert!(t.feed(&c, T0, HOME.0, HOME.1, 8.0).is_empty(), "the same fix again");
+        }
+        assert!(t.feed(&c, T0 - 30 * MIN, HOME.0 + 0.05, HOME.1, 8.0).is_empty(), "an older fix elsewhere");
+        // Real fixes after it still make a stop, from the first fix.
+        let ev = dwell(&mut t, &c, T0 + 10 * MIN, 2 * 3600, 10 * MIN, HOME.0, HOME.1);
+        let stop = ev.iter().find(|e| e.kind == Kind::Stop).expect("a stop");
+        assert_eq!(stop.t, T0);
     }
 
     #[test]

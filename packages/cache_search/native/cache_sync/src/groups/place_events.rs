@@ -96,7 +96,7 @@ impl Inner {
     /// The phone is at `(lat, lon)` now: the detector of every group this device is sharing its location with works on it; the events
     /// that result are published. A group that is not being shared with loses its detector and what it had saved. A `background` fix
     /// (Cache is closed) is used only for the groups given sharing while Cache is closed; the others keep their detector as it was.
-    pub(super) fn place_feed(&self, lat: f64, lon: f64, acc_m: f64, background: bool) {
+    pub(super) fn place_feed(&self, lat: f64, lon: f64, acc_m: f64, background: bool, at: u64) {
         self.place_unshared();
         let now = self.code_now() / 1000;
         let me = self.device.public().to_string();
@@ -123,7 +123,7 @@ impl Inner {
                 }
                 let t = ts.entry(*gid).or_insert_with(|| file.as_deref().map(Tracker::load).unwrap_or_default());
                 let ctx = Ctx { dev: &me, name: &name, precision: *precision, places: lookup.as_deref() };
-                for ev in t.feed(&ctx, now, lat, lon, acc_m) {
+                for ev in t.feed(&ctx, at, lat, lon, acc_m) {
                     made.push((*gid, ev));
                 }
                 if let Some(f) = file {
@@ -141,6 +141,17 @@ impl Inner {
     /// A group this device no longer shares with (off, paused, or a pause that has run out the other way): a stop that is open there is
     /// closed for everyone as "stopped sharing", and its detector and saved state go. Called when the setting changes and with each fix.
     pub(super) fn place_unshared(&self) {
+        self.place_end(false);
+    }
+
+    /// This device no longer has a location (it was cleared): every group's tracker is closed as when sharing stops (an open stop is
+    /// closed by its id, without its place) and forgotten.
+    pub(super) fn place_cleared(&self) {
+        self.place_end(true);
+    }
+
+    /// Closes the trackers of the groups not sharing (or of every group, `all`).
+    fn place_end(&self, all: bool) {
         let now = self.code_now() / 1000;
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
@@ -153,7 +164,7 @@ impl Inner {
         {
             let mut ts = self.groups.places.trackers.lock().unwrap();
             for (gid, share, precision) in &rows {
-                if *share == ShareState::Sharing {
+                if *share == ShareState::Sharing && !all {
                     continue;
                 }
                 let file = self.place_group_dir(gid).map(|d| d.join("place-tracker.json"));

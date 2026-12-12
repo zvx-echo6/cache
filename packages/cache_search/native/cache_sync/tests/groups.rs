@@ -3039,3 +3039,53 @@ fn two_requests_for_groups_with_the_same_name_are_settled_each_by_its_own_answer
         x.close();
     }
 }
+
+/// A phone with no newer fix keeps resending its last one (the heartbeat), with the time that fix was taken: the stay is measured by
+/// when fixes were taken, and a fix too old to show makes no event, so two hours of resending one old fix make no stop.
+#[test]
+fn a_heartbeat_that_resends_an_old_fix_makes_no_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, _) = family(tmp.path());
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let far = (43.55, -96.73);
+    let min = 60 * 1000;
+    let taken = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    for m in (0..=120).step_by(15) {
+        skew(&a, m * min);
+        call(&a, "group_report_position", json!({"lat": far.0, "lon": far.1, "acc": 8.0, "t": taken}));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!place_events(&a, &g).iter().any(|ev| ev["kind"] == "stop"), "{:?}", place_events(&a, &g));
+    assert!(!place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop"));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// The location is cleared (the Linux helper does it when the fixed place is removed): the engine drops the fix at once (its own row
+/// has no place, nothing more is sent from it) and an open stop is closed at the members without its place.
+#[test]
+fn clearing_the_location_drops_the_fix_at_once_and_closes_a_stop_without_its_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = family(tmp.path());
+    cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    let far = (43.55, -96.73);
+    let min = 60 * 1000;
+    for m in (0..=75).step_by(15) {
+        skew(&a, m * min);
+        call(&a, "group_report_position", json!({"lat": far.0, "lon": far.1, "acc": 8.0}));
+    }
+    wait("B has the open stop", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == false));
+    let own = |e: &SyncEngine| call(e, "group_positions", json!({"group": g}))["positions"].as_array().unwrap().iter().find(|r| r["dev"] == a_id.as_str()).cloned().unwrap();
+    assert!(own(&a)["lat"].is_number());
+    call(&a, "group_clear_position", json!({}));
+    assert!(own(&a)["lat"].is_null(), "{}", own(&a));
+    wait("B has the stop closed", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == true));
+    let closed = place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert!(closed["place"].as_str().is_some(), "B keeps the place it was told: {closed}");
+    for x in [a, b, c] {
+        x.close();
+    }
+}

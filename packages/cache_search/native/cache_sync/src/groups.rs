@@ -660,6 +660,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_set_location" => positions::set_location(inner, args),
         "group_pause_all" => positions::pause_all(inner, args),
         "group_report_position" => positions::report_position(inner, args),
+        "group_clear_position" => positions::clear_position(inner, args),
         "group_positions" => positions::positions(inner, args),
         "group_place_events" => place_events::events(inner, args),
         "group_place_settings" => place_events::settings(inner, args),

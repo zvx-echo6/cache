@@ -357,8 +357,25 @@ class SharingHost {
       _reportedFor = null;
       _save();
     });
-    await _reportFixed();
+    if (next == null) {
+      await _clearReported();
+    } else {
+      await _reportFixed();
+    }
     return {'ok': true, 'location': next?.toJson()};
+  }
+
+  /// The fixed location was removed: the engine drops the position it holds at once (so no beat sends the old place for the minutes
+  /// it would still count as fresh) and closes the groups' location events. An engine from before `group_clear_position` says it does
+  /// not know the call; that is only logged.
+  Future<void> _clearReported() async {
+    final c = _core;
+    if (c == null) return;
+    try {
+      await c.call('group_clear_position');
+    } catch (e) {
+      log?.call('sharing: the engine could not be told the fixed location was removed: $e');
+    }
   }
 
   /// Gives the engine the fixed location as this device's position (what a phone's tracker does with its GPS; the engine snaps it to

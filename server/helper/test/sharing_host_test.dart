@@ -934,9 +934,11 @@ void main() {
     now = now.add(const Duration(minutes: 30));
     await settle();
     expect(reports(), hasLength(5));
+    expect(c.names('group_clear_position'), isEmpty, reason: 'setting a place never clears the engine\'s');
 
-    // cleared: nothing more, even with a group on
+    // cleared: the engine drops the position it holds at once; nothing more, even with a group on
     await call('device_location_clear');
+    expect(c.names('group_clear_position'), hasLength(1));
     c.groupRows = [row('g1', 'sharing')];
     now = now.add(const Duration(minutes: 30));
     await settle();

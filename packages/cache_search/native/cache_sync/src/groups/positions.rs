@@ -577,9 +577,22 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
         *inner.groups.pos.fg.lock().unwrap() = fix;
     }
     inner.groups.pos.bump();
-    // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the app told the
-    // engine (a heartbeat resends the last fix, whose own time may be old).
-    inner.place_feed(lat, lon, acc, background);
+    // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the fix was
+    // taken, so a heartbeat that resends the last fix does not make a stay longer, and a fix too old to be shown makes no event.
+    if now.saturating_sub(t) <= FIX_MAX_AGE_S * 1000 {
+        inner.place_feed(lat, lon, acc, background, t / 1000);
+    }
+    Ok(json!({"ok": true}))
+}
+
+/// `group_clear_position{}`: this device has no location any more (the Linux helper calls it when the fixed location is removed): the
+/// fix it holds is dropped at once, so no beat sends the old place (members see the last one they were told as last known), and every
+/// group's location events are closed as when sharing stops.
+pub(super) fn clear_position(inner: &Arc<Inner>, _args: &Value) -> Result<Value> {
+    *inner.groups.pos.fix.lock().unwrap() = None;
+    *inner.groups.pos.fg.lock().unwrap() = None;
+    inner.groups.pos.bump();
+    inner.place_cleared();
     Ok(json!({"ok": true}))
 }
 
