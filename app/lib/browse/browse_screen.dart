@@ -575,6 +575,8 @@ class _BrowseScreenState extends State<BrowseScreen> {
           : DropOverlay(
               onFile: (f) => addFromComputer(context, device: dv, libraries: libs, dropped: f),
               onPdfs: dv.build == null ? null : _dropPdfs,
+              // The Library stays built under the other modules: only its own tab takes a drop.
+              enabled: widget.active,
               child: panes,
             );
     }
@@ -597,6 +599,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
         : DropOverlay(
             onFile: (f) => addFromComputer(context, device: device, libraries: libs, dropped: f),
             onPdfs: device.build == null ? null : _dropPdfs,
+            enabled: widget.active,
             child: pane,
           );
   }
