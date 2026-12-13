@@ -535,8 +535,21 @@ impl Inner {
         let expired = || Ok(br#"{"expired":true}"#.to_vec());
         let my_name = self.saved.lock().unwrap().name.clone();
         let found = self.groups.requests.lock().unwrap().iter().find(|r| r.id == id && r.dev == dev_s && r.host == me && matches!(r.kind, ReqKind::Join | ReqKind::Add)).cloned();
-        let Some(r) = found else { return expired() };
+        let Some(mut r) = found else { return expired() };
         let Ok(gid) = unhex::<16>(&r.group) else { return expired() };
+        // A yes an older Cache carried out (before admissions were marked) has no mark: the membership it made stands for it, when the
+        // device is in the group with the identity it asked with (it is given only what a member is given).
+        if r.state == ReqState::Approved && r.admitted.is_none() && !r.spent && r.held.is_none() {
+            let since = self.groups.saved.lock().unwrap().get(&gid).and_then(|g| g.chain.head().member(&dev).filter(|m| hex(&m.rid) == r.rid).map(|m| m.added_at));
+            if let Some(since) = since {
+                let mut reqs = self.groups.requests.lock().unwrap();
+                if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id && x.admitted.is_none()) {
+                    x.admitted = Some(since);
+                }
+                self.save_requests(&reqs);
+                r.admitted = Some(since);
+            }
+        }
         let s = self.groups.saved.lock().unwrap();
         let Some(g) = s.get(&gid) else { return expired() };
         let head = g.chain.head();
@@ -724,6 +737,11 @@ impl Inner {
                         let consent = r.consent.as_deref().and_then(|c| unhex::<64>(c).ok()).map(|sig| JoinConsent { group: gid, dev, req: r.id.clone(), sig });
                         self.admit(gid, dev, rid, vouch, &r.name, None, approval.as_ref(), consent.as_ref()).map(|(_, since)| {
                         // The admission is bound to the membership just made: the device is given the group only while it stands.
+                        #[cfg(feature = "test-hooks")]
+                        if self.dir.join("group-no-admission-mark").exists() {
+                            // Test hook: carried out as an older Cache did, without marking the admission.
+                            return;
+                        }
                         let mut reqs = self.groups.requests.lock().unwrap();
                         if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id) {
                             x.admitted = Some(since);

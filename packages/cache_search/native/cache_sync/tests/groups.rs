@@ -3358,3 +3358,25 @@ fn a_code_holder_lets_a_joiner_in_itself_only_with_the_joiners_consent() {
         x.close();
     }
 }
+
+/// A yes carried out by an older Cache left no admission mark: the device, which is in the group with the identity it asked with, is
+/// given the group when it polls (it is not left waiting).
+#[test]
+fn a_join_approved_before_admissions_were_marked_is_given_to_the_device_in_the_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    std::fs::write(tmp.path().join("a/group-no-admission-mark"), "").unwrap();
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("B holds the request", 60, || pending_at(&b, &req));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("A lets D in", 60, || members_of(&a, &g) == 4);
+    wait("D holds the group", 60, || group_of(&d, &g).is_some());
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
