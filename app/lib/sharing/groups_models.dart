@@ -215,14 +215,17 @@ class GroupInvite {
 
 /// An invite code a member shows (`group_invite_code`): good for [validFor] from when it was made, for any number of devices.
 class GroupInviteCode {
-  const GroupInviteCode({required this.code, required this.expires, required this.validFor});
+  const GroupInviteCode({required this.code, required this.expires, required this.validFor, this.anchor});
 
   final String code;
+
+  /// The group id and the hash of its member list (96 hex characters), for the link and the QR only; null from an engine without it.
+  final String? anchor;
   final DateTime? expires;
   final Duration validFor;
 
   factory GroupInviteCode.fromJson(Map<String, dynamic> j) =>
-      GroupInviteCode(code: j['code'] as String? ?? '', expires: _fromMillis(j['expires']), validFor: Duration(seconds: (j['valid_secs'] as num?)?.toInt() ?? 0));
+      GroupInviteCode(code: j['code'] as String? ?? '', anchor: j['anchor'] as String?, expires: _fromMillis(j['expires']), validFor: Duration(seconds: (j['valid_secs'] as num?)?.toInt() ?? 0));
 }
 
 /// A Nearby invite this device sent (`group_invite_nearby`): the other device shows the same [words]; the person taps Invite only

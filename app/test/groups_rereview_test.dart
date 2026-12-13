@@ -4,7 +4,9 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:cache/background/sync_background.dart' show readSyncConfig;
 import 'package:cache/groups/group_change_notices.dart';
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
@@ -19,6 +21,7 @@ import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/screens/settings/more_modules_page.dart' show moduleWhy;
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/groups_models.dart';
+import 'package:cache/sharing/link_url.dart';
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/theme.dart';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
@@ -29,6 +32,7 @@ import 'package:http/testing.dart';
 
 import 'support/groups_rig.dart';
 import 'support/settings_rig.dart';
+import 'support/sync_fake.dart';
 
 Future<void> show(WidgetTester tester, GroupsRig g, Widget page) async {
   await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: page));
@@ -617,6 +621,106 @@ void main() {
     await tester.runAsync(() => g.groups.answerRequest('q1', approve: false));
     expect(g.fake.argsOf['group_join_answer'], isNull);
     n.dispose();
+    await g.dispose(tester);
+  });
+
+  // ---- round 4b: the newcomer anchor ----
+  final anchor = '${'ab' * 16}${'cd' * 32}';
+
+  test('the invite link carries the anchor as a=; older builds, which cut at "?", still read the plain code', () {
+    final link = buildLinkUrl('CACHE-AAAA-BBBB-CCCC-DDDD', groupName: 'Family', anchor: anchor.toUpperCase());
+    expect(link, 'cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor');
+    expect(linkCodeFrom(link), 'CACHE-AAAA-BBBB-CCCC-DDDD');
+    expect(linkAnchorFrom(link), anchor);
+    expect(linkGroupNameFrom(link), 'Family');
+    expect(buildLinkUrl('CACHE-AAAA-BBBB-CCCC-DDDD', anchor: anchor), 'cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?a=$anchor');
+    expect(buildLinkUrl('CACHE-AAAA-BBBB-CCCC-DDDD', anchor: 'not-hex'), 'cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD', reason: 'a bad anchor is left out');
+    expect(linkAnchorFrom('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?a=1234'), isNull);
+    expect(linkAnchorFrom('CACHE-AAAA-BBBB-CCCC-DDDD'), isNull, reason: 'a typed code has none');
+  });
+
+  test('a group code is 16 characters, or 20 with the fifth group; a device link code is 34', () {
+    expect(isGroupInviteCode('CACHE-AAAA-BBBB-CCCC-DDDD'), isTrue);
+    expect(isGroupInviteCode('cache-aaaa-bbbb-cccc-dddd-eeee'), isTrue);
+    expect(isGroupInviteCode('CACHE-AAAA-BBBB-CCCC-DDDD-EE'), isFalse);
+    expect(isGroupInviteCode('CACHE-${'A' * 34}'), isFalse);
+  });
+
+  testWidgets('the link sent and the QR carry the anchor the engine gave', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.inviteAnchor = anchor;
+    final sent = <String>[];
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: null, ios: false, share: (t) async => sent.add(t)));
+    await show(tester, g, InviteCodePage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'share-link');
+    expect(sent.single, contains('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor'));
+    expect(sent.single, contains('type CACHE-AAAA-BBBB-CCCC-DDDD.'), reason: 'the typed code stays the plain code');
+    await g.dispose(tester);
+  });
+
+  testWidgets('a link\'s anchor goes to the engine with its code; a code typed in its place goes without one', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.name = 'Matt\'s Pixel';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    await show(tester, g, JoinGroupPage(env: g.env, initialCode: 'CACHE-AAAA-BBBB-CCCC-DDDD', groupName: 'Family', initialAnchor: anchor));
+    await tapKey(tester, g, 'join-go');
+    expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'anchor': anchor});
+    await g.dispose(tester);
+
+    final h = await GroupsRig.create(tester);
+    h.fake.name = 'Matt\'s Pixel';
+    await h.start(tester);
+    await tester.runAsync(h.sharing.refresh);
+    await show(tester, h, JoinGroupPage(env: h.env, initialCode: 'CACHE-AAAA-BBBB-CCCC-DDDD', initialAnchor: anchor));
+    await tester.enterText(find.byKey(const ValueKey('join-code')), 'CACHE-EEEE-FFFF-GGGG-HHHH-JJJJ');
+    await tester.pump();
+    await tapKey(tester, h, 'join-go');
+    expect(h.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-EEEE-FFFF-GGGG-HHHH-JJJJ'});
+    await h.dispose(tester);
+  });
+
+  testWidgets('an invite too old to check is said plainly, with a way to ask for a fresh one', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.name = 'Matt\'s Pixel';
+    final sent = <String>[];
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: null, ios: false, share: (t) async => sent.add(t)));
+    await tester.runAsync(g.sharing.refresh);
+    await show(tester, g, JoinGroupPage(env: g.env, initialCode: 'CACHE-AAAA-BBBB-CCCC-DDDD', groupName: 'Family', initialAnchor: anchor));
+    g.fake.refuse['group_join_code'] = kEngineStaleInvite;
+    await tapKey(tester, g, 'join-go');
+    expect(find.text(kStaleInvite), findsOneWidget);
+    expect(find.textContaining('too old to check:'), findsNothing, reason: 'not the engine\'s words');
+    await tapKey(tester, g, 'join-ask-fresh');
+    expect(sent.single, freshInviteAsk('Family'));
+    expect(joinProblemText(kEngineWrongGroup), (text: kWrongGroupInvite, askFresh: true));
+    expect(joinProblemText('no route to the group'), (text: 'no route to the group', askFresh: false));
+    await g.dispose(tester);
+  });
+
+  testWidgets('the engine opens with the Groups switch (groups_off), here and in the background round\'s settings', (tester) async {
+    final g = await GroupsRig.create(tester);
+    bool? off = true;
+    Map<String, Object?>? opened;
+    final dir = Directory('${g.r.dir.path}/gs')..createSync();
+    final s = SharingState(policy: g.r.policy, supportDir: () async => dir, kinds: const [], groupsOffAtStart: () => off, opener: (c) async {
+      opened = c;
+      return FakeSync();
+    });
+    await tester.runAsync(s.setUp);
+    expect(opened!['groups_off'], isTrue);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+    expect(readSyncConfig(dir.path)?['groups_off'], isTrue);
+    // Switched on: nothing is given (the engine keeps what it saved), and the background settings drop the old Off.
+    off = null;
+    await tester.runAsync(() async {
+      s.groupsSwitchChanged();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
+    expect(readSyncConfig(dir.path)!.containsKey('groups_off'), isFalse);
+    s.dispose();
+    await g.start(tester);
     await g.dispose(tester);
   });
 }

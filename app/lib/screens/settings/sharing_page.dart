@@ -156,7 +156,7 @@ class _SharingPageState extends State<SharingPage> {
       }
       if (!mounted) return;
       // A group invite's QR and link are made the same way as a device link code; its code goes to the group invite, not to linking.
-      if (isGroupInviteCode(code) && await _openGroupJoin(code, groupName: linkGroupNameFrom(link))) return;
+      if (isGroupInviteCode(code) && await _openGroupJoin(code, groupName: linkGroupNameFrom(link), anchor: linkAnchorFrom(link))) return;
       await _enterCode(initial: code);
     } finally {
       _incomingOpen = false;
@@ -164,10 +164,10 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   /// Opens "Join a group" with [code] filled in, when this app has groups. False when it has none (the code is then left to linking).
-  Future<bool> _openGroupJoin(String code, {String? groupName}) async {
+  Future<bool> _openGroupJoin(String code, {String? groupName, String? anchor}) async {
     final env = widget.groups;
     if (env == null) return false;
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code, groupName: groupName)));
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code, groupName: groupName, initialAnchor: anchor)));
     return true;
   }
 
@@ -294,7 +294,7 @@ class _SharingPageState extends State<SharingPage> {
     // A group invite code typed, pasted or scanned here goes to the group invite too.
     try {
       final c = linkCodeFrom(code);
-      if (isGroupInviteCode(c) && await _openGroupJoin(c, groupName: linkGroupNameFrom(code))) return;
+      if (isGroupInviteCode(c) && await _openGroupJoin(c, groupName: linkGroupNameFrom(code), anchor: linkAnchorFrom(code))) return;
     } on BadLinkCode {
       // said below, with the same messages as before
     }

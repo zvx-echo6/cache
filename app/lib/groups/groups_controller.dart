@@ -195,7 +195,7 @@ class GroupsController extends ChangeNotifier {
   Future<String> create(String name) => _then(sharing.createGroup(name.trim()));
 
   /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
-  Future<GroupJoin> join(String code) => _then(sharing.joinGroupWithCode(code.trim()));
+  Future<GroupJoin> join(String code, {String? anchor}) => _then(sharing.joinGroupWithCode(code.trim(), anchor: anchor));
 
   /// Closes the card of a request that was refused or ran out, or cancels one that still waits (the engine withdraws it at the group in
   /// the background). The card goes at once; asked twice, the second does nothing.

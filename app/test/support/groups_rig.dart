@@ -28,6 +28,10 @@ class GroupsFake extends FakeSync {
   /// While set, a join from an invite (`group_answer` with join) does not answer until it completes.
   Completer<void>? holdJoin;
 
+  /// What `group_invite_code` gives: the code, and the anchor (null: an engine without it).
+  String inviteCode = 'CACHE-AAAA-BBBB-CCCC-DDDD';
+  String? inviteAnchor;
+
   /// Linked devices the engine finds in the group already when one is added (`group_add_linked` then answers `{ok, group, version}`).
   final Set<String> linkedAlreadyIn = {};
 
@@ -144,7 +148,7 @@ class GroupsFake extends FakeSync {
         return {'ok': true, 'paused_until': pausedAll};
       case 'group_invite_code':
         await super.call(method, args);
-        return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
+        return {'code': inviteCode, 'anchor': ?inviteAnchor, 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
         return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': clock().millisecondsSinceEpoch + 3600000};

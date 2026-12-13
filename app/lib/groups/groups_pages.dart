@@ -282,7 +282,7 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
 /// "Join a group": scan a member's QR code or type the code; then a confirm, the wait while the engine finds a member, and the group
 /// page with the question about sharing the location.
 class JoinGroupPage extends StatefulWidget {
-  const JoinGroupPage({super.key, required this.env, this.initialCode, this.groupName, this.scanAtOnce = false});
+  const JoinGroupPage({super.key, required this.env, this.initialCode, this.groupName, this.initialAnchor, this.scanAtOnce = false});
 
   final GroupsEnv env;
   final String? initialCode;
@@ -292,6 +292,9 @@ class JoinGroupPage extends StatefulWidget {
 
   /// What the group is called, when the invite said (the code alone does not): the confirm names it. Null: "this group".
   final String? groupName;
+
+  /// The anchor the link that opened the page carried with [initialCode] (see link_url.dart kLinkAnchorKey); null: none.
+  final String? initialAnchor;
 
   @override
   State<JoinGroupPage> createState() => _JoinGroupPageState();
@@ -306,6 +309,9 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   String _asked = '';
   DateTime? _expires;
   String? _problem;
+
+  /// The problem is one a fresh invite solves: "Ask for a fresh invite" shows under it.
+  bool _askFresh = false;
 
   LinkScanner? get _scanner => widget.env.scanner ?? defaultLinkScanner();
 
@@ -325,7 +331,16 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   bool get _valid => isShortLinkCode(_code.text.trim());
 
   /// The name a scanned QR or an opened link carried, and the code it came with (a different code typed later does not use it).
-  String? _linkName, _linkNameFor;
+  String? _linkName, _linkNameFor, _linkAnchor;
+
+  /// The anchor for the code now in the box: the one its QR carried, or the one the page was given with this same code. A typed code
+  /// has none.
+  String? get _knownAnchor {
+    final c = _code.text.trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
+    if (_linkNameFor == c) return _linkAnchor;
+    final first = (widget.initialCode ?? '').trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
+    return widget.initialCode != null && first == c ? widget.initialAnchor : null;
+  }
 
   /// The name for the code now in the box: the one the page was given, or the one its link or QR carried for this same code.
   String get _knownName {
@@ -344,12 +359,13 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   Future<void> _scan() async {
     final scanner = _scanner;
     if (scanner == null) return;
-    String? name;
-    final read = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner, onGroupName: (n) => name = n)));
+    String? name, anchor;
+    final read = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner, onGroupName: (n) => name = n, onAnchor: (a) => anchor = a)));
     if (read != null && mounted) {
       setState(() {
         _code.text = read;
         _linkName = name;
+        _linkAnchor = anchor;
         _linkNameFor = read.replaceAll(RegExp(r'\s'), '').toUpperCase();
       });
     }
@@ -360,12 +376,13 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     setState(() {
       _busy = true;
       _problem = null;
+      _askFresh = false;
     });
     try {
       final code = _checked(_code.text);
       // The request carries this device's name, and the group keeps it: it is set before asking.
       await widget.env.groups.setMyName(_me.text);
-      final r = await widget.env.groups.join(code);
+      final r = await widget.env.groups.join(code, anchor: _knownAnchor);
       if (!mounted) return;
       if (r.pending) {
         setState(() {
@@ -381,7 +398,9 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
       if (mounted) {
         setState(() {
           _busy = false;
-          _problem = e is BadLinkCode ? e.message : _why(e);
+          final p = e is BadLinkCode ? (text: e.message, askFresh: false) : joinProblemText(_why(e));
+          _problem = p.text;
+          _askFresh = p.askFresh;
         });
       }
     }
@@ -429,10 +448,20 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
           autocorrect: false,
           textCapitalization: TextCapitalization.characters,
           style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
-          onChanged: (_) => setState(() => _problem = null),
+          onChanged: (_) => setState(() {
+            _problem = null;
+            _askFresh = false;
+          }),
           decoration: const InputDecoration(hintText: 'CACHE-…', border: OutlineInputBorder()),
         ),
         if (_problem != null) Text(_problem!, key: const ValueKey('join-problem'), style: TextStyle(color: k.emergency)),
+        if (_problem != null && _askFresh)
+          OutlinedButton.icon(
+            key: const ValueKey('join-ask-fresh'),
+            onPressed: () => shareOrCopy(context, freshInviteAsk(_knownName), share: widget.env.share ?? _InviteCodePageState._systemShare, copied: 'Message copied'),
+            icon: const Icon(Icons.send_outlined),
+            label: const Text('Ask for a fresh invite'),
+          ),
         if (_valid)
           Container(
             key: const ValueKey('join-confirm'),
@@ -1383,7 +1412,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
 
   Future<void> _share(GroupInviteCode c) => shareOrCopy(
     context,
-    inviteMessage(group: _groupName ?? 'the group', link: buildLinkUrl(c.code, groupName: _groupName), code: c.code, until: _ends(c), now: widget.env.groups.now),
+    inviteMessage(group: _groupName ?? 'the group', link: buildLinkUrl(c.code, groupName: _groupName, anchor: c.anchor), code: c.code, until: _ends(c), now: widget.env.groups.now),
     share: widget.env.share ?? _systemShare,
     copied: 'Invite copied',
   );
@@ -1410,7 +1439,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
             decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(20)),
             child: Column(
               children: [
-                LinkQr(link: buildLinkUrl(code.code, groupName: _groupName)),
+                LinkQr(link: buildLinkUrl(code.code, groupName: _groupName, anchor: code.anchor)),
                 const SizedBox(height: 16),
                 FittedBox(
                   fit: BoxFit.scaleDown,

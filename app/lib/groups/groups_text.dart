@@ -537,3 +537,25 @@ String unnamedMemberLabel(String dev) {
 /// Cancel was tapped while joining from an invite, and the join that had already gone could not be undone.
 String inviteCancelUndoFailed(String group) =>
     'The join to ${group.isEmpty ? 'the group' : group} could not be undone. Open Groups to check, and leave the group there if it shows.';
+
+/// What the engine says (cache_sync groups.rs) when a join from a link or QR cannot be checked against the group it names, or the
+/// group that answered is not that one. Matched as the engine's machine text, never shown as it is.
+const String kEngineStaleInvite = 'this invite is too old to check: ask for a fresh invite';
+const String kEngineWrongGroup = 'that is not the group this device was invited to';
+
+/// The plain words for those two, each with the way out: a fresh invite from the person who sent this one.
+const String kStaleInvite = 'This invite is too old for Cache to check that it leads to the right group, so it did not join. Ask the person who invited you for a fresh invite.';
+const String kWrongGroupInvite = 'This code led to a different group than the invite named, so Cache did not join it. Ask the person who invited you for a fresh invite.';
+
+/// The message "Ask for a fresh invite" sends (the share sheet, to whoever sent the invite).
+String freshInviteAsk(String group) =>
+    'Could you send me a new invite to ${group.isEmpty ? 'your group' : '"$group"'} in Cache? The one I have is too old to use.';
+
+/// The plain words for a join that did not go through: [kStaleInvite] and [kWrongGroupInvite] for those two engine answers (which
+/// offer a fresh invite); else the engine's own message.
+({String text, bool askFresh}) joinProblemText(String engineMessage) {
+  final m = engineMessage.trim().toLowerCase();
+  if (m.contains(kEngineStaleInvite)) return (text: kStaleInvite, askFresh: true);
+  if (m.contains(kEngineWrongGroup)) return (text: kWrongGroupInvite, askFresh: true);
+  return (text: engineMessage, askFresh: false);
+}
