@@ -29,6 +29,18 @@ const kLinkPrefix = '$kLinkScheme://link/';
 const kLinkNameKey = 'n';
 const kLinkNameMaxBytes = 64;
 
+/// A group invite link and QR also carry the invite's anchor (`group_invite_code`'s `anchor`: the 32-hex group id and the 64-hex hash
+/// of its member list) as `a=<anchor>`, which the joining device gives back to `group_join_code` so that it takes only that group.
+/// Builds before this cut at the first `?`, so they still read the plain code. A typed code carries no anchor.
+const kLinkAnchorKey = 'a';
+final _anchor = RegExp(r'^[0-9a-fA-F]{96}$');
+
+/// [anchor] when it has the anchor's form (96 hex characters), lowercased; else null.
+String? cleanAnchor(String? anchor) {
+  final a = (anchor ?? '').trim();
+  return _anchor.hasMatch(a) ? a.toLowerCase() : null;
+}
+
 /// [name] cut to at most [kLinkNameMaxBytes] bytes of UTF-8 on a character boundary, trimmed.
 String clipLinkName(String? name) {
   final t = (name ?? '').trim();
@@ -76,21 +88,34 @@ class BadLinkCode implements Exception {
 bool isShortLinkCode(String code) => RegExp(r'^CACHE-[A-Z0-9-]+$').hasMatch(code.replaceAll(RegExp(r'\s'), '').toUpperCase());
 
 /// Whether [code] is a group invite code rather than a device link code. Both start `CACHE-`; the body tells them apart: a group
-/// invite is 16 base32 characters (a 10 byte destination prefix and secret), a device link code is 34 (cache_sync, `SHORT_LEN`).
+/// invite is 16 base32 characters (a 10 byte destination prefix and secret), or 20 with the fifth group the engine adds to check the
+/// group (CACHE-XXXX-XXXX-XXXX-XXXX-YYYY); a device link code is 34 (cache_sync, `SHORT_LEN`).
 bool isGroupInviteCode(String code) {
   final c = code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
-  return isShortLinkCode(code) && c.length == 'CACHE'.length + 16;
+  final body = c.length - 'CACHE'.length;
+  return isShortLinkCode(code) && (body == 16 || body == 20);
 }
 
-/// The link to show in a QR and to share, for [code] (a short `CACHE-…` or a long `CACHE1-…` link code).
-String buildLinkUrl(String code, {String? groupName}) {
+/// The link to show in a QR and to share, for [code] (a short `CACHE-…` or a long `CACHE1-…` link code), with a group invite's name
+/// and anchor when given.
+String buildLinkUrl(String code, {String? groupName, String? anchor}) {
   final base = '$kLinkPrefix${code.replaceAll(RegExp(r'\s'), '')}';
   final n = clipLinkName(groupName);
-  return n.isEmpty ? base : '$base?$kLinkNameKey=${Uri.encodeQueryComponent(n)}';
+  final a = cleanAnchor(anchor);
+  final query = [if (n.isNotEmpty) '$kLinkNameKey=${Uri.encodeQueryComponent(n)}', if (a != null) '$kLinkAnchorKey=$a'];
+  return query.isEmpty ? base : '$base?${query.join('&')}';
 }
 
 /// The group name a link carries (see [kLinkNameKey]); null when it carries none, or [text] is a bare code.
 String? linkGroupNameFrom(String text) {
+  final n = clipLinkName(_linkQuery(text)?[kLinkNameKey]);
+  return n.isEmpty ? null : n;
+}
+
+/// The anchor a group invite link carries (see [kLinkAnchorKey]); null when it carries none, or [text] is a bare code.
+String? linkAnchorFrom(String text) => cleanAnchor(_linkQuery(text)?[kLinkAnchorKey]);
+
+Map<String, String>? _linkQuery(String text) {
   final t = text.replaceAll(RegExp(r'\s'), '');
   final q = t.indexOf('?');
   if (q < 0) return null;
@@ -98,8 +123,7 @@ String? linkGroupNameFrom(String text) {
   final h = query.indexOf('#');
   if (h >= 0) query = query.substring(0, h);
   try {
-    final n = clipLinkName(Uri.splitQueryString(query)[kLinkNameKey]);
-    return n.isEmpty ? null : n;
+    return Uri.splitQueryString(query);
   } on Object {
     return null;
   }

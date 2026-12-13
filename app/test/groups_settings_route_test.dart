@@ -37,14 +37,14 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('the Groups screen holds the groups, Join with a code and Create a group', (tester) async {
+  testWidgets('the Groups screen holds the groups, Join a group and Create a group', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family');
     await g.start(tester);
     await g.r.show(tester, GroupsScreen(env: g.env));
-    expect(find.text('GROUPS'), findsOneWidget);
+    expect(find.text('YOUR GROUPS'), findsOneWidget);
     expect(find.text('Family'), findsOneWidget);
-    expect(find.text('Join with a code'), findsOneWidget);
+    expect(find.text('Join a group'), findsOneWidget);
     expect(find.text('Create a group'), findsOneWidget);
     await g.dispose(tester);
   });

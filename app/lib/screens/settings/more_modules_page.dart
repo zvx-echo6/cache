@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 
 import '../../app_state.dart';
@@ -14,7 +15,7 @@ import 'deps.dart';
 import 'widgets.dart';
 
 /// What Groups' turn-off sheet says (picture 13 of the lean modules design).
-const String kGroupsOffConfirm = 'This stops sharing your location in every group first. Your groups and their places stay until you delete them.';
+const String kGroupsOffConfirm = "This stops sharing your location with every group. You stay in your groups. While Groups is off, Cache shows no invites and doesn't tell you about requests or arrivals; turn Groups back on to see them.";
 
 /// What the page says under its switches about what turning a module off does.
 const String kOffKeepsNote = 'Turning a module off hides it. What it saved stays until you delete it.';
@@ -110,8 +111,10 @@ class MoreModulesPage extends StatelessWidget {
   }
 }
 
-/// Turning Groups off: asks (picture 13), then stops sharing your location in every group through [stopSharing] before the switch
-/// goes off. Your groups and their places stay. True when the module may turn off.
+/// Turning Groups off: asks (picture 13), then turns Groups off in the engine through [stopSharing] (nothing goes out to any group, and
+/// that holds across a restart) before the switch goes off. The groups stay. True when the module may turn off. When the engine refused,
+/// it says why and the switch stays on. When the engine cannot be told now (sharing not running), the switch goes off and the app tells
+/// the engine once it runs (GroupsController.reconcileModule).
 Future<bool> confirmGroupsOff(BuildContext context, Future<void> Function() stopSharing) async {
   final ok = await showDialog<bool>(
     context: context,
@@ -125,32 +128,60 @@ Future<bool> confirmGroupsOff(BuildContext context, Future<void> Function() stop
     ),
   );
   if (ok != true) return false;
-  await stopSharing();
+  try {
+    await stopSharing();
+  } catch (e) {
+    if (context.mounted) say(context, 'Groups could not be turned off: ${moduleWhy(e)} Try again.');
+    return false;
+  }
   return true;
 }
 
-/// The More modules page as Settings opens it: Groups off asks and stops sharing in every group first; Groups on sets up sharing
-/// (this device's identity) when it is not set up yet. [stopSharing] and [setUpSharing] are the app's; null where there is none.
-/// [ask] wires Ask's own flow (its model download, the kept data and the red delete row); null leaves Ask as a plain switch.
+/// Turning Groups on: sets up sharing and turns Groups on in the engine through [setUpSharing] before the switch moves. A refusal says
+/// why and leaves it off.
+Future<bool> turnGroupsOn(BuildContext context, Future<void> Function() setUpSharing) async {
+  try {
+    await setUpSharing();
+  } catch (e) {
+    if (context.mounted) say(context, 'Groups could not be turned on: ${moduleWhy(e)} Try again.');
+    return false;
+  }
+  return true;
+}
+
+/// The reason in a refusal, as a sentence.
+String moduleWhy(Object e) {
+  final m = e is CacheSearchException ? e.message.trim() : '';
+  if (m.isEmpty) return 'Cache could not reach its sharing engine.';
+  return m.endsWith('.') ? m : '$m.';
+}
+
+/// The More modules page as Settings opens it: Groups off asks and turns Groups off in the engine first; Groups on sets up sharing (this
+/// device's identity) when it is not set up yet and turns Groups on in the engine first. Either way the switch moves only once that went
+/// through. [stopSharing] and [setUpSharing] are the app's; null where there is none. [groupsNote]: a line under Groups (the engine could
+/// not be told it is off). [ask] wires Ask's own flow (its model download, the kept data and the red delete row); null leaves Ask as a
+/// plain switch.
 MoreModulesPage buildMoreModulesPage({
   required LayoutState layout,
   Future<void> Function()? stopSharing,
   Future<void> Function()? setUpSharing,
+  List<Part>? Function(bool on)? groupsNote,
+  Listenable? groupsListen,
   AskModule? ask,
 }) =>
     MoreModulesPage(
       layout: layout,
-      alsoListen: ask?.listenable,
-      beforeOn: (context, o) async => o != OptionalModule.ask || ask == null || await ask.confirmOn(context),
+      alsoListen: Listenable.merge([?ask?.listenable, ?groupsListen]),
+      beforeOn: (context, o) async {
+        if (o == OptionalModule.groups) return setUpSharing == null || await turnGroupsOn(context, setUpSharing);
+        return o != OptionalModule.ask || ask == null || await ask.confirmOn(context);
+      },
       beforeOff: (context, o) async {
         if (o == OptionalModule.groups) return confirmGroupsOff(context, stopSharing ?? () async {});
         if (o == OptionalModule.ask && ask != null) return ask.confirmOff(context);
         return true;
       },
-      afterOn: (o) async {
-        if (o == OptionalModule.groups) await setUpSharing?.call();
-      },
-      statusFor: (o, on) => o == OptionalModule.ask ? ask?.status(on) : null,
+      statusFor: (o, on) => o == OptionalModule.ask ? ask?.status(on) : (o == OptionalModule.groups ? groupsNote?.call(on) : null),
       statusWidgetFor: (context, o, on) => o == OptionalModule.ask ? ask?.progress(context, on) : null,
       rowsAfter: (context, o, on) => o == OptionalModule.ask && ask != null && !on ? ask.deleteRows(context) : const [],
     );
@@ -352,17 +383,18 @@ MoreModulesPage buildSettingsMoreModules(SettingsDeps d, LayoutState layout) {
   return buildMoreModulesPage(
     layout: layout,
     ask: AskModule(deps: d),
-    stopSharing: groups == null
-        ? null
-        : () async {
-            for (final g in groups.groups) {
-              if (g.sharing.isSharing || g.sharing.isPaused) await groups.stop(g.id);
-            }
-          },
+    stopSharing: groups?.moduleOff,
     setUpSharing: sharing == null
         ? null
         : () async {
             if (!sharing.enabled) await sharing.setUp();
+            await groups?.moduleOn();
           },
+    groupsListen: groups,
+    groupsNote: (on) {
+      final why = groups?.offError;
+      if (why == null || on) return null;
+      return [Part('Off here, but the sharing engine has not taken it yet ($why). Cache keeps trying.', Tone.warn)];
+    },
   );
 }

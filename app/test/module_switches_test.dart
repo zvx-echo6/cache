@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/layout/modules.dart';
 import 'package:cache/screens/settings/more_modules_page.dart';
@@ -127,7 +128,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, stopSharing: () async => stopped++)));
     await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
     await tester.pumpAndSettle();
-    expect(find.text('This stops sharing your location in every group first. Your groups and their places stay until you delete them.'), findsOneWidget);
+    expect(find.text(kGroupsOffConfirm), findsOneWidget);
+    expect(kGroupsOffConfirm, contains('You stay in your groups'));
     await tester.tap(find.byKey(const ValueKey('groups-off-cancel')));
     await tester.pumpAndSettle();
     expect(stopped, 0);
@@ -147,6 +149,32 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
     await tester.pump();
     expect(setUp, 1);
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+  });
+
+  testWidgets('Groups off that the engine refuses says why, and the switch stays on', (tester) async {
+    layout.seedModules({OptionalModule.groups});
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, stopSharing: () async => throw const CacheSearchException('refused', 'the disk is full'))));
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('groups-off-go')));
+    await tester.pumpAndSettle();
+    expect(find.text('Groups could not be turned off: the disk is full. Try again.'), findsOneWidget);
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+  });
+
+  testWidgets('Groups on that the engine refuses says why, and the switch stays off; the switch moves only after the engine took it', (tester) async {
+    layout.seedModules({});
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, setUpSharing: () async => throw const CacheSearchException('refused', 'Reticulum is not running'))));
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pumpAndSettle();
+    expect(find.text('Groups could not be turned on: Reticulum is not running. Try again.'), findsOneWidget);
+    expect(layout.optionalOn(OptionalModule.groups), isFalse);
+    var onWhenAsked = true;
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: buildMoreModulesPage(layout: layout, setUpSharing: () async => onWhenAsked = layout.optionalOn(OptionalModule.groups))));
+    await tester.tap(find.byKey(const ValueKey('module-switch-groups')));
+    await tester.pumpAndSettle();
+    expect(onWhenAsked, isFalse, reason: 'the engine is told before the switch moves');
     expect(layout.optionalOn(OptionalModule.groups), isTrue);
   });
 }

@@ -6,7 +6,9 @@ import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/screens/settings/widgets.dart' show Tone;
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/theme.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart' show testPolicy;
@@ -78,6 +80,10 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(sync.argsOf['unlink'], isNull, reason: 'Cancel does nothing');
+    // Unlinking needs the phone's screen lock to say yes (here: a phone whose lock answers ok).
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('co.cache/device_lock'), (call) async => 'ok');
+    try {
     await tester.tap(find.byKey(const ValueKey('device-unlink-never')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('confirm-unlink')));
@@ -88,6 +94,10 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(sync.argsOf['unlink']!.last, {'peer': 'p1'}, reason: 'the same call the Unlink row makes');
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('co.cache/device_lock'), null);
+    }
     expect(sync.peers, isEmpty);
     s.dispose();
     await tester.pumpWidget(const SizedBox());

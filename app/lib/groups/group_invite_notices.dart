@@ -27,7 +27,8 @@ abstract class GroupInviteSink {
 /// One notification for each invite, never repeated while the invite stays; taken away when the invite is answered, has expired,
 /// or the person comes back to Cache (the prompt is then up). Not shown while Cache is in front: the prompt is.
 class GroupInviteNotices {
-  GroupInviteNotices({required this.groups, required this.sink, bool Function()? inBackground}) : _inBackground = inBackground ?? _systemBackground {
+  GroupInviteNotices({required this.groups, required this.sink, bool Function()? inBackground, bool Function()? muted})
+      : _inBackground = (() => !(muted?.call() ?? false) && (inBackground ?? _systemBackground)()) {
     groups.addListener(check);
   }
 

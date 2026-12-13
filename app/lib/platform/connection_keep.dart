@@ -3,10 +3,10 @@ import 'package:flutter/services.dart';
 import 'app_log.dart';
 
 /// Whether Cache should hold a foreground service so its Reticulum connections live while it is in the background (Android).
-/// On while sharing runs over Reticulum with at least one linked device; off when sharing is off, not running yet, or no device
-/// is linked (nothing to keep connected). iOS and the desktop have no such service: [android] false is always off.
-bool connectionKeepWanted({required bool android, required bool reticulum, required bool sharingRunning, required int linkedDevices}) =>
-    android && reticulum && sharingRunning && linkedDevices > 0;
+/// On while sharing runs over Reticulum with at least one linked device or group (a member of a group with no linked device still
+/// hears join requests and decisions); off when sharing is off, not running yet, or there is nothing to keep connected. iOS and the desktop have no such service: [android] false is always off.
+bool connectionKeepWanted({required bool android, required bool reticulum, required bool sharingRunning, required int linkedDevices, int groups = 0}) =>
+    android && reticulum && sharingRunning && (linkedDevices > 0 || groups > 0);
 
 /// The Android foreground service that keeps Reticulum connected in the background (MainActivity,
 /// "co.cache/connection_keep"; ConnectionKeepService.kt). Told only changes: the same answer twice sends nothing.

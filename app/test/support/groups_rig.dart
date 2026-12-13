@@ -1,7 +1,10 @@
+import 'dart:async';
+
 
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/groups_map_state.dart';
+import 'package:cache/platform/device_lock.dart';
 import 'package:cache/sharing/link_scan.dart';
 import 'package:cache/sharing/nearby.dart';
 import 'package:cache/sharing/sharing_state.dart';
@@ -15,6 +18,34 @@ import 'sync_fake.dart';
 /// The engine's group calls, answered from lists a test sets: a fake SharingState's engine for the Groups screens.
 class GroupsFake extends FakeSync {
   int rev = 1, positionsRev = 1;
+
+  /// The engine's durable Groups off (`status.groups_off`); null: an engine that does not say.
+  bool? groupsOff;
+
+  /// The pause over every group (`group_pause_all`), in Unix seconds; null: none.
+  int? pausedAll;
+
+  /// While set, a join from an invite (`group_answer` with join) does not answer until it completes.
+  Completer<void>? holdJoin;
+
+  /// Runs as each call arrives, before it is answered (another change made while that call is under way).
+  Future<void> Function(String method, Map<String, Object?> args)? before;
+
+  /// While set, a join from an invite answers with this group (one the device holds already), with `already_member` when the flag is set.
+  String? joinGivesGroup;
+  bool? joinAlreadyFlag;
+
+  /// The `admission` a join answer carries (null: an engine that does not say), and the group's latest admission as the engine holds it
+  /// (null: the same as the answer's). A `group_leave` with an `admission` other than the latest keeps the group and answers `kept`.
+  int? joinAdmission;
+  int? latestAdmission;
+
+  /// What `group_invite_code` gives: the code, and the anchor (null: an engine without it).
+  String inviteCode = 'CACHE-AAAA-BBBB-CCCC-DDDD';
+  String? inviteAnchor;
+
+  /// Linked devices the engine finds in the group already when one is added (`group_add_linked` then answers `{ok, group, version}`).
+  final Set<String> linkedAlreadyIn = {};
 
   /// The server's fixed place (Cache on Linux): {lat, lon, label?}, or null.
   Map<String, Object?>? deviceLocation;
@@ -83,14 +114,15 @@ class GroupsFake extends FakeSync {
 
   @override
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    await before?.call(method, args);
     final why = refuse.remove(method);
     if (why != null) throw CacheSearchException('refused', why);
     switch (method) {
       case 'status':
-        return {...await super.call(method, args), 'groups_rev': rev, 'positions_rev': positionsRev};
+        return {...await super.call(method, args), 'groups_rev': rev, 'positions_rev': positionsRev, 'groups_off': ?groupsOff};
       case 'groups':
         calls.add(method);
-        return {'groups': [for (final g in groups) Map<String, Object?>.of(g)]};
+        return {'groups': [for (final g in groups) {...g, 'location': _shown(g['location']! as Map<String, Object?>)}]};
       case 'group_members':
         calls.add(method);
         return {'group': args['group'], 'members': members[args['group']] ?? []};
@@ -112,6 +144,7 @@ class GroupsFake extends FakeSync {
         if (args['on'] == true) loc['state'] = 'sharing';
         if (args['on'] == false) loc['state'] = 'off';
         if (args['precision'] != null) loc['precision'] = args['precision'];
+        if (args['background'] != null) loc['background'] = args['background'];
         if (args.containsKey('paused_until')) {
           loc['paused_until'] = args['paused_until'];
           if (args['paused_until'] != null) loc['state'] = 'paused';
@@ -119,22 +152,16 @@ class GroupsFake extends FakeSync {
         if (args['on'] == true && args['paused_until'] == null) loc['paused_until'] = null;
         g['location'] = loc;
         bump();
-        return {'ok': true, 'group': args['group'], 'location': loc};
+        return {'ok': true, 'group': args['group'], 'location': _shown(loc)};
       case 'group_pause_all':
+        // As the engine: one pause over every group, kept apart from each group's own (the later end counts); null ends it.
         await super.call(method, args);
-        for (final g in groups) {
-          final loc = Map<String, Object?>.of(g['location']! as Map<String, Object?>);
-          if (loc['state'] != 'off') {
-            loc['state'] = args['paused_until'] == null ? 'sharing' : 'paused';
-            loc['paused_until'] = args['paused_until'];
-          }
-          g['location'] = loc;
-        }
+        pausedAll = args['paused_until'] as int?;
         bump();
-        return {'ok': true};
+        return {'ok': true, 'paused_until': pausedAll};
       case 'group_invite_code':
         await super.call(method, args);
-        return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
+        return {'code': inviteCode, 'anchor': ?inviteAnchor, 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
         return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': clock().millisecondsSinceEpoch + 3600000};
@@ -150,10 +177,17 @@ class GroupsFake extends FakeSync {
         return {'state': joinState, 'group': joinState == 'joined' ? joinedGroup : null, 'group_name': 'Family', 'by_name': joinState == 'rejected' ? 'Mom' : null};
       case 'group_joining':
         calls.add(method);
-        return {'joining': [for (final r in joining) Map<String, Object?>.of(r)]};
+        return {'joining': [for (final r in joining) if (r['state'] != 'cancelling') Map<String, Object?>.of(r)]};
       case 'group_join_dismiss':
         await super.call(method, args);
-        joining.removeWhere((r) => r['request'] == args['request']);
+        // As the engine: a request that still waits is kept as cancelling (it is withdrawn at the group in the background) and no longer
+        // listed; a refused or run-out one is dropped.
+        final w = joining.where((r) => r['request'] == args['request'] && r['state'] == 'waiting').firstOrNull;
+        if (w != null) {
+          w['state'] = 'cancelling';
+        } else {
+          joining.removeWhere((r) => r['request'] == args['request']);
+        }
         bump();
         return {'ok': true};
       case 'group_join_requests':
@@ -182,6 +216,10 @@ class GroupsFake extends FakeSync {
         return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': clock().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
       case 'group_answer':
         await super.call(method, args);
+        // A join that takes a while (the inviter confirms): held until the test lets it go.
+        if (args['join'] == true && holdJoin != null) await holdJoin!.future;
+        // An invite to a group this device is in already: the engine gives that group back.
+        if (args['join'] == true && joinGivesGroup != null) return {'ok': true, 'group': joinGivesGroup, 'already_member': ?joinAlreadyFlag, 'admission': ?joinAdmission};
         if (args['join'] == true && changeWaits) return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family'};
         if (args['join'] == true) {
           final id = 'joined${groups.length}';
@@ -190,12 +228,13 @@ class GroupsFake extends FakeSync {
             {'dev': 'me', 'name': 'Test phone', 'admin': false, 'added_at': 1700000000000, 'this_device': true},
           ]);
           invites.clear();
-          return {'ok': true, 'group': id};
+          return {'ok': true, 'group': id, 'admission': ?joinAdmission};
         }
         invites.clear();
         return {'ok': true};
       case 'group_leave':
         await super.call(method, args);
+        if (args['admission'] != null && args['admission'] != (latestAdmission ?? joinAdmission)) return {'ok': true, 'kept': true};
         groups.removeWhere((g) => g['group'] == args['group']);
         bump();
         return {'ok': true};
@@ -213,9 +252,14 @@ class GroupsFake extends FakeSync {
         bump();
         return {'ok': true};
       case 'group_add_linked':
+        // The linked device is asked first (an invite it answers), then another member says yes: nothing changes here yet.
         await super.call(method, args);
-        members[args['group']]?.add({'dev': args['peer'], 'name': 'Added', 'admin': false, 'added_at': 1700000000000, 'this_device': false});
-        _group(args['group'])['version'] = (_group(args['group'])['version']! as int) + 1;
+        // A device in the group already: the engine answers the group, and nothing is sent.
+        if (linkedAlreadyIn.contains(args['peer'])) return {'ok': true, 'group': args['group'], 'version': 3};
+        return {'ok': true, 'pending': true, 'invite': 'linv1', 'expires': clock().millisecondsSinceEpoch + 600000};
+      case 'groups_set_enabled':
+        await super.call(method, args);
+        groupsOff = args['on'] != true;
         bump();
         return {'ok': true};
       case 'group_make_admin':
@@ -303,7 +347,7 @@ class GroupsRig {
   /// Builds the controller and the rest once the fake's groups are set.
   Future<void> start(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, NearbyController Function()? nearby}) async {
     groups = GroupsController(sharing, clock: () => clock);
-    env = makeEnv?.call(groups) ?? GroupsEnv(groups: groups, scanner: null, nearby: nearby, confirmLock: null, ios: false);
+    env = makeEnv?.call(groups) ?? GroupsEnv(groups: groups, scanner: null, nearby: nearby, confirmLock: (_, _) async => DeviceLockResult.ok, ios: false);
     map = GroupsMapState(groups, clock: () => clock);
     await settle(tester);
   }
@@ -366,3 +410,13 @@ Map<String, Object?> activityRow(int n, String kind, Map<String, Object?> data, 
   'kind': kind,
   'data': data,
 };
+
+extension on GroupsFake {
+  /// A group's location as the engine lists it: a group that shares is paused while the pause over every group lasts.
+  Map<String, Object?> _shown(Map<String, Object?> loc) {
+    final all = pausedAll;
+    if (all == null || all <= clock().millisecondsSinceEpoch ~/ 1000 || loc['state'] == 'off') return loc;
+    final own = loc['paused_until'] as int?;
+    return {...loc, 'state': 'paused', 'paused_until': own != null && own > all ? own : all};
+  }
+}

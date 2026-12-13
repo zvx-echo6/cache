@@ -16,7 +16,12 @@ enum LocationProblem { off, permissionDenied, permissionBlocked, serviceOff, noF
 /// The phone's GPS position: asks for permission only when it is first needed, keeps the latest fix while
 /// the app is on screen, and can be turned off in one switch.
 class LocationService extends ChangeNotifier with WidgetsBindingObserver {
-  LocationService({PositionSource? source, this.settingsDirOverride, this.onFix, this.diagnostics}) : _source = source ?? GeolocatorSource();
+  LocationService({PositionSource? source, this.settingsDirOverride, this.onFix, this.diagnostics, AppLifecycleState? Function()? phoneScreen})
+    : _source = source ?? GeolocatorSource(),
+      _phoneScreen = phoneScreen ?? (() => WidgetsBinding.instance.lifecycleState);
+
+  /// The phone screen's lifecycle state as the platform last said it (null: it has said nothing; tests give theirs).
+  final AppLifecycleState? Function() _phoneScreen;
 
   final PositionSource _source;
   final DiagnosticRecorderGetter? diagnostics;
@@ -165,11 +170,21 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     final held = fix;
     if (held != null && f.time.isBefore(held.time)) return; // out of order: an older reading never replaces a newer one
     fix = f;
+    // In front only while the phone's screen is: a start counts as in front for the stream ([_foreground]), but a start with no phone
+    // screen (Android Auto starting Cache with the phone app closed) never gets one, so its fixes are background ones.
+    _inFront[f] = _foreground && _phoneScreen() == AppLifecycleState.resumed;
     _fixAt = DateTime.now();
     problem = null;
     onFix?.call(f);
     notifyListeners();
   }
+
+  /// Whether each fix was read with the phone's screen in front, noted when it arrives (not when it is used): a fix read for the car
+  /// screen with the phone's screen not in front stays a background one, however late it is sent (GroupsLocationFeed).
+  final Expando<bool> _inFront = Expando<bool>('fix read in front');
+
+  /// [f] was read while the phone's screen was in front (false for a fix this service did not publish).
+  bool takenInFront(Fix f) => _inFront[f] == true;
 
   /// A fix from another source (navigation's own position stream) goes through the same door as the ones read here, so the map
   /// dot and the camera follow it.

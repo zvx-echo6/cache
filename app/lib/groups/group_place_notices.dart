@@ -26,9 +26,12 @@ abstract class GroupPlaceSink {
 /// One notification for each event, never repeated. Events made by this device are not told to it. What was there when the app started
 /// is not told at all (only what comes later).
 class GroupPlaceNotices {
-  GroupPlaceNotices({required this.groups, required this.sink, this.clock}) {
+  GroupPlaceNotices({required this.groups, required this.sink, this.clock, this.muted}) {
     groups.addListener(check);
   }
+
+  /// True while nothing is to be told (the Groups module is off); null: never.
+  final bool Function()? muted;
 
   final GroupsController groups;
   final GroupPlaceSink sink;
@@ -64,7 +67,7 @@ class GroupPlaceNotices {
             if (!_told.add(e.id)) continue;
             if (_told.length > 500) _told.clear();
             final t = groupPlaceNoticeText(e, groups.byId(e.group)?.name ?? '', clock: clock);
-            unawaited(sink.show(id: e.id, title: t.title, body: t.body));
+            if (!(muted?.call() ?? false)) unawaited(sink.show(id: e.id, title: t.title, body: t.body));
           }
         } catch (_) {
           // the engine could not answer now; the next change of the groups asks again
