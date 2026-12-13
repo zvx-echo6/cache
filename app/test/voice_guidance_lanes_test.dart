@@ -591,6 +591,34 @@ void main() {
       }
     });
 
+    test('late first fix skips near only when it would make even the shortest at-turn line late', () {
+      final r = Route([
+        const S('start', 'Drive east.', 1500),
+        const S('right', 'Turn right onto Elm Street.', 1609),
+        const S('left', 'Turn left.', 500),
+        const S('destination', 'You have arrived.', 0),
+      ]);
+      Duration duration(String line) => Duration(seconds: line.startsWith('In ') ? 9 : line.contains('in 1 mile') ? 6 : 4);
+      for (final (firstFixM, nearFits) in [(225.0, false), (400.0, true)]) {
+        const speed = 25.0;
+        final g = engine(r, VoiceScheduler(spokenDuration: duration));
+        final spoken = <String>[];
+        var ends = t0;
+        for (var d = firstFixM; d > 0; d -= 25) {
+          final now = t0.add(Duration(seconds: ((firstFixM - d) / speed).round()));
+          for (final line in g.update(r.at(1500 - d), now: now, speedMps: speed)) {
+            spoken.add(line);
+            ends = (ends.isAfter(now) ? ends : now).add(duration(line));
+          }
+        }
+        final available = firstFixM / speed;
+        expect(ends.difference(t0).inMilliseconds / 1000, lessThan(available),
+            reason: '$firstFixM m, $speed m/s, $available s until the turn, queued: $spoken');
+        expect(spoken.any((l) => l.startsWith('In ')), nearFits);
+        expect(spoken.last, contains('turn left.'));
+      }
+    });
+
     test('a long near prompt leaves time in the playback queue for the at-turn line', () {
       final r = Route([
         const S('start', 'Drive east.', 2000),

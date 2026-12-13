@@ -273,10 +273,20 @@ class GuidanceEngine {
     final words = next.isArrival ? _arrivalClause(next, atIt) : clause;
     final distance = fmt.spoken(d);
     final lane = next.isArrival ? null : spokenLaneClause(next.lanes);
-    // A near line can repeat the far line on a short leg. Skip it before the
-    // scheduler reserves playback time or records a landmark or hazard.
-    if (stage == PromptStage.near && _lastLine.containsKey(next.index) &&
-        _lastLine[next.index] == v.nearPrompt(next: next, alongM: along, clause: words, distance: distance, plain: plain, laneClause: lane)) return out;
+    final speed = speedMps != null && speedMps >= 0.5 ? speedMps : null;
+    final roomM = d - (speed ?? 0) * v.queuedSpeech(clock).inMicroseconds / 1e6;
+    if (stage == PromptStage.near) {
+      final near = v.nearPrompt(next: next, alongM: along, clause: words, distance: distance, plain: plain, laneClause: lane);
+      if (near == _lastLine[next.index]) return out;
+      // A late fix may miss the planned near trigger. Queue it only if an
+      // at-turn form can still finish afterwards, even without the usual reserve.
+      if (speed != null) {
+        final afterNearM = roomM - speed * v.spokenLength(near).inMicroseconds / 1e6;
+        final afterNear = v.atFitPreview(next: next, alongM: along, clause: next.isArrival ? _arrivalClause(next, true) : clause,
+            tail: tail, speedMps: speed, latestM: afterNearM, marginM: 0);
+        if (!afterNear.fits) return out;
+      }
+    }
     final line = v.promptLine(
       next: next,
       stage: stage,
@@ -287,8 +297,8 @@ class GuidanceEngine {
       now: clock,
       laneClause: lane,
       tail: tail,
-      speedMps: speedMps != null && speedMps >= 0.5 ? speedMps : null,
-      latestM: d - (speedMps ?? 0) * v.queuedSpeech(clock).inMicroseconds / 1e6,
+      speedMps: speed,
+      latestM: roomM,
     );
     if (_isRepeat(next.index, line, atIt)) return out;
     out.add(line);

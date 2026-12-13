@@ -89,7 +89,8 @@ AtFit fitAtLine({
       pick = 0;
       break;
     }
-    if (speedMps * duration(build(cands[i])).inMilliseconds / 1000 + marginM <= latestM) {
+    final travel = speedMps * duration(build(cands[i])).inMicroseconds / 1e6;
+    if (travel < latestM && travel + marginM <= latestM) {
       pick = i;
       fits = true;
       break;
@@ -425,9 +426,10 @@ class VoiceScheduler {
   }
 
   /// The at-turn line as it would be said now, for the engine to time it (nothing is recorded): [fitAtLine]'s choice at [speedMps].
-  AtFit atFitPreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail, double? speedMps, double latestM = 250}) {
+  AtFit atFitPreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail,
+      double? speedMps, double latestM = 250, double marginM = atTurnMarginM}) {
     return fitAtLine(clause: clause, landmark: _landmarkFor(next, alongM, record: false), tail: tail, arrival: next.isArrival,
-        speedMps: speedMps, latestM: latestM, duration: spokenLength);
+        speedMps: speedMps, latestM: latestM, marginM: marginM, duration: spokenLength);
   }
 
   /// The at-turn line as it would be said now (see [atFitPreview]).
