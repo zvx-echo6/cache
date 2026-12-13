@@ -950,4 +950,78 @@ void main() {
       await g.dispose(tester);
     }
   });
+
+  // ---- a request that let this device in is kept by the engine as a "joined" row ----
+  testWidgets('a joined row first seen as joined is announced once, dismissed, and never shown as a waiting card; the group stays', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final came = <String>[];
+    await g.start(tester);
+    final sub = g.groups.joinedGroups.listen((x) => came.add(x.id));
+    await show(tester, g, GroupsScreen(env: g.env));
+    g.fake.add('g7', 'Family', who: family());
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'joined', 'group': 'g7'});
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(came, ['g7']);
+    expect(g.fake.calls.where((c) => c == 'group_join_dismiss').length, 1);
+    expect(g.fake.joining, isEmpty);
+    expect(g.groups.joining, isEmpty);
+    expect(find.byKey(const ValueKey('joining-r1')), findsNothing);
+    expect(g.groups.byId('g7'), isNotNull);
+    expect(g.fake.calls, isNot(contains('group_leave')));
+    expect(g.fake.calls, isNot(contains('group_remove')));
+    unawaited(sub.cancel()); // not awaited: a broadcast cancel answers on the root zone, which a widget test never runs
+    await g.dispose(tester);
+  });
+
+  testWidgets('a joined row whose group is not listed yet shows no card and is announced once the group is listed', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final came = <String>[];
+    await g.start(tester);
+    final sub = g.groups.joinedGroups.listen((x) => came.add(x.id));
+    await show(tester, g, GroupsScreen(env: g.env));
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'joined', 'group': 'g7'});
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(find.byKey(const ValueKey('joining-r1')), findsNothing);
+    expect(came, isEmpty);
+    expect(g.fake.joining, hasLength(1));
+    g.fake.add('g7', 'Family', who: family());
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(came, ['g7']);
+    expect(g.fake.joining, isEmpty);
+    unawaited(sub.cancel()); // not awaited: a broadcast cancel answers on the root zone, which a widget test never runs
+    await g.dispose(tester);
+  });
+
+  testWidgets('a request seen waiting and then joined is announced once only', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'waiting', 'group': null});
+    await g.start(tester);
+    final came = <String>[];
+    final sub = g.groups.joinedGroups.listen((x) => came.add(x.id));
+    // The engine keeps the request as a joined row now, and lists the group.
+    g.fake.joining.first['state'] = 'joined';
+    g.fake.joining.first['group'] = 'g7';
+    g.fake.joinState = 'joined';
+    g.fake.joinedGroup = 'g7';
+    g.fake.add('g7', 'Family', who: family());
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(came, ['g7']);
+    expect(g.fake.calls.where((c) => c == 'group_join_dismiss').length, 1);
+    expect(g.fake.joining, isEmpty);
+    expect(g.groups.joining, isEmpty);
+    expect(g.groups.byId('g7'), isNotNull);
+    unawaited(sub.cancel()); // not awaited: a broadcast cancel answers on the root zone, which a widget test never runs
+    await g.dispose(tester);
+  });
 }
