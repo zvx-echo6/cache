@@ -45,7 +45,7 @@ use health::ControlPlane;
 mod peer_lifecycle;
 use peer_lifecycle::{
     may_remove_device, ActiveLinkGenerations, DeviceRetention, LinkClosure,
-    PeerConnections, ServiceEvidence,
+    FailedDials, PeerConnections, ServiceEvidence,
 };
 
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
@@ -55,6 +55,9 @@ const GATT_REASSEMBLY_CAP: usize = 600;
 const GATT_HALF_OPEN_TIMEOUT: Duration = super::runtime::HANDSHAKE_TIMEOUT;
 const DEVICE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const ADVERTISEMENT_CONSUMER_TTL: Duration = Duration::from_secs(60);
+// cache patch (linux-ble-peer, 2026-12-13): keep the current registration while
+// peer setup/teardown events accumulate, then refresh once for the adapter.
+const ADVERTISEMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 const SCAN_STOP_POLL: Duration = Duration::from_millis(20);
 const SCAN_STOP_ATTEMPTS: usize = 25;
@@ -776,7 +779,11 @@ impl RadioPower {
 enum AdvertisementRegistration<H = AdvertisementHandle> {
     Unwanted,
     Wanted,
-    Registered(H),
+    Registered {
+        _handle: H,
+        refresh_after: Instant,
+        refresh_requested: bool,
+    },
 }
 
 impl<H> AdvertisementRegistration<H> {
@@ -785,11 +792,11 @@ impl<H> AdvertisementRegistration<H> {
     }
 
     fn wants_airtime(&self) -> bool {
-        matches!(self, Self::Wanted | Self::Registered(_))
+        !matches!(self, Self::Unwanted)
     }
 
     fn is_registered(&self) -> bool {
-        matches!(self, Self::Registered(_))
+        matches!(self, Self::Registered { .. })
     }
 
     fn want(&mut self) {
@@ -798,14 +805,31 @@ impl<H> AdvertisementRegistration<H> {
         }
     }
 
-    fn register(&mut self, handle: H) {
-        if matches!(self, Self::Wanted | Self::Registered(_)) {
-            *self = Self::Registered(handle);
+    fn register(&mut self, handle: H, now: Instant) {
+        if self.wants_airtime() {
+            *self = Self::Registered {
+                _handle: handle,
+                refresh_after: now + ADVERTISEMENT_REFRESH_INTERVAL,
+                refresh_requested: false,
+            };
         }
     }
 
-    fn republish(&mut self) {
-        if matches!(self, Self::Registered(_)) {
+    fn request_refresh(&mut self) {
+        if let Self::Registered { refresh_requested, .. } = self {
+            *refresh_requested = true;
+        }
+    }
+
+    fn refresh_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Registered { refresh_requested: true, refresh_after, .. } => Some(*refresh_after),
+            _ => None,
+        }
+    }
+
+    fn release_if_refresh_due(&mut self, now: Instant) {
+        if self.refresh_deadline().is_some_and(|at| now >= at) {
             *self = Self::Wanted;
         }
     }
@@ -857,6 +881,7 @@ pub struct BluerBackend {
     identity: BleIdentity,
     radio_power: RadioPower,
     connecting: HashSet<Address>,
+    failed_dials: FailedDials<{ BluerBackend::MAX_PEERS }>,
     active_links: ActiveLinkGenerations<Address>,
     connections: PeerConnections<{ BluerBackend::MAX_PEERS }>,
     connects: FuturesUnordered<ConnectFuture>,
@@ -931,6 +956,7 @@ impl BluerBackend {
             identity,
             radio_power: RadioPower::Off,
             connecting: HashSet::new(),
+            failed_dials: FailedDials::default(),
             active_links: ActiveLinkGenerations::new(),
             connections: PeerConnections::new(),
             connects: FuturesUnordered::new(),
@@ -1033,6 +1059,9 @@ impl BluerBackend {
     }
 
     async fn should_dial(&self, address: Address) -> bool {
+        if !self.failed_dials.ready(address.0, Instant::now()) {
+            return false;
+        }
         let Ok(device) = self.adapter.device(address) else {
             return true;
         };
@@ -1123,6 +1152,7 @@ impl BluerBackend {
         if !self.radio_power.is_on() || !self.advertisement.wants_airtime() {
             return Ok(());
         }
+        self.advertisement.release_if_refresh_due(Instant::now());
         if self.advertisement.is_registered() {
             return Ok(());
         }
@@ -1134,7 +1164,7 @@ impl BluerBackend {
         }
         self.ensure_gatt_server().await?;
         let advertisement = self.adapter.advertise(Self::advertisement()).await?;
-        self.advertisement.register(advertisement);
+        self.advertisement.register(advertisement, Instant::now());
         self.gatt_retry_at = None;
         crate::diagnostic_log::debug!(
             "bluetooth: advertising Reticulum BLE, control PSM {:#x}, listener {}",
@@ -1240,6 +1270,7 @@ impl BluerBackend {
         self.advertisement.stop();
         self.stop_gatt_server();
         self.connecting.clear();
+        self.failed_dials = FailedDials::default();
         self.active_links.clear();
         self.connections.clear();
         self.connects = FuturesUnordered::new();
@@ -1306,7 +1337,7 @@ impl BluerBackend {
     }
 
     async fn republish_advertisement(&mut self) {
-        self.advertisement.republish();
+        self.advertisement.request_refresh();
         if let Err(error) = self.reconcile_advertisement().await {
             self.gatt_retry_at
                 .get_or_insert(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
@@ -1819,6 +1850,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 let l2cap_failure = self.l2cap_failure.as_mut();
                 let connects = &mut self.connects;
                 let gatt_retry_at = self.gatt_retry_at;
+                let refresh_at = self.advertisement.refresh_deadline();
                 let resweep_at = self.resweep_schedule.due_at;
                 tokio::select! {
                     event = next_or_pending(adapter_events) => match event {
@@ -1889,6 +1921,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     (target, result) = next_connect(connects) => Observed::Connected(target, result),
                     failure = next_l2cap_failure(l2cap_failure) => Observed::L2capFailed(failure),
                     () = retry_or_pending(gatt_retry_at) => Observed::GattRetry,
+                    () = retry_or_pending(refresh_at) => Observed::Idle,
                     () = tokio::time::sleep_until(resweep_at.into()), if want_discovery => Observed::Resweep,
                 }
             };
@@ -2044,6 +2077,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             };
                         }
                         Err(error) => {
+                            self.failed_dials.record(target.0, Instant::now());
                             crate::diagnostic_log::warn!(
                                 "bluetooth: dial to {target} failed: {error:?}"
                             );
@@ -2085,6 +2119,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
         let target = Address::new(*address.octets());
         if self.connecting.contains(&target) {
             return DialOutcome::Started;
+        }
+        if !self.failed_dials.ready(target.0, Instant::now()) {
+            return DialOutcome::Busy;
         }
         self.discovery = None;
         self.discovery_health.retry_at = None;
@@ -2821,13 +2858,38 @@ mod tests {
     }
 
     #[test]
-    fn an_inbound_connection_republishes_without_losing_advertising_demand() {
+    fn peer_churn_retains_the_live_advertisement_until_one_refresh_is_due() {
+        let now = Instant::now();
+        let due = now + ADVERTISEMENT_REFRESH_INTERVAL;
         let mut state = AdvertisementRegistration::<u8>::new();
         state.want();
-        state.register(7);
-        state.republish();
-
+        state.register(7, now);
+        assert_eq!(state.refresh_deadline(), None);
+        for secs in 0..ADVERTISEMENT_REFRESH_INTERVAL.as_secs() {
+            state.request_refresh();
+            state.release_if_refresh_due(now + Duration::from_secs(secs));
+            assert!(state.is_registered());
+            assert_eq!(state.refresh_deadline(), Some(due));
+        }
+        state.release_if_refresh_due(due);
         assert_eq!(state, AdvertisementRegistration::Wanted);
+        state.register(8, due);
+        state.release_if_refresh_due(due + ADVERTISEMENT_REFRESH_INTERVAL);
+        assert!(state.is_registered()); // no periodic refresh without a request
+        assert_eq!(state.refresh_deadline(), None);
+    }
+
+    #[test]
+    fn stopping_advertising_cancels_a_deferred_refresh() {
+        let now = Instant::now();
+        let mut state = AdvertisementRegistration::new();
+        state.want();
+        state.register(7, now);
+        state.request_refresh();
+        state.stop();
+        state.release_if_refresh_due(now + ADVERTISEMENT_REFRESH_INTERVAL);
+        assert_eq!(state, AdvertisementRegistration::Unwanted);
+        assert_eq!(state.refresh_deadline(), None);
     }
 
     #[test]
