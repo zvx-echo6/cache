@@ -140,20 +140,24 @@ impl Inner {
     /// now: a group left or cleaned up, or a member gone from one, takes its stops (and their addresses) with it, in memory and on disk.
     /// Called whenever the rosters change.
     pub(super) fn place_told_prune(&self) {
-        let listed: HashSet<(String, String)> = {
+        // The members are read under each lock (told, then the outbox), never before it: an entry made meanwhile for a member just
+        // added is judged by the rosters that list it.
+        let listed = || -> HashSet<(String, String)> {
             let s = self.groups.saved.lock().unwrap();
             s.groups.iter().flat_map(|g| g.chain.head().members.iter().map(move |m| (hex(&g.id()), m.dev.to_string()))).collect()
         };
         let mut told = self.groups.places.told.lock().unwrap();
+        let listed_now = listed();
         let n = told.len();
-        told.retain(|t| listed.contains(&(t.group.clone(), t.to.clone())));
+        told.retain(|t| listed_now.contains(&(t.group.clone(), t.to.clone())));
         if told.len() != n {
             self.place_save_told(&told);
         }
         drop(told);
         let mut out = self.groups.places.outbox.lock().unwrap();
+        let listed_now = listed();
         let n = out.len();
-        out.retain(|o| listed.contains(&(o.group.clone(), o.to.dev.to_string())));
+        out.retain(|o| listed_now.contains(&(o.group.clone(), o.to.dev.to_string())));
         if out.len() != n {
             self.place_save_outbox(&out);
         }

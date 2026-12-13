@@ -3875,3 +3875,24 @@ fn an_off_given_at_start_drops_what_was_owed_and_turning_groups_on_again_does_no
         x.close();
     }
 }
+
+/// The cleanup that runs when the members change keeps what is owed to the members listed: D joins while a stop is owed to C (away),
+/// and C, back, is still told it.
+#[test]
+fn a_member_joining_does_not_take_away_what_is_owed_to_the_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    let d = engine(&tmp.path().join("d"), "Dancer");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("B holds the join", 60, || pending_at(&b, &req));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 60, || group_of(&d, &g).is_some() && members_of(&a, &g) == 4);
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C has the stop", 120, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop"));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
