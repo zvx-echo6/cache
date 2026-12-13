@@ -42,7 +42,8 @@ List<VoiceNote> crestsAndDips(ElevationProfile p, {required double routeM, doubl
   if (!p.hasData || p.distM.length < 4 || routeM <= 0 || p.totalM <= 0) return const [];
   final scale = routeM / p.totalM;
   final out = <VoiceNote>[];
-  double? h(double s) => p.elevationAt(s);
+  // The profile's own samples (before its 60 m smoothing, which would flatten a crest), joined by straight lines: the same tiles, read once.
+  double? h(double s) => _rawAt(p, s);
   final end = p.totalM - kCrestWindowM;
   var s = kCrestWindowM;
   // The run of samples that qualify, as the best one of it (the highest for a crest, the deepest for a dip).
@@ -99,3 +100,22 @@ List<VoiceNote> crestsAndDips(ElevationProfile p, {required double routeM, doubl
 
 VoiceNote _note(String kind, double alongM, {bool blind = false}) =>
     VoiceNote(id: 'dem:$kind:${alongM.round()}', kind: kind, priority: 3, fromM: alongM - 600, toM: alongM, atM: alongM, blind: blind);
+
+/// The height read from the tiles at [atM] along the profile, linear between samples; null outside it or where a sample has no data.
+double? _rawAt(ElevationProfile p, double atM) {
+  final d = p.distM, r = p.rawM;
+  if (d.isEmpty || atM < d.first || atM > d.last) return null;
+  var lo = 0, hi = d.length - 1;
+  while (hi - lo > 1) {
+    final mid = (lo + hi) >> 1;
+    if (d[mid] <= atM) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  final a = r[lo], b = r[hi];
+  if (a.isNaN || b.isNaN) return null;
+  final t = d[hi] == d[lo] ? 0.0 : (atM - d[lo]) / (d[hi] - d[lo]);
+  return a + (b - a) * t;
+}

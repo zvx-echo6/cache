@@ -232,8 +232,10 @@ List<VoiceExtra> calloutCandidates(CalloutContext c) {
   final foot = c.group == VoiceTravelGroup.foot;
   final out = <VoiceExtra>[];
   final drops = [for (final n in c.notes) if (n.kind == VoiceNote.speedDrop) n]..sort((a, b) => a.atM!.compareTo(b.atM!));
-  final horizon = c.alongM + c.speedMps * 180 + 500;
-  double start(VoiceNote n) => math.max(n.fromM, n.atM! - 2500);
+  final horizon = c.alongM + math.max(2600, c.speedMps * 180);
+  // Where a line may start: the core's window, and within [leadS] seconds more than its own length of its point (a section is said
+  // just before its first curve, a speed-limit drop just before it; scenery may come earlier, when the road is calm).
+  double start(VoiceNote n, String text, double leadS) => math.max(n.fromM, n.atM! - c.speedMps * (c.duration(text).inMilliseconds / 1000 + leadS));
   // A curve tighter than 60 m, or a hairpin, in the next 10 seconds: scenery waits (design 1.6).
   bool tightSoon() {
     if (foot) return false;
@@ -257,14 +259,14 @@ List<VoiceExtra> calloutCandidates(CalloutContext c) {
       case VoiceNote.section:
         if (foot || c.level == VoiceLevel.rally) break;
         final f = _fit([sectionLine(n, c.fmt), if (n.subtype == 'hairpins') 'Hairpins ahead.' else 'Winding road ahead.'], at, c);
-        out.add(VoiceExtra(id: key, rank: rankRoadNote, text: f.text, startM: start(n), latestM: math.min(f.latestM, n.toM), pointM: at));
+        out.add(VoiceExtra(id: key, rank: rankRoadNote, text: f.text, startM: start(n, f.text, 12), latestM: math.min(f.latestM, n.toM), pointM: at));
       case VoiceNote.speedDrop:
         if (foot || _inTurnPromptTime(at, c)) break;
         final f = _fit([speedDropLine(n, c.fmt)], at, c);
-        out.add(VoiceExtra(id: key, rank: rankSpeedDrop, text: f.text, startM: start(n), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'speed_drop', text: f.text)));
+        out.add(VoiceExtra(id: key, rank: rankSpeedDrop, text: f.text, startM: start(n, f.text, 10), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'speed_drop', text: f.text)));
       case VoiceNote.town:
         final f = _fit([townLine(n)], at, c);
-        out.add(VoiceExtra(id: key, rank: rankTown, text: f.text, startM: start(n), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'town', text: f.text)));
+        out.add(VoiceExtra(id: key, rank: rankTown, text: f.text, startM: start(n, f.text, 8), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'town', text: f.text)));
       case VoiceNote.scenery:
         if (tightSoon()) break;
         final f = _fit(sceneryForms(n, c.fmt), at, c);
@@ -274,7 +276,7 @@ List<VoiceExtra> calloutCandidates(CalloutContext c) {
           rank: rankScenery,
           sub: sub,
           text: f.text,
-          startM: start(n),
+          startM: math.max(n.fromM, at - 1500),
           latestM: math.min(f.latestM, n.toM),
           pointM: at,
           minClearS: 30,
@@ -412,7 +414,7 @@ _Line? _rallyGroup(List<VoiceNote> curves, int i, List<VoiceNote> crests, Callou
       final n = members[k];
       if (k > 0) {
         final l = linkBetween(members[k - 1], n, c.fmt);
-        b.write(', $l, ');
+        b.write(l == 'into' ? ', into ' : ', $l, ');
       } else if (lead != null) {
         b.write(lead == 'into' ? ' ' : ', ');
       }
