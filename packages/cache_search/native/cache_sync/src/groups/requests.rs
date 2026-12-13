@@ -1057,10 +1057,12 @@ impl Inner {
                 }
                 if withdrawing {
                     // Withdrawn, or answered no, or run out: nothing more to do. A yes that came first: the device takes the group and
-                    // leaves it at once, so it is not left listed in a group it does not hold.
+                    // leaves it at once, so it is not left listed in a group it does not hold. Only a group this admission brought: one this
+                    // device already held (through another admission, another request) is kept as it is, never left.
                     if flag("withdrawn") != Some(json!(true)) && flag("rejected") != Some(json!(true)) && flag("expired") != Some(json!(true)) {
-                        match inner.take_joined(&reply, Some(asked), Some(&id)) {
-                            Ok(g) => {
+                        match inner.take_joined_new(&reply, Some(asked), Some(&id)) {
+                            Ok((_, false)) => {}
+                            Ok((g, true)) => {
                                 if let Err(e) = super::leave(&inner, &json!({"group": hex(&g)})) {
                                     inner.note(format!("Could not leave the group after the request was cancelled: {e:#}"));
                                 }

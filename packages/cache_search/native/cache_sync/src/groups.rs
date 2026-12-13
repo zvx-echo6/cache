@@ -1426,8 +1426,14 @@ impl Inner {
     /// happened to this device: that it asked (`asked_at`, Unix ms, when a member had to say yes), who said yes, and that it joined.
     /// `request`: the id of the request this device made and polled for it (none: a code or an invite answered at once).
     pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>) -> Result<GroupId> {
+        self.take_joined_new(body, asked_at, request).map(|(g, _)| g)
+    }
+
+    /// [`Self::take_joined`], and whether the group is new here (this device did not hold it before: it holds it only through this
+    /// admission).
+    pub(super) fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>) -> Result<(GroupId, bool)> {
         let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
-        let gid = self.take_group(body)?;
+        let (gid, new) = self.take_group_new(body)?;
         self.settle_joining(&gid, request);
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
@@ -1448,12 +1454,17 @@ impl Inner {
             }
         }
         self.groups.bump();
-        Ok(gid)
+        Ok((gid, new))
     }
 
     /// A linked device hands over a group: its rosters and the key. The rosters are checked in full, this device must be in the
     /// head roster with the identity it has, and the key must be bound to one of the rosters.
     fn take_group(self: &Arc<Self>, body: &[u8]) -> Result<GroupId> {
+        self.take_group_new(body).map(|(g, _)| g)
+    }
+
+    /// [`Self::take_group`], and whether the group is new here (it was not held before).
+    fn take_group_new(self: &Arc<Self>, body: &[u8]) -> Result<(GroupId, bool)> {
         let add: AddBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a group"))?;
         let chain = Chain::load(add.rosters).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
         let me = self.device.public();
@@ -1466,8 +1477,10 @@ impl Inner {
             bail!("the group key does not belong to that member list");
         }
         let group = head.group;
+        let new;
         {
             let mut s = self.groups.saved.lock().unwrap();
+            new = s.get(&group).is_none();
             match s.get_mut(&group) {
                 Some(g) => {
                     let mut known = g.proofs.clone();
@@ -1495,7 +1508,7 @@ impl Inner {
         self.learn_names(group, None, &add.names);
         self.groups_members_changed();
         self.note("Added to a group");
-        Ok(group)
+        Ok((group, new))
     }
 
     /// A Cache message from a member came in as LXMF. A message id seen before (a retry) is dropped; a bundle whose header names a

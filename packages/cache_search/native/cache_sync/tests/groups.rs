@@ -3477,3 +3477,37 @@ fn the_positions_count_moves_when_a_member_becomes_last_known_without_a_message(
         x.close();
     }
 }
+
+/// Cancelling a request that was approved while the device was away never takes away a group the device already holds through another
+/// admission: D asked through A's code and through B's, was let in through A's, and cancels B's after it too was approved.
+#[test]
+fn cancelling_a_second_approved_request_keeps_the_group_held_through_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let ask = |host: &SyncEngine| {
+        let code = call(host, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+        let r = call(&d, "group_join_code", json!({"code": code}));
+        r["request"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    };
+    let (r1, r2) = (ask(&a), ask(&b));
+    wait("C holds both requests", 60, || pending_at(&c, &r1) && pending_at(&c, &r2));
+    call(&c, "group_join_answer", json!({"request": r1, "approve": true}));
+    wait("D holds the group", 60, || group_of(&d, &g).is_some());
+    // D is away when C says yes to the second request too; back, it cancels that one before its next poll.
+    d.close();
+    call(&c, "group_join_answer", json!({"request": r2, "approve": true}));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    call(&d, "group_join_dismiss", json!({"request": r2}));
+    // Several polls (3 s apart): the withdrawal reaches B, which answers with the group (it was approved).
+    std::thread::sleep(std::time::Duration::from_secs(15));
+    assert!(group_of(&d, &g).is_some(), "D still holds the group");
+    assert_eq!(members_of(&a, &g), 4, "and is still a member");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
