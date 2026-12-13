@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:cache_search/cache_search.dart';
 
 import 'nav_backend.dart';
+import 'voice_guidance/voice_note.dart';
 
 /// A stand-in for the core that replays answers the real core gave (recorded with `cs serve` from the Idaho data), for screenshots
 /// on a phone or an emulator that has no routing library. It reads a folder with a `demo.json` index:
@@ -88,8 +89,7 @@ class DemoMapBackend implements MapBackend {
   }
 
   @override
-  Future<Map<String, dynamic>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async =>
-      {'version': 1, 'notes': <Map<String, dynamic>>[]};
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async => const [];
 
   @override
   Future<void> savePlace({required String name, required double lat, required double lon, String? label}) async {}

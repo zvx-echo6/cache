@@ -1,4 +1,4 @@
-// settings_files.dart (no Flutter) reads and writes the 17 synced settings straight from the support folder's files. For every key:
+// settings_files.dart (no Flutter) reads and writes the 18 synced settings straight from the support folder's files. For every key:
 // the value it reads from the files the real state class saved is the one the setting's read() gives, and a value it writes is
 // what a fresh state class reads back from the same files, with every other field of the file as it was.
 
@@ -65,6 +65,7 @@ final List<Case> cases = [
   const Case('alerts.pop_up', 'all', 'none'),
   const Case('alerts.quiet_hours', {'on': false, 'from': 1380, 'to': 420}, {'on': true, 'from': 60, 'to': 120}),
   const Case('maps.layers_on', ['hillshade'], ['contours', 'landcover']),
+  const Case('maps.voice_guidance', {'road': 'directionsOnly'}, {'foot': 'landmarks', 'offroadVehicle': 'rally'}),
   const Case('ask.model', 'a.gguf', 'b.gguf'),
   const Case('ask.web_search', true, false),
 ];
@@ -154,7 +155,7 @@ void main() {
     final keys = [
       for (final s in appSyncedSettings(app: r.app, layout: layout, settings: r.settings, maps: r.maps, weather: r.weather)) s.key,
     ];
-    expect(keys.length, 17);
+    expect(keys.length, 18);
     for (final k in keys) {
       expect(kSettingsFileMap.containsKey(k), isTrue, reason: '$k has no entry in settings_files.dart');
       expect(cases.any((c) => c.key == k), isTrue, reason: '$k has no case in this test');

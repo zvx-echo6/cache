@@ -12,6 +12,8 @@ struct CarStep: Equatable {
   var lanes: [CarLane] = []
   /// The phone's words for those lanes ("Lanes: use the 2 left lanes"); nil with no lanes.
   var lanesLabel: String?
+  /// The cue in the words that fit, longest first, with the cue as it is without a landmark last; empty: just `cue`.
+  var cueVariants: [String] = []
 }
 
 /// One lane of the road at the next maneuver, as Dart worked it out from the phone's lane strip (lib/car/car_trip.dart,
@@ -201,7 +203,8 @@ struct CarTrip: Equatable {
       road: CarValue.text(s["road"]),
       distanceM: CarValue.double(s["distanceM"]) ?? 0,
       lanes: CarLane.list(s["lanes"]),
-      lanesLabel: CarValue.text(s["lanesLabel"])
+      lanesLabel: CarValue.text(s["lanesLabel"]),
+      cueVariants: (s["cueVariants"] as? [String])?.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? []
     )
   }
 }

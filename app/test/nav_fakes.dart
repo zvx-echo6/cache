@@ -5,6 +5,7 @@ import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/nav_backend.dart';
 import 'package:cache/nav/nav_position.dart';
 import 'package:cache/nav/speaker.dart';
+import 'package:cache/nav/voice_guidance/voice_note.dart';
 import 'package:cache_search/cache_search.dart';
 
 /// polyline6 encoder, so the tests can write the geometry the core writes.
@@ -204,13 +205,15 @@ class FakeBackend implements MapBackend {
     return progressQueue.removeAt(0);
   }
 
-  /// What [voiceNotes] answers; the notes of a canned test route.
-  Map<String, dynamic> voiceNotesReply = {'version': 1, 'notes': <Map<String, dynamic>>[]};
+  /// The notes [voiceNotes] returns (canned), and the options each call sent.
+  List<VoiceNote> voiceNotesToReturn = [];
+  final List<Map<String, dynamic>> voiceNoteOptions = [];
 
   @override
-  Future<Map<String, dynamic>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async {
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async {
     calls.add('voice_notes:$departEpochS:$travel:${hiddenPlaceIds.join(',')}');
-    return voiceNotesReply;
+    voiceNoteOptions.add({'depart_epoch_s': departEpochS, 'travel': travel, 'hidden_place_ids': hiddenPlaceIds});
+    return voiceNotesToReturn;
   }
 
   @override

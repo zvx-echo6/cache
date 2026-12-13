@@ -875,6 +875,9 @@ class RegionsState extends ChangeNotifier {
     if (before != null && before != g) onPlacesChanged?.call().catchError((_) {});
   }
 
+  /// The name of the places build on the phone, or null when places are not enabled or the build is not named.
+  String? get placesBuild => (status['places'] as Map?)?['build'] as String?;
+
   /// The core's places generation: one more on every merge, removal and build switch. Null when places are not enabled.
   int? get placesGeneration => ((status['places'] as Map?)?['generation'] as num?)?.toInt();
 
