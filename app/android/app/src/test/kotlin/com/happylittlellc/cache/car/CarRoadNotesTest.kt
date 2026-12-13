@@ -305,4 +305,26 @@ class CarRoadNotesTest {
         assertEquals(listOf("Ketchum"), CarOverlayPainter.wrapNote("Ketchum", p, 300f, 2))
         assertEquals(1, CarOverlayPainter.wrapNote("Supercalifragilisticexpialidocious_and_more_letters_without_a_space", p, 100f, 2).size)
     }
+
+    @Test
+    fun theHazardBlockFromThePhoneIsReadWithItsTitleAndSource() {
+        val t = trip(mapOf("hazard" to mapOf("subtype" to "closure", "title" to "Road closed, US 20", "text" to "Road closed ahead on US 20.", "source" to "511 Idaho, 12 min ago")))
+        val h = t.hazard!!
+        assertEquals("Road closed, US 20", h.title)
+        assertEquals("511 Idaho, 12 min ago", h.source)
+        assertEquals("closure", h.subtype)
+        assertNull(CarNote.from(callout)!!.title)
+    }
+
+    @Test
+    fun aHazardWithATitleDrawsTwoRowsAndTheCardStaysInItsPlace() {
+        val note = CarNote("", "Road closed ahead on US 20.", "closure", "Road closed, US 20", "511 Idaho, 12 min ago")
+        val two = inked(paint(trip(), CarCard(true, note), 1280, 720, visible, stable))!!
+        val one = inked(paint(trip(), CarCard(true, note.copy(source = null)), 1280, 720, visible, stable))!!
+        assertEquals(one.top, two.top)
+        assertEquals(64, two.height())
+        assertEquals(64, one.height())
+        val col = CarOverlayPainter.noteColumn(1280, 720, visible, 1f, stable)!!
+        assertTrue(two.right <= col.right.toInt() + 1)
+    }
 }

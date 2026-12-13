@@ -527,19 +527,30 @@ object CarOverlayPainter {
             drawCardEdge(canvas, r, pal, d)
         }
         if (shownCard != null) {
-            // A hazard is set in bold, a callout in semibold.
+            // A hazard is set in bold, a callout in semibold. A hazard with a title (kind and road) is that title in bold and, under it,
+            // its source and age in the secondary color; any other card is its words, wrapped to two lines.
             val p = text(pal.cardText, NOTE_TEXT_SIZE * d, if (shownCard.hazard) 700 else 600)
-            val lines = wrapNote(shownCard.note.text, p, col.width() - 2 * LINE_PAD_X * d, NOTE_CARD_LINES)
-            val w = (lines.maxOf { p.measureText(it) } + 2 * LINE_PAD_X * d).coerceIn(LINE_MIN_W * d, col.width())
+            val p2 = text(pal.cardSecondary, NOTE_TEXT_SIZE * d, 400)
+            val maxW = col.width() - 2 * LINE_PAD_X * d
+            val title = shownCard.note.title
+            val rows: List<Pair<String, Paint>> = if (shownCard.hazard && title != null) {
+                listOfNotNull(
+                    wrapNote(title, p, maxW, 1).first() to p,
+                    shownCard.note.source?.let { wrapNote(it, p2, maxW, 1).first() to p2 },
+                )
+            } else {
+                wrapNote(shownCard.note.text, p, maxW, NOTE_CARD_LINES).map { it to p }
+            }
+            val w = (rows.maxOf { it.second.measureText(it.first) } + 2 * LINE_PAD_X * d).coerceIn(LINE_MIN_W * d, col.width())
             val top = col.top + (NOTE_CHIP_H + NOTE_GAP) * d
             val r = RectF(col.left, top, col.left + w, top + LINE_H * d)
             drawCard(canvas, r, pal, d)
             val half = NOTE_TEXT_SIZE * 0.355f * d
-            if (lines.size == 1) {
-                canvas.drawText(lines[0], r.left + LINE_PAD_X * d, r.centerY() + half, p)
+            if (rows.size == 1) {
+                canvas.drawText(rows[0].first, r.left + LINE_PAD_X * d, r.centerY() + half, rows[0].second)
             } else {
-                canvas.drawText(lines[0], r.left + LINE_PAD_X * d, r.centerY() + half - 14f * d, p)
-                canvas.drawText(lines[1], r.left + LINE_PAD_X * d, r.centerY() + half + 14f * d, p)
+                canvas.drawText(rows[0].first, r.left + LINE_PAD_X * d, r.centerY() + half - 14f * d, rows[0].second)
+                canvas.drawText(rows[1].first, r.left + LINE_PAD_X * d, r.centerY() + half + 14f * d, rows[1].second)
             }
             drawCardEdge(canvas, r, pal, d)
         }

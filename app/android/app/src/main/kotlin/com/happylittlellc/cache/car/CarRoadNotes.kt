@@ -5,7 +5,8 @@ package com.happylittlellc.cache.car
  * [CarOverlayPainter]. A [CarNote] is a scenery, town or speed-limit line (`callout`) or a hazard (`hazard`); a [CarSection]
  * is the chip for the hairpin or winding-road section the vehicle is in. Nothing here works anything out about the road.
  */
-data class CarNote(val kind: String, val text: String, val subtype: String?) {
+/** [title] and [source] are a hazard's kind-and-road line and its source and age (the hazard block); null for a callout. */
+data class CarNote(val kind: String, val text: String, val subtype: String?, val title: String? = null, val source: String? = null) {
     companion object {
         /** Null for anything without words to show. */
         fun from(v: Any?): CarNote? {
@@ -16,6 +17,8 @@ data class CarNote(val kind: String, val text: String, val subtype: String?) {
                 kind = m["kind"] as? String ?: "",
                 text = text,
                 subtype = (m["subtype"] as? String)?.takeIf { it.isNotBlank() },
+                title = (m["title"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+                source = (m["source"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
     }

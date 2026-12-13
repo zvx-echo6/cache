@@ -121,6 +121,11 @@ struct CarTrip: Equatable {
   /// The colours of the theme the car shows for what the car draws itself (the grade marker, the route mini map, the climb
   /// card) and for CarPlay's turn panel; nil before the palette has come.
   let palette: CarThemeColors?
+  /// The road notes the voice just said (the trip's `callout`, `hazard` and `section` blocks, as the Android car reads them in
+  /// CarRoadNotes.kt): a scenery, town or speed-limit card, a hazard card, and the chip while in a winding-road section.
+  var callout: CarNote? = nil
+  var hazard: CarNote? = nil
+  var section: CarSection? = nil
 
   /// The grade marker's colours, from the palette.
   var badge: CarBadgeColors? { palette?.badgeColors }
@@ -190,7 +195,10 @@ struct CarTrip: Equatable {
       phoneDrive: CarValue.isTrue(CarValue.map(m["overlay"])?["phoneDrive"]),
       overviewPoints: points,
       drivenFraction: min(max(CarValue.double(overview?["drivenFraction"]) ?? 0, 0), 1),
-      palette: CarThemeColors.from(m["palette"])
+      palette: CarThemeColors.from(m["palette"]),
+      callout: CarNote.from(m["callout"]),
+      hazard: CarNote.from(m["hazard"]),
+      section: CarSection.from(m["section"])
     )
   }
 
@@ -516,5 +524,40 @@ enum CarValue {
     guard parts.count == 4, parts.allSatisfy({ $0.isFinite }) else { return nil }
     let limited: [Double] = parts.map { min(max($0, 0), 255) }
     return [limited[0] / 255, limited[1] / 255, limited[2] / 255, min(limited[3], 1)]
+  }
+}
+
+/// A scenery, town or speed-limit line, or a hazard, that the voice just said (the trip's `callout` and `hazard` blocks). A hazard
+/// also has a `title` (its kind and road) and a `source` (where it was reported and how long ago). The twin of the Android car's CarNote.
+struct CarNote: Equatable {
+  let kind: String
+  let text: String
+  let subtype: String?
+  let title: String?
+  let source: String?
+
+  /// Nil for anything without words to show.
+  static func from(_ v: Any?) -> CarNote? {
+    guard let m = CarValue.map(v) else { return nil }
+    let text = ((m["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { return nil }
+    func plain(_ x: Any?) -> String? {
+      guard let s = (x as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+      return s
+    }
+    return CarNote(kind: (m["kind"] as? String) ?? "", text: text, subtype: plain(m["subtype"]), title: plain(m["title"]), source: plain(m["source"]))
+  }
+}
+
+/// The chip while in a hairpin or winding-road section: "Hairpins · 4 mi". The twin of the Android car's CarSection.
+struct CarSection: Equatable {
+  let subtype: String
+  let text: String
+
+  static func from(_ v: Any?) -> CarSection? {
+    guard let m = CarValue.map(v) else { return nil }
+    let text = ((m["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { return nil }
+    return CarSection(subtype: (m["subtype"] as? String) ?? "", text: text)
   }
 }
