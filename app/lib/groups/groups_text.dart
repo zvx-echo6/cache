@@ -165,7 +165,27 @@ String joinQuestion(String name, String group) => 'Let ${name.isEmpty ? 'a devic
 String joinAnswered(JoinRequest r) {
   final by = r.byMe ? 'You' : (r.byName == null || r.byName!.isEmpty ? 'Someone' : r.byName!);
   final who = r.name.isEmpty ? 'a device' : r.name;
-  return r.state == JoinRequestState.approved ? '$by let $who in' : '$by said no to $who';
+  if (r.state != JoinRequestState.approved) return '$by said no to $who';
+  // This device's own yes to a request made with its code: the engine waits for the joining phone to confirm (its next look, a few
+  // seconds), so the member shows a moment later. That wait is normal, not a failure.
+  if (r.kind == 'join' && r.hostIsMe && r.byMe) return 'You let $who in. It shows in the group once its phone confirms, usually within a few seconds.';
+  return '$by let $who in';
+}
+
+/// A request this device answered while the member that holds it is out of reach: the answer goes when that member is back.
+String queuedAnswerText(JoinRequest r) {
+  final holder = r.hostName == null || r.hostName!.isEmpty ? 'the member that holds the request' : r.hostName!;
+  return 'You said ${r.answered == true ? 'yes' : 'no'}. Your answer is queued. Waiting for $holder to reconnect.';
+}
+
+/// Cancelling a join that waits did not go through: the card stays and keeps waiting.
+const String kJoinCancelFailed = 'The request could not be cancelled. Try again.';
+
+/// A yes was given, but the change could not be made; the engine opened the request again.
+String _failedText(ActivityEntry e, String doing) {
+  const still = 'The request is still open.';
+  if (e.text('by') == null && !e.byThisDevice) return '${doing[0].toUpperCase()}${doing.substring(1)} did not go through. $still';
+  return '${_who(e)} said yes to $doing, but it did not go through. $still';
 }
 
 String _who(ActivityEntry e, {String key = 'by_name'}) {
@@ -224,6 +244,23 @@ String activityText(ActivityEntry e) {
       return '${_who(e)} said no to renaming the group to ${_dev(e)}';
     case 'rename_expired':
       return 'Renaming the group to ${_dev(e)}: nobody answered in time';
+    // A yes was given and the change could not be made (the request is open again), or the request was called off.
+    case 'join_failed':
+      return _failedText(e, 'letting ${_dev(e)} in');
+    case 'add_failed':
+      return _failedText(e, 'adding ${_dev(e)}');
+    case 'remove_failed':
+      return _failedText(e, 'removing ${_dev(e)}');
+    case 'rename_failed':
+      return _failedText(e, 'renaming the group to ${_dev(e)}');
+    case 'join_withdrawn':
+      return '${_dev(e)} stopped asking to join';
+    case 'add_withdrawn':
+      return '${_dev(e)} cancelled, so it was not added';
+    case 'remove_withdrawn':
+      return '${_who(e)} called off removing ${_dev(e)}';
+    case 'rename_withdrawn':
+      return '${_who(e)} called off renaming the group to ${_dev(e)}';
     case 'you_removed':
       return 'You were removed from ${e.groupName}${e.text('by_name') == null ? '' : ' by ${e.text('by_name')}'}';
     case 'joined':

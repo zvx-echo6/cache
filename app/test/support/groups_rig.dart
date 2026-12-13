@@ -155,10 +155,17 @@ class GroupsFake extends FakeSync {
         return {'state': joinState, 'group': joinState == 'joined' ? joinedGroup : null, 'group_name': 'Family', 'by_name': joinState == 'rejected' ? 'Mom' : null};
       case 'group_joining':
         calls.add(method);
-        return {'joining': [for (final r in joining) Map<String, Object?>.of(r)]};
+        return {'joining': [for (final r in joining) if (r['state'] != 'cancelling') Map<String, Object?>.of(r)]};
       case 'group_join_dismiss':
         await super.call(method, args);
-        joining.removeWhere((r) => r['request'] == args['request']);
+        // As the engine: a request that still waits is kept as cancelling (it is withdrawn at the group in the background) and no longer
+        // listed; a refused or run-out one is dropped.
+        final w = joining.where((r) => r['request'] == args['request'] && r['state'] == 'waiting').firstOrNull;
+        if (w != null) {
+          w['state'] = 'cancelling';
+        } else {
+          joining.removeWhere((r) => r['request'] == args['request']);
+        }
         bump();
         return {'ok': true};
       case 'group_join_requests':

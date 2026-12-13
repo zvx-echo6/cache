@@ -38,6 +38,14 @@ class GroupsController extends ChangeNotifier {
   String? error;
 
   int? _seenRev;
+
+  /// The engine's `positions_rev` when the groups were last read: it also moves with time alone (a pause that ran out), which
+  /// `groups_rev` does not, so a paused group is read again when it moves.
+  int? _seenPosRev;
+
+  /// Join requests this device cancelled (`group_join_dismiss`): hidden at once, never taken for a join that went through, and not
+  /// dismissed twice (a second dismiss would drop the withdrawal the engine still sends).
+  final Set<String> _cancelled = {};
   bool _busy = false, _again = false, _disposed = false;
 
   Group? byId(String id) => groups.where((g) => g.id == id).firstOrNull;
@@ -67,7 +75,7 @@ class GroupsController extends ChangeNotifier {
     final out = <Group>[];
     final gone = <PendingJoin>[];
     for (final p in joining) {
-      if (p.state != JoinWait.waiting) continue;
+      if (p.state != JoinWait.waiting || _cancelled.contains(p.request)) continue;
       final n = nowById[p.request];
       if (n == null) {
         gone.add(p);
@@ -104,7 +112,8 @@ class GroupsController extends ChangeNotifier {
       return;
     }
     final rev = sharing.groupsRev;
-    if (!loaded || rev != _seenRev) unawaited(refresh());
+    final posMoved = sharing.positionsRev != _seenPosRev && groups.any((g) => g.sharing.isPaused);
+    if (!loaded || rev != _seenRev || posMoved) unawaited(refresh());
   }
 
   /// Asks the engine for the groups and the invites again.
@@ -118,6 +127,7 @@ class GroupsController extends ChangeNotifier {
       do {
         _again = false;
         _seenRev = sharing.groupsRev;
+        _seenPosRev = sharing.positionsRev;
         try {
           final g = await sharing.groups();
           final i = await sharing.groupInvites();
@@ -138,7 +148,7 @@ class GroupsController extends ChangeNotifier {
           }
           invites = i;
           requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
-          joining = j;
+          joining = [for (final p in j) if (!_cancelled.contains(p.request)) p];
           error = null;
           for (final x in came) {
             _joined.add(x);
@@ -169,8 +179,20 @@ class GroupsController extends ChangeNotifier {
   /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
   Future<GroupJoin> join(String code) => _then(sharing.joinGroupWithCode(code.trim()));
 
-  /// Closes the card of a request that was refused or ran out.
-  Future<void> dismissJoining(String request) => _then(sharing.dismissJoin(request));
+  /// Closes the card of a request that was refused or ran out, or cancels one that still waits (the engine withdraws it at the group in
+  /// the background). The card goes at once; asked twice, the second does nothing.
+  Future<void> dismissJoining(String request) async {
+    if (!_cancelled.add(request)) return;
+    joining = [for (final p in joining) if (p.request != request) p];
+    notifyListeners();
+    try {
+      await _then(sharing.dismissJoin(request));
+    } catch (_) {
+      _cancelled.remove(request);
+      await refresh();
+      rethrow;
+    }
+  }
 
   /// How the request this device made stands.
   Future<JoinStatus> joinStatus(String request) => sharing.groupJoinStatus(request);

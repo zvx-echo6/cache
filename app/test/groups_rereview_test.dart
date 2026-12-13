@@ -316,4 +316,114 @@ void main() {
     expect(find.text('Matt\'s Pixel invites you to Family'), findsOneWidget);
     await g.dispose(tester);
   });
+
+  // ---- round 3: the engine at 7de74bde ----
+  testWidgets('Cancel on a waiting join: told to the engine once, the card goes at once, and the group it may still get is not a join', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'waiting', 'group': null});
+    await g.start(tester);
+    final came = <String>[];
+    final sub = g.groups.joinedGroups.listen((x) => came.add(x.id));
+    await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
+    await tapKey(tester, g, 'join-cancel');
+    expect(g.fake.argsOf['group_join_dismiss'], [{'request': 'r1'}], reason: 'a second dismiss would drop the withdrawal the engine still sends');
+    expect(g.fake.joining.single['state'], 'cancelling');
+    expect(find.byKey(const ValueKey('joining-r1')), findsNothing);
+    // A yes that came first: the engine takes the group (and then leaves it). That is not "You're in".
+    g.fake.add('g7', 'Family', who: family());
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(came, isEmpty);
+    expect(find.byKey(const ValueKey('notify-title')), findsNothing);
+    unawaited(sub.cancel()); // not awaited: see above
+    await g.dispose(tester);
+  });
+
+  testWidgets('a cancel the engine refuses is said, and the card keeps waiting', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'waiting', 'group': null});
+    await g.start(tester);
+    await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
+    g.fake.refuse['group_join_dismiss'] = 'the engine is busy';
+    await tapKey(tester, g, 'join-cancel');
+    expect(find.text(kJoinCancelFailed), findsOneWidget);
+    expect(find.byKey(const ValueKey('joining-r1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-cancel')), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  test('every activity kind the engine writes has words: a change that failed, a request called off', () {
+    ActivityEntry a(String kind, Map<String, Object?> data) => ActivityEntry.fromJson(activityRow(1, kind, data));
+    expect(activityText(a('join_failed', {'name': 'Bob\'s Pixel', 'by': 'k1', 'by_name': 'Mom', 'self': false})),
+        'Mom said yes to letting Bob\'s Pixel in, but it did not go through. The request is still open.');
+    expect(activityText(a('join_failed', {'name': 'Bob\'s Pixel'})), 'Letting Bob\'s Pixel in did not go through. The request is still open.');
+    expect(activityText(a('add_failed', {'name': 'Truck', 'by': 'me', 'self': true})), 'You said yes to adding Truck, but it did not go through. The request is still open.');
+    expect(activityText(a('remove_failed', {'name': 'Old phone'})), 'Removing Old phone did not go through. The request is still open.');
+    expect(activityText(a('rename_failed', {'name': 'Trip', 'old': 'Family'})), 'Renaming the group to Trip did not go through. The request is still open.');
+    expect(activityText(a('join_withdrawn', {'name': 'Bob\'s Pixel'})), 'Bob\'s Pixel stopped asking to join');
+    expect(activityText(a('add_withdrawn', {'name': 'Truck', 'by': 'k1', 'by_name': 'Mom'})), 'Truck cancelled, so it was not added');
+    expect(activityText(a('remove_withdrawn', {'name': 'Old phone', 'by': 'k1', 'by_name': 'Mom'})), 'Mom called off removing Old phone');
+    expect(activityText(a('rename_withdrawn', {'name': 'Trip', 'by': 'k1', 'by_name': 'Mom'})), 'Mom called off renaming the group to Trip');
+    for (final k in ['join', 'add', 'remove', 'rename']) {
+      for (final s in ['failed', 'withdrawn']) {
+        expect(activityText(a('${k}_$s', {'name': 'X'})), isNot(contains('_')), reason: '${k}_$s is worded, not shown as its kind');
+      }
+    }
+  });
+
+  testWidgets('an answer that waits for the member holding the request says it is queued, and is not asked again', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'answered': true, 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
+    await g.start(tester);
+    await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
+    expect(find.text('You said yes. Your answer is queued. Waiting for Mom\'s Pixel to reconnect.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('request-approve')), findsNothing);
+    expect(find.byKey(const ValueKey('request-reject')), findsNothing);
+    await g.dispose(tester);
+  });
+
+  test('the code holder\'s own yes waits a moment for the joining phone, and says so rather than looking stuck', () {
+    final mine = JoinRequest.fromJson({...joinRequest('q1', 'Bob\'s Pixel', state: 'approved', byMe: true, hostIsMe: true)});
+    expect(joinAnswered(mine), 'You let Bob\'s Pixel in. It shows in the group once its phone confirms, usually within a few seconds.');
+    final other = JoinRequest.fromJson({...joinRequest('q1', 'Bob\'s Pixel', state: 'approved', byName: 'Mom')});
+    expect(joinAnswered(other), 'Mom let Bob\'s Pixel in');
+  });
+
+  testWidgets('a pause that ran out is seen from positions_rev alone (groups_rev does not move with time)', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final until = DateTime.now().add(const Duration(minutes: 1)).millisecondsSinceEpoch ~/ 1000;
+    g.fake.add('g1', 'Family', state: 'paused', precision: 'exact', pausedUntil: until, who: family());
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    await g.settle(tester);
+    expect(g.groups.byId('g1')!.sharing.isPaused, isTrue);
+    // Without positions_rev moving, nothing is read again (the check that the next lines are not passing by chance).
+    g.fake.groups.first['location'] = {'state': 'sharing', 'precision': 'exact', 'paused_until': null};
+    await tester.runAsync(g.sharing.refresh);
+    await g.settle(tester);
+    expect(g.groups.byId('g1')!.sharing.isPaused, isTrue);
+    // Time passes in the engine: the group shares again, and only positions_rev moves.
+    g.fake.groups.first['location'] = {'state': 'sharing', 'precision': 'exact', 'paused_until': null};
+    g.fake.positionsRev++;
+    await tester.runAsync(g.sharing.refresh);
+    await g.settle(tester);
+    expect(g.groups.byId('g1')!.sharing.isSharing, isTrue);
+    await g.dispose(tester);
+  });
+
+  testWidgets('with nothing paused, positions moving does not read the groups again', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', state: 'sharing', precision: 'exact', who: family());
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    await g.settle(tester);
+    final before = g.fake.calls.where((c) => c == 'groups').length;
+    g.fake.positionsRev++;
+    await tester.runAsync(g.sharing.refresh);
+    await g.settle(tester);
+    expect(g.fake.calls.where((c) => c == 'groups').length, before);
+    await g.dispose(tester);
+  });
 }

@@ -46,6 +46,8 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
     final r = widget.request;
     final open = r.state == JoinRequestState.pending;
     final mine = open && !r.canAnswer;
+    // This device answered and the member that holds the request has not had it yet: the answer goes when that member is back.
+    final queued = open && r.answered != null && !r.hostIsMe;
     final title = mine ? requestWaiting(r) : (open ? requestQuestion(r) : requestAnswered(r));
     return Container(
       key: ValueKey('join-request-${r.id}'),
@@ -55,7 +57,11 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title, style: Theme.of(context).textTheme.titleMedium),
-          if (open && r.canAnswer) ...[
+          if (queued) ...[
+            const SizedBox(height: 4),
+            Text(queuedAnswerText(r), key: const ValueKey('answer-queued'), style: TextStyle(color: k.secondary)),
+          ],
+          if (open && r.canAnswer && !queued) ...[
             // A phone that kept the name Cache gave it ("iPhone") cannot be told from the others: approve only an expected join.
             if ((r.kind == 'join' || r.kind == 'add') && isDefaultName(r.name)) ...[
               const SizedBox(height: 4),
@@ -214,12 +220,18 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
     super.dispose();
   }
 
-  /// Stops asking about this request (the engine does not ask again) and leaves the card.
+  /// Cancels the request (the engine withdraws it at the group in the background, so nobody can still let this device in) and leaves
+  /// the card. One the engine would not take is said, and the card keeps waiting.
   Future<void> _cancel() async {
     _poll?.cancel();
     try {
       await widget.env.groups.dismissJoining(widget.request);
-    } catch (_) {}
+    } catch (_) {
+      if (!mounted) return;
+      say(context, kJoinCancelFailed);
+      _poll = Timer.periodic(JoinWaitingCard.kPollEvery, (_) => unawaited(_check()));
+      return;
+    }
     widget.onBack();
   }
 
