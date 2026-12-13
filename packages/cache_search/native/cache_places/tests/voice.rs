@@ -80,3 +80,46 @@ fn the_landmark_file_is_read_when_present_and_again_when_it_changes() {
     // no folder at all
     assert!(PackSet::new(vec![], None).landmark_file().is_none());
 }
+
+#[test]
+fn places_of_some_kinds_only() {
+    let d = dir("kinds");
+    let path = d.0.join("places.sqlite");
+    write_fixture_pack(&path);
+    let pack = Pack::open(&path).unwrap();
+    // 400 m around the Burley Chevron holds the Chevron (fuel) and the Walgreens: only the fuel place is of the kind asked for
+    let fuel = pack.voice_places_of_kinds(42.5400, -113.7900, 400.0, &["fuel"]).unwrap();
+    assert_eq!(fuel.len(), 1);
+    assert_eq!((fuel[0].name.as_deref(), fuel[0].kind_id.as_deref()), (Some("Chevron"), Some("fuel")));
+    // two kinds, none, and an empty list
+    assert!(!pack.voice_places_of_kinds(42.5400, -113.7900, 400.0, &["fuel", "pharmacy"]).unwrap().is_empty());
+    assert!(pack.voice_places_of_kinds(42.5400, -113.7900, 400.0, &["lake"]).unwrap().is_empty());
+    assert!(pack.voice_places_of_kinds(42.5400, -113.7900, 400.0, &[]).unwrap().is_empty());
+    // the pack set lists a place once
+    let a = d.0.join("a.sqlite");
+    let b = d.0.join("b.sqlite");
+    write_fixture_pack(&a);
+    write_fixture_pack(&b);
+    let set = PackSet::new(vec![a, b], None);
+    assert_eq!(set.voice_places_of_kinds(42.5400, -113.7900, 400.0, &["fuel"]).len(), 1);
+}
+
+#[test]
+fn towns_within_a_radius_with_their_kind_and_population() {
+    let d = dir("towns");
+    let a = d.0.join("a.sqlite");
+    let b = d.0.join("b.sqlite");
+    write_fixture_pack(&a);
+    write_fixture_pack(&b);
+    let set = PackSet::new(vec![a, b], None);
+    // Burley (10,345) and Heyburn (3,300) are 2.7 km apart: both inside 5 km of Burley, once each
+    let t = set.voice_towns(42.5357, -113.7928, 5_000.0);
+    let names: Vec<&str> = t.iter().map(|x| x.name.as_str()).collect();
+    assert!(names.contains(&"Burley") && names.contains(&"Heyburn"), "{names:?}");
+    assert_eq!(t.iter().filter(|x| x.name == "Burley").count(), 1);
+    let burley = t.iter().find(|x| x.name == "Burley").unwrap();
+    assert_eq!((burley.kind.as_str(), burley.population), ("city", Some(10_345)));
+    assert!(burley.id.starts_with("loc:"), "{}", burley.id);
+    assert!(!names.contains(&"Rupert"));
+    assert!(set.voice_towns(10.0, 10.0, 5_000.0).is_empty());
+}

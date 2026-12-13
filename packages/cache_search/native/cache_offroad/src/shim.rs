@@ -218,14 +218,28 @@ impl Valhalla for ShimValhalla {
     }
 
     fn trace_attributes(&self, enc: &str) -> Result<Trace, ValhallaError> {
-        let r = self.call(
-            self.trace,
-            &json!({
-                "encoded_polyline": enc, "costing": "auto",
-                "filters": {"attributes": ["edge.surface", "edge.road_class", "edge.use", "edge.begin_shape_index",
-                                           "edge.end_shape_index", "shape"], "action": "include"}
-            }),
-        )?;
+        self.trace_with(enc, false)
+    }
+
+    fn trace_route(&self, enc: &str) -> Result<Trace, ValhallaError> {
+        self.trace_with(enc, true)
+    }
+}
+
+impl ShimValhalla {
+    /// `/trace_attributes` with the edge attributes the surface-change candidates and the voice guidance road notes read.
+    /// `edge_walk`: the shape is the route's own, so Valhalla walks its exact edges and the shape indices stay the route's.
+    fn trace_with(&self, enc: &str, edge_walk: bool) -> Result<Trace, ValhallaError> {
+        let mut req = json!({
+            "encoded_polyline": enc, "costing": "auto",
+            "filters": {"attributes": ["edge.surface", "edge.road_class", "edge.use", "edge.begin_shape_index",
+                                       "edge.end_shape_index", "edge.speed_limit", "edge.bridge", "edge.tunnel",
+                                       "edge.lane_count", "shape"], "action": "include"}
+        });
+        if edge_walk {
+            req["shape_match"] = json!("edge_walk");
+        }
+        let r = self.call(self.trace, &req)?;
         let edges = r
             .get("edges")
             .and_then(|v| v.as_array())
@@ -237,6 +251,10 @@ impl Valhalla for ShimValhalla {
                         surface: e.get("surface").and_then(s),
                         begin_shape_index: e.get("begin_shape_index").and_then(|v| v.as_i64()),
                         end_shape_index: e.get("end_shape_index").and_then(|v| v.as_i64()),
+                        speed_limit_kph: e.get("speed_limit").and_then(|v| v.as_f64()),
+                        bridge: e.get("bridge").and_then(|v| v.as_bool()),
+                        tunnel: e.get("tunnel").and_then(|v| v.as_bool()),
+                        lane_count: e.get("lane_count").and_then(|v| v.as_i64()),
                     })
                     .collect()
             })
