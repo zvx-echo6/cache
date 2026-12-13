@@ -442,10 +442,21 @@ impl Inner {
             self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
             let (share, precision, background) = (snap.share, snap.precision, snap.background);
+            // A notice that sharing is off or paused, for this member: it stays owed until the network takes it.
+            let notice = share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag);
             sends.push(self.runtime.spawn(async move {
                 // Checked once more just before it goes: the choice, the precision and the recipient are still those it was made for.
                 let still = inner.beat_snap(&gid, now).is_some_and(|s| s.share == share && s.precision == precision && s.background == background && s.others.iter().any(|(t, _)| *t == tag));
+                // Test hook: while this file names a device, the network takes no beat for it.
+                #[cfg(feature = "test-hooks")]
+                let still = still
+                    && std::fs::read_to_string(inner.dir.join("group-beat-drop")).ok().and_then(|s| s.trim().parse::<PublicKey>().ok()).is_none_or(|d| member_tag(&d) != tag);
                 let ok = still && inner.net.group_send(rid, plain).await.is_ok();
+                if !ok && notice {
+                    if let Some(p) = inner.groups.pos.groups.lock().unwrap().get_mut(&gid) {
+                        p.beat.owe(tag);
+                    }
+                }
                 if ok {
                     inner.groups.pos.delivered.fetch_add(1, Ordering::Relaxed);
                 }

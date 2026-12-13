@@ -3690,3 +3690,35 @@ fn an_event_queued_without_saying_how_it_was_made_is_taken_as_made_while_cache_w
         x.close();
     }
 }
+
+/// The Off notice stays owed to each member until the network takes it for that member: while no beat for B goes out (test hook
+/// `group-beat-drop`, at A and at C, so C does not pass it on) A turns sharing off; C is told, and once A's beats for B go out again B is
+/// told too, long before the 30 minute rule for a member back from silence.
+#[test]
+fn an_off_notice_the_network_did_not_take_is_given_once_it_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, _, _]) = family_on(tmp.path(), hub);
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    for e in [&a, &b, &c] {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+        call(e, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    }
+    report(&a, 43.61, -116.20);
+    wait("B and C see A live", 30, || [&b, &c].iter().all(|x| row_of(x, &g, &a_id).is_some_and(|r| r["state"] == "live")));
+    let b_id = call(&b, "status", json!({}))["id"].as_str().unwrap().to_string();
+    let drop = tmp.path().join("a/group-beat-drop");
+    for w in ["a", "c"] {
+        std::fs::write(tmp.path().join(w).join("group-beat-drop"), &b_id).unwrap();
+    }
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    // Several beats of A, none taken.
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert!(row_of(&c, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    assert!(row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    std::fs::remove_file(&drop).unwrap();
+    wait("B and C are told A is off", 30, || [&b, &c].iter().all(|x| row_of(x, &g, &a_id).is_some_and(|r| r["state"] == "off")));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
