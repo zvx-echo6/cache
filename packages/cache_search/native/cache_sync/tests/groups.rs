@@ -3849,3 +3849,29 @@ fn an_activity_send_already_on_its_way_when_precision_drops_is_not_sent_exact() 
         x.close();
     }
 }
+
+/// Groups turned off while the engine was not running, then back on: what was owed from before (an exact stop owed to C) went with the
+/// Off and is not released by turning Groups on again.
+#[test]
+fn an_off_given_at_start_drops_what_was_owed_and_turning_groups_on_again_does_not_release_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    a.close();
+    let dir = tmp.path().join("a");
+    let cfg: Config = serde_json::from_value(json!({
+        "dir": dir, "name": "Desk", "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub(), "ingress_control": false },
+        "interval_secs": 5, "reserve_bytes": 0, "groups_off": true,
+    }))
+    .unwrap();
+    let a = SyncEngine::open(cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    call(&a, "groups_set_enabled", json!({"on": true}));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    assert!(place_events(&c, &g).iter().all(|ev| ev["kind"] != "stop" || ev["stopped"] == true), "{:?}", place_events(&c, &g));
+    for x in [a, b, c] {
+        x.close();
+    }
+}

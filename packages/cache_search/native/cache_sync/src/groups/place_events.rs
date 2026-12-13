@@ -410,6 +410,9 @@ impl Inner {
                 *self.groups.places.told.lock().unwrap() = rows;
             }
         }
+        // What was owed when Cache last ran follows the choice now (Groups turned off while it was closed, a group stopped or switched
+        // to Approximate): rewritten or dropped before anything is sent, so a later change back never releases it.
+        self.place_owed_follow();
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return;
