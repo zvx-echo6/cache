@@ -35,9 +35,15 @@ struct Owed {
     created: u64,
     next: u64,
     tries: u32,
-    /// Made from fixes taken while Cache was closed: told only while the group is given sharing while Cache is closed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Made from fixes taken while Cache was closed: told only while the group is given sharing while Cache is closed. Always written;
+    /// missing (queued by an older Cache, which did not say), it is taken as made while Cache was closed: never told more widely than
+    /// that allows.
+    #[serde(default = "made_closed")]
     background: bool,
+}
+
+fn made_closed() -> bool {
+    true
 }
 
 #[derive(Default)]
@@ -178,7 +184,7 @@ impl Inner {
             s.groups.iter().map(|g| (g.id(), s.share_state(&g.id(), now), g.location.precision, g.location.background)).collect()
         };
         let lookup = places::lookup();
-        let mut made: Vec<(GroupId, LocationEvent)> = Vec::new();
+        let mut made: Vec<(GroupId, LocationEvent, bool)> = Vec::new();
         {
             let mut ts = self.groups.places.trackers.lock().unwrap();
             ts.retain(|id, _| rows.iter().any(|(g, st, _, _)| g == id && *st == ShareState::Sharing));
@@ -195,8 +201,10 @@ impl Inner {
                 }
                 let t = ts.entry(*gid).or_insert_with(|| file.as_deref().map(Tracker::load).unwrap_or_default());
                 let ctx = Ctx { dev: &me, name: &name, precision: *precision, places: lookup.as_deref() };
-                for ev in t.feed(&ctx, at, lat, lon, acc_m) {
-                    made.push((*gid, ev));
+                // Each event says whether it was made from fixes taken while Cache was closed (a stop closed by this fix was made by the
+                // fixes before it).
+                for (ev, bg) in t.feed_from(&ctx, at, lat, lon, acc_m, background) {
+                    made.push((*gid, ev, bg));
                 }
                 if let Some(f) = file {
                     if let Err(e) = t.save(&f) {
@@ -205,8 +213,8 @@ impl Inner {
                 }
             }
         }
-        for (gid, ev) in made {
-            self.place_publish(gid, ev, background);
+        for (gid, ev, bg) in made {
+            self.place_publish(gid, ev, bg);
         }
     }
 

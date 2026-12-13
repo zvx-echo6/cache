@@ -256,6 +256,14 @@ struct Anchor {
     /// The place was settled (its town compared with the last settled town).
     settled: bool,
     stop: Option<OpenStop>,
+    /// A fix taken while Cache was closed went into it: what is said of it was made from such a fix. Missing (a tracker saved by an
+    /// older Cache): taken as such, so nothing made from it is told to a group not given sharing while Cache is closed.
+    #[serde(default = "taken_closed")]
+    background: bool,
+}
+
+fn taken_closed() -> bool {
+    true
 }
 
 /// The last place the phone settled in.
@@ -322,6 +330,12 @@ impl Tracker {
     /// The phone is at `(lat, lon)` (degrees) at `now` (Unix seconds); `acc_m` is the fix's accuracy in metres (0 unknown). Returns the
     /// events that became due: at most an arrival or landing, and a stop entry (opened, updated or closed).
     pub fn feed(&mut self, ctx: &Ctx, now: u64, lat: f64, lon: f64, acc_m: f64) -> Vec<LocationEvent> {
+        self.feed_from(ctx, now, lat, lon, acc_m, false).into_iter().map(|(ev, _)| ev).collect()
+    }
+
+    /// [`Self::feed`] with whether the fix was taken while Cache was closed (`background`), and for each event whether it was made from
+    /// such a fix: the close of a stop by the fixes that made that stop, not by the fix that ended it.
+    pub fn feed_from(&mut self, ctx: &Ctx, now: u64, lat: f64, lon: f64, acc_m: f64, background: bool) -> Vec<(LocationEvent, bool)> {
         // A fix too vague to say whether the phone moved tells nothing.
         if acc_m > STOP_RADIUS_M {
             return Vec::new();
@@ -337,14 +351,15 @@ impl Tracker {
         if !same {
             if let Some(a) = self.anchor.take() {
                 if let Some(ev) = Self::close(ctx, &a) {
-                    out.push(ev);
+                    out.push((ev, a.background));
                 }
             }
-            self.anchor = Some(Anchor { lat, lon, since: now, seen: now, settled: false, stop: None });
+            self.anchor = Some(Anchor { lat, lon, since: now, seen: now, settled: false, stop: None, background });
             return out;
         }
         let a = self.anchor.as_mut().expect("same place");
         a.seen = now;
+        a.background |= background;
         if !a.settled && now.saturating_sub(a.since) >= SETTLE_S {
             if let Some(town) = ctx.places.and_then(|p| p.town(a.lat, a.lon)) {
                 a.settled = true;
@@ -354,7 +369,7 @@ impl Tracker {
                     let hours = (a.since.saturating_sub(p.left)).max(1) as f64 / 3600.0;
                     let km = distance_m((e7(p.lat), e7(p.lon)), (e7(a.lat), e7(a.lon))) / 1000.0;
                     let kind = if km / hours > LAND_KMH { Kind::Landed } else { Kind::Arrived };
-                    out.push(Self::event(ctx, kind, new_id(), a.since, a.lat, a.lon, Some(&town)));
+                    out.push((Self::event(ctx, kind, new_id(), a.since, a.lat, a.lon, Some(&town)), a.background));
                 }
                 self.settled = Some(Settled { key, lat: a.lat, lon: a.lon, left: now });
             }
@@ -372,7 +387,7 @@ impl Tracker {
             if due {
                 let id = a.stop.as_ref().map_or_else(new_id, |s| s.id.clone());
                 a.stop = Some(OpenStop { id: id.clone(), told_at: now });
-                out.push(Self::stop_event(ctx, a, id, false));
+                out.push((Self::stop_event(ctx, a, id, false), a.background));
             }
         }
         out

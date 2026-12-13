@@ -3644,3 +3644,49 @@ fn leaving_a_group_takes_what_its_members_were_told_of_stops_off_the_disk() {
         x.close();
     }
 }
+
+/// A stop made from fixes taken while Cache was closed stays that when a fix taken with Cache open ends it: once A no longer gives the
+/// group sharing while Cache is closed, the close is not told to C (never told the stop) with the place the closed-Cache fixes gave.
+#[test]
+fn a_stop_made_while_cache_was_closed_is_not_told_through_the_open_fix_that_ends_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), true);
+    call(&a, "group_set_location", json!({"group": g, "background": false}));
+    skew(&a, there + 90 * 60 * 1000);
+    call(&a, "group_report_position", json!({"lat": 42.56, "lon": -114.46, "acc": 8.0, "background": false}));
+    common::wait_dbg("A closed the stop", 30, || place_events(&a, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == true), || format!("{:?}", place_events(&a, &g)));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    assert!(place_events(&c, &g).iter().all(|ev| ev["kind"] != "stop"), "{:?}", place_events(&c, &g));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// An event queued by an older Cache, which did not say whether it was made while Cache was closed, is taken as made then: it is not
+/// told to a group that is not given sharing while Cache is closed.
+#[test]
+fn an_event_queued_without_saying_how_it_was_made_is_taken_as_made_while_cache_was_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    a.close();
+    let file = tmp.path().join("a/group-place-outbox.json");
+    let mut rows: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let rows_a = rows.as_array_mut().unwrap();
+    assert!(!rows_a.is_empty());
+    for r in rows_a.iter_mut() {
+        r.as_object_mut().unwrap().remove("background");
+    }
+    std::fs::write(&file, serde_json::to_vec(&rows).unwrap()).unwrap();
+    let a = engine(&tmp.path().join("a"), "Desk");
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    assert!(place_events(&c, &g).iter().all(|ev| ev["kind"] != "stop"), "{:?}", place_events(&c, &g));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
