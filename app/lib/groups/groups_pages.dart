@@ -744,7 +744,13 @@ class _GroupPageState extends State<GroupPage> {
           onPause: _pause,
           onTomorrow: () => _run(() => _g.pause(widget.groupId, GroupsController.tomorrowMorning(now))),
           onStop: _stop,
-          onResume: () => _run(() => _g.resume(widget.groupId)),
+          onResume: () async {
+            final shares = await _run(() => _g.resume(widget.groupId));
+            if (shares == false && context.mounted) say(context, kStillHeldByAll);
+          },
+          heldByAll: _g.heldByAll(widget.groupId),
+          allUntil: _g.allPaused?.until,
+          onResumeAll: () => _run(_g.resumeAll),
           onBackground: widget.env.location == null ? null : _setBackground,
           always: _always,
           fixedLocation: widget.env.fixedLocation,
@@ -851,15 +857,15 @@ class _GroupPageState extends State<GroupPage> {
     );
   }
 
-  /// "Change" on this device's own row: the name for groups joined or made from now on. A group keeps the name a member joined with
-  /// (the engine does not send a new name to groups already joined), and the dialog says so.
+  /// "Change" on this device's own row: the one name this device has in all its groups. The engine sends it to the groups already
+  /// joined too, but members get it only over time, and the dialog says so (see ownNameNote).
   Future<void> _changeMyName(String inThisGroup) async {
     final field = TextEditingController(text: _g.hasOwnName ? _g.myName : '');
     final name = await showDialog<String>(
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, set) => AlertDialog(
-          title: const Text('Your name in new groups'),
+          title: const Text('Your name in groups'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -883,7 +889,7 @@ class _GroupPageState extends State<GroupPage> {
       await _g.setMyName(name);
       return true;
     });
-    if (saved == true && mounted) say(context, 'Saved. New groups will see $name.');
+    if (saved == true && mounted) say(context, ownNameSaved(name));
   }
 }
 
@@ -900,6 +906,9 @@ class _YourLocation extends StatelessWidget {
     required this.onTomorrow,
     required this.onStop,
     required this.onResume,
+    this.onResumeAll,
+    this.heldByAll = false,
+    this.allUntil,
     this.onBackground,
     this.always = true,
     this.fixedLocation = false,
@@ -925,6 +934,12 @@ class _YourLocation extends StatelessWidget {
   final void Function(Duration d) onPause;
   final VoidCallback onTomorrow, onStop, onResume;
 
+  /// The pause over every group holds this group (until [allUntil], when known): the line says so, and "Resume all groups"
+  /// ([onResumeAll], the one action that ends it) stands in for "Share again now", which would not change anything.
+  final bool heldByAll;
+  final DateTime? allUntil;
+  final VoidCallback? onResumeAll;
+
   /// "Keep sharing when Cache is closed" for this group (a phone; null where there is no background location).
   final void Function(bool on)? onBackground;
 
@@ -933,7 +948,7 @@ class _YourLocation extends StatelessWidget {
     final k = context.t;
     final s = group.sharing;
     final on = s.isSharing || s.isPaused;
-    final sub = yourLocationLine(s, group.name, now);
+    final sub = heldByAll ? allPausedLine(allUntil, now) : yourLocationLine(s, group.name, now);
     final small = TextStyle(fontSize: 13, color: k.secondary);
     // Large text: the three pause buttons stack instead of squeezing their words into thirds of the width.
     final stack = MediaQuery.textScalerOf(context).scale(14) > 14 * 1.3;
@@ -1001,7 +1016,10 @@ class _YourLocation extends StatelessWidget {
             ),
             if (place == null && s.isSharing) Text('This device has no GPS, so nothing is shared with ${group.name} until you set where it is.', style: small),
           ],
-          if (s.isPaused) ...[
+          if (s.isPaused && heldByAll && onResumeAll != null) ...[
+            const SizedBox(height: 12),
+            SizedBox(width: double.infinity, child: OutlinedButton(key: const ValueKey('resume-all'), style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)), onPressed: busy ? null : onResumeAll, child: const Text('Resume all groups'))),
+          ] else if (s.isPaused) ...[
             const SizedBox(height: 12),
             SizedBox(width: double.infinity, child: OutlinedButton(key: const ValueKey('resume'), style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)), onPressed: busy ? null : onResume, child: const Text('Share again now'))),
           ],
@@ -1481,6 +1499,8 @@ class _GroupInviteGateState extends State<GroupInviteGate> {
     final r = g.requests.where((r) => r.id == tap.request && r.state == JoinRequestState.pending).firstOrNull;
     if (r == null) return;
     if (tap.approve != null) {
+      // Answered already (its card shows no buttons): a button left on an old notification does not answer again.
+      if (r.answered != null) return;
       try {
         await g.answerRequest(r.id, approve: tap.approve!);
       } catch (_) {}
@@ -1537,15 +1557,21 @@ class _InviteDialogState extends State<_InviteDialog> {
     super.dispose();
   }
 
+  /// Cancel was tapped while the join was going: whatever that join comes back with is undone ([_undo]).
+  bool _cancelled = false;
+
   Future<void> _answer(bool join) async {
     final nav = Navigator.of(context);
     final env = widget.env;
+    if (!join && _waiting) return _cancel(nav);
     if (join && _askName && !nameOk(_me.text)) return;
     if (join) setState(() => _waiting = true);
     try {
-      // The group keeps the name a member joins with: it is set before the answer goes.
+      // The name is set before the answer goes, so the group gets it with the join.
       if (join && _askName) await env.groups.setMyName(_me.text);
+      if (_cancelled) return; // cancelled before the join went: nothing to undo
       final r = await env.groups.sharing.answerGroupInvite(widget.invite.id, join: join);
+      if (_cancelled) return _undo(r, nav);
       await env.groups.refresh();
       if (!mounted) return;
       nav.pop();
@@ -1555,9 +1581,39 @@ class _InviteDialogState extends State<_InviteDialog> {
         await nav.push(MaterialPageRoute<void>(builder: (_) => GroupPage(env: env, groupId: r!.group!, askToShare: true)));
       }
     } catch (e) {
+      if (_cancelled) return; // the join it cancelled did not go through: nothing to undo
       if (!mounted) return;
       nav.pop();
       if (nav.context.mounted) say(nav.context, _why(e));
+    }
+  }
+
+  /// Cancel while the join is going: the dialog closes and the invite is declined at once, and the join already sent is undone when it
+  /// answers ([_undo]), so it cannot carry on by itself.
+  Future<void> _cancel(NavigatorState nav) async {
+    if (_cancelled) return;
+    _cancelled = true;
+    nav.pop();
+    try {
+      await widget.env.groups.sharing.answerGroupInvite(widget.invite.id, join: false);
+    } catch (_) {
+      // The invite may be used up by the join already sent; that join is undone when it answers.
+    }
+  }
+
+  /// The join sent before Cancel answered: a request that waits is cancelled (withdrawn at the group), and a group already joined is
+  /// left. A failure to undo is said, as the device may then still be in (or still asking to join) the group.
+  Future<void> _undo(GroupJoin? r, NavigatorState nav) async {
+    final groups = widget.env.groups;
+    final ctx = nav.context;
+    try {
+      if (r != null && r.pending && r.request != null) {
+        await groups.dismissJoining(r.request!);
+      } else if (r?.group != null) {
+        await groups.leave(r!.group!);
+      }
+    } catch (_) {
+      if (ctx.mounted) say(ctx, inviteCancelUndoFailed(widget.invite.name));
     }
   }
 

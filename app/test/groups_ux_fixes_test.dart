@@ -120,20 +120,20 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('this device\'s row reads "<name> (you)" with Change; Change says it is for new groups', (tester) async {
+  testWidgets('this device\'s row reads "<name> (you)" with Change; Change says the name goes to every group, in time', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     await g.start(tester);
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     expect(find.text('Matt\'s Pixel (you)'), findsOneWidget, reason: 'the name this device joined with');
     await tapKey(tester, g, 'own-name-change');
-    expect(find.text('Your name in new groups'), findsOneWidget);
-    expect(find.text('Groups you are already in keep the name you joined with. Here you are Matt\'s Pixel.'), findsOneWidget);
+    expect(find.text('Your name in groups'), findsWidgets, reason: 'the title (and the field\'s label)');
+    expect(find.text('This name goes to all your groups, including the ones you are already in. Some members may see your old name for a while. Here you are Matt\'s Pixel.'), findsOneWidget);
     await tester.enterText(find.byKey(const ValueKey('your-name')), 'Matt');
     await tester.pump();
     await tapKey(tester, g, 'own-name-save');
     expect(g.fake.argsOf['set_name']!.last, {'name': 'Matt'});
-    expect(find.text('Saved. New groups will see Matt.'), findsOneWidget);
+    expect(find.text('Saved. Your groups get Matt over time; some members may see your old name for a while.'), findsOneWidget);
     await g.dispose(tester);
   });
 

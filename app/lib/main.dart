@@ -573,8 +573,12 @@ class _CacheAppState extends State<CacheApp> {
   /// Keeps the Groups module switch and the engine's durable Groups off in line, the engine being the record (see
   /// GroupsController.reconcileModule); and when the switch changes, the notifications that wait are looked at again (a request
   /// notification goes while Groups is off).
+  /// Groups may hand fixes to the engine: the module switch is on and the engine says Groups is on (not before it has said).
+  bool _groupsMaySend() => groupsMaySend(seeded: layout.modulesSeeded, moduleOn: layout.optionalOn(OptionalModule.groups), engineOff: sharing.groupsOff);
+
   void _groupsModuleToEngine() {
     if (!layout.modulesSeeded) return;
+    groupsFeed.onSharingChanged();
     final muted = _groupsMuted();
     if (muted != _wasMuted) {
       _wasMuted = muted;
@@ -591,10 +595,12 @@ class _CacheAppState extends State<CacheApp> {
       final away = groupsBackground.fix;
       return screen != null && (away == null || screen.time.isAfter(away.time)) ? screen : (away ?? screen);
     },
-    sharingOn: () => groupsController.anySharing,
+    // Gated until the Groups switch and the engine's durable Off agree that Groups is on (at startup the engine may not have been
+    // told yet of an Off made while it could not be): nothing goes to any group before that.
+    sharingOn: () => groupsController.anySharing && _groupsMaySend(),
     // A reading from the background location service (or one taken while Cache is not in front) is a background one: the engine gives
     // it only to groups that chose to keep sharing then. See groupFixIsBackground.
-    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: groupFixIsBackground(f, backgroundFix: groupsBackground.fix, atFront: _atFront)),
+    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: groupFixIsBackground(f, backgroundFix: groupsBackground.fix, takenInFront: location.takenInFront(f))),
   );
   late final PlaceNameCache _placeNames = PlaceNameCache(weather, settings);
 

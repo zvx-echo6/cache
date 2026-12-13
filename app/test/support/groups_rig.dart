@@ -1,3 +1,5 @@
+import 'dart:async';
+
 
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
@@ -22,6 +24,9 @@ class GroupsFake extends FakeSync {
 
   /// The pause over every group (`group_pause_all`), in Unix seconds; null: none.
   int? pausedAll;
+
+  /// While set, a join from an invite (`group_answer` with join) does not answer until it completes.
+  Completer<void>? holdJoin;
 
   /// Linked devices the engine finds in the group already when one is added (`group_add_linked` then answers `{ok, group, version}`).
   final Set<String> linkedAlreadyIn = {};
@@ -194,6 +199,8 @@ class GroupsFake extends FakeSync {
         return {'invite': 'inv1', 'words': ['maple', 'river', 'lamp'], 'expires': clock().millisecondsSinceEpoch + 120000, 'valid_secs': 120};
       case 'group_answer':
         await super.call(method, args);
+        // A join that takes a while (the inviter confirms): held until the test lets it go.
+        if (args['join'] == true && holdJoin != null) await holdJoin!.future;
         if (args['join'] == true && changeWaits) return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family'};
         if (args['join'] == true) {
           final id = 'joined${groups.length}';

@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:cache/groups/group_change_notices.dart';
+import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/groups_location_feed.dart';
 import 'package:cache/groups/groups_map_ui.dart';
@@ -15,9 +16,12 @@ import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/notification_access.dart';
 import 'package:cache/platform/fresh_auth.dart';
+import 'package:cache/screens/settings/more_modules_page.dart' show moduleWhy;
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/groups_models.dart';
+import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/theme.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -47,8 +51,10 @@ class _Sink implements GroupChangeSink {
     return true;
   }
 
+  final List<String> cancelled = [];
+
   @override
-  Future<void> cancel(String id) async {}
+  Future<void> cancel(String id) async => cancelled.add(id);
 }
 
 List<Map<String, Object?>> family() => [
@@ -62,9 +68,9 @@ void main() {
   test('a reading is a background one by where it came from, not by whether Cache is in front when it is sent', () {
     final away = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
     final screen = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
-    expect(groupFixIsBackground(away, backgroundFix: away, atFront: true), isTrue, reason: 'the background service\'s reading, sent after Cache came back');
-    expect(groupFixIsBackground(screen, backgroundFix: away, atFront: true), isFalse, reason: 'an equal reading from the screen is not the service\'s');
-    expect(groupFixIsBackground(screen, backgroundFix: null, atFront: false), isTrue);
+    expect(groupFixIsBackground(away, backgroundFix: away, takenInFront: false), isTrue, reason: 'the background service\'s reading, sent after Cache came back');
+    expect(groupFixIsBackground(screen, backgroundFix: away, takenInFront: true), isFalse, reason: 'an equal reading from the screen is not the service\'s');
+    expect(groupFixIsBackground(screen, backgroundFix: null, takenInFront: false), isTrue);
   });
 
   // ---- contract: linked invite ----
@@ -118,7 +124,7 @@ void main() {
   });
 
   // ---- contract: the pause over every group ----
-  testWidgets('"Share again now" also ends a pause over every group, which would otherwise still hold the group', (tester) async {
+  testWidgets('"Resume all groups" (two groups held by the pause over every group) ends that pause, and only that action does', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
       ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: family())
@@ -158,8 +164,10 @@ void main() {
     final n = GroupChangeNotices(groups: g.groups, sink: sink, inBackground: () => true);
     final came = <String>[];
     final sub = g.groups.joinedGroups.listen((x) => came.add(x.id));
-    // As the engine: the request leaves group_joining once in, and the group is listed.
+    // As the engine: the request leaves group_joining once in, its status names the group, and the group is listed.
     g.fake.joining.clear();
+    g.fake.joinState = 'joined';
+    g.fake.joinedGroup = 'g7';
     g.fake.add('g7', 'Family', who: family());
     g.fake.bump();
     await tester.runAsync(g.groups.refresh);
@@ -193,6 +201,8 @@ void main() {
     await show(tester, g, GroupsScreen(env: g.env));
     expect(find.byKey(const ValueKey('notify-title')), findsNothing);
     g.fake.joining.clear();
+    g.fake.joinState = 'joined';
+    g.fake.joinedGroup = 'g7';
     g.fake.add('g7', 'Family', who: family());
     g.fake.bump();
     await tester.runAsync(g.groups.refresh);
@@ -378,7 +388,7 @@ void main() {
     g.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'answered': true, 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
     await g.start(tester);
     await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
-    expect(find.text('You said yes. Your answer is queued. Waiting for Mom\'s Pixel to reconnect.'), findsOneWidget);
+    expect(find.text('You said yes. Your answer goes to Mom\'s Pixel, which holds the request and makes the change. You can\'t answer again here.'), findsOneWidget);
     expect(find.byKey(const ValueKey('request-approve')), findsNothing);
     expect(find.byKey(const ValueKey('request-reject')), findsNothing);
     await g.dispose(tester);
@@ -424,6 +434,189 @@ void main() {
     await tester.runAsync(g.sharing.refresh);
     await g.settle(tester);
     expect(g.fake.calls.where((c) => c == 'groups').length, before);
+    await g.dispose(tester);
+  });
+
+  // ---- round 4: Codex review 3 ----
+  testWidgets('one group\'s "Share again now" never lifts the pause over every group; its page then says so and offers Resume all groups', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: family())
+      ..add('g2', 'Camp', state: 'sharing', precision: 'exact', who: family())
+      ..pausedAll = DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch ~/ 1000;
+    await g.start(tester);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'resume');
+    expect(g.fake.argsOf['group_pause_all'], isNull, reason: 'one group\'s button must not share with every group');
+    expect(g.fake.argsOf['group_set_location']!.last['group'], 'g1');
+    expect(g.groups.byId('g1')!.sharing.isPaused, isTrue);
+    expect(g.groups.byId('g2')!.sharing.isPaused, isTrue, reason: 'Camp stays paused');
+    expect(find.text(kStillHeldByAll), findsOneWidget);
+    expect(find.textContaining('All your groups are paused until '), findsOneWidget);
+    expect(find.byKey(const ValueKey('resume')), findsNothing);
+    await tapKey(tester, g, 'resume-all');
+    expect(g.fake.argsOf['group_pause_all']!.single, {'paused_until': null});
+    expect(g.groups.byId('g1')!.sharing.isSharing, isTrue);
+    expect(g.groups.byId('g2')!.sharing.isSharing, isTrue);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a group paused on its own: "Share again now" shares again with it alone', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final until = DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000;
+    g.fake
+      ..add('g1', 'Family', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g2', 'Camp', state: 'paused', precision: 'exact', pausedUntil: until, who: family());
+    await g.start(tester);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'resume');
+    expect(g.fake.argsOf['group_pause_all'], isNull);
+    expect(g.groups.byId('g1')!.sharing.isSharing, isTrue);
+    expect(g.groups.byId('g2')!.sharing.isPaused, isTrue);
+    expect(find.text(kStillHeldByAll), findsNothing);
+    await g.dispose(tester);
+  });
+
+  testWidgets('the map sheet: one group held by the pause over every group stays open after Share again now, then offers Resume all groups', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: family())
+      ..pausedAll = DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch ~/ 1000;
+    await g.start(tester);
+    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(key: const ValueKey('open'), onPressed: () => showGroupSharingSheet(c, g.map), child: const Text('open')))));
+    await tapKey(tester, g, 'open');
+    expect(find.text('Share again now'), findsOneWidget);
+    await tapKey(tester, g, 'sheet-resume');
+    expect(g.fake.argsOf['group_pause_all'], isNull);
+    expect(find.byKey(const ValueKey('sharing-sheet-title')), findsOneWidget, reason: 'still paused: the sheet stays');
+    expect(find.byKey(const ValueKey('sheet-all-paused')), findsOneWidget);
+    expect(find.text('Resume all groups'), findsOneWidget);
+    await tapKey(tester, g, 'sheet-resume');
+    expect(g.fake.argsOf['group_pause_all']!.single, {'paused_until': null});
+    expect(g.groups.byId('g1')!.sharing.isSharing, isTrue);
+    await g.dispose(tester);
+  });
+
+  testWidgets('Groups off with the sharing engine not running: refused and said, never shown as off before the engine has it', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final stopped = SharingState(policy: g.r.policy, supportDir: () async => g.r.dir, kinds: const [], opener: (_) async => g.fake);
+    final c = GroupsController(stopped, clock: () => g.clock);
+    Object? refused;
+    await tester.runAsync(() async {
+      try {
+        await c.moduleOff();
+      } catch (e) {
+        refused = e;
+      }
+    });
+    expect(refused, isA<CacheSearchException>());
+    expect(moduleWhy(refused!), 'the sharing engine is not running, so it cannot keep the choice yet. Turn on Sharing and sync, then try again.');
+    expect(g.fake.argsOf['groups_set_enabled'], isNull);
+    expect(c.moduleChanging, isFalse);
+    c.dispose();
+    stopped.dispose();
+    await g.start(tester);
+    await g.dispose(tester);
+  });
+
+  test('nothing goes to the groups until the switch and the engine agree Groups is on (at startup the engine has not said yet)', () {
+    expect(groupsMaySend(seeded: true, moduleOn: true, engineOff: false), isTrue);
+    expect(groupsMaySend(seeded: true, moduleOn: true, engineOff: null), isFalse, reason: 'the engine has not said yet');
+    expect(groupsMaySend(seeded: true, moduleOn: true, engineOff: true), isFalse);
+    expect(groupsMaySend(seeded: true, moduleOn: false, engineOff: false), isFalse, reason: 'switched off, the engine not told yet');
+    expect(groupsMaySend(seeded: false, moduleOn: true, engineOff: false), isFalse);
+  });
+
+  testWidgets('a reading is classed when it is taken: one read for the car screen with the phone closed stays a background one', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
+    final front = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
+    loc.publish(front);
+    expect(loc.takenInFront(front), isTrue);
+    loc.carScreen(true);
+    loc.didChangeAppLifecycleState(AppLifecycleState.paused);
+    final car = Fix(lat: 1, lon: 2.1, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 1));
+    loc.publish(car);
+    expect(loc.takenInFront(car), isFalse);
+    // Cache comes to the front before it is sent: still a background reading.
+    loc.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(loc.takenInFront(car), isFalse);
+    expect(groupFixIsBackground(car, backgroundFix: null, takenInFront: loc.takenInFront(car)), isTrue);
+    loc.dispose();
+    await g.start(tester);
+    await g.dispose(tester);
+  });
+
+  test('a join being cancelled reads as its own state, not as waiting', () {
+    expect(JoinWait.parse('cancelling'), JoinWait.cancelling);
+    expect(JoinWait.parse('waiting'), JoinWait.waiting);
+  });
+
+  testWidgets('a join that went through is the group the engine names for that request, never one picked by its name', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.joining.add({'request': 'r1', 'group_name': 'Family', 'state': 'waiting', 'group': null});
+    await g.start(tester);
+    final came = <String>[];
+    final sub = g.groups.joinedGroups.listen((x) => came.add(x.id));
+    // The request goes; another "Family" (g5) appears; the engine says r1 got g8, not listed yet.
+    g.fake.joining.clear();
+    g.fake.joinState = 'joined';
+    g.fake.joinedGroup = 'g8';
+    g.fake.add('g5', 'Family', who: family());
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(came, isEmpty, reason: 'g5 has the name, not the request');
+    // g8 shows up a moment later (a read in between): it is still found by the request.
+    g.fake.add('g8', 'Family', who: family());
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(came, ['g8']);
+    unawaited(sub.cancel()); // not awaited: see above
+    await g.dispose(tester);
+  });
+
+  testWidgets('Cancel while joining from an invite: the join already sent is undone when it answers', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+    g.fake.name = 'Matt\'s Pixel';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    final hold = g.fake.holdJoin = Completer<void>();
+    await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+    await tester.tap(find.text('Join'));
+    await tester.pump();
+    await tester.tap(find.text('Cancel'));
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_answer']!.map((a) => a['join']), [true, false]);
+    hold.complete();
+    await g.settle(tester);
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_leave']!.single['group'], startsWith('joined'), reason: 'the group it got is left');
+    expect(g.groups.groups, isEmpty);
+    expect(find.text('page'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('an answered request: its notification goes, and an old notification\'s button does not answer again', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
+    await g.start(tester);
+    final sink = _Sink();
+    final n = GroupChangeNotices(groups: g.groups, sink: sink, inBackground: () => true);
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(sink.shown.map((s) => s.id), contains(GroupChangeNotices.requestId('q1')));
+    g.fake.joinRequests.single['answered'] = true;
+    g.fake.bump();
+    await tester.runAsync(g.groups.refresh);
+    await g.settle(tester);
+    expect(sink.cancelled, contains(GroupChangeNotices.requestId('q1')));
+    await tester.runAsync(() => g.groups.answerRequest('q1', approve: false));
+    expect(g.fake.argsOf['group_join_answer'], isNull);
+    n.dispose();
     await g.dispose(tester);
   });
 }

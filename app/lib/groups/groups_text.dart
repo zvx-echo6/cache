@@ -172,10 +172,12 @@ String joinAnswered(JoinRequest r) {
   return '$by let $who in';
 }
 
-/// A request this device answered while the member that holds it is out of reach: the answer goes when that member is back.
+/// A request this device answered that the member holding it has not decided yet. The engine does not say whether the answer reached
+/// that member, or whether it was used (a member can take it and not use it), so the words say neither: only where it goes and who
+/// decides.
 String queuedAnswerText(JoinRequest r) {
   final holder = r.hostName == null || r.hostName!.isEmpty ? 'the member that holds the request' : r.hostName!;
-  return 'You said ${r.answered == true ? 'yes' : 'no'}. Your answer is queued. Waiting for $holder to reconnect.';
+  return 'You said ${r.answered == true ? 'yes' : 'no'}. Your answer goes to $holder, which holds the request and makes the change. You can\'t answer again here.';
 }
 
 /// Cancelling a join that waits did not go through: the card stays and keeps waiting.
@@ -359,8 +361,13 @@ const String kLookingForGroup = 'Looking for the group… this can take a few mi
 /// Why Groups asks for notifications.
 const String kNotificationsWhy = 'Cache tells you when someone asks to join, leaves, or renames the group.';
 
-/// The note under "Your name in new groups" (on a group's own row): groups already joined keep the name the member joined with.
-String ownNameNote(String inThisGroup) => 'Groups you are already in keep the name you joined with. Here you are $inThisGroup.';
+/// The note under "Your name in groups" (on a group's own row). The engine gives this device's current name with the member lists it
+/// sends, to groups already joined too (groups.rs names_to_give), and members take it from this device: a new name reaches them, but
+/// only when their Cache next gets the member list from this device or someone new joins, so for a while some may see the old one.
+String ownNameNote(String inThisGroup) => 'This name goes to all your groups, including the ones you are already in. Some members may see your old name for a while. Here you are $inThisGroup.';
+
+/// Said once a new name is saved.
+String ownNameSaved(String name) => 'Saved. Your groups get $name over time; some members may see your old name for a while.';
 
 /// What this device's own row in a group says about its location: the same words as the other members' rows ("Not sharing location").
 /// The time is that of the last location this device has (the engine does not say when the others got it), so it is worded as such,
@@ -400,6 +407,13 @@ String removedText(String group, {String? by, bool left = false}) {
   final who = by == null || by.trim().isEmpty ? 'You were removed from $group.' : '$by removed you from $group.';
   return "$who You can't see its members any more, and nothing new goes to them. They may still see your last shared location.";
 }
+
+/// The line on a group's page while the pause over every group holds it (see GroupsController.heldByAll).
+String allPausedLine(DateTime? until, DateTime now) =>
+    'All your groups are paused${until == null ? '' : ' until ${untilText(until, now)}'}. Nothing new goes to any group; members may still see your last shared location.';
+
+/// "Share again now" ended the group's own pause, and the pause over every group still holds it.
+const String kStillHeldByAll = 'Still paused: all your groups are paused. Resume all groups to share with every group again.';
 
 /// The line under "Share my location" on a group's page. Off says what is true: nothing new is sent (members who were offline may still
 /// have the last place).
@@ -476,6 +490,8 @@ String membersText(int n) => n == 1 ? '1 member' : '$n members';
       return (title: "You're in $g", body: 'Open Cache to choose whether to share your location.');
     case JoinWait.rejected:
       return (title: 'Not accepted', body: p.byName == null ? 'A member of $g said no, so you were not added.' : '${p.byName} said no, so you were not added to $g.');
+    case JoinWait.cancelling:
+      return (title: 'Request cancelled', body: 'You cancelled your request to join $g.');
     case JoinWait.expired:
     case JoinWait.waiting:
       return (title: 'Nobody answered', body: 'Nobody in $g said yes in time. Ask a member to try again.');
@@ -517,3 +533,7 @@ String unnamedMemberLabel(String dev) {
   final k = dev.replaceAll(RegExp('[^0-9A-Za-z]'), '');
   return k.isEmpty ? 'Unnamed device' : 'Unnamed device ${k.substring(0, k.length < 4 ? k.length : 4).toUpperCase()}';
 }
+
+/// Cancel was tapped while joining from an invite, and the join that had already gone could not be undone.
+String inviteCancelUndoFailed(String group) =>
+    'The join to ${group.isEmpty ? 'the group' : group} could not be undone. Open Groups to check, and leave the group there if it shows.';

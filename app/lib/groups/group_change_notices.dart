@@ -77,7 +77,8 @@ class GroupChangeNotices {
 
   void _requests() {
     // Groups off: a request notification already up goes too (it could not be answered from here until Groups is back on).
-    final open = _muted() ? const <String, JoinRequest>{} : {for (final r in groups.openRequests()) r.id: r};
+    // An answered one too: its card has no buttons any more, so its notification (with Approve and Reject) goes.
+    final open = _muted() ? const <String, JoinRequest>{} : {for (final r in groups.openRequests()) if (r.answered == null) r.id: r};
     for (final id in _upRequests.toList()) {
       if (!open.containsKey(id)) {
         _upRequests.remove(id);
@@ -96,7 +97,7 @@ class GroupChangeNotices {
         if (!ok || _disposed) return;
         _toldRequests.add(r.id);
         // Answered while it was being shown: it goes at once.
-        if (groups.openRequests().any((x) => x.id == r.id)) {
+        if (groups.openRequests().any((x) => x.id == r.id && x.answered == null)) {
           _upRequests.add(r.id);
         } else {
           unawaited(sink.cancel(requestId(r.id)));
@@ -129,7 +130,7 @@ class GroupChangeNotices {
       _joins[p.request] = p.state;
       if (was == null && p.state != JoinWait.waiting) continue; // already answered when first seen: its card says so
       // Let in: told when its group appears (GroupsController.joinedGroups), as the engine drops the request then.
-      if (was == p.state || p.state == JoinWait.waiting || p.state == JoinWait.joined || !_inBackground()) continue;
+      if (was == p.state || p.state == JoinWait.waiting || p.state == JoinWait.joined || p.state == JoinWait.cancelling || !_inBackground()) continue;
       final t = ownJoinText(p);
       unawaited(_show('join-${p.request}', t.title, t.body).then((ok) {
         if (!ok) _joins[p.request] = JoinWait.waiting; // told at the next look

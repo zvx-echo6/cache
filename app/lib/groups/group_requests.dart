@@ -260,6 +260,9 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
       case JoinWait.rejected:
         title = 'Not accepted';
         body = 'A member of $asked said no, so you were not added.';
+      case JoinWait.cancelling:
+        title = 'Request cancelled';
+        body = 'You cancelled your request to join $asked. Nobody can let this device in with it now.';
       case JoinWait.expired:
         title = 'Nobody answered';
         body = 'Nobody in $asked said yes in time. Ask a member to try again.';

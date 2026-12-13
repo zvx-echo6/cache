@@ -360,10 +360,14 @@ enum JoinWait {
   waiting,
   joined,
   rejected,
-  expired;
+  expired,
+
+  /// This device cancelled it (`group_join_dismiss`) and the engine is withdrawing it at the group: it is not waiting any more.
+  cancelling;
 
   static JoinWait parse(Object? v) => switch (v) {
     'joined' => joined,
+    'cancelling' => cancelling,
     'rejected' => rejected,
     'expired' => expired,
     _ => waiting,

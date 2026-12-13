@@ -85,10 +85,29 @@ class _SharingSheetState extends State<_SharingSheet> {
 
   GroupsMapState get state => widget.state;
 
+  /// "Share again now" on the one paused group ended its own pause, and the pause over every group still holds it: the sheet stays open
+  /// and offers Resume all groups.
+  bool _stay = false;
+
+  Future<void> _resumeOne(String id) async {
+    if (!await state.groups.resume(id)) _stay = true;
+  }
+
+  /// "Resume all groups" (the one action here that ends the pause over every group): once, however many groups it frees.
+  Future<void> _resumeAll(List<String> ids) async {
+    var done = false;
+    await _each(ids, (_) async {
+      if (done) return;
+      await state.groups.resumeAll();
+      done = true;
+    });
+  }
+
   Future<void> _each(List<String> ids, Future<void> Function(String id) f) async {
     setState(() {
       _busy = true;
       _failed = const [];
+      _stay = false;
     });
     final failed = <String>[];
     for (final id in ids) {
@@ -99,8 +118,12 @@ class _SharingSheetState extends State<_SharingSheet> {
       }
     }
     if (!mounted) return;
-    if (failed.isEmpty) {
+    if (failed.isEmpty && !_stay) {
       Navigator.of(context).pop();
+      return;
+    }
+    if (failed.isEmpty) {
+      setState(() => _busy = false);
       return;
     }
     setState(() {
@@ -121,6 +144,7 @@ class _SharingSheetState extends State<_SharingSheet> {
         final names = [for (final g in mine) g.name];
         final sharingIds = [for (final g in mine) if (g.sharing.isSharing) g.id];
         final pausedIds = [for (final g in mine) if (g.sharing.isPaused) g.id];
+        final heldAll = pausedIds.any(state.groups.heldByAll);
         final byId = {for (final g in state.groups.groups) g.id: g.name};
         final failedNames = [for (final id in _failed) byId[id] ?? 'a group'];
         Widget action(String key, IconData icon, String title, List<String> ids, Future<void> Function(String id) f) => ListTile(
@@ -171,8 +195,23 @@ class _SharingSheetState extends State<_SharingSheet> {
                   action('sheet-pause-hour', Icons.pause_circle_outline, 'Pause for 1 hour', sharingIds, (id) => state.groups.pause(id, now.add(const Duration(hours: 1)))),
                   action('sheet-pause-tomorrow', Icons.bedtime_outlined, 'Until 8 AM tomorrow', sharingIds, (id) => state.groups.pause(id, now.toLocalTomorrow())),
                 ],
-                if (pausedIds.isNotEmpty)
-                  action('sheet-resume', Icons.play_circle_outline, pausedIds.length > 1 ? 'Resume all groups' : 'Share again now', pausedIds, state.groups.resume),
+                if (heldAll)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(allPausedLine(state.groups.allPaused?.until, now), key: const ValueKey('sheet-all-paused'), style: TextStyle(color: k.secondary)),
+                  ),
+                if (pausedIds.length > 1 || heldAll)
+                  ListTile(
+                    key: const ValueKey('sheet-resume'),
+                    contentPadding: EdgeInsets.zero,
+                    minTileHeight: 56,
+                    enabled: !_busy,
+                    leading: const Icon(Icons.play_circle_outline),
+                    title: const Text('Resume all groups'),
+                    onTap: () => _resumeAll(pausedIds),
+                  )
+                else if (pausedIds.isNotEmpty)
+                  action('sheet-resume', Icons.play_circle_outline, 'Share again now', pausedIds, _resumeOne),
                 action('sheet-stop', Icons.location_off_outlined, 'Stop sharing', [for (final g in mine) g.id], state.groups.stop),
               ],
             ),
