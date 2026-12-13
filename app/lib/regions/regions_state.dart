@@ -2098,7 +2098,7 @@ class RegionsState extends ChangeNotifier {
   /// inside [updateRegion] ([only]). An automatic run does nothing from 1 to 8 AM (the phone's local time) and follows the mobile data
   /// setting for downloads (DataPolicy.blocksDownload, settings/data_policy.dart); [anyway] is the person's "Update now".
   Future<void> backfillOutlines({String? only, bool anyway = false, bool automatic = true}) async {
-    if (plat.isWeb || _backfilling) return;
+    if (_backfilling) return;
     if (automatic) {
       final h = _clock().hour;
       if (h >= 1 && h < 8) return;
