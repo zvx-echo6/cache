@@ -3422,3 +3422,58 @@ fn an_invite_to_a_linked_device_lasts_a_restart_of_both() {
         x.close();
     }
 }
+
+/// A member that was away when sharing went off is told when it is heard from again: the device owes its own state to a member back
+/// after 30 minutes or more of silence (the Off notice is not repeated otherwise, and the others no longer pass on one that old), so it
+/// does not keep showing the old place.
+#[test]
+fn a_member_away_when_sharing_went_off_is_told_off_when_it_is_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, _, _]) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    for e in [&a, &b, &c] {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+        call(e, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    }
+    report(&a, 43.61, -116.20);
+    report(&b, 43.62, -116.21);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    b.close();
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    wait("C sees A off", 30, || row_of(&c, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    // Forty minutes later B is back (every clock moved on) and shares again.
+    let later = 40 * 60 * 1000;
+    for e in [&a, &c] {
+        skew(e, later);
+    }
+    let b = engine_on(&tmp.path().join("b"), "Phone", hub);
+    skew(&b, later);
+    call(&b, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    wait("B holds A's last place", 30, || row_of(&b, &g, &a_id).is_some());
+    report(&b, 43.62, -116.21);
+    wait("B is told A is off", 60, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// Time passing alone changes what the positions say (a member not heard from for 30 minutes is last known, not live): the positions
+/// count in `status` moves then too, so an app that reads them when it moves sees it without any new message.
+#[test]
+fn the_positions_count_moves_when_a_member_becomes_last_known_without_a_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    a.close();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let rev = call(&b, "status", json!({}))["positions_rev"].as_u64().unwrap();
+    skew(&b, 31 * 60 * 1000);
+    wait("the count moves", 10, || call(&b, "status", json!({}))["positions_rev"].as_u64().unwrap() != rev);
+    assert_eq!(row_of(&b, &g, &a_id).unwrap()["state"], "last_known");
+    for x in [b, c] {
+        x.close();
+    }
+}

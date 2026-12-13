@@ -54,6 +54,9 @@ pub(super) struct Positions {
     fg: Mutex<Option<(Fix, u64)>>,
     /// Counts up whenever what `group_positions` would say changes (the app polls it in `status`).
     rev: AtomicU64,
+    /// How many held records are past the 30 minutes and pauses past their end (see [`Inner::positions_deadlines`]): when it changes,
+    /// `rev` counts up, so time passing alone (live to last known, a pause that ran out) is seen too.
+    deadlines: AtomicU64,
     /// Tests only: a fixed beat length (ms) and a fan-out, instead of `R(N)` and 3. Zero is "not set".
     beat_ms: AtomicU64,
     fanout: AtomicU64,
@@ -137,8 +140,13 @@ impl Inner {
             match pg.get_mut(&g.id()) {
                 Some(p) => {
                     let held = p.table.known().count();
-                    let others = p.table.others().len();
+                    let before = p.table.others();
+                    let others = before.len();
                     p.table.set_roster(tags);
+                    // A new member is owed this device's own record as it is now (an Off said before it came, too).
+                    for t in p.table.others().into_iter().filter(|t| !before.contains(t)) {
+                        p.beat.owe(t);
+                    }
                     if p.table.others().len() > others {
                         // A member came: it has not been told where this device is (what was sent before it was in the group is not what it
                         // holds), so the own record is due again, a little later so the new member has taken the group by then.
@@ -265,6 +273,10 @@ impl Inner {
             }
             let now = self.code_now();
             let due = self.positions_due(now);
+            let d = self.positions_deadlines(now / 1000);
+            if self.groups.pos.deadlines.swap(d, Ordering::Relaxed) != d {
+                self.groups.pos.bump();
+            }
             self.positions_flush(false);
             for gid in due {
                 self.run_beat(gid, now).await;
@@ -275,6 +287,27 @@ impl Inner {
                 _ = self.groups.pos.wake.notified() => {}
             }
         }
+    }
+
+    /// What time alone changes in what `group_positions` says, counted at `now` (Unix seconds): the records held that are 30 minutes old
+    /// or more (live becomes last known), the paused records whose pause ran out, and this device's groups paused now.
+    fn positions_deadlines(&self, now: u64) -> u64 {
+        let mut n: u64 = 0;
+        {
+            let pg = self.groups.pos.groups.lock().unwrap();
+            for p in pg.values() {
+                for (_, pos) in p.table.known() {
+                    if now.saturating_sub(unix_time(pos.t)) >= MAX_AGE_S {
+                        n += 1;
+                    }
+                    if pos.pause_until().is_some_and(|u| u <= now) {
+                        n += 1 << 20;
+                    }
+                }
+            }
+        }
+        let s = self.groups.saved.lock().unwrap();
+        n + ((s.groups.iter().filter(|g| matches!(s.share_state(&g.id(), now), ShareState::Paused { .. })).count() as u64) << 40)
     }
 
     /// The next beat of a group: the next slot after `base` (and after `now`), moved by a fresh jitter. Returns (slot, send time).
@@ -460,13 +493,15 @@ impl Inner {
         let mut pg = pos.groups.lock().unwrap();
         let Some(p) = pg.get_mut(&gid) else { return };
         pos.received.fetch_add(1, Ordering::Relaxed);
-        let first = p.table.get(&tag).is_none();
+        // The first word from a member, or the first after 30 minutes or more of silence (it was away, and may have missed a change: an
+        // Off said to a few members, a pause): it is owed this device's own record as it is now.
+        let now_s = self.code_now() / 1000;
+        let back = p.table.get(&tag).is_none_or(|pos| now_s.saturating_sub(unix_time(pos.t)) >= MAX_AGE_S);
         if p.table.ingest_signed(&records, self.code_now() / 1000) > 0 {
             pos.bump();
             p.dirty = true;
-            // The first word from a member: it holds the group now, so what this device sent it before (if anything) may have been lost.
-            if first && p.table.get(&tag).is_some() {
-                p.beat.last = None;
+            if back && p.table.get(&tag).is_some_and(|pos| now_s.saturating_sub(unix_time(pos.t)) < MAX_AGE_S) {
+                p.beat.owe(tag);
             }
         }
     }

@@ -2,7 +2,7 @@
 //! every time is a parameter.
 
 use crate::bundle::{MemberTag, Record, Table, MAX_AGE_S};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use crate::position::{own_record, rel_time, Fix, LastSent, Position, SenderState};
 use crate::roster::GroupId;
 use crate::store::{Precision, ShareState};
@@ -122,12 +122,15 @@ pub struct Beat {
     beats: u32,
     /// Per peer with an open link: the beat of the last swap, and the Unix time of the last question about it.
     swaps: HashMap<MemberTag, (u32, u64)>,
+    /// Members owed this device's own record as it is now: every other member when sharing goes off (the Off notice is given to all of
+    /// them, a fan-out a beat, not to one fan-out only), and a member that comes back after a long silence or is new ([`Beat::owe`]).
+    owed: BTreeSet<MemberTag>,
 }
 
 impl Beat {
     /// `seed` starts the round-robin somewhere different on each device (for example from the slot hash).
     pub fn new(seed: u64) -> Self {
-        Self { last: None, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new() }
+        Self { last: None, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new(), owed: BTreeSet::new() }
     }
 
     /// Whether to swap whole position tables with `peer` now, over a link that is open: yes on the first ask after the link opens,
@@ -145,6 +148,18 @@ impl Beat {
         due
     }
 
+    /// `peer` is owed this device's own record as it is now (its sharing state, and its place when sharing): it came back after a
+    /// silence long enough that it may have missed a change (Off said once to a few members, a pause), or it is new. It is sent to it
+    /// at the next beat that has the record, besides the usual targets.
+    pub fn owe(&mut self, peer: MemberTag) {
+        self.owed.insert(peer);
+    }
+
+    /// Members still owed the own record.
+    pub fn owed(&self) -> impl Iterator<Item = &MemberTag> {
+        self.owed.iter()
+    }
+
     /// The link to `peer` closed: the next open swaps at once.
     pub fn link_closed(&mut self, peer: &MemberTag) {
         self.swaps.remove(peer);
@@ -153,38 +168,66 @@ impl Beat {
     /// One beat at `now` (Unix seconds). Returns the bundles to send, each with its target; the caller frames them with a
     /// [`crate::bundle::Header`] and sends them.
     ///
-    /// - Off: nothing at all, except one notice that sharing is off (so members see "not sharing", not "waiting for location"). It goes
-    ///   when the last thing sent was not already "off", and when nothing was sent yet (joined with sharing off, a member came that has
-    ///   not been told, or the engine restarted). It is the same 14-byte Off record, with no place in it.
+    /// - Off: nothing at all, except the notice that sharing is off (so members see "not sharing", not "waiting for location", and drop
+    ///   the last pin). It is made when the last thing sent was not already "off", and when nothing was sent yet (joined with sharing off,
+    ///   or the engine restarted); then every other member is owed it, and it is given to a fan-out of them a beat (the same record each
+    ///   time) until each was sent it, and again to a member owed it later ([`Beat::owe`]). It is the 14-byte Off record, with no place.
+    /// - A member owed the own record ([`Beat::owe`]) gets it besides the beat's targets (the own record is made anew for it).
     /// - Own record due (see [`own_record`]): it goes first in every bundle.
     /// - Otherwise a bundle is sent only if the table holds news.
     pub fn run(&mut self, table: &mut Table, i: &Inputs) -> Vec<(MemberTag, Vec<Record>)> {
         let Inputs { share, fix, precision, one_hop, pick, now } = *i;
         table.next_beat();
         self.beats = self.beats.wrapping_add(1);
-        let own: Option<Position> = if share == ShareState::Off {
-            // The one notice: the last thing sent was not already "off", or nothing was sent yet (no member holds a word from this device).
-            match (self.last.as_ref(), rel_time(now)) {
+        let others = table.others();
+        self.owed.retain(|t| others.contains(t));
+        if share == ShareState::Off {
+            // A new notice (the last thing sent was not already "off", or nothing was sent yet): every other member is owed it.
+            let fresh = match (self.last.as_ref(), rel_time(now)) {
                 (Some(l), Some(t)) if l.state != SenderState::Off => Some(Position::off(t)),
                 (None, Some(t)) => Some(Position::off(t)),
-                _ => return Vec::new(),
+                _ => None,
+            };
+            let off = match fresh {
+                Some(p) if self.last.is_none_or(|l| now > l.at) => {
+                    self.last = Some(LastSent::of(&p, now));
+                    self.owed = others.iter().copied().collect();
+                    p
+                }
+                // The notice made before, given to the members still owed it (the same record: its time is when it was made).
+                _ => match self.last.as_ref().filter(|l| l.state == SenderState::Off).and_then(|l| rel_time(l.at)) {
+                    Some(t) if !self.owed.is_empty() => Position::off(t),
+                    _ => return Vec::new(),
+                },
+            };
+            let owed: Vec<MemberTag> = self.owed.iter().copied().collect();
+            let targets = pick_targets_n(&owed, one_hop, pick, &mut self.cursor, self.max_fanout);
+            for t in &targets {
+                self.owed.remove(t);
             }
-        } else {
-            own_record(share, fix.as_ref(), precision, self.last.as_ref(), now)
-        };
+            return targets.into_iter().map(|t| (t, table.bundle_for(&t, Some(&off), now))).collect();
+        }
+        // A member owed the own record: it is made anew (as when nothing was sent yet).
+        let last = if self.owed.is_empty() { self.last.as_ref() } else { None };
+        let own: Option<Position> = own_record(share, fix.as_ref(), precision, last, now);
         // Never two own records in one second: a record's time is in whole seconds and an equal time does not replace one already held,
         // so a change made just after a send (a pause right after a fix) waits for the next beat instead of being lost.
         let own = own.filter(|_| self.last.is_none_or(|l| now > l.at));
         if own.is_none() && !table.has_news() {
             return Vec::new();
         }
-        let others = table.others();
         if others.is_empty() {
             return Vec::new();
         }
-        let targets = pick_targets_n(&others, one_hop, pick, &mut self.cursor, self.max_fanout);
+        let mut targets = pick_targets_n(&others, one_hop, pick, &mut self.cursor, self.max_fanout);
         if let Some(p) = &own {
             self.last = Some(LastSent::of(p, now));
+            // The members owed it get it too.
+            for t in std::mem::take(&mut self.owed) {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
         }
         targets
             .into_iter()
@@ -318,10 +361,11 @@ mod tests {
         let mut b = Beat::new(0);
         let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
         let ex = Precision::Exact;
-        // Off: the one notice (nothing was sent yet), then nothing, even with news waiting.
+        // Off: the notice (nothing was sent yet) to a fan-out, then to the one member left, then nothing, even with news waiting.
         t.ingest(&[Record { tag: tg(1), pos: Position::sharing(1, 1, (NOW - EPOCH_2026) as u32, 1, ex) }], NOW);
         assert_eq!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW - 100)).len(), 3);
-        assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW - 99)).is_empty());
+        assert_eq!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW - 99)).len(), 1);
+        assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW - 98)).is_empty());
         // Sharing: three bundles, own first.
         let out = b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 1));
         assert_eq!(out.len(), 3);
@@ -345,9 +389,10 @@ mod tests {
     }
 
     #[test]
-    fn turning_sharing_off_sends_one_notice_and_so_does_a_device_that_never_shared() {
+    fn turning_sharing_off_tells_each_member_once_and_so_does_a_device_that_never_shared() {
         let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
-        // Never shared (joined with sharing off): one Off notice with no place in it, then nothing however many beats.
+        // Never shared (joined with sharing off): an Off notice with no place in it, to a fan-out of the four others and then to the
+        // fourth, then nothing however many beats.
         let mut t = Table::new(tg(0), (0..5).map(tg));
         let mut b = Beat::new(0);
         let out = b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW));
@@ -356,16 +401,18 @@ mod tests {
             assert_eq!((r.len(), r[0].tag, r[0].pos.state, r[0].pos.fix()), (1, tg(0), SenderState::Off, None));
             assert_eq!((r[0].pos.lat, r[0].pos.lon, r[0].pos.accuracy), (0, 0, 0));
         }
-        for i in 1..5 {
+        assert_eq!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 1)).len(), 1);
+        for i in 2..5 {
             assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + i)).is_empty());
         }
-        // Shared, then off: one notice (no fix) to the targets, then silence.
+        // Shared, then off: the notice (no fix) to the targets, then to the member left, then silence.
         assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 40)).len(), 3);
         let out = b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 50));
         assert_eq!(out.len(), 3);
         for (_, r) in &out {
             assert_eq!((r[0].tag, r[0].pos.state, r[0].pos.fix()), (tg(0), SenderState::Off, None));
         }
+        assert_eq!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 59)).len(), 1);
         for i in 0..5 {
             assert!(b.run(&mut t, &inp(ShareState::Off, Some(fix), NOW + 60 + i)).is_empty());
         }
@@ -692,5 +739,38 @@ mod tests {
         // The swap helps most in the middle beats.
         assert!(near_ii[2] >= near_i[2] + 5.0 && near_ii[3] >= near_i[3] + 7.0, "swap gain: {near_i:.1?} vs {near_ii:.1?}");
         assert!(ii.iter().all(|r| r.snaps == 400), "every one of 200 members has 2 links, each swapped once in 8 beats");
+    }
+
+    #[test]
+    fn off_is_told_to_every_member_once_and_again_to_one_that_comes_back() {
+        let mut t = Table::new(tg(0), (0..9).map(tg));
+        let mut b = Beat::new(0);
+        let mut told: Vec<MemberTag> = Vec::new();
+        let mut times = std::collections::BTreeSet::new();
+        for i in 0..5 {
+            for (to, recs) in b.run(&mut t, &inp(ShareState::Off, None, NOW + i)) {
+                assert_eq!(recs[0].tag, tg(0));
+                assert_eq!(recs[0].pos.state, SenderState::Off);
+                times.insert(recs[0].pos.t);
+                told.push(to);
+            }
+        }
+        told.sort();
+        assert_eq!(told, (1..9).map(tg).collect::<Vec<_>>(), "each of the 8 others once");
+        assert_eq!(times.len(), 1, "the same notice each time");
+        // A member that comes back is told again, alone.
+        b.owe(tg(4));
+        let out = b.run(&mut t, &inp(ShareState::Off, None, NOW + 10));
+        assert_eq!(out.iter().map(|(to, _)| *to).collect::<Vec<_>>(), vec![tg(4)]);
+        assert!(b.run(&mut t, &inp(ShareState::Off, None, NOW + 11)).is_empty());
+        // Sharing: a member owed the own record gets it besides the fan-out, and the record is made anew.
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        b.max_fanout = 1;
+        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 20)).len(), 1);
+        assert!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 21)).is_empty(), "not due");
+        b.owe(tg(7));
+        let out = b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 22));
+        assert!(out.iter().any(|(to, r)| *to == tg(7) && r[0].tag == tg(0) && r[0].pos.fix() == Some((fix.lat, fix.lon))), "{out:?}");
+        assert_eq!(b.owed().count(), 0);
     }
 }
