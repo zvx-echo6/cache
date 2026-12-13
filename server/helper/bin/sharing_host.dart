@@ -366,8 +366,9 @@ class SharingHost {
   }
 
   /// The fixed location was removed: the engine drops the position it holds at once (so no beat sends the old place for the minutes
-  /// it would still count as fresh) and closes the groups' location events. An engine from before `group_clear_position` says it does
-  /// not know the call; that is only logged.
+  /// it would still count as fresh) and closes the groups' location events. With no engine running there is nothing to drop. When the
+  /// engine could not be told, the removal is reported as failed (the fixed location is gone here, but the engine would still give the
+  /// old place for up to ten minutes): the person tries again.
   Future<void> _clearReported() async {
     final c = _core;
     if (c == null) return;
@@ -375,6 +376,8 @@ class SharingHost {
       await c.call('group_clear_position');
     } catch (e) {
       log?.call('sharing: the engine could not be told the fixed location was removed: $e');
+      throw const CacheSearchException(
+          'location_not_cleared', 'The location was removed here, but Cache could not stop sharing the last one yet. Try Remove location again.');
     }
   }
 

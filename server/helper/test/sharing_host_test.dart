@@ -936,9 +936,14 @@ void main() {
     expect(reports(), hasLength(5));
     expect(c.names('group_clear_position'), isEmpty, reason: 'setting a place never clears the engine\'s');
 
+    // the engine could not drop it: Remove location says it failed (the engine would still give the old place)
+    c.failures['group_clear_position'] = const CacheSearchException('sync', 'busy');
+    await expectLater(call('device_location_clear'), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'location_not_cleared')));
+    c.failures.remove('group_clear_position');
+
     // cleared: the engine drops the position it holds at once; nothing more, even with a group on
     await call('device_location_clear');
-    expect(c.names('group_clear_position'), hasLength(1));
+    expect(c.names('group_clear_position'), hasLength(2));
     c.groupRows = [row('g1', 'sharing')];
     now = now.add(const Duration(minutes: 30));
     await settle();
