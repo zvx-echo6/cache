@@ -4065,3 +4065,41 @@ fn a_code_for_a_group_held_already_says_so() {
         x.close();
     }
 }
+
+/// A linked device's invite whose roster hash does not read is refused, never taken without the check of the group it names.
+#[test]
+fn a_linked_invite_with_an_unreadable_roster_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let (_, d_id) = link(&a, &d, "Desk", "Dancer");
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let mut sent = Value::Null;
+    wait("the invite reached D", 60, || match a.call("group_add_linked", &json!({"group": g, "peer": d_id})) {
+        Ok(v) => {
+            sent = v;
+            true
+        }
+        Err(_) => false,
+    });
+    let invite = sent["invite"].as_str().unwrap().to_string();
+    wait("D lists the invite", 30, || !invites_of(&d).is_empty());
+    d.close();
+    let file = tmp.path().join("d/group-invites.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let ins = saved["in"].as_array_mut().unwrap();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert_eq!(ins[0]["roster"].as_str().map(str::len), Some(64), "{ins:?}");
+    ins[0]["roster"] = json!("not a roster hash");
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let r = d.call("group_answer", &json!({"invite": invite, "join": true}));
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("does not check out")), "{r:?}");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(group_of(&d, &g).is_none());
+    assert_eq!(members_of(&a, &g), 3);
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}

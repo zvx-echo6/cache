@@ -83,6 +83,9 @@ const STALE_INVITE: &str = "this invite is too old to check: ask for a fresh inv
 pub(super) enum Anchor {
     /// A code's link or QR, Nearby, a linked device: the group and the hash of its roster when the invite was made.
     Full { group: GroupId, roster: cache_groups::roster::Hash },
+    /// A Nearby or linked invite from an older inviter, which sends no roster hash: the group only. The rosters given must be that
+    /// group's; nothing older than the roster that added this device is checked against the invite.
+    Group(GroupId),
     /// A typed code: 20 bits of [`code_tag`] over the group and that roster's hash (the code's fifth group of four characters). It
     /// catches an answer from another group or a substituted list by accident; it is short to type, not proof against a forger.
     Tag(u32),
@@ -108,6 +111,7 @@ impl Anchor {
     pub fn group(&self) -> Option<GroupId> {
         match self {
             Self::Full { group, .. } => Some(*group),
+            Self::Group(group) => Some(*group),
             Self::Tag(_) => None,
         }
     }
@@ -117,6 +121,7 @@ impl Anchor {
     pub fn text(&self) -> String {
         match self {
             Self::Full { group, roster } => format!("{}{}", hex(group), hex(roster)),
+            Self::Group(group) => format!("group:{}", hex(group)),
             Self::Tag(t) => format!("tag:{}", tag_chars(*t)),
         }
     }
@@ -127,15 +132,24 @@ impl Anchor {
         if let Some(t) = s.strip_prefix("tag:") {
             return tag_of_chars(t).map(Self::Tag).ok_or_else(bad);
         }
+        if let Some(g) = s.strip_prefix("group:") {
+            return unhex::<16>(g).map(Self::Group).map_err(|_| bad());
+        }
         if s.len() != 96 || !s.is_ascii() {
             return Err(bad());
         }
         Ok(Self::Full { group: unhex::<16>(&s[..32]).map_err(|_| bad())?, roster: unhex::<32>(&s[32..]).map_err(|_| bad())? })
     }
 
-    /// From an invite's group id and roster hash (hex; an older inviter sends no roster: no anchor).
-    fn of_hex(group: &str, roster: &str) -> Option<Self> {
-        Some(Self::Full { group: unhex::<16>(group).ok()?, roster: unhex::<32>(roster).ok()? })
+    /// From a Nearby or linked invite's group id and roster hash (hex). An older inviter sends no roster: the group only
+    /// ([`Anchor::Group`]). A group or a roster hash that does not read fails: the invite is refused, never taken unchecked.
+    fn of_invite(group: &str, roster: &str) -> Result<Self> {
+        let bad = || anyhow!("that invite does not check out (its group is unreadable)");
+        let group = unhex::<16>(group).map_err(|_| bad())?;
+        if roster.is_empty() {
+            return Ok(Self::Group(group));
+        }
+        Ok(Self::Full { group, roster: unhex::<32>(roster).map_err(|_| bad())? })
     }
 
     /// The roster of `chain` it names, when the chain still holds it; never a roster of another group.
@@ -143,6 +157,8 @@ impl Anchor {
         let group = chain.head().group;
         match *self {
             Self::Full { group: g, roster } => (g == group && chain.by_hash(&roster).is_some()).then_some(roster),
+            // Names no roster ([`Inner::take_group_new`] checks only the group).
+            Self::Group(_) => None,
             // The oldest that fits: every change after it is checked.
             Self::Tag(t) => chain.rosters().iter().map(|r| r.hash()).find(|h| code_tag(&group, h) == t),
         }
@@ -394,7 +410,15 @@ impl Groups {
             .joining
             .into_iter()
             .filter(|j| j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000))
-            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name, asks_in: None, anchor: j.anchor.as_deref().and_then(|a| Anchor::parse(a).ok()) })
+            .map(|j| {
+                // A request whose invite no longer reads is never followed unchecked: a waiting one ends as one that ran out.
+                let anchor = j.anchor.as_deref().map(Anchor::parse).transpose();
+                let mut state = requests::joining_state(&j.state);
+                if anchor.is_err() && state == "waiting" {
+                    state = "expired";
+                }
+                requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state, group: j.group, by_name: j.by_name, asks_in: None, anchor: anchor.ok().flatten() }
+            })
             .collect();
         let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
         // The names members gave, kept with each group, so a member this device is not linked to is named in what it shows.
@@ -1595,7 +1619,10 @@ impl Inner {
                 if a.group().is_some_and(|g| g != head.group) {
                     bail!("that is not the group this device was invited to");
                 }
-                Some(a.named_in(&chain).ok_or_else(|| anyhow!(STALE_INVITE))?)
+                match a {
+                    Anchor::Group(_) => None,
+                    _ => Some(a.named_in(&chain).ok_or_else(|| anyhow!(STALE_INVITE))?),
+                }
             }
             None => None,
         };
@@ -1690,7 +1717,7 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, secret, expires_ms: expires, strikes: 0, gen });
     let i2 = inner.clone();
     inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
-    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
+    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Group(_) => None, Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
 }
 
 /// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
@@ -1791,8 +1818,11 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         let mut v = inner.groups.invites_in.lock().unwrap();
         v.retain(|i| now < i.expires_ms);
         let i = v.iter().find(|i| i.id == id).ok_or_else(|| anyhow!("that invite is not there any more"))?;
-        (i.admin_dest.clone(), i.key, Anchor::of_hex(&i.group, &i.roster))
+        (i.admin_dest.clone(), i.key, Anchor::of_invite(&i.group, &i.roster))
     };
+    // A join is checked against what the invite named; an invite whose group or roster hash does not read is refused (declining it
+    // needs neither).
+    let anchor = if join { Some(anchor?) } else { None };
     // Join, for a group this device holds already: said so, and nothing is asked; the invite is done with.
     if let Some(g) = anchor.and_then(|a| a.group()).filter(|g| join && inner.groups.saved.lock().unwrap().get(g).is_some()) {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
