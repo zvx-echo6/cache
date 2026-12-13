@@ -169,7 +169,8 @@ class UseMyLocationRow extends StatelessWidget {
       final blocked = location.permission == LocationPermissionState.deniedForever || location.problem == LocationProblem.permissionBlocked;
       final serviceOff = location.problem == LocationProblem.serviceOff;
       if (linuxUi) {
-        if (insecure || blocked || serviceOff) {
+        final browserBlocked = webLocationBlocked(location);
+        if (insecure || browserBlocked || serviceOff) {
           return SettingsRow(
             key: const ValueKey('use-my-location-row'),
             title: 'Use my location',
@@ -177,7 +178,7 @@ class UseMyLocationRow extends StatelessWidget {
               Part(
                 insecure
                     ? 'Needs a secure address'
-                    : blocked
+                    : browserBlocked
                     ? 'Blocked in this browser'
                     : 'This computer cannot find its location',
                 Tone.warn,
@@ -186,14 +187,14 @@ class UseMyLocationRow extends StatelessWidget {
             trailing: RowButton(
               label: insecure
                   ? 'Why?'
-                  : blocked
+                  : browserBlocked
                   ? 'How to allow'
                   : 'Try again',
               onPressed: insecure
                   ? () => showNeedsSecureAddress(context)
-                  : blocked
+                  : browserBlocked
                   ? () => showHowToAllow(context)
-                  : () => location.setEnabled(true),
+                  : () => location.request(explain: () => showLocationPrePrompt(context)),
             ),
           );
         }

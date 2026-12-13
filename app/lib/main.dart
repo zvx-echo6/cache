@@ -146,6 +146,7 @@ import 'weather/alert_notifier.dart';
 import 'weather/alert_watch.dart';
 import 'weather/background.dart';
 import 'weather/browser_notification.dart';
+import 'weather/desktop_alert_client.dart';
 import 'weather/foreground_updates.dart';
 import 'weather/weather_files.dart';
 import 'weather/live_core.dart';
@@ -390,6 +391,8 @@ class _CacheAppState extends State<CacheApp> {
       return null;
     },
     notifier: LocalAlertNotifier.instance,
+    desktopAlerts: plat.isWeb && isDesktopAlertOrigin(Uri.base) ? DesktopAlertClient(HttpTransport(),
+      canNotifyInTab: browserAlertPermissionGranted, notifyInTab: LocalAlertNotifier.instance.showDesktopNotice) : null,
     onPlacesChanged: () => appActions.publishWatch(),
     told: plat.isWeb ? ToldStore.appFs(_appFs) : ToldStore.lazy(() async => File('${await appSupportPath()}/alerts_told.json')),
   )..placeAlerts = placeAlerts;

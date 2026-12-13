@@ -101,7 +101,7 @@ SnackBar webLocationSnack(LocationProblem? problem, {VoidCallback? onHowToAllow,
   return SnackBar(
     content: Text(text),
     action: switch (problem) {
-      LocationProblem.permissionBlocked => SnackBarAction(label: 'How to allow', onPressed: onHowToAllow ?? () {}),
+      LocationProblem.permissionBlocked || LocationProblem.permissionDenied => SnackBarAction(label: 'How to allow', onPressed: onHowToAllow ?? () {}),
       LocationProblem.serviceOff => SnackBarAction(label: 'Try again', onPressed: onTryAgain ?? () {}),
       _ => null,
     },

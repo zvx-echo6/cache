@@ -651,7 +651,7 @@ fn app_log(app: &App, method: &str, path: &str, body: &[u8]) -> Option<Reply> {
     })
 }
 
-async fn api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
+async fn api(app: &App, method: &str, path: &str, query: &str, body: &[u8], local_desktop: bool) -> Reply {
     if let Some(r) = linked_folders(app, method, path, body).await {
         return r;
     }
@@ -686,6 +686,9 @@ async fn api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) -> R
             let parsed: Result<Value, _> = serde_json::from_slice(body);
             let Ok(req) = parsed else { return Reply::error(400, "bad_json", "the body is not JSON") };
             let Some(op) = req["op"].as_str() else { return Reply::error(400, "bad_json", "\"op\" (string) is required") };
+            if op.starts_with("desktopAlerts.") && !local_desktop {
+                return Reply::error(403, "forbidden", "Open Cache on localhost to control this desktop's notifications.");
+            }
             let args = match &req["args"] {
                 Value::Null => json!({}),
                 a @ Value::Object(_) => a.clone(),
@@ -713,8 +716,9 @@ async fn api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) -> R
 /// The script added to every HTML page under /zim/. The page runs in a sandboxed frame (no origin), so the app cannot reach into
 /// it: the script tells the app where the frame is and what the page is called, takes "back" and "forward" from it, and sends
 /// a click on a link that leaves the ZIM to the app, which opens it in a new tab. Links inside the ZIM are left to the browser.
-const ZIM_FRAME_SCRIPT: &str = r#"<script>(function(){
+const ZIM_FRAME_SCRIPT: &str = concat!(r#"<script>(function(){
 var post=function(m){try{parent.postMessage(m,'*')}catch(e){}};
+"#, include_str!("zim_frame_find.js"), r#"
 var report=function(){post({cacheZim:'page',href:location.pathname+location.search+location.hash,title:document.title||''})};
 addEventListener('load',report);addEventListener('hashchange',report);addEventListener('popstate',report);
 addEventListener('message',function(e){if(e.source!==parent||!e.data)return;if(e.data.cacheZim==='back')history.back();else if(e.data.cacheZim==='forward')history.forward()});
@@ -723,7 +727,7 @@ var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a||e.defau
 var u;try{u=new URL(a.href,location.href)}catch(x){return}
 if(u.origin===location.origin&&(u.protocol==='https:'||u.protocol==='http:'))return;
 e.preventDefault();if(u.protocol==='https:'||u.protocol==='http:'||u.protocol==='mailto:')post({cacheZim:'external',url:u.href})},true);
-})();</script>"#;
+})();</script>"#);
 
 /// The tag that loads the storage stand-in (`app/assets/reader/zim_storage.js`, one copy for the server and the phones). The sandboxed
 /// frame has no origin, so the browser denies the page IndexedDB and Web Storage; the script gives it in-memory ones, always.
@@ -1066,6 +1070,10 @@ fn html(body: &'static str, head: bool) -> Reply {
 
 /// One request to one reply.
 pub async fn route(app: &App, method: &str, target: &str, cookie: Option<&str>, body: &[u8]) -> Reply {
+    route_for_peer(app, method, target, cookie, body, false).await
+}
+
+async fn route_for_peer(app: &App, method: &str, target: &str, cookie: Option<&str>, body: &[u8], local_desktop: bool) -> Reply {
     // `target` is the path and, after a `?`, the query.
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let token = cookie.and_then(token_from_cookie);
@@ -1116,9 +1124,9 @@ pub async fn route(app: &App, method: &str, target: &str, cookie: Option<&str>, 
             }
             if let (Some(t), "POST", "/api/core") = (token, method, path) {
                 let body = fresh_auth_args(app, t, body);
-                return api(app, method, path, query, &body).await;
+                return api(app, method, path, query, &body, local_desktop).await;
             }
-            api(app, method, path, query, body).await
+            api(app, method, path, query, body, local_desktop).await
         }
         ("GET" | "HEAD", _) if !signed_in => {
             // Nobody gets a file without a session: a browser navigating gets the sign-in page, an asset gets a 401.
@@ -1153,7 +1161,7 @@ pub async fn route(app: &App, method: &str, target: &str, cookie: Option<&str>, 
 /// The response body: whole, or arriving in pieces.
 type ResponseBody = UnsyncBoxBody<Bytes, std::io::Error>;
 
-async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<ResponseBody> {
+async fn handle(app: Arc<App>, req: Request<Incoming>, loopback_peer: bool) -> Response<ResponseBody> {
     let started = Instant::now();
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
@@ -1170,6 +1178,10 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<ResponseBody>
     } else {
         MAX_BODY
     };
+    let local_desktop = loopback_peer && req.headers().get(hyper::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| format!("http://{value}").parse::<hyper::Uri>().ok())
+        .is_some_and(|authority| matches!(authority.host(), Some("localhost" | "127.0.0.1" | "[::1]")));
     let reply = if signed_in && method == "POST" && path == "/api/library/upload" {
         // An upload is streamed to disk as it arrives, whatever its size: it is never collected here.
         let len = req.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
@@ -1192,7 +1204,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>) -> Response<ResponseBody>
         crate::video::serve(app.helper.clone(), &method, &path, &query, range.as_deref()).await
     } else {
         match Limited::new(req.into_body(), limit).collect().await {
-            Ok(b) => route(&app, &method, &target, cookie.as_deref(), &b.to_bytes()).await,
+            Ok(b) => route_for_peer(&app, &method, &target, cookie.as_deref(), &b.to_bytes(), local_desktop).await,
             Err(_) => Reply::empty(413),
         }
     };
@@ -1221,9 +1233,16 @@ pub async fn serve_connection<S>(app: Arc<App>, stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_connection_from(app, stream, false).await;
+}
+
+pub async fn serve_connection_from<S>(app: Arc<App>, stream: S, loopback_peer: bool)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let svc = service_fn(move |req| {
         let app = app.clone();
-        async move { Ok::<_, Infallible>(handle(app, req).await) }
+        async move { Ok::<_, Infallible>(handle(app, req, loopback_peer).await) }
     });
     let conn = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30)).serve_connection(TokioIo::new(stream), svc);
     let _ = conn.await;
@@ -1284,6 +1303,20 @@ mod tests {
         assert_eq!((v["ok"].clone(), v["result"]["version"].clone()), (json!(true), json!(crate::VERSION)));
         // whether the browser shows "Run the installer again" in Settings (`runs_as`): never set in tests, so false
         assert_eq!(v["result"]["run_installer_again"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn desktop_alerts_require_sign_in_and_a_local_desktop_connection() {
+        let d = TempDir::new("desktop-alerts");
+        let mut a = app(&d);
+        a.auth = Arc::new(Auth::new(Some(StoredPassword::new("pw").unwrap()), Sessions::load(&d.0.join("sessions.json")), true));
+        let request = br#"{"op":"desktopAlerts.set","args":{"enabled":true}}"#;
+        assert_eq!(route_for_peer(&a, "POST", "/api/core", None, request, true).await.status, 401);
+        let login = route(&a, "POST", "/auth/login", None, br#"{"password":"pw"}"#).await;
+        let cookie = login.headers.iter().find(|(k, _)| *k == "Set-Cookie").unwrap().1.split(';').next().unwrap();
+        assert_eq!(route_for_peer(&a, "POST", "/api/core", Some(cookie), request, false).await.status, 403);
+        // The authenticated local request reached the test server's missing helper.
+        assert_eq!(route_for_peer(&a, "POST", "/api/core", Some(cookie), request, true).await.status, 503);
     }
 
     /// Writes `n` bytes to `<data>/<rel>`, making the folders.

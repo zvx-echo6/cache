@@ -42,6 +42,18 @@ class _Frame implements ZimFrameHandle {
   final loads = <String>[];
   int backs = 0, forwards = 0;
   final ignored = <bool>[];
+  final queries = <String>[];
+  final steps = <bool>[];
+  late void Function(int, int) reportMatches;
+
+  @override
+  void findText(String text, void Function(int, int) onResult) {
+    queries.add(text);
+    reportMatches = onResult;
+  }
+
+  @override
+  void stepFind(bool forward) => steps.add(forward);
 
   @override
   void load(String url) => loads.add(url);
@@ -158,8 +170,31 @@ void main() {
       expect(find.byTooltip('Search this ZIM'), findsOneWidget);
       expect(find.byKey(const ValueKey('reader-page-back')), findsOneWidget);
       expect(find.byTooltip('Main page'), findsOneWidget);
-      // the page cannot be searched from outside the frame, so that one button is left out
-      expect(find.byTooltip('Find in page'), findsNothing);
+      expect(find.byTooltip('Find in page'), findsOneWidget);
+    });
+
+    testWidgets('find in the article sends text and directions to the frame and shows its match count', (tester) async {
+      await tester.pumpWidget(reader());
+      await tester.pump();
+      await tester.tap(find.byTooltip('Find in page'));
+      await tester.pump();
+      await tester.enterText(find.byType(TextField), 'river');
+      expect(frame.queries, ['river']);
+      frame.reportMatches(1, 3);
+      await tester.pump();
+      expect(find.text('1 / 3'), findsOneWidget);
+      await tester.tap(find.byTooltip('Next'));
+      await tester.tap(find.byTooltip('Previous'));
+      expect(frame.steps, [true, false]);
+      gotPage('/zim/TOKEN/$id/A/Atlanta', 'Atlanta');
+      expect(frame.queries, ['river', 'river']);
+      frame.reportMatches(0, 0);
+      await tester.pump();
+      expect(find.text('0 / 0'), findsOneWidget);
+      await tester.tap(find.byTooltip('Find in page'));
+      await tester.pump();
+      expect(frame.queries.last, isEmpty);
+      expect(find.byType(TextField), findsNothing);
     });
 
     testWidgets('with the main page when no address is given', (tester) async {

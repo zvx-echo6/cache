@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cache/app_fs.dart';
 import 'package:cache/maps/geo.dart';
 import 'package:cache/regions/area_lookup.dart';
 import 'package:cache/weather/catalogue_store.dart' show NetworkProblem;
@@ -249,6 +250,41 @@ void main() {
       final r = await c.storeAreaPolygons((await c.shard('us'))['us-id']!, maxFiles: 3);
       expect((r.stored, r.tooMany), (0, true));
       expect(Directory('${dir.path}/polygons').existsSync(), isFalse);
+    });
+
+    test('browser outline backfill keeps the marker on the server and repairs missing files', () async {
+      final serverFs = createAppFs(supportOverride: dir);
+      const polygons = '$kRegionCatalogueDir/polygons';
+      await serverFs.mkdir(AppRoot.support, polygons);
+      RegionCatalogue catalogue() => RegionCatalogue(
+        dir: () async => Directory('${dir.path}/native'),
+        serverFs: serverFs,
+        fetch: fetch,
+      );
+
+      final first = catalogue();
+      final town = (await first.shard('us'))['us-id-kimberly']!;
+      final stored = await first.storeAreaPolygons(town);
+      expect((stored.wanted, stored.stored, stored.failed), (3, 3, 0));
+      final marker = '$polygons/.done-${town.id}';
+      expect(await serverFs.exists(AppRoot.support, marker), isTrue);
+      final restarted = catalogue();
+      expect(await restarted.outlinesComplete(town), isTrue);
+
+      await serverFs.delete(AppRoot.support, '$polygons/${town.id}.geojson');
+      expect(await restarted.outlinesComplete(town), isFalse);
+      expect(await restarted.outlinesCount(town), (wanted: 3, present: 2));
+      offline = true;
+      expect((await restarted.storeAreaPolygons(town)).failed, 1);
+      expect(await serverFs.exists(AppRoot.support, marker), isFalse);
+
+      requested.clear();
+      offline = false;
+      expect((await restarted.storeAreaPolygons(town)).fetched, 1);
+      expect(requested, [endsWith('/${town.id}.geojson')]);
+      offline = true;
+      expect(await catalogue().outlinesComplete(town), isTrue);
+      expect(await catalogue().storedGeometry(town), isNotNull);
     });
   });
 }
