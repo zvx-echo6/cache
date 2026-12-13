@@ -3998,3 +3998,38 @@ fn a_removal_card_from_before_it_named_the_membership_ends_as_expired() {
         x.close();
     }
 }
+
+/// A yes to another request that comes while a cancelled request's group is being left keeps the group: D cancels B's request (approved
+/// while D was away); while D holds the group only to leave it (test hook `group-cancel-leave-delay`), C says yes to D's request through
+/// A, and D keeps the group.
+#[test]
+fn a_yes_to_another_request_while_a_cancelled_one_is_left_keeps_the_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let ask = |host: &SyncEngine| {
+        let code = call(host, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+        let r = call(&d, "group_join_code", json!({"code": code}));
+        r["request"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    };
+    let (r1, r2) = (ask(&a), ask(&b));
+    wait("C holds both requests", 60, || pending_at(&c, &r1) && pending_at(&c, &r2));
+    d.close();
+    call(&c, "group_join_answer", json!({"request": r2, "approve": true}));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let dir = tmp.path().join("d");
+    std::fs::write(dir.join("group-cancel-leave-delay"), "20000").unwrap();
+    let d = engine_on(&dir, "Dancer", hub);
+    call(&d, "group_join_dismiss", json!({"request": r2}));
+    wait("D took the group in to leave it", 60, || dir.join("group-cancel-leave-waiting").exists());
+    call(&c, "group_join_answer", json!({"request": r1, "approve": true}));
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    assert!(group_of(&d, &g).is_some(), "D still holds the group");
+    assert_eq!(members_of(&a, &g), 4, "and is still a member");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}

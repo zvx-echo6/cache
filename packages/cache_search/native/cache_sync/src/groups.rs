@@ -276,6 +276,9 @@ pub(crate) struct Groups {
     requests: Mutex<Vec<requests::Request>>,
     requests_file: PathBuf,
     joining: Mutex<Vec<requests::Joining>>,
+    /// How many times this device was let into each group (any request, invite, code or linked device), counted under the groups lock:
+    /// a cancelled request leaves the group only while it is the last admission ([`leave_unless_admitted`]).
+    admitted: Mutex<HashMap<GroupId, u64>>,
     /// `group-local.json`: the requests this device made, the groups it was taken out of, and who removed whom, kept across a restart.
     local_file: PathBuf,
     /// Devices removed from a group and the member that removed each (device id to member id), told to a member that learns of it by its roster.
@@ -434,6 +437,7 @@ impl Groups {
                 requests: Mutex::new(requests::open(&dir.join("group-requests.json"))),
                 requests_file: dir.join("group-requests.json"),
                 joining: Mutex::new(joining),
+                admitted: Mutex::new(HashMap::new()),
                 notices: Mutex::new(queue),
                 notices_file,
                 notices_busy: Mutex::new(HashSet::new()),
@@ -1545,9 +1549,9 @@ impl Inner {
         self.take_joined_new(body, asked_at, request, anchor).map(|(g, _)| g)
     }
 
-    /// [`Self::take_joined`], and whether the group is new here (this device did not hold it before: it holds it only through this
-    /// admission).
-    pub(super) fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
+    /// [`Self::take_joined`], and, when the group is new here (this device did not hold it before: it holds it only through this
+    /// admission), the admission's count ([`leave_unless_admitted`]).
+    pub(super) fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<(GroupId, Option<u64>)> {
         let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
         let (gid, new) = self.take_group_new(body, anchor)?;
         self.settle_joining(&gid, request);
@@ -1576,7 +1580,7 @@ impl Inner {
     /// A linked device hands over a group: its rosters and the key. The rosters are checked in full, this device must be in the
     /// head roster with the identity it has, and the key must be bound to one of the rosters. Says whether the group is new here (it was not held before). With the invite's [`Anchor`], the group must be
     /// the one invited to and the rosters must reach back to the roster it named ([`STALE_INVITE`] when they no longer do).
-    fn take_group_new(self: &Arc<Self>, body: &[u8], anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
+    fn take_group_new(self: &Arc<Self>, body: &[u8], anchor: Option<&Anchor>) -> Result<(GroupId, Option<u64>)> {
         let add: AddBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a group"))?;
         let chain = Chain::load(add.rosters).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
         let me = self.device.public();
@@ -1600,6 +1604,7 @@ impl Inner {
         }
         let group = head.group;
         let new;
+        let admission;
         {
             let mut s = self.groups.saved.lock().unwrap();
             new = s.get(&group).is_none();
@@ -1629,11 +1634,16 @@ impl Inner {
                 }
             }
             self.groups.save(&s)?;
+            // Counted under the groups lock, with the take: a leave that checks it under the same lock sees every admission.
+            let mut a = self.groups.admitted.lock().unwrap();
+            let n = a.entry(group).or_default();
+            *n += 1;
+            admission = new.then_some(*n);
         }
         self.learn_names(group, None, &add.names);
         self.groups_members_changed();
         self.note("Added to a group");
-        Ok((group, new))
+        Ok((group, admission))
     }
 
     /// A Cache message from a member came in as LXMF. A message id seen before (a retry) is dropped; a bundle whose header names a
@@ -2266,13 +2276,30 @@ struct KeyBody {
 /// until one takes it. Every member is an admin (see `equalize`), so any member can leave. Alone in
 /// the group, leaving just deletes it.
 fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
-    let gid = group_arg(args)?;
+    leave_if(inner, group_arg(args)?, None)
+}
+
+/// Leaves `gid` only while `admission` (from [`Inner::take_joined_new`]) is still the last time this device was let into it, checked
+/// under the groups lock with the leave: a group another request, invite or linked device let it into meanwhile is kept. Says whether
+/// it left.
+pub(super) fn leave_unless_admitted(inner: &Arc<Inner>, gid: GroupId, admission: u64) -> Result<bool> {
+    leave_if(inner, gid, Some(admission)).map(|v| v["ok"] == true && v.get("kept").is_none())
+}
+
+fn leave_if(inner: &Arc<Inner>, gid: GroupId, admission: Option<u64>) -> Result<Value> {
+    let last = || admission.is_none_or(|n| inner.groups.admitted.lock().unwrap().get(&gid) == Some(&n));
+    if !last() {
+        return Ok(json!({"ok": true, "kept": true}));
+    }
     let me = inner.device.public();
     // Every member is equal: a device that is the only admin of an older group makes the others admins first, then leaves.
     let legacy = inner.groups.saved.lock().unwrap().get(&gid).is_some_and(|g| g.chain.head().is_admin(&me) && g.chain.head().members.iter().any(|m| !m.admin));
     let _ = inner.equalize(gid);
     let (note, admins) = {
         let mut s = inner.groups.saved.lock().unwrap();
+        if !last() {
+            return Ok(json!({"ok": true, "kept": true}));
+        }
         let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
         let head = g.chain.head();
         let admins: Vec<Member> = head.members.iter().filter(|m| m.admin && m.dev != me).cloned().collect();
