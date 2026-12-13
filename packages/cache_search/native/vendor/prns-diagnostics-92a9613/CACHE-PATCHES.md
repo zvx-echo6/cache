@@ -29,3 +29,9 @@ A record of changes Cache made to this folder that must be kept (or re-applied) 
 The Linux backend keeps the live advertisement handle for at least 30 seconds between peer-triggered replacements. Multiple requests share one deadline. Stopping the radio or advertising cancels a pending refresh. A failed outbound dial also gets a 30-second cooldown before that peer may interrupt discovery again. The failure table holds at most eight peers. If another in-flight dial fails while that table is full, one shared deadline covers addresses outside the table.
 
 Both changes are local to the Linux backend. Reapply the registration changes in `linux.rs` and the failed-dial state in `linux_peer_lifecycle.rs` on a vendor update. The registration tests exercise bursts and cancellation. The lifecycle tests exercise repeat sightings, independent peers and bounded capacity.
+
+## linux-ble-peer, 2026-12-13 — recover registrations after bluetoothd restarts
+
+Keep the Linux system-bus owner watch and adapter-stream recovery in `prns-interfaces-tokio/src/bluetooth_auto/linux.rs`. Either loss signal invalidates the old GATT and advertisement handles. While the adapter is absent, retry after 1, 2 and 5 seconds, then every 10 seconds. Reconcile the previous advertising and scanning demand when the adapter returns. The Linux `bluetooth-auto` feature uses the same dbus and dbus-tokio packages as bluer. The watch observes org.freedesktop.DBus owner changes for org.bluez. Recovery opens a fresh bluer session so a re-enumerated adapter can register under its new name.
+
+The six recovery tests cover the retry schedule, loss coalescing, owner signals and advertising demand. Confirm re-registration and phone subscription against a real adapter after a bluetoothd restart when updating this patch.
