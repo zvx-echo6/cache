@@ -411,9 +411,10 @@ object CarOverlayPainter {
      * climb is never drawn on arrival (the phone sends no climb then; this holds for a trip that still carries one). */
     fun draw(
         canvas: Canvas, trip: CarTrip, width: Int, height: Int, visible: Rect?, density: Float, stable: Rect? = null, overview: Boolean = false,
-        lineShapeFilled: Boolean = LINE_SHAPE_FILLED, lineShapeInset: Float = LINE_SHAPE_INSET,
+        lineShapeFilled: Boolean = LINE_SHAPE_FILLED, lineShapeInset: Float = LINE_SHAPE_INSET, card: CarCard? = null,
     ) {
         if (!trip.guiding || overview) return
+        drawNotes(canvas, trip, card, width, height, visible, density, stable)
         val climb = if (!trip.arrived) trip.climb else null
         val ov = trip.overview
         val l = layout(width, height, visible, density, showClimb = climb != null, showMini = ov != null, stable = stable)
@@ -443,6 +444,105 @@ object CarOverlayPainter {
         }
         if (l.climb != null && climb != null) drawClimbLine(canvas, l.climb, climb, trip.imperial, pal, d, lineShapeFilled, lineShapeInset)
         if (l.mini != null && ov != null) drawMiniMap(canvas, l.mini, ov, pal, d, scale = l.mini.height() / (MINI_H * d))
+    }
+
+    // ---- the road notes: the section chip and the callout or hazard card ---------------------------------------------------
+
+    /** The section chip's height (a pill: its ends are the host card's corner, [HOST_CARD_RADIUS] is half of it), its padding
+     * and the gap under it; the card's widest, as the climb's one-line card in the host's column ([LINE_H] high, [LINE_PAD_X] in). */
+    const val NOTE_CHIP_H = 44f
+    const val NOTE_CHIP_PAD_X = 16f
+    const val NOTE_GAP = 8f
+    const val NOTE_MAX_W = 400f
+
+    /** Their text: the host's smallest size, as the climb card's, so nothing is smaller than the host's own text. */
+    const val NOTE_TEXT_SIZE = HOST_MIN_TEXT
+
+    /** The most lines a card's words take in its [LINE_H]. */
+    const val NOTE_CARD_LINES = 2
+
+    /** The column the road notes are drawn in: the top left of the visible area, [MARGIN] in, from the chip's top to the room
+     * for the card under it, and as wide as [NOTE_MAX_W] allows without reaching [keepClear] (the vehicle and the road ahead). It
+     * is inside the area the host says is free of its parts, so it never lies over the host's turn card (the maneuver and its
+     * lanes), and above the climb and the mini map. Null where that is less than [LINE_MIN_W] wide or too low for both. */
+    fun noteColumn(width: Int, height: Int, visible: Rect?, density: Float, stable: Rect? = null): RectF? {
+        val full = Rect(0, 0, width, height)
+        val area = Rect(visible ?: stable ?: full).also { it.intersect(0, 0, width, height) }
+        if (area.isEmpty) return null
+        val d = density
+        val keep = keepClear(stable ?: visible ?: full, d)
+        val left = area.left + MARGIN * d
+        val edge = area.right - MARGIN * d
+        val right = min(left + NOTE_MAX_W * d, if (left >= keep.right) edge else min(edge, keep.left))
+        val top = area.top + MARGIN * d
+        val bottom = top + (NOTE_CHIP_H + NOTE_GAP + LINE_H) * d
+        if (right - left < LINE_MIN_W * d || bottom > area.bottom) return null
+        return RectF(left, top, right, bottom)
+    }
+
+    /** [text] as lines no wider than [maxW]: broken at spaces, at most [maxLines], the last ended with an ellipsis where words
+     * are left over or a line is still too wide. */
+    fun wrapNote(text: String, paint: Paint, maxW: Float, maxLines: Int): List<String> {
+        val words = text.trim().split(' ').filter { it.isNotEmpty() }
+        val lines = mutableListOf<String>()
+        var cur = ""
+        for (w in words) {
+            val tryLine = if (cur.isEmpty()) w else "$cur $w"
+            if (cur.isEmpty() || paint.measureText(tryLine) <= maxW) {
+                cur = tryLine
+            } else {
+                lines += cur
+                cur = w
+            }
+        }
+        if (cur.isNotEmpty()) lines += cur
+        val kept = lines.take(maxLines).toMutableList()
+        if (lines.size > maxLines) kept[kept.lastIndex] = lines.drop(maxLines - 1).joinToString(" ")
+        return kept.map { fitLine(it, paint, maxW) }
+    }
+
+    private fun fitLine(s: String, paint: Paint, maxW: Float): String {
+        if (paint.measureText(s) <= maxW) return s
+        val room = maxW - paint.measureText("…")
+        val n = if (room > 0f) paint.breakText(s, true, room, null) else 0
+        return s.take(n).trimEnd() + "…"
+    }
+
+    /** The road notes for [trip]: the chip while in a section ([CarTrip.section]; never on arrival), and under its place the
+     * [card] (see [CarCardClock]: a hazard over a callout, about ten seconds). Each has its own place, so neither moves when
+     * the other comes or goes. Both are in the colors of the trip's palette, the climb card's shape (fill, outline, corner). */
+    fun drawNotes(canvas: Canvas, trip: CarTrip, card: CarCard?, width: Int, height: Int, visible: Rect?, density: Float, stable: Rect? = null) {
+        val chipText = if (trip.arrived) null else trip.section?.text
+        val shownCard = if (trip.arrived) null else card
+        if (chipText == null && shownCard == null) return
+        val col = noteColumn(width, height, visible, density, stable) ?: return
+        val d = density
+        val pal = colorsFor(trip)
+        if (chipText != null) {
+            val p = text(pal.cardText, NOTE_TEXT_SIZE * d, 600)
+            val line = wrapNote(chipText, p, col.width() - 2 * NOTE_CHIP_PAD_X * d, 1).first()
+            val r = RectF(col.left, col.top, col.left + p.measureText(line) + 2 * NOTE_CHIP_PAD_X * d, col.top + NOTE_CHIP_H * d)
+            drawCard(canvas, r, pal, d)
+            canvas.drawText(line, r.left + NOTE_CHIP_PAD_X * d, r.centerY() + NOTE_TEXT_SIZE * 0.355f * d, p)
+            drawCardEdge(canvas, r, pal, d)
+        }
+        if (shownCard != null) {
+            // A hazard is set in bold, a callout in semibold.
+            val p = text(pal.cardText, NOTE_TEXT_SIZE * d, if (shownCard.hazard) 700 else 600)
+            val lines = wrapNote(shownCard.note.text, p, col.width() - 2 * LINE_PAD_X * d, NOTE_CARD_LINES)
+            val w = (lines.maxOf { p.measureText(it) } + 2 * LINE_PAD_X * d).coerceIn(LINE_MIN_W * d, col.width())
+            val top = col.top + (NOTE_CHIP_H + NOTE_GAP) * d
+            val r = RectF(col.left, top, col.left + w, top + LINE_H * d)
+            drawCard(canvas, r, pal, d)
+            val half = NOTE_TEXT_SIZE * 0.355f * d
+            if (lines.size == 1) {
+                canvas.drawText(lines[0], r.left + LINE_PAD_X * d, r.centerY() + half, p)
+            } else {
+                canvas.drawText(lines[0], r.left + LINE_PAD_X * d, r.centerY() + half - 14f * d, p)
+                canvas.drawText(lines[1], r.left + LINE_PAD_X * d, r.centerY() + half + 14f * d, p)
+            }
+            drawCardEdge(canvas, r, pal, d)
+        }
     }
 
     /** The colors the pieces are painted in: the trip's palette (the phone's chosen theme), or [HOST_STYLE] before one came. */
