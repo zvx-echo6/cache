@@ -244,6 +244,7 @@ class LiveTimer implements OpHandler {
     log?.call('live update: $ok done, $failed failed');
     _writeStatus(ok: ok, failure: failure);
     _recordAlerts(sources, places, now);
+    await desktop?.check(_desktopViews, _now());
     return (ok: ok, failed: failed);
   }
 

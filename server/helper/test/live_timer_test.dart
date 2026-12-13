@@ -111,15 +111,15 @@ void main() {
     test('requires consent; a session loss retries, and the next tab and timer do not repeat it', () async {
       items('alerts', [item('Serious', severity: 'Severe')]);
       expect(await timer.handle('desktopAlerts.check', {}), isNull);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, isEmpty);
       await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://localhost:8443'});
       available = false;
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, isEmpty);
       available = true;
       await Future.wait([timer.handle('desktopAlerts.check', {}), timer.handle('desktopAlerts.check', {})]);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, ['Serious near Home:normal']);
       await timer.handle('desktopAlerts.set', {'enabled': false});
       expect(await timer.handle('desktopAlerts.check', {}), isNull);
@@ -133,13 +133,13 @@ void main() {
       put('preferences.json', {'popUpFor': 'none'});
       await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://localhost:8443'});
       items('alerts', [item('Unwanted')]);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, isEmpty);
       put('preferences.json', {'popUpFor': 'all', 'quiet': {'on': true, 'from': 1320, 'to': 360}});
       items('alerts', [item('Unwanted'), item('Watch'), item('Old'), {
         ...item('Cancelled'), 'app': {'message_type': 'Cancel', 'references': [{'identifier': 'Old'}]},
       }]);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, ['Watch near Home and Cabin:silent']);
     });
 
@@ -151,10 +151,10 @@ void main() {
         for (final km in [1, 65]) {'address': 'live:quakes/here/$km', 'label': 'Quake $km', 'fields': {'Distance': '$km km'}, 'distances': {'Distance': {'km': km}}},
       ]);
       await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://localhost:8443'});
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, isEmpty);
       put('place_alerts.json', {'here': {'mode': 'custom', 'kinds': ['earthquakes'], 'miles': 10}});
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, ['Quake 1 near Home:silent']);
     });
 
@@ -165,15 +165,15 @@ void main() {
       final notice = (batch['notices'] as List).single as Map;
       expect(jsonDecode(notice['payload'] as String), {'place': 'here', 'address': 'live:alerts/here/Fire warning'});
       expect((await timer.handle('desktopAlerts.claim', {}) as Map)['notices'], isEmpty);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, isEmpty);
       expect(await timer.handle('desktopAlerts.ack', {'token': batch['token'], 'shown': [0]}), isTrue);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, isEmpty);
       items('alerts', [item('Abandoned', severity: 'Severe')]);
       await timer.handle('desktopAlerts.claim', {});
       clock = clock.add(const Duration(minutes: 1));
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       expect(sent, ['Abandoned near Home:normal']);
     });
 
@@ -187,7 +187,7 @@ void main() {
       timer = LiveTimer(d, support: support, desktop: desktop, clock: () => clock);
       await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'http://127.0.0.1:8555'});
       items('alerts', [item('Fire & wind', severity: 'Severe')]);
-      await timer.handle('desktopAlerts.check', {});
+      await timer.runOnce();
       final uri = Uri.parse(link!);
       expect(uri.removeFragment().toString(), 'http://127.0.0.1:8555/');
       expect(jsonDecode(Uri.decodeComponent(link!.split('#cachealert=').last)), {'place': 'here', 'address': 'live:alerts/here/Fire & wind'});
