@@ -3917,3 +3917,43 @@ fn an_answer_that_comes_after_leaving_writes_no_address_back() {
         x.close();
     }
 }
+
+/// A member added between the moment a beat reads the members and the moment it makes its bundles is still owed the Off notice: A has
+/// sharing off, D joins while A's beat waits there (test hook `group-beat-assemble-delay`), and D is told A is off.
+#[test]
+fn a_member_added_while_a_beat_is_made_is_still_told_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, _, _]) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    for e in [&a, &b, &c] {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    wait("B and C see A off", 30, || [&b, &c].iter().all(|x| row_of(x, &g, &a_id).is_some_and(|r| r["state"] == "off")));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    call(&d, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    // B and C pass nothing on to D (test hook `group-beat-drop`): only A's own notice can tell it.
+    let d_id = id_of(&d);
+    for w in ["b", "c"] {
+        std::fs::write(tmp.path().join(w).join("group-beat-drop"), &d_id).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let dir = tmp.path().join("a");
+    std::fs::write(dir.join("group-beat-assemble-delay"), "30000").unwrap();
+    let _ = std::fs::remove_file(dir.join("group-beat-assemble-waiting"));
+    wait("A's beat waits", 30, || dir.join("group-beat-assemble-waiting").exists());
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let req = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("B holds the join", 30, || pending_at(&b, &req));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 30, || group_of(&d, &g).is_some() && members_of(&a, &g) == 4);
+    std::fs::remove_file(dir.join("group-beat-assemble-delay")).unwrap();
+    wait("D is told A is off", 90, || row_of(&d, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}

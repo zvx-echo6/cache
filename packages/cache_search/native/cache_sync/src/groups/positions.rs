@@ -398,6 +398,12 @@ impl Inner {
         // Taken again after the lookup (which waits): what is sent follows the choice, the precision and the members as they are now,
         // never as they were before it.
         let Some(snap) = self.beat_snap(&gid, now) else { return };
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::fs::read_to_string(self.dir.join("group-beat-assemble-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+            // Test hook: the beat waits here, between reading the members and making its bundles, and says so.
+            let _ = std::fs::write(self.dir.join("group-beat-assemble-waiting"), "");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
         let fix = self.groups.pos.fix_for(snap.background).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, _)| {
             if snap.precision == Precision::Approx {
                 // The cell is about 1.6 km across: no better accuracy is claimed.
@@ -427,7 +433,16 @@ impl Inner {
         let mut carried_own = false;
         let mut sends = Vec::new();
         for (tag, records) in out {
-            let Some((_, rid)) = snap.others.iter().find(|(t, _)| *t == tag) else { continue };
+            let Some((_, rid)) = snap.others.iter().find(|(t, _)| *t == tag) else {
+                // A member the beat picked that the members read before it do not list yet (added in between): a notice that sharing
+                // is off or paused stays owed to it, for the next beat.
+                if snap.share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag) {
+                    if let Some(p) = self.groups.pos.groups.lock().unwrap().get_mut(&gid) {
+                        p.beat.owe(tag);
+                    }
+                }
+                continue;
+            };
             // Each record goes with the signature of the member it is about: this device signs its own; the others' came with theirs
             // (the table passes on no record without one).
             let signed: Vec<(bundle::Record, bundle::RecordSig)> = records
