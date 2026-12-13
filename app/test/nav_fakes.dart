@@ -209,9 +209,12 @@ class FakeBackend implements MapBackend {
   List<VoiceNote> voiceNotesToReturn = [];
   final List<Map<String, dynamic>> voiceNoteOptions = [];
 
+  /// One line per [voiceNotes] call (kept out of [calls], which tests compare whole).
+  final List<String> voiceCalls = [];
+
   @override
   Future<List<VoiceNote>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async {
-    calls.add('voice_notes:$departEpochS:$travel:${hiddenPlaceIds.join(',')}');
+    voiceCalls.add('voice_notes:$departEpochS:$travel:${hiddenPlaceIds.join(',')}');
     voiceNoteOptions.add({'depart_epoch_s': departEpochS, 'travel': travel, 'hidden_place_ids': hiddenPlaceIds});
     return voiceNotesToReturn;
   }
