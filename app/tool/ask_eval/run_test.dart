@@ -1,0 +1,276 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cache/chat/local_llama_backend.dart';
+import 'package:cache/chat/system_prompt.dart';
+import 'package:cache/chat/tool_loop.dart';
+import 'package:cache/models/recommendations.dart';
+import 'package:cache/search/core_numbering.dart';
+import 'package:cache/search/core_tool_host.dart';
+import 'package:cache_llama/cache_llama.dart';
+import 'package:cache_search/cache_search.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'corpus.dart';
+import 'profile.dart';
+
+String requiredEnv(String key) =>
+    Platform.environment[key] ?? (throw ArgumentError('Missing $key'));
+
+/// Observe dispatched steps, not streamed partial names (which can repeat).
+/// A read of a web or place citation is not an offline-library visit.
+Future<Row> measure(ToolLoop loop, String question) async {
+  final elapsed = Stopwatch()..start();
+  final calls = <String>[];
+  final callMs = <int>[];
+  final liveSources = <String?>[];
+  var library = false;
+  TurnUpdate? done;
+  await for (final update in loop.ask(question)) {
+    final step = update.step;
+    if (step != null) {
+      calls.add(step.tool);
+      callMs.add(elapsed.elapsedMilliseconds);
+      if (step.tool == 'live_data') {
+        liveSources.add(step.arguments['source']?.toString());
+      }
+      if (step.tool == 'search') library = true;
+      if (step.tool == 'read') {
+        final kind = step.source?.address.split(':').first;
+        library |= const {
+          'lib',
+          'zim',
+          'zimpdf',
+          'zimcap',
+          'zimepub',
+        }.contains(kind);
+      }
+    }
+    if (update.phase == TurnPhase.done) done = update;
+  }
+  elapsed.stop();
+  return {
+    'status': done == null || done.error != null
+        ? 'error'
+        : done.chatFull
+        ? 'context_full'
+        : 'completed',
+    if (done?.error != null) 'error': done!.error,
+    'tools': calls,
+    'call_ms': callMs,
+    'live_sources': liveSources,
+    'library_attempted': library,
+    'live_attempted':
+        calls.contains('live_data') || calls.contains('web_search'),
+    'latency_ms': elapsed.elapsedMilliseconds,
+    'prompt_tokens': done?.promptTokens,
+    'generated_tokens': done?.generatedTokens,
+    'cut_short': done?.cutShort,
+    'has_answer': done?.text.isNotEmpty,
+  };
+}
+
+/// For a first-decision probe only. Stop on the first recognized tool name or
+/// visible prose. Never dispatch a tool. A prose prefix can precede a tool,
+/// so these bounded observations do not enter complete-turn metrics.
+Future<Row> firstSignal(ToolLoop loop, String question) async {
+  final timer = Stopwatch()..start();
+  final request = await loop.warmRequest();
+  (request['messages'] as List).add(loop.userMessage(question));
+  final names = {for (final tool in request['tools']) tool['function']['name']};
+  final tools = <String>[];
+  var signal = 'undecided';
+  // Bound even a malformed tool call that never becomes a parseable partial.
+  await for (final part in loop.backend.generate({
+    ...request,
+    'max_tokens': 16,
+  })) {
+    if (part.hasToolCalls && names.contains(part.toolCalls.first.name)) {
+      tools.add(part.toolCalls.first.name);
+      signal = 'tool';
+    } else if (part.content.trim().isNotEmpty) {
+      signal = 'prose_prefix';
+    } else if (!part.isFinal) {
+      continue;
+    }
+    loop.backend.stop();
+    break;
+  }
+  return {
+    'status': 'first_signal_only',
+    'signal': signal,
+    'tools': tools,
+    'dispatched': false,
+    'latency_ms': timer.elapsedMilliseconds,
+  };
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('measure Ask tool use with the local model', () async {
+    final corpus = File(requiredEnv('ASK_CORPUS'));
+    final review = Platform.environment['ASK_REVIEW'];
+    final questions = loadQuestions(
+      corpus,
+      review: review == null ? null : File(review),
+    );
+    final probeIds = (Platform.environment['ASK_PROBE_IDS'] ?? '')
+        .split(',')
+        .toSet();
+    final out = File(requiredEnv('ASK_OUT'));
+    if (out.existsSync()) {
+      throw StateError('Output already exists: ${out.path}');
+    }
+
+    final model = File(requiredEnv('ASK_MODEL'));
+    final recommendations = parseRecommendations(
+      File(kRecommendedModelsAsset).readAsStringSync(),
+    )!;
+    final ref = recommendations.firstWhere(
+      (m) =>
+          m.kind == RecommendationKind.tunedForCache &&
+          m.section == RecommendationSection.recommended &&
+          !m.uncensored,
+    );
+    expect(model.lengthSync(), ref.size);
+    final digest = (await sha256.bind(model.openRead()).first).toString();
+    expect(digest, ref.sha256);
+    stdout.writeln(
+      'Verified the recommended GGUF. Opening the evaluation profile.',
+    );
+    final core = await openProfile(
+      Directory(requiredEnv('ASK_PROFILE')),
+      requiredEnv('ASK_SHIM'),
+    );
+    addTearDown(core.close);
+    final registry = await installActions(core, ref.name);
+    final schemas = await core.toolSchemas();
+    final names = [for (final schema in schemas) schema['function']['name']];
+    expect(names, containsAll(['search', 'read', 'calculate', 'live_data']));
+    expect(names, isNot(contains('web_search')));
+    stdout.writeln('Core tools: ${names.join(', ')}. Loading the local model.');
+    final session = LlamaSession();
+    addTearDown(session.dispose);
+    final info = await session.load(
+      model.path,
+      nCtx: ref.settings.nCtx ?? 8192,
+    );
+    expect(info.supportsTools, isTrue);
+    final backend = LocalLlamaBackend(
+      session,
+      extras: () => ref.settings.requestExtras,
+    );
+    final embedPath = Platform.environment['ASK_EMBED_MODEL'];
+    final embedder = embedPath == null
+        ? null
+        : CacheEmbedder(modelPath: embedPath);
+    if (embedder != null) addTearDown(embedder.dispose);
+    final waitForSources = Stopwatch()..start();
+    var sources = await core.status();
+    while (sources.any((s) => s.opening)) {
+      if (waitForSources.elapsed > const Duration(minutes: 3)) {
+        throw StateError('Offline sources did not finish opening');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      sources = await core.status();
+    }
+    for (final source in sources) {
+      if (source.error != null) {
+        throw StateError('${source.path}: ${source.error!.message}');
+      }
+    }
+    final manifest = File('${out.path}.manifest.json');
+    await manifest.create(exclusive: true);
+    await manifest.writeAsString(
+      const JsonEncoder.withIndent('  ').convert({
+        'started': DateTime.now().toUtc().toIso8601String(),
+        'model': ref.file,
+        'sha256': digest,
+        'n_ctx': info.nCtx,
+        'chat_format': info.chatFormat,
+        'corpus_sha256': (await sha256.bind(corpus.openRead()).first)
+            .toString(),
+        'review_sha256': review == null
+            ? null
+            : (await sha256.bind(File(review).openRead()).first).toString(),
+        'questions': questions.length,
+        'schemas': schemas,
+        'embed_model': embedPath,
+        'location': [43.615, -116.202],
+        'network': 'offline',
+        'sources': [
+          for (final s in sources)
+            {
+              'title': s.title,
+              'path': s.path,
+              'kind': s.kind,
+              'keyword_source': s.keywordSource,
+              'indexed': s.indexed,
+              'docs': s.docs,
+            },
+        ],
+      }),
+    );
+    await out.create(exclusive: true);
+    final sink = out.openWrite();
+    try {
+      for (final row in questions) {
+        final numbering = CoreNumbering(core.newConversation);
+        final now = DateTime.now();
+        final loop = ToolLoop(
+          backend: backend,
+          tools: const [],
+          numbering: numbering,
+          host: CoreToolHost(
+            core: core,
+            numbering: numbering,
+            runAction: registry.run,
+            queryVector: embedder == null
+                ? null
+                : (q) async =>
+                      QueryVector(embedder.modelId, await embedder.embed(q)),
+          ),
+          systemPrompt: () => buildSystemPrompt(now: now, locationKnown: true),
+          timeLine: () => buildTimeLine(now),
+        );
+        try {
+          final question = row['question_verbatim'] as String;
+          final result = probeIds.contains(row['id'])
+              ? await firstSignal(loop, question)
+              : await measure(loop, question);
+          sink.writeln(
+            jsonEncode({
+              for (final key in [
+                'id',
+                'question_verbatim',
+                'category',
+                'offline_answerable',
+                'time_sensitive',
+                'needs',
+                'flags',
+                'source_set',
+              ])
+                key: row[key],
+              ...result,
+              if (result['status'] == 'completed')
+                ...labelScore(
+                  row,
+                  library: result['library_attempted'],
+                  live: result['live_attempted'],
+                ),
+            }),
+          );
+          await sink.flush();
+          if (result['status'] == 'error') {
+            throw StateError('${row['id']}: ${result['error']}');
+          }
+        } finally {
+          await loop.dispose();
+        }
+      }
+    } finally {
+      await sink.close();
+    }
+  }, timeout: Timeout.none);
+}
