@@ -312,6 +312,9 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         } else {
                             pendingNotifications = result
+                            // Remembered: Android 13 and later report a refused permission the same as one never asked, and the Groups offer
+                            // must not come back after a no.
+                            getSharedPreferences(NOTIFY_PREFS, MODE_PRIVATE).edit().putBoolean(NOTIFY_ASKED, true).apply()
                             FgsAddArm.noteInternalLaunch()
                             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_CODE_NOTIFICATIONS)
                         }
@@ -319,7 +322,9 @@ class MainActivity : FlutterActivity() {
                     // Where the permission stands, without asking (lib/nav/notification_access.dart): the Groups screens explain
                     // notifications first only when the system would still ask.
                     "notificationStatus" -> result.success(
-                        if (Build.VERSION.SDK_INT < 33 || notificationsGranted()) "allowed" else "notAsked"
+                        if (Build.VERSION.SDK_INT < 33 || notificationsGranted()) "allowed"
+                        else if (getSharedPreferences(NOTIFY_PREFS, MODE_PRIVATE).getBoolean(NOTIFY_ASKED, false)) "notAllowed"
+                        else "notAsked"
                     )
                     else -> result.notImplemented()
                 }
@@ -447,6 +452,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val REQUEST_CODE = 4210
         private const val REQUEST_CODE_NOTIFICATIONS = 4211
+        /** Where it is remembered that the notification permission was asked (Android 13+ reports a refusal as "not asked"). */
+        private const val NOTIFY_PREFS = "cache_notifications"
+        private const val NOTIFY_ASKED = "asked"
         private const val REQUEST_CODE_LOCK = 4212
     }
 }
