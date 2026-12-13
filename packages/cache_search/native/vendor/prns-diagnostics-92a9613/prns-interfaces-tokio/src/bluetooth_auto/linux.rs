@@ -192,6 +192,32 @@ async fn try_watch_bluez_owner() -> Option<BluezOwnerWatch> {
     }
 }
 
+type BluezOwnerEvents = Pin<Box<dyn Stream<Item = &'static str> + Send>>;
+
+/// Keep retrying a missing subscription even if the adapter event stream never ends. When
+/// monitoring resumes, registrations may belong to a daemon that exited during the gap.
+fn monitor_bluez_owner<F, Fut>(initial: Option<BluezOwnerWatch>, subscribe: F) -> BluezOwnerEvents
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<BluezOwnerWatch>> + Send + 'static,
+{
+    Box::pin(futures_util::stream::unfold((initial, subscribe), |(watch, mut subscribe)| async move {
+        if let Some(mut watch) = watch {
+            return if watch.next().await.is_some() {
+                Some(("org.bluez left the system bus", (Some(watch), subscribe)))
+            } else {
+                Some(("system bus watch disconnected", (None, subscribe)))
+            };
+        }
+        loop {
+            tokio::time::sleep(BLUEZ_RECOVERY_STEADY).await;
+            if let Some(watch) = subscribe().await {
+                return Some(("org.bluez watch restored after a gap", (Some(watch), subscribe)));
+            }
+        }
+    }))
+}
+
 fn identifies_prns_fallback(
     name: Option<&str>,
     manufacturer_data: Option<&HashMap<u16, Vec<u8>>>,
@@ -835,8 +861,7 @@ enum Observed {
     },
     InboundSetupExpired(Address),
     AdapterEventsEnded,
-    BluezGone,
-    BluezWatchEnded,
+    BluezOwnerChanged(&'static str),
     BluezRecoveryDue,
     AdapterChanged,
     GattRetry,
@@ -993,7 +1018,7 @@ pub struct BluerBackend {
     advertisement: AdvertisementRegistration,
     advertisement_consumers: AdvertisementConsumers,
     gatt_retry_at: Option<Instant>,
-    bluez_watch: Option<BluezOwnerWatch>,
+    bluez_watch: BluezOwnerEvents,
     bluez_recovery: BluezRecovery,
     _application: Option<ApplicationHandle>,
     blocked: Option<&'static str>,
@@ -1014,7 +1039,7 @@ impl BluerBackend {
     pub fn status(&self) -> BluerStatus { self.health.clone() }
 
     pub async fn open(psm: Psm, identity: BleIdentity) -> Result<Self, BluerError> {
-        let bluez_watch = try_watch_bluez_owner().await;
+        let bluez_watch = monitor_bluez_owner(try_watch_bluez_owner().await, try_watch_bluez_owner);
         let session = Session::new().await?;
         let adapter = session.default_adapter().await?;
         adapter.set_powered(true).await?;
@@ -1423,9 +1448,9 @@ impl BluerBackend {
     /// bluetoothd left the bus (its adapter event stream ended, or `org.bluez` lost its owner).
     /// Everything registered with the old daemon is gone, so drop it all and start waiting for
     /// the adapter to come back. The advertising and scanning demand is kept.
-    fn note_bluez_lost(&mut self, signal: &str) {
+    fn note_bluez_lost(&mut self, signal: &str) -> bool {
         if !self.bluez_recovery.note_lost(Instant::now()) {
-            return;
+            return false;
         }
         crate::diagnostic_log::warn!(
             "bluetooth: bluez went away ({signal}); waiting for it to return"
@@ -1445,6 +1470,7 @@ impl BluerBackend {
         self.connects = FuturesUnordered::new();
         self.resweep_next = 0;
         self.gatt_retry_at = None;
+        true
     }
 
     /// One attempt to register again with the restarted bluetoothd.
@@ -1474,9 +1500,6 @@ impl BluerBackend {
         let adapter = session.default_adapter().await?;
         if self.radio_power.is_on() {
             adapter.set_powered(true).await?;
-        }
-        if self.bluez_watch.is_none() {
-            self.bluez_watch = try_watch_bluez_owner().await;
         }
         let devices = adapter.device_addresses().await?;
         self.address = adapter.address().await?;
@@ -1938,6 +1961,10 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
     async fn set_radio_mode(&mut self, mode: RadioMode) -> Result<(), BluerError> {
         let enabled = mode.is_on();
         let power = RadioPower::from_enabled(enabled);
+        if enabled && self.bluez_recovery.is_pending() {
+            self.radio_power = power;
+            return Ok(());
+        }
         if self.radio_power == power {
             return if enabled {
                 self.reconcile_advertisement().await
@@ -1970,6 +1997,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             return Ok(());
         }
         self.advertisement.want();
+        if self.bluez_recovery.is_pending() {
+            return Ok(());
+        }
         self.reconcile_advertisement().await
     }
 
@@ -2023,7 +2053,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 let l2cap_failure = self.l2cap_failure.as_mut();
                 let connects = &mut self.connects;
                 let gatt_retry_at = self.gatt_retry_at;
-                let bluez_watch = self.bluez_watch.as_mut();
+                let bluez_watch = &mut self.bluez_watch;
                 let bluez_retry_at = self.bluez_recovery.retry_at();
                 let resweep_at = self.resweep_schedule.due_at;
                 tokio::select! {
@@ -2095,10 +2125,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     (target, result) = next_connect(connects) => Observed::Connected(target, result),
                     failure = next_l2cap_failure(l2cap_failure) => Observed::L2capFailed(failure),
                     () = retry_or_pending(gatt_retry_at) => Observed::GattRetry,
-                    gone = next_or_pending(bluez_watch) => match gone {
-                        Some(()) => Observed::BluezGone,
-                        None => Observed::BluezWatchEnded,
-                    },
+                    Some(reason) = bluez_watch.next() => Observed::BluezOwnerChanged(reason),
                     () = retry_or_pending(bluez_retry_at) => Observed::BluezRecoveryDue,
                     () = tokio::time::sleep_until(resweep_at.into()), if want_discovery => Observed::Resweep,
                 }
@@ -2233,12 +2260,14 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     self.adapter_events = None;
                     // cache patch (linux-ble-peer, 2026-12-12): the adapter object was removed,
                     // which is what a clean bluetoothd stop looks like.
-                    self.note_bluez_lost("adapter event stream ended");
+                    if self.note_bluez_lost("adapter event stream ended") {
+                        return BleEvent::AdapterLost;
+                    }
                 }
-                Observed::BluezGone => self.note_bluez_lost("org.bluez left the system bus"),
-                Observed::BluezWatchEnded => {
-                    self.bluez_watch = None;
-                    self.note_bluez_lost("system bus watch disconnected");
+                Observed::BluezOwnerChanged(reason) => {
+                    if self.note_bluez_lost(reason) {
+                        return BleEvent::AdapterLost;
+                    }
                 }
                 Observed::BluezRecoveryDue => self.recover_bluez().await,
                 Observed::AdapterChanged => {
@@ -3474,6 +3503,24 @@ mod tests {
         assert!(bluez_owner_was_lost(BLUEZ_BUS_NAME, ":1.40", ":1.42"));
         assert!(!bluez_owner_was_lost(BLUEZ_BUS_NAME, "", ":1.42"));
         assert!(!bluez_owner_was_lost("org.example.Other", ":1.40", ""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_owner_watch_retries_without_adapter_events_and_detects_the_next_loss() {
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0;
+        let mut events = monitor_bluez_owner(None, move || {
+            attempts += 1;
+            let watch: Option<BluezOwnerWatch> = (attempts == 2).then(|| {
+                Box::pin(futures_util::stream::iter([()])) as BluezOwnerWatch
+            });
+            std::future::ready(watch)
+        });
+        assert_eq!(events.next().await, Some("org.bluez watch restored after a gap"));
+        let elapsed = tokio::time::Instant::now() - start;
+        assert!((BLUEZ_RECOVERY_STEADY * 2..BLUEZ_RECOVERY_STEADY * 3).contains(&elapsed));
+        assert_eq!(events.next().await, Some("org.bluez left the system bus"));
+        assert_eq!(events.next().await, Some("system bus watch disconnected"));
     }
 
     #[test]
