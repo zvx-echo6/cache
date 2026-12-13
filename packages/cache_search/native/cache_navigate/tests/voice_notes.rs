@@ -230,17 +230,14 @@ fn dusk_is_decided_at_the_time_of_the_turn() {
 
 #[test]
 fn closed_after_dark_costs_one_point_only_when_known() {
-    // a pub scores 2 at night: closed makes it 1
-    let mut open = place("pub", "Rusty Anchor", "pub", 12.0, -40.0);
+    // A toy store scores 1 at night. Only a known closing drops it below the minimum.
+    let mut open = place("toy", "Toy Box", "toy_store", 12.0, -40.0);
     assert!(turn_note(&run("right", NIGHT, vec![open.clone()], &[])).is_some(), "unknown hours change nothing");
     open.hours = Some("open".into());
     assert!(turn_note(&run("right", NIGHT, vec![open.clone()], &[])).is_some());
     open.hours = Some("closed".into());
     assert!(turn_note(&run("right", NIGHT, vec![open.clone()], &[])).is_none());
-    // in daylight closed makes no difference (the pub scores 1 by day: use a school)
-    let mut school = place("sch", "Lincoln", "school", 12.0, -40.0);
-    school.hours = Some("closed".into());
-    assert!(turn_note(&run("right", NOON, vec![school], &[])).is_some());
+    assert!(turn_note(&run("right", NOON, vec![open], &[])).is_some(), "closing has no effect in daylight");
     // a gas station (3) closed at night is still 2
     let mut gas = chain("s", "Shell", "fuel", 12.0, -40.0);
     gas.hours = Some("closed".into());
@@ -347,6 +344,8 @@ fn an_arrival_landmark_is_the_place_just_before_the_end() {
     assert_eq!(a["id"], "lm:2");
     assert_eq!(a["maneuver_index"], 2);
     assert_eq!(notes.iter().filter(|n| n["kind"] == "arrival_landmark").count(), 1);
+    let notes = run("right", NOON, vec![place("toy", "Toy Box", "toy_store", 270.0, 12.0)], &[]);
+    assert!(notes.iter().any(|n| n["kind"] == "arrival_landmark" && n["phrase"] == "the toy store"));
     // the destination itself is never its own landmark, and a hidden Shell leaves nothing (the Chevron is past the end)
     let ps = vec![chain("shell", "Shell", "fuel", 270.0, 12.0), chain("dest", "Walgreens", "fuel", 285.0, 8.0)];
     let notes = run("right", NOON, ps, &["place:shell"]);
@@ -440,10 +439,16 @@ fn reason_of(out: &Value) -> (&str, Option<&Value>) {
 
 #[test]
 fn an_override_raises_a_place() {
-    // an artwork scores 1 and has no word: unspoken until the file says "the statue", day 3
+    // The artwork qualifies by name at 1. Raising it to 3 makes it win over a park at 2.
     let art = || vec![place("art", "Big Horse", "artwork", 12.0, -40.0)];
-    assert!(note_of(&full(art(), vec![], &[])).is_none());
-    let out = full(art(), vec![("place:art", ov(Some(3), Some(2), "the statue", ""))], &[]);
+    let candidates = || {
+        let mut places = art();
+        places.push(place("park", "Elm Park", "park", 12.0, -45.0));
+        places
+    };
+    assert_eq!(note_of(&full(art(), vec![], &[])).unwrap()["place"]["id"], "place:art");
+    assert_eq!(note_of(&full(candidates(), vec![], &[])).unwrap()["place"]["id"], "place:park");
+    let out = full(candidates(), vec![("place:art", ov(Some(3), Some(2), "the statue", ""))], &[]);
     let n = note_of(&out).expect("raised");
     assert_eq!((n["phrase"].as_str(), n["place"]["id"].as_str()), (Some("the statue"), Some("place:art")));
 }
@@ -455,10 +460,9 @@ fn an_override_lowers_a_place() {
     // the file lowers the Shell to 1: the church (3) is chosen instead
     let out = full(shell(), vec![("place:shell", ov(Some(1), Some(1), "the Shell", ""))], &[]);
     assert_eq!(note_of(&out).unwrap()["place"]["id"], "place:c");
-    // lowered and alone: no landmark, and the reason is the score
+    // A lone place still qualifies at 1.
     let out = full(vec![chain("shell", "Shell", "fuel", 12.0, -40.0)], vec![("place:shell", ov(Some(1), Some(1), "the Shell", ""))], &[]);
-    assert!(note_of(&out).is_none());
-    assert_eq!(reason_of(&out).0, "below score 2");
+    assert_eq!(note_of(&out).unwrap()["place"]["id"], "place:shell");
 }
 
 #[test]
@@ -507,7 +511,7 @@ fn a_big_row_is_seen_from_90_m_and_night_uses_the_night_score() {
     assert!(note_of(&full(far(), vec![("place:a", ov(Some(2), Some(2), "the hall", ""))], &[])).is_none());
     assert!(note_of(&full(far(), vec![("place:a", ov(Some(3), Some(2), "the hall", ""))], &[])).is_some());
     let req = json!({"route": route("right", [30.0, 30.0]), "options": {"depart_epoch_s": NIGHT, "travel": "drive", "hidden_place_ids": []}});
-    let rows = vec![("place:a", ov(Some(3), Some(1), "the hall", ""))];
+    let rows = vec![("place:a", ov(Some(3), Some(0), "the hall", ""))];
     let out = voice::voice_notes(&req, &FakeOv(vec![place("a", "Hall", "artwork", 12.0, -40.0)], rows)).unwrap();
     assert!(note_of(&out).is_none());
 }
@@ -528,10 +532,10 @@ fn every_turn_without_a_landmark_gets_one_reason() {
     // nothing near
     let out = full(vec![], vec![], &[]);
     assert_eq!(reason_of(&out), ("no candidate within 60 m", None));
-    // too low a score (an artwork is 1), with the nearest place named
-    let out = full(vec![place("art", "Horse", "artwork", 12.0, -40.0)], vec![], &[]);
+    // A speakable artwork with a per-place score of 0 is rejected and named in the diagnostic.
+    let out = full(vec![place("art", "Horse", "artwork", 12.0, -40.0)], vec![("place:art", ov(Some(0), Some(0), "the statue", ""))], &[]);
     let (why, near) = reason_of(&out);
-    assert_eq!(why, "below score 2");
+    assert_eq!(why, "below score 1");
     let near = near.unwrap();
     assert_eq!((near["id"].as_str(), near["kind_id"].as_str()), (Some("place:art"), Some("artwork")));
     // too little confidence

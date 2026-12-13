@@ -24,7 +24,7 @@ const CORNER_SPAN_M: f64 = 60.0;
 /// Two places spoken the same way within this of each other are not told apart.
 pub const CLASH_M: f64 = 100.0;
 /// A place needs this effective score.
-pub const MIN_SCORE: i32 = 2;
+pub const MIN_SCORE: i32 = 1;
 /// Overture confidence needed.
 pub const MIN_CONFIDENCE: f64 = 0.8;
 /// How far back from the turn a note may be used (covers the near and the at-turn prompts of every travel mode).
@@ -584,7 +584,7 @@ impl Selector<'_> {
                 continue;
             }
             if c.score < MIN_SCORE {
-                rejected.push((dj, c.place, "below score 2"));
+                rejected.push((dj, c.place, "below score 1"));
                 continue;
             }
             let radius = if c.big { BIG_RADIUS_M } else { RADIUS_M };
