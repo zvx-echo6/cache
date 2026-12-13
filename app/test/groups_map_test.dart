@@ -203,7 +203,7 @@ void main() {
     await g.sharing.refresh();
     await g.settle(tester, ms: 80);
     await open();
-    expect(find.text('Resume all groups'), findsOneWidget);
+    expect(find.text('Share again now'), findsOneWidget, reason: 'one group paused: "Resume all groups" is for several');
     g.fake.refuse['group_set_location'] = 'no route';
     await tapKey(tester, g, 'sheet-stop');
     expect(find.byKey(const ValueKey('sharing-sheet-title')), findsOneWidget, reason: 'a failed action keeps the sheet open');

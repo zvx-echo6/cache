@@ -172,7 +172,7 @@ class _SharingSheetState extends State<_SharingSheet> {
                   action('sheet-pause-tomorrow', Icons.bedtime_outlined, 'Until 8 AM tomorrow', sharingIds, (id) => state.groups.pause(id, now.toLocalTomorrow())),
                 ],
                 if (pausedIds.isNotEmpty)
-                  action('sheet-resume', Icons.play_circle_outline, mine.length > 1 ? 'Resume all groups' : 'Share again now', pausedIds, (id) => state.groups.setOn(id, on: true)),
+                  action('sheet-resume', Icons.play_circle_outline, pausedIds.length > 1 ? 'Resume all groups' : 'Share again now', pausedIds, state.groups.resume),
                 action('sheet-stop', Icons.location_off_outlined, 'Stop sharing', [for (final g in mine) g.id], state.groups.stop),
               ],
             ),

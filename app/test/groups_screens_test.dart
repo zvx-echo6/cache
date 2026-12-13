@@ -107,7 +107,7 @@ void main() {
     expect(find.text('Stop'), findsOneWidget);
     expect(find.text('Pause or stop'), findsOneWidget);
     expect(find.text('Matt\'s Pixel (you)'), findsOneWidget);
-    expect(find.text('Sharing location · No location sent yet'), findsOneWidget, reason: 'never "now" before a location went');
+    expect(find.text('Sharing location · No location from this device yet'), findsOneWidget, reason: 'never "now" before a location went');
     expect(find.textContaining('Sharing location · 2 min ago'), findsOneWidget);
     expect(find.textContaining('Last shared '), findsOneWidget);
     expect(find.byKey(const ValueKey('invite-people')), findsOneWidget);
@@ -251,7 +251,7 @@ void main() {
     await g.start(tester);
     await show(tester, g, CreateGroupPage(env: g.env));
     expect(find.textContaining('admin'), findsNothing);
-    expect(find.text('Everyone in the group is equal. Anyone can invite or remove someone, and another member says yes first. Anyone can leave.'), findsOneWidget);
+    expect(find.text('Everyone in the group is equal. Anyone can invite or remove someone. When there is someone else in the group, another member says yes first. Anyone can leave.'), findsOneWidget);
     expect(find.text('Your name in groups'), findsOneWidget);
     await g.dispose(tester);
   });

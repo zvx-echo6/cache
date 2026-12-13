@@ -570,11 +570,20 @@ class _CacheAppState extends State<CacheApp> {
   /// The Groups module is off: its notifications say nothing (the engine sends nothing to the groups either; see _groupsModuleToEngine).
   bool _groupsMuted() => layout.modulesSeeded && !layout.optionalOn(OptionalModule.groups);
 
-  /// Keeps the engine's durable Groups off the same as the module switch (sharing started, or the switch moved while it could not be told).
+  /// Keeps the Groups module switch and the engine's durable Groups off in line, the engine being the record (see
+  /// GroupsController.reconcileModule); and when the switch changes, the notifications that wait are looked at again (a request
+  /// notification goes while Groups is off).
   void _groupsModuleToEngine() {
     if (!layout.modulesSeeded) return;
-    unawaited(groupsController.reconcileModule(moduleOn: layout.optionalOn(OptionalModule.groups)));
+    final muted = _groupsMuted();
+    if (muted != _wasMuted) {
+      _wasMuted = muted;
+      groupChangeNotices?.check();
+    }
+    unawaited(groupsController.reconcileModule(moduleOn: layout.optionalOn(OptionalModule.groups), setModuleOn: (on) => layout.setOptionalOn(OptionalModule.groups, on)));
   }
+
+  bool? _wasMuted;
   late final GroupsLocationFeed groupsFeed = GroupsLocationFeed(
     fixes: Listenable.merge([location, groupsBackground]),
     currentFix: () {
@@ -583,8 +592,9 @@ class _CacheAppState extends State<CacheApp> {
       return screen != null && (away == null || screen.time.isAfter(away.time)) ? screen : (away ?? screen);
     },
     sharingOn: () => groupsController.anySharing,
-    // A fix sent while Cache is not in front is a background one: the engine gives it only to groups that chose to keep sharing then.
-    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: !_atFront),
+    // A reading from the background location service (or one taken while Cache is not in front) is a background one: the engine gives
+    // it only to groups that chose to keep sharing then. See groupFixIsBackground.
+    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: groupFixIsBackground(f, backgroundFix: groupsBackground.fix, atFront: _atFront)),
   );
   late final PlaceNameCache _placeNames = PlaceNameCache(weather, settings);
 
@@ -1928,7 +1938,7 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (a browser too: it shows the same prompt).
-  Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, taps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
+  Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, muted: _groupsMuted, taps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
 }
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {

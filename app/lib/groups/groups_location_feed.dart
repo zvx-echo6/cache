@@ -110,3 +110,8 @@ class GroupsLocationFeed {
     unawaited(send(fix).catchError((Object _) {}).whenComplete(() => _sending = false));
   }
 }
+
+/// Whether [fix] goes to the engine as a background one (only groups that chose "Keep sharing when Cache is closed" get those): it came
+/// from the background location service ([backgroundFix], the very same reading, however late it is sent), or it was taken while Cache
+/// was not in front. It is the reading's source that counts, not whether Cache is in front when it is sent.
+bool groupFixIsBackground(Fix fix, {required Fix? backgroundFix, required bool atFront}) => identical(fix, backgroundFix) || !atFront;

@@ -52,6 +52,37 @@ class GroupsController extends ChangeNotifier {
   /// Answered requests whose card a page already showed: an answer shows for one visit, then lives in Activity only.
   final Set<String> answeredShown = {};
 
+  final _joined = StreamController<Group>.broadcast();
+
+  /// A group this device just got into after asking to join (its request was said yes to). The engine drops a request from
+  /// `group_joining` once it is in, so this is seen as the waiting request going while its group appears (or, from an engine that keeps
+  /// it, the request turning `joined`).
+  Stream<Group> get joinedGroups => _joined.stream;
+
+  List<Group> _joinedNow(List<Group> g, List<PendingJoin> j) {
+    final known = {for (final x in groups) x.id};
+    final fresh = [for (final x in g) if (!known.contains(x.id)) x];
+    if (fresh.isEmpty) return const [];
+    final nowById = {for (final p in j) p.request: p};
+    final out = <Group>[];
+    final gone = <PendingJoin>[];
+    for (final p in joining) {
+      if (p.state != JoinWait.waiting) continue;
+      final n = nowById[p.request];
+      if (n == null) {
+        gone.add(p);
+      } else if (n.state == JoinWait.joined) {
+        final hit = fresh.where((x) => x.id == n.group || (n.group == null && x.name == n.groupName)).firstOrNull;
+        if (hit != null && fresh.remove(hit)) out.add(hit);
+      }
+    }
+    for (final p in gone) {
+      final hit = fresh.where((x) => x.id == p.group || x.name == p.groupName).firstOrNull ?? (gone.length == 1 && fresh.length == 1 ? fresh.single : null);
+      if (hit != null && fresh.remove(hit)) out.add(hit);
+    }
+    return out;
+  }
+
   /// Any group this device is sharing its location with now.
   bool get anySharing => groups.any((g) => g.sharing.isSharing);
 
@@ -98,6 +129,7 @@ class GroupsController extends ChangeNotifier {
             // an engine without the list: nothing waits
           }
           if (_disposed) return;
+          final came = loaded ? _joinedNow(g, j) : const <Group>[];
           final here = {for (final x in g) x.id};
           _hideDecided({for (final x in groups) if (!here.contains(x.id)) x.id});
           groups = g;
@@ -108,6 +140,9 @@ class GroupsController extends ChangeNotifier {
           requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
           joining = j;
           error = null;
+          for (final x in came) {
+            _joined.add(x);
+          }
         } catch (e) {
           if (_disposed) return;
           error = e is CacheSearchException ? e.message : 'Groups are not available right now';
@@ -193,20 +228,100 @@ class GroupsController extends ChangeNotifier {
 
   DateTime? _moduleTriedAt;
 
-  /// Keeps the engine's Groups off ([SharingState.groupsOff], kept across a restart) the same as the Groups module switch: called when
-  /// either may have changed (sharing started, the switch moved). A refused call is tried again a minute later at the earliest. Nothing
-  /// is sent while sharing is not running, or when the engine does not say (an older engine).
-  Future<void> reconcileModule({required bool moduleOn}) async {
-    if (_disposed || !sharing.running) return;
-    final off = sharing.groupsOff;
-    if (off == null || off == !moduleOn) return;
-    final last = _moduleTriedAt;
-    if (last != null && now.difference(last) < const Duration(minutes: 1)) return;
-    _moduleTriedAt = now;
+  /// True while Groups is being turned on or off from its module switch ([beginModuleChange] .. [endModuleChange]): the switch and the
+  /// engine are not brought in line meanwhile, so the two cannot undo each other half-way.
+  bool get moduleChanging => _moduleChanging;
+  bool _moduleChanging = false;
+
+  /// Groups was turned on while the engine could not be told (sharing not running yet): it is told once it runs.
+  bool _wantOn = false;
+
+  /// Why the engine could not be told that Groups is off (More modules shows it); null when it was, or nothing is waiting.
+  String? offError;
+
+  void beginModuleChange() => _moduleChanging = true;
+
+  /// The switch has moved: the guard ends after the current turn of events (the switch moves right after its gate answers).
+  void endModuleChange() => unawaited(Future<void>(() => _moduleChanging = false));
+
+  /// Turns Groups off in the engine for the module switch (the switch moves only when this went through). Not running: nothing to tell
+  /// now; [reconcileModule] tells it once it runs.
+  Future<void> moduleOff() async {
+    beginModuleChange();
     try {
-      await setEnabled(moduleOn);
-      _moduleTriedAt = null;
-    } catch (_) {}
+      _wantOn = false;
+      if (sharing.running) await setEnabled(false);
+      offError = null;
+    } catch (_) {
+      _moduleChanging = false;
+      rethrow;
+    }
+    endModuleChange();
+  }
+
+  /// Turns Groups on in the engine for the module switch, before the switch moves (a refusal leaves it off).
+  Future<void> moduleOn() async {
+    beginModuleChange();
+    try {
+      if (sharing.running) {
+        await setEnabled(true);
+      } else {
+        _wantOn = true;
+      }
+      offError = null;
+    } catch (_) {
+      _moduleChanging = false;
+      rethrow;
+    }
+    endModuleChange();
+  }
+
+  /// Brings the Groups module switch and the engine's durable Groups off ([SharingState.groupsOff], kept across a restart) in line,
+  /// with the engine as the record:
+  ///  - the engine says off and the switch is on: the switch goes off ([setModuleOn]);
+  ///  - the switch is off and the engine is on (it was turned off while the engine could not be told): the engine is told off. A
+  ///    refusal is kept in [offError] (and shown), and tried again a minute later at the earliest;
+  ///  - Groups was turned on while the engine could not be told: the engine is told on.
+  /// Nothing happens while the switch is being moved, while sharing is not running, or when the engine does not say (an older engine).
+  Future<void> reconcileModule({required bool moduleOn, required void Function(bool on) setModuleOn}) async {
+    if (_disposed || !sharing.running || _moduleChanging) return;
+    final off = sharing.groupsOff;
+    if (off == null) return;
+    if (_wantOn && moduleOn && off) {
+      if (!_tryNow()) return;
+      try {
+        await setEnabled(true);
+        _wantOn = false;
+        _moduleTriedAt = null;
+      } catch (_) {}
+      return;
+    }
+    _wantOn = false;
+    if (off && moduleOn) {
+      setModuleOn(false);
+      return;
+    }
+    if (!off && !moduleOn) {
+      if (!_tryNow()) return;
+      try {
+        await setEnabled(false);
+        _moduleTriedAt = null;
+        if (offError != null) {
+          offError = null;
+          notifyListeners();
+        }
+      } catch (e) {
+        offError = e is CacheSearchException ? e.message : 'The engine did not answer';
+        notifyListeners();
+      }
+    }
+  }
+
+  bool _tryNow() {
+    final last = _moduleTriedAt;
+    if (last != null && now.difference(last) < const Duration(minutes: 1)) return false;
+    _moduleTriedAt = now;
+    return true;
   }
 
   /// Turns the Groups module off or on in the engine: off, nothing goes out to any group (each group keeps its own choice for later).
@@ -222,6 +337,13 @@ class GroupsController extends ChangeNotifier {
 
   /// Pauses every group until [until]; null ends it.
   Future<void> pauseAll(DateTime? until) => _then(sharing.pauseAllGroups(until));
+
+  /// "Share again now": ends this group's own pause and, when a pause over every group (`group_pause_all`, which wins over a group's
+  /// own setting) still holds it, that one too.
+  Future<void> resume(String group) async {
+    await setOn(group, on: true);
+    if (byId(group)?.sharing.isPaused ?? false) await pauseAll(null);
+  }
 
   Future<List<GroupMember>> members(String group) => sharing.groupMembers(group);
 
@@ -251,6 +373,7 @@ class GroupsController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_joined.close());
     sharing.removeListener(_onSharing);
     super.dispose();
   }

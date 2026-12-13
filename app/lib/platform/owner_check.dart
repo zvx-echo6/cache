@@ -12,6 +12,9 @@ class OwnerProof {
   final String? fresh;
 }
 
+/// Said when the browser's sign-in ran out while the password was asked for again.
+const String kSignedOutFresh = 'Your sign-in to Cache Server ran out. Sign in again, then try again.';
+
 /// Asks for proof that it is the owner before something that must not be done by whoever picks the phone up. Only a positive answer
 /// counts:
 ///  - a phone: its screen lock must say yes. With no screen lock set (or none to ask), [noLock] is said and nothing happens;
@@ -61,6 +64,9 @@ Future<OwnerProof?> _askPassword(BuildContext context, {required String title, r
     case FreshAuthOutcome.noPassword:
       say(context, noPassword);
       return null;
+    case FreshAuthOutcome.signedOut:
+      say(context, kSignedOutFresh);
+      return null;
     case FreshAuthOutcome.wrong || FreshAuthOutcome.failed:
       return null;
   }
@@ -96,7 +102,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
     final a = await widget.check(_field.text);
     if (!mounted) return;
     switch (a.outcome) {
-      case FreshAuthOutcome.ok || FreshAuthOutcome.noPassword:
+      case FreshAuthOutcome.ok || FreshAuthOutcome.noPassword || FreshAuthOutcome.signedOut:
         Navigator.pop(context, a);
       case FreshAuthOutcome.wrong:
         setState(() {

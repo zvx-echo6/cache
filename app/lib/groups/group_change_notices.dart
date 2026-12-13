@@ -28,13 +28,24 @@ abstract class GroupChangeSink {
 /// run out). What this device did itself is not announced.
 class GroupChangeNotices {
   GroupChangeNotices({required this.groups, required this.sink, bool Function()? inBackground, bool Function()? muted})
-      : _inBackground = (() => !(muted?.call() ?? false) && (inBackground ?? _systemBackground)()) {
+      : _muted = muted ?? (() => false),
+        _inBackground = (() => !(muted?.call() ?? false) && (inBackground ?? _systemBackground)()) {
     _mark = groups.now;
     groups.addListener(check);
+    _joinedSub = groups.joinedGroups.listen((g) {
+      _inGroups[g.id] = g.name;
+      check();
+    });
   }
+
+  late final StreamSubscription<Group> _joinedSub;
+
+  /// Groups this device just got into, not told yet (told in the background; a failed show is tried again at the next look).
+  final Map<String, String> _inGroups = {};
 
   final GroupsController groups;
   final GroupChangeSink sink;
+  final bool Function() _muted;
   final bool Function() _inBackground;
 
   /// Entries older than this were there before this started, or were told about already.
@@ -65,7 +76,8 @@ class GroupChangeNotices {
   }
 
   void _requests() {
-    final open = {for (final r in groups.openRequests()) r.id: r};
+    // Groups off: a request notification already up goes too (it could not be answered from here until Groups is back on).
+    final open = _muted() ? const <String, JoinRequest>{} : {for (final r in groups.openRequests()) r.id: r};
     for (final id in _upRequests.toList()) {
       if (!open.containsKey(id)) {
         _upRequests.remove(id);
@@ -74,6 +86,7 @@ class GroupChangeNotices {
     }
     _toldRequests.removeWhere((id) => !open.containsKey(id) && !groups.requests.any((r) => r.id == id));
     _ownJoins();
+    _newGroups();
     if (!_inBackground()) return;
     for (final r in open.values) {
       if (r.answered != null || !r.canAnswer || _toldRequests.contains(r.id) || !_showing.add(r.id)) continue;
@@ -92,6 +105,22 @@ class GroupChangeNotices {
     }
   }
 
+  void _newGroups() {
+    if (_inGroups.isEmpty) return;
+    if (!_inBackground()) {
+      _inGroups.clear(); // in front: the Groups screen says so, and offers notifications
+      return;
+    }
+    for (final e in _inGroups.entries.toList()) {
+      if (!_showing.add('joined:${e.key}')) continue;
+      final t = ownJoinText(PendingJoin(request: '', groupName: e.value, state: JoinWait.joined, group: e.key));
+      unawaited(_show('joined-${e.key}', t.title, t.body).then((ok) {
+        _showing.remove('joined:${e.key}');
+        if (ok) _inGroups.remove(e.key);
+      }));
+    }
+  }
+
   /// This device's own requests to join: when one is answered or runs out, the person is told (in the background; in front its card
   /// on the Groups screen says so).
   void _ownJoins() {
@@ -99,7 +128,8 @@ class GroupChangeNotices {
       final was = _joins[p.request];
       _joins[p.request] = p.state;
       if (was == null && p.state != JoinWait.waiting) continue; // already answered when first seen: its card says so
-      if (was == p.state || p.state == JoinWait.waiting || !_inBackground()) continue;
+      // Let in: told when its group appears (GroupsController.joinedGroups), as the engine drops the request then.
+      if (was == p.state || p.state == JoinWait.waiting || p.state == JoinWait.joined || !_inBackground()) continue;
       final t = ownJoinText(p);
       unawaited(_show('join-${p.request}', t.title, t.body).then((ok) {
         if (!ok) _joins[p.request] = JoinWait.waiting; // told at the next look
@@ -171,6 +201,7 @@ class GroupChangeNotices {
 
   void dispose() {
     _disposed = true;
+    unawaited(_joinedSub.cancel());
     groups.removeListener(check);
   }
 }

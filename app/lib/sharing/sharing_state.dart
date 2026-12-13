@@ -582,7 +582,9 @@ class SharingState extends ChangeNotifier {
   Future<GroupChange> renameGroup(String group, String name) async => GroupChange.fromJson(await _call('group_rename', {'group': group, 'name': name}));
 
   /// Adds a linked device [peer] to [group] at once (any member).
-  Future<void> addLinkedToGroup(String group, String peer) => _call('group_add_linked', {'group': group, 'peer': peer});
+  /// Invites linked device [peer] to [group]: true when an invite was sent (`pending`: the device is asked on its own screen), false when
+  /// it is in the group already (the engine answers the group, with nothing sent).
+  Future<bool> addLinkedToGroup(String group, String peer) async => (await _call('group_add_linked', {'group': group, 'peer': peer}))['pending'] == true;
 
   /// A code for [group], good for 15 minutes for any number of devices (any member).
   Future<GroupInviteCode> groupInviteCode(String group) async => GroupInviteCode.fromJson(await _call('group_invite_code', {'group': group}));

@@ -80,7 +80,7 @@ void main() {
   test('the own row and the member rows never say "now" before a location went; a last place says when', () {
     final now = DateTime(2026, 12, 9, 15);
     const on = GroupSharing(state: GroupShareState.sharing, precision: GroupPrecision.exact);
-    expect(ownStatusText(on, null, now), 'Sharing location · No location sent yet');
+    expect(ownStatusText(on, null, now), 'Sharing location · No location from this device yet');
     expect(ownStatusText(const GroupSharing(state: GroupShareState.off, precision: GroupPrecision.exact), null, now), 'Not sharing location');
     expect(pastText(DateTime(2026, 12, 9, 13, 5), now), '1:05 PM');
     expect(pastText(DateTime(2026, 12, 8, 13, 5), now), 'yesterday 1:05 PM');
@@ -314,7 +314,7 @@ void main() {
     await g.groups.refresh();
     await g.settle(tester);
     expect(find.byKey(const ValueKey('group-gone')), findsOneWidget);
-    expect(find.textContaining("You can't see its members any more, and they can't see you."), findsOneWidget);
+    expect(find.textContaining("You can't see its members any more, and nothing new goes to them. They may still see your last shared location."), findsOneWidget);
     expect(find.byKey(const ValueKey('back-to-groups')), findsOneWidget);
     await g.dispose(tester);
   });
@@ -368,18 +368,65 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('Groups off and on reach the engine, and the module switch is brought back in line with it', (tester) async {
+  testWidgets('Groups off: the engine is the record; the switch follows it, and nothing here ever turns Groups back on', (tester) async {
+    final g = await GroupsRig.create(tester);
+    await g.start(tester);
+    final moved = <bool>[];
+    // The engine says off while the switch is on (turned off elsewhere, or it took the off and the switch had not moved yet): the switch
+    // goes off, and nothing is written.
+    g.fake.groupsOff = true;
+    await tester.runAsync(g.sharing.refresh);
+    await tester.runAsync(() => g.groups.reconcileModule(moduleOn: true, setModuleOn: moved.add));
+    expect(moved, [false]);
+    expect(g.fake.argsOf['groups_set_enabled'], isNull);
+    // The switch is off and the engine is on (it went off while the engine could not be told): the engine is told off.
+    g.fake.groupsOff = false;
+    await tester.runAsync(g.sharing.refresh);
+    await tester.runAsync(() => g.groups.reconcileModule(moduleOn: false, setModuleOn: moved.add));
+    expect(g.fake.argsOf['groups_set_enabled']!.single, {'on': false});
+    expect(moved, [false], reason: 'the switch is not turned on by the engine');
+    await g.dispose(tester);
+  });
+
+  testWidgets('while the switch is being moved the two are not brought in line, so a refresh half-way cannot undo it', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.groupsOff = true;
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    final moved = <bool>[];
+    // Turning Groups on: the engine is told first; a refresh that lands before the switch moves changes nothing.
+    await tester.runAsync(() async {
+      final on = g.groups.moduleOn();
+      await g.groups.reconcileModule(moduleOn: false, setModuleOn: moved.add);
+      await on;
+    });
+    expect(g.fake.argsOf['groups_set_enabled']!.single, {'on': true});
+    expect(g.groups.moduleChanging, isTrue, reason: 'until the switch has moved');
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    expect(g.groups.moduleChanging, isFalse);
+    expect(moved, isEmpty);
+    await g.dispose(tester);
+  });
+
+  testWidgets('an off the engine refuses is said, and the module stays on; one that could not be told in the background is shown', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.groupsOff = false;
     await g.start(tester);
-    await g.sharing.refresh();
-    await g.groups.reconcileModule(moduleOn: false);
-    expect(g.fake.argsOf['groups_set_enabled']!.last, {'on': false});
-    expect(g.sharing.groupsOff, isTrue);
-    await g.groups.reconcileModule(moduleOn: false);
-    expect(g.fake.argsOf['groups_set_enabled'], hasLength(1), reason: 'already in line: nothing sent');
-    await g.groups.reconcileModule(moduleOn: true);
-    expect(g.fake.argsOf['groups_set_enabled']!.last, {'on': true});
+    await tester.runAsync(g.sharing.refresh);
+    g.fake.refuse['groups_set_enabled'] = 'the disk is full';
+    Object? refused;
+    await tester.runAsync(() async {
+      try {
+        await g.groups.moduleOff();
+      } catch (e) {
+        refused = e;
+      }
+    });
+    expect(refused, isNotNull, reason: 'the refusal reaches the switch, which stays on');
+    expect(g.groups.moduleChanging, isFalse);
+    g.fake.refuse['groups_set_enabled'] = 'the disk is full';
+    await tester.runAsync(() => g.groups.reconcileModule(moduleOn: false, setModuleOn: (_) {}));
+    expect(g.groups.offError, 'the disk is full');
     await g.dispose(tester);
   });
 

@@ -45,6 +45,24 @@ class GroupsSection extends StatefulWidget {
 class _GroupsSectionState extends State<GroupsSection> {
   GroupsEnv get env => widget.env;
   late final AnsweredCards _shown = AnsweredCards(env.groups);
+  StreamSubscription<Group>? _joined;
+
+  @override
+  void initState() {
+    super.initState();
+    // A request to join that was said yes to while this screen shows (the person came back here to wait): notifications are offered
+    // now, as right after any join. A page over this one (the join page, the group page) offers them itself.
+    _joined = env.groups.joinedGroups.listen((_) {
+      if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+      unawaited(offerGroupNotifications(context, env, force: true));
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_joined?.cancel());
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -219,7 +237,7 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
     super.dispose();
   }
 
-  bool get _ready => _name.text.trim().isNotEmpty && _me.text.trim().isNotEmpty;
+  bool get _ready => nameOk(_name.text) && nameOk(_me.text);
 
   Future<void> _create() async {
     final name = _name.text.trim();
@@ -251,7 +269,7 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
           textCapitalization: TextCapitalization.sentences,
           textInputAction: TextInputAction.done,
           onChanged: (_) => setState(() {}),
-          decoration: const InputDecoration(hintText: 'Group name', border: OutlineInputBorder()),
+          decoration: InputDecoration(hintText: 'Group name', border: const OutlineInputBorder(), errorText: nameProblem(_name.text)),
         ),
         YourGroupNameField(controller: _me, enabled: !_busy, onChanged: (_) => setState(() {}), onSubmitted: (_) => _create()),
         const NoteText(kCreateNote),
@@ -338,7 +356,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   }
 
   Future<void> _join() async {
-    if (_busy || _me.text.trim().isEmpty) return;
+    if (_busy || !nameOk(_me.text)) return;
     setState(() {
       _busy = true;
       _problem = null;
@@ -436,7 +454,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
                     children: [
                       Expanded(child: OutlinedButton(key: const ValueKey('join-cancel'), onPressed: () => setState(_code.clear), child: const Text('Cancel'))),
                       const SizedBox(width: 12),
-                      Expanded(child: FilledButton(key: const ValueKey('join-go'), onPressed: _me.text.trim().isEmpty ? null : _join, child: const Text('Join'))),
+                      Expanded(child: FilledButton(key: const ValueKey('join-go'), onPressed: !nameOk(_me.text) ? null : _join, child: const Text('Join'))),
                     ],
                   ),
               ],
@@ -479,6 +497,17 @@ class _GroupPageState extends State<GroupPage> {
   FixedLocation? _place;
   bool _placeRead = false;
 
+  /// Whether the phone lets Cache have the location all the time (read again after the location questions).
+  bool _always = true;
+
+  Future<void> _readAlways() async {
+    if (widget.env.location == null) return;
+    try {
+      final level = await (widget.env.access ?? GeolocatorAccessProbe()).read();
+      if (mounted) setState(() => _always = level == LocationAccess.always);
+    } catch (_) {}
+  }
+
   Future<void> _loadPlace() async {
     try {
       final p = await _s.deviceLocation();
@@ -497,6 +526,7 @@ class _GroupPageState extends State<GroupPage> {
     super.initState();
     _g.addListener(_changed);
     if (widget.env.fixedLocation) _loadPlace();
+    unawaited(_readAlways());
     _sub =_s.positions(widget.groupId).listen((rows) {
       if (mounted) setState(() => _positions = {for (final p in rows) p.dev: p});
     }, onError: (Object _) {});
@@ -551,9 +581,12 @@ class _GroupPageState extends State<GroupPage> {
   /// the phone's permission; the switch goes on only once there is a permission.
   Future<void> _turnOn(GroupPrecision precision) async {
     final env = widget.env;
+    // Notifications first (on an iPhone the system asks once, and it should come before the location questions), whatever is chosen
+    // about location after.
+    await env.askNotifications?.call();
+    if (!mounted) return;
     final background = await _askBackground();
     if (background == null || !mounted) return;
-    await env.askNotifications?.call();
     await _run(() => _g.start(widget.groupId, precision, background: env.location == null ? null : background));
     env.background?.apply();
   }
@@ -579,6 +612,7 @@ class _GroupPageState extends State<GroupPage> {
     }
     // "All the time" is a second step, after "while using" (Android 11 and later and iPhone both work that way): Yes goes on to it.
     if (wantsAlways && await probe.read() == LocationAccess.whileUsing) await probe.upgrade();
+    await _readAlways();
     return wantsAlways;
   }
 
@@ -710,8 +744,9 @@ class _GroupPageState extends State<GroupPage> {
           onPause: _pause,
           onTomorrow: () => _run(() => _g.pause(widget.groupId, GroupsController.tomorrowMorning(now))),
           onStop: _stop,
-          onResume: () => _run(() => _g.setOn(widget.groupId, on: true)),
+          onResume: () => _run(() => _g.resume(widget.groupId)),
           onBackground: widget.env.location == null ? null : _setBackground,
+          always: _always,
           fixedLocation: widget.env.fixedLocation,
           place: _place,
           placeRead: _placeRead,
@@ -794,7 +829,7 @@ class _GroupPageState extends State<GroupPage> {
     Tone tone = Tone.normal;
     final label = labels[m.dev] ?? memberName(m.name);
     if (m.thisDevice) {
-      line = ownStatusText(g.sharing, p, now);
+      line = ownStatusText(g.sharing, p, now, placeSet: widget.env.fixedLocation && _place != null);
       tone = g.sharing.isSharing ? Tone.ok : Tone.normal;
     } else {
       line = memberStatusText(p, now);
@@ -836,15 +871,19 @@ class _GroupPageState extends State<GroupPage> {
           ),
           actions: [
             TextButton(key: const ValueKey('own-name-cancel'), onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
-            FilledButton(key: const ValueKey('own-name-save'), onPressed: field.text.trim().isEmpty ? null : () => Navigator.pop(d, field.text.trim()), child: const Text('Save')),
+            FilledButton(key: const ValueKey('own-name-save'), onPressed: !nameOk(field.text) ? null : () => Navigator.pop(d, field.text.trim()), child: const Text('Save')),
           ],
         ),
       ),
     );
     // The field is left to be collected, not disposed here: the dialog still draws it while it closes.
     if (name == null || !mounted) return;
-    await _run(() => _g.setMyName(name));
-    if (mounted) say(context, 'Saved. New groups will see $name.');
+    // Said only once it went through: a refused rename says why (in _run) and nothing else.
+    final saved = await _run(() async {
+      await _g.setMyName(name);
+      return true;
+    });
+    if (saved == true && mounted) say(context, 'Saved. New groups will see $name.');
   }
 }
 
@@ -862,6 +901,7 @@ class _YourLocation extends StatelessWidget {
     required this.onStop,
     required this.onResume,
     this.onBackground,
+    this.always = true,
     this.fixedLocation = false,
     this.place,
     this.placeRead = false,
@@ -871,6 +911,9 @@ class _YourLocation extends StatelessWidget {
   final Group group;
   final bool busy;
   final DateTime now;
+
+  /// The phone lets Cache have the location all the time ("Keep sharing when Cache is closed" can only work then).
+  final bool always;
 
   /// Cache on Linux: no GPS, so the place the server was told it is in is shown and changed here.
   final bool fixedLocation;
@@ -972,7 +1015,7 @@ class _YourLocation extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text('Keep sharing when Cache is closed', style: TextStyle(fontSize: 15)),
-                        Text(backgroundLine(s.background, group.name), key: const ValueKey('background-line'), style: small),
+                        Text(backgroundLine(s.background, group.name, always: always), key: const ValueKey('background-line'), style: small),
                       ],
                     ),
                   ),
@@ -1041,7 +1084,7 @@ class InvitePeoplePage extends StatelessWidget {
             SettingsRow(key: const ValueKey('invite-nearby'), icon: Icons.wifi_tethering, title: 'Invite a phone next to you', onTap: () => open(AddDevicesPage(env: env, groupId: groupId))),
           ],
         ),
-        const NoteText('Someone in the group says yes to each new member.'),
+        NoteText(approverText((g.byId(groupId)?.memberCount ?? 2) <= 1)),
         ListenableBuilder(
           listenable: g.sharing,
           builder: (context, _) => g.sharing.peers.isEmpty
@@ -1122,12 +1165,15 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
   Future<void> _addPicked() async {
     if (_busy || _picked.isEmpty) return;
     setState(() => _busy = true);
-    var asked = 0;
+    var asked = 0, already = 0;
     String? failed;
     for (final id in _picked.toList()) {
       try {
-        await _s.addLinkedToGroup(widget.groupId, id);
-        asked++;
+        if (await _s.addLinkedToGroup(widget.groupId, id)) {
+          asked++;
+        } else {
+          already++;
+        }
       } catch (e) {
         failed = _why(e);
       }
@@ -1141,7 +1187,7 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
     if (failed != null) {
       say(context, failed);
     } else {
-      say(context, linkedAskedText(asked));
+      say(context, linkedAddedText(asked: asked, already: already));
       Navigator.of(context).pop();
     }
   }
@@ -1256,7 +1302,7 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
                 ),
             ],
           ),
-          const NoteText(kLinkedJoinNote),
+          NoteText(linkedJoinNote(alone: (_g.byId(widget.groupId)?.memberCount ?? 2) <= 1)),
         ],
       ],
     );
@@ -1353,7 +1399,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
                   child: SelectableText(code.code, key: const ValueKey('invite-code'), textAlign: TextAlign.center, style: const TextStyle(fontFamily: 'monospace', fontSize: 26, fontWeight: FontWeight.w600, letterSpacing: 1)),
                 ),
                 const SizedBox(height: 6),
-                Text(inviteCodeNote(_ends(code), widget.env.groups.now), key: const ValueKey('invite-note'), textAlign: TextAlign.center, style: TextStyle(color: k.secondary)),
+                Text(inviteCodeNote(_ends(code), widget.env.groups.now, alone: (widget.env.groups.byId(widget.groupId)?.memberCount ?? 2) <= 1), key: const ValueKey('invite-note'), textAlign: TextAlign.center, style: TextStyle(color: k.secondary)),
               ],
             ),
           ),
@@ -1385,7 +1431,11 @@ class _InviteCodePageState extends State<InviteCodePage> {
 /// Shows a Nearby invite this device was given ("Matt's Pixel invites you to Family", the three words, Not now or Join) over whatever it
 /// wraps, once for each invite. Join waits for the inviter to check the words, then opens the group with the share prompt.
 class GroupInviteGate extends StatefulWidget {
-  const GroupInviteGate({super.key, required this.env, required this.child, this.taps, this.requestTaps});
+  const GroupInviteGate({super.key, required this.env, required this.child, this.taps, this.requestTaps, this.muted});
+
+  /// True while the Groups module is off: no invite shows then (it shows once Groups is back on, while it lasts). Groups off in the
+  /// engine (`groups_off`) counts the same.
+  final bool Function()? muted;
 
   final GroupsEnv env;
   final Widget child;
@@ -1447,6 +1497,7 @@ class _GroupInviteGateState extends State<GroupInviteGate> {
 
   void _check({String? only}) {
     if (!mounted || _up) return;
+    if ((widget.muted?.call() ?? false) || widget.env.groups.sharing.groupsOff == true) return;
     final now = widget.env.groups.now;
     final inv = widget.env.groups.invites.where((i) => (only != null ? i.id == only : !_shown.contains(i.id)) && (i.expires == null || i.expires!.isAfter(now))).firstOrNull;
     if (inv == null) return;
@@ -1489,7 +1540,7 @@ class _InviteDialogState extends State<_InviteDialog> {
   Future<void> _answer(bool join) async {
     final nav = Navigator.of(context);
     final env = widget.env;
-    if (join && _askName && _me.text.trim().isEmpty) return;
+    if (join && _askName && !nameOk(_me.text)) return;
     if (join) setState(() => _waiting = true);
     try {
       // The group keeps the name a member joins with: it is set before the answer goes.
@@ -1525,7 +1576,7 @@ class _InviteDialogState extends State<_InviteDialog> {
       cancel: _waiting ? 'Cancel' : 'No thanks',
       waiting: _waiting,
       extra: _askName && !_waiting ? YourGroupNameField(controller: _me, onChanged: (_) => setState(() {})) : null,
-      onOk: _askName && _me.text.trim().isEmpty ? null : () => _answer(true),
+      onOk: _askName && !nameOk(_me.text) ? null : () => _answer(true),
       onCancel: () => _answer(false),
     );
   }

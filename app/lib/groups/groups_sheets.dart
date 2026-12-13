@@ -5,7 +5,7 @@ import '../sharing/groups_models.dart';
 import '../nav/notification_access.dart' show NotificationPermission;
 import '../theme.dart';
 import 'groups_env.dart';
-import 'groups_text.dart' show kNotificationsWhy, removeNote;
+import 'groups_text.dart' show kNotificationsWhy, nameProblem, removeNote;
 
 const _sheetPad = EdgeInsets.fromLTRB(20, 4, 20, 16);
 
@@ -20,7 +20,9 @@ class YourGroupNameField extends StatelessWidget {
   final bool enabled, autofocus;
 
   @override
-  Widget build(BuildContext context) => TextField(
+  Widget build(BuildContext context) => ValueListenableBuilder<TextEditingValue>(
+    valueListenable: controller,
+    builder: (context, v, _) => TextField(
     key: const ValueKey('your-name'),
     controller: controller,
     enabled: enabled,
@@ -29,12 +31,14 @@ class YourGroupNameField extends StatelessWidget {
     textInputAction: TextInputAction.done,
     onChanged: onChanged,
     onSubmitted: onSubmitted,
-    decoration: const InputDecoration(
+    decoration: InputDecoration(
       labelText: 'Your name in groups',
       hintText: "Mom, Dad's truck, Sam",
       helperText: 'Everyone in the group sees this name.',
-      border: OutlineInputBorder(),
+      errorText: nameProblem(v.text),
+      border: const OutlineInputBorder(),
     ),
+  ),
   );
 }
 

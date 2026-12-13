@@ -20,6 +20,12 @@ class GroupsFake extends FakeSync {
   /// The engine's durable Groups off (`status.groups_off`); null: an engine that does not say.
   bool? groupsOff;
 
+  /// The pause over every group (`group_pause_all`), in Unix seconds; null: none.
+  int? pausedAll;
+
+  /// Linked devices the engine finds in the group already when one is added (`group_add_linked` then answers `{ok, group, version}`).
+  final Set<String> linkedAlreadyIn = {};
+
   /// The server's fixed place (Cache on Linux): {lat, lon, label?}, or null.
   Map<String, Object?>? deviceLocation;
 
@@ -94,7 +100,7 @@ class GroupsFake extends FakeSync {
         return {...await super.call(method, args), 'groups_rev': rev, 'positions_rev': positionsRev, 'groups_off': ?groupsOff};
       case 'groups':
         calls.add(method);
-        return {'groups': [for (final g in groups) Map<String, Object?>.of(g)]};
+        return {'groups': [for (final g in groups) {...g, 'location': _shown(g['location']! as Map<String, Object?>)}]};
       case 'group_members':
         calls.add(method);
         return {'group': args['group'], 'members': members[args['group']] ?? []};
@@ -124,19 +130,13 @@ class GroupsFake extends FakeSync {
         if (args['on'] == true && args['paused_until'] == null) loc['paused_until'] = null;
         g['location'] = loc;
         bump();
-        return {'ok': true, 'group': args['group'], 'location': loc};
+        return {'ok': true, 'group': args['group'], 'location': _shown(loc)};
       case 'group_pause_all':
+        // As the engine: one pause over every group, kept apart from each group's own (the later end counts); null ends it.
         await super.call(method, args);
-        for (final g in groups) {
-          final loc = Map<String, Object?>.of(g['location']! as Map<String, Object?>);
-          if (loc['state'] != 'off') {
-            loc['state'] = args['paused_until'] == null ? 'sharing' : 'paused';
-            loc['paused_until'] = args['paused_until'];
-          }
-          g['location'] = loc;
-        }
+        pausedAll = args['paused_until'] as int?;
         bump();
-        return {'ok': true};
+        return {'ok': true, 'paused_until': pausedAll};
       case 'group_invite_code':
         await super.call(method, args);
         return {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
@@ -220,6 +220,8 @@ class GroupsFake extends FakeSync {
       case 'group_add_linked':
         // The linked device is asked first (an invite it answers), then another member says yes: nothing changes here yet.
         await super.call(method, args);
+        // A device in the group already: the engine answers the group, and nothing is sent.
+        if (linkedAlreadyIn.contains(args['peer'])) return {'ok': true, 'group': args['group'], 'version': 3};
         return {'ok': true, 'pending': true, 'invite': 'linv1', 'expires': clock().millisecondsSinceEpoch + 600000};
       case 'groups_set_enabled':
         await super.call(method, args);
@@ -374,3 +376,13 @@ Map<String, Object?> activityRow(int n, String kind, Map<String, Object?> data, 
   'kind': kind,
   'data': data,
 };
+
+extension on GroupsFake {
+  /// A group's location as the engine lists it: a group that shares is paused while the pause over every group lasts.
+  Map<String, Object?> _shown(Map<String, Object?> loc) {
+    final all = pausedAll;
+    if (all == null || all <= clock().millisecondsSinceEpoch ~/ 1000 || loc['state'] == 'off') return loc;
+    final own = loc['paused_until'] as int?;
+    return {...loc, 'state': 'paused', 'paused_until': own != null && own > all ? own : all};
+  }
+}
