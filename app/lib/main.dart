@@ -1206,6 +1206,9 @@ class _CacheAppState extends State<CacheApp> {
     WidgetsBinding.instance.addObserver(_noRoutePushes);
     _backupSweeper.start();
     ModelDownloads.shared = modelDownloads;
+    // The route's elevation profile feeds the voice's crests and dips (Co-pilot and Rally): one reader of the elevation tiles.
+    nav.addListener(_voiceElevation);
+    routeElevation.addListener(_voiceElevation);
     // A download is named as its row in Models names it (the recommended list's name, once the list is read), not only while
     // Models is open: Settings says "Downloading Gemma 4 E2B", not the file name. Without the list, the file name without .gguf.
     modelDownloads.nameOf = (f) {
@@ -1762,8 +1765,16 @@ class _CacheAppState extends State<CacheApp> {
     }
   }
 
+  void _voiceElevation() {
+    final r = nav.route, prof = routeElevation.profile;
+    if (r == null || !nav.guiding || prof == null || routeElevation.loading) return;
+    nav.setVoiceElevation(prof, routeM: r.distanceM, key: '${r.routeId}:${identityHashCode(prof)}');
+  }
+
   @override
   void dispose() {
+    nav.removeListener(_voiceElevation);
+    routeElevation.removeListener(_voiceElevation);
     _recordingOwnerAlive = false;
     sharing.removeListener(_onSharingForRecording);
     sharing.removeListener(_onSharingForConnection);

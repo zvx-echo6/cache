@@ -8,13 +8,13 @@ enum VoiceLevel {
   /// Plus turn and arrival landmarks.
   landmarks('Landmarks'),
 
-  /// Plus winding-road sections, speed-limit drops, towns, passes, peaks and water (not built yet).
+  /// Plus winding-road sections, speed-limit drops, towns, passes, peaks and water.
   callouts('Landmarks and callouts'),
 
-  /// Plus single curve calls, crests and dips (not built yet).
+  /// Plus single curve calls, crests and dips.
   copilot('Co-pilot'),
 
-  /// Numbered pace notes, offered in the off-road vehicle modes only (not built yet).
+  /// Numbered pace notes, offered in the off-road vehicle modes only.
   rally('Rally');
 
   const VoiceLevel(this.title);
@@ -32,9 +32,9 @@ enum VoiceLevel {
   }
 }
 
-/// The steps that are built. Callouts, Co-pilot and Rally are not yet, so the control hides them. Turn this on when they are:
-/// it is the one place the steps are held back.
-const bool kVoiceStepsBeyondLandmarksBuilt = false;
+/// The highest step that is built; the control hides the ones above it. Every step is built now (Landmarks and callouts: phase 2;
+/// Co-pilot and Rally: phase 3), so nothing is hidden. This is the one place a step is held back.
+const VoiceLevel kVoiceBuiltThrough = VoiceLevel.rally;
 
 /// The ways of travel, grouped for this setting: a level is stored once per group.
 enum VoiceTravelGroup {
@@ -61,10 +61,11 @@ enum VoiceTravelGroup {
 
   /// The steps this group may choose from, in order, with the ones not built yet left out. Rally only off-road on a vehicle; on
   /// foot the top is Landmarks and callouts.
-  List<VoiceLevel> get offered => offeredFor(allBuilt: kVoiceStepsBeyondLandmarksBuilt);
+  List<VoiceLevel> get offered => offeredFor(allBuilt: false);
 
-  /// [offered] with the steps beyond Landmarks counted as built or not (tests).
-  List<VoiceLevel> offeredFor({required bool allBuilt}) {
+  /// [offered] with every step counted as built ([allBuilt]) or only those through [kVoiceBuiltThrough] (or [builtThrough], tests).
+  List<VoiceLevel> offeredFor({required bool allBuilt, VoiceLevel? builtThrough}) {
+    final built = allBuilt ? VoiceLevel.rally : (builtThrough ?? kVoiceBuiltThrough);
     final top = switch (this) {
       road => VoiceLevel.copilot,
       offroadVehicle => VoiceLevel.rally,
@@ -72,7 +73,7 @@ enum VoiceTravelGroup {
     };
     return [
       for (final l in VoiceLevel.values)
-        if (l.index <= top.index && (allBuilt || l.index <= VoiceLevel.landmarks.index)) l,
+        if (l.index <= top.index && l.index <= built.index) l,
     ];
   }
 

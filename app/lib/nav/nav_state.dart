@@ -13,6 +13,7 @@ import '../location/position_source.dart';
 import '../maps/geo.dart';
 import '../maps/maps_state.dart';
 import '../platform/app_log.dart';
+import 'elevation/elevation_profile.dart';
 import 'eta_blend.dart';
 import 'guidance.dart';
 import 'nav_backend.dart';
@@ -20,6 +21,7 @@ import 'nav_position.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
 import 'ui/lane_strip.dart' show lanesToShow;
+import 'voice_guidance/voice_crests.dart';
 import 'voice_guidance/voice_hidden_places.dart';
 import 'voice_guidance/voice_level.dart';
 import 'voice_guidance/voice_note.dart';
@@ -1072,6 +1074,7 @@ class NavState extends ChangeNotifier {
       _passedStops.clear();
       _routeStops = _aheadIndexes();
       voice.reset();
+      _voiceElevKey = null;
       _speedMps = _speedAlongM = _speedAt = null;
       _engine = _makeEngine(r);
       onFollow?.call(FollowMode.headingUp);
@@ -1293,6 +1296,9 @@ class NavState extends ChangeNotifier {
       for (final line in _engine!.update(p, now: _clock(), speedMps: _speedMps)) {
         _say(line);
       }
+      // Road notes and callouts: at most one line of its own, after the turn prompts (which hold it back by their spacing).
+      final extra = _engine!.calloutLine(p, now: _clock(), speedMps: _speedMps);
+      if (extra != null) _say(extra);
       if (p.arrived) {
         // Arrival is final for this trip: no later fix goes to guidance, so nothing reroutes or speaks again. The position
         // service keeps running until End: its fixes still move the phone map's marker and camera and the car's marker
@@ -1429,6 +1435,9 @@ class NavState extends ChangeNotifier {
   }
 
   GuidanceEngine _makeEngine(MapRoute r) {
+    // The crests and dips belong to the route they were made for: the new route's come when its profile is read.
+    voice.setDemNotes(const []);
+    _voiceElevKey = null;
     unawaited(_loadVoiceNotes(r));
     return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: voice, maneuvers: r.maneuvers);
   }
@@ -1486,6 +1495,25 @@ class NavState extends ChangeNotifier {
     final n = progress?.next;
     return guiding && n != null ? voice.displayFor(n.index) : null;
   }
+
+  /// The card for a scenery, town or speed-limit line that was just said (about ten seconds); null otherwise.
+  VoiceCard? get callout => guiding ? voice.cardAt(_clock()) : null;
+
+  /// The chip for the winding-road or hairpin section the car is in ("Hairpins · 4 mi"); null outside one.
+  VoiceSectionChip? get sectionChip {
+    final p = progress;
+    return guiding && p != null && !arrived ? voice.sectionChip(p.distanceAlongM, fmt) : null;
+  }
+
+  /// The route's elevation profile, for the crests and dips the voice calls at Co-pilot and Rally (design 3.3). Null: none.
+  /// [key] names the route and profile, so the same profile is not worked through twice.
+  void setVoiceElevation(ElevationProfile? profile, {required double routeM, String? key}) {
+    if (key != null && key == _voiceElevKey) return;
+    _voiceElevKey = key;
+    voice.setDemNotes(profile == null ? const [] : crestsAndDips(profile, routeM: routeM, postedKphAt: voice.postedKphAtM));
+  }
+
+  String? _voiceElevKey;
 
   /// The landmarks spoken on this drive, for the drive summary (see [wrongLandmark]).
   List<VoiceNote> get spokenLandmarks => List.unmodifiable(voice.spoken);
