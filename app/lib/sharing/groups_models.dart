@@ -341,7 +341,10 @@ class GroupPositions {
 
 /// What `group_join_code` gave: the group joined at once, or (a code asks the members first) the request that waits for an answer.
 class GroupJoin {
-  const GroupJoin({this.group, this.request, this.groupName = '', this.expires});
+  const GroupJoin({this.group, this.request, this.groupName = '', this.expires, this.alreadyMember = false});
+
+  /// The engine found this device in the group already (`already_member`): nothing was joined, so nothing is to be undone.
+  final bool alreadyMember;
 
   /// The group's id when this device is in (a request that was answered returns through [JoinStatus] instead).
   final String? group;
@@ -355,7 +358,7 @@ class GroupJoin {
 
   bool get pending => group == null && request != null;
 
-  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '', expires: _fromMillis(j['expires']));
+  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, alreadyMember: j['already_member'] == true, request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '', expires: _fromMillis(j['expires']));
 }
 
 /// How a request this device made stands (`group_join_status`).

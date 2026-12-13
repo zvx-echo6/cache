@@ -1589,11 +1589,17 @@ class _InviteDialogState extends State<_InviteDialog> {
   /// Cancel was tapped while the join was going: whatever that join comes back with is undone ([_undo]).
   bool _cancelled = false;
 
+  /// The groups held before Join was tapped (null: not known).
+  Set<String>? _heldBefore;
+
   Future<void> _answer(bool join) async {
     final nav = Navigator.of(context);
     final env = widget.env;
     if (!join && _waiting) return _cancel(nav);
     if (join && _askName && !nameOk(_me.text)) return;
+    // The groups this device holds before the join: Cancel never leaves one of them (an invite to a group it is in already gives that
+    // group back). Not known (the list not read yet): nothing is left.
+    _heldBefore = env.groups.loaded ? {for (final g in env.groups.groups) g.id} : null;
     if (join) setState(() => _waiting = true);
     try {
       // The name is set before the answer goes, so the group gets it with the join.
@@ -1602,6 +1608,8 @@ class _InviteDialogState extends State<_InviteDialog> {
       final r = await env.groups.sharing.answerGroupInvite(widget.invite.id, join: join);
       if (_cancelled) return _undo(r, nav);
       await env.groups.refresh();
+      // Cancel tapped during that refresh closed the dialog already: the join is undone all the same.
+      if (_cancelled) return _undo(r, nav);
       if (!mounted) return;
       nav.pop();
       if (r != null && r.pending) {
@@ -1638,8 +1646,9 @@ class _InviteDialogState extends State<_InviteDialog> {
     try {
       if (r != null && r.pending && r.request != null) {
         await groups.dismissJoining(r.request!);
-      } else if (r?.group != null) {
-        await groups.leave(r!.group!);
+      } else if (r != null && r.group != null && !r.alreadyMember && _heldBefore != null && !_heldBefore!.contains(r.group)) {
+        // Left only when this join brought the group in.
+        await groups.leave(r.group!);
       }
     } catch (_) {
       if (ctx.mounted) say(ctx, inviteCancelUndoFailed(widget.invite.name));
@@ -1652,7 +1661,7 @@ class _InviteDialogState extends State<_InviteDialog> {
     final from = i.from.isEmpty ? 'A device' : i.from;
     final text = _waiting
         ? (i.linked ? 'Joining…' : 'Waiting for $from to confirm…')
-        : (i.linked ? 'Someone else in ${i.name} says yes before you are in.' : 'Check that $from shows the same three words.');
+        : (i.linked ? linkedInviteText(from, i.name, i.memberCount) : 'Check that $from shows the same three words.');
     return WordsDialog(
       title: '$from invites you to ${i.name}',
       text: text,

@@ -559,3 +559,8 @@ String freshInviteAsk(String group) =>
   if (m.contains(kEngineWrongGroup)) return (text: kWrongGroupInvite, askFresh: true);
   return (text: engineMessage, askFresh: false);
 }
+
+/// The invite dialog for an invite from one of this person's linked devices (no words to check): who says yes before this device is in.
+/// The inviting device alone in the group ([members] 1) lets it in itself, so no one else is waited for.
+String linkedInviteText(String from, String group, int members) =>
+    members == 1 ? '$from is the only member of $group, so no one else needs to say yes.' : 'Someone else in $group says yes before you are in.';

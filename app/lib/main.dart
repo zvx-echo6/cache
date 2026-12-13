@@ -1520,6 +1520,8 @@ class _CacheAppState extends State<CacheApp> {
       sharing.addListener(_groupsModuleToEngine);
       layout.addListener(_groupsModuleToEngine);
     }
+    // The saved layout is read from the start: the Groups switch in it is passed to the sharing engine when it opens (below).
+    _layoutRead = layout.init();
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
@@ -1537,7 +1539,8 @@ class _CacheAppState extends State<CacheApp> {
       sharing.addListener(_groupsModuleToEngine);
       layout.addListener(_groupsModuleToEngine);
       settings.addListener(_onSharingForBackground);
-      Future.wait([settingsRead, supportRead]).then((_) => sharing.init()).whenComplete(() {
+      // Groups set Off is passed at open (groups_off), so the engine opens only once the layout holding that switch was read.
+      Future.wait([settingsRead, supportRead]).then((_) => openSharingAfterLayout(_layoutRead, sharing.init)).whenComplete(() {
         _sharingReadByBackground = true;
         _onSharingForBackground();
       });
@@ -1547,7 +1550,6 @@ class _CacheAppState extends State<CacheApp> {
     }
     // Regions are the server's in a browser (its engine downloads with no tab open), so they start on both.
     settingsRead.then((_) => regions.init());
-    _layoutRead = layout.init();
     sources.init();
     if (!plat.isWeb) unawaited(pdfIndex.init());
     if (device != null) unawaited(device!.start());

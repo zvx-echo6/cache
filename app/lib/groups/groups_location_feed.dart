@@ -121,3 +121,15 @@ bool groupFixIsBackground(Fix fix, {required Fix? backgroundFix, required bool t
 /// ([engineOff] false). Before the engine has said (null, as at startup), nothing goes, so an Off made while the engine could not be
 /// told is never undercut by a fix sent before the two are brought in line.
 bool groupsMaySend({required bool seeded, required bool moduleOn, required bool? engineOff}) => seeded && moduleOn && engineOff == false;
+
+/// The sharing engine opens ([open]) only once the saved layout was read ([layoutRead]): Groups set Off is passed to it at open
+/// (`groups_off`), so a start never sends to a group, or releases queued Activity, before that switch is known. A layout that cannot be
+/// read does not keep sharing from opening.
+Future<void> openSharingAfterLayout(Future<void> layoutRead, Future<void> Function() open) async {
+  try {
+    await layoutRead;
+  } catch (_) {
+    // not read: opened without the switch, as before it was saved
+  }
+  await open();
+}
