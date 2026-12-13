@@ -670,6 +670,8 @@ pub struct PackSet {
     merged: Mutex<Merged>,
     /// The peers' snapshots of the same build (`places-share/<build>/<device>.sqlite`), read-only (share.rs).
     peers: Mutex<PeerPacks>,
+    /// The per-place landmark file beside the merged database, read again when it changes (voice.rs).
+    pub(crate) landmarks: Mutex<crate::voice::LandmarkSlot>,
 }
 
 /// The peers' packs by file, with the (length, modified time) each was opened at.
@@ -688,7 +690,7 @@ struct Merged {
     pack: Option<Arc<Pack>>,
 }
 
-fn fine_stamp(path: &Path) -> Option<(u64, u128)> {
+pub(crate) fn fine_stamp(path: &Path) -> Option<(u64, u128)> {
     let m = std::fs::metadata(path).ok()?;
     let t = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
     Some((m.len(), t))
@@ -697,7 +699,7 @@ fn fine_stamp(path: &Path) -> Option<(u64, u128)> {
 impl PackSet {
     pub fn new(paths: Vec<PathBuf>, merged_dir: Option<PathBuf>) -> PackSet {
         let n = paths.len();
-        PackSet { legacy: Mutex::new(Legacy { paths, open: vec![None; n] }), merged_dir: RwLock::new(merged_dir), merged: Mutex::new(Merged::default()), peers: Mutex::new(HashMap::new()) }
+        PackSet { legacy: Mutex::new(Legacy { paths, open: vec![None; n] }), merged_dir: RwLock::new(merged_dir), merged: Mutex::new(Merged::default()), peers: Mutex::new(HashMap::new()), landmarks: Mutex::new(Default::default()) }
     }
 
     /// Replaces the single-region packs (the app's refresh), and makes the next `current()` check everything again.
