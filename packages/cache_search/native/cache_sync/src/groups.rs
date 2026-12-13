@@ -411,6 +411,17 @@ impl Groups {
         self.saved.lock().unwrap().off
     }
 
+    /// The Groups switch as the app holds it, given at start ([`crate::Config::groups_off`]): in effect before anything is shared, and
+    /// saved. A save that fails leaves it in effect for this run (the app gives it again at the next start); the note says so.
+    pub(crate) fn apply_off(&self, off: bool) -> Option<String> {
+        let mut s = self.saved.lock().unwrap();
+        if s.off == off {
+            return None;
+        }
+        s.off = off;
+        self.save(&s).err().map(|e| format!("Could not save the Groups switch: {e:#}"))
+    }
+
     fn bump(&self) {
         self.rev.fetch_add(1, Ordering::Relaxed);
     }

@@ -314,6 +314,11 @@ pub struct Config {
     /// system before it can close the engine; absent: no limit (the app's own engine).
     #[serde(default)]
     pub lifetime_secs: Option<u64>,
+    /// The Groups switch (`groups_set_enabled`) as the app holds it: `true` when the person turned Groups off, also while the engine was
+    /// not running. Applied and saved at start, before anything is shared (no position or Activity goes out under an older setting
+    /// before the app reconciles). Absent: the engine keeps what it saved.
+    #[serde(default)]
+    pub groups_off: Option<bool>,
     /// The device starts on mobile data with downloads over it not allowed (the person's "Mobile data downloads" is off): the same as
     /// `set_policy` `metered` true, but in effect from the start (the app and the background run), not after the first `set_policy`.
     #[serde(default)]
@@ -4669,6 +4674,8 @@ impl SyncEngine {
         steps.step("blob store opened");
 
         let (groups_state, groups_note) = groups::Groups::open(&cfg.dir);
+        // The Groups switch the app holds, in effect before any loop that shares starts below.
+        let off_note = cfg.groups_off.and_then(|off| groups_state.apply_off(off));
         let inner = Arc::new(Inner {
             #[cfg(feature = "diagnostics")]
             diagnostic_generation: _diagnostic_generation,
@@ -4771,6 +4778,9 @@ impl SyncEngine {
         });
         inner.save()?;
         if let Some(n) = groups_note {
+            inner.note(n);
+        }
+        if let Some(n) = off_note {
             inner.note(n);
         }
         inner.groups_members_changed();

@@ -3722,3 +3722,28 @@ fn an_off_notice_the_network_did_not_take_is_given_once_it_does() {
         x.close();
     }
 }
+
+/// The Groups switch the app holds is in effect from the start (`groups_off` in the engine's settings): Groups was turned off while the
+/// engine was not running, and nothing queued from before (a stop owed to C) goes out when it starts.
+#[test]
+fn groups_turned_off_while_the_engine_was_not_running_shares_nothing_when_it_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    a.close();
+    let dir = tmp.path().join("a");
+    let cfg: Config = serde_json::from_value(json!({
+        "dir": dir, "name": "Desk", "reticulum": true, "rns_interfaces": { "tcp_connect": common::hub(), "ingress_control": false },
+        "interval_secs": 5, "reserve_bytes": 0, "groups_off": true,
+    }))
+    .unwrap();
+    let a = SyncEngine::open(cfg).unwrap();
+    assert_eq!(call(&a, "groups", json!({}))["off"], true, "{}", call(&a, "groups", json!({})));
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some());
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    assert!(place_events(&c, &g).iter().all(|ev| ev["kind"] != "stop" || ev["stopped"] == true), "{:?}", place_events(&c, &g));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
