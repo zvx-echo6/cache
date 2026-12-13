@@ -8,6 +8,7 @@ import 'dart:io';
 
 import 'package:cache/background/sync_background.dart' show readSyncConfig;
 import 'package:cache/groups/group_change_notices.dart';
+import 'package:cache/groups/group_requests.dart' show JoinRequestCard;
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/groups_location_feed.dart';
@@ -19,6 +20,7 @@ import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/notification_access.dart';
 import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/screens/settings/more_modules_page.dart' show moduleWhy;
+import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/link_url.dart';
@@ -533,16 +535,19 @@ void main() {
 
   testWidgets('a reading is classed when it is taken: one read for the car screen with the phone closed stays a background one', (tester) async {
     final g = await GroupsRig.create(tester);
-    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
+    var screen = AppLifecycleState.resumed;
+    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir, phoneScreen: () => screen);
     final front = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
     loc.publish(front);
     expect(loc.takenInFront(front), isTrue);
     loc.carScreen(true);
+    screen = AppLifecycleState.paused;
     loc.didChangeAppLifecycleState(AppLifecycleState.paused);
     final car = Fix(lat: 1, lon: 2.1, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 1));
     loc.publish(car);
     expect(loc.takenInFront(car), isFalse);
     // Cache comes to the front before it is sent: still a background reading.
+    screen = AppLifecycleState.resumed;
     loc.didChangeAppLifecycleState(AppLifecycleState.resumed);
     expect(loc.takenInFront(car), isFalse);
     expect(groupFixIsBackground(car, backgroundFix: null, takenInFront: loc.takenInFront(car)), isTrue);
@@ -722,5 +727,227 @@ void main() {
     s.dispose();
     await g.start(tester);
     await g.dispose(tester);
+  });
+
+  // ---- round 5 ----
+  testWidgets('Cancel while joining from an invite never leaves a group this device held before (the invite gave it back)', (tester) async {
+    for (final flag in [null, true]) {
+      final g = await GroupsRig.create(tester);
+      g.fake.add('g1', 'Family', who: family());
+      g.fake.invites.add({'invite': 'inv1', 'group': 'g1', 'name': 'Family', 'members': 3, 'from': 'Mom\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+      g.fake.name = 'Matt\'s Pixel';
+      g.fake.joinGivesGroup = 'g1';
+      g.fake.joinAlreadyFlag = flag;
+      await g.start(tester);
+      await tester.runAsync(g.sharing.refresh);
+      final hold = g.fake.holdJoin = Completer<void>();
+      await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+      await tester.tap(find.text('Join'));
+      await tester.pump();
+      await tester.tap(find.text('Cancel'));
+      await g.settle(tester);
+      hold.complete();
+      await g.settle(tester);
+      await g.settle(tester);
+      expect(g.fake.argsOf['group_leave'], isNull, reason: 'Family was held before: it is not left (already_member: $flag)');
+      expect(g.groups.byId('g1'), isNotNull);
+      await g.dispose(tester);
+    }
+    expect(GroupJoin.fromJson({'ok': true, 'group': 'g1', 'already_member': true}).alreadyMember, isTrue);
+  });
+
+  testWidgets('Resume all resumes a group only while it is still paused when its turn comes: a newer Pause, Stop or pause over all wins', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final until = DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000;
+    g.fake
+      ..add('g1', 'Family', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g2', 'Camp', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g3', 'Work', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g4', 'Club', state: 'off', precision: 'exact', who: family());
+    await g.start(tester);
+    var once = false;
+    g.fake.before = (method, args) async {
+      if (once || method != 'group_set_location' || args['group'] != 'g1' || args['on'] != true) return;
+      once = true;
+      // While Family's write is under way: Camp is paused again here, and Work is turned off from another device.
+      unawaited(g.groups.pause('g2', DateTime.now().add(const Duration(hours: 3))));
+      final w = g.fake.groups.firstWhere((x) => x['group'] == 'g3');
+      w['location'] = {...w['location']! as Map<String, Object?>, 'state': 'off', 'paused_until': null};
+    };
+    await tester.runAsync(g.groups.resumeAll);
+    await g.settle(tester);
+    final on = [for (final a in g.fake.argsOf['group_set_location']!) if (a['on'] == true) a['group']];
+    expect(on, ['g1'], reason: 'Camp (paused again), Work (turned off) and Club (off) are not turned on');
+    await tester.runAsync(g.groups.refresh);
+    expect(g.groups.byId('g2')!.sharing.isPaused, isTrue);
+    expect(g.groups.byId('g3')!.sharing.isSharing, isFalse);
+    expect(g.groups.byId('g4')!.sharing.isSharing, isFalse);
+    await g.dispose(tester);
+
+    final h = await GroupsRig.create(tester);
+    h.fake
+      ..add('g1', 'Family', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g2', 'Camp', state: 'paused', precision: 'exact', pausedUntil: until, who: family());
+    await h.start(tester);
+    var first = false;
+    h.fake.before = (method, args) async {
+      if (first || method != 'group_set_location' || args['on'] != true) return;
+      first = true;
+      unawaited(h.groups.pauseAll(DateTime.now().add(const Duration(hours: 2))));
+    };
+    await tester.runAsync(h.groups.resumeAll);
+    await h.settle(tester);
+    expect([for (final a in h.fake.argsOf['group_set_location']!) if (a['on'] == true) a['group']], ['g1'], reason: 'a new pause over all stops the rest');
+    await h.dispose(tester);
+  });
+
+  test('the sharing engine opens only once the saved layout (the Groups switch) was read; a layout that fails to read does not block it', () async {
+    final layout = Completer<void>();
+    var opened = 0;
+    final done = openSharingAfterLayout(layout.future, () async => opened++);
+    await Future<void>.delayed(Duration.zero);
+    expect(opened, 0, reason: 'not before the layout is read: groups_off would be left out');
+    layout.complete();
+    await done;
+    expect(opened, 1);
+    await openSharingAfterLayout(Future<void>.error(StateError('unreadable')), () async => opened++);
+    expect(opened, 2);
+  });
+
+  testWidgets('a group invite scanned from the Sharing screen\'s Enter a link code keeps its anchor and group name for the join', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.name = 'Matt\'s Pixel';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    final cam = FakeLinkScanner('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor');
+    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env, scanner: cam));
+    await tester.tap(find.text('Enter a link code'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('scan-code')));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await g.settle(tester);
+    expect(cam.opened, isTrue);
+    expect(find.byType(JoinGroupPage), findsOneWidget);
+    await tapKey(tester, g, 'join-go');
+    expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'anchor': anchor});
+    await g.dispose(tester);
+  });
+
+  testWidgets('a car-only cold start (no phone screen has come) reads as background until the phone\'s screen is actually in front', (tester) async {
+    final g = await GroupsRig.create(tester);
+    AppLifecycleState? screen; // Android Auto started Cache with the phone app closed: the platform has said nothing (or detached)
+    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir, phoneScreen: () => screen);
+    loc.carScreen(true);
+    final cold = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
+    loc.publish(cold);
+    expect(loc.takenInFront(cold), isFalse, reason: 'the start counts as in front for the stream, not for the groups');
+    expect(groupFixIsBackground(cold, backgroundFix: null, takenInFront: loc.takenInFront(cold)), isTrue);
+    screen = AppLifecycleState.detached;
+    final still = Fix(lat: 1, lon: 2.1, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 1));
+    loc.publish(still);
+    expect(loc.takenInFront(still), isFalse);
+    // The phone app is opened: from then on its fixes are in front.
+    screen = AppLifecycleState.resumed;
+    loc.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    final opened = Fix(lat: 1, lon: 2.2, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 2));
+    loc.publish(opened);
+    expect(loc.takenInFront(opened), isTrue);
+    loc.dispose();
+    await g.start(tester);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a join request is answered once from this device: a second tap or a notification\'s button before the refresh sends nothing', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
+    await g.start(tester);
+    final hold = Completer<void>();
+    g.fake.before = (method, args) async {
+      if (method == 'group_join_answer') await hold.future;
+    };
+    await show(tester, g, Scaffold(body: ListenableBuilder(listenable: g.groups, builder: (_, _) => JoinRequestCard(request: g.groups.requests.single, groups: g.groups))));
+    await tester.tap(find.byKey(const ValueKey('request-approve')));
+    await tester.pump();
+    expect(tester.widget<OutlinedButton>(find.byKey(const ValueKey('request-reject'))).onPressed, isNull, reason: 'locked from the first tap');
+    await tester.tap(find.byKey(const ValueKey('request-reject')));
+    await tester.pump();
+    // An old notification's No arrives too.
+    unawaited(g.groups.answerRequest('q1', approve: false));
+    hold.complete();
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_join_answer'], [{'request': 'q1', 'approve': true}]);
+    expect(g.groups.answeredHere('q1'), isTrue);
+    await g.dispose(tester);
+
+    // One that did not go through can be answered again.
+    final h = await GroupsRig.create(tester);
+    h.fake.add('g1', 'Family', who: family());
+    h.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
+    await h.start(tester);
+    h.fake.refuse['group_join_answer'] = 'offline';
+    Object? err;
+    await tester.runAsync(() async {
+      try {
+        await h.groups.answerRequest('q1', approve: true);
+      } catch (e) {
+        err = e;
+      }
+    });
+    expect(err, isA<CacheSearchException>());
+    expect(h.groups.answeredHere('q1'), isFalse);
+    await tester.runAsync(() => h.groups.answerRequest('q1', approve: true));
+    expect(h.fake.argsOf['group_join_answer']!.last, {'request': 'q1', 'approve': true});
+    await h.dispose(tester);
+  });
+
+  testWidgets('Cancel during the refresh after the join answered still undoes the join', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+    g.fake.name = 'Matt\'s Pixel';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    // The engine answers with the group (g9, not held before) and changes nothing else, so the refresh after the answer is this dialog's.
+    g.fake.joinGivesGroup = 'g9';
+    final refreshing = Completer<void>();
+    var answered = false;
+    g.fake.before = (method, args) async {
+      if (method == 'group_answer') answered = true;
+      if (method == 'groups' && answered && !refreshing.isCompleted) await refreshing.future;
+    };
+    await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+    await tester.tap(find.text('Join'));
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_answer']!.single['join'], isTrue, reason: 'the join answered; the refresh after it is held');
+    await tester.tap(find.text('Cancel'));
+    await g.settle(tester);
+    refreshing.complete();
+    await g.settle(tester);
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_leave']!.single['group'], 'g9', reason: 'the group it got is left');
+    expect(find.byType(GroupPage), findsNothing);
+    expect(find.text('page'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('an invite from a linked device that is the group\'s only member does not promise another member\'s yes', (tester) async {
+    for (final members in [1, 3]) {
+      final g = await GroupsRig.create(tester);
+      g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': members, 'from': 'Matt\'s Pixel', 'linked': true, 'words': <String>[], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+      g.fake.name = 'Matt\'s Tablet';
+      await g.start(tester);
+      await tester.runAsync(g.sharing.refresh);
+      await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+      await g.settle(tester);
+      if (members == 1) {
+        expect(find.text('Matt\'s Pixel is the only member of Family, so no one else needs to say yes.'), findsOneWidget);
+        expect(find.textContaining('Someone else'), findsNothing);
+      } else {
+        expect(find.text('Someone else in Family says yes before you are in.'), findsOneWidget);
+      }
+      await g.dispose(tester);
+    }
   });
 }

@@ -242,6 +242,8 @@ class _SharingPageState extends State<SharingPage> {
   Future<void> _enterCode({String? initial}) async {
     final ctl = TextEditingController(text: initial ?? '');
     final scanner = widget.scanner ?? defaultLinkScanner();
+    // A scanned group invite's name and anchor (the scanner hands back the code alone): kept for the join, as from a link.
+    String? scanned, scannedName, scannedAnchor;
     final code = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -265,8 +267,9 @@ class _SharingPageState extends State<SharingPage> {
                 label: const Text('Scan a code'),
                 // A code read is linked as if typed and Link tapped.
                 onPressed: () async {
-                  final read = await Navigator.of(ctx).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner)));
+                  final read = await Navigator.of(ctx).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner, onGroupName: (n) => scannedName = n, onAnchor: (a) => scannedAnchor = a)));
                   if (read != null && ctx.mounted) {
+                    scanned = read;
                     ctl.text = read;
                     Navigator.pop(ctx, read);
                   }
@@ -294,7 +297,15 @@ class _SharingPageState extends State<SharingPage> {
     // A group invite code typed, pasted or scanned here goes to the group invite too.
     try {
       final c = linkCodeFrom(code);
-      if (isGroupInviteCode(c) && await _openGroupJoin(c, groupName: linkGroupNameFrom(code), anchor: linkAnchorFrom(code))) return;
+      final fromScan = scanned != null && code == scanned;
+      if (isGroupInviteCode(c) &&
+          await _openGroupJoin(
+            c,
+            groupName: linkGroupNameFrom(code) ?? (fromScan ? scannedName : null),
+            anchor: linkAnchorFrom(code) ?? (fromScan ? scannedAnchor : null),
+          )) {
+        return;
+      }
     } on BadLinkCode {
       // said below, with the same messages as before
     }

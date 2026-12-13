@@ -221,8 +221,23 @@ class GroupsController extends ChangeNotifier {
   Future<void> answerRequest(String request, {required bool approve}) async {
     final r = requests.where((x) => x.id == request).firstOrNull;
     if (r != null && r.answered != null && !r.hostIsMe) return;
-    await _then(sharing.answerJoinRequest(request, approve: approve));
+    // The first tap counts: a second answer (a double tap, the other button, a notification's) goes nowhere, even before a refresh shows
+    // the first.
+    if (!_answeredHere.add(request)) return;
+    notifyListeners();
+    try {
+      await _then(sharing.answerJoinRequest(request, approve: approve));
+    } catch (_) {
+      // not sent: it can be answered again
+      _answeredHere.remove(request);
+      notifyListeners();
+      rethrow;
+    }
   }
+
+  /// Requests answered from this device in this run (the answer sent, or on its way): never answered again from here.
+  final Set<String> _answeredHere = {};
+  bool answeredHere(String request) => _answeredHere.contains(request);
 
   /// The requests still waiting for an answer, for [group] when given.
   List<JoinRequest> openRequests({String? group}) => [for (final r in requests) if (r.state == JoinRequestState.pending && (group == null || r.group == group)) r];
@@ -231,6 +246,7 @@ class GroupsController extends ChangeNotifier {
   Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
   Future<void> leave(String group) {
+    _held(group);
     leftGroups.add(group);
     _hideDecided({group});
     return _then(sharing.leaveGroup(group));
@@ -263,7 +279,10 @@ class GroupsController extends ChangeNotifier {
 
   Future<GroupChange> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
 
-  Future<void> setOn(String group, {required bool on}) => _then(sharing.setGroupLocation(group, on: on, clearPause: on));
+  Future<void> setOn(String group, {required bool on}) {
+    if (!on) _held(group);
+    return _then(sharing.setGroupLocation(group, on: on, clearPause: on));
+  }
 
   /// Starts sharing with [group] at [precision] (the share prompt after joining, the switch on the group page).
   /// [background]: the person's answer to "Keep sharing when Cache is closed?" for this group (null: left as it is).
@@ -401,13 +420,20 @@ class GroupsController extends ChangeNotifier {
   Future<void> setPrecision(String group, GroupPrecision p) => _then(sharing.setGroupLocation(group, precision: p));
 
   /// "Pause for 1 hour" and "Until tomorrow": paused until [until].
-  Future<void> pause(String group, DateTime until) => _then(sharing.setGroupLocation(group, pausedUntil: until));
+  Future<void> pause(String group, DateTime until) {
+    _held(group);
+    return _then(sharing.setGroupLocation(group, pausedUntil: until));
+  }
 
   /// "Stop": off until it is turned on again.
-  Future<void> stop(String group) => _then(sharing.setGroupLocation(group, on: false, clearPause: true));
+  Future<void> stop(String group) {
+    _held(group);
+    return _then(sharing.setGroupLocation(group, on: false, clearPause: true));
+  }
 
   /// Pauses every group until [until]; null ends it. Only "Resume all groups" ends it from this app ([resumeAll]).
   Future<void> pauseAll(DateTime? until) async {
+    if (until != null) _heldAll = ++_heldSeq;
     await _then(sharing.pauseAllGroups(until));
     _allPaused = until != null;
     _allPausedUntil = until;
@@ -450,13 +476,30 @@ class GroupsController extends ChangeNotifier {
     return false;
   }
 
-  /// "Resume all groups", the one action that ends the pause over every group: that pause, then each paused group's own.
+  /// "Resume all groups", the one action that ends the pause over every group: that pause, then each paused group's own. A group is
+  /// resumed only while it is still paused when its turn comes: one stopped, turned off, paused again or left meanwhile (here or from
+  /// another device) is left as it is, and so is every group once a new pause over all of them was set.
   Future<void> resumeAll() async {
+    final began = _heldSeq;
     await pauseAll(null);
-    for (final g in [...groups.where((g) => g.sharing.isPaused)]) {
+    for (final g in await sharing.groups()) {
+      if (!g.sharing.isPaused) continue;
+      // The engine's list is read again just before each write (not a list read when Resume all was tapped).
+      final now = (await sharing.groups()).where((x) => x.id == g.id).firstOrNull;
+      if (now == null || !now.sharing.isPaused) continue;
+      // No await between this check and the write: a Stop tapped here before it is seen.
+      if (_heldAll > began) return;
+      if ((_heldAt[g.id] ?? 0) > began) continue;
       await setOn(g.id, on: true);
     }
   }
+
+  /// The order of the changes made here that stop or hold sharing (Stop, Pause, Leave, a pause over all): [resumeAll] never undoes
+  /// one made after it began.
+  int _heldSeq = 0;
+  int _heldAll = 0;
+  final Map<String, int> _heldAt = {};
+  void _held(String group) => _heldAt[group] = ++_heldSeq;
 
   Future<List<GroupMember>> members(String group) => sharing.groupMembers(group);
 

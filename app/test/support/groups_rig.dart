@@ -28,6 +28,13 @@ class GroupsFake extends FakeSync {
   /// While set, a join from an invite (`group_answer` with join) does not answer until it completes.
   Completer<void>? holdJoin;
 
+  /// Runs as each call arrives, before it is answered (another change made while that call is under way).
+  Future<void> Function(String method, Map<String, Object?> args)? before;
+
+  /// While set, a join from an invite answers with this group (one the device holds already), with `already_member` when the flag is set.
+  String? joinGivesGroup;
+  bool? joinAlreadyFlag;
+
   /// What `group_invite_code` gives: the code, and the anchor (null: an engine without it).
   String inviteCode = 'CACHE-AAAA-BBBB-CCCC-DDDD';
   String? inviteAnchor;
@@ -102,6 +109,7 @@ class GroupsFake extends FakeSync {
 
   @override
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    await before?.call(method, args);
     final why = refuse.remove(method);
     if (why != null) throw CacheSearchException('refused', why);
     switch (method) {
@@ -205,6 +213,8 @@ class GroupsFake extends FakeSync {
         await super.call(method, args);
         // A join that takes a while (the inviter confirms): held until the test lets it go.
         if (args['join'] == true && holdJoin != null) await holdJoin!.future;
+        // An invite to a group this device is in already: the engine gives that group back.
+        if (args['join'] == true && joinGivesGroup != null) return {'ok': true, 'group': joinGivesGroup, 'already_member': ?joinAlreadyFlag};
         if (args['join'] == true && changeWaits) return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family'};
         if (args['join'] == true) {
           final id = 'joined${groups.length}';
