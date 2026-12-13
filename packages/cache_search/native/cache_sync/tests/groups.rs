@@ -3897,8 +3897,13 @@ fn an_off_given_at_start_drops_what_was_owed_and_turning_groups_on_again_does_no
     }))
     .unwrap();
     let a = SyncEngine::open(cfg).unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let queue: Vec<Value> = serde_json::from_slice(&std::fs::read(dir.join("group-place-outbox.json")).unwrap()).unwrap();
+    assert!(queue.iter().all(|row| row["event"]["stopped"] == true && row["event"]["place"].is_null()),
+        "startup must scrub retries before returning");
+    assert!(!dir.join("groups").join(&g).join("place-tracker.json").exists(), "startup must end the old stop");
     call(&a, "groups_set_enabled", json!({"on": true}));
+    skew(&a, there + 2 * 3600 * 1000);
+    report(&a, 42.56, -114.46);
     let c = engine(&tmp.path().join("c"), "Tablet");
     skew(&a, there + 3 * 3600 * 1000);
     wait("C holds the group", 60, || group_of(&c, &g).is_some());

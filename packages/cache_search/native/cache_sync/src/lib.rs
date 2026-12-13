@@ -4783,6 +4783,7 @@ impl SyncEngine {
         if let Some(n) = off_note {
             inner.note(n);
         }
+        inner.place_restore();
         inner.groups_members_changed();
         steps.step("state saved");
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.

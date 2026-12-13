@@ -417,8 +417,8 @@ impl Inner {
         Ok(b"ok".to_vec())
     }
 
-    /// The task that tells members the events owed to them. Ends with the engine.
-    pub(crate) async fn place_out_loop(self: Arc<Self>) {
+    /// Restore the queue and stop history before opening the engine to callers or starting the network.
+    pub(crate) fn place_restore(&self) {
         if let Some(f) = self.place_outbox_file() {
             if let Some(rows) = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Vec<Owed>>(&b).ok()) {
                 let w = &self.groups.places;
@@ -431,9 +431,12 @@ impl Inner {
                 *self.groups.places.told.lock().unwrap() = rows;
             }
         }
-        // What was owed when Cache last ran follows the choice now (Groups turned off while it was closed, a group stopped or switched
-        // to Approximate): rewritten or dropped before anything is sent, so a later change back never releases it.
-        self.place_owed_follow();
+        // Finish any open stops under the startup policy. This also applies that policy to all saved retries.
+        self.place_unshared();
+    }
+
+    /// The task that tells members the events owed to them. Ends with the engine.
+    pub(crate) async fn place_out_loop(self: Arc<Self>) {
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return;
