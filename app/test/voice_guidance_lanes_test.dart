@@ -4,6 +4,8 @@ import 'package:cache/nav/units.dart';
 import 'package:cache/nav/voice_guidance/voice_level.dart';
 import 'package:cache/nav/voice_guidance/voice_note.dart';
 import 'package:cache/nav/voice_guidance/voice_scheduler.dart';
+import 'package:cache/nav/voice_guidance/voice_tail.dart';
+import 'package:cache/nav/voice_guidance/voice_wording.dart' show wordCount;
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -271,7 +273,7 @@ void main() {
       ]);
     });
 
-    test('a landmark that would take the at-turn line past 20 words moves to the near prompt; the tail stays', () {
+    test('a landmark stays in the at-turn line while the shortened tail keeps it within 20 words (the tail says only the move)', () {
       final r = Route([
         const S('start', 'Drive east on Main Street.', 3000),
         const S('left', 'Turn left onto Fairview Street.', 4830, streets: ['Fairview Street']),
@@ -283,7 +285,7 @@ void main() {
       expect(out, [
         'In half a mile, turn left onto Fairview Street.',
         'In 1000 feet, turn left onto Fairview Street, after the big red barn.',
-        'Turn left onto Fairview Street, then, in 3 miles, take the I 84 East ramp on the left.',
+        'After the big red barn, turn left onto Fairview Street, then, in 3 miles, take the ramp on the left.',
       ]);
       expect(v.spoken.map((n) => n.id), ['lm']);
     });
@@ -430,9 +432,212 @@ void main() {
       ]);
       final out = drive(engine(r, VoiceScheduler()), r, to: 2999, speed: 40, from: 1800).last;
       final line = lineOf(out);
-      expect(line, 'Turn left onto Northwest Old Ridgeview Heights Boulevard Extension, then, in 3 miles, take the I 84 East ramp on the left.');
+      expect(line, 'Turn left onto Northwest Old Ridgeview Heights Boulevard Extension, then take the ramp on the left.');
       expect(40 * estimateSpoken(line).inMilliseconds / 1000, greaterThan(250), reason: 'at 40 m/s (90 mph) this line outruns the room before the near prompt');
       expect(3000 - double.parse(out.split(':').first), lessThanOrEqualTo(250));
+    });
+  });
+
+  group('voice guidance fit: real lines from listen pack 2', () {
+    // A step of a made-up route as the tail reads it.
+    String words(String type, String text, {List<String> streets = const []}) {
+      final r = Route([const S('start', 'Drive east.', 100), S(type, text, 100, streets: streets), const S('destination', 'You have arrived at your destination.', 0)]);
+      return maneuverWords(AheadStep.fromManeuver(r.maneuvers[1]));
+    }
+
+    test('the tail says only the move: every Valhalla instruction form', () {
+      expect(words('stay_left', 'Keep left to stay on North Capitol Boulevard.', streets: ['North Capitol Boulevard']), 'keep left');
+      expect(words('stay_left', 'Keep left to take I 84 East toward Boise.', streets: ['I 84 East']), 'keep left');
+      expect(words('stay_right', 'Keep right to take Boise Connector.', streets: ['Boise Connector']), 'keep right');
+      expect(words('stay_straight', 'Keep straight to take I 84 East.', streets: ['I 84 East']), 'keep straight');
+      expect(words('stay_left', 'Keep left to take exit 49 onto I 184 East/Boise Connector.'), 'keep left to take exit 49');
+      expect(words('exit_right', 'Take exit 2 toward Curtis Road/Fairview Avenue.'), 'take exit 2');
+      expect(words('exit_right', 'Take the US 20 West/US 26 West exit toward Garden City/Fairgrounds.'), 'take the exit on the right');
+      expect(words('exit_left', 'Take exit 12B on the left onto I 84.'), 'take exit 12B');
+      expect(words('ramp_left', 'Take the I 84 East ramp on the left toward Boise.'), 'take the ramp on the left');
+      expect(words('ramp_right', 'Take the ramp on the right onto Main Street.', streets: ['Main Street']), 'take the ramp on the right');
+      expect(words('ramp_straight', 'Take the ramp.'), 'take the ramp');
+      expect(words('merge_left', 'Merge left onto I 84 East.', streets: ['I 84 East']), 'merge left');
+      expect(words('merge', 'Merge onto I 84 East toward Boise.'), 'merge');
+      expect(words('roundabout_enter', 'Enter the roundabout and take the 2nd exit onto Elm Street.', streets: ['Elm Street']), 'at the roundabout, take the second exit');
+      expect(words('continue', 'Continue on Oak Street for 2 miles.', streets: ['Oak Street']), 'continue');
+      expect(words('becomes', 'Oak Street becomes Elm Street.', streets: ['Elm Street']), 'continue');
+      expect(words('destination_left', 'Your destination is on the left.'), 'your destination is on the left');
+      expect(words('right', 'Turn right onto West Front Street. Continue on US 20/US 26.', streets: ['West Front Street']), 'turn right');
+      expect(words('left', 'Turn left.'), 'turn left');
+    });
+
+    test('drive 1: the "to stay" tail is "keep left", not "keep left to stay"', () {
+      final r = Route([
+        const S('start', 'Drive southeast on Upper West Airport Way.', 3400),
+        const S('left', 'Turn left onto South Capitol Boulevard.', 1609, streets: ['South Capitol Boulevard']),
+        const S('stay_left', 'Keep left to stay on North Capitol Boulevard.', 3000, streets: ['North Capitol Boulevard']),
+        const S('destination', 'You have arrived at your destination.', 0),
+      ]);
+      final out = said(engine(r, VoiceScheduler()), r, speed: 14, to: 3499);
+      expect(out.last, 'Turn left onto South Capitol Boulevard, then, in 1 mile, keep left.');
+    });
+
+    Route frontStreet() => Route([
+          const S('start', 'Drive east on Main Street.', 3000),
+          const S('left', 'Turn left onto West Front Street. Continue on US 20/US 26.', 2414, streets: ['West Front Street']),
+          S('exit_right', 'Take the US 20 West/US 26 West exit toward Garden City/Fairgrounds.', 3000, lanes: five({4}, active: 4)),
+          const S('destination', 'You have arrived at your destination.', 0),
+        ]);
+
+    test('drive 9: the 30-word Front Street line fits at 142 m and 12 m/s', () {
+      final r = frontStreet();
+      final out = drive(engine(r, VoiceScheduler()), r, speed: 12, from: 2700, to: 3001);
+      final line = lineOf(out.last);
+      expect(line, 'Turn left onto West Front Street, then, in 1.5 miles, take the exit on the right, using the right lane.');
+      expect(wordCount(line), lessThan(21));
+      expect(12 * estimateSpoken(line).inMilliseconds / 1000, lessThan(142), reason: 'finished before the turn from 142 m at 12 m/s');
+      // The old line, for the record: 30 words, 12 m/s * 12.3 s = 148 m.
+      const old = 'Turn left onto West Front Street. Continue on US 20/US 26, then, in 1.5 miles, take the US 20 West/US 26 West exit toward Garden City/Fairgrounds, using the right lane.';
+      expect(12 * estimateSpoken(old).inMilliseconds / 1000, greaterThan(142));
+    });
+
+    test('the second sentence stays when no tail follows', () {
+      final f = fitAtLine(clause: 'turn left onto West Front Street. Continue on US 20/US 26', speedMps: 12, duration: estimateSpoken);
+      expect(f.line, 'Turn left onto West Front Street. Continue on US 20/US 26.');
+    });
+
+    Route pair({String second = 'Keep left to take I 84 East toward Boise.', String secondType = 'stay_left', String firstText = 'Take the I 84 East ramp on the left toward Boise.', String firstType = 'ramp_left'}) => Route([
+          const S('start', 'Drive south on North Meridian Road.', 2000),
+          S(firstType, firstText, 64),
+          S(secondType, second, 8000, streets: const ['I 84 East'], lanes: five({0, 1, 2, 3}, active: 0)),
+          const S('destination', 'You have arrived at your destination.', 0),
+        ]);
+
+    test('drive 6: a 64 m pair is one line, with no prompt of its own for the second', () {
+      final r = pair();
+      final g = engine(r, VoiceScheduler());
+      final out = drive(g, r, to: 2064 + 100);
+      expect(out.map(lineOf).toList(), [
+        'In half a mile, take the I 84 East ramp on the left toward Boise.',
+        'In 1000 feet, take the I 84 East ramp on the left toward Boise.',
+        'Take the I 84 East ramp on the left toward Boise, then immediately, keep left, using the four left lanes.',
+      ]);
+    });
+
+    test('a pair with the same move says "again"', () {
+      final r = pair(firstType: 'stay_left', firstText: 'Keep left to stay on I 84 East.');
+      final out = said(engine(r, VoiceScheduler()), r, to: 2064 + 100);
+      expect(out.last, 'Keep left to stay on I 84 East, then immediately, keep left again, using the four left lanes.');
+      expect(out.where((l) => l.startsWith('In ')).length, 2, reason: 'far and near of the first only');
+    });
+
+    test('nothing else is said inside the spacing after a merged line', () {
+      // A third maneuver 200 m after the pair: its near prompt falls inside the 8 s after the merged line and is dropped.
+      final r = Route([
+        const S('start', 'Drive south on North Meridian Road.', 2000),
+        const S('ramp_left', 'Take the I 84 East ramp on the left toward Boise.', 64),
+        const S('stay_left', 'Keep left to take I 84 East toward Boise.', 200, streets: ['I 84 East']),
+        const S('right', 'Turn right onto Oak Street.', 3000, streets: ['Oak Street']),
+        const S('destination', 'You have arrived at your destination.', 0),
+      ]);
+      final times = <(double, String)>[];
+      final g = engine(r, VoiceScheduler());
+      for (var m = 1500.0; m <= 2400; m += 15) {
+        final now = t0.add(Duration(milliseconds: ((m - 1500) / 15 * 1000).round()));
+        for (final l in g.update(r.at(m), now: now, speedMps: 15)) {
+          times.add(((m - 1500) / 15, l));
+        }
+      }
+      final merged = times.indexWhere((e) => e.$2.contains('then immediately'));
+      expect(merged, greaterThan(0));
+      for (var i = merged + 1; i < times.length; i++) {
+        if (!times[i].$2.startsWith('In ')) continue;
+        expect(times[i].$1 - times[merged].$1, greaterThanOrEqualTo(8), reason: 'a far or near prompt ${times[i].$2} inside the spacing');
+      }
+      expect(times.where((e) => e.$2.startsWith('In ') && e.$2.contains('Oak Street')).length, lessThanOrEqualTo(1));
+    });
+
+    test('drive 3: a short leg does not say the same near prompt twice', () {
+      final r = Route([
+        const S('start', 'Drive southeast on East Bannock Street.', 84),
+        const S('right', 'Turn right onto North Avenue B.', 334, streets: ['North Avenue B']),
+        const S('right', 'Turn right onto South Broadway Avenue.', 2000, streets: ['South Broadway Avenue']),
+        const S('destination', 'You have arrived at your destination.', 0),
+      ]);
+      final out = said(engine(r, VoiceScheduler()), r, speed: 9.8, to: 600);
+      expect(out.where((l) => l == 'In 1000 feet, turn right onto South Broadway Avenue.').length, 1);
+      // Without the voice layer too.
+      final plain = said(GuidanceEngine(fmt: fmt, mode: 'drive', destination: 'Home', maneuvers: r.maneuvers), r, speed: 9.8, to: 600);
+      expect(plain.where((l) => l == 'In 1000 feet, turn right onto South Broadway Avenue.').length, 1);
+    });
+  });
+
+  group('the fit rule, over many cases', () {
+    const speeds = [5.0, 12.0, 25.0, 33.0];
+    const streetsOf = ['Oak Street', 'Northwest Old Ridgeview Heights Boulevard', 'Northwest Old Ridgeview Heights Boulevard Extension Road North'];
+    final laneSets = [const <Lane>[], [for (var i = 0; i < 5; i++) i < 2 ? const Lane(directions: {D.through}, active: D.through, valid: D.through) : const Lane(directions: {D.right})]];
+    final nextSteps = [
+      ('right', 'Turn right onto Pine Street.'),
+      ('exit_right', 'Take the US 20 West/US 26 West exit toward Garden City/Fairgrounds.'),
+      ('exit_left', 'Take exit 49 toward Boise Connector.'),
+      ('stay_left', 'Keep left to take I 84 East toward Boise.'),
+      ('ramp_left', 'Take the I 84 East ramp on the left toward Boise.'),
+    ];
+
+    test('every at-turn line fits before the turn at its speed, or is its shortest form', () {
+      var fitted = 0, shortestOnly = 0, cases = 0;
+      for (final speed in speeds) {
+        for (final street in streetsOf) {
+          for (final second in [false, true]) {
+            for (final (type, text) in nextSteps) {
+              for (final lanes in laneSets) {
+                for (final dist in [90.0, 400.0, 3000.0]) {
+                  for (final lm in [null, 'the Shell', 'the big red barn']) {
+                    final step = AheadStep(index: 2, type: type, kind: 'road', instruction: text, lanes: lanes, lengthM: 1000);
+                    final from = AheadStep(index: 1, type: 'left', kind: 'road', instruction: 'x', lengthM: dist);
+                    final tt = tailClause((step: step, distanceM: dist, seconds: dist / 15), fmt, nearM: 800, immediateM: 150, from: from);
+                    final tail = Tail(text: tt.text, nextIndex: 2, lanes: tt.lanes ? lanes : const [], shorter: tt.shorter, immediate: dist <= 150);
+                    final clause = 'turn left onto $street${second ? '. Continue on US 20/US 26' : ''}';
+                    final note = lm == null
+                        ? null
+                        : VoiceNote.tryParse({
+                            'id': 'n', 'kind': 'turn_landmark', 'maneuver_index': 1, 'priority': 1, 'from_m': 0, 'to_m': 10, 'phrase': lm, 'relation': 'after',
+                            'daylight': true, 'place': {'id': 'p', 'name': lm, 'kind_id': 'fuel', 'lat': 42.5, 'lon': -113.7},
+                          });
+                    final f = fitAtLine(clause: clause, landmark: note, tail: tail, speedMps: speed, duration: estimateSpoken);
+                    final secs = estimateSpoken(f.line).inMilliseconds / 1000;
+                    cases++;
+                    if (f.fits) {
+                      fitted++;
+                      expect(speed * secs + 10, lessThanOrEqualTo(250), reason: '"${f.line}" at $speed m/s');
+                    } else {
+                      shortestOnly++;
+                      expect(f.shortest, isTrue, reason: '"${f.line}" does not fit at $speed m/s and is not the shortest form');
+                      final shortest = fitAtLine(clause: clause, landmark: note, tail: tail, speedMps: 1e9, duration: estimateSpoken);
+                      expect(f.line, shortest.line);
+                      expect(f.landmark, isFalse, reason: 'the landmark goes before the line is given up');
+                      expect(f.tail?.text, tail.forms.last.text, reason: 'the core "then <move>" is what is left');
+                    }
+                    if (tail.text.contains('using')) {
+                      // The lane phrase is only spoken, and so only shown, when the wording keeps it.
+                      expect(f.tail!.lanes.isNotEmpty, f.tail!.text.contains('using') || f.tail!.text.contains('lanes') || f.tail!.text.contains('lane'));
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      expect(cases, greaterThan(1000));
+      expect(fitted, greaterThan(0));
+      expect(shortestOnly, greaterThan(0), reason: 'the grid holds cases that cannot fit (long names at 25 and 33 m/s), recorded as the shortest form');
+    });
+
+    test('the case that still cannot fit: the shortest form at 33 m/s (recorded)', () {
+      final step = AheadStep(index: 2, type: 'exit_right', kind: 'road', instruction: 'Take the US 20 West/US 26 West exit toward Garden City/Fairgrounds.', lanes: laneSets[1], lengthM: 1000);
+      final tt = tailClause((step: step, distanceM: 2414, seconds: 160), fmt, nearM: 800, immediateM: 150);
+      final tail = Tail(text: tt.text, nextIndex: 2, lanes: laneSets[1], shorter: tt.shorter);
+      final f = fitAtLine(clause: 'turn left onto Northwest Old Ridgeview Heights Boulevard Extension Road North', tail: tail, speedMps: 33, duration: estimateSpoken);
+      expect(f.fits, isFalse);
+      expect(f.shortest, isTrue);
+      expect(f.line, 'Turn left onto Northwest Old Ridgeview Heights Boulevard Extension Road North, then take the exit on the right.');
     });
   });
 }

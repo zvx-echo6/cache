@@ -22,6 +22,72 @@ typedef SpokenDuration = Duration Function(String text);
 /// About 2.5 words a second, and a little for the breath before it.
 Duration estimateSpoken(String text) => Duration(milliseconds: 300 + wordCount(text) * 400);
 
+/// Valhalla's instruction as the first sentence only ("Turn left onto West Front Street. Continue on US 20/US 26" is "turn left
+/// onto West Front Street"): the second sentence is noise once a tail follows.
+String firstSentence(String clause) {
+  final m = RegExp(r'(?<=[A-Za-z0-9)]{2})\.\s+(?=[A-Z])').firstMatch(clause);
+  return m == null ? clause : clause.substring(0, m.start);
+}
+
+String _capital(String c) => c.isEmpty ? c : '${c[0].toUpperCase()}${c.substring(1)}.';
+
+/// The at-turn line that was chosen: [line] as it is said, the [tail] wording in it (null: no tail), whether its [landmark] is in
+/// it, whether it [fits] before the turn and whether it is the [shortest] form there is.
+class AtFit {
+  const AtFit({required this.line, required this.tail, required this.landmark, required this.fits, required this.shortest});
+  final String line;
+  final Tail? tail;
+  final bool landmark;
+  final bool fits;
+  final bool shortest;
+}
+
+/// The one rule for what an at-turn line says (Build plan 1b): it must finish before the maneuver point at the speed, by the
+/// spoken-duration estimate [duration]: [speedMps] times its length, and [marginM], within the room [latestM] (as far out as the
+/// line can start). Built and shortened in this order until it fits:
+///  a. a second sentence of Valhalla's instruction goes when a tail follows (always);
+///  b. the tail never repeats the next maneuver's long text (always; see maneuverWords);
+///  c. the tail's distance goes;
+///  d. the tail's lane phrase goes (the core "then MOVE" stays);
+///  e. the landmark goes (the near prompt carries it, as the rule has it).
+/// A line that fits none is the shortest form, said as early as the stage logic allows. With no [speedMps] nothing is timed and
+/// the line is the full form after a and b.
+AtFit fitAtLine({
+  required String clause,
+  VoiceNote? landmark,
+  Tail? tail,
+  double? speedMps,
+  double latestM = 250,
+  double marginM = 10,
+  required SpokenDuration duration,
+}) {
+  final c = tail == null ? clause : firstSentence(clause);
+  final forms = tail == null ? <Tail?>[null] : <Tail?>[...tail.forms];
+  // A landmark that would take the line with its full tail past maxAtWords is left out for good.
+  final lmOk = landmark != null && (tail == null || wordCount(atLine(c, landmark, tail: tail.text)) <= maxAtWords);
+  final cands = <(Tail?, bool)>[
+    if (lmOk) ...[for (final f in forms) (f, true), (forms.last, false)] else for (final f in forms) (f, false),
+  ];
+  String build((Tail?, bool) k) =>
+      k.$2 ? atLine(c, landmark!, tail: k.$1?.text) : _capital(k.$1 == null ? c : '$c, ${k.$1!.text}');
+  var pick = cands.length - 1;
+  var fits = speedMps == null;
+  for (var i = 0; i < cands.length; i++) {
+    if (speedMps == null) {
+      pick = 0;
+      break;
+    }
+    if (speedMps * duration(build(cands[i])).inMilliseconds / 1000 + marginM <= latestM) {
+      pick = i;
+      fits = true;
+      break;
+    }
+  }
+  final k = cands[pick];
+  return AtFit(line: build(k), tail: k.$1, landmark: k.$2, fits: fits, shortest: pick == cands.length - 1);
+}
+
+
 /// The three prompts of a turn (the distances come from the engine's stages).
 enum PromptStage { far, near, at }
 
@@ -164,23 +230,16 @@ class VoiceScheduler {
   /// How long a line takes to say, as the spacing and the at-turn timing reckon it.
   Duration spokenLength(String text) => _duration(text);
 
-  /// The at-turn line with its landmark [n] (when it has one that fits) and [tail]: the one rule for what is said and for the
-  /// timing check. A landmark that would take the line past [maxAtWords] words is left out (the near prompt carried it, or it is
-  /// dropped); the tail always stays.
-  String _atText(VoiceNote? n, String clause, Tail? tail) {
-    if (n != null) {
-      final full = atLine(clause, n, tail: tail?.text);
-      if (tail == null || wordCount(full) <= maxAtWords) return full;
-    }
-    return _sentenceOf(tail == null ? clause : '$clause, ${tail.text}');
-  }
-
-  /// The at-turn line as it would be said now, for the engine to time it (nothing is recorded).
-  String atLinePreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail}) {
+  /// The at-turn line as it would be said now, for the engine to time it (nothing is recorded): [fitAtLine]'s choice at [speedMps].
+  AtFit atFitPreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail, double? speedMps, double latestM = 250}) {
     VoiceNote? n;
     if (_landmarksOn && !next.isArrival) n = _chosen.containsKey(next.index) ? _chosen[next.index] : _noteFor(next, alongM, record: false);
-    return _atText(n, clause, tail);
+    return fitAtLine(clause: clause, landmark: n, tail: tail, speedMps: speedMps, latestM: latestM, duration: _duration);
   }
+
+  /// The at-turn line as it would be said now (see [atFitPreview]).
+  String atLinePreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail, double? speedMps, double latestM = 250}) =>
+      atFitPreview(next: next, alongM: alongM, clause: clause, tail: tail, speedMps: speedMps, latestM: latestM).line;
 
   /// The turn or arrival prompt for [stage], with its one extra clause: [plain] is the line without one, [clause] the turn's
   /// words ("turn left onto Fairview"), [distance] how the near prompt says the distance ("1000 feet"). Returns [plain] when
@@ -188,8 +247,9 @@ class VoiceScheduler {
   ///
   /// [laneClause] is the lanes of this maneuver when they matter ("use the two left lanes"): the near prompt's one extra clause,
   /// ahead of a landmark (the landmark then waits for the at-turn prompt). [tail] is the "then" of the at-turn prompt, on every
-  /// at-turn prompt. Neither is charged to the pace budget; a hazard still outranks both.
-  String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now, String? laneClause, Tail? tail}) {
+  /// at-turn prompt. Neither is charged to the pace budget; a hazard still outranks both. With [speedMps] the at-turn line is shortened
+  /// until it would finish within [latestM] (see [fitAtLine]).
+  String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now, String? laneClause, Tail? tail, double? speedMps, double latestM = 250}) {
     if (!voiceOn || stage == PromptStage.far) return _wrap(plain, now);
     final atIt = stage == PromptStage.at;
     final hazard = hazardClause?.call(next, stage);
@@ -211,34 +271,37 @@ class VoiceScheduler {
         if (n != null) _chosen[next.index] = n;
       }
     }
-    final bool tailed = atIt && tail != null && !next.isArrival;
-    final Tail? t = tailed ? tail : null;
+    if (atIt && !next.isArrival) {
+      // The one rule for the at-turn line (fitAtLine): the landmark and the tail, shortened until it finishes before the turn.
+      final f = fitAtLine(clause: clause, landmark: n, tail: tail, speedMps: speedMps, latestM: latestM, duration: _duration);
+      final used = f.tail;
+      if (used != null) {
+        _tails[next.index] = used;
+        if (used.lanes.isNotEmpty) _tailLanes[used.nextIndex] = used.lanes;
+      }
+      if (f.landmark && n != null) _landmarkSaid(n, next, now);
+      return _wrap(used == null && !f.landmark ? plain : f.line, now);
+    }
     String? line;
     if (n != null) {
       if (next.isArrival) {
         line = atIt ? _sentenceOf('$clause, ${landmarkTail(n)}') : _sentenceOf('in $distance, $clause, ${landmarkTail(n)}');
-      } else if (atIt) {
-        line = _atText(n, clause, t);
-        // Too long with the tail: the landmark is not in it.
-        if (t != null && wordCount(atLine(clause, n, tail: t.text)) > maxAtWords) n = null;
       } else {
         // A near prompt that would be too long keeps the landmark for the at-turn prompt. When the at-turn prompt would be too
         // long with its tail, this near prompt is the only place the landmark can go.
         line = nearLine(distance, clause, n);
       }
     }
-    if (n == null || line == null) {
-      if (t != null) _tails[next.index] = t;
-      if (t != null && t.lanes.isNotEmpty) _tailLanes[t.nextIndex] = t.lanes;
-      return _wrap(t != null ? _sentenceOf('$clause, ${t.text}') : plain, now);
-    }
+    if (n == null || line == null) return _wrap(plain, now);
+    _landmarkSaid(n, next, now);
+    return _wrap(line, now);
+  }
+
+  void _landmarkSaid(VoiceNote n, ProgressManeuver next, DateTime now) {
     _said.add(_key(n));
     if (!spoken.contains(n)) spoken.add(n);
     _display[next.index] = VoiceDisplay(maneuverIndex: next.index, text: landmarkBannerText(n), note: n);
     _spend(now, _duration(landmarkTail(n)));
-    if (t != null) _tails[next.index] = t;
-    if (t != null && t.lanes.isNotEmpty) _tailLanes[t.nextIndex] = t.lanes;
-    return _wrap(line, now);
   }
 
   static String _sentenceOf(String c) => c.isEmpty ? c : '${c[0].toUpperCase()}${c.substring(1)}.';

@@ -146,20 +146,27 @@ class GuidanceEngine {
     final n = nextAction(from, following);
     if (n == null) return null;
     final st = stages;
-    final (text, lanesSpoken) = tailClause(n, fmt, nearM: st[0], immediateM: st[1] / 2);
-    return Tail(text: text, nextIndex: n.step.index, lanes: lanesSpoken ? n.step.lanes : const []);
+    final immediateM = st[1] / 2;
+    final t = tailClause(n, fmt, nearM: st[0], immediateM: immediateM, from: from);
+    return Tail(text: t.text, nextIndex: n.step.index, lanes: t.lanes ? n.step.lanes : const [], shorter: t.shorter, immediate: !n.step.isArrival && n.distanceM <= immediateM);
   }
 
-  /// The distance from the maneuver at which its at-turn prompt is due at [speedMps]: the stage\x27s own (90 m by car), or farther
-  /// out when the line (landmark and tail with it) would not be finished by the turn at that speed, as far as just short of the
-  /// near prompt. A line that still cannot finish by then is said as early as that.
+  /// The farthest out an at-turn prompt may start: just short of the near prompt.
+  double get _atLatestM {
+    final st = stages;
+    return math.max(st.last, st[1] - 50);
+  }
+
+  /// The distance from the maneuver at which its at-turn prompt is due at [speedMps]: the stage's own (90 m by car), or farther
+  /// out when the line (landmark and tail with it, as shortened by [fitAtLine]) would not be finished by the turn at that speed,
+  /// as far as just short of the near prompt. A line that still cannot finish by then is its shortest form, said as early as that.
   double _atTurnM(ProgressManeuver next, MapProgress p, double? speedMps, Tail? tail) {
     final st = stages;
     final v = voice;
     if (v == null || !v.voiceOn || next.isArrival || next.isOffroad || speedMps == null || speedMps < 0.5) return st.last;
-    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: clauseFor(next), tail: tail);
+    final latest = _atLatestM;
+    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: clauseFor(next), tail: tail, speedMps: speedMps, latestM: latest);
     final need = speedMps * v.spokenLength(line).inMilliseconds / 1000 + 10;
-    final latest = math.max(st.last, st[1] - 50);
     return math.min(math.max(st.last, need), latest);
   }
 
@@ -195,8 +202,11 @@ class GuidanceEngine {
     final said = _stage[next.index] ?? -1;
     if (due <= said) return out;
     _stage[next.index] = due;
-    final clause = clauseFor(next);
+    final clock = now ?? DateTime.now();
     final atIt = due == st.length - 1;
+    // Right after a merged pair line nothing but an at-turn prompt is said (the 8 s spacing): a far or near prompt in that gap is dropped.
+    if (!atIt && _quietUntil != null && clock.isBefore(_quietUntil!)) return out;
+    final clause = clauseFor(next);
     final String plain;
     if (atIt && !next.isArrival) {
       plain = _sentence(clause);
@@ -207,23 +217,44 @@ class GuidanceEngine {
     }
     final v = voice;
     if (v == null || next.isOffroad) {
-      out.add(plain);
+      if (!_isRepeat(next.index, plain, atIt)) out.add(plain);
       return out;
     }
     // Voice off is silence: the stage is still counted as passed, nothing is said, shown or recorded.
     if (!v.voiceOn) return out;
     final stage = due == 0 ? PromptStage.far : (atIt ? PromptStage.at : PromptStage.near);
-    out.add(v.promptLine(
+    final line = v.promptLine(
       next: next,
       stage: stage,
       alongM: p.distanceAlongM,
       clause: next.isArrival ? _arrivalClause(next, atIt) : clause,
       distance: fmt.spoken(d),
       plain: plain,
-      now: now ?? DateTime.now(),
+      now: clock,
       laneClause: next.isOffroad || next.isArrival ? null : spokenLaneClause(next.lanes),
       tail: tail,
-    ));
+      speedMps: speedMps != null && speedMps >= 0.5 ? speedMps : null,
+      latestM: _atLatestM,
+    );
+    if (_isRepeat(next.index, line, atIt)) return out;
+    out.add(line);
+    if (atIt && tail != null && tail.immediate && !next.isArrival) {
+      // The next maneuver is within about 150 m: this line said both ("Keep left, then immediately, keep left again, using the four
+      // left lanes"), so it has no prompts of its own, and nothing else is said inside the spacing after the line.
+      _stage[tail.nextIndex] = st.length - 1;
+      _quietUntil = clock.add(v.spokenLength(line)).add(VoiceScheduler.protectBefore);
+    }
     return out;
+  }
+
+  final Map<int, String> _lastLine = {};
+  DateTime? _quietUntil;
+
+  /// A far or near prompt that says exactly what the last prompt for this maneuver said is not said again (a short leg can put
+  /// both stages within a few metres, and the distance reads the same for both). The at-turn prompt is always said.
+  bool _isRepeat(int maneuverIndex, String line, bool atIt) {
+    final same = _lastLine[maneuverIndex] == line;
+    _lastLine[maneuverIndex] = line;
+    return same && !atIt;
   }
 }
