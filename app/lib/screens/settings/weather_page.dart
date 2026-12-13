@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../../linux_ui.dart';
 import '../../location/location_service.dart';
+import '../../location/location_web_ui.dart';
 import '../../location/position_source.dart' show LocationPermissionState;
 import '../../theme.dart';
 import '../../weather/connector.dart';
@@ -160,10 +162,20 @@ class _WatchGroupsState extends State<WatchGroups> {
     settings.setWatchHere(on);
     if (!on || loc.fix != null) return;
     if (!loc.enabled) await loc.setEnabled(true);
-    final ok = await loc.request(explain: () async => true);
+    if (!mounted) return;
+    final ok = await loc.request(explain: () async => !linuxUi || (mounted && await showLocationPrePrompt(context, weather: true)));
     if (ok) return;
     settings.setWatchHere(false);
+    if (!mounted) return;
     m.hideCurrentSnackBar();
+    if (linuxUi) {
+      if (webLocationBlocked(loc)) {
+        m.showSnackBar(webWeatherBlockedSnack(onHowToAllow: () { if (mounted) showHowToAllow(context); }));
+      } else if (loc.problem != null) {
+        m.showSnackBar(webLocationSnack(loc.problem, onTryAgain: () { if (mounted) _setHere(true); }));
+      }
+      return;
+    }
     m.showSnackBar(SnackBar(
       content: const Text('Could not turn on. Location is blocked.'),
       action: SnackBarAction(label: 'Open settings', onPressed: loc.openAppSettings),
@@ -198,7 +210,20 @@ class _WatchGroupsState extends State<WatchGroups> {
               SettingsGroup(
                 label: 'What weather watches',
                 rows: [
-                  if (blocked)
+                  if (linuxUi && webLocationBlocked(loc))
+                    SettingsRow(
+                      key: const ValueKey('watch-here'),
+                      title: 'Your location',
+                      status: const [Part('Blocked in this browser', Tone.warn)],
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          RowButton(key: const ValueKey('watch-here-settings'), label: 'How to allow', onPressed: () => showHowToAllow(context)),
+                          Switch(value: settings.watchHere, onChanged: _setHere),
+                        ],
+                      ),
+                    )
+                  else if (blocked)
                     SettingsRow(
                       key: const ValueKey('watch-here'),
                       title: 'Your location',

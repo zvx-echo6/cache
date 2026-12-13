@@ -89,6 +89,18 @@ void main() {
     expect(dialog, findsNothing);
   });
 
+  testWidgets('browser location in Ask retries an unavailable location service', (tester) async {
+    final (location, _) = await show(tester, web: true, state: LocationPermissionState.granted);
+    location.problem = LocationProblem.serviceOff;
+    await tester.tap(find.byKey(const ValueKey('ask-plus')));
+    await tester.pumpAndSettle();
+    expect(find.text('This computer cannot find its location'), findsOneWidget);
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(location.fix, isNotNull);
+    expect(find.text('Try again'), findsNothing);
+  });
+
   testWidgets('phone, blocked: no browser dialog on send, and the switch stays off and disabled', (tester) async {
     await show(tester, web: false);
     await tester.enterText(box, 'what is near me');

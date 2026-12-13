@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:cache_search/cache_search.dart' show MapPlace;
 import 'package:flutter/material.dart';
 
+import '../linux_ui.dart';
 import '../location/location_service.dart';
+import '../location/location_web_ui.dart';
 import '../location/position_source.dart' show LocationPermissionState;
 import '../settings/app_settings.dart' show kWatchHere;
 import '../theme.dart';
@@ -80,15 +82,20 @@ Future<void> useMyLocation(BuildContext buttonContext, WeatherTurnOn t) async {
   final context = _lasting(buttonContext);
   final loc = t.location;
   if (loc == null) return;
-  if (!loc.enabled) {
+  final wasOff = !loc.enabled;
+  if (wasOff) {
     if (!await _explainLocation(context)) return;
     await loc.setEnabled(true);
   }
   if (!context.mounted) return;
-  final located = await loc.request(explain: () => _explainLocation(context));
+  final located = await loc.request(explain: () async => (linuxUi && wasOff) || await _explainLocation(context));
   if (!located) {
     // Blocked ("denied forever"): the system will not ask again, so the app's own settings page is where it is given.
-    if (loc.problem == LocationProblem.permissionBlocked) await loc.openAppSettings();
+    if (linuxUi) {
+      if (context.mounted) await showHowToAllowIfBlocked(context, loc);
+    } else if (loc.problem == LocationProblem.permissionBlocked) {
+      await loc.openAppSettings();
+    }
     return;
   }
   t.weather.positionChanged();
@@ -113,17 +120,20 @@ Future<void> chooseWeatherPlace(BuildContext buttonContext, WeatherTurnOn t, {St
 /// A context that outlives the button that was tapped: the navigator's overlay (under the navigator and the messenger).
 BuildContext _lasting(BuildContext context) => Navigator.of(context).overlay?.context ?? context;
 
-Future<bool> _explainLocation(BuildContext context) async => await showDialog<bool>(
-  context: context,
-  builder: (ctx) => AlertDialog(
-    title: const Text('Use your location?'),
-    content: const Text('Cache uses your location for the weather where you are. You can turn location off in Weather settings.'),
-    actions: [
-      TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
-      TextButton(key: const ValueKey('weather-location-continue'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),
-    ],
-  ),
-) == true;
+Future<bool> _explainLocation(BuildContext context) async {
+  if (linuxUi) return showLocationPrePrompt(context, weather: true);
+  return await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Use your location?'),
+      content: const Text('Cache uses your location for the weather where you are. You can turn location off in Weather settings.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
+        TextButton(key: const ValueKey('weather-location-continue'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),
+      ],
+    ),
+  ) == true;
+}
 
 Future<void> _update(BuildContext context, WeatherState w) async {
   final r = await w.updateNow(force: true);
@@ -313,6 +323,11 @@ class _ChoosePlaceSheetState extends State<_ChoosePlaceSheet> {
               if (widget.why != null) ...[
                 const SizedBox(height: 6),
                 Text(widget.why!, key: const ValueKey('weather-place-why'), style: TextStyle(fontSize: 15, color: k.secondary)),
+                if (widget.t.location case final loc? when linuxUi && webLocationBlocked(loc))
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton(onPressed: () => showHowToAllow(context), child: const Text('How to allow location')),
+                  ),
               ],
               const SizedBox(height: 12),
               if (canSearch)
