@@ -314,6 +314,25 @@ pub trait Transport: Send + Sync + 'static {
     fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
     }
+    /// [`Transport::group_request`], sent only if `still` says so at the moment it goes out (after a link has come up): otherwise an error
+    /// and nothing sent. A transport that cannot ask late asks once, before.
+    fn group_request_checked<'a>(&'a self, peer: &'a str, linked: bool, path: &'a str, body: Vec<u8>, still: Arc<dyn Fn() -> bool + Send + Sync>) -> BoxFut<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            if !still() {
+                return Err(anyhow!("not sent: no longer due"));
+            }
+            self.group_request(peer, linked, path, body).await
+        })
+    }
+    /// [`Transport::group_send`], each try sent only if `still` says so then (the first, and one after a route was found).
+    fn group_send_checked<'a>(&'a self, rid: [u8; 64], payload: Vec<u8>, still: Arc<dyn Fn() -> bool + Send + Sync>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async move {
+            if !still() {
+                return Err(anyhow!("not sent: no longer due"));
+            }
+            self.group_send(rid, payload).await
+        })
+    }
     /// How many hops away a group member's identity is, when a route is held (0 or 1 is "nearby").
     fn group_hops<'a>(&'a self, _rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {
         Box::pin(async { None })

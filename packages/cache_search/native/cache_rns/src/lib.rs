@@ -60,6 +60,9 @@ pub use nearby::{InviteInfo, InviteReady, NearbyDevice, PairSelf, PairStatus};
 pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
 
 /// Cache's Reticulum destination name: `cache.sync.v1`.
+/// A checked send ([`RnsNode::request_checked`], [`RnsNode::request_member_checked`], [`RnsNode::send_lxmf_checked`]) whose content
+/// was no longer due when it would have gone out: nothing was sent.
+pub const NOT_DUE: &str = "not sent: no longer due";
 pub const APP_NAME: &str = "cache";
 pub const ASPECTS: &[&str] = &["sync", "v1"];
 /// LXMF's delivery destination name (`lxmf.delivery`), registered on the device's identity next to `cache.sync.v1`.
@@ -2879,7 +2882,6 @@ impl RnsNode {
         self.request_diagnosed(peer,path,body,timeout,&mut blobs::RequestPhase::Unknown).await
     }
 
-    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
     pub(crate) async fn request_diagnosed(
         &self,
         peer: &PublicKey,
@@ -2887,6 +2889,24 @@ impl RnsNode {
         body: &[u8],
         timeout: Duration,
         phase: &mut blobs::RequestPhase,
+    ) -> Result<RequestReceipt> {
+        self.request_diagnosed_checked(peer, path, body, timeout, phase, None).await
+    }
+
+    /// [`RnsNode::request`], sent only if `still` says so at the moment it goes out (after the link is up): otherwise [`NOT_DUE`].
+    pub async fn request_checked(&self, peer: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: &(dyn Fn() -> bool + Send + Sync)) -> Result<Vec<u8>> {
+        self.request_diagnosed_checked(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown, Some(still)).await.map(|reply| reply.body)
+    }
+
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
+    async fn request_diagnosed_checked(
+        &self,
+        peer: &PublicKey,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+        phase: &mut blobs::RequestPhase,
+        still: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<RequestReceipt> {
         #[cfg(feature="diagnostics")]
         let observe_request=!tracing::Span::current().is_disabled();
@@ -2901,6 +2921,10 @@ impl RnsNode {
         if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
         let (receipt_via,receipt_owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
+        // What the caller sends may no longer be due once the link is up (the link and a probe can take a while): asked now.
+        if still.is_some_and(|f| !f()) {
+            bail!(NOT_DUE);
+        }
         // Counted while the request is on the link: a link the device is moving away from stays open for it.
         let _inflight = link_supervisor::Inflight::new(&self.state, link);
         let r = tokio::time::timeout(
@@ -3000,11 +3024,32 @@ impl RnsNode {
     /// packet to the `lxmf.delivery` destination of `to_rid`. (For a caller that packs its own, and for tests of what a receiver
     /// refuses.)
     pub async fn send_lxmf_packed(&self, to_rid: &Rid, packed: &lxmf::Packed) -> Result<LxmfReceipt> {
+        self.send_lxmf_packed_checked(to_rid, packed, None).await
+    }
+
+    /// [`RnsNode::send_lxmf`], each try (the first, and the one after the path is found) sent only if `still` says so then: otherwise
+    /// [`NOT_DUE`].
+    pub async fn send_lxmf_checked(&self, to_rid: &Rid, payload: &[u8], still: &(dyn Fn() -> bool + Send + Sync)) -> Result<LxmfReceipt> {
+        if payload.len() > lxmf::MAX_OPPORTUNISTIC_PAYLOAD {
+            bail!("the message is {} bytes; one packet carries at most {}", payload.len(), lxmf::MAX_OPPORTUNISTIC_PAYLOAD);
+        }
+        let to = PublicIdentityMaterial::from_bytes(*to_rid);
+        let dest = lxmf::delivery_hash(&to);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let me = PrivateIdentityMaterial::from_bytes(identity_secret_for(&self.device));
+        let packed = lxmf::pack_cache(&me, dest, timestamp, payload);
+        self.send_lxmf_packed_checked(to_rid, &packed, Some(still)).await
+    }
+
+    async fn send_lxmf_packed_checked(&self, to_rid: &Rid, packed: &lxmf::Packed, still: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<LxmfReceipt> {
         use personal_rns::engine::{SendSinglePacketFailure as F, SendSinglePacketRejection as R};
         let dest = DestinationHash::new(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*to_rid)));
         let data = packed.opportunistic();
         let mut asked = false;
         loop {
+            if still.is_some_and(|f| !f()) {
+                bail!(NOT_DUE);
+            }
             let sent = tokio::time::timeout(LXMF_SEND_WAIT, self.handle.send_single_packet(dest, data)).await;
             match sent {
                 Ok(Ok(receipt)) => return Ok(LxmfReceipt { message_id: packed.message_id, rtt_ms: receipt.rtt.millis() }),
@@ -3028,6 +3073,16 @@ impl RnsNode {
     /// hello it answers as a member, then the request. The reply may be long (a Resource). `member` must be in the table given to
     /// [`RnsNode::set_members`].
     pub async fn request_member(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        self.request_member_inner(member, path, body, timeout, None).await
+    }
+
+    /// [`RnsNode::request_member`], sent only if `still` says so at the moment it goes out (after the link and the hello): otherwise
+    /// [`NOT_DUE`].
+    pub async fn request_member_checked(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: &(dyn Fn() -> bool + Send + Sync)) -> Result<Vec<u8>> {
+        self.request_member_inner(member, path, body, timeout, Some(still)).await
+    }
+
+    async fn request_member_inner(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<Vec<u8>> {
         let rid = {
             let s = self.state.lock().unwrap();
             s.members.get(member.as_bytes()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
@@ -3056,6 +3111,9 @@ impl RnsNode {
                     return Err(Unlisted.into());
                 }
                 hello_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                if still.is_some_and(|f| !f()) {
+                    bail!(NOT_DUE);
+                }
                 let (reply, _) = self
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(path), body, exact(timeout))

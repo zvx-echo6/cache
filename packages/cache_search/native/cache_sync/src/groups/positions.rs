@@ -445,13 +445,24 @@ impl Inner {
             // A notice that sharing is off or paused, for this member: it stays owed until the network takes it.
             let notice = share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag);
             sends.push(self.runtime.spawn(async move {
-                // Checked once more just before it goes: the choice, the precision and the recipient are still those it was made for.
-                let still = inner.beat_snap(&gid, now).is_some_and(|s| s.share == share && s.precision == precision && s.background == background && s.others.iter().any(|(t, _)| *t == tag));
+                // Checked just before it goes, and again at the moment each try goes out (one after a route was found too): the choice, the
+                // precision and the recipient are still those it was made for.
+                let i2 = inner.clone();
+                let check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    i2.beat_snap(&gid, now).is_some_and(|s| s.share == share && s.precision == precision && s.background == background && s.others.iter().any(|(t, _)| *t == tag))
+                });
+                let still = check();
                 // Test hook: while this file names a device, the network takes no beat for it.
                 #[cfg(feature = "test-hooks")]
                 let still = still
                     && std::fs::read_to_string(inner.dir.join("group-beat-drop")).ok().and_then(|s| s.trim().parse::<PublicKey>().ok()).is_none_or(|d| member_tag(&d) != tag);
-                let ok = still && inner.net.group_send(rid, plain).await.is_ok();
+#[cfg(feature = "test-hooks")]
+                if let Some(ms) = std::fs::read_to_string(inner.dir.join("group-send-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+                    // Test hook: the send is held here, after it was checked and before it goes (as while a link comes up), and says so.
+                    let _ = std::fs::write(inner.dir.join("group-send-waiting"), "");
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                                let ok = still && inner.net.group_send_checked(rid, plain, check).await.is_ok();
                 if !ok && notice {
                     if let Some(p) = inner.groups.pos.groups.lock().unwrap().get_mut(&gid) {
                         p.beat.owe(tag);

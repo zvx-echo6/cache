@@ -459,39 +459,30 @@ impl Inner {
             self.groups.places.busy.lock().unwrap().remove(&o.id);
             return;
         };
-        // What the member is told follows this device's choice now, not when the event was made: nothing while it is not sharing with the
-        // group (only the close of a stop, which says no place), and no more than the grid when it shares Approximately now.
-        let event = unhex::<16>(&o.group).ok().and_then(|gid| {
-            let now = self.code_now() / 1000;
-            let s = self.groups.saved.lock().unwrap();
-            let g = s.get(&gid).filter(|g| g.chain.head().member(&o.to.dev).is_some())?;
-            let sharing = s.share_state(&gid, now) == ShareState::Sharing && (!o.background || g.location.background);
-            if o.event.is_stop_close() || (!sharing && o.event.kind == places::Kind::Stop && o.event.closed) {
-                // A stop that ended after sharing stopped (or while it is stopped) is still closed for the member, by its id, with the
-                // place it was told of the stop (never 0,0, which an older Cache would show as a pin; never a place it was not told).
-                // A member never told the stop is not told its close. A close kept from an older Cache is told the same way.
-                drop(s);
-                return self.place_told(&o.group, &o.to.dev.to_string(), &o.event.id).map(|t| o.event.clone().place_left_out().with_place_of(&t));
-            }
-            if !sharing {
-                return None;
-            }
-            Some(if g.location.precision == Precision::Approx { o.event.clone().coarsened() } else { o.event.clone() })
-        });
+        let event = self.place_event_now(&o);
         let told = event.clone().filter(|e| e.kind == places::Kind::Stop && !e.is_stop_close());
         let sent = if event.is_none() {
             Some(true)
         } else if self.stop.load(Ordering::Relaxed) {
             None
         } else {
+            let want = event.clone();
             let body = event.and_then(|event| serde_json::to_vec(&PlaceBody { group: o.group.clone(), event }).ok());
-            match body {
-                None => Some(true),
-                Some(body) => {
+            match (body, want) {
+                (Some(body), Some(want)) => {
                     let d = o.to.dev.to_string();
                     let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
-                    Some(self.net.group_request(&d, linked, PATH_GROUP_PLACE, body).await.is_ok())
+                    let (inner, id) = (self.clone(), o.id);
+                    let still: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || inner.place_still(id, &want));
+#[cfg(feature = "test-hooks")]
+                    if let Some(ms) = std::fs::read_to_string(self.dir.join("group-send-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+                        // Test hook: the send is held here, after it was checked and before it goes (as while a link comes up), and says so.
+                        let _ = std::fs::write(self.dir.join("group-send-waiting"), "");
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                                        Some(self.net.group_request_checked(&d, linked, PATH_GROUP_PLACE, body, still).await.is_ok())
                 }
+                _ => Some(true),
             }
         };
         {
@@ -513,6 +504,36 @@ impl Inner {
             self.place_save_outbox(&out);
         }
         self.groups.places.busy.lock().unwrap().remove(&o.id);
+    }
+
+    /// What the outbox entry `o` tells its member now. It follows this device's choice now, not when the event was made: nothing while it
+    /// is not sharing with the group (only the close of a stop, which says no place), and no more than the grid when it shares
+    /// Approximately now.
+    fn place_event_now(&self, o: &Owed) -> Option<LocationEvent> {
+        unhex::<16>(&o.group).ok().and_then(|gid| {
+            let now = self.code_now() / 1000;
+            let s = self.groups.saved.lock().unwrap();
+            let g = s.get(&gid).filter(|g| g.chain.head().member(&o.to.dev).is_some())?;
+            let sharing = s.share_state(&gid, now) == ShareState::Sharing && (!o.background || g.location.background);
+            if o.event.is_stop_close() || (!sharing && o.event.kind == places::Kind::Stop && o.event.closed) {
+                // A stop that ended after sharing stopped (or while it is stopped) is still closed for the member, by its id, with the
+                // place it was told of the stop (never 0,0, which an older Cache would show as a pin; never a place it was not told).
+                // A member never told the stop is not told its close. A close kept from an older Cache is told the same way.
+                drop(s);
+                return self.place_told(&o.group, &o.to.dev.to_string(), &o.event.id).map(|t| o.event.clone().place_left_out().with_place_of(&t));
+            }
+            if !sharing {
+                return None;
+            }
+            Some(if g.location.precision == Precision::Approx { o.event.clone().coarsened() } else { o.event.clone() })
+        })
+    }
+
+    /// Whether the outbox entry `id`, as it is now, still tells its member `want`: checked again at the moment a send goes out (after a
+    /// link came up), so a change of the choice while it waited never lets out what was made before it.
+    fn place_still(&self, id: u64, want: &LocationEvent) -> bool {
+        let current = self.groups.places.outbox.lock().unwrap().iter().find(|x| x.id == id).cloned();
+        current.is_some_and(|o| self.place_event_now(&o).as_ref() == Some(want))
     }
 
     /// What a group had of events is gone with the group.

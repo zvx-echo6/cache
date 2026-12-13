@@ -3798,3 +3798,54 @@ fn a_yes_to_an_old_removal_does_not_remove_a_member_that_left_and_came_back() {
         x.close();
     }
 }
+
+/// A beat checked and on its way (held as while a link or a route comes up, test hook `group-send-delay`) when A switches to Approximate
+/// is checked again at the moment it goes: B is never given the exact place.
+#[test]
+fn a_beat_already_on_its_way_when_precision_drops_is_not_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A exactly", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && r["precision"] == "exact"));
+    let dir = tmp.path().join("a");
+    std::fs::write(dir.join("group-send-delay"), "6000").unwrap();
+    let _ = std::fs::remove_file(dir.join("group-send-waiting"));
+    let lat = 43.7123;
+    report(&a, lat, -116.20);
+    wait("a send of A is on its way", 30, || dir.join("group-send-waiting").exists());
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    let exact_new = |r: &Value| r["precision"] == "exact" && (r["lat"].as_f64().unwrap_or(0.0) - lat).abs() < 1e-6;
+    wait("B sees A approximately", 60, || {
+        let r = row_of(&b, &g, &a_id);
+        assert!(!r.as_ref().is_some_and(exact_new), "B was given the exact place: {r:?}");
+        r.is_some_and(|r| r["precision"] == "approx")
+    });
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert!(!row_of(&b, &g, &a_id).is_some_and(|r| exact_new(&r)));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
+/// An Activity send checked and on its way when A coarsens what C is owed is checked again at the moment it goes: C is given the
+/// coarsened stop, never the exact one it was made with.
+#[test]
+fn an_activity_send_already_on_its_way_when_precision_drops_is_not_sent_exact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    let dir = tmp.path().join("a");
+    std::fs::write(dir.join("group-send-delay"), "8000").unwrap();
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C holds the group", 60, || group_of(&c, &g).is_some());
+    let _ = std::fs::remove_file(dir.join("group-send-waiting"));
+    wait("a send of A is on its way", 60, || dir.join("group-send-waiting").exists());
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    wait("C has the stop", 120, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop"));
+    let stop = place_events(&c, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
+    assert_eq!((stop["precision"].as_str(), stop["place"].as_str()), (Some("approx"), Some("a stop in Sioux Falls")), "{stop}");
+    for x in [a, b, c] {
+        x.close();
+    }
+}
