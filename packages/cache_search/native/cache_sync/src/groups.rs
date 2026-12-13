@@ -83,6 +83,9 @@ const STALE_INVITE: &str = "this invite is too old to check: ask for a fresh inv
 pub(super) enum Anchor {
     /// A code's link or QR, Nearby, a linked device: the group and the hash of its roster when the invite was made.
     Full { group: GroupId, roster: cache_groups::roster::Hash },
+    /// A Nearby or linked invite from an older inviter, which sends no roster hash: the group only. The rosters given must be that
+    /// group's; nothing older than the roster that added this device is checked against the invite.
+    Group(GroupId),
     /// A typed code: 20 bits of [`code_tag`] over the group and that roster's hash (the code's fifth group of four characters). It
     /// catches an answer from another group or a substituted list by accident; it is short to type, not proof against a forger.
     Tag(u32),
@@ -108,6 +111,7 @@ impl Anchor {
     pub fn group(&self) -> Option<GroupId> {
         match self {
             Self::Full { group, .. } => Some(*group),
+            Self::Group(group) => Some(*group),
             Self::Tag(_) => None,
         }
     }
@@ -117,6 +121,7 @@ impl Anchor {
     pub fn text(&self) -> String {
         match self {
             Self::Full { group, roster } => format!("{}{}", hex(group), hex(roster)),
+            Self::Group(group) => format!("group:{}", hex(group)),
             Self::Tag(t) => format!("tag:{}", tag_chars(*t)),
         }
     }
@@ -127,15 +132,25 @@ impl Anchor {
         if let Some(t) = s.strip_prefix("tag:") {
             return tag_of_chars(t).map(Self::Tag).ok_or_else(bad);
         }
+        if let Some(g) = s.strip_prefix("group:") {
+            return unhex::<16>(g).map(Self::Group).map_err(|_| bad());
+        }
         if s.len() != 96 || !s.is_ascii() {
             return Err(bad());
         }
         Ok(Self::Full { group: unhex::<16>(&s[..32]).map_err(|_| bad())?, roster: unhex::<32>(&s[32..]).map_err(|_| bad())? })
     }
 
-    /// From an invite's group id and roster hash (hex; an older inviter sends no roster: no anchor).
-    fn of_hex(group: &str, roster: &str) -> Option<Self> {
-        Some(Self::Full { group: unhex::<16>(group).ok()?, roster: unhex::<32>(roster).ok()? })
+    /// From a Nearby or linked invite's group id and roster hash (hex). An older inviter sends no roster: the group only
+    /// ([`Anchor::Group`]). A group or a roster hash that does not read, or is not a full-length hash, fails: the invite is refused,
+    /// never taken unchecked.
+    fn of_invite(group: &str, roster: &str) -> Result<Self> {
+        let bad = || anyhow!("that invite does not check out (its group is unreadable)");
+        let group = unhex::<16>(group).map_err(|_| bad())?;
+        if roster.is_empty() {
+            return Ok(Self::Group(group));
+        }
+        Ok(Self::Full { group, roster: unhex::<32>(roster).map_err(|_| bad())? })
     }
 
     /// The roster of `chain` it names, when the chain still holds it; never a roster of another group.
@@ -143,6 +158,8 @@ impl Anchor {
         let group = chain.head().group;
         match *self {
             Self::Full { group: g, roster } => (g == group && chain.by_hash(&roster).is_some()).then_some(roster),
+            // Names no roster ([`Inner::take_group_new`] checks only the group).
+            Self::Group(_) => None,
             // The oldest that fits: every change after it is checked.
             Self::Tag(t) => chain.rosters().iter().map(|r| r.hash()).find(|h| code_tag(&group, h) == t),
         }
@@ -268,17 +285,24 @@ pub(crate) struct Groups {
     events: Mutex<HashMap<GroupId, VecDeque<Event>>>,
     /// The names devices that joined gave, as members told of it (device id to name); advisory, for events.
     hints: Mutex<HashMap<String, String>>,
-    /// Devices a member said it removed (device id to the member that did it), told with the roster notice: advisory, for the log.
+    /// Removal hints keyed by group and device, for attribution when the corresponding roster arrives.
     removed_hints: Mutex<HashMap<String, String>>,
     /// Groups this device was taken out of (the group is gone with its log, so the fact is kept here, in memory, for the notification).
     gone: Mutex<Vec<(GroupId, String, u64, String)>>,
     /// Join requests this device holds (as the host or as a member asked), in `group-requests.json`, and the ones this device made.
     requests: Mutex<Vec<requests::Request>>,
+    /// Serialize application of a held approval with another poll or a withdrawal while the roster is being saved.
+    held_admission: Mutex<()>,
     requests_file: PathBuf,
     joining: Mutex<Vec<requests::Joining>>,
+    /// Advances whenever a group is installed or a genuine join succeeds. Checked under the roster lock before a conditional leave.
+    admitted: Mutex<HashMap<GroupId, u64>>,
+    /// The saved groups did not read at start (the file was moved aside): work owed for groups this device does not hold is kept, not
+    /// dropped as if those groups were gone.
+    roster_unread: bool,
     /// `group-local.json`: the requests this device made, the groups it was taken out of, and who removed whom, kept across a restart.
     local_file: PathBuf,
-    /// Devices removed from a group and the member that removed each (device id to member id), told to a member that learns of it by its roster.
+    /// Removal attribution keyed by group and device, given only to members of that group.
     removed_log: Mutex<HashMap<String, String>>,
     /// What this device still owes other devices (a roster notice, a key, a farewell, a leave note), kept in `group-notices.json`
     /// and tried again for 7 days ([`cache_groups::notices`]). The devices a farewell or a leave note is owed to stay reachable for
@@ -351,6 +375,12 @@ struct SavedInvites {
     ins: Vec<InviteIn>,
 }
 
+/// The key for advisory removal attribution in memory and in group-local.json. Device IDs have no slash.
+/// Legacy device-only keys carry no group and consequently cannot match a scoped lookup.
+fn removal_key(group: &GroupId, dev: &str) -> String {
+    format!("{}/{dev}", hex(group))
+}
+
 /// Something that happened to a group's members.
 #[derive(Clone)]
 struct Event {
@@ -360,6 +390,12 @@ struct Event {
     name: Option<String>,
 }
 
+/// The membership generation observed under the roster lock and whether this take installed the group.
+struct Took {
+    new: bool,
+    admission: u64,
+}
+
 impl Groups {
     /// Reads `groups.json` (a missing file is no groups). A file that does not read or check is moved aside, never deleted, and
     /// the device starts with no groups; the second value says so.
@@ -367,9 +403,12 @@ impl Groups {
         let file = dir.join("groups.json");
         let mut note = None;
         let mut locked = false;
+        // A previous failed load may already have moved the file aside.
+        let mut roster_unread = !file.exists() && file.with_extension("json.damaged").exists();
         let saved = match Saved::load(&file) {
             Ok(s) => s,
             Err(e) => {
+                roster_unread = true;
                 let mut aside = file.with_extension("json.damaged");
                 if aside.exists() {
                     aside = file.with_extension(format!("json.damaged.{}", now_ms()));
@@ -390,8 +429,16 @@ impl Groups {
         let joining: Vec<requests::Joining> = local
             .joining
             .into_iter()
-            .filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
-            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name, asks_in: None, anchor: j.anchor.as_deref().and_then(|a| Anchor::parse(a).ok()) })
+            .filter(|j| j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000))
+            .map(|j| {
+                // A request whose invite no longer reads is never followed unchecked: a waiting one ends as one that ran out.
+                let anchor = j.anchor.as_deref().map(Anchor::parse).transpose();
+                let mut state = requests::joining_state(&j.state);
+                if anchor.is_err() && state == "waiting" {
+                    state = "expired";
+                }
+                requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state, group: j.group, by_name: j.by_name, asks_in: None, anchor: anchor.ok().flatten() }
+            })
             .collect();
         let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
         // The names members gave, kept with each group, so a member this device is not linked to is named in what it shows.
@@ -432,8 +479,11 @@ impl Groups {
                 local_file,
                 removed_log: Mutex::new(local.removed),
                 requests: Mutex::new(requests::open(&dir.join("group-requests.json"))),
+                held_admission: Mutex::new(()),
                 requests_file: dir.join("group-requests.json"),
                 joining: Mutex::new(joining),
+                admitted: Mutex::new(HashMap::new()),
+                roster_unread,
                 notices: Mutex::new(queue),
                 notices_file,
                 notices_busy: Mutex::new(HashSet::new()),
@@ -1139,7 +1189,7 @@ impl Inner {
     /// A linked device invites this one to a group ([`PATH_GROUP_INVITE`]): listed with the Nearby invites, until the person answers.
     fn linked_invite_serve(&self, peer: &str, body: &[u8]) -> Result<Vec<u8>> {
         let i: LinkedInvite = serde_json::from_slice(body).map_err(|_| anyhow!("not an invite"))?;
-        unhex::<16>(&i.group).map_err(|_| anyhow!("not a group id"))?;
+        Anchor::of_invite(&i.group, &i.roster)?;
         let key = unhex::<32>(&i.key).map_err(|_| anyhow!("not an invite"))?;
         rns_dest_bytes(&i.dest).ok_or_else(|| anyhow!("not an invite"))?;
         if i.id.len() != 32 || i.name.len() > NAME_MAX || i.from.len() > NAME_MAX {
@@ -1149,7 +1199,7 @@ impl Inner {
         let from = self.name_of(peer).unwrap_or(i.from);
         let mut v = self.groups.invites_in.lock().unwrap();
         v.retain(|x| now < x.expires_ms && x.id != i.id);
-        v.push(InviteIn { id: i.id, group: i.group, roster: if i.roster.len() == 64 { i.roster } else { String::new() }, name: i.name, members: i.members, from, words: Default::default(), admin_dest: i.dest, key, expires_ms: i.expires.min(now + LINKED_INVITE_MS), linked: true });
+        v.push(InviteIn { id: i.id, group: i.group, roster: i.roster, name: i.name, members: i.members, from, words: Default::default(), admin_dest: i.dest, key, expires_ms: i.expires.min(now + LINKED_INVITE_MS), linked: true });
         while v.len() > INVITES_IN_MAX {
             v.remove(0);
         }
@@ -1184,7 +1234,18 @@ impl Inner {
             for g in &s.groups {
                 for m in &g.chain.head().members {
                     if m.dev != me {
-                        rows.entry(m.dev).or_insert((m.rid, Vec::new())).1.push(g.id());
+                        let row = rows.entry(m.dev).or_insert_with(|| (m.rid, Vec::new()));
+                        row.0 = m.rid;
+                        row.1.push(g.id());
+                    }
+                }
+                // Empty group lists identify a device for roster recovery only. Once its departure falls
+                // out of retained history there is no farewell to serve and this permission disappears.
+                for roster in g.chain.rosters().iter().rev().skip(1) {
+                    for m in &roster.members {
+                        if m.dev != me {
+                            rows.entry(m.dev).or_insert_with(|| (m.rid, Vec::new()));
+                        }
                     }
                 }
             }
@@ -1213,6 +1274,10 @@ impl Inner {
     /// Asks `from` (a linked device or a member) for the rosters of `group`, checks them with the chain rules and adopts the winner.
     /// Whether this device's roster changed. A fetch for the group already running ends at once (`false`).
     pub(crate) async fn fetch_roster(self: &Arc<Self>, group: GroupId, from: &str) -> Result<bool> {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("group-roster-pull-unavailable").exists() {
+            bail!("test: outbound roster request unavailable");
+        }
         if !self.groups.fetching.lock().unwrap().insert(group) {
             return Ok(false);
         }
@@ -1229,7 +1294,7 @@ impl Inner {
                 if h.len() >= HINTS_MAX {
                     h.clear();
                 }
-                h.insert(d.clone(), b.clone());
+                h.insert(removal_key(&group, d), b.clone());
             }
         }
         let adopted = self.adopt_rosters(group, &got.rosters, &got.proofs)?;
@@ -1451,7 +1516,7 @@ impl Inner {
                 bail!("This device asks before it joins a group. Update Cache on your device to add it");
                 #[cfg(feature = "test-hooks")]
                 {
-                    self.take_group_new(body, None)?;
+                    self.take_group_new(body, None, false)?;
                     Ok(b"ok".to_vec())
                 }
             }
@@ -1477,7 +1542,13 @@ impl Inner {
                 }
                 // Who removed the devices that were in this group and are not listed any more, as far as this device knows (advisory,
                 // for the other's log): never a device removed from another group.
-                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| g.chain.head().member(&d).is_none() && g.chain.rosters().iter().any(|r| r.member(&d).is_some()))).map(|(d, b)| (d.clone(), b.clone())).collect();
+                let prefix = removal_key(&gid, "");
+                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter_map(|(key, by)| {
+                    let dev = key.strip_prefix(&prefix)?;
+                    let id = dev.parse::<PublicKey>().ok()?;
+                    (g.chain.head().member(&id).is_none() && g.chain.rosters().iter().any(|r| r.member(&id).is_some()))
+                        .then(|| (dev.to_string(), by.clone()))
+                }).collect();
                 Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed, "proofs": g.proofs, "names": names_to_give(g, &self.device.public(), &my_name)}))?)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
@@ -1545,11 +1616,10 @@ impl Inner {
         self.take_joined_new(body, asked_at, request, anchor).map(|(g, _)| g)
     }
 
-    /// [`Self::take_joined`], and whether the group is new here (this device did not hold it before: it holds it only through this
-    /// admission).
-    pub(super) fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
+    /// Also returns the generation this admission established for a conditional leave.
+    fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<(GroupId, Took)> {
         let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
-        let (gid, new) = self.take_group_new(body, anchor)?;
+        let (gid, took) = self.take_group_new(body, anchor, false)?;
         self.settle_joining(&gid, request);
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
@@ -1570,13 +1640,13 @@ impl Inner {
             }
         }
         self.groups.bump();
-        Ok((gid, new))
+        Ok((gid, took))
     }
 
     /// A linked device hands over a group: its rosters and the key. The rosters are checked in full, this device must be in the
     /// head roster with the identity it has, and the key must be bound to one of the rosters. Says whether the group is new here (it was not held before). With the invite's [`Anchor`], the group must be
     /// the one invited to and the rosters must reach back to the roster it named ([`STALE_INVITE`] when they no longer do).
-    fn take_group_new(self: &Arc<Self>, body: &[u8], anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
+    fn take_group_new(self: &Arc<Self>, body: &[u8], anchor: Option<&Anchor>, withdrawal: bool) -> Result<(GroupId, Took)> {
         let add: AddBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a group"))?;
         let chain = Chain::load(add.rosters).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
         let me = self.device.public();
@@ -1591,7 +1661,10 @@ impl Inner {
                 if a.group().is_some_and(|g| g != head.group) {
                     bail!("that is not the group this device was invited to");
                 }
-                Some(a.named_in(&chain).ok_or_else(|| anyhow!(STALE_INVITE))?)
+                match a {
+                    Anchor::Group(_) => None,
+                    _ => Some(a.named_in(&chain).ok_or_else(|| anyhow!(STALE_INVITE))?),
+                }
             }
             None => None,
         };
@@ -1600,6 +1673,7 @@ impl Inner {
         }
         let group = head.group;
         let new;
+        let took;
         {
             let mut s = self.groups.saved.lock().unwrap();
             new = s.get(&group).is_none();
@@ -1629,11 +1703,29 @@ impl Inner {
                 }
             }
             self.groups.save(&s)?;
+            // A newly installed group gets its own generation, even when installed just to leave it.
+            // Another withdrawal for that same membership leaves its generation and pending leave alone.
+            let mut admissions = self.groups.admitted.lock().unwrap();
+            let generation = admissions.entry(group).or_default();
+            if new || !withdrawal {
+                *generation += 1;
+            }
+            took = Took { new, admission: *generation };
         }
         self.learn_names(group, None, &add.names);
         self.groups_members_changed();
         self.note("Added to a group");
-        Ok((group, new))
+        Ok((group, took))
+    }
+
+    /// A successful join to an already-held group supersedes any pending conditional leave.
+    fn admit_held(&self, gid: &GroupId) -> Option<u64> {
+        let s = self.groups.saved.lock().unwrap();
+        s.get(gid)?;
+        let mut a = self.groups.admitted.lock().unwrap();
+        let n = a.entry(*gid).or_default();
+        *n += 1;
+        Some(*n)
     }
 
     /// A Cache message from a member came in as LXMF. A message id seen before (a retry) is dropped; a bundle whose header names a
@@ -1680,7 +1772,7 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, secret, expires_ms: expires, strikes: 0, gen });
     let i2 = inner.clone();
     inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
-    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
+    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Group(_) => None, Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
 }
 
 /// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
@@ -1695,6 +1787,12 @@ fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
         Some(a) => Some(Anchor::parse(a)?),
         None => tag.map(Anchor::Tag),
     };
+    // A link, QR or Nearby code for a group this device holds already: said so, and nothing is asked (the screen shows the group; it
+    // never undoes a join that changed nothing).
+    // Counted as an admission, so a withdrawal holding the group only to leave it keeps it.
+    if let Some((g, n)) = anchor.and_then(|a| a.group()).and_then(|g| inner.admit_held(&g).map(|n| (g, n))) {
+        return Ok(json!({"ok": true, "group": hex(&g), "already_member": true, "admission": n}));
+    }
     // A shorter wait is for tests of the plain failure.
     let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
     let my_dest = inner.rns_info().map(|r| r.0);
@@ -1776,8 +1874,18 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         let mut v = inner.groups.invites_in.lock().unwrap();
         v.retain(|i| now < i.expires_ms);
         let i = v.iter().find(|i| i.id == id).ok_or_else(|| anyhow!("that invite is not there any more"))?;
-        (i.admin_dest.clone(), i.key, Anchor::of_hex(&i.group, &i.roster))
+        (i.admin_dest.clone(), i.key, Anchor::of_invite(&i.group, &i.roster))
     };
+    // A join is checked against what the invite named; an invite whose group or roster hash does not read is refused (declining it
+    // needs neither).
+    let anchor = if join { Some(anchor?) } else { None };
+    // Join, for a group this device holds already: said so, and nothing is asked; the invite is done with.
+    if let Some((g, n)) = anchor.and_then(|a| a.group()).filter(|_| join).and_then(|g| inner.admit_held(&g).map(|n| (g, n))) {
+        inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
+        inner.save_invites();
+        inner.groups.bump();
+        return Ok(json!({"ok": true, "group": hex(&g), "already_member": true, "admission": n}));
+    }
     if !join {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
         inner.save_invites();
@@ -1809,7 +1917,9 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
-            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None, None, anchor.as_ref())?)}));
+            // `already_member`: the group was held here before (the inviter gave it as it is): nothing changed by this join.
+            let (g, took) = i2.take_joined_new(&reply, None, None, anchor.as_ref())?;
+            break Ok(json!({"ok": true, "group": hex(&g), "already_member": !took.new, "admission": took.admission}));
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -1819,23 +1929,30 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
 }
 
 impl Inner {
-    fn invites_file(&self) -> Option<PathBuf> {
-        self.groups.file.parent().map(|d| d.join("group-invites.json"))
-    }
+    /// Holding the outgoing-invites lock through rename keeps a delayed writer from restoring an older snapshot.
+    fn write_invites(&self, out: &[InviteOut]) -> std::io::Result<()> {
+        use std::io::Write;
 
-    /// Saves the invites made for and given by linked devices ([`SavedInvites`]).
-    fn save_invites(&self) {
-        let Some(f) = self.invites_file() else { return };
+        let file = self.groups.file.with_file_name("group-invites.json");
         let saved = SavedInvites {
-            out: self.groups.invites_out.lock().unwrap().iter().filter(|o| o.linked).cloned().collect(),
+            out: out.iter().filter(|o| o.linked).cloned().collect(),
             ins: self.groups.invites_in.lock().unwrap().iter().filter(|i| i.linked).cloned().collect(),
         };
-        let tmp = f.with_extension("tmp");
-        let write = || -> std::io::Result<()> {
-            std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
-            std::fs::rename(&tmp, &f)
-        };
-        if let Err(e) = write() {
+        let bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
+        let tmp = file.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
+        let mut writer = std::fs::File::create_new(&tmp)?;
+        let result = writer.write_all(&bytes);
+        drop(writer);
+        let result = result.and_then(|_| std::fs::rename(&tmp, file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+
+    fn save_invites(&self) {
+        let out = self.groups.invites_out.lock().unwrap();
+        if let Err(e) = self.write_invites(&out) {
             self.note(format!("Could not save the invites to and from linked devices: {e}"));
         }
     }
@@ -1882,13 +1999,13 @@ impl Inner {
     }
 
     /// Keeps who removed `dev` (kept across a restart), so a member that only learns of the removal from a roster can still say "removed".
-    pub(super) fn note_removed(&self, dev: &str, by: &str) {
+    fn note_removed(&self, group: &GroupId, dev: &str, by: &str) {
         {
             let mut l = self.groups.removed_log.lock().unwrap();
             if l.len() >= 200 {
                 l.clear();
             }
-            l.insert(dev.to_string(), by.to_string());
+            l.insert(removal_key(group, dev), by.to_string());
         }
         self.save_local();
     }
@@ -1914,9 +2031,9 @@ impl Inner {
             }
         }
         // A member that was removed (a member told this device so) is "removed", by that member; any other that is gone, "left".
-        let removed_by = if kind == "left" { self.groups.removed_hints.lock().unwrap().remove(dev) } else { None };
+        let removed_by = if kind == "left" { self.groups.removed_hints.lock().unwrap().remove(&removal_key(&group, dev)) } else { None };
         if let Some(by) = &removed_by {
-            self.note_removed(dev, by);
+            self.note_removed(&group, dev, by);
         }
         let me = self.device.public().to_string();
         let (logged, by_me) = match (&removed_by, kind) {
@@ -2009,8 +2126,9 @@ impl Inner {
                             self.start_joining(dest.clone(), id.clone(), group_name.clone(), expires, anchor);
                             return Ok(json!({"ok": true, "pending": true, "request": id, "group_name": group_name, "expires": expires}));
                         }
-                        let group = self.take_joined(&reply, None, None, anchor.as_ref())?;
-                        return Ok(json!({"ok": true, "group": hex(&group)}));
+                        // `already_member`: the group was held here before (the member gave it as it is): nothing changed by this join.
+                        let (group, took) = self.take_joined_new(&reply, None, None, anchor.as_ref())?;
+                        return Ok(json!({"ok": true, "group": hex(&group), "already_member": !took.new, "admission": took.admission}));
                     }
                     Err(err) => {
                         // A device that answered and said no is not asked again; one that could not be reached is.
@@ -2083,7 +2201,13 @@ impl Inner {
                 bail!("that invite is not right");
             }
             if req.decline {
-                outs.remove(pos);
+                let invite = outs.remove(pos);
+                if invite.linked {
+                    if let Err(e) = self.write_invites(&outs) {
+                        outs.insert(pos, invite);
+                        return Err(e.into());
+                    }
+                }
                 return Ok(b"ok".to_vec());
             }
             if outs[pos].invitee != dev {
@@ -2266,13 +2390,32 @@ struct KeyBody {
 /// until one takes it. Every member is an admin (see `equalize`), so any member can leave. Alone in
 /// the group, leaving just deletes it.
 fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
-    let gid = group_arg(args)?;
+    // With `admission` (from the reply that joined), the leave undoes only that join: a newer admission to the group keeps it.
+    let admission = args.get("admission").map(|v| v.as_u64().ok_or_else(|| anyhow!("invalid admission"))).transpose()?;
+    leave_if(inner, group_arg(args)?, admission)
+}
+
+/// Leaves `gid` only while `admission` (from [`Inner::take_joined_new`]) is still the last time this device was let into it, checked
+/// under the groups lock with the leave: a group another request, invite or linked device let it into meanwhile is kept. Says whether
+/// it left.
+pub(super) fn leave_unless_admitted(inner: &Arc<Inner>, gid: GroupId, admission: u64) -> Result<bool> {
+    leave_if(inner, gid, Some(admission)).map(|v| v["ok"] == true && v.get("kept").is_none())
+}
+
+fn leave_if(inner: &Arc<Inner>, gid: GroupId, admission: Option<u64>) -> Result<Value> {
+    let last = || admission.is_none_or(|n| inner.groups.admitted.lock().unwrap().get(&gid) == Some(&n));
+    if !last() {
+        return Ok(json!({"ok": true, "kept": true}));
+    }
     let me = inner.device.public();
     // Every member is equal: a device that is the only admin of an older group makes the others admins first, then leaves.
     let legacy = inner.groups.saved.lock().unwrap().get(&gid).is_some_and(|g| g.chain.head().is_admin(&me) && g.chain.head().members.iter().any(|m| !m.admin));
     let _ = inner.equalize(gid);
     let (note, admins) = {
         let mut s = inner.groups.saved.lock().unwrap();
+        if !last() {
+            return Ok(json!({"ok": true, "kept": true}));
+        }
         let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
         let head = g.chain.head();
         let admins: Vec<Member> = head.members.iter().filter(|m| m.admin && m.dev != me).cloned().collect();
@@ -2335,8 +2478,8 @@ fn remove_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
         inner.groups.save(&s)?;
         (version, epoch, gone, rotated)
     };
-    inner.groups.removed_hints.lock().unwrap().insert(dev.to_string(), me.to_string());
-    inner.note_removed(&dev.to_string(), &me.to_string());
+    inner.groups.removed_hints.lock().unwrap().insert(removal_key(&gid, &dev.to_string()), me.to_string());
+    inner.note_removed(&gid, &dev.to_string(), &me.to_string());
     inner.finish_change(gid, gone, rotated);
     Ok(json!({"ok": true, "version": version, "epoch": epoch}))
 }
@@ -2404,7 +2547,7 @@ impl Inner {
             (g.keys.current().cloned(), head.version, head.members.iter().filter(|m| m.dev != me).map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect::<Vec<_>>())
         };
         // The members this device removed (not the ones that left) are told to the others, so their log says "removed".
-        let removed: Vec<String> = { let h = self.groups.removed_hints.lock().unwrap(); gone.iter().map(|m| m.dev.to_string()).filter(|d| h.get(d).is_some_and(|by| *by == me.to_string())).collect() };
+        let removed: Vec<String> = { let h = self.groups.removed_hints.lock().unwrap(); gone.iter().map(|m| m.dev.to_string()).filter(|d| h.get(&removal_key(&gid, d)).is_some_and(|by| *by == me.to_string())).collect() };
         let info = (!removed.is_empty()).then(|| json!({"removed": removed}));
         self.spend_admissions(&gid, &gone.iter().map(|m| m.dev).collect::<Vec<_>>());
         for m in &gone {
@@ -2622,7 +2765,7 @@ impl Inner {
                         if h.len() >= HINTS_MAX {
                             h.clear();
                         }
-                        h.insert(d.clone(), asker.to_string());
+                        h.insert(removal_key(&gid, d), asker.to_string());
                     }
                 }
                 // The rosters first: the key is bound to the newest, and the sender must be listed there.

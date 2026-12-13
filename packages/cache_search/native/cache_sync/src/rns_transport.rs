@@ -752,6 +752,27 @@ impl Transport for MultiTransport {
         })
     }
 
+    fn group_request_checked<'a>(&'a self, peer: &'a str, linked: bool, path: &'a str, body: Vec<u8>, still: Arc<dyn Fn() -> bool + Send + Sync>) -> BoxFut<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
+            let key: PublicKey = peer.parse().map_err(|_| anyhow!("not a device id"))?;
+            let wait = Duration::from_secs(30);
+            let still = &*still;
+            let reply = if linked { node.request_checked(&key, path, &body, wait, still).await? } else { node.request_member_checked(&key, path, &body, wait, still).await? };
+            if let Some(why) = reply.strip_prefix(b"error: ") {
+                bail!("{}", String::from_utf8_lossy(why));
+            }
+            Ok(reply)
+        })
+    }
+
+    fn group_send_checked<'a>(&'a self, rid: [u8; 64], payload: Vec<u8>, still: Arc<dyn Fn() -> bool + Send + Sync>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
+            node.send_lxmf_checked(&rid, &payload, &*still).await.map(|_| ())
+        })
+    }
+
     fn group_hops<'a>(&'a self, rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {
         Box::pin(async move { self.node()?.member_hops(&rid).await })
     }

@@ -139,9 +139,10 @@ impl LocationEvent {
         self
     }
 
-    /// The close of a stop said with the place of `told` (what the member was told of the stop): the point, area and words it has, so
-    /// it learns nothing new from the close, and an older Cache (which shows the point it is given) does not show a pin at 0,0.
+    /// Use only the place and times this member already knows when closing a stop after sharing changed.
+    /// Later fixes may have extended the stay in the background even if they never produced a stop update.
     pub fn with_place_of(mut self, told: &LocationEvent) -> Self {
+        (self.t, self.until) = (told.t, told.until);
         (self.lat, self.lon, self.radius_m, self.precision) = (told.lat, told.lon, told.radius_m, told.precision);
         (self.place, self.town, self.region, self.near) = (told.place.clone(), told.town.clone(), told.region.clone(), told.near);
         self
@@ -893,6 +894,23 @@ mod tests {
         let mut log = EventLog::default();
         assert!(!log.upsert(closed, false, 1));
         assert!(log.items().is_empty());
+    }
+
+    #[test]
+    fn a_restricted_stop_close_uses_the_last_time_told_to_that_member() {
+        let mut tracker = Tracker::default();
+        let c = ctx(Precision::Exact);
+        let open = dwell(&mut tracker, &c, T0, 70 * MIN, 10 * MIN, HOME.0, HOME.1).pop().unwrap();
+        let later = T0 + 75 * MIN;
+        assert!(tracker.feed_from(&c, later, HOME.0, HOME.1, 8.0, true).is_empty());
+        let (close, from_background) = tracker.feed_from(&c, later + MIN, FAR.0, FAR.1, 8.0, false).pop().unwrap();
+        assert!(from_background);
+        assert_eq!(close.until, Some(later));
+
+        let for_member = close.place_left_out().with_place_of(&open);
+        assert!(for_member.is_stop_close());
+        assert_eq!(for_member.until, open.until);
+        assert_eq!(for_member.place, open.place);
     }
 
     #[test]

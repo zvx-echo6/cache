@@ -318,7 +318,7 @@ impl Inner {
         let (dev, name, since) = match r.kind {
             ReqKind::Rename => (None, r.name.as_str(), 0),
             // For the membership the removal was asked about, and only while it stands (one that left and came back is another).
-            ReqKind::Remove => (dev, "", head.member(&dev?).map(|m| m.added_at).filter(|a| r.member_since.is_none_or(|s| s == *a))?),
+            ReqKind::Remove => (dev, "", head.member(&dev?).map(|m| m.added_at).filter(|a| r.member_since == Some(*a))?),
             _ => (dev, "", 0),
         };
         #[allow(unused_mut)]
@@ -345,7 +345,10 @@ impl Inner {
             let mut reqs = self.groups.requests.lock().unwrap();
             let before = reqs.len();
             for r in reqs.iter_mut() {
-                if r.state == ReqState::Pending && now >= r.expires {
+                // A removal card that does not say which membership it is about (saved, or sent, by a Cache from before removals said it)
+                // could otherwise remove a member that left and came back: it ends as expired, and the removal is asked again.
+                let unbound = r.kind == ReqKind::Remove && r.member_since.is_none();
+                if r.state == ReqState::Pending && (now >= r.expires || unbound) {
                     r.state = ReqState::Expired;
                     r.decided = Some(now);
                     done.push(r.clone());
@@ -588,20 +591,30 @@ impl Inner {
     /// request, and a yes held for it ([`Request::held`]) is carried out now.
     fn take_consent(self: &Arc<Self>, id: &str, dev: PublicKey, c: &str) {
         let me = self.device.public().to_string();
+        let _admission = self.groups.held_admission.lock().unwrap();
         let held = {
             let mut reqs = self.groups.requests.lock().unwrap();
-            let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev.to_string() && r.host == me && r.kind == ReqKind::Join && r.consent.is_none()) else { return };
-            let (Ok(gid), Ok(sig)) = (unhex::<16>(&r.group), unhex::<64>(c)) else { return };
-            if !(JoinConsent { group: gid, dev, req: id.to_string(), sig }).verify() {
+            let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev.to_string() && r.host == me && r.kind == ReqKind::Join) else { return };
+            let waiting = r.state == ReqState::Approved && r.held.is_some() && r.admitted.is_none() && !r.spent;
+            if !waiting && (r.state != ReqState::Pending || r.consent.is_some() || r.spent) {
                 return;
             }
-            r.consent = Some(hex(&sig));
-            let held = (r.state == ReqState::Approved && r.admitted.is_none() && !r.spent).then(|| r.held.clone()).flatten().map(|a| (gid, a, r.clone()));
-            self.save_requests(&reqs);
+            let (Ok(gid), Ok(sig)) = (unhex::<16>(&r.group), unhex::<64>(c)) else { return };
+            let consent = JoinConsent { group: gid, dev, req: id.to_string(), sig };
+            if !consent.verify() {
+                return;
+            }
+            let new_consent = r.consent.is_none();
+            if new_consent {
+                r.consent = Some(hex(&sig));
+            }
+            let held = r.held.clone().filter(|_| waiting).map(|a| (gid, a, consent, r.clone()));
+            if new_consent {
+                self.save_requests(&reqs);
+            }
             held
         };
-        let Some((gid, a, r)) = held else { return };
-        let consent = JoinConsent { group: gid, dev, req: id.to_string(), sig: unhex::<64>(c).unwrap_or([0; 64]) };
+        let Some((gid, a, consent, r)) = held else { return };
         let done = match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
             (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, Some(&a), Some(&consent)).map(|(_, since)| since),
             _ => Err(anyhow!("the request does not say who the device is")),
@@ -609,7 +622,10 @@ impl Inner {
         let mut reqs = self.groups.requests.lock().unwrap();
         if let Some(x) = reqs.iter_mut().find(|x| x.id == id) {
             match &done {
-                Ok(since) => x.admitted = Some(*since),
+                Ok(since) => {
+                    x.admitted = Some(*since);
+                    x.held = None;
+                }
                 Err(_) => {
                     (x.state, x.by, x.by_name, x.decided, x.held) = (ReqState::Pending, None, None, None, None);
                 }
@@ -663,13 +679,17 @@ impl Inner {
         self.expire_requests();
         let dev_s = dev.to_string();
         let closed = {
+            let _admission = self.groups.held_admission.lock().unwrap();
             let mut reqs = self.groups.requests.lock().unwrap();
             let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev_s && r.host == me.to_string() && matches!(r.kind, ReqKind::Join | ReqKind::Add)) else {
                 return Ok(br#"{"expired":true}"#.to_vec());
             };
-            if r.state != ReqState::Pending {
+            let held = r.state == ReqState::Approved && r.held.is_some() && r.admitted.is_none();
+            if r.state != ReqState::Pending && !held {
                 None
             } else {
+                r.held = None;
+                r.spent = true;
                 r.state = ReqState::Expired;
                 r.decided = Some(self.code_now());
                 let r = r.clone();
@@ -721,6 +741,10 @@ impl Inner {
                 bail!("an approval from an older Cache cannot be used; update Cache on that device, or another member can answer");
             }
             r.state = if approve { ReqState::Approved } else { ReqState::Rejected };
+            if approve && r.kind == ReqKind::Join && by == me && r.consent.is_none() {
+                // A polling applicant must see the signed vote as soon as it sees Approved.
+                r.held = approval.clone();
+            }
             r.by = Some(by.to_string());
             r.by_name = self.shown_name(&by.to_string());
             r.decided = Some(self.code_now());
@@ -738,14 +762,7 @@ impl Inner {
             let done: Result<()> = match (r.kind, dev) {
                 // This device's own yes to a code request is good only with the device's consent to it: until that comes (with its next
                 // poll) the yes is held, and carried out then ([`Self::take_consent`]).
-                (ReqKind::Join, Some(_)) if r.consent.is_none() && approval.as_ref().is_some_and(|a| a.by == me) => {
-                    let mut reqs = self.groups.requests.lock().unwrap();
-                    if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id) {
-                        x.held = approval.clone();
-                    }
-                    self.save_requests(&reqs);
-                    Ok(())
-                }
+                (ReqKind::Join, Some(_)) if r.held.is_some() => Ok(()),
                 (ReqKind::Join | ReqKind::Add, Some(dev)) => match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
                     (Ok(rid), Ok(vouch)) => {
                         let consent = r.consent.as_deref().and_then(|c| unhex::<64>(c).ok()).map(|sig| JoinConsent { group: gid, dev, req: r.id.clone(), sig });
@@ -768,7 +785,7 @@ impl Inner {
                 (ReqKind::Remove, Some(dev)) => {
                     // Only the membership the removal was asked about: one that left and came back since is not removed by it.
                     let now_since = self.groups.saved.lock().unwrap().get(&gid).and_then(|g| g.chain.head().member(&dev).map(|m| m.added_at));
-                    if r.member_since.is_some_and(|s| now_since.is_some_and(|n| n != s)) {
+                    if r.member_since.is_none() || now_since != r.member_since {
                         Err(anyhow!("that member left and came back since the removal was asked; ask again"))
                     } else {
                         remove_now(self, &json!({"group": r.group, "dev": dev.to_string()}), approval.as_ref()).map(|_| ())
@@ -882,9 +899,12 @@ impl Inner {
                             if r.host != asker.to_string() || r.group != hex(&gid) {
                                 bail!("not the device that holds that request");
                             }
-                            if r.state == ReqState::Approved || r.state == ReqState::Rejected {
+                            if r.spent || r.state == ReqState::Rejected || (r.state == ReqState::Approved && !withdrawn) {
                                 None
                             } else {
+                                if withdrawn {
+                                    r.spent = true;
+                                }
                                 r.state = if withdrawn { ReqState::Expired } else if approve { ReqState::Approved } else { ReqState::Rejected };
                                 r.by = Some(by.clone());
                                 r.by_name = self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from));
@@ -1003,7 +1023,7 @@ impl Inner {
     pub(super) fn save_local(&self) {
         let now = now_ms();
         let local = Local {
-            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked, anchor: j.anchor.map(|a| a.text()) }).collect(),
+            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS)).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked, anchor: j.anchor.map(|a| a.text()) }).collect(),
             gone: self.groups.gone.lock().unwrap().iter().map(|(g, name, t, by)| SavedGone { group: hex(g), name: name.clone(), t: *t, by: by.clone(), by_name: self.shown_name(by) }).collect(),
             removed: self.groups.removed_log.lock().unwrap().clone(),
         };
@@ -1085,10 +1105,19 @@ impl Inner {
                     // leaves it at once, so it is not left listed in a group it does not hold. Only a group this admission brought: one this
                     // device already held (through another admission, another request) is kept as it is, never left.
                     if flag("withdrawn") != Some(json!(true)) && flag("rejected") != Some(json!(true)) && flag("expired") != Some(json!(true)) {
-                        match inner.take_joined_new(&reply, Some(asked), Some(&id), anchor().as_ref()) {
-                            Ok((_, false)) => {}
-                            Ok((g, true)) => {
-                                if let Err(e) = super::leave(&inner, &json!({"group": hex(&g)})) {
+                        match inner.take_group_new(&reply, anchor().as_ref(), true) {
+                            Ok((_, took)) if !took.new => {}
+                            Ok((g, took)) => {
+                                #[cfg(feature = "test-hooks")]
+                                if let Some(ms) = std::fs::read_to_string(inner.dir.join("group-cancel-leave-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+                                    // Test hook: the group was taken in for a cancelled request; it is left after this wait, and the hook
+                                    // says it waits.
+                                    let _ = std::fs::write(inner.dir.join("group-cancel-leave-waiting"), "");
+                                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                                }
+                                // Left only while this is still the last admission, checked with the leave: a yes to another request
+                                // (or an invite, or a linked device) that came meanwhile keeps the group.
+                                if let Err(e) = super::leave_unless_admitted(&inner, g, took.admission) {
                                     inner.note(format!("Could not leave the group after the request was cancelled: {e:#}"));
                                 }
                             }
@@ -1247,7 +1276,9 @@ pub(super) fn activity(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
 }
 
 /// `group_joining`: the requests this device made and has not finished with: waiting, or answered (a yes whose group is not taken in
-/// yet, a no, a time-out), so the screen can show them again after a restart. A request whose group is held here is not listed.
+/// yet, a no, a time-out), so the screen can show them again after a restart. A request that let this device in is listed as `joined`
+/// with its group (while the group is held here, for a day, across a restart, until dismissed), so a screen that never saw it waiting
+/// still learns it succeeded; any other request whose group is held here is not listed.
 pub(super) fn joining(inner: &Arc<Inner>) -> Value {
     let s = inner.groups.saved.lock().unwrap();
     let rows: Vec<Value> = inner
@@ -1256,8 +1287,8 @@ pub(super) fn joining(inner: &Arc<Inner>) -> Value {
         .lock()
         .unwrap()
         .iter()
-        .filter(|j| j.state != "joined" && j.state != "cancelling")
-        .filter(|j| !j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()))
+        .filter(|j| j.state != "cancelling")
+        .filter(|j| j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()) == (j.state == "joined"))
         .map(|j| json!({"request": j.id, "group_name": j.group_name, "state": j.state, "group": j.group, "by_name": j.by_name, "expires": j.expires, "asked": j.asked}))
         .collect();
     json!({"joining": rows})
