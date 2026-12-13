@@ -68,6 +68,10 @@ final class CarExtrasView: UIView {
   private var steep: [Double]?
   private var imperial = true
   private var palette: CarThemeColors?
+  private var noteColumn: CGRect?
+  private var section: CarSection?
+  private var cardNote: CarNote?
+  private var cardHazard = false
   private var look = Look.fallback
 
   override init(frame: CGRect) {
@@ -83,13 +87,19 @@ final class CarExtrasView: UIView {
   }
 
   /// What to draw: the places, and the trip's climb and route. Drawn again only when something of it changed.
-  func show(_ layout: CarExtras.Layout, trip: CarTrip) {
+  func show(_ layout: CarExtras.Layout, trip: CarTrip, noteColumn column: CGRect?, card shown: (note: CarNote, hazard: Bool)?) {
+    let sectionNow: CarSection? = trip.arrived ? nil : trip.section
     let steepNow: [Double]? = (trip.steepLat != nil && trip.steepLon != nil && trip.steepGradePct != nil) ? [trip.steepLat ?? 0, trip.steepLon ?? 0] : nil
     if layout == self.layout && trip.climb == climb && trip.overviewPoints == points && trip.drivenFraction == drivenFraction
-      && steepNow == steep && trip.imperial == imperial && trip.palette == palette {
+      && steepNow == steep && trip.imperial == imperial && trip.palette == palette && column == noteColumn && sectionNow == section
+      && shown?.note == cardNote && (shown?.hazard ?? false) == cardHazard {
       return
     }
     self.layout = layout
+    noteColumn = column
+    section = sectionNow
+    cardNote = shown?.note
+    cardHazard = shown?.hazard ?? false
     climb = trip.climb
     points = trip.overviewPoints
     drivenFraction = trip.drivenFraction
@@ -104,6 +114,7 @@ final class CarExtrasView: UIView {
 
   override func draw(_ rect: CGRect) {
     guard let layout = layout, let context = UIGraphicsGetCurrentContext() else { return }
+    drawNotes()
     if layout.mode == .oneBox {
       drawOneBox(layout, context)
       return
@@ -186,6 +197,82 @@ final class CarExtrasView: UIView {
     edge.lineWidth = w
     look.cardEdge.setStroke()
     edge.stroke()
+  }
+
+  // ---- the road notes: the section chip, and the callout or hazard card under its place -----------------------------------
+
+  /// Words that fit `maxW`, broken at spaces into at most `lines` lines; the last ends with an ellipsis where words are left over
+  /// or a line is still too wide (the Android car's wrapNote).
+  private static func wrap(_ s: String, _ attrs: [NSAttributedString.Key: Any], _ maxW: CGFloat, lines: Int) -> [String] {
+    func width(_ t: String) -> CGFloat { ceil(NSAttributedString(string: t, attributes: attrs).size().width) }
+    var out: [String] = []
+    var cur = ""
+    for word in s.split(separator: " ").map(String.init) {
+      let t = cur.isEmpty ? word : cur + " " + word
+      if cur.isEmpty || width(t) <= maxW {
+        cur = t
+      } else {
+        out.append(cur)
+        cur = word
+      }
+    }
+    if !cur.isEmpty { out.append(cur) }
+    if out.count > lines {
+      let rest = out[(lines - 1)...].joined(separator: " ")
+      out = Array(out[..<(lines - 1)]) + [rest]
+    }
+    return out.map { line in
+      if width(line) <= maxW { return line }
+      var t = line
+      while !t.isEmpty && width(t + "\u{2026}") > maxW { t.removeLast() }
+      return t.trimmingCharacters(in: .whitespaces) + "\u{2026}"
+    }
+  }
+
+  /// The chip and the card as the Android car's drawNotes: the host card's shape (fill, outline, corner), the phone's theme's
+  /// colours, text at 24 Android pixels. A hazard is bold, a callout semibold; a hazard with a title is the title in bold and
+  /// under it its source and age.
+  private func drawNotes() {
+    guard let col = noteColumn, section != nil || cardNote != nil else { return }
+    let k = Self.k
+    func font(_ weight: UIFont.Weight) -> UIFont { UIFont.systemFont(ofSize: 24 * k, weight: weight) }
+    func attrs(_ weight: UIFont.Weight, _ color: UIColor) -> [NSAttributedString.Key: Any] { [.font: font(weight), .foregroundColor: color] }
+    let half = 24 * 0.355 * k
+    if let s = section {
+      let a = attrs(.semibold, look.text)
+      let pad = 16 * k
+      let line = Self.wrap(s.text, a, col.width - 2 * pad, lines: 1).first ?? ""
+      let text = NSAttributedString(string: line, attributes: a)
+      let r = CGRect(x: col.minX, y: col.minY, width: ceil(text.size().width) + 2 * pad, height: CGFloat(CarExtras.noteChipHeight))
+      look.cardFill.setFill()
+      card(r).fill()
+      text.draw(at: CGPoint(x: r.minX + pad, y: r.midY + half - font(.semibold).ascender))
+      drawEdge(r)
+    }
+    if let note = cardNote {
+      let pad = 16 * k
+      let maxW = col.width - 2 * pad
+      let first = attrs(cardHazard ? .bold : .semibold, look.text)
+      let second = attrs(.regular, look.secondary)
+      var rows: [(String, [NSAttributedString.Key: Any])]
+      if cardHazard, let title = note.title {
+        rows = [(Self.wrap(title, first, maxW, lines: 1).first ?? "", first)]
+        if let source = note.source { rows.append((Self.wrap(source, second, maxW, lines: 1).first ?? "", second)) }
+      } else {
+        rows = Self.wrap(note.text, first, maxW, lines: 2).map { ($0, first) }
+      }
+      let widest = rows.map { ceil(NSAttributedString(string: $0.0, attributes: $0.1).size().width) }.max() ?? 0
+      let w = min(max(widest + 2 * pad, CGFloat(CarExtras.lineMinWidth)), col.width)
+      let r = CGRect(x: col.minX, y: col.minY + CGFloat(CarExtras.noteChipHeight + CarExtras.noteGap), width: w, height: CGFloat(CarExtras.lineHeight))
+      look.cardFill.setFill()
+      card(r).fill()
+      for (i, row) in rows.enumerated() {
+        let shift: CGFloat = rows.count == 1 ? 0 : (i == 0 ? -14 * k : 14 * k)
+        let f = row.1[.font] as? UIFont ?? font(.regular)
+        NSAttributedString(string: row.0, attributes: row.1).draw(at: CGPoint(x: r.minX + pad, y: r.midY + half + shift - f.ascender))
+      }
+      drawEdge(r)
+    }
   }
 
   // ---- the climb ahead, one line ----------------------------------------------------------------------------------------

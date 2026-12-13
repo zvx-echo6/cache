@@ -107,6 +107,16 @@ class MapsState extends ChangeNotifier {
   /// a group with none uses its default. Synced with the other Maps settings.
   final Map<String, String> _voiceLevels = {};
 
+  /// The Rally notice was shown and confirmed on this phone (shown once, the first time Rally is chosen; design 3A.8). Per device, not synced.
+  bool rallyNoticeSeen = false;
+
+  void markRallyNoticeSeen() {
+    if (rallyNoticeSeen) return;
+    rallyNoticeSeen = true;
+    _save();
+    notifyListeners();
+  }
+
   /// What was chosen, by group key, sorted (what a linked device takes).
   Map<String, String> get voiceLevelsChosen => {for (final k in (_voiceLevels.keys.toList()..sort())) k: _voiceLevels[k]!};
 
@@ -204,6 +214,7 @@ class MapsState extends ChangeNotifier {
         _voiceLevels
           ..clear()
           ..addAll(_voiceLevelsFrom(j['voice_guidance']));
+        rallyNoticeSeen = j['rally_notice_seen'] == true;
         final ri = j['recent_icons'];
         if (ri is List) recentIcons = RecentIcons([for (final x in ri) if (x is String) x].take(12).toList());
         final c = j['camera'];
@@ -565,6 +576,7 @@ class MapsState extends ChangeNotifier {
         'seen': _seen.toList(),
         'pin_style': pinStyle.name,
         if (_voiceLevels.isNotEmpty) 'voice_guidance': voiceLevelsChosen,
+        if (rallyNoticeSeen) 'rally_notice_seen': true,
         'recent_icons': recentIcons.ids,
         if (savedCamera != null)
           'camera': {'lat': savedCamera!.lat, 'lon': savedCamera!.lon, 'zoom': savedCamera!.zoom},

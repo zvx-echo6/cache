@@ -43,6 +43,11 @@ pub struct Current {
     pub common_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub common_gz_bytes: Option<u64>,
+    /// Optional per-place voice overrides, relative to the places base, and SHA-256 of the unpacked TSV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landmark_places: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landmark_places_sha256: Option<String>,
 }
 
 /// A places build's common file, as current.json names it.
@@ -106,6 +111,11 @@ impl Current {
         }
         let path = self.common.clone().filter(|p| safe_rel(p)).ok_or_else(|| format!("current.json names a common file Cache cannot use: {:?}", self.common))?;
         let sha256 = self.common_sha256.clone().map(|s| s.to_ascii_lowercase()).filter(|s| hex64(s)).ok_or("current.json has no valid common_sha256")?;
+        match (&self.landmark_places, &self.landmark_places_sha256) {
+            (None, None) => {}
+            (Some(path), Some(hash)) if path.split('/').all(safe_build) && hex64(hash) => {}
+            _ => return Err("current.json needs a relative landmark_places path and its landmark_places_sha256 together".into()),
+        }
         Ok(CommonRef { path, sha256, bytes: self.common_bytes.unwrap_or(0), gz: self.common_gz_bytes.unwrap_or(0) })
     }
 }
@@ -267,6 +277,8 @@ mod tests {
             common_sha256: None,
             common_bytes: None,
             common_gz_bytes: None,
+            landmark_places: None,
+            landmark_places_sha256: None,
         };
         assert!(c.check().is_ok() && c.check_routing().is_ok());
         assert!(c.check_places(1).is_err(), "a routing current.json is not places");
@@ -277,6 +289,15 @@ mod tests {
         p.common_sha256 = Some(H.into());
         p.common_gz_bytes = Some(7);
         assert_eq!(p.check_places(1).unwrap(), CommonRef { path: "na-2026-10-18/common.sqlite.gz".into(), sha256: H.into(), bytes: 0, gz: 7 });
+        let mut landmarks = p.clone();
+        landmarks.landmark_places = Some("na-2026-10-18/landmark-places.tsv".into());
+        assert!(landmarks.check_places(1).is_err(), "never fetch unverified overrides");
+        landmarks.landmark_places_sha256 = Some(H.into());
+        assert!(landmarks.check_places(1).is_ok());
+        for path in ["../landmark-places.tsv", "%2e%2e/other", "https://other/file", "/other"] {
+            landmarks.landmark_places = Some(path.into());
+            assert!(landmarks.check_places(1).is_err());
+        }
         assert!(p.check_routing().is_err());
         assert!(p.check_places(2).unwrap_err().starts_with("update Cache"));
         p.common = Some("../common.sqlite.gz".into());
