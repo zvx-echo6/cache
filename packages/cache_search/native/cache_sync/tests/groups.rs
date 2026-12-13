@@ -3829,6 +3829,31 @@ fn a_yes_to_an_old_removal_does_not_remove_a_member_that_left_and_came_back() {
     }
 }
 
+#[test]
+fn a_position_packed_before_groups_off_is_not_sent_after_groups_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    let lat = 43.7123;
+    let has_position = |e: &SyncEngine| row_of(e, &g, &a_id).is_some_and(|r| r["lat"].as_f64() == Some(lat));
+    let dir = tmp.path().join("a");
+    // Hold the first position between packing and the transport's final permission check.
+    std::fs::write(dir.join("group-send-delay"), "5000").unwrap();
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, lat, -116.2);
+    wait("the sender packed its position", 30, || dir.join("group-send-waiting").exists());
+    call(&a, "groups_set_enabled", json!({"on": false}));
+    call(&a, "groups_set_enabled", json!({"on": true}));
+    std::fs::remove_file(dir.join("group-send-delay")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert!(!has_position(&b) && !has_position(&c), "a pre-Off position was delivered");
+
+    report(&a, lat, -116.2);
+    wait("a fresh fix may be delivered", 60, || has_position(&b) || has_position(&c));
+    for e in [a, b, c] {
+        e.close();
+    }
+}
+
 /// A beat checked and on its way (held as while a link or a route comes up, test hook `group-send-delay`) when A switches to Approximate
 /// is checked again at the moment it goes: B is never given the exact place.
 #[test]

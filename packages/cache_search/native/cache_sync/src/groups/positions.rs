@@ -46,6 +46,7 @@ struct SavedPositions {
 
 /// What a beat goes by ([`Inner::beat_snap`]).
 struct BeatSnap {
+    off_generation: u64,
     share: ShareState,
     precision: Precision,
     background: bool,
@@ -59,6 +60,8 @@ struct BeatSnap {
 #[derive(Default)]
 pub(super) struct Positions {
     groups: Mutex<HashMap<GroupId, PosGroup>>,
+    /// Incremented under the saved settings lock each time Groups turns off. A prepared send keeps the generation it was built in.
+    off_generation: AtomicU64,
     /// The phone's latest fix and when it was taken (Unix ms).
     fix: Mutex<Option<(Fix, u64)>>,
     /// The latest fix taken while Cache was open: what a group that was not given sharing while Cache is closed is told.
@@ -360,6 +363,7 @@ impl Inner {
         let g = s.get(gid)?;
         let head = g.chain.head();
         Some(BeatSnap {
+            off_generation: self.groups.pos.off_generation.load(Ordering::Relaxed),
             share: s.share_state(gid, now),
             precision: g.location.precision,
             background: g.location.background,
@@ -457,6 +461,7 @@ impl Inner {
             self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
             let (share, precision, background) = (snap.share, snap.precision, snap.background);
+            let off_generation = snap.off_generation;
             // A notice that sharing is off or paused, for this member: it stays owed until the network takes it.
             let notice = share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag);
             sends.push(self.runtime.spawn(async move {
@@ -464,7 +469,9 @@ impl Inner {
                 // precision and the recipient are still those it was made for.
                 let i2 = inner.clone();
                 let check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                    i2.beat_snap(&gid, now).is_some_and(|s| s.share == share && s.precision == precision && s.background == background && s.others.iter().any(|(t, _)| *t == tag))
+                    i2.beat_snap(&gid, now).is_some_and(|s| {
+                        s.off_generation == off_generation && s.share == share && s.precision == precision && s.background == background && s.others.contains(&(tag, rid))
+                    })
                 });
                 let still = check();
                 // Test hook: while this file names a device, the network takes no beat for it.
@@ -679,16 +686,19 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
     }
     let acc = args.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
-    if inner.groups.is_off() {
-        return Ok(json!({"ok": true, "ignored": "groups_off"}));
-    }
     let now = inner.code_now();
     // A time in the future is taken as now.
     let t = args.get("t").and_then(|v| v.as_u64()).unwrap_or(now).min(now);
     let fix = Some((Fix { lat: e7(lat), lon: e7(lon), accuracy: accuracy_class(acc) }, t));
-    *inner.groups.pos.fix.lock().unwrap() = fix;
-    if !background {
-        *inner.groups.pos.fg.lock().unwrap() = fix;
+    {
+        let settings = inner.groups.saved.lock().unwrap();
+        if settings.off {
+            return Ok(json!({"ok": true, "ignored": "groups_off"}));
+        }
+        *inner.groups.pos.fix.lock().unwrap() = fix;
+        if !background {
+            *inner.groups.pos.fg.lock().unwrap() = fix;
+        }
     }
     inner.groups.pos.bump();
     // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the fix was
@@ -791,10 +801,11 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
             s.off = on;
             return Err(e);
         }
-    }
-    if !on {
-        *inner.groups.pos.fix.lock().unwrap() = None;
-        *inner.groups.pos.fg.lock().unwrap() = None;
+        if !on {
+            inner.groups.pos.off_generation.fetch_add(1, Ordering::Relaxed);
+            *inner.groups.pos.fix.lock().unwrap() = None;
+            *inner.groups.pos.fg.lock().unwrap() = None;
+        }
     }
     inner.place_unshared();
     inner.groups.pos.bump();
