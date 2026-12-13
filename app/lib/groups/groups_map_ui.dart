@@ -56,7 +56,9 @@ class GroupSharingChip extends StatelessWidget {
   }
 }
 
-/// The sheet the chip opens: what this device is doing now, Pause for 1 hour, Until tomorrow, Stop sharing, and Pause all my groups.
+/// The sheet the chip opens: each group this device shares with and what it is doing there, then Pause for 1 hour, Until 8 AM tomorrow
+/// and Stop sharing for all of them while any is sharing, and Share again now (Resume all groups when there are several) while any is
+/// paused. The sheet stays open until the action went through; a group where it did not is named, with Try again.
 Future<void> showGroupSharingSheet(BuildContext context, GroupsMapState state) {
   return showModalBottomSheet<void>(
     context: context,
@@ -66,20 +68,69 @@ Future<void> showGroupSharingSheet(BuildContext context, GroupsMapState state) {
   );
 }
 
-class _SharingSheet extends StatelessWidget {
+class _SharingSheet extends StatefulWidget {
   const _SharingSheet({required this.state});
 
   final GroupsMapState state;
 
-  Future<void> _each(BuildContext context, Future<void> Function(String id) f) async {
-    final nav = Navigator.of(context);
-    final ids = [for (final g in state.mine) g.id];
-    nav.pop();
+  @override
+  State<_SharingSheet> createState() => _SharingSheetState();
+}
+
+class _SharingSheetState extends State<_SharingSheet> {
+  bool _busy = false;
+  /// The groups the last action did not go through for, and the action, to try again.
+  List<String> _failed = const [];
+  Future<void> Function(String id)? _last;
+
+  GroupsMapState get state => widget.state;
+
+  /// "Share again now" on the one paused group ended its own pause, and the pause over every group still holds it: the sheet stays open
+  /// and offers Resume all groups.
+  bool _stay = false;
+
+  Future<void> _resumeOne(String id) async {
+    if (!await state.groups.resume(id)) _stay = true;
+  }
+
+  /// "Resume all groups" (the one action here that ends the pause over every group): once, however many groups it frees.
+  Future<void> _resumeAll(List<String> ids) async {
+    var done = false;
+    await _each(ids, (_) async {
+      if (done) return;
+      await state.groups.resumeAll();
+      done = true;
+    });
+  }
+
+  Future<void> _each(List<String> ids, Future<void> Function(String id) f) async {
+    setState(() {
+      _busy = true;
+      _failed = const [];
+      _stay = false;
+    });
+    final failed = <String>[];
     for (final id in ids) {
       try {
         await f(id);
-      } catch (_) {}
+      } catch (_) {
+        failed.add(id);
+      }
     }
+    if (!mounted) return;
+    if (failed.isEmpty && !_stay) {
+      Navigator.of(context).pop();
+      return;
+    }
+    if (failed.isEmpty) {
+      setState(() => _busy = false);
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _failed = failed;
+      _last = f;
+    });
   }
 
   @override
@@ -89,12 +140,22 @@ class _SharingSheet extends StatelessWidget {
       listenable: state,
       builder: (context, _) {
         final mine = state.mine;
-        final names = [for (final g in mine) g.name];
         final now = state.now;
-        final sharing = mine.any((g) => g.sharing.isSharing);
-        final exact = mine.any((g) => g.sharing.isSharing && g.sharing.precision.name == 'exact');
-        final paused = mine.where((g) => g.sharing.isPaused).map((g) => g.sharing.pausedUntil).whereType<DateTime>().fold<DateTime?>(null, (a, b) => a == null || b.isAfter(a) ? b : a);
-        final status = sharing ? 'Right now: sharing your ${exact ? 'exact' : 'approximate'} location' : (paused != null ? 'Paused until ${untilText(paused, now)}' : 'Sharing is paused');
+        final names = [for (final g in mine) g.name];
+        final sharingIds = [for (final g in mine) if (g.sharing.isSharing) g.id];
+        final pausedIds = [for (final g in mine) if (g.sharing.isPaused) g.id];
+        final heldAll = pausedIds.any(state.groups.heldByAll);
+        final byId = {for (final g in state.groups.groups) g.id: g.name};
+        final failedNames = [for (final id in _failed) byId[id] ?? 'a group'];
+        Widget action(String key, IconData icon, String title, List<String> ids, Future<void> Function(String id) f) => ListTile(
+          key: ValueKey(key),
+          contentPadding: EdgeInsets.zero,
+          minTileHeight: 56,
+          enabled: !_busy,
+          leading: Icon(icon),
+          title: Text(title),
+          onTap: () => _each(ids, f),
+        );
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
@@ -103,35 +164,55 @@ class _SharingSheet extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(names.isEmpty ? 'Sharing' : 'Sharing with ${names.join(' and ')}', key: const ValueKey('sharing-sheet-title'), style: Theme.of(context).textTheme.titleLarge),
-                const SizedBox(height: 2),
-                Row(
-                  children: [
-                    Icon(Icons.circle, size: 10, color: sharing ? k.accent : k.warning),
-                    const SizedBox(width: 8),
-                    Expanded(child: Text(status, style: TextStyle(color: k.secondary, fontSize: 15))),
-                  ],
-                ),
+                const SizedBox(height: 6),
+                for (final g in mine)
+                  Padding(
+                    key: ValueKey('sheet-group-${g.id}'),
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      children: [
+                        Icon(Icons.circle, size: 10, color: g.sharing.isSharing ? k.accent : k.warning),
+                        const SizedBox(width: 8),
+                        Expanded(child: Text('${g.name}: ${yourSharingText(g.sharing, now)}', style: TextStyle(color: k.secondary, fontSize: 15))),
+                      ],
+                    ),
+                  ),
+                if (_failed.isNotEmpty)
+                  Padding(
+                    key: const ValueKey('sheet-failed'),
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Row(
+                      children: [
+                        Icon(Icons.error_outline, color: k.warning, size: 20),
+                        const SizedBox(width: 8),
+                        Expanded(child: Text(sheetFailedText(failedNames, stillSharing: _failed.any(sharingIds.contains)), style: TextStyle(color: k.text))),
+                        TextButton(key: const ValueKey('sheet-try-again'), onPressed: _busy || _last == null ? null : () => _each(_failed, _last!), child: const Text('Try again')),
+                      ],
+                    ),
+                  ),
                 const SizedBox(height: 8),
-                ListTile(key: const ValueKey('sheet-pause-hour'), contentPadding: EdgeInsets.zero, minTileHeight: 56, leading: const Icon(Icons.pause_circle_outline), title: const Text('Pause for 1 hour'), onTap: () => _each(context, (id) => state.groups.pause(id, now.add(const Duration(hours: 1))))),
-                ListTile(key: const ValueKey('sheet-pause-tomorrow'), contentPadding: EdgeInsets.zero, minTileHeight: 56, leading: const Icon(Icons.bedtime_outlined), title: const Text('Until tomorrow'), onTap: () => _each(context, (id) => state.groups.pause(id, now.toLocalTomorrow()))),
-                ListTile(key: const ValueKey('sheet-stop'), contentPadding: EdgeInsets.zero, minTileHeight: 56, leading: const Icon(Icons.location_off_outlined), title: const Text('Stop sharing'), onTap: () => _each(context, state.groups.stop)),
-                const Divider(height: 16),
-                ListTile(
-                  key: const ValueKey('sheet-pause-all'),
-                  contentPadding: EdgeInsets.zero,
-                  minTileHeight: 56,
-                  leading: const Icon(Icons.groups_outlined),
-                  title: const Text('Pause all my groups'),
-                  subtitle: const Text('For 1 hour'),
-                  onTap: () async {
-                    final nav = Navigator.of(context);
-                    final until = now.add(const Duration(hours: 1));
-                    nav.pop();
-                    try {
-                      await state.groups.pauseAll(until);
-                    } catch (_) {}
-                  },
-                ),
+                if (sharingIds.isNotEmpty) ...[
+                  action('sheet-pause-hour', Icons.pause_circle_outline, 'Pause for 1 hour', sharingIds, (id) => state.groups.pause(id, now.add(const Duration(hours: 1)))),
+                  action('sheet-pause-tomorrow', Icons.bedtime_outlined, 'Until 8 AM tomorrow', sharingIds, (id) => state.groups.pause(id, now.toLocalTomorrow())),
+                ],
+                if (heldAll)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(allPausedLine(state.groups.allPaused?.until, now), key: const ValueKey('sheet-all-paused'), style: TextStyle(color: k.secondary)),
+                  ),
+                if (pausedIds.length > 1 || heldAll)
+                  ListTile(
+                    key: const ValueKey('sheet-resume'),
+                    contentPadding: EdgeInsets.zero,
+                    minTileHeight: 56,
+                    enabled: !_busy,
+                    leading: const Icon(Icons.play_circle_outline),
+                    title: const Text('Resume all groups'),
+                    onTap: () => _resumeAll(pausedIds),
+                  )
+                else if (pausedIds.isNotEmpty)
+                  action('sheet-resume', Icons.play_circle_outline, 'Share again now', pausedIds, _resumeOne),
+                action('sheet-stop', Icons.location_off_outlined, 'Stop sharing', [for (final g in mine) g.id], state.groups.stop),
               ],
             ),
           ),
@@ -187,7 +268,8 @@ class GroupsLayerSection extends StatelessWidget {
   }
 }
 
-/// A member tapped on the map: their name and group, what their place is doing, how far away, Directions and Hide on map.
+/// A member tapped on the map: their name and group, what their place is doing, how far away, Directions and Hide on map. For a member
+/// sharing an approximate place, Directions would lead to a made-up point, so the action is Show approximate area ([onShowArea]).
 Future<void> showMemberSheet(
   BuildContext context, {
   required GroupsMapState state,
@@ -195,6 +277,7 @@ Future<void> showMemberSheet(
   required Fmt fmt,
   ({double lat, double lon})? from,
   void Function(MapMember m)? onDirections,
+  void Function(MapMember m)? onShowArea,
 }) {
   final k = context.t;
   final p = member.position;
@@ -228,7 +311,10 @@ Future<void> showMemberSheet(
             const SizedBox(height: 18),
             Row(
               children: [
-                if (onDirections != null) ...[
+                if (member.approximate && onShowArea != null) ...[
+                  Expanded(child: FilledButton.icon(key: const ValueKey('member-show-area'), onPressed: () { Navigator.pop(c); onShowArea(member); }, icon: const Icon(Icons.blur_circular), label: const Text('Show approximate area'))),
+                  const SizedBox(width: 12),
+                ] else if (!member.approximate && onDirections != null) ...[
                   Expanded(child: FilledButton.icon(key: const ValueKey('member-directions'), onPressed: () { Navigator.pop(c); onDirections(member); }, icon: const Icon(Icons.directions), label: const Text('Directions'))),
                   const SizedBox(width: 12),
                 ],

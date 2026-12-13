@@ -675,7 +675,7 @@ void main() {
     expect(c.argsOf('share_add').every((a) => a['path'] != '/etc'), isTrue);
     expect(await h.invoke('sharing.call', {'method': 'link_code', 'args': {}}), containsPair('code', 'CACHE1-abc'));
     for (final m in ['unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'pairing_open', 'pairing_close', 'nearby_list', 'nearby_link', 'nearby_state', 'nearby_answer']) {
-      await h.invoke('sharing.call', {'method': m, 'args': {'x': 1}});
+      await h.invoke('sharing.call', {'method': m, 'args': {'x': 1}, if (SharingHost.freshMethods.contains(m)) 'fresh_ok': true});
       expect(c.argsOf(m).last, {'x': 1}, reason: m);
     }
     // the error codes reach the browser as the line protocol's error
@@ -701,7 +701,7 @@ void main() {
     expect(await h.invoke('sharing.call', {'method': 'key_names', 'args': {}}), containsPair('include', ['peer-1']));
     expect(c.names('set_include_keys'), isEmpty, reason: 'answered by the host, never the engine');
     await expectLater(h.invoke('sharing.call', {'method': 'set_include_keys', 'args': {'peer': 'peer-1', 'on': 'yes'}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')));
-    await h.invoke('sharing.call', {'method': 'unlink', 'args': {'peer': 'peer-1'}});
+    await h.invoke('sharing.call', {'method': 'unlink', 'args': {'peer': 'peer-1'}, 'fresh_ok': true});
     expect(c.argsOf('unlink').last, {'peer': 'peer-1'});
     expect(unlinked, ['peer-1']);
   });
@@ -785,9 +785,10 @@ void main() {
       'group_positions': {'group': 'g1'},
       'group_activity': {'group': 'g1'},
       'group_place_settings': {'group': 'g1', 'arrival_notices': true},
+      'groups_set_enabled': {'on': false},
     };
     for (final e in calls.entries) {
-      final r = await h.invoke('sharing.call', {'method': e.key, 'args': e.value});
+      final r = await h.invoke('sharing.call', {'method': e.key, 'args': e.value, if (SharingHost.freshMethods.contains(e.key)) 'fresh_ok': true});
       expect(r, containsPair('ok', true), reason: e.key);
       expect(c.argsOf(e.key).last, e.value, reason: '${e.key} reaches the engine with the browser\'s own arguments');
     }
@@ -796,6 +797,25 @@ void main() {
       await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
       expect(c.names(m), isEmpty, reason: '$m never reaches the engine');
     }
+  });
+
+  test('a browser removes a device from a group or unlinks one only with the password given again just now', () async {
+    final h = host();
+    await h.setUp();
+    final c = opened.single;
+    expect(SharingHost.freshMethods, {'group_remove', 'unlink'});
+    for (final m in SharingHost.freshMethods) {
+      // Signed in is not enough: without the server's `fresh_ok` (set only after POST /auth/confirm) the call never reaches the engine.
+      await expectLater(h.invoke('sharing.call', {'method': m, 'args': {'peer': 'p1'}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'fresh_auth_required')), reason: m);
+      // A `fresh_ok` inside the method's own arguments is the browser's, not the server's: refused too.
+      await expectLater(h.invoke('sharing.call', {'method': m, 'args': {'peer': 'p1', 'fresh_ok': true}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'fresh_auth_required')), reason: m);
+      expect(c.names(m), isEmpty, reason: ' never reaches the engine');
+      await h.invoke('sharing.call', {'method': m, 'args': {'peer': 'p1'}, 'fresh_ok': true});
+      expect(c.argsOf(m).last, {'peer': 'p1'}, reason: m);
+    }
+    // The host's own code needs no password.
+    await h.call('unlink', {'peer': 'p2'}, trusted: true);
+    expect(c.argsOf('unlink').last, {'peer': 'p2'});
   });
 
   Map<String, dynamic> row(String id, String state, [String precision = 'exact']) => {
@@ -914,9 +934,16 @@ void main() {
     now = now.add(const Duration(minutes: 30));
     await settle();
     expect(reports(), hasLength(5));
+    expect(c.names('group_clear_position'), isEmpty, reason: 'setting a place never clears the engine\'s');
 
-    // cleared: nothing more, even with a group on
+    // the engine could not drop it: Remove location says it failed (the engine would still give the old place)
+    c.failures['group_clear_position'] = const CacheSearchException('sync', 'busy');
+    await expectLater(call('device_location_clear'), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'location_not_cleared')));
+    c.failures.remove('group_clear_position');
+
+    // cleared: the engine drops the position it holds at once; nothing more, even with a group on
     await call('device_location_clear');
+    expect(c.names('group_clear_position'), hasLength(2));
     c.groupRows = [row('g1', 'sharing')];
     now = now.add(const Duration(minutes: 30));
     await settle();

@@ -50,10 +50,11 @@ void main() {
     await g.start(tester);
     await show(tester, g, GroupsScreen(env: g.env));
     expect(find.text('Family'), findsOneWidget);
-    expect(find.text('3 devices · Sharing your location'), findsOneWidget);
-    expect(find.text('1 device · Your location is off'), findsOneWidget);
-    expect(find.text('Join with a code'), findsOneWidget);
+    expect(find.text('3 members · Sharing your location'), findsOneWidget);
+    expect(find.text("1 member · You're not sharing your location"), findsOneWidget);
+    expect(find.text('Join a group'), findsOneWidget);
     expect(find.text('Create a group'), findsOneWidget);
+    expect(find.byKey(const ValueKey('groups-intro')), findsNothing, reason: 'the note on what Groups is for shows only while there are none');
     await g.dispose(tester);
   });
 
@@ -69,9 +70,9 @@ void main() {
     await tapKey(tester, g, 'group-create');
     expect(g.fake.argsOf['group_create']!.last, {'name': 'Family'});
     expect(find.byKey(const ValueKey('invite-people')), findsOneWidget, reason: 'the prominent action, for every member');
-    expect(find.text('Off. Nobody in Family sees where you are.'), findsOneWidget);
-    expect(find.text('Matt\'s Pixel (this device)').evaluate().isEmpty, isTrue, reason: 'this device is called what the engine calls it');
-    expect(find.text('Test phone (this device)'), findsOneWidget);
+    expect(find.text("Off. You're not sending your location to Family."), findsOneWidget);
+    expect(find.text('Matt\'s Pixel (you)').evaluate().isEmpty, isTrue, reason: 'this device is called what the engine calls it');
+    expect(find.text('Test phone (you)'), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -102,15 +103,17 @@ void main() {
     expect(find.text('Exact'), findsOneWidget);
     expect(find.text('Approximate'), findsOneWidget);
     expect(find.text('1 hour'), findsOneWidget);
-    expect(find.text('Until tomorrow'), findsOneWidget);
+    expect(find.text('Until 8 AM tomorrow'), findsOneWidget);
     expect(find.text('Stop'), findsOneWidget);
-    expect(find.text('Matt\'s Pixel (this device)'), findsOneWidget);
+    expect(find.text('Pause or stop'), findsOneWidget);
+    expect(find.text('Matt\'s Pixel (you)'), findsOneWidget);
+    expect(find.text('Sharing location · No location from this device yet'), findsOneWidget, reason: 'never "now" before a location went');
     expect(find.textContaining('Sharing location · 2 min ago'), findsOneWidget);
-    expect(find.textContaining('Not heard from since 1:05 PM'), findsOneWidget);
+    expect(find.textContaining('Last shared '), findsOneWidget);
     expect(find.byKey(const ValueKey('invite-people')), findsOneWidget);
     expect(tester.widget<FilledButton>(find.byKey(const ValueKey('invite-people'))).onPressed, isNotNull);
     expect(find.text('Invite people'), findsOneWidget);
-    expect(find.text('Add a device nearby'), findsOneWidget);
+    expect(find.text('Add a device nearby'), findsNothing, reason: 'one way in: Invite people');
     expect(find.byKey(const ValueKey('add-devices-small')), findsNothing, reason: 'the small + Add is gone');
     expect(find.byKey(const ValueKey('add-devices-big')), findsNothing, reason: 'so is the big Add devices button');
     expect(find.textContaining('Admin'), findsNothing, reason: 'no admins from the person\'s point of view');
@@ -119,44 +122,59 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('a member that is not sharing reads "Not sharing location"; one not heard from yet reads "Waiting for location"', (tester) async {
+  testWidgets('a member that is not sharing reads "Not sharing location"; one not heard from yet reads "No location update received yet"', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
       ..add('g1', 'Family', state: 'off', precision: 'exact', who: family())
       ..positions['g1'] = [position('iph', 'iPhone', state: 'off', lat: null, lon: null, at: DateTime.now().subtract(const Duration(minutes: 2)))];
     await g.start(tester);
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
-    expect(find.text('Not sharing location'), findsOneWidget, reason: 'iPhone sent its off record');
-    expect(find.text('Location is off'), findsOneWidget, reason: 'this device keeps its own wording');
-    expect(find.text('Waiting for location'), findsOneWidget, reason: 'Kids\' tablet: nothing heard yet');
+    expect(find.text('Not sharing location'), findsNWidgets(2), reason: 'iPhone sent its off record, and this device uses the same words');
+    expect(find.text('No location update received yet'), findsOneWidget, reason: 'Kids\' tablet: nothing heard yet');
     await g.dispose(tester);
   });
 
-  testWidgets('every member sees Invite people and Add a device nearby, and no mention of admins', (tester) async {
+  testWidgets('every member sees Invite people, and no mention of admins', (tester) async {
     final g = await GroupsRig.create(tester);
     // An older group, as an engine that has not made everyone equal yet lists it: the other member is an admin, this device is not.
     g.fake.add('g1', 'Family', admin: false, who: [member('adm', 'Matt\'s Pixel', admin: true), member('me', 'Jake\'s phone', me: true)]);
     await g.start(tester);
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     expect(find.byKey(const ValueKey('invite-people')), findsOneWidget);
-    expect(find.byKey(const ValueKey('add-device-nearby')), findsOneWidget);
+    expect(find.byKey(const ValueKey('add-device-nearby')), findsNothing);
     expect(find.textContaining('Only admins'), findsNothing);
     expect(find.textContaining('Admin'), findsNothing);
-    expect(find.text('Location is off'), findsWidgets, reason: 'this device: off by default');
-    // Invite people opens the invite code page straight away: the code, Copy code and Share link.
+    expect(find.text('Not sharing location'), findsWidgets, reason: 'this device: off by default');
+    // Invite people opens one short page with the ways in, each named for what it does.
     await tapKey(tester, g, 'invite-people');
-    expect(find.byType(InviteCodePage), findsOneWidget);
-    expect(find.byType(AddDevicesPage), findsNothing);
+    expect(find.byType(InvitePeoplePage), findsOneWidget);
+    expect(find.text('Show a code or QR'), findsOneWidget);
+    expect(find.text('Send a link'), findsOneWidget);
+    expect(find.text('Invite a phone next to you'), findsOneWidget);
+    expect(find.text('ADD YOUR OWN DEVICES'), findsNothing, reason: 'no linked devices');
     await g.dispose(tester);
   });
 
-  testWidgets('Add a device nearby opens the Add devices page', (tester) async {
+  testWidgets('Invite people: a code, a link, a phone nearby, and the person\'s own linked devices apart', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
-    await g.start(tester);
-    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
-    await tapKey(tester, g, 'add-device-nearby');
+    g.fake.peers.add({'id': 'truck', 'name': 'Truck tablet', 'linked': 1, 'last_seen': DateTime.now().millisecondsSinceEpoch, 'via': 'wifi'});
+    await g.start(tester, nearby: () => NearbyController(g.sharing.callQuiet, every: const Duration(days: 1)));
+    await g.sharing.refresh();
+    await show(tester, g, InvitePeoplePage(env: g.env, groupId: 'g1'));
+    expect(find.text('ADD YOUR OWN DEVICES'), findsOneWidget);
+    await tapKey(tester, g, 'invite-nearby');
     expect(find.byType(AddDevicesPage), findsOneWidget);
+    expect(find.text('Ask them to open Groups > Join a group > Find a phone nearby on their phone, and keep it open.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('linked-truck')), findsNothing, reason: 'the phones nearby only: linked devices are their own page');
+    Navigator.of(tester.element(find.byType(AddDevicesPage))).pop();
+    await g.settle(tester);
+    await tapKey(tester, g, 'invite-linked');
+    expect(find.byKey(const ValueKey('linked-truck')), findsOneWidget);
+    Navigator.of(tester.element(find.byType(AddDevicesPage))).pop();
+    await g.settle(tester);
+    await tapKey(tester, g, 'invite-show-code');
+    expect(find.byType(InviteCodePage), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -188,7 +206,8 @@ void main() {
 
     await tapKey(tester, g, 'stop');
     expect(g.fake.argsOf['group_set_location']!.last['on'], false);
-    expect(find.text('Off. Nobody in Family sees where you are.'), findsOneWidget);
+    expect(find.text("Off. You're not sending your location to Family."), findsOneWidget);
+    expect(find.text("You've stopped sending your location. Offline members may still see your last shared location."), findsOneWidget);
     expect(find.text('1 hour'), findsNothing, reason: 'the controls show only while sharing');
     await g.dispose(tester);
   });
@@ -212,7 +231,7 @@ void main() {
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
     expect(g.fake.argsOf['group_set_location']!.last['on'], true);
-    expect(find.text('Only devices in Family see it.'), findsOneWidget);
+    expect(find.text('Only people in Family see it.'), findsOneWidget);
     await tapKey(tester, g, 'share-switch');
     expect(g.fake.argsOf['group_set_location']!.last['on'], false);
     await g.dispose(tester);
@@ -232,7 +251,8 @@ void main() {
     await g.start(tester);
     await show(tester, g, CreateGroupPage(env: g.env));
     expect(find.textContaining('admin'), findsNothing);
-    expect(find.text('Everyone in the group can add people and remove devices. Anyone can leave.'), findsOneWidget);
+    expect(find.text('Everyone in the group is equal. Anyone can invite or remove someone. When there is someone else in the group, another member says yes first. Anyone can leave.'), findsOneWidget);
+    expect(find.text('Your name in groups'), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -240,7 +260,10 @@ void main() {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
     await show(tester, g, GroupsScreen(env: g.env));
-    await tapKey(tester, g, 'join-with-code');
+    await tapKey(tester, g, 'join-group');
+    expect(find.text('Enter code'), findsOneWidget);
+    expect(find.text('Find a phone nearby'), findsOneWidget);
+    await tapKey(tester, g, 'join-enter-code');
     expect(find.byKey(const ValueKey('join-confirm')), findsNothing, reason: 'no code yet');
     await tester.enterText(find.byKey(const ValueKey('join-code')), 'CACHE-AAAA-BBBB-CCCC-DDDD');
     await tester.pump();
@@ -248,7 +271,7 @@ void main() {
     expect(find.text('Your location stays off until you turn it on.'), findsOneWidget);
     await tapKey(tester, g, 'join-go');
     expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget, reason: 'the members are asked first');
-    expect(find.textContaining('Waiting for someone in Family to say yes'), findsOneWidget);
+    expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing, reason: 'not in yet');
     await letIn(tester, g);
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
@@ -271,8 +294,8 @@ void main() {
     await letIn(tester, g);
     await tapKey(tester, g, 'share-not-now');
     expect(g.fake.calls, isNot(contains('group_set_location')));
-    expect(find.text('Location is off'), findsOneWidget, reason: 'this device: off');
-    expect(find.text('Waiting for location'), findsOneWidget, reason: 'the other member: nothing heard yet');
+    expect(find.text('Not sharing location'), findsOneWidget, reason: 'this device: off');
+    expect(find.text('No location update received yet'), findsOneWidget, reason: 'the other member: nothing heard yet');
     await g.dispose(tester);
   });
 
@@ -329,7 +352,7 @@ void main() {
     await g.start(tester);
     await show(tester, g, Scaffold(body: SingleChildScrollView(child: GroupsSection(env: g.env))));
     expect(find.byKey(const ValueKey('joining-r1')), findsOneWidget);
-    expect(find.textContaining('Waiting for someone in Family to say yes'), findsOneWidget);
+    expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     expect(find.text('Not accepted'), findsOneWidget, reason: 'the refusal is there, not lost');
     expect(find.textContaining('A member of Club said no'), findsOneWidget);
     await tapKey(tester, g, 'join-again');
@@ -369,21 +392,22 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('the invite code page shows the code, the QR and the 15 minutes', (tester) async {
+  testWidgets('the invite code page shows the code, the QR, until when it works and that a member says yes', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     await g.start(tester);
     await show(tester, g, InviteCodePage(env: g.env, groupId: 'g1'));
     expect(g.fake.argsOf['group_invite_code']!.last, {'group': 'g1'});
     expect(find.text('CACHE-AAAA-BBBB-CCCC-DDDD'), findsOneWidget);
-    expect(find.text('Anyone can join with this for 15 minutes'), findsOneWidget);
+    expect(find.textContaining('Anyone with this code can ask to join until '), findsOneWidget);
+    expect(find.textContaining('Someone in the group says yes to each one.'), findsOneWidget);
     expect(find.byType(LinkQr), findsOneWidget);
     expect(find.text('Copy code'), findsOneWidget);
-    expect(find.text('Share link'), findsOneWidget);
+    expect(find.text('Send a link'), findsOneWidget);
     await g.dispose(tester);
   });
 
-  testWidgets('add devices: linked devices join at once; the count is on the button', (tester) async {
+  testWidgets('add your own devices: each is asked on its own screen; the count is on the button', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kids\' tablet')]);
     g.fake.peers
@@ -391,10 +415,10 @@ void main() {
       ..add({'id': 'truck', 'name': 'Truck tablet', 'linked': 1, 'last_seen': DateTime.now().millisecondsSinceEpoch, 'via': 'wifi'});
     await g.start(tester);
     await g.sharing.refresh();
-    await show(tester, g, AddDevicesPage(env: g.env, groupId: 'g1'));
+    await show(tester, g, AddDevicesPage(env: g.env, groupId: 'g1', linked: true));
     expect(find.text('Truck tablet'), findsOneWidget);
     expect(find.text('Kids\' tablet'), findsNothing, reason: 'already in the group');
-    expect(find.text('Your linked devices join right away.'), findsOneWidget);
+    expect(find.text('Each device is asked on its own screen first. Then someone else in the group says yes.'), findsOneWidget);
     expect(find.text('Add devices'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('linked-truck')));
     await tester.pump();
@@ -445,7 +469,7 @@ void main() {
     await g.settle(tester);
     expect(find.text('Matt\'s Pixel invites you to Family'), findsOneWidget);
     expect(find.text('Check that Matt\'s Pixel shows the same three words.'), findsOneWidget);
-    expect(find.text('Not now'), findsOneWidget);
+    expect(find.text('No thanks'), findsOneWidget);
     await tapKey(tester, g, 'words-ok');
     await g.settle(tester);
     expect(g.fake.argsOf['group_answer']!.last, {'invite': 'inv1', 'join': true});
@@ -759,7 +783,8 @@ void _always() {
     expect(find.byKey(const ValueKey('member-remove')), findsOneWidget, reason: 'offered in a group of two');
     await tapKey(tester, g, 'member-remove');
     expect(find.byKey(const ValueKey('remove-note')), findsOneWidget);
-    expect(find.textContaining('Another member has to approve'), findsNothing, reason: 'nobody else to approve in a pair');
+    expect(find.textContaining('Another member has to say yes'), findsNothing, reason: 'nobody else to approve in a pair');
+    expect(find.textContaining('You are the only two members. Removing Kids\' tablet takes effect when you unlock.'), findsOneWidget);
     await tapKey(tester, g, 'remove-confirm');
     expect(g.fake.argsOf['group_remove']!.last, {'group': 'g1', 'dev': 'kid'});
     expect(find.text('Kids\' tablet'), findsNothing, reason: 'removed at once');
@@ -772,7 +797,7 @@ void _always() {
     await show(tester, h, GroupPage(env: h.env, groupId: 'g1'));
     await tapKey(tester, h, 'member-kid');
     await tapKey(tester, h, 'member-remove');
-    expect(find.textContaining('Another member has to approve before it happens.'), findsOneWidget);
+    expect(find.textContaining('Another member has to say yes before it happens.'), findsOneWidget);
     await tapKey(tester, h, 'remove-confirm');
     expect(find.text('Asked the other members to approve removing Kids\' tablet.'), findsOneWidget);
     expect(find.text('Kids\' tablet'), findsOneWidget, reason: 'still a member until someone approves');
@@ -821,7 +846,7 @@ void _always() {
     await tapKey(tester, g, 'words-ok');
     await g.settle(tester);
     expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget);
-    expect(find.textContaining('Waiting for someone in Family to say yes'), findsOneWidget);
+    expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     await letIn(tester, g);
     expect(find.byKey(const ValueKey('share-prompt-title')), findsOneWidget);
     await g.dispose(tester);

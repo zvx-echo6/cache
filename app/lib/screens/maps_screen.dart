@@ -998,6 +998,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
             final p = m.position;
             if (p.hasPlace) nav.openDirections(MapPlace.pin(p.lat!, p.lon!, name: m.name));
           },
+          onShowArea: (m) {
+            if (!m.position.hasPlace) return;
+            final b = groupAreaBox(m.position);
+            _fitArea(c, GeoBounds(south: b.south, west: b.west, north: b.north, east: b.east));
+          },
         );
         return true;
       }

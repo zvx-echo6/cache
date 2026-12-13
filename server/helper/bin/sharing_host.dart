@@ -357,8 +357,28 @@ class SharingHost {
       _reportedFor = null;
       _save();
     });
-    await _reportFixed();
+    if (next == null) {
+      await _clearReported();
+    } else {
+      await _reportFixed();
+    }
     return {'ok': true, 'location': next?.toJson()};
+  }
+
+  /// The fixed location was removed: the engine drops the position it holds at once (so no beat sends the old place for the minutes
+  /// it would still count as fresh) and closes the groups' location events. With no engine running there is nothing to drop. When the
+  /// engine could not be told, the removal is reported as failed (the fixed location is gone here, but the engine would still give the
+  /// old place for up to ten minutes): the person tries again.
+  Future<void> _clearReported() async {
+    final c = _core;
+    if (c == null) return;
+    try {
+      await c.call('group_clear_position');
+    } catch (e) {
+      log?.call('sharing: the engine could not be told the fixed location was removed: $e');
+      throw const CacheSearchException(
+          'location_not_cleared', 'The location was removed here, but Cache could not stop sharing the last one yet. Try Remove location again.');
+    }
   }
 
   /// Gives the engine the fixed location as this device's position (what a phone's tracker does with its GPS; the engine snaps it to
@@ -922,9 +942,9 @@ class SharingHost {
   ///    `group_activity`, `group_positions`, `group_place_events`;
   ///  - make, join and invite: `group_create`, `group_invite_code`, `group_join_code`, `group_invite_nearby`, `group_invite_confirm`,
   ///    `group_add_linked`, `group_answer` (an invite), `group_join_answer` (a request to join), `group_join_dismiss`;
-  ///  - change: `group_rename`, `group_remove`, `group_leave`. The phones ask for the screen lock before a removal; a browser has no
-  ///    lock (`DeviceLock` answers "none" on the web), so it keeps the app's plain confirm for devices without a lock. Being signed in
-  ///    to the server is the proof here, as it is for `unlink`;
+  ///  - change: `group_rename`, `group_remove`, `group_leave`. The phones ask for the screen lock before a removal; a browser gives the
+  ///    password again (`POST /auth/confirm`), and `group_remove` (like `unlink`) is refused without it ([freshMethods]);
+  ///  - Groups on or off on this device: `groups_set_enabled`;
   ///  - location settings: `group_set_location`, `group_pause_all`, `group_place_settings`. A browser may switch sharing on and off, but it
   ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart); the host gives the engine this server's
   ///    own fixed place itself ([deviceLocationMethods]).
@@ -933,7 +953,7 @@ class SharingHost {
     'groups', 'group_members', 'group_invites', 'group_join_requests', 'group_joining', 'group_join_status', 'group_activity',
     'group_positions', 'group_place_events', 'group_create', 'group_invite_code', 'group_join_code', 'group_invite_nearby',
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
-    'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings',
+    'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled',
   };
 
   /// This server's fixed location (a Linux machine has no GPS): read, set from a browser and cleared. The host keeps it with its settings
@@ -970,8 +990,14 @@ class SharingHost {
     return {'keys': keys, if (inc != null) 'include': inc()};
   }
 
-  /// One engine method, as `sharing.call` runs it. [trusted] is true for the host's own code and false for a browser's request.
-  Future<Map<String, dynamic>> call(String method, Map<String, dynamic> args, {bool trusted = false}) async {
+  /// The engine methods a browser may call only with fresh authentication: the password given again just now, which the server checks
+  /// (`POST /auth/confirm`) and marks with `fresh_ok` on the `sharing.call`. Being signed in is not enough to take a device out of a group
+  /// or to unlink one, as the phones ask for the screen lock.
+  static const Set<String> freshMethods = {'group_remove', 'unlink'};
+
+  /// One engine method, as `sharing.call` runs it. [trusted] is true for the host's own code and false for a browser's request; [fresh]
+  /// is true when the server checked the password again just now (required of a browser for [freshMethods]).
+  Future<Map<String, dynamic>> call(String method, Map<String, dynamic> args, {bool trusted = false, bool fresh = false}) async {
     if (method == 'status') {
       _needCore();
       return status;
@@ -979,6 +1005,9 @@ class SharingHost {
     if (!trusted && !browserMethods.contains(method)) {
       final why = secretMethods.contains(method) ? 'Keys are handled on the server only' : 'Not available from a browser';
       throw CacheSearchException('forbidden', '$why: $method');
+    }
+    if (!trusted && !fresh && freshMethods.contains(method)) {
+      throw const CacheSearchException('fresh_auth_required', 'Enter your password again to do that');
     }
     if (method == 'device_location') return {'location': _fixed?.toJson()};
     if (method == 'device_location_set') return _setLocation(args);
@@ -1071,7 +1100,8 @@ class SharingHost {
         return await linkStart(_str(a, 'code'));
       case 'sharing.call':
         final args = a['args'];
-        return await call(_str(a, 'method'), args is Map ? args.cast<String, dynamic>() : const {}, trusted: trusted);
+        // `fresh_ok` is set only by the server, after the password was given again just now (POST /auth/confirm); see [freshMethods].
+        return await call(_str(a, 'method'), args is Map ? args.cast<String, dynamic>() : const {}, trusted: trusted, fresh: a['fresh_ok'] == true);
     }
     throw CacheSearchException('unsupported', 'No such sharing op: $op');
   }

@@ -404,6 +404,7 @@ class FfiCsNative implements CsNative, CsJobNative, CsLiveJobNative, CsLayersJob
   late final _HStrStr? _mapSearch = _lookupHS('cs_map_search');
   late final _HStrStr? _mapRoute = _lookupHS('cs_map_route');
   late final _HStrStr? _mapProgress = _lookupHS('cs_map_progress');
+  late final _HStrStr? _mapVoiceNotes = _lookupHS('cs_map_voice_notes');
 
   @override
   bool get hasMap => _mapSearch != null && _mapRoute != null && _mapProgress != null;
@@ -421,6 +422,9 @@ class FfiCsNative implements CsNative, CsJobNative, CsLiveJobNative, CsLayersJob
 
   @override
   String? mapProgress(int handle, String requestJson) => _callHS(_mapProgress, handle, requestJson);
+
+  @override
+  String? mapVoiceNotes(int handle, String requestJson) => _callHS(_mapVoiceNotes, handle, requestJson);
 
   late final _HStrStr? _placesRefresh = _lookupHS('cs_places_refresh');
 

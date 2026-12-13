@@ -39,6 +39,8 @@ pub const HALF_COOKIE_NAME: &str = "cache_half";
 pub const HALF_SECS: u64 = 300;
 /// How long a /zim/ token lasts, in seconds (12 hours).
 pub const ZIM_TOKEN_SECS: u64 = 12 * 3600;
+/// How long a fresh-authentication token (`POST /auth/confirm`) lasts, in seconds.
+pub const FRESH_SECS: u64 = 120;
 /// The largest key file taken, in bytes.
 pub const KEYFILE_MAX: usize = 4096;
 /// The first line of a key file.
@@ -424,6 +426,9 @@ pub struct Auth {
     /// Tokens for /zim/ (ZIM pages shown in a sandboxed frame): hash of the token -> (hash of the session token it belongs to,
     /// expiry). Memory only, so a restart ends them. They open nothing but /zim/.
     zim_tokens: Mutex<HashMap<String, (String, u64)>>,
+    /// Fresh-authentication tokens (the password given again just now, for a removal): hash of the token -> (hash of the session token
+    /// it belongs to, expiry). Memory only, one use each.
+    fresh: Mutex<HashMap<String, (String, u64)>>,
     /// How long a /zim/ token lasts, in seconds (a field so a test can shorten it).
     pub zim_secs: u64,
     /// Whether the cookie is marked Secure (everything but `--no-tls`).
@@ -448,6 +453,7 @@ impl Auth {
             halves: Mutex::new(HashMap::new()),
             failures: Mutex::new(0),
             zim_tokens: Mutex::new(HashMap::new()),
+            fresh: Mutex::new(HashMap::new()),
             zim_secs: ZIM_TOKEN_SECS,
             secure_cookie,
             half_secs: HALF_SECS,
@@ -566,6 +572,7 @@ impl Auth {
     pub fn logout(&self, token: &str) -> io::Result<()> {
         let hash = token_hash(token);
         lock(&self.zim_tokens).retain(|_, (session, _)| *session != hash);
+        lock(&self.fresh).retain(|_, (session, _)| *session != hash);
         lock(&self.sessions).remove(token)
     }
 
@@ -589,6 +596,41 @@ impl Auth {
 
     pub fn zim_token_valid(&self, token: &str) -> bool {
         self.zim_token_valid_at(token, now())
+    }
+
+    // ---- fresh authentication
+
+    /// The password given again by the signed-in session `session` (its cookie value), for a change that needs it just now (removing a
+    /// device from a group, unlinking a device): a one-use token for [`FRESH_SECS`] tied to that session. Call it from a blocking thread.
+    /// `Login::Full(token)` when right, `Wrong`, or `NotAllowed` when the sign-in setting takes no password (keys only).
+    pub fn confirm_password(&self, session: &str, password: &str) -> io::Result<Login> {
+        let (mode, stored) = self.read(|f| (f.mode, f.password.clone()));
+        if !mode.allows_password() || stored.is_none() {
+            return Ok(Login::NotAllowed);
+        }
+        if !stored.is_some_and(|p| p.verify(password)) {
+            return Ok(Login::Wrong);
+        }
+        self.reset_failures();
+        let at = now();
+        let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
+        let mut f = lock(&self.fresh);
+        f.retain(|_, (_, exp)| *exp > at);
+        f.insert(token_hash(&token), (token_hash(session), at + FRESH_SECS));
+        Ok(Login::Full(token))
+    }
+
+    /// Uses up a fresh-authentication token: true when it was made for `session`, has not expired at `at`, and was not used before.
+    pub fn take_fresh_at(&self, token: &str, session: &str, at: u64) -> bool {
+        let mut f = lock(&self.fresh);
+        match f.remove(&token_hash(token)) {
+            Some((s, exp)) => s == token_hash(session) && exp > at,
+            None => false,
+        }
+    }
+
+    pub fn take_fresh(&self, token: &str, session: &str) -> bool {
+        self.take_fresh_at(token, session, now())
     }
 
     // ---- the half session of mode `both`

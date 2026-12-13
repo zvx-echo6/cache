@@ -1,4 +1,7 @@
 import 'package:cache_search/cache_search.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
+
+import 'voice_guidance/voice_note.dart';
 
 /// The map's three calls to the core, behind a seam so the screens and tests do not need a native library. The real one is
 /// [CoreMapBackend] (cs_map_search, cs_map_route, cs_map_progress); tests give a fake.
@@ -18,6 +21,11 @@ abstract class MapBackend {
   Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via, String mode, String? landAccess, int alternatives, bool avoidHighways, bool avoidTolls});
 
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset, bool sendRoute});
+
+  /// The voice notes for a route (turn and arrival landmarks): the core's `map_voice_notes`. [departEpochS] is when the trip starts, in
+  /// Unix seconds. [travel] is drive, bike, walk, offroad_drive or offroad_foot. [hiddenPlaceIds] are places the user hid. No notes
+  /// (an empty list, never an error) when the core has nothing for the route or its answer cannot be read.
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, {required int departEpochS, String travel, List<String> hiddenPlaceIds});
 
   /// Saves a place to the user's saved places.
   Future<void> savePlace({required String name, required double lat, required double lon, String? label});
@@ -68,6 +76,17 @@ class CoreMapBackend implements MapBackend {
   @override
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset = false, bool sendRoute = false}) =>
       _core().mapProgress(route, lat: lat, lon: lon, accuracyM: accuracyM, now: now, reset: reset, sendRoute: sendRoute);
+
+  @override
+  Future<List<VoiceNote>> voiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async {
+    try {
+      final reply = await _core().mapVoiceNotes(route, departEpochS: departEpochS, travel: travel, hiddenPlaceIds: hiddenPlaceIds);
+      return VoiceNote.listFromJson(reply);
+    } catch (e) {
+      debugPrint('voice notes: the core gave none: $e');
+      return const [];
+    }
+  }
 
   @override
   Future<void> savePlace({required String name, required double lat, required double lon, String? label}) async {

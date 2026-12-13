@@ -1,5 +1,5 @@
 // Groups at desktop width, the layout the Linux server's web app has (a side rail, wide pages): the module is in the rail only while it is
-// on, its pages draw without errors, and a removal on a device with no screen lock (a browser) is the plain confirm.
+// on, its pages draw without errors, and a removal in a browser asks for the server's sign-in password again.
 
 import 'dart:io';
 
@@ -11,6 +11,7 @@ import 'package:cache/layout/modules.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/platform/device_lock.dart';
+import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/screens/shell.dart';
 import 'package:cache/settings/hub.dart';
 import 'package:cache/theme.dart';
@@ -71,10 +72,10 @@ void main() {
     await g.settle(tester);
     expect(find.text('Family'), findsOneWidget);
     expect(find.text('Create a group'), findsOneWidget);
-    expect(find.text('Join with a code'), findsOneWidget);
+    expect(find.text('Join a group'), findsOneWidget);
     await tester.tap(find.text('Family'));
     await g.settle(tester);
-    expect(find.text('Linux box (this device)'), findsOneWidget);
+    expect(find.text('Linux box (you)'), findsOneWidget);
     expect(find.byKey(const ValueKey('invite-people')), findsOneWidget);
     expect(find.text('Leave group'), findsOneWidget);
     expect(tester.takeException(), isNull, reason: 'nothing overflowed at desktop width');
@@ -104,7 +105,36 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('removing a device where there is no screen lock (a browser) is the plain confirm, and it goes through', (tester) async {
+  testWidgets('removing a device in a browser asks for the sign-in password again; with no password set it says so and removes nothing', (tester) async {
+    for (final hasPassword in [true, false]) {
+      final g = await GroupsRig.create(tester);
+      desktop(tester);
+      g.fake.add('g1', 'Family', who: family());
+      await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: null, serverPassword: (p) async => hasPassword ? const FreshAuthAnswer(FreshAuthOutcome.ok, 'tok1') : const FreshAuthAnswer(FreshAuthOutcome.noPassword)));
+      await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: GroupPage(env: g.env, groupId: 'g1')));
+      await g.settle(tester);
+      for (final k in ['member-kid', 'member-remove', 'remove-confirm']) {
+        final f = find.byKey(ValueKey(k));
+        await tester.ensureVisible(f);
+        await tester.tap(f);
+        await g.settle(tester);
+      }
+      expect(find.text('Cache Server password'), findsOneWidget);
+      await tester.enterText(find.byKey(const ValueKey('owner-password')), 'pw');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('owner-confirm')));
+      await g.settle(tester);
+      if (hasPassword) {
+        expect(g.fake.argsOf['group_remove']!.last, {'group': 'g1', 'dev': 'kid'});
+      } else {
+        expect(g.fake.argsOf['group_remove'], anyOf(isNull, isEmpty));
+        expect(find.text('Set a sign-in password for Cache Server before removing a member.'), findsOneWidget);
+      }
+      await g.dispose(tester);
+    }
+  });
+
+  testWidgets('a phone with no screen lock set removes nothing and says to set one up', (tester) async {
     final g = await GroupsRig.create(tester);
     desktop(tester);
     g.fake.add('g1', 'Family', who: family());
@@ -117,11 +147,12 @@ void main() {
       await tester.tap(f);
       await g.settle(tester);
     }
-    expect(g.fake.argsOf['group_remove']!.last, {'group': 'g1', 'dev': 'kid'});
+    expect(g.fake.argsOf['group_remove'], anyOf(isNull, isEmpty));
+    expect(find.text('Set up a screen lock before removing a member.'), findsOneWidget);
     await g.dispose(tester);
   });
 
-  test('a browser cannot get a screen lock: DeviceLock answers none on the web, so the plain confirm is all there is', () async {
+  test('a browser cannot get a screen lock: DeviceLock answers none there, which is why a browser asks for the password', () async {
     // The test host is not the web, so this checks the answer a platform without a lock gives (here: not Android).
     expect(await DeviceLock.confirm(title: 't', description: 'd'), DeviceLockResult.none);
   });

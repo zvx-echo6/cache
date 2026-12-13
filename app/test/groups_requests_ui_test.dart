@@ -1,5 +1,6 @@
 import 'package:cache/groups/group_change_notices.dart';
 import 'package:cache/groups/groups_pages.dart';
+import 'package:cache/groups/groups_text.dart' show kUnnamedRequestNote;
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -56,7 +57,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('the notification for a request carries the "anyone else" line only when another member can answer', (tester) async {
+  testWidgets('the notification for a request carries the "anyone else" line only when another member can answer, and says when the device never set a name', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'LinkTest', who: [member('me', 'Pixel', admin: true, me: true)]);
     g.fake.add('g2', 'Trio', who: [member('me', 'Pixel', admin: true, me: true), member('mom', 'Mom'), member('kid', 'Kid')]);
@@ -67,7 +68,7 @@ void main() {
     g.fake.bump();
     await g.groups.refresh();
     await g.settle(tester);
-    expect(sink.bodies, ['', 'Anyone else in the group can answer.']);
+    expect(sink.bodies, [kUnnamedRequestNote, 'Anyone else in the group can answer.'], reason: '"Android device" is the name Cache gave it: the notification says so');
     n.dispose();
     await g.dispose(tester);
   });

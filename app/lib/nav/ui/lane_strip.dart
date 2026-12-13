@@ -54,24 +54,43 @@ String laneOrdinal(int n) {
   return switch (n % 10) { 1 => '${n}st', 2 => '${n}nd', 3 => '${n}rd', _ => '${n}th' };
 }
 
-/// The lanes to use, as words for a screen reader, built from the lanes that work (the one to be in and any other that also
-/// works). A group touching an edge is "keep left" (one lane) or "use the 2 left lanes"; one lane in the exact middle of an odd
-/// count is "use the middle lane"; any other lane or group is counted from the nearer edge, left on a tie ("use the 2nd or 3rd
-/// lane from the left"); every lane, or none marked, is "use any lane".
-String laneLabel(List<Lane> lanes) {
+/// Whether the lanes matter to the driver: the road gave some lanes to use and not all of them (so there is a choice to make).
+bool lanesMatter(List<Lane> lanes) {
+  final c = lanes.where((l) => l.active != null || l.valid != null).length;
+  return c > 0 && c < lanes.length;
+}
+
+const _numberWords = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+const _ordinalWords = ['zeroth', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+
+/// The lanes to use, without the "Lanes:" prefix, from the lanes that work (the one to be in and any other that also works). A
+/// group touching an edge is "keep left" (one lane) or "use the 2 left lanes"; one lane in the exact middle of an odd count is
+/// "use the middle lane"; any other lane or group is counted from the nearer edge, left on a tie ("use the 2nd or 3rd lane from
+/// the left"); every lane, or none marked, is "use any lane". With [spoken] the numbers are words and every answer is "use ...":
+/// "use the left lane", "use the two left lanes", "use the second lane from the left". The one rule for the screen reader's label
+/// ([laneLabel]) and the voice ([spokenLaneClause]).
+String laneAdvice(List<Lane> lanes, {bool spoken = false}) {
   final n = lanes.length;
   final use = [for (var i = 0; i < n; i++) if (lanes[i].active != null || lanes[i].valid != null) i];
   final c = use.length;
-  if (c == 0 || c == n) return 'Lanes: use any lane';
+  if (c == 0 || c == n) return 'use any lane';
+  String count(int k) => spoken && k < _numberWords.length ? _numberWords[k] : '$k';
+  String ordinal(int k) => spoken && k < _ordinalWords.length ? _ordinalWords[k] : laneOrdinal(k);
   final together = use.last - use.first == c - 1;
-  if (together && use.first == 0) return c == 1 ? 'Lanes: keep left' : 'Lanes: use the $c left lanes';
-  if (together && use.last == n - 1) return c == 1 ? 'Lanes: keep right' : 'Lanes: use the $c right lanes';
-  if (c == 1 && n.isOdd && use.first == n ~/ 2) return 'Lanes: use the middle lane';
+  if (together && use.first == 0) return c == 1 ? (spoken ? 'use the left lane' : 'keep left') : 'use the ${count(c)} left lanes';
+  if (together && use.last == n - 1) return c == 1 ? (spoken ? 'use the right lane' : 'keep right') : 'use the ${count(c)} right lanes';
+  if (c == 1 && n.isOdd && use.first == n ~/ 2) return 'use the middle lane';
   final fromLeft = use.first <= n - 1 - use.last;
-  final nums = [for (final i in fromLeft ? use : use.reversed) laneOrdinal(fromLeft ? i + 1 : n - i)];
+  final nums = [for (final i in fromLeft ? use : use.reversed) ordinal(fromLeft ? i + 1 : n - i)];
   final list = nums.length == 1 ? nums.first : '${nums.sublist(0, nums.length - 1).join(', ')} or ${nums.last}';
-  return 'Lanes: use the $list lane from the ${fromLeft ? 'left' : 'right'}';
+  return 'use the $list lane from the ${fromLeft ? 'left' : 'right'}';
 }
+
+/// The lanes to use, as words for a screen reader ([laneAdvice] after "Lanes: ").
+String laneLabel(List<Lane> lanes) => 'Lanes: ${laneAdvice(lanes)}';
+
+/// What the voice says of the lanes ("use the two left lanes"), or null when they do not matter (none given, or every lane works).
+String? spokenLaneClause(List<Lane> lanes) => lanesMatter(lanes) ? laneAdvice(lanes, spoken: true) : null;
 
 /// The row of lane arrows under the turn banner: one glyph per lane, the lane to be in lit, the others that work in the
 /// secondary tone, the rest dimmed. Scales down to fit the width (no scrolling).

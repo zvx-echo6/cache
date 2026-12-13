@@ -106,6 +106,22 @@ class CarModelsTest {
     }
 
     @Test
+    fun theCueCarriesItsVariantsLongestFirstWithTodaysCueLast() {
+        val withLandmark = guidingMap + ("step" to mapOf(
+            "turn" to "left", "type" to "left", "cue" to "Turn left onto Road 1.", "road" to "Road 1", "distanceM" to 400.0,
+            "cueVariants" to listOf("Turn left onto Road 1 after the Shell", "Turn left onto Road 1."),
+        ))
+        val t = CarTrip.from(withLandmark)
+        assertEquals(listOf("Turn left onto Road 1 after the Shell", "Turn left onto Road 1."), t.step!!.cueVariants)
+        val text = CarModels.cueText(t.step!!)
+        assertEquals("Turn left onto Road 1 after the Shell", text.toString())
+        assertTrue(text.variants.map { it.toString() }.contains("Turn left onto Road 1."))
+        // Without a landmark (an older phone, or none for this turn) the cue is the one text it always was.
+        val plain = CarModels.cueText(CarTrip.from(guidingMap).step!!)
+        assertEquals("Turn left onto Road 1.", plain.toString())
+    }
+
+    @Test
     fun travelEstimateAndTripForTheCluster() {
         val t = CarTrip.from(guidingMap)
         val est = CarModels.travelEstimate(t)!!

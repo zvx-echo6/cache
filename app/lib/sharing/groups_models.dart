@@ -47,13 +47,17 @@ Map<String, dynamic> _map(Object? v) => v is Map ? Map<String, dynamic>.from(v) 
 
 /// This device's location sharing with one group (`groups[].location`, and the answer of `group_set_location`).
 class GroupSharing {
-  const GroupSharing({required this.state, required this.precision, this.pausedUntil});
+  const GroupSharing({required this.state, required this.precision, this.pausedUntil, this.background = false});
 
   final GroupShareState state;
   final GroupPrecision precision;
 
   /// When a pause ends ([state] is paused); null for a pause with no end time, and always null when not paused.
   final DateTime? pausedUntil;
+
+  /// The person chose "Yes, keep sharing" for this group: positions go to it while Cache is closed too. False ("Only while Cache is
+  /// open", and every group from before the choice was kept per group): the engine drops background fixes for it.
+  final bool background;
 
   bool get isPaused => state == GroupShareState.paused;
   bool get isSharing => state == GroupShareState.sharing;
@@ -64,15 +68,16 @@ class GroupSharing {
       state: GroupShareState.parse(j['state']),
       precision: GroupPrecision.parse(j['precision']),
       pausedUntil: _fromSeconds(j['paused_until']),
+      background: j['background'] == true,
     );
   }
 
   @override
   bool operator ==(Object other) =>
-      other is GroupSharing && other.state == state && other.precision == precision && other.pausedUntil == pausedUntil;
+      other is GroupSharing && other.state == state && other.precision == precision && other.pausedUntil == pausedUntil && other.background == background;
 
   @override
-  int get hashCode => Object.hash(state, precision, pausedUntil);
+  int get hashCode => Object.hash(state, precision, pausedUntil, background);
 }
 
 /// Something that happened to a group's members lately: kind is `joined` or `left` (the engine keeps these in memory only).
@@ -169,7 +174,12 @@ class GroupInvite {
     required this.from,
     required this.words,
     required this.expires,
+    this.linked = false,
   });
+
+  /// One of this person's own linked devices invited this one (`linked`): there are no words to check, and another member still
+  /// says yes.
+  final bool linked;
 
   /// The invite's id (what `group_answer` takes as `invite`).
   final String id;
@@ -196,6 +206,7 @@ class GroupInvite {
       from: j['from'] as String? ?? '',
       words: [for (final w in (j['words'] as List?) ?? const []) '$w'],
       expires: _fromMillis(j['expires']),
+      linked: j['linked'] == true,
     );
   }
 
@@ -204,14 +215,17 @@ class GroupInvite {
 
 /// An invite code a member shows (`group_invite_code`): good for [validFor] from when it was made, for any number of devices.
 class GroupInviteCode {
-  const GroupInviteCode({required this.code, required this.expires, required this.validFor});
+  const GroupInviteCode({required this.code, required this.expires, required this.validFor, this.anchor});
 
   final String code;
+
+  /// The group id and the hash of its member list (96 hex characters), for the link and the QR only; null from an engine without it.
+  final String? anchor;
   final DateTime? expires;
   final Duration validFor;
 
   factory GroupInviteCode.fromJson(Map<String, dynamic> j) =>
-      GroupInviteCode(code: j['code'] as String? ?? '', expires: _fromMillis(j['expires']), validFor: Duration(seconds: (j['valid_secs'] as num?)?.toInt() ?? 0));
+      GroupInviteCode(code: j['code'] as String? ?? '', anchor: j['anchor'] as String?, expires: _fromMillis(j['expires']), validFor: Duration(seconds: (j['valid_secs'] as num?)?.toInt() ?? 0));
 }
 
 /// A Nearby invite this device sent (`group_invite_nearby`): the other device shows the same [words]; the person taps Invite only
@@ -327,7 +341,10 @@ class GroupPositions {
 
 /// What `group_join_code` gave: the group joined at once, or (a code asks the members first) the request that waits for an answer.
 class GroupJoin {
-  const GroupJoin({this.group, this.request, this.groupName = ''});
+  const GroupJoin({this.group, this.request, this.groupName = '', this.expires, this.alreadyMember = false});
+
+  /// The engine found this device in the group already (`already_member`): nothing was joined, so nothing is to be undone.
+  final bool alreadyMember;
 
   /// The group's id when this device is in (a request that was answered returns through [JoinStatus] instead).
   final String? group;
@@ -336,9 +353,12 @@ class GroupJoin {
   final String? request;
   final String groupName;
 
+  /// When the request stops waiting for an answer (null: not said).
+  final DateTime? expires;
+
   bool get pending => group == null && request != null;
 
-  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '');
+  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, alreadyMember: j['already_member'] == true, request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '', expires: _fromMillis(j['expires']));
 }
 
 /// How a request this device made stands (`group_join_status`).
@@ -346,10 +366,14 @@ enum JoinWait {
   waiting,
   joined,
   rejected,
-  expired;
+  expired,
+
+  /// This device cancelled it (`group_join_dismiss`) and the engine is withdrawing it at the group: it is not waiting any more.
+  cancelling;
 
   static JoinWait parse(Object? v) => switch (v) {
     'joined' => joined,
+    'cancelling' => cancelling,
     'rejected' => rejected,
     'expired' => expired,
     _ => waiting,
@@ -518,7 +542,7 @@ class GroupChange {
 /// A request this device made to join a group and has not finished with (one row of `group_joining`): it survives a restart, so the
 /// screen can show again that it waits, was refused or ran out.
 class PendingJoin {
-  const PendingJoin({required this.request, required this.groupName, required this.state, this.group, this.byName});
+  const PendingJoin({required this.request, required this.groupName, required this.state, this.group, this.byName, this.expires});
 
   final String request;
   final String groupName;
@@ -526,9 +550,12 @@ class PendingJoin {
   final String? group;
   final String? byName;
 
+  /// When the request stops waiting (null: not said).
+  final DateTime? expires;
+
   factory PendingJoin.fromJson(Object? json) {
     final j = _map(json);
-    return PendingJoin(request: j['request'] as String? ?? '', groupName: j['group_name'] as String? ?? '', state: JoinWait.parse(j['state']), group: j['group'] as String?, byName: j['by_name'] as String?);
+    return PendingJoin(request: j['request'] as String? ?? '', groupName: j['group_name'] as String? ?? '', state: JoinWait.parse(j['state']), group: j['group'] as String?, byName: j['by_name'] as String?, expires: _fromMillis(j['expires']));
   }
 
   static List<PendingJoin> listFrom(Map<String, dynamic> answer) => [for (final a in (answer['joining'] as List?) ?? const []) PendingJoin.fromJson(a)];

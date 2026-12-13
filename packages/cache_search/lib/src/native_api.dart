@@ -98,6 +98,9 @@ abstract class CsMapNative {
   String? mapRoute(int handle, String requestJson);
   String? mapProgress(int handle, String requestJson);
 
+  /// cs_map_voice_notes; null when the loaded core is older than the call (the symbol is looked up when first used).
+  String? mapVoiceNotes(int handle, String requestJson);
+
   bool get hasSavedPlaces;
   String? placesList(int handle);
   String? placeSave(int handle, String placeJson);

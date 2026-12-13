@@ -892,6 +892,13 @@ pub unsafe extern "C" fn cs_map_progress(h: *mut Handle, request_json: *const c_
 }
 
 /// # Safety
+/// `h` NULL or live; `request_json` NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn cs_map_voice_notes(h: *mut Handle, request_json: *const c_char) -> *mut c_char {
+    with_handle(h, ptr::null_mut(), |h| out_string(h.map_voice_notes(arg_str(request_json, "request_json")?)?))
+}
+
+/// # Safety
 /// `h` NULL or live; `args_json` NULL or NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn cs_places_refresh(h: *mut Handle, args_json: *const c_char) -> *mut c_char {

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../sharing/groups_models.dart';
 import '../sharing/sharing_state.dart';
+import 'groups_text.dart' show isDefaultName;
 
 /// The groups this device is in, kept up to date for the screens: the list, what the engine says changed (`groups_rev`), the Nearby
 /// invites this device was given, and every group action the screens take (each refreshes the list after it).
@@ -37,12 +38,81 @@ class GroupsController extends ChangeNotifier {
   String? error;
 
   int? _seenRev;
+
+  /// The engine's `positions_rev` when the groups were last read: it also moves with time alone (a pause that ran out), which
+  /// `groups_rev` does not, so a paused group is read again when it moves.
+  int? _seenPosRev;
+
+  /// Join requests this device cancelled (`group_join_dismiss`): hidden at once, never taken for a join that went through, and not
+  /// dismissed twice (a second dismiss would drop the withdrawal the engine still sends).
+  final Set<String> _cancelled = {};
   bool _busy = false, _again = false, _disposed = false;
 
   Group? byId(String id) => groups.where((g) => g.id == id).firstOrNull;
 
+  /// The name each group had while this device was in it (the page of a group it was removed from still names it).
+  final Map<String, String> _names = {};
+  String? byIdEver(String id) => _names[id];
+
+  /// Groups this device left itself in this run (its page says "You left", not "removed").
+  final Set<String> leftGroups = {};
+
+  /// Answered requests whose card a page already showed: an answer shows for one visit, then lives in Activity only.
+  final Set<String> answeredShown = {};
+
+  final _joined = StreamController<Group>.broadcast();
+
+  /// A group this device just got into after asking to join (its request was said yes to). The engine drops a request from
+  /// `group_joining` once it is in, so each request last seen waiting is asked about by its own id (`group_join_status`), and the
+  /// group is the one the engine names for it: never guessed from a name or from a group that happens to appear.
+  Stream<Group> get joinedGroups => _joined.stream;
+
+  /// Requests this device made that were last seen waiting, asked about until the engine says how they ended; and how often the engine
+  /// did not know one (it is let go after a few).
+  final Set<String> _waitingIds = {};
+  final Map<String, int> _statusMisses = {};
+
+  Future<List<Group>> _joinedNow(List<Group> g, List<PendingJoin> j) async {
+    final here = {for (final x in g) x.id: x};
+    final nowById = {for (final p in j) p.request: p};
+    final out = <Group>[];
+    for (final id in _waitingIds.toList()) {
+      final n = nowById[id];
+      if (_cancelled.contains(id) || (n != null && n.state != JoinWait.waiting && n.state != JoinWait.joined)) {
+        _waitingIds.remove(id);
+        continue;
+      }
+      if (n != null && n.state == JoinWait.waiting) continue;
+      String? group = n?.group;
+      if (group == null) {
+        try {
+          final s = await sharing.groupJoinStatus(id);
+          if (s.state != JoinWait.joined) {
+            if (s.state != JoinWait.waiting) _waitingIds.remove(id);
+            continue;
+          }
+          group = s.group;
+        } catch (_) {
+          if ((_statusMisses[id] = (_statusMisses[id] ?? 0) + 1) >= 3) _waitingIds.remove(id);
+          continue;
+        }
+      }
+      final hit = group == null ? null : here[group];
+      if (hit == null) continue; // in, but the group is not listed yet: the next refresh looks again
+      _waitingIds.remove(id);
+      out.add(hit);
+    }
+    for (final p in j) {
+      if (p.state == JoinWait.waiting && !_cancelled.contains(p.request)) _waitingIds.add(p.request);
+    }
+    return out;
+  }
+
   /// Any group this device is sharing its location with now.
   bool get anySharing => groups.any((g) => g.sharing.isSharing);
+
+  /// Any group this device shares with now that also gets its position while Cache is closed (the background service runs only then).
+  bool get anyBackground => groups.any((g) => g.sharing.isSharing && g.sharing.background);
 
   void _onSharing() {
     if (_disposed) return;
@@ -59,7 +129,8 @@ class GroupsController extends ChangeNotifier {
       return;
     }
     final rev = sharing.groupsRev;
-    if (!loaded || rev != _seenRev) unawaited(refresh());
+    final posMoved = sharing.positionsRev != _seenPosRev && groups.any((g) => g.sharing.isPaused);
+    if (!loaded || rev != _seenRev || posMoved) unawaited(refresh());
   }
 
   /// Asks the engine for the groups and the invites again.
@@ -73,6 +144,7 @@ class GroupsController extends ChangeNotifier {
       do {
         _again = false;
         _seenRev = sharing.groupsRev;
+        _seenPosRev = sharing.positionsRev;
         try {
           final g = await sharing.groups();
           final i = await sharing.groupInvites();
@@ -84,13 +156,21 @@ class GroupsController extends ChangeNotifier {
             // an engine without the list: nothing waits
           }
           if (_disposed) return;
+          final came = await _joinedNow(g, j);
+          if (_disposed) return;
           final here = {for (final x in g) x.id};
           _hideDecided({for (final x in groups) if (!here.contains(x.id)) x.id});
           groups = g;
+          for (final x in g) {
+            _names[x.id] = x.name;
+          }
           invites = i;
           requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
-          joining = j;
+          joining = [for (final p in j) if (!_cancelled.contains(p.request)) p];
           error = null;
+          for (final x in came) {
+            _joined.add(x);
+          }
         } catch (e) {
           if (_disposed) return;
           error = e is CacheSearchException ? e.message : 'Groups are not available right now';
@@ -115,16 +195,49 @@ class GroupsController extends ChangeNotifier {
   Future<String> create(String name) => _then(sharing.createGroup(name.trim()));
 
   /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
-  Future<GroupJoin> join(String code) => _then(sharing.joinGroupWithCode(code.trim()));
+  Future<GroupJoin> join(String code, {String? anchor}) => _then(sharing.joinGroupWithCode(code.trim(), anchor: anchor));
 
-  /// Closes the card of a request that was refused or ran out.
-  Future<void> dismissJoining(String request) => _then(sharing.dismissJoin(request));
+  /// Closes the card of a request that was refused or ran out, or cancels one that still waits (the engine withdraws it at the group in
+  /// the background). The card goes at once; asked twice, the second does nothing.
+  Future<void> dismissJoining(String request) async {
+    if (!_cancelled.add(request)) return;
+    joining = [for (final p in joining) if (p.request != request) p];
+    notifyListeners();
+    try {
+      await _then(sharing.dismissJoin(request));
+    } catch (_) {
+      _cancelled.remove(request);
+      await refresh();
+      rethrow;
+    }
+  }
 
   /// How the request this device made stands.
   Future<JoinStatus> joinStatus(String request) => sharing.groupJoinStatus(request);
 
   /// This device's answer to a join request; the first answer anyone gives counts.
-  Future<void> answerRequest(String request, {required bool approve}) => _then(sharing.answerJoinRequest(request, approve: approve));
+  /// A request this device answered already, waiting for the member that holds it, is not answered again (its card has no buttons,
+  /// and an old notification's buttons do nothing).
+  Future<void> answerRequest(String request, {required bool approve}) async {
+    final r = requests.where((x) => x.id == request).firstOrNull;
+    if (r != null && r.answered != null && !r.hostIsMe) return;
+    // The first tap counts: a second answer (a double tap, the other button, a notification's) goes nowhere, even before a refresh shows
+    // the first.
+    if (!_answeredHere.add(request)) return;
+    notifyListeners();
+    try {
+      await _then(sharing.answerJoinRequest(request, approve: approve));
+    } catch (_) {
+      // not sent: it can be answered again
+      _answeredHere.remove(request);
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Requests answered from this device in this run (the answer sent, or on its way): never answered again from here.
+  final Set<String> _answeredHere = {};
+  bool answeredHere(String request) => _answeredHere.contains(request);
 
   /// The requests still waiting for an answer, for [group] when given.
   List<JoinRequest> openRequests({String? group}) => [for (final r in requests) if (r.state == JoinRequestState.pending && (group == null || r.group == group)) r];
@@ -133,6 +246,8 @@ class GroupsController extends ChangeNotifier {
   Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
   Future<void> leave(String group) {
+    _held(group);
+    leftGroups.add(group);
     _hideDecided({group});
     return _then(sharing.leaveGroup(group));
   }
@@ -159,27 +274,251 @@ class GroupsController extends ChangeNotifier {
     return g.memberCount - 1 - out.length > 0;
   }
 
-  Future<GroupChange> remove(String group, String dev) => _then(sharing.removeFromGroup(group, dev));
+  /// Removes [dev] from [group]. [fresh]: a browser's proof that the sign-in password was just typed.
+  Future<GroupChange> remove(String group, String dev, {String? fresh}) => _then(sharing.removeFromGroup(group, dev, fresh: fresh));
 
   Future<GroupChange> rename(String group, String name) => _then(sharing.renameGroup(group, name.trim()));
 
-  Future<void> setOn(String group, {required bool on}) => _then(sharing.setGroupLocation(group, on: on, clearPause: on));
+  Future<void> setOn(String group, {required bool on}) {
+    if (!on) _held(group);
+    return _then(sharing.setGroupLocation(group, on: on, clearPause: on));
+  }
 
   /// Starts sharing with [group] at [precision] (the share prompt after joining, the switch on the group page).
-  Future<void> start(String group, GroupPrecision precision) => _then(sharing.setGroupLocation(group, on: true, precision: precision, clearPause: true));
+  /// [background]: the person's answer to "Keep sharing when Cache is closed?" for this group (null: left as it is).
+  Future<void> start(String group, GroupPrecision precision, {bool? background}) => _then(sharing.setGroupLocation(group, on: true, precision: precision, clearPause: true, background: background));
+
+  /// "Keep sharing when Cache is closed" for [group] alone.
+  Future<void> setBackground(String group, bool on) => _then(sharing.setGroupLocation(group, background: on));
+
+  DateTime? _moduleTriedAt;
+
+  /// True while Groups is being turned on or off from its module switch ([beginModuleChange] .. [endModuleChange]): the switch and the
+  /// engine are not brought in line meanwhile, so the two cannot undo each other half-way.
+  bool get moduleChanging => _moduleChanging;
+  bool _moduleChanging = false;
+
+  /// Groups was turned on while the engine could not be told (sharing not running yet): it is told once it runs.
+  bool _wantOn = false;
+
+  /// Why the engine could not be told that Groups is off (More modules shows it); null when it was, or nothing is waiting.
+  String? offError;
+
+  void beginModuleChange() => _moduleChanging = true;
+
+  /// The switch has moved: the guard ends after the current turn of events (the switch moves right after its gate answers).
+  void endModuleChange() => unawaited(Future<void>(() => _moduleChanging = false));
+
+  /// How long turning Groups off waits for a sharing engine that is starting.
+  static const Duration kEngineWait = Duration(seconds: 15);
+
+  /// Why Groups could not be turned off: the engine that keeps the choice is not running.
+  static const String kOffNeedsSharing = 'the sharing engine is not running, so it cannot keep the choice yet. Turn on Sharing and sync, then try again';
+
+  Future<void> _untilRunning(Duration limit) async {
+    if (sharing.running) return;
+    final done = Completer<void>();
+    void look() {
+      if (sharing.running && !done.isCompleted) done.complete();
+    }
+    sharing.addListener(look);
+    try {
+      await done.future.timeout(limit, onTimeout: () {});
+    } finally {
+      sharing.removeListener(look);
+    }
+  }
+
+  /// Turns Groups off in the engine for the module switch (the switch moves only when this went through). A sharing engine that is
+  /// starting is waited for (up to [kEngineWait]); one that is not running refuses, so the switch never shows Off before the engine
+  /// has it.
+  Future<void> moduleOff() async {
+    beginModuleChange();
+    try {
+      _wantOn = false;
+      // The switch shows Off only once the engine has it: a sharing engine still starting is waited for; one that is not running
+      // cannot be told, so the switch stays on and says why.
+      if (!sharing.running && sharing.enabled) await _untilRunning(kEngineWait);
+      if (!sharing.running) throw const CacheSearchException('not_running', kOffNeedsSharing);
+      await setEnabled(false);
+      offError = null;
+    } catch (_) {
+      _moduleChanging = false;
+      rethrow;
+    }
+    endModuleChange();
+  }
+
+  /// Turns Groups on in the engine for the module switch, before the switch moves (a refusal leaves it off).
+  Future<void> moduleOn() async {
+    beginModuleChange();
+    try {
+      if (sharing.running) {
+        await setEnabled(true);
+      } else {
+        _wantOn = true;
+      }
+      offError = null;
+    } catch (_) {
+      _moduleChanging = false;
+      rethrow;
+    }
+    endModuleChange();
+  }
+
+  /// Brings the Groups module switch and the engine's durable Groups off ([SharingState.groupsOff], kept across a restart) in line,
+  /// with the engine as the record:
+  ///  - the engine says off and the switch is on: the switch goes off ([setModuleOn]);
+  ///  - the switch is off and the engine is on (it was turned off while the engine could not be told): the engine is told off. A
+  ///    refusal is kept in [offError] (and shown), and tried again a minute later at the earliest;
+  ///  - Groups was turned on while the engine could not be told: the engine is told on.
+  /// Nothing happens while the switch is being moved, while sharing is not running, or when the engine does not say (an older engine).
+  Future<void> reconcileModule({required bool moduleOn, required void Function(bool on) setModuleOn}) async {
+    if (_disposed || !sharing.running || _moduleChanging) return;
+    final off = sharing.groupsOff;
+    if (off == null) return;
+    if (_wantOn && moduleOn && off) {
+      if (!_tryNow()) return;
+      try {
+        await setEnabled(true);
+        _wantOn = false;
+        _moduleTriedAt = null;
+      } catch (_) {}
+      return;
+    }
+    _wantOn = false;
+    if (off && moduleOn) {
+      setModuleOn(false);
+      return;
+    }
+    if (!off && !moduleOn) {
+      if (!_tryNow()) return;
+      try {
+        await setEnabled(false);
+        _moduleTriedAt = null;
+        if (offError != null) {
+          offError = null;
+          notifyListeners();
+        }
+      } catch (e) {
+        offError = e is CacheSearchException ? e.message : 'The engine did not answer';
+        notifyListeners();
+      }
+    }
+  }
+
+  bool _tryNow() {
+    final last = _moduleTriedAt;
+    if (last != null && now.difference(last) < const Duration(minutes: 1)) return false;
+    _moduleTriedAt = now;
+    return true;
+  }
+
+  /// Turns the Groups module off or on in the engine: off, nothing goes out to any group (each group keeps its own choice for later).
+  Future<void> setEnabled(bool on) => _then(sharing.setGroupsEnabled(on));
 
   Future<void> setPrecision(String group, GroupPrecision p) => _then(sharing.setGroupLocation(group, precision: p));
 
   /// "Pause for 1 hour" and "Until tomorrow": paused until [until].
-  Future<void> pause(String group, DateTime until) => _then(sharing.setGroupLocation(group, pausedUntil: until));
+  Future<void> pause(String group, DateTime until) {
+    _held(group);
+    return _then(sharing.setGroupLocation(group, pausedUntil: until));
+  }
 
   /// "Stop": off until it is turned on again.
-  Future<void> stop(String group) => _then(sharing.setGroupLocation(group, on: false, clearPause: true));
+  Future<void> stop(String group) {
+    _held(group);
+    return _then(sharing.setGroupLocation(group, on: false, clearPause: true));
+  }
 
-  /// Pauses every group until [until]; null ends it.
-  Future<void> pauseAll(DateTime? until) => _then(sharing.pauseAllGroups(until));
+  /// Pauses every group until [until]; null ends it. Only "Resume all groups" ends it from this app ([resumeAll]).
+  Future<void> pauseAll(DateTime? until) async {
+    if (until != null) _heldAll = ++_heldSeq;
+    await _then(sharing.pauseAllGroups(until));
+    _allPaused = until != null;
+    _allPausedUntil = until;
+    notifyListeners();
+  }
+
+  /// A pause over every group (`group_pause_all`, set from Cache Server's page or by [pauseAll]) is known to hold, until
+  /// [_allPausedUntil] (null: its end is not known). The engine lists only each group's state, so it is known when this app set it, or
+  /// once a group's own pause was ended and the group stayed paused.
+  bool _allPaused = false;
+  DateTime? _allPausedUntil;
+
+  /// The end of the pause over every group, when one is known to hold now.
+  ({DateTime? until})? get allPaused {
+    final u = _allPausedUntil;
+    if (!_allPaused || (u != null && !u.isAfter(now)) || !groups.any((g) => g.sharing.isPaused)) return null;
+    return (until: u);
+  }
+
+  /// [group] is held by the pause over every group: ending its own pause would not make it share again, so its page says so and offers
+  /// "Resume all groups" instead of "Share again now".
+  bool heldByAll(String group) {
+    final s = byId(group)?.sharing;
+    final all = allPaused;
+    if (s == null || !s.isPaused || all == null) return false;
+    final mine = s.pausedUntil, end = all.until;
+    return mine == null || end == null || !mine.isAfter(end);
+  }
+
+  /// "Share again now" on one group: ends that group's own pause, and nothing else. A pause over every group is never lifted here
+  /// (that would share with every group it holds): when the group stays paused, that pause is what holds it, and from then on its page
+  /// says so ([heldByAll]). Answers whether the group shares now.
+  Future<bool> resume(String group) async {
+    // The engine's own answer is read (not the list, which a refresh already under way may not have updated yet).
+    final s = await _then(sharing.setGroupLocation(group, on: true, clearPause: true));
+    if (!s.isPaused) return true;
+    _allPaused = true;
+    _allPausedUntil = s.pausedUntil;
+    notifyListeners();
+    return false;
+  }
+
+  /// "Resume all groups", the one action that ends the pause over every group: that pause, then each paused group's own. A group is
+  /// resumed only while it is still paused when its turn comes: one stopped, turned off, paused again or left meanwhile (here or from
+  /// another device) is left as it is, and so is every group once a new pause over all of them was set.
+  Future<void> resumeAll() async {
+    final began = _heldSeq;
+    await pauseAll(null);
+    for (final g in await sharing.groups()) {
+      if (!g.sharing.isPaused) continue;
+      // The engine's list is read again just before each write (not a list read when Resume all was tapped).
+      final now = (await sharing.groups()).where((x) => x.id == g.id).firstOrNull;
+      if (now == null || !now.sharing.isPaused) continue;
+      // No await between this check and the write: a Stop tapped here before it is seen.
+      if (_heldAll > began) return;
+      if ((_heldAt[g.id] ?? 0) > began) continue;
+      await setOn(g.id, on: true);
+    }
+  }
+
+  /// The order of the changes made here that stop or hold sharing (Stop, Pause, Leave, a pause over all): [resumeAll] never undoes
+  /// one made after it began.
+  int _heldSeq = 0;
+  int _heldAll = 0;
+  final Map<String, int> _heldAt = {};
+  void _held(String group) => _heldAt[group] = ++_heldSeq;
 
   Future<List<GroupMember>> members(String group) => sharing.groupMembers(group);
+
+  /// The notifications question was offered in this run (it is offered again only right after a create or a join).
+  bool notificationsOffered = false;
+
+  /// What this device is called in its groups: the one device name Sharing and sync shows too.
+  String get myName => sharing.name;
+
+  /// The person chose this device's name (it is not the one Cache gave it): "Your name in groups" starts with it.
+  bool get hasOwnName => !isDefaultName(sharing.name) && sharing.name != sharing.deviceName;
+
+  /// Sets this device's name (the same one Sharing and sync shows). Nothing is sent when it is empty or unchanged.
+  Future<void> setMyName(String name) async {
+    final n = name.trim();
+    if (n.isEmpty || n == sharing.name) return;
+    await sharing.rename(n);
+    notifyListeners();
+  }
 
   /// The time "Until tomorrow" ends: 8 AM tomorrow, this phone's time.
   static DateTime tomorrowMorning(DateTime now) {
@@ -190,6 +529,7 @@ class GroupsController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_joined.close());
     sharing.removeListener(_onSharing);
     super.dispose();
   }

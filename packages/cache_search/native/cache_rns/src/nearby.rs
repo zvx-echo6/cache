@@ -40,6 +40,10 @@ pub struct InviteInfo {
     pub id: String,
     /// The group id (32 hex characters).
     pub group: String,
+    /// The hash of the group's roster when the invite was made (64 hex characters; empty from an older Cache): the invited device takes
+    /// the group only if its rosters descend from this one.
+    #[serde(default)]
+    pub roster: String,
     pub name: String,
     pub members: u32,
     /// The inviting device's name.
@@ -665,7 +669,7 @@ impl Nearby {
             .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(|s| s.to_string())))
             .filter(|k| matches!(k.as_str(), "phone" | "tablet" | "computer"));
         let invite = body.as_ref().and_then(|v| v.get("invite")).and_then(|v| serde_json::from_value::<InviteInfo>(v.clone()).ok()).filter(|v| {
-            v.id.len() == 32 && v.group.len() == 32 && v.name.len() <= 256 && v.from.len() <= 256
+            v.id.len() == 32 && v.group.len() == 32 && (v.roster.is_empty() || v.roster.len() == 64) && v.name.len() <= 256 && v.from.len() <= 256
         });
         i.gen += 1;
         let gen = i.gen;

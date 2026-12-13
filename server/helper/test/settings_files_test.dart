@@ -18,8 +18,8 @@ void main() {
 
   Map<String, dynamic> json(String name) => (jsonDecode(File('${tmp.path}/$name').readAsStringSync()) as Map).cast<String, dynamic>();
 
-  test('the 17 settings are all mapped, each to a file and fields', () {
-    expect(kSettingsFileMap.length, 17);
+  test('the 18 settings are all mapped, each to a file and fields', () {
+    expect(kSettingsFileMap.length, 18);
     for (final e in kSettingsFileMap.entries) {
       expect(e.value.file, isNotEmpty, reason: e.key);
       expect(e.value.fields, isNotEmpty, reason: e.key);

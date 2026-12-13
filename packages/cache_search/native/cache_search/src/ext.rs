@@ -735,6 +735,41 @@ impl crate::handle::Handle {
         };
         Ok(route.progress(&req).to_string())
     }
+
+    /// `cs_map_voice_notes`: the landmark to name at each turn and at the arrival of a route object, from the places data of the
+    /// map's search box (see cache_navigate::voice).
+    pub fn map_voice_notes(&self, request_json: &str) -> Result<String> {
+        let v = parse_json(request_json, "request")?;
+        let core = self.ext.map_places.as_ref().ok_or_else(|| Error::new(ErrorCode::NotConfigured, "landmarks need the places data (a \"places\" section in the cs_open config)"))?;
+        let out = cache_navigate::voice::voice_notes(&v, &VoicePlaces(core.packs.clone())).map_err(Error::bad_json)?;
+        Ok(out.to_string())
+    }
+}
+
+/// The places data as the landmark selection reads it (the same packs and merged database as the map's search).
+struct VoicePlaces(Arc<cache_places::PackSet>);
+
+impl cache_navigate::voice::NotePlaces for VoicePlaces {
+    fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<cache_navigate::voice::NotePlace> {
+        self.0
+            .voice_places(lat, lon, radius_m)
+            .into_iter()
+            .map(|p| cache_navigate::voice::NotePlace {
+                id: p.id,
+                name: p.name,
+                kind_id: p.kind_id,
+                lat: p.lat,
+                lon: p.lon,
+                confidence: p.confidence,
+                brand: p.brand_wikidata.is_some_and(|b| !b.trim().is_empty()),
+                hours: p.hours,
+            })
+            .collect()
+    }
+
+    fn open_at(&self, hours: &str, lat: f64, lon: f64, t: i64) -> Option<bool> {
+        cache_places::hours::open_at(hours, lat, lon, t)
+    }
 }
 
 /// The offline places data as the group location events read it (towns and street addresses of the phone's own regions).
