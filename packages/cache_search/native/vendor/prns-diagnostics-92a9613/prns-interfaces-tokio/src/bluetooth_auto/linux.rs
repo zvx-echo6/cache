@@ -7,13 +7,12 @@ use std::time::Instant;
 
 use bluer::adv::{Advertisement, AdvertisementHandle};
 use bluer::gatt::local::{
-    characteristic_control, service_control, Application, ApplicationHandle, Characteristic,
-    CharacteristicControl, CharacteristicControlEvent, CharacteristicControlHandle,
+    service_control, Application, ApplicationHandle, Characteristic, CharacteristicNotifier,
     CharacteristicNotify, CharacteristicNotifyMethod, CharacteristicRead, CharacteristicWrite,
-    CharacteristicWriteMethod, Service,
+    CharacteristicWriteMethod, ReqError, Service,
 };
 use bluer::gatt::remote::{Characteristic as RemoteCharacteristic, CharacteristicWriteRequest};
-use bluer::gatt::{CharacteristicReader, CharacteristicWriter, WriteOp};
+use bluer::gatt::WriteOp;
 use bluer::l2cap::{
     Security, SecurityLevel, SeqPacket, SeqPacketListener, Socket, SocketAddr as L2capSocketAddr,
 };
@@ -23,7 +22,7 @@ use bluer::{
 };
 use futures_util::stream::{FuturesUnordered, SelectAll};
 use futures_util::{Stream, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 use prns_core::interfaces::bluetooth_auto::{
@@ -221,49 +220,334 @@ fn acknowledged_write() -> CharacteristicWriteRequest {
     }
 }
 
-fn native_characteristic(
-    uuid: Uuid,
-    control_handle: CharacteristicControlHandle,
-) -> Characteristic {
+// cache patch (linux-ble-peer, 2026-12-12): BlueZ drops off D-Bus right after the
+// helper answers AcquireNotify/AcquireWrite (the `Io` methods pass a UNIX_FD). The
+// GATT characteristics now use bluer's `Fun` methods (WriteValue and StartNotify,
+// no fd). The structs below keep the old shape the rest of this file uses: a
+// `CharacteristicReader` fed by write requests and a `CharacteristicWriter` that
+// sends notifications, plus a control stream that announces each new one with the
+// device address. BlueZ does not say which device started a notification session,
+// so a notifier is handed to every device that has written to the service.
+
+/// Slots of the four GATT characteristics sharing one `FunGatt`.
+const FUN_NATIVE_CONTROL: usize = 0;
+const FUN_NATIVE_DATA: usize = 1;
+const FUN_COLUMBA_RX: usize = 2;
+const FUN_COLUMBA_TX: usize = 3;
+const FUN_SLOTS: usize = 4;
+/// Written values queued per device before a write request waits for the reader.
+const FUN_WRITE_QUEUE: usize = 32;
+
+/// Written values of one device on one characteristic, read like the old `Io` reader.
+struct CharacteristicReader {
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    current: Vec<u8>,
+    taken: usize,
+}
+
+impl tokio::io::AsyncRead for CharacteristicReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.taken >= this.current.len() {
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(value)) => {
+                    this.current = value;
+                    this.taken = 0;
+                }
+                // Every sender is gone: end of stream, as when the Io socket closed.
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let n = buf.remaining().min(this.current.len() - this.taken);
+        buf.put_slice(&this.current[this.taken..this.taken + n]);
+        this.taken += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+// cache patch (linux-ble-peer, 2026-12-12): the notifier is wrapped so tests can
+// stand in for BlueZ.
+enum FunNotifier {
+    Bluez(CharacteristicNotifier),
+    #[cfg(test)]
+    Test(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+}
+
+impl FunNotifier {
+    fn is_stopped(&self) -> bool {
+        match self {
+            FunNotifier::Bluez(notifier) => notifier.is_stopped(),
+            #[cfg(test)]
+            FunNotifier::Test(tx) => tx.is_closed(),
+        }
+    }
+
+    async fn notify(&mut self, value: Vec<u8>) -> std::io::Result<()> {
+        match self {
+            FunNotifier::Bluez(notifier) => notifier
+                .notify(value)
+                .await
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error)),
+            #[cfg(test)]
+            FunNotifier::Test(tx) => {
+                tx.send(value)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::BrokenPipe, error))?;
+                // Let a competing sender run if the caller does not hold the lock.
+                tokio::task::yield_now().await;
+                Ok(())
+            }
+        }
+    }
+}
+
+type SharedNotifier = Arc<tokio::sync::Mutex<FunNotifier>>;
+
+/// Sends notifications on one characteristic, like the old `Io` writer.
+struct CharacteristicWriter {
+    notifier: SharedNotifier,
+}
+
+impl CharacteristicWriter {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.notifier.lock().await.notify(buf.to_vec()).await
+    }
+
+    // cache patch (linux-ble-peer, 2026-12-12): BlueZ sends every notification to all
+    // subscribed phones and the receiving reassembler has no link id, so the notifier
+    // lock is held across all fragments of one frame; two links' fragments never mix.
+    async fn write_fragments(&mut self, fragments: &[Vec<u8>]) -> std::io::Result<()> {
+        let mut notifier = self.notifier.lock().await;
+        for fragment in fragments {
+            notifier.notify(fragment.clone()).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum FunEvent {
+    Write {
+        address: Address,
+        reader: CharacteristicReader,
+    },
+    Notify {
+        address: Address,
+        writer: CharacteristicWriter,
+    },
+}
+
+/// Stream of new readers and writers of one characteristic; ends when the GATT
+/// application is dropped.
+struct FunControl {
+    rx: tokio::sync::mpsc::UnboundedReceiver<FunEvent>,
+}
+
+impl Stream for FunControl {
+    type Item = FunEvent;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<FunEvent>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+struct FunSlot {
+    events: tokio::sync::mpsc::UnboundedSender<FunEvent>,
+    readers: HashMap<Address, tokio::sync::mpsc::Sender<Vec<u8>>>,
+    notifier: Option<SharedNotifier>,
+    notified: HashSet<Address>,
+}
+
+struct FunGatt {
+    slots: std::sync::Mutex<Vec<FunSlot>>,
+}
+
+/// 0 for the two Native characteristics, 1 for the two Columba ones.
+fn fun_profile(index: usize) -> usize {
+    match index {
+        FUN_NATIVE_CONTROL | FUN_NATIVE_DATA => 0,
+        _ => 1,
+    }
+}
+
+fn notifier_alive(notifier: &SharedNotifier) -> bool {
+    // A locked notifier is in the middle of a send, so it is alive.
+    notifier
+        .try_lock()
+        .map_or(true, |notifier| !notifier.is_stopped())
+}
+
+impl FunGatt {
+    fn new() -> (Arc<Self>, Vec<FunControl>) {
+        let mut slots = Vec::with_capacity(FUN_SLOTS);
+        let mut controls = Vec::with_capacity(FUN_SLOTS);
+        for _ in 0..FUN_SLOTS {
+            let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+            slots.push(FunSlot {
+                events,
+                readers: HashMap::new(),
+                notifier: None,
+                notified: HashSet::new(),
+            });
+            controls.push(FunControl { rx });
+        }
+        (
+            Arc::new(Self {
+                slots: std::sync::Mutex::new(slots),
+            }),
+            controls,
+        )
+    }
+
+    /// Hands `address` a writer for every live notifier of the profile it has written
+    /// to (Native: control and data; Columba: rx and tx), once.
+    fn claim(slots: &mut [FunSlot], address: Address) {
+        // cache patch (linux-ble-peer, 2026-12-12): only the profile the device wrote to,
+        // so a Native phone leaves no half-open Columba entry.
+        for index in 0..slots.len() {
+            let wrote_profile = slots.iter().enumerate().any(|(other, slot)| {
+                fun_profile(other) == fun_profile(index)
+                    && slot
+                        .readers
+                        .get(&address)
+                        .is_some_and(|sender| !sender.is_closed())
+            });
+            if !wrote_profile {
+                continue;
+            }
+            let slot = &mut slots[index];
+            let Some(notifier) = slot.notifier.as_ref() else {
+                continue;
+            };
+            if slot.notified.contains(&address) || !notifier_alive(notifier) {
+                continue;
+            }
+            let writer = CharacteristicWriter {
+                notifier: Arc::clone(notifier),
+            };
+            slot.notified.insert(address);
+            let _ = slot.events.send(FunEvent::Notify { address, writer });
+        }
+    }
+
+    /// Sender for the values `address` writes to slot `index`; opens a new reader
+    /// when the device has none (or its last one was dropped).
+    fn write_sender(&self, index: usize, address: Address) -> tokio::sync::mpsc::Sender<Vec<u8>> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let live = |slot: &FunSlot| {
+            slot.readers
+                .get(&address)
+                .filter(|sender| !sender.is_closed())
+                .cloned()
+        };
+        if let Some(sender) = live(&slots[index]) {
+            Self::claim(&mut slots, address);
+            return sender;
+        }
+        // A device with no live reader anywhere is a new session: it needs new writers.
+        if !slots.iter().any(|slot| live(slot).is_some()) {
+            for slot in slots.iter_mut() {
+                slot.notified.remove(&address);
+            }
+        }
+        let (sender, rx) = tokio::sync::mpsc::channel(FUN_WRITE_QUEUE);
+        let reader = CharacteristicReader {
+            rx,
+            current: Vec::new(),
+            taken: 0,
+        };
+        slots[index].readers.insert(address, sender.clone());
+        let _ = slots[index].events.send(FunEvent::Write { address, reader });
+        Self::claim(&mut slots, address);
+        sender
+    }
+
+    /// A notification session started on slot `index`: every device that has
+    /// written to the service gets a writer for it.
+    fn start_notify(&self, index: usize, notifier: FunNotifier) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots[index].notifier = Some(Arc::new(tokio::sync::Mutex::new(notifier)));
+        slots[index].notified.clear();
+        let devices: HashSet<Address> = slots
+            .iter()
+            .flat_map(|slot| {
+                slot.readers
+                    .iter()
+                    .filter(|(_, sender)| !sender.is_closed())
+                    .map(|(address, _)| *address)
+            })
+            .collect();
+        for address in devices {
+            Self::claim(&mut slots, address);
+        }
+    }
+
+    fn write_method(self: &Arc<Self>, index: usize) -> CharacteristicWriteMethod {
+        let gatt = Arc::clone(self);
+        CharacteristicWriteMethod::Fun(Box::new(move |value, request| {
+            let gatt = Arc::clone(&gatt);
+            Box::pin(async move {
+                if request.offset != 0 {
+                    return Err(ReqError::InvalidOffset);
+                }
+                let sender = gatt.write_sender(index, request.device_address);
+                sender.send(value).await.map_err(|_| ReqError::Failed)
+            })
+        }))
+    }
+
+    fn notify_method(self: &Arc<Self>, index: usize) -> CharacteristicNotifyMethod {
+        let gatt = Arc::clone(self);
+        CharacteristicNotifyMethod::Fun(Box::new(move |notifier| {
+            let gatt = Arc::clone(&gatt);
+            Box::pin(async move { gatt.start_notify(index, FunNotifier::Bluez(notifier)) })
+        }))
+    }
+}
+
+fn native_characteristic(uuid: Uuid, gatt: &Arc<FunGatt>, index: usize) -> Characteristic {
     Characteristic {
         uuid,
         write: Some(CharacteristicWrite {
             write: true,
             write_without_response: true,
-            method: CharacteristicWriteMethod::Io,
+            method: gatt.write_method(index),
             ..Default::default()
         }),
         notify: Some(CharacteristicNotify {
             notify: true,
-            method: CharacteristicNotifyMethod::Io,
+            method: gatt.notify_method(index),
             ..Default::default()
         }),
-        control_handle,
         ..Default::default()
     }
 }
 
-fn columba_rx_characteristic(
-    uuid: Uuid,
-    control_handle: CharacteristicControlHandle,
-) -> Characteristic {
+fn columba_rx_characteristic(uuid: Uuid, gatt: &Arc<FunGatt>) -> Characteristic {
     Characteristic {
         uuid,
         write: Some(CharacteristicWrite {
             write: true,
             write_without_response: true,
-            method: CharacteristicWriteMethod::Io,
+            method: gatt.write_method(FUN_COLUMBA_RX),
             ..Default::default()
         }),
-        control_handle,
         ..Default::default()
     }
 }
 
-fn columba_tx_characteristic(
-    uuid: Uuid,
-    control_handle: CharacteristicControlHandle,
-) -> Characteristic {
+fn columba_tx_characteristic(uuid: Uuid, gatt: &Arc<FunGatt>) -> Characteristic {
     Characteristic {
         uuid,
         read: Some(CharacteristicRead {
@@ -273,10 +557,9 @@ fn columba_tx_characteristic(
         }),
         notify: Some(CharacteristicNotify {
             notify: true,
-            method: CharacteristicNotifyMethod::Io,
+            method: gatt.notify_method(FUN_COLUMBA_TX),
             ..Default::default()
         }),
-        control_handle,
         ..Default::default()
     }
 }
@@ -586,10 +869,10 @@ pub struct BluerBackend {
     observed_devices: HashSet<Address>,
     discovery: Option<Pin<Box<dyn Stream<Item = AdapterEvent> + Send>>>,
     discovery_health: DiscoveryHealth,
-    control: Option<Pin<Box<CharacteristicControl>>>,
-    data_control: Option<Pin<Box<CharacteristicControl>>>,
-    columba_rx_control: Option<Pin<Box<CharacteristicControl>>>,
-    columba_tx_control: Option<Pin<Box<CharacteristicControl>>>,
+    control: Option<Pin<Box<FunControl>>>,
+    data_control: Option<Pin<Box<FunControl>>>,
+    columba_rx_control: Option<Pin<Box<FunControl>>>,
+    columba_tx_control: Option<Pin<Box<FunControl>>>,
     pending_columba: HashMap<Address, PendingHalves>,
     pending_data: HashMap<Address, PendingData>,
     awaiting_data_reader: HashMap<Address, AwaitingDataReader>,
@@ -869,20 +1152,28 @@ impl BluerBackend {
         if self.control.is_some() {
             return Ok(());
         }
-        let (control, control_handle) = characteristic_control();
-        let (data, data_handle) = characteristic_control();
-        let (columba_rx, columba_rx_handle) = characteristic_control();
-        let (columba_tx, columba_tx_handle) = characteristic_control();
+        // cache patch (linux-ble-peer, 2026-12-12): Fun methods, no control handles.
+        let (gatt, controls) = FunGatt::new();
+        let mut controls = controls.into_iter();
+        let (control, data, columba_rx, columba_tx) = match (
+            controls.next(),
+            controls.next(),
+            controls.next(),
+            controls.next(),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => return Err(BluerError::NoControlCharacteristic),
+        };
         let (_service_control, service_handle) = service_control();
         let application = Application {
             services: vec![Service {
                 uuid: uuid_of(BLE_SERVICE_UUID),
                 primary: true,
                 characteristics: vec![
-                    native_characteristic(uuid_of(NATIVE_CONTROL_UUID), control_handle),
-                    native_characteristic(uuid_of(NATIVE_DATA_UUID), data_handle),
-                    columba_rx_characteristic(uuid_of(COLUMBA_RX_UUID), columba_rx_handle),
-                    columba_tx_characteristic(uuid_of(COLUMBA_TX_UUID), columba_tx_handle),
+                    native_characteristic(uuid_of(NATIVE_CONTROL_UUID), &gatt, FUN_NATIVE_CONTROL),
+                    native_characteristic(uuid_of(NATIVE_DATA_UUID), &gatt, FUN_NATIVE_DATA),
+                    columba_rx_characteristic(uuid_of(COLUMBA_RX_UUID), &gatt),
+                    columba_tx_characteristic(uuid_of(COLUMBA_TX_UUID), &gatt),
                     columba_identity_characteristic(self.identity),
                 ],
                 control_handle: service_handle,
@@ -1554,61 +1845,43 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                         None => Observed::DiscoveryEnded,
                     },
                     event = next_or_pending(control) => match event {
-                        Some(CharacteristicControlEvent::Write(request)) => {
-                            let address = request.device_address();
-                            match request.accept() {
-                                Ok(reader) => Observed::Greeting {
-                                    protocol: PeerProtocol::Native,
-                                    address,
-                                    half: Half::Reader(reader),
-                                },
-                                Err(_) => Observed::Idle,
-                            }
-                        }
-                        Some(CharacteristicControlEvent::Notify(writer)) => Observed::Greeting {
+                        Some(FunEvent::Write { address, reader }) => Observed::Greeting {
                             protocol: PeerProtocol::Native,
-                            address: writer.device_address(),
+                            address,
+                            half: Half::Reader(reader),
+                        },
+                        Some(FunEvent::Notify { address, writer }) => Observed::Greeting {
+                            protocol: PeerProtocol::Native,
+                            address,
                             half: Half::Writer(writer),
                         },
                         None => Observed::GattServerEnded,
                     },
                     event = next_or_pending(columba_rx_control) => match event {
-                        Some(CharacteristicControlEvent::Write(request)) => {
-                            let address = request.device_address();
-                            match request.accept() {
-                                Ok(reader) => Observed::Greeting {
-                                    protocol: PeerProtocol::Columba,
-                                    address,
-                                    half: Half::Reader(reader),
-                                },
-                                Err(_) => Observed::Idle,
-                            }
-                        }
+                        Some(FunEvent::Write { address, reader }) => Observed::Greeting {
+                            protocol: PeerProtocol::Columba,
+                            address,
+                            half: Half::Reader(reader),
+                        },
                         Some(_) => Observed::Idle,
                         None => Observed::GattServerEnded,
                     },
                     event = next_or_pending(columba_tx_control) => match event {
-                        Some(CharacteristicControlEvent::Notify(writer)) => Observed::Greeting {
+                        Some(FunEvent::Notify { address, writer }) => Observed::Greeting {
                             protocol: PeerProtocol::Columba,
-                            address: writer.device_address(),
+                            address,
                             half: Half::Writer(writer),
                         },
                         Some(_) => Observed::Idle,
                         None => Observed::GattServerEnded,
                     },
                     event = next_or_pending(data_control) => match event {
-                        Some(CharacteristicControlEvent::Write(request)) => {
-                            let address = request.device_address();
-                            match request.accept() {
-                                Ok(reader) => Observed::DataHalf {
-                                    address,
-                                    half: Half::Reader(reader),
-                                },
-                                Err(_) => Observed::Idle,
-                            }
-                        }
-                        Some(CharacteristicControlEvent::Notify(writer)) => Observed::DataHalf {
-                            address: writer.device_address(),
+                        Some(FunEvent::Write { address, reader }) => Observed::DataHalf {
+                            address,
+                            half: Half::Reader(reader),
+                        },
+                        Some(FunEvent::Notify { address, writer }) => Observed::DataHalf {
+                            address,
                             half: Half::Writer(writer),
                         },
                         None => Observed::GattServerEnded,
@@ -2135,6 +2408,16 @@ impl BleLink for AcceptedLink {
     }
 
     async fn control_send(&mut self, msg: &Control) -> Result<(), BluerError> {
+        // cache patch (linux-ble-peer, 2026-12-12): a notification goes to every subscribed
+        // phone, so a Close here could abort another phone's handshake. The link is
+        // dropped (or the handshake times out) instead.
+        if matches!(msg, Control::Close { .. }) {
+            crate::diagnostic_log::debug!(
+                "bluetooth: {} not told {msg:?}: notifications reach every subscribed phone",
+                self.address
+            );
+            return Ok(());
+        }
         let mut buf = [0u8; CONTROL_MAX_LEN];
         let len = msg.encode(&mut buf).ok_or(BluerError::ControlPduTooLarge)?;
         self.writer.write_all(&buf[..len]).await?;
@@ -2450,30 +2733,38 @@ impl BleSink for GattSink {
 
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), BluerError> {
         let mut buf = [0u8; FRAGMENT_HEADER_LEN + GATT_FRAGMENT_PAYLOAD];
+        // cache patch (linux-ble-peer, 2026-12-12): encode the whole frame first so the
+        // notifier can be held across all of its fragments.
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
         for fragment in fragments_of(frame, GATT_FRAGMENT_PAYLOAD) {
             let n = fragment.encode(&mut buf).ok_or(BluerError::FrameTooLarge)?;
-            loop {
-                match &mut self.tx {
-                    GattTx::RemoteRequest(remote) => {
-                        remote.write_ext(&buf[..n], &acknowledged_write()).await?;
-                    }
-                    GattTx::RemoteCommand(remote) => {
-                        remote.write(&buf[..n]).await?;
-                    }
-                    GattTx::Writer(writer) => {
-                        writer.write_all(&buf[..n]).await?;
-                        writer.flush().await?;
-                    }
-                    GattTx::Pending(pending) => {
-                        let writer = pending
-                            .await
-                            .map_err(|_| BluerError::GattDataWriterUnavailable)?;
-                        self.tx = GattTx::Writer(writer);
-                        continue;
+            pieces.push(buf[..n].to_vec());
+        }
+        loop {
+            match &mut self.tx {
+                GattTx::RemoteRequest(remote) => {
+                    for piece in &pieces {
+                        remote.write_ext(piece, &acknowledged_write()).await?;
                     }
                 }
-                break;
+                GattTx::RemoteCommand(remote) => {
+                    for piece in &pieces {
+                        remote.write(piece).await?;
+                    }
+                }
+                GattTx::Writer(writer) => {
+                    writer.write_fragments(&pieces).await?;
+                    writer.flush().await?;
+                }
+                GattTx::Pending(pending) => {
+                    let writer = pending
+                        .await
+                        .map_err(|_| BluerError::GattDataWriterUnavailable)?;
+                    self.tx = GattTx::Writer(writer);
+                    continue;
+                }
             }
+            break;
         }
         Ok(())
     }
@@ -2709,6 +3000,193 @@ mod tests {
             sink.send_frame(&[0xAA]).await,
             Err(BluerError::GattDataWriterUnavailable)
         ));
+    }
+
+    // cache patch (linux-ble-peer, 2026-12-12): tests for the Fun-method glue.
+    #[tokio::test]
+    async fn fun_writes_reach_one_reader_per_device_in_order() {
+        let (gatt, controls) = FunGatt::new();
+        let mut controls = controls.into_iter();
+        let mut control = controls.next().expect("control slot");
+        let a = Address::new([0xAA; 6]);
+        let b = Address::new([0xBB; 6]);
+
+        let sender = gatt.write_sender(FUN_NATIVE_CONTROL, a);
+        sender.send(vec![1, 2, 3]).await.expect("queued");
+        gatt.write_sender(FUN_NATIVE_CONTROL, a)
+            .send(vec![4])
+            .await
+            .expect("queued");
+        gatt.write_sender(FUN_NATIVE_CONTROL, b)
+            .send(vec![9])
+            .await
+            .expect("queued");
+
+        let Some(FunEvent::Write { address, mut reader }) = control.next().await else {
+            panic!("first event is a write");
+        };
+        assert_eq!(address, a);
+        let mut buf = [0u8; 8];
+        assert_eq!(reader.read(&mut buf).await.expect("read"), 3);
+        assert_eq!(&buf[..3], &[1, 2, 3]);
+        assert_eq!(reader.read(&mut buf).await.expect("read"), 1);
+        assert_eq!(buf[0], 4);
+
+        let Some(FunEvent::Write { address, .. }) = control.next().await else {
+            panic!("second device gets its own reader");
+        };
+        assert_eq!(address, b);
+        assert!(futures_util::poll!(control.next()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn fun_reader_keeps_the_rest_of_a_value_that_does_not_fit() {
+        let (gatt, controls) = FunGatt::new();
+        let mut control = controls.into_iter().next().expect("control slot");
+        let address = Address::new([0xCC; 6]);
+        gatt.write_sender(FUN_NATIVE_CONTROL, address)
+            .send(vec![1, 2, 3, 4, 5])
+            .await
+            .expect("queued");
+        let Some(FunEvent::Write { mut reader, .. }) = control.next().await else {
+            panic!("write event");
+        };
+        let mut identity = [0u8; 3];
+        reader.read_exact(&mut identity).await.expect("first part");
+        assert_eq!(identity, [1, 2, 3]);
+        let mut rest = [0u8; 2];
+        reader.read_exact(&mut rest).await.expect("second part");
+        assert_eq!(rest, [4, 5]);
+    }
+
+    #[tokio::test]
+    async fn fun_reader_ends_when_the_server_is_dropped_and_reopens_after_a_drop() {
+        let (gatt, controls) = FunGatt::new();
+        let mut control = controls.into_iter().next().expect("control slot");
+        let address = Address::new([0xDD; 6]);
+        gatt.write_sender(FUN_NATIVE_CONTROL, address)
+            .send(vec![7])
+            .await
+            .expect("queued");
+        let Some(FunEvent::Write { reader, .. }) = control.next().await else {
+            panic!("write event");
+        };
+        // The session drops its reader: the next write opens a new one.
+        drop(reader);
+        gatt.write_sender(FUN_NATIVE_CONTROL, address)
+            .send(vec![8])
+            .await
+            .expect("queued");
+        let Some(FunEvent::Write { mut reader, .. }) = control.next().await else {
+            panic!("a new reader after the old one was dropped");
+        };
+        let mut buf = [0u8; 4];
+        assert_eq!(reader.read(&mut buf).await.expect("read"), 1);
+        assert_eq!(buf[0], 8);
+        // Dropping the whole server ends the reader (and the control stream).
+        drop(gatt);
+        assert_eq!(reader.read(&mut buf).await.expect("eof"), 0);
+        assert!(control.next().await.is_none());
+    }
+
+    // cache patch (linux-ble-peer, 2026-12-12): tests for whole frames, no Close
+    // notification and the narrow claim.
+    fn test_notifier() -> (SharedNotifier, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Arc::new(tokio::sync::Mutex::new(FunNotifier::Test(tx))), rx)
+    }
+
+    #[tokio::test]
+    async fn concurrent_frames_on_one_notifier_never_interleave_their_fragments() {
+        let (notifier, mut rx) = test_notifier();
+        let mut tasks = Vec::new();
+        for marker in [0xA1u8, 0xB2, 0xC3, 0xD4] {
+            let mut sink = GattSink::new(GattTx::Writer(CharacteristicWriter {
+                notifier: Arc::clone(&notifier),
+            }));
+            tasks.push(tokio::spawn(async move {
+                sink.send_frame(&vec![marker; 500]).await.expect("sent");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task");
+        }
+        drop(notifier);
+        let mut markers = Vec::new();
+        while let Some(value) = rx.recv().await {
+            markers.push(*value.last().expect("payload"));
+        }
+        assert_eq!(markers.len(), 4 * 3, "500 bytes is three fragments");
+        for run in markers.chunks(3) {
+            assert!(run.iter().all(|m| *m == run[0]), "one frame per run: {markers:x?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_close_is_not_notified_to_every_subscribed_phone() {
+        let (notifier, mut rx) = test_notifier();
+        let (_tx, reader_rx) = tokio::sync::mpsc::channel(1);
+        let mut link = AcceptedLink {
+            peer_protocol: PeerProtocol::Native,
+            reader: CharacteristicReader {
+                rx: reader_rx,
+                current: Vec::new(),
+                taken: 0,
+            },
+            writer: CharacteristicWriter { notifier },
+            address: Address::new([0xEE; 6]),
+            l2cap: None,
+            socket: None,
+            data: ServerData::Columba,
+        };
+        link.control_send(&Control::Close {
+            reason: prns_core::interfaces::bluetooth_auto::CloseReason::DuplicateLink,
+        })
+        .await
+        .expect("a skipped close is not an error");
+        drop(link);
+        assert!(rx.recv().await.is_none(), "nothing was notified");
+    }
+
+    #[tokio::test]
+    async fn a_device_gets_writers_only_for_the_profile_it_wrote_to() {
+        let (gatt, controls) = FunGatt::new();
+        let mut controls: Vec<FunControl> = controls;
+        let mut columba_tx = controls.remove(FUN_COLUMBA_TX);
+        let _columba_rx = controls.remove(FUN_COLUMBA_RX);
+        let mut data = controls.remove(FUN_NATIVE_DATA);
+        let mut control = controls.remove(FUN_NATIVE_CONTROL);
+        for index in [FUN_NATIVE_CONTROL, FUN_NATIVE_DATA, FUN_COLUMBA_TX] {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            std::mem::forget(_rx);
+            gatt.start_notify(index, FunNotifier::Test(tx));
+        }
+        let native = Address::new([0x11; 6]);
+        gatt.write_sender(FUN_NATIVE_CONTROL, native);
+
+        let Some(FunEvent::Write { .. }) = control.next().await else {
+            panic!("native write event");
+        };
+        let Some(FunEvent::Notify { address, .. }) = control.next().await else {
+            panic!("native control writer");
+        };
+        assert_eq!(address, native);
+        let Some(FunEvent::Notify { .. }) = data.next().await else {
+            panic!("native data writer");
+        };
+        assert!(
+            futures_util::poll!(columba_tx.next()).is_pending(),
+            "a Native device leaves no Columba writer"
+        );
+
+        let columba = Address::new([0x22; 6]);
+        gatt.write_sender(FUN_COLUMBA_RX, columba);
+        let Some(FunEvent::Notify { address, .. }) = columba_tx.next().await else {
+            panic!("columba tx writer");
+        };
+        assert_eq!(address, columba);
+        assert!(futures_util::poll!(control.next()).is_pending());
+        assert!(futures_util::poll!(data.next()).is_pending());
     }
 
     #[test]
