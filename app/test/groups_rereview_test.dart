@@ -723,4 +723,31 @@ void main() {
     await g.start(tester);
     await g.dispose(tester);
   });
+
+  // ---- round 5 ----
+  testWidgets('Cancel while joining from an invite never leaves a group this device held before (the invite gave it back)', (tester) async {
+    for (final flag in [null, true]) {
+      final g = await GroupsRig.create(tester);
+      g.fake.add('g1', 'Family', who: family());
+      g.fake.invites.add({'invite': 'inv1', 'group': 'g1', 'name': 'Family', 'members': 3, 'from': 'Mom\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+      g.fake.name = 'Matt\'s Pixel';
+      g.fake.joinGivesGroup = 'g1';
+      g.fake.joinAlreadyFlag = flag;
+      await g.start(tester);
+      await tester.runAsync(g.sharing.refresh);
+      final hold = g.fake.holdJoin = Completer<void>();
+      await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+      await tester.tap(find.text('Join'));
+      await tester.pump();
+      await tester.tap(find.text('Cancel'));
+      await g.settle(tester);
+      hold.complete();
+      await g.settle(tester);
+      await g.settle(tester);
+      expect(g.fake.argsOf['group_leave'], isNull, reason: 'Family was held before: it is not left (already_member: $flag)');
+      expect(g.groups.byId('g1'), isNotNull);
+      await g.dispose(tester);
+    }
+    expect(GroupJoin.fromJson({'ok': true, 'group': 'g1', 'already_member': true}).alreadyMember, isTrue);
+  });
 }
