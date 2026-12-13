@@ -5,7 +5,7 @@ use std::cell::RefCell;
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
 struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
-    current_via:Mutex<Option<String>>,measure_hold:AtomicBool,measure_calls:AtomicU64,measure_completed:AtomicU64,measure_active:AtomicU64,measure_fresh:AtomicBool,interface_gen:AtomicU64,measure_release:tokio::sync::Notify,
+    measure_hold:AtomicBool,measure_calls:AtomicU64,measure_completed:AtomicU64,measure_active:AtomicU64,measure_fresh:AtomicBool,interface_gen:AtomicU64,measure_release:tokio::sync::Notify,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
 }
@@ -29,7 +29,6 @@ impl Transport for Network {
         })
     }
     fn interface_gen(&self)->u64 {self.control.interface_gen.load(Ordering::Relaxed)}
-    fn current_via(&self,_:&str)->Option<String> {self.control.current_via.lock().unwrap().clone()}
 
     fn probe_route<'a>(&'a self,_:&'a str)->BoxFut<'a,transport::RouteProbe> {
         self.control.probe_calls.fetch_add(1,Ordering::Relaxed);
@@ -767,18 +766,4 @@ fn a_network_change_wakes_resume_and_ends_the_backoff() {
         assert!(!e.inner.resume_cancels.lock().unwrap().contains_key("peer"),"and ends the backoff");
         e.inner.network.store(false,Ordering::Relaxed);
     });e.close();
-}
-// cache patch (linux-ble-peer, 2026-12-12): the open link's interface counts only while the peer is Connected.
-#[test]
-fn a_peer_that_is_not_connected_does_not_report_the_open_links_interface() {
-    let c=Arc::new(Control::default());*c.current_via.lock().unwrap()=Some("bluetooth".into());
-    let (_dir,e)=engine(c);add_peer(&e.inner,"peer","peer",false);
-    let via=|e:&SyncEngine|e.status()["peers"][0]["via"].clone();
-    for state in [ConnectionState::Checking,ConnectionState::Unreachable] {
-        {let mut run=e.inner.run.lock().unwrap();let st=run.peers.entry("peer".into()).or_default();st.connection_state=state;st.via=Some("wifi".into());}
-        assert_eq!(via(&e),json!("wifi"),"{state:?}: the fallback, not the open link's interface");
-    }
-    e.inner.run.lock().unwrap().peers.get_mut("peer").unwrap().connection_state=ConnectionState::Connected;
-    assert_eq!(via(&e),json!("bluetooth"));
-    e.close();
 }
