@@ -3380,3 +3380,45 @@ fn a_join_approved_before_admissions_were_marked_is_given_to_the_device_in_the_g
         x.close();
     }
 }
+
+/// An invite to a linked device is good for a day, so it lasts a restart of both devices: the device says yes after both restarted,
+/// and another member approves as for any add.
+#[test]
+fn an_invite_to_a_linked_device_lasts_a_restart_of_both() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let (_, d_id) = link(&a, &d, "Desk", "Dancer");
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    let mut sent = Value::Null;
+    wait("the invite reached D", 60, || match a.call("group_add_linked", &json!({"group": g, "peer": d_id})) {
+        Ok(v) => {
+            sent = v;
+            true
+        }
+        Err(_) => false,
+    });
+    let invite = sent["invite"].as_str().unwrap_or_else(|| panic!("{sent}")).to_string();
+    wait("D lists the invite", 30, || !invites_of(&d).is_empty());
+    a.close();
+    d.close();
+    let a = engine_on(&tmp.path().join("a"), "Desk", hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    assert_eq!(invites_of(&d).first().and_then(|i| i["invite"].as_str()), Some(invite.as_str()), "D still lists it");
+    let mut asked = Value::Null;
+    wait("A takes D's yes", 90, || match d.call("group_answer", &json!({"invite": invite, "join": true})) {
+        Ok(v) => {
+            asked = v;
+            true
+        }
+        Err(_) => false,
+    });
+    let req = asked["request"].as_str().unwrap_or_else(|| panic!("{asked}")).to_string();
+    wait("B lists the add", 60, || request_state(&b, &req, "pending"));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    wait("D is in", 90, || group_of(&d, &g).is_some_and(|x| x["members"] == 4));
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}

@@ -217,6 +217,7 @@ struct GroupCode {
 }
 
 /// A Nearby invite this device made: the key it shares with the invited device, until when, and whether the person confirmed the words.
+#[derive(Clone, Serialize, Deserialize)]
 struct InviteOut {
     id: String,
     group: GroupId,
@@ -226,9 +227,13 @@ struct InviteOut {
     expires_ms: u64,
     confirmed: bool,
     strikes: u8,
+    /// Made for a linked device (`group_add_linked`): kept across a restart ([`SavedInvites`]).
+    #[serde(default)]
+    linked: bool,
 }
 
 /// A Nearby invite this device was given.
+#[derive(Clone, Serialize, Deserialize)]
 struct InviteIn {
     id: String,
     group: String,
@@ -241,6 +246,16 @@ struct InviteIn {
     expires_ms: u64,
     /// Sent by a linked device over the link (`group_add_linked`), not met over Nearby: there are no words to compare.
     linked: bool,
+}
+
+/// `group-invites.json`: the invites made for and given by linked devices. They are good for a day, so they are kept across a restart
+/// (Nearby invites last minutes and are not kept). A file that does not read is no invites.
+#[derive(Serialize, Deserialize, Default)]
+struct SavedInvites {
+    #[serde(default)]
+    out: Vec<InviteOut>,
+    #[serde(default, rename = "in")]
+    ins: Vec<InviteIn>,
 }
 
 /// Something that happened to a group's members.
@@ -293,6 +308,7 @@ impl Groups {
             }
         }
         let gone: Vec<(GroupId, String, u64, String)> = local.gone.into_iter().filter(|g| now < g.t.saturating_add(30 * 24 * 60 * 60 * 1000)).filter_map(|g| Some((unhex::<16>(&g.group).ok()?, g.name, g.t, g.by))).collect();
+        let invites: SavedInvites = std::fs::read(dir.join("group-invites.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         // What is still owed to other devices. A file that does not read is set aside (never deleted) and the queue starts empty.
         let notices_file = dir.join("group-notices.json");
         let queue = match notices::Queue::load(&notices_file) {
@@ -314,8 +330,8 @@ impl Groups {
                 code: Mutex::new(None),
                 code_gen: std::sync::atomic::AtomicU64::new(0),
                 rev: std::sync::atomic::AtomicU64::new(0),
-                invites_out: Mutex::new(Vec::new()),
-                invites_in: Mutex::new(Vec::new()),
+                invites_out: Mutex::new(invites.out),
+                invites_in: Mutex::new(invites.ins),
                 events: Mutex::new(HashMap::new()),
                 hints: Mutex::new(hints),
                 removed_hints: Mutex::new(HashMap::new()),
@@ -990,14 +1006,16 @@ fn invite_linked(e: &SyncEngine, args: &Value) -> Result<Value> {
     {
         // Kept before it is sent, so an answer that comes at once finds it. The words are not used: the link is the check.
         let mut outs = inner.groups.invites_out.lock().unwrap();
-        outs.push(InviteOut { id: id.clone(), group: gid, invitee: peer_key, key, words: Default::default(), expires_ms: expires, confirmed: true, strikes: 0 });
+        outs.push(InviteOut { id: id.clone(), group: gid, invitee: peer_key, key, words: Default::default(), expires_ms: expires, confirmed: true, strikes: 0, linked: true });
         while outs.len() > INVITES_IN_MAX {
             outs.remove(0);
         }
     }
+    inner.save_invites();
     let net = inner.net.clone();
     if let Err(err) = e.rt.block_on(net.group_request(&peer, true, PATH_GROUP_INVITE, body)) {
         inner.groups.invites_out.lock().unwrap().retain(|o| o.id != id);
+        inner.save_invites();
         bail!("The invite did not reach that device. If it is on, update Cache on it to add it to a group ({err:#})");
     }
     Ok(json!({"ok": true, "pending": true, "invite": id, "expires": expires}))
@@ -1022,6 +1040,7 @@ impl Inner {
             v.remove(0);
         }
         drop(v);
+        self.save_invites();
         self.groups.bump();
         self.note("Invited to a group by a linked device");
         Ok(b"ok".to_vec())
@@ -1616,6 +1635,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     };
     if !join {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
+        inner.save_invites();
         inner.groups.bump();
         let (i2, id2) = (inner.clone(), id);
         inner.runtime.spawn(async move {
@@ -1648,8 +1668,32 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
+    inner.save_invites();
     inner.groups.bump();
     Ok(got)
+}
+
+impl Inner {
+    fn invites_file(&self) -> Option<PathBuf> {
+        self.groups.file.parent().map(|d| d.join("group-invites.json"))
+    }
+
+    /// Saves the invites made for and given by linked devices ([`SavedInvites`]).
+    fn save_invites(&self) {
+        let Some(f) = self.invites_file() else { return };
+        let saved = SavedInvites {
+            out: self.groups.invites_out.lock().unwrap().iter().filter(|o| o.linked).cloned().collect(),
+            ins: self.groups.invites_in.lock().unwrap().iter().filter(|i| i.linked).cloned().collect(),
+        };
+        let tmp = f.with_extension("tmp");
+        let write = || -> std::io::Result<()> {
+            std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
+            std::fs::rename(&tmp, &f)
+        };
+        if let Err(e) = write() {
+            self.note(format!("Could not save the invites to and from linked devices: {e}"));
+        }
+    }
 }
 
 impl Inner {
@@ -1928,6 +1972,7 @@ impl Inner {
         let reply = self.request_for_join(gid, dev, rid, vouch, req.name.trim(), kind)?;
         if let Some(inv) = &req.invite {
             self.groups.invites_out.lock().unwrap().retain(|o| &o.id != inv);
+            self.save_invites();
         }
         Ok(reply)
     }
@@ -2004,7 +2049,7 @@ impl Inner {
             let Ok(invitee) = r.peer.parse::<PublicKey>() else { return };
             let mut outs = self.groups.invites_out.lock().unwrap();
             outs.retain(|o| o.id != r.id);
-            outs.push(InviteOut { id: r.id, group, invitee, key: r.key, words: r.words, expires_ms: expires, confirmed: false, strikes: 0 });
+            outs.push(InviteOut { id: r.id, group, invitee, key: r.key, words: r.words, expires_ms: expires, confirmed: false, strikes: 0, linked: false });
             while outs.len() > INVITES_IN_MAX {
                 outs.remove(0);
             }
@@ -2402,6 +2447,7 @@ impl Inner {
             *code = None;
         }
         self.groups.invites_out.lock().unwrap().retain(|o| o.group != gid);
+        self.save_invites();
         // What was owed to other devices about the group goes with it, but not a leave note (that is owed because the group is gone).
         let mut q = self.groups.notices.lock().unwrap();
         q.forget_group(&gid);
