@@ -3563,3 +3563,67 @@ fn an_activity_send_waiting_when_precision_drops_sends_the_coarsened_entry() {
         x.close();
     }
 }
+
+/// A code's link or QR carries the group and its roster when the invite was made (`anchor`). A join through it takes that group only,
+/// and only while the rosters the group keeps still reach back to that roster; otherwise the request ends (the person asks for a fresh
+/// invite). The anchor is kept with the request across a restart.
+#[test]
+fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (a, d) = (at("Desk"), at("Dancer"));
+    let g = create(&a, "Family");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let invite = |g: &str| {
+        let v = call(&a, "group_invite_code", json!({"group": g}));
+        (v["code"].as_str().unwrap().to_string(), v["anchor"].as_str().unwrap().to_string())
+    };
+    let ask = |x: &SyncEngine, code: &str, anchor: &str| x.call("group_join_code", &json!({"code": code, "anchor": anchor}));
+    let approve = |req: &str| {
+        wait("A holds the request", 30, || pending_at(&a, req));
+        call(&a, "group_join_answer", json!({"request": req, "approve": true}));
+    };
+    // The group the link names: in.
+    let (code, anchor) = invite(&g);
+    assert!(anchor.len() == 96 && anchor.starts_with(&g), "{anchor}");
+    let r = ask(&d, &code, &anchor).unwrap();
+    approve(r["request"].as_str().unwrap());
+    wait("D holds the group", 60, || group_of(&d, &g).is_some());
+
+    // A code for one group with the link of another: refused, and nothing is held.
+    let (work, club) = (create(&a, "Work"), create(&a, "Club"));
+    let (_, club_anchor) = invite(&club);
+    let (work_code, _) = invite(&work);
+    let e = at("Easel");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let err = ask(&e, &work_code, &club_anchor).expect_err("another group than the link names");
+    assert!(format!("{err:#}").contains("not the group this device was invited to"), "{err:#}");
+    assert!(group_of(&e, &work).is_none() && group_of(&e, &club).is_none());
+
+    // A link whose roster the group no longer keeps (more changes since than it keeps): the request ends, nothing is held. F asks,
+    // is closed while the group changes and A says yes, and on its return goes by the anchor it kept.
+    let old = create(&a, "Old");
+    let (_, old_anchor) = invite(&old);
+    for i in 0..18 {
+        assert_eq!(call(&a, "group_rename", json!({"group": old, "name": format!("Old {i}")}))["direct"], true);
+    }
+    let (old_code, _) = invite(&old);
+    let f = at("Fern");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let req = ask(&f, &old_code, &old_anchor).unwrap()["request"].as_str().unwrap().to_string();
+    wait("A holds the request", 30, || pending_at(&a, &req));
+    f.close();
+    call(&a, "group_join_answer", json!({"request": req, "approve": true}));
+    let f = at("Fern");
+    wait("F's request ends", 90, || call(&f, "group_join_status", json!({"request": req}))["state"] == "expired");
+    assert!(group_of(&f, &old).is_none());
+    for x in [a, d, e, f] {
+        x.close();
+    }
+}
+
+fn create(e: &SyncEngine, name: &str) -> String {
+    call(e, "group_create", json!({"name": name}))["group"].as_str().unwrap().to_string()
+}

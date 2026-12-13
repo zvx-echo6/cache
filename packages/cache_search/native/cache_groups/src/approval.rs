@@ -206,6 +206,18 @@ impl Proofs {
         Ok(())
     }
 
+    /// What a device new to a group checks when its invite named the roster it was invited from (`anchor`, the roster's hash, which came
+    /// through the inviter's own channel: a code, link, QR, Nearby or a linked device): that roster is among those given, and every one
+    /// after it is checked against the rosters before it. `Err(Gap)` when that roster is not among them (the history kept no longer
+    /// reaches back to it: the invite is too old to check).
+    pub fn check_from_anchor(&self, rosters: &[Roster], anchor: &crate::roster::Hash) -> Result<(), RosterError> {
+        let start = rosters.iter().position(|r| &r.hash() == anchor).ok_or(RosterError::Gap)?;
+        for i in start + 1..rosters.len() {
+            self.check_in(&rosters[..i], &rosters[i])?;
+        }
+        Ok(())
+    }
+
     /// Checks that every change `child` makes to `parent` that needs approval has it (see the module notes), with no rosters before
     /// `parent` to go by (see [`Proofs::check_in`]).
     pub fn check(&self, parent: &Roster, child: &Roster) -> Result<(), RosterError> {
@@ -466,5 +478,26 @@ mod tests {
         assert_eq!(ok.check_from_member(chain.rosters(), &x.public()), Err(RosterError::NotApproved));
         // A device not in the rosters given takes nothing.
         assert_eq!(ok.check_from_member(chain.rosters(), &key().public()), Err(RosterError::NotApproved));
+    }
+
+    #[test]
+    fn a_device_invited_from_a_roster_checks_every_change_after_it_and_needs_that_roster() {
+        let (a, b, c, mut chain) = three();
+        let x = key();
+        let anchor = chain.head().hash();
+        // After the roster the invite named: C removed by A alone. A list that starts with X already in it does not hide that.
+        push(&mut chain, &a, Op::Remove(c.public()), 3000);
+        let base = chain.head().version;
+        let add_x = push(&mut chain, &a, Op::Add(member(&x, false, 0)), 3100);
+        let ok = Proofs::of_approval(&Approval::sign(&b, add_x.group, ApprovalKind::Add, Some(x.public()), "", 0, base, "q"));
+        assert_eq!(ok.check_from_anchor(chain.rosters(), &anchor), Err(RosterError::NotApproved));
+        // Invited from the roster after that removal: X's own add, with its approval, is all there is to check.
+        let later = chain.rosters()[chain.rosters().len() - 2].hash();
+        assert_eq!(ok.check_from_anchor(chain.rosters(), &later), Ok(()));
+        assert_eq!(Proofs::default().check_from_anchor(chain.rosters(), &later), Err(RosterError::NotApproved));
+        // The roster the invite named is not among those given (too old, or another group's): nothing is taken.
+        let given = &chain.rosters()[chain.rosters().len() - 1..];
+        assert_eq!(ok.check_from_anchor(given, &later), Err(RosterError::Gap));
+        assert_eq!(ok.check_from_anchor(chain.rosters(), &[7; 32]), Err(RosterError::Gap));
     }
 }

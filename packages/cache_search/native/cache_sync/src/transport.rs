@@ -26,6 +26,8 @@ pub struct GroupInviteReady {
     pub inviter: bool,
     pub id: String,
     pub group: String,
+    /// The hash of the group's roster the invite was made from (hex; empty from an older Cache).
+    pub roster: String,
     pub name: String,
     pub members: u32,
     /// The inviting device's name.

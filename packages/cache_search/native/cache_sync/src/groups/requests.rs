@@ -197,6 +197,9 @@ pub(super) struct SavedJoining {
     pub group: Option<String>,
     pub by_name: Option<String>,
     pub asked: u64,
+    /// [`Joining::anchor`] in its text form (absent: a request made without one, or by an older Cache).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -250,6 +253,9 @@ pub(super) struct Joining {
     pub by_name: Option<String>,
     /// The group the host said the request is for (not kept across a restart: the next answer says it again).
     pub asks_in: Option<GroupId>,
+    /// What the invite said of the group ([`super::Anchor`]), kept across a restart: the group taken in must be that one and descend from
+    /// that roster, and consent is given to no other group.
+    pub anchor: Option<super::Anchor>,
 }
 
 fn load(p: &Path) -> std::io::Result<Vec<Request>> {
@@ -938,9 +944,9 @@ impl Inner {
     }
 
     /// The device that asked to join, after the host said "wait": polls the host with the request id until it is answered.
-    pub(super) fn start_joining(self: &Arc<Self>, dest: String, id: String, group_name: String, expires: u64) {
+    pub(super) fn start_joining(self: &Arc<Self>, dest: String, id: String, group_name: String, expires: u64, anchor: Option<super::Anchor>) {
         let asked = now_ms();
-        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), dest: dest.clone(), asked, group_name, expires, state: "waiting", group: None, by_name: None, asks_in: None });
+        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), dest: dest.clone(), asked, group_name, expires, state: "waiting", group: None, by_name: None, asks_in: None, anchor });
         self.groups.bump();
         self.save_local();
         self.spawn_join_poll(dest, id, expires, asked);
@@ -981,7 +987,7 @@ impl Inner {
     pub(super) fn save_local(&self) {
         let now = now_ms();
         let local = Local {
-            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked }).collect(),
+            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked, anchor: j.anchor.map(|a| a.text()) }).collect(),
             gone: self.groups.gone.lock().unwrap().iter().map(|(g, name, t, by)| SavedGone { group: hex(g), name: name.clone(), t: *t, by: by.clone(), by_name: self.shown_name(by) }).collect(),
             removed: self.groups.removed_log.lock().unwrap().clone(),
         };
@@ -1015,6 +1021,8 @@ impl Inner {
                 "cancelling" => Some(true),
                 _ => None,
             });
+            // What the invite said of the group ([`Joining::anchor`]).
+            let anchor = || inner.groups.joining.lock().unwrap().iter().find(|x| x.id == id).and_then(|x| x.anchor);
             // A withdrawn request is done with: it is forgotten.
             let forget = || {
                 inner.groups.joining.lock().unwrap().retain(|x| x.id != id);
@@ -1047,8 +1055,9 @@ impl Inner {
                 let flag = |k: &str| v.as_ref().and_then(|v| v.get(k)).cloned();
                 if flag("wait") == Some(json!(true)) {
                     // The group the request is for, once the host says it: the next poll carries this device's consent to it.
+                    // Never a group other than the one the invite named.
                     if let Some(g) = flag("group").and_then(|g| g.as_str().and_then(|g| unhex::<16>(g).ok())) {
-                        if let Some(x) = inner.groups.joining.lock().unwrap().iter_mut().find(|x| x.id == id) {
+                        if let Some(x) = inner.groups.joining.lock().unwrap().iter_mut().find(|x| x.id == id && x.anchor.is_none_or(|a| a.group == g)) {
                             x.asks_in = Some(g);
                         }
                     }
@@ -1060,7 +1069,7 @@ impl Inner {
                     // leaves it at once, so it is not left listed in a group it does not hold. Only a group this admission brought: one this
                     // device already held (through another admission, another request) is kept as it is, never left.
                     if flag("withdrawn") != Some(json!(true)) && flag("rejected") != Some(json!(true)) && flag("expired") != Some(json!(true)) {
-                        match inner.take_joined_new(&reply, Some(asked), Some(&id)) {
+                        match inner.take_joined_new(&reply, Some(asked), Some(&id), anchor().as_ref()) {
                             Ok((_, false)) => {}
                             Ok((g, true)) => {
                                 if let Err(e) = super::leave(&inner, &json!({"group": hex(&g)})) {
@@ -1084,9 +1093,16 @@ impl Inner {
                     set("expired", None, None);
                     return;
                 }
-                match inner.take_joined(&reply, Some(asked), Some(&id)) {
+                match inner.take_joined(&reply, Some(asked), Some(&id), anchor().as_ref()) {
                     Ok(g) => {
                         set("joined", Some(hex(&g)), None);
+                        return;
+                    }
+                    // The rosters no longer reach back to the roster the invite named: the request ends as one that ran out (the person asks
+                    // for a fresh invite).
+                    Err(e) if e.to_string() == super::STALE_INVITE => {
+                        inner.note(format!("The group could not be taken in: {e:#}"));
+                        set("expired", None, None);
                         return;
                     }
                     Err(e) => inner.note(format!("The group could not be taken in: {e:#}")),

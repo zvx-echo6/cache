@@ -73,6 +73,44 @@ const CODE_PREFIX: &str = "CACHE-";
 const CODE_BODY_LEN: usize = 16;
 /// How many bytes of the admin's destination a code holds.
 const CODE_DEST_BYTES: usize = 7;
+/// What a joiner is told when the roster its invite named is no longer among those the group keeps.
+const STALE_INVITE: &str = "this invite is too old to check: ask for a fresh invite";
+
+/// What an invite says, through the inviter's own channel (a code's link or QR, Nearby, a linked device), of the group it is for: the
+/// group and the hash of its roster when the invite was made. The device that joins takes the group only if the rosters it is given
+/// are that group's and descend from that roster, every change after it with the approvals the members require.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Anchor {
+    pub group: GroupId,
+    pub roster: cache_groups::roster::Hash,
+}
+
+impl Anchor {
+    /// The group's anchor now: its head roster.
+    fn of(group: GroupId, head: &Roster) -> Self {
+        Self { group, roster: head.hash() }
+    }
+
+    /// The text form (`group_invite_code`'s `anchor`, kept with a request): the group id and the roster hash, in hex (96 characters).
+    pub fn text(&self) -> String {
+        format!("{}{}", hex(&self.group), hex(&self.roster))
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let bad = || anyhow!("that invite does not check out (its group is unreadable)");
+        if s.len() != 96 || !s.is_ascii() {
+            return Err(bad());
+        }
+        Ok(Self { group: unhex::<16>(&s[..32]).map_err(|_| bad())?, roster: unhex::<32>(&s[32..]).map_err(|_| bad())? })
+    }
+
+    /// From an invite's group id and roster hash (hex; an older inviter sends no roster: no anchor).
+    fn of_hex(group: &str, roster: &str) -> Option<Self> {
+        Some(Self { group: unhex::<16>(group).ok()?, roster: unhex::<32>(roster).ok()? })
+    }
+}
+
 /// How long a code or a Nearby invite lasts, and how many wrong proofs end it.
 const INVITE_WINDOW_MS: u64 = 15 * 60 * 1000;
 const INVITE_STRIKES: u8 = 3;
@@ -237,6 +275,9 @@ struct InviteOut {
 struct InviteIn {
     id: String,
     group: String,
+    /// The hash of the group's roster the invite was made from ([`Anchor`]; empty from an older Cache).
+    #[serde(default)]
+    roster: String,
     name: String,
     members: u32,
     from: String,
@@ -298,7 +339,7 @@ impl Groups {
             .joining
             .into_iter()
             .filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
-            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name, asks_in: None })
+            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name, asks_in: None, anchor: j.anchor.as_deref().and_then(|a| Anchor::parse(a).ok()) })
             .collect();
         let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
         // The names members gave, kept with each group, so a member this device is not linked to is named in what it shows.
@@ -963,6 +1004,9 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
 struct LinkedInvite {
     id: String,
     group: String,
+    /// The hash of the group's roster when the invite was made ([`Anchor`]; absent from an older Cache).
+    #[serde(default)]
+    roster: String,
     name: String,
     members: u32,
     /// The inviting member's name and Reticulum destination (where the device asks to join).
@@ -1002,7 +1046,7 @@ fn invite_linked(e: &SyncEngine, args: &Value) -> Result<Value> {
     let key: [u8; 32] = rand::Rng::random(&mut rand::rng());
     let expires = inner.code_now() + LINKED_INVITE_MS;
     let from = inner.saved.lock().unwrap().name.clone();
-    let body = serde_json::to_vec(&LinkedInvite { id: id.clone(), group: hex(&gid), name: head.name.clone(), members: head.members.len() as u32, from, dest, key: hex(&key), expires })?;
+    let body = serde_json::to_vec(&LinkedInvite { id: id.clone(), group: hex(&gid), roster: hex(&head.hash()), name: head.name.clone(), members: head.members.len() as u32, from, dest, key: hex(&key), expires })?;
     {
         // Kept before it is sent, so an answer that comes at once finds it. The words are not used: the link is the check.
         let mut outs = inner.groups.invites_out.lock().unwrap();
@@ -1035,7 +1079,7 @@ impl Inner {
         let from = self.name_of(peer).unwrap_or(i.from);
         let mut v = self.groups.invites_in.lock().unwrap();
         v.retain(|x| now < x.expires_ms && x.id != i.id);
-        v.push(InviteIn { id: i.id, group: i.group, name: i.name, members: i.members, from, words: Default::default(), admin_dest: i.dest, key, expires_ms: i.expires.min(now + LINKED_INVITE_MS), linked: true });
+        v.push(InviteIn { id: i.id, group: i.group, roster: if i.roster.len() == 64 { i.roster } else { String::new() }, name: i.name, members: i.members, from, words: Default::default(), admin_dest: i.dest, key, expires_ms: i.expires.min(now + LINKED_INVITE_MS), linked: true });
         while v.len() > INVITES_IN_MAX {
             v.remove(0);
         }
@@ -1425,15 +1469,15 @@ impl Inner {
     /// [`Inner::take_group`] for a device that asked to join (a code, a Nearby invite): when the group is new here, its log starts with what
     /// happened to this device: that it asked (`asked_at`, Unix ms, when a member had to say yes), who said yes, and that it joined.
     /// `request`: the id of the request this device made and polled for it (none: a code or an invite answered at once).
-    pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>) -> Result<GroupId> {
-        self.take_joined_new(body, asked_at, request).map(|(g, _)| g)
+    pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<GroupId> {
+        self.take_joined_new(body, asked_at, request, anchor).map(|(g, _)| g)
     }
 
     /// [`Self::take_joined`], and whether the group is new here (this device did not hold it before: it holds it only through this
     /// admission).
-    pub(super) fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>) -> Result<(GroupId, bool)> {
+    pub(super) fn take_joined_new(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
         let by = serde_json::from_slice::<AddBody>(body).ok().and_then(|a| a.by).filter(|b| !b.is_empty());
-        let (gid, new) = self.take_group_new(body)?;
+        let (gid, new) = self.take_group_new(body, anchor)?;
         self.settle_joining(&gid, request);
         let me = self.device.public().to_string();
         let name = self.saved.lock().unwrap().name.clone();
@@ -1460,11 +1504,12 @@ impl Inner {
     /// A linked device hands over a group: its rosters and the key. The rosters are checked in full, this device must be in the
     /// head roster with the identity it has, and the key must be bound to one of the rosters.
     fn take_group(self: &Arc<Self>, body: &[u8]) -> Result<GroupId> {
-        self.take_group_new(body).map(|(g, _)| g)
+        self.take_group_new(body, None).map(|(g, _)| g)
     }
 
-    /// [`Self::take_group`], and whether the group is new here (it was not held before).
-    fn take_group_new(self: &Arc<Self>, body: &[u8]) -> Result<(GroupId, bool)> {
+    /// [`Self::take_group`], and whether the group is new here (it was not held before). With the invite's [`Anchor`], the group must be
+    /// the one invited to and the rosters must reach back to the roster it named ([`STALE_INVITE`] when they no longer do).
+    fn take_group_new(self: &Arc<Self>, body: &[u8], anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
         let add: AddBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a group"))?;
         let chain = Chain::load(add.rosters).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
         let me = self.device.public();
@@ -1472,6 +1517,14 @@ impl Inner {
         let mine = head.member(&me).ok_or_else(|| anyhow!("this device is not in that group"))?;
         if mine.rid != self.group_rid()? {
             bail!("the member list has another identity for this device");
+        }
+        if let Some(a) = anchor {
+            if a.group != head.group {
+                bail!("that is not the group this device was invited to");
+            }
+            if chain.by_hash(&a.roster).is_none() {
+                bail!(STALE_INVITE);
+            }
         }
         if !add.key.bound_in(&chain) {
             bail!("the group key does not belong to that member list");
@@ -1496,6 +1549,9 @@ impl Inner {
                     // roster (see `Proofs::check_from_member`; what came before it this device has nothing older to check against).
                     if !self.approvals_lax() {
                         add.proofs.check_from_member(chain.rosters(), &me).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                        if let Some(a) = anchor {
+                            add.proofs.check_from_anchor(chain.rosters(), &a.roster).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                        }
                     }
                     let keys = cache_groups::KeyRing::from_keys(group, vec![add.key]);
                     let mut chain = chain;
@@ -1539,13 +1595,14 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let inner = &e.inner;
     let gid = group_arg(args)?;
     let me = inner.device.public();
-    {
+    let anchor = {
         let s = inner.groups.saved.lock().unwrap();
         let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
         if !g.chain.head().is_admin(&me) {
             bail!("this device cannot invite people to this group yet; try again in a minute");
         }
-    }
+        Anchor::of(gid, g.chain.head())
+    };
     let (dest_hex, _) = inner.rns_info().ok_or_else(|| anyhow!(NO_RETICULUM))?;
     let dest = rns_dest_bytes(&dest_hex).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
     let secret: [u8; 3] = rand::Rng::random(&mut rand::rng());
@@ -1554,7 +1611,7 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, secret, expires_ms: expires, strikes: 0, gen });
     let i2 = inner.clone();
     inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
-    Ok(json!({"code": encode_code(&dest, &secret), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
+    Ok(json!({"code": encode_code(&dest, &secret), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
 }
 
 /// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
@@ -1563,11 +1620,16 @@ fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let inner = &e.inner;
     let code = args.get("code").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("code is required"))?;
     let (prefix, secret) = decode_code(code)?;
+    // The link or QR the code came in carries the group and its roster (`group_invite_code`'s `anchor`); a typed code does not.
+    let anchor = match args.get("anchor").and_then(|v| v.as_str()).filter(|a| !a.trim().is_empty()) {
+        Some(a) => Some(Anchor::parse(a)?),
+        None => None,
+    };
     // A shorter wait is for tests of the plain failure.
     let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
     let my_dest = inner.rns_info().map(|r| r.0);
     let i2 = inner.clone();
-    e.rt.block_on(async move { i2.join_by_code(prefix, secret, my_dest, wait).await })
+    e.rt.block_on(async move { i2.join_by_code(prefix, secret, my_dest, wait, anchor).await })
 }
 
 /// `group_invite_nearby{group, nearby_id}`: the exchange with the listed device; answers when both hold the same three words.
@@ -1586,7 +1648,7 @@ fn invite_nearby(e: &SyncEngine, args: &Value) -> Result<Value> {
     };
     let id = hex(&rand::Rng::random::<[u8; 16]>(&mut rand::rng()));
     let (from, kind) = inner.nearby_self();
-    let info = json!({"id": id, "group": hex(&gid), "name": head.name, "members": head.members.len(), "from": from});
+    let info = json!({"id": id, "group": hex(&gid), "roster": hex(&head.hash()), "name": head.name, "members": head.members.len(), "from": from});
     let net = inner.net.clone();
     e.rt.block_on(async move { net.nearby_invite(nearby, from, kind, info).await })?;
     let start = std::time::Instant::now();
@@ -1640,11 +1702,11 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     let id = args.get("invite").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("invite is required"))?.to_string();
     let join = args.get("join").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("join is required"))?;
     let now = inner.code_now();
-    let (admin_dest, key) = {
+    let (admin_dest, key, anchor) = {
         let mut v = inner.groups.invites_in.lock().unwrap();
         v.retain(|i| now < i.expires_ms);
         let i = v.iter().find(|i| i.id == id).ok_or_else(|| anyhow!("that invite is not there any more"))?;
-        (i.admin_dest.clone(), i.key)
+        (i.admin_dest.clone(), i.key, Anchor::of_hex(&i.group, &i.roster))
     };
     if !join {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -1668,7 +1730,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
                 if let Some(req) = v.get("request").and_then(|x| x.as_str()) {
                     let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
                     let expires = v.get("expires").and_then(|x| x.as_u64()).unwrap_or(0);
-                    i2.start_joining(dest2.clone(), req.to_string(), group_name.clone(), expires);
+                    i2.start_joining(dest2.clone(), req.to_string(), group_name.clone(), expires, anchor);
                     break Ok::<Value, anyhow::Error>(json!({"ok": true, "pending": true, "request": req, "group_name": group_name, "expires": expires}));
                 }
                 if start.elapsed() > std::time::Duration::from_secs(INVITE_JOIN_WAIT_SECS) {
@@ -1677,7 +1739,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
-            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None, None)?)}));
+            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None, None, anchor.as_ref())?)}));
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -1849,7 +1911,7 @@ impl Inner {
     }
 
     /// Listens for announces that match a code's prefix and asks each (newest first) to take this device in.
-    async fn join_by_code(self: &Arc<Self>, prefix: [u8; CODE_DEST_BYTES], secret: [u8; 3], my_dest: Option<String>, wait: u64) -> Result<Value> {
+    async fn join_by_code(self: &Arc<Self>, prefix: [u8; CODE_DEST_BYTES], secret: [u8; 3], my_dest: Option<String>, wait: u64, anchor: Option<Anchor>) -> Result<Value> {
         let key = code_mac_key(&secret);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
         let mut refused: HashSet<String> = HashSet::new();
@@ -1862,13 +1924,22 @@ impl Inner {
                     Ok(reply) => {
                         // "Wait": the members are asked; this device is polled for an answer in the background.
                         if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
+                            // A device that asks for another group than the invite named is not the inviter: not asked again.
+                            let said = v.get("group").and_then(|g| g.as_str()).and_then(|g| unhex::<16>(g).ok());
+                            if let (Some(a), Some(g)) = (anchor, said) {
+                                if a.group != g {
+                                    refused.insert(dest.clone());
+                                    last = Some(anyhow!("that is not the group this device was invited to"));
+                                    continue;
+                                }
+                            }
                             let id = v.get("request").and_then(|x| x.as_str()).unwrap_or_default().to_string();
                             let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
                             let expires = v.get("expires").and_then(|x| x.as_u64()).unwrap_or(0);
-                            self.start_joining(dest.clone(), id.clone(), group_name.clone(), expires);
+                            self.start_joining(dest.clone(), id.clone(), group_name.clone(), expires, anchor);
                             return Ok(json!({"ok": true, "pending": true, "request": id, "group_name": group_name, "expires": expires}));
                         }
-                        let group = self.take_joined(&reply, None, None)?;
+                        let group = self.take_joined(&reply, None, None, anchor.as_ref())?;
                         return Ok(json!({"ok": true, "group": hex(&group)}));
                     }
                     Err(err) => {
@@ -2071,7 +2142,7 @@ impl Inner {
             let mut v = self.groups.invites_in.lock().unwrap();
             v.retain(|i| now < i.expires_ms && i.id != r.id);
             self.groups.bump();
-            v.push(InviteIn { id: r.id, group: r.group, name: r.name, members: r.members, from: r.from, words: r.words, admin_dest: r.peer_dest, key: r.key, expires_ms: expires, linked: false });
+            v.push(InviteIn { id: r.id, group: r.group, roster: r.roster, name: r.name, members: r.members, from: r.from, words: r.words, admin_dest: r.peer_dest, key: r.key, expires_ms: expires, linked: false });
             while v.len() > INVITES_IN_MAX {
                 v.remove(0);
             }

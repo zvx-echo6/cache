@@ -1346,6 +1346,7 @@ impl Handler for Serving {
             inviter: r.inviter,
             id: r.info.id,
             group: r.info.group,
+            roster: r.info.roster,
             name: r.info.name,
             members: r.info.members,
             from: r.info.from,
