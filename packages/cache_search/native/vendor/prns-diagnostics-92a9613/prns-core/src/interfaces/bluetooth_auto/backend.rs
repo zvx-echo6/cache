@@ -54,6 +54,9 @@ pub enum DialOutcome {
 }
 
 pub enum BleEvent<L> {
+    /// The backend invalidated every link. Discard the old handshakes and members before polling
+    /// for replacements: address-only close callbacks belong to the previous adapter session.
+    AdapterLost,
     Sighting {
         address: BleAddress,
         rssi: Option<i8>,

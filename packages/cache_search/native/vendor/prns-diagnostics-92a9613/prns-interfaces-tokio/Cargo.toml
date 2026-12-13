@@ -53,6 +53,8 @@ mdns-sd = { version = "0.20.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bluer = { version = "0.17", optional = true, features = ["l2cap", "bluetoothd"] }
+dbus = { version = "0.9.12", optional = true, features = ["futures"] }
+dbus-tokio = { version = "0.7.6", optional = true }
 zbus = { version = "4", optional = true, default-features = false, features = ["tokio"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
@@ -108,7 +110,7 @@ config = ["dep:prns-config", "dep:tokio", "dep:if-addrs", "tokio/rt"]
 # Portable policy, handshake, and member supervision without native radio adapters.
 bluetooth-auto-runtime = ["dep:tokio", "tokio/rt", "dep:futures-util"]
 # Production host attachment adds the platform Bluetooth implementations.
-bluetooth-auto = ["bluetooth-auto-runtime", "dep:bluer", "dep:prns-ffi"]
+bluetooth-auto = ["bluetooth-auto-runtime", "dep:bluer", "dep:prns-ffi", "dep:dbus", "dep:dbus-tokio"]
 
 [lints.clippy]
 dbg_macro = "deny"

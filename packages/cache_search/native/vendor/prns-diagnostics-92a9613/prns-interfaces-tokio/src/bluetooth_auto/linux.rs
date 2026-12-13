@@ -86,6 +86,138 @@ impl ResweepSchedule {
     }
 }
 
+// cache patch (linux-ble-peer, 2026-12-12): re-register after bluetoothd restarts.
+/// Waits between attempts to find BlueZ again: 1 s, 2 s, 5 s, then every 10 s.
+const BLUEZ_RECOVERY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+const BLUEZ_RECOVERY_STEADY: Duration = Duration::from_secs(10);
+const BLUEZ_BUS_NAME: &str = "org.bluez";
+
+fn bluez_recovery_backoff(attempt: usize) -> Duration {
+    BLUEZ_RECOVERY_BACKOFF
+        .get(attempt)
+        .copied()
+        .unwrap_or(BLUEZ_RECOVERY_STEADY)
+}
+
+/// Tracks "bluetoothd went away, wait for it, then register again". It never gives up.
+#[derive(Debug, Default)]
+struct BluezRecovery {
+    lost_at: Option<Instant>,
+    attempts: usize,
+    retry_at: Option<Instant>,
+}
+
+impl BluezRecovery {
+    fn is_pending(&self) -> bool {
+        self.lost_at.is_some()
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    /// Returns true only for the first signal of a loss; the adapter event stream ending and
+    /// `NameOwnerChanged` both fire for one restart.
+    fn note_lost(&mut self, now: Instant) -> bool {
+        if self.is_pending() {
+            return false;
+        }
+        self.lost_at = Some(now);
+        self.attempts = 0;
+        self.retry_at = Some(now + bluez_recovery_backoff(0));
+        true
+    }
+
+    fn attempt_failed(&mut self, now: Instant) {
+        if !self.is_pending() {
+            return;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = Some(now + bluez_recovery_backoff(self.attempts));
+    }
+
+    /// Clears the loss and returns how long it lasted.
+    fn recovered(&mut self, now: Instant) -> Option<Duration> {
+        let lost_at = self.lost_at.take()?;
+        self.attempts = 0;
+        self.retry_at = None;
+        Some(now.saturating_duration_since(lost_at))
+    }
+}
+
+/// Losing or replacing a daemon invalidates its registrations. Initial acquisition does not.
+fn bluez_owner_was_lost(name: &str, old_owner: &str, new_owner: &str) -> bool {
+    name == BLUEZ_BUS_NAME && !old_owner.is_empty() && old_owner != new_owner
+}
+
+type BluezOwnerWatch = Pin<Box<dyn Stream<Item = ()> + Send>>;
+
+/// Emits an event whenever the previous owner of `org.bluez` leaves the system bus.
+/// bluer ends its adapter event stream only on a clean shutdown (InterfacesRemoved); a crash
+/// sends nothing, so this is the signal that covers it.
+async fn watch_bluez_owner() -> Result<BluezOwnerWatch, dbus::Error> {
+    const DBUS: &str = "org.freedesktop.DBus";
+    let (mut io, connection) = dbus_tokio::connection::new_system_sync()?;
+    let rule = dbus::message::MatchRule::new_signal(DBUS, "NameOwnerChanged")
+        .with_sender(DBUS)
+        .with_path("/org/freedesktop/DBus");
+    let subscription = tokio::select! {
+        result = connection.add_match(rule) => result?,
+        error = &mut io => return Err(dbus::Error::new_failed(&error.to_string())),
+    };
+    let (subscription, signals) = subscription.stream::<(String, String, String)>();
+    // Poll the dedicated bus connection with the stream. Dropping the watch releases both
+    // the match and the connection, including when backend startup is cancelled.
+    let losses = signals
+        .filter_map(move |(_, (name, old_owner, new_owner))| {
+            let _keep_match = &subscription;
+            std::future::ready(bluez_owner_was_lost(&name, &old_owner, &new_owner).then_some(()))
+        });
+    Ok(Box::pin(losses.take_until(io)))
+}
+
+async fn try_watch_bluez_owner() -> Option<BluezOwnerWatch> {
+    match watch_bluez_owner().await {
+        Ok(watch) => Some(watch),
+        Err(error) => {
+            crate::diagnostic_log::warn!(
+                "bluetooth: cannot watch org.bluez ({error}); relying on adapter events"
+            );
+            None
+        }
+    }
+}
+
+type BluezOwnerEvents = Pin<Box<dyn Stream<Item = &'static str> + Send>>;
+
+/// Keep retrying a missing subscription even if the adapter event stream never ends. When
+/// monitoring resumes, registrations may belong to a daemon that exited during the gap.
+fn monitor_bluez_owner<F, Fut>(initial: Option<BluezOwnerWatch>, subscribe: F) -> BluezOwnerEvents
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Option<BluezOwnerWatch>> + Send + 'static,
+{
+    Box::pin(futures_util::stream::unfold((initial, subscribe), |(watch, mut subscribe)| async move {
+        if let Some(mut watch) = watch {
+            return if watch.next().await.is_some() {
+                Some(("org.bluez left the system bus", (Some(watch), subscribe)))
+            } else {
+                Some(("system bus watch disconnected", (None, subscribe)))
+            };
+        }
+        loop {
+            tokio::time::sleep(BLUEZ_RECOVERY_STEADY).await;
+            if let Some(watch) = subscribe().await {
+                return Some(("org.bluez watch restored after a gap", (Some(watch), subscribe)));
+            }
+        }
+    }))
+}
+
 fn identifies_prns_fallback(
     name: Option<&str>,
     manufacturer_data: Option<&HashMap<u16, Vec<u8>>>,
@@ -729,6 +861,8 @@ enum Observed {
     },
     InboundSetupExpired(Address),
     AdapterEventsEnded,
+    BluezOwnerChanged(&'static str),
+    BluezRecoveryDue,
     AdapterChanged,
     GattRetry,
     Connected(Address, Result<BluerLink, BluerError>),
@@ -884,6 +1018,8 @@ pub struct BluerBackend {
     advertisement: AdvertisementRegistration,
     advertisement_consumers: AdvertisementConsumers,
     gatt_retry_at: Option<Instant>,
+    bluez_watch: BluezOwnerEvents,
+    bluez_recovery: BluezRecovery,
     _application: Option<ApplicationHandle>,
     blocked: Option<&'static str>,
 }
@@ -903,6 +1039,7 @@ impl BluerBackend {
     pub fn status(&self) -> BluerStatus { self.health.clone() }
 
     pub async fn open(psm: Psm, identity: BleIdentity) -> Result<Self, BluerError> {
+        let bluez_watch = monitor_bluez_owner(try_watch_bluez_owner().await, try_watch_bluez_owner);
         let session = Session::new().await?;
         let adapter = session.default_adapter().await?;
         adapter.set_powered(true).await?;
@@ -958,6 +1095,8 @@ impl BluerBackend {
             advertisement: AdvertisementRegistration::new(),
             advertisement_consumers: AdvertisementConsumers::new(),
             gatt_retry_at: None,
+            bluez_watch,
+            bluez_recovery: BluezRecovery::default(),
             _application: None,
             blocked,
         };
@@ -1303,6 +1442,89 @@ impl BluerBackend {
         if resume_advertising {
             self.advertisement.want();
         }
+    }
+
+    // cache patch (linux-ble-peer, 2026-12-12): re-register after bluetoothd restarts.
+    /// bluetoothd left the bus (its adapter event stream ended, or `org.bluez` lost its owner).
+    /// Everything registered with the old daemon is gone, so drop it all and start waiting for
+    /// the adapter to come back. The advertising and scanning demand is kept.
+    fn note_bluez_lost(&mut self, signal: &str) -> bool {
+        if !self.bluez_recovery.note_lost(Instant::now()) {
+            return false;
+        }
+        crate::diagnostic_log::warn!(
+            "bluetooth: bluez went away ({signal}); waiting for it to return"
+        );
+        self.health
+            .reset(Some("Bluetooth adapter or BlueZ service disconnected"));
+        self.stop_gatt_server();
+        self.advertisement.republish();
+        self.adapter_events = None;
+        self.discovery = None;
+        self.discovery_health = DiscoveryHealth::default();
+        self.device_events = SelectAll::new();
+        self.observed_devices.clear();
+        self.connecting.clear();
+        self.active_links.clear();
+        self.connections.clear();
+        self.connects = FuturesUnordered::new();
+        self.resweep_next = 0;
+        self.gatt_retry_at = None;
+        true
+    }
+
+    /// One attempt to register again with the restarted bluetoothd.
+    async fn recover_bluez(&mut self) {
+        match self.reopen_adapter().await {
+            Ok(()) => {
+                if let Some(elapsed) = self.bluez_recovery.recovered(Instant::now()) {
+                    crate::diagnostic_log::warn!(
+                        "bluetooth: BlueZ adapter recovered after {}s (advertisement registered: {})",
+                        elapsed.as_secs(),
+                        self.advertisement.is_registered()
+                    );
+                }
+            }
+            Err(error) => {
+                self.bluez_recovery.attempt_failed(Instant::now());
+                crate::diagnostic_log::debug!(
+                    "bluetooth: bluez not ready yet, will retry: {error:?}"
+                );
+            }
+        }
+    }
+
+    async fn reopen_adapter(&mut self) -> Result<(), BluerError> {
+        // Fails while bluetoothd or the adapter is still absent.
+        let session = Session::new().await?;
+        let adapter = session.default_adapter().await?;
+        if self.radio_power.is_on() {
+            adapter.set_powered(true).await?;
+        }
+        let devices = adapter.device_addresses().await?;
+        self.address = adapter.address().await?;
+        self.address_type = adapter.address_type().await?;
+        self.adapter_events = Some(Box::pin(adapter.events().await?));
+        self.adapter = adapter;
+        if self.radio_power.is_on() {
+            self.release_stale_prns_links().await;
+        }
+        for address in devices {
+            let _ = self.observe_device(address).await;
+        }
+        // Registers the GATT application and advertisement again when they are wanted.
+        // Discovery restarts from the event loop, which owns it.
+        if let Err(error) = self.reconcile_advertisement().await {
+            self.stop_gatt_server();
+            self.adapter_events = None;
+            self.device_events = SelectAll::new();
+            self.observed_devices.clear();
+            return Err(error);
+        }
+        if self.radio_power.is_on() {
+            self.health.note(ControlPlane::Radio, Ok(()));
+        }
+        Ok(())
     }
 
     async fn republish_advertisement(&mut self) {
@@ -1739,6 +1961,10 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
     async fn set_radio_mode(&mut self, mode: RadioMode) -> Result<(), BluerError> {
         let enabled = mode.is_on();
         let power = RadioPower::from_enabled(enabled);
+        if enabled && self.bluez_recovery.is_pending() {
+            self.radio_power = power;
+            return Ok(());
+        }
         if self.radio_power == power {
             return if enabled {
                 self.reconcile_advertisement().await
@@ -1771,6 +1997,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             return Ok(());
         }
         self.advertisement.want();
+        if self.bluez_recovery.is_pending() {
+            return Ok(());
+        }
         self.reconcile_advertisement().await
     }
 
@@ -1794,13 +2023,18 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
     async fn next_event(&mut self) -> BleEvent<BluerLink> {
         loop {
             self.prune_half_open_gatt(Instant::now());
-            if let Err(error) = self.reconcile_advertisement().await {
-                self.gatt_retry_at
-                    .get_or_insert(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
-                crate::diagnostic_log::warn!("bluetooth: advertising unavailable: {error:?}");
+            let bluez_pending = self.bluez_recovery.is_pending();
+            if !bluez_pending {
+                if let Err(error) = self.reconcile_advertisement().await {
+                    self.gatt_retry_at
+                        .get_or_insert(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
+                    crate::diagnostic_log::warn!("bluetooth: advertising unavailable: {error:?}");
+                }
             }
-            let want_discovery =
-                self.radio_power.is_on() && self.scan_enabled && self.connecting.is_empty();
+            let want_discovery = !bluez_pending
+                && self.radio_power.is_on()
+                && self.scan_enabled
+                && self.connecting.is_empty();
             if want_discovery && self.discovery.is_none() {
                 self.poll_discovery().await;
             } else if !want_discovery && self.discovery.is_some() {
@@ -1819,6 +2053,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 let l2cap_failure = self.l2cap_failure.as_mut();
                 let connects = &mut self.connects;
                 let gatt_retry_at = self.gatt_retry_at;
+                let bluez_watch = &mut self.bluez_watch;
+                let bluez_retry_at = self.bluez_recovery.retry_at();
                 let resweep_at = self.resweep_schedule.due_at;
                 tokio::select! {
                     event = next_or_pending(adapter_events) => match event {
@@ -1889,6 +2125,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     (target, result) = next_connect(connects) => Observed::Connected(target, result),
                     failure = next_l2cap_failure(l2cap_failure) => Observed::L2capFailed(failure),
                     () = retry_or_pending(gatt_retry_at) => Observed::GattRetry,
+                    Some(reason) = bluez_watch.next() => Observed::BluezOwnerChanged(reason),
+                    () = retry_or_pending(bluez_retry_at) => Observed::BluezRecoveryDue,
                     () = tokio::time::sleep_until(resweep_at.into()), if want_discovery => Observed::Resweep,
                 }
             };
@@ -2020,8 +2258,18 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 }
                 Observed::AdapterEventsEnded => {
                     self.adapter_events = None;
-                    self.health.reset(Some("Bluetooth adapter or BlueZ service disconnected"));
+                    // cache patch (linux-ble-peer, 2026-12-12): the adapter object was removed,
+                    // which is what a clean bluetoothd stop looks like.
+                    if self.note_bluez_lost("adapter event stream ended") {
+                        return BleEvent::AdapterLost;
+                    }
                 }
+                Observed::BluezOwnerChanged(reason) => {
+                    if self.note_bluez_lost(reason) {
+                        return BleEvent::AdapterLost;
+                    }
+                }
+                Observed::BluezRecoveryDue => self.recover_bluez().await,
                 Observed::AdapterChanged => {
                     match self.adapter.is_powered().await {
                         Ok(true) if self.radio_power.is_on() => self.health.note(ControlPlane::Radio, Ok(())),
@@ -3239,5 +3487,120 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(1), receiver).await;
         assert!(matches!(received, Ok(Ok(0xA))));
         assert!(matches!(delivery.await, Ok(true)));
+    }
+
+    // cache patch (linux-ble-peer, 2026-12-12): re-register after bluetoothd restarts.
+    #[test]
+    fn bluez_recovery_waits_1_2_5_then_every_10_seconds_and_never_stops() {
+        let waits: Vec<u64> = (0..8).map(|n| bluez_recovery_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 5, 10, 10, 10, 10, 10]);
+        assert_eq!(bluez_recovery_backoff(usize::MAX).as_secs(), 10);
+    }
+
+    #[test]
+    fn a_bluez_owner_change_with_no_new_owner_means_bluetoothd_left() {
+        assert!(bluez_owner_was_lost(BLUEZ_BUS_NAME, ":1.40", ""));
+        assert!(bluez_owner_was_lost(BLUEZ_BUS_NAME, ":1.40", ":1.42"));
+        assert!(!bluez_owner_was_lost(BLUEZ_BUS_NAME, "", ":1.42"));
+        assert!(!bluez_owner_was_lost("org.example.Other", ":1.40", ""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_owner_watch_retries_without_adapter_events_and_detects_the_next_loss() {
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0;
+        let mut events = monitor_bluez_owner(None, move || {
+            attempts += 1;
+            let watch: Option<BluezOwnerWatch> = (attempts == 2).then(|| {
+                Box::pin(futures_util::stream::iter([()])) as BluezOwnerWatch
+            });
+            std::future::ready(watch)
+        });
+        assert_eq!(events.next().await, Some("org.bluez watch restored after a gap"));
+        let elapsed = tokio::time::Instant::now() - start;
+        assert!((BLUEZ_RECOVERY_STEADY * 2..BLUEZ_RECOVERY_STEADY * 3).contains(&elapsed));
+        assert_eq!(events.next().await, Some("org.bluez left the system bus"));
+        assert_eq!(events.next().await, Some("system bus watch disconnected"));
+    }
+
+    #[test]
+    fn bluez_recovery_follows_lost_then_retries_then_recovered() {
+        let t0 = Instant::now();
+        let mut recovery = BluezRecovery::default();
+        assert!(!recovery.is_pending());
+        assert_eq!(recovery.retry_at(), None);
+        assert_eq!(recovery.recovered(t0), None);
+
+        // The first signal starts the wait; the second signal for the same restart is ignored.
+        assert!(recovery.note_lost(t0));
+        assert!(!recovery.note_lost(t0 + Duration::from_millis(50)));
+        assert!(recovery.is_pending());
+        assert_eq!(recovery.retry_at(), Some(t0 + Duration::from_secs(1)));
+
+        // Each failed attempt moves to the next wait.
+        let mut now = t0 + Duration::from_secs(1);
+        for wait in [2, 5, 10, 10] {
+            recovery.attempt_failed(now);
+            assert_eq!(recovery.retry_at(), Some(now + Duration::from_secs(wait)));
+            now += Duration::from_secs(wait);
+        }
+
+        // Success clears it and reports how long bluetoothd was away.
+        assert_eq!(recovery.recovered(now), Some(now - t0));
+        assert!(!recovery.is_pending());
+        assert_eq!(recovery.retry_at(), None);
+
+        // A later restart starts again from the 1 s wait.
+        assert!(recovery.note_lost(now));
+        assert_eq!(recovery.retry_at(), Some(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_failed_attempt_with_nothing_pending_changes_nothing() {
+        let mut recovery = BluezRecovery::default();
+        recovery.attempt_failed(Instant::now());
+        assert!(!recovery.is_pending());
+        assert_eq!(recovery.retry_at(), None);
+    }
+
+    #[test]
+    fn events_end_then_recover_pending_clears_handles_and_registers_again() {
+        // The advertisement handle is cleared but the demand for airtime stays, so the
+        // normal reconcile registers a fresh handle once bluetoothd is back.
+        let t0 = Instant::now();
+        let mut recovery = BluezRecovery::default();
+        let mut advertisement = AdvertisementRegistration::<u8>::new();
+        advertisement.want();
+        advertisement.register(7);
+        assert!(advertisement.is_registered());
+
+        // Events end: recover becomes pending and the old handle is dropped.
+        assert!(recovery.note_lost(t0));
+        advertisement.republish();
+        assert!(!advertisement.is_registered());
+        assert!(advertisement.wants_airtime());
+        assert_eq!(advertisement, AdvertisementRegistration::Wanted);
+
+        // While pending, bluetoothd is still away: nothing registers.
+        recovery.attempt_failed(t0 + Duration::from_secs(1));
+        assert!(recovery.is_pending());
+        assert!(!advertisement.is_registered());
+
+        // bluetoothd is back: the attempt succeeds and a new handle is registered.
+        advertisement.register(8);
+        assert_eq!(advertisement, AdvertisementRegistration::Registered(8));
+        assert_eq!(
+            recovery.recovered(t0 + Duration::from_secs(4)),
+            Some(Duration::from_secs(4))
+        );
+        assert!(!recovery.is_pending());
+    }
+
+    #[test]
+    fn a_bluez_loss_does_not_start_advertising_nobody_asked_for() {
+        let mut advertisement = AdvertisementRegistration::<u8>::new();
+        advertisement.republish();
+        assert_eq!(advertisement, AdvertisementRegistration::Unwanted);
+        assert!(!advertisement.wants_airtime());
     }
 }

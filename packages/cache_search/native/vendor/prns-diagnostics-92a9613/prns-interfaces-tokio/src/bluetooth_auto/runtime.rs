@@ -831,6 +831,18 @@ where
                 .await;
             match step {
                 Step::Disabled => {}
+                Step::Event(BleEvent::AdapterLost) => {
+                    // The backend has already retired these links. Closing them by address on
+                    // the next adapter would disconnect a different link to the same peer.
+                    handshakes = FuturesUnordered::new();
+                    for (_, member) in members.drain() {
+                        member.attached.teardown();
+                    }
+                    pending.clear();
+                    manager = ConnectionPolicy::<MAX_PEERS, DIAL_TRACK>::new(local);
+                    manager.start(&mut |action| pending.push(action));
+                    apply_radio::<B, MAX_PEERS>(&mut pending, &mut members, &mut backend).await;
+                }
                 Step::DiscoveryGroups(groups) => {
                     let _ = backend.set_advertising(AdvertisingMode::Off).await;
                     let _ = backend.set_scanning(ScanningMode::Off).await;
@@ -2362,7 +2374,7 @@ mod tests {
         }
     }
     struct ReplacementBackend {
-        incoming:mpsc::UnboundedReceiver<ObservedLoopback>,
+        incoming:mpsc::UnboundedReceiver<BleEvent<ObservedLoopback>>,
         gate:Arc<ReplacementGate>,
         closes:Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -2373,8 +2385,8 @@ mod tests {
         async fn set_advertising(&mut self,_:AdvertisingMode)->Result<(),Closed>{Ok(())}
         async fn set_scanning(&mut self,_:ScanningMode)->Result<(),Closed>{Ok(())}
         async fn next_event(&mut self)->BleEvent<ObservedLoopback>{
-            let link=self.incoming.recv().await.unwrap();
-            self.gate.inbound.fetch_add(1,Ordering::SeqCst);BleEvent::Inbound(link)
+            let event=self.incoming.recv().await.unwrap();
+            self.gate.inbound.fetch_add(1,Ordering::SeqCst);event
         }
         async fn dial(&mut self,_:BleAddress)->contract::DialOutcome{contract::DialOutcome::UnknownPeer}
         async fn on_link_closed(&mut self,_:BleAddress){self.closes.fetch_add(1,Ordering::SeqCst);}
@@ -2419,12 +2431,12 @@ mod tests {
         let node=PrnsNode::new(PrnsNodeRecipe{remote_control:RemoteControlService::Unavailable.into(),transport_identity:None,pre_configured_destinations:[],app_state:NoRemoteControlHostControls,storage:GrowableHeap,request_endpoints:(),on_event:|_,_|{},interfaces:ManuallyAttached,persistence:NoPersistence});
         let _supervised=node.handle().supervise(supervisor);
         let exercise=async{
-            let(a,mut welcome_a,data_a)=replacement_link(Some(gate.clone()),received.clone());incoming.send(a).unwrap_or_else(|_|panic!("fixture ingress"));
+            let(a,mut welcome_a,data_a)=replacement_link(Some(gate.clone()),received.clone());incoming.send(BleEvent::Inbound(a)).unwrap_or_else(|_|panic!("fixture ingress"));
             assert!(matches!(welcome_a.recv().await,Some(Control::Welcome{..})));
             while status.shared.members.lock().unwrap().is_empty(){tokio::task::yield_now().await;}
             data_a.send(vec![1,2]).await.unwrap();assert_eq!(frames.recv().await,Some(vec![1,2]));
             drop(data_a); // Actual Apple subscription replacement closes this old DATA sender.
-            let(b,mut welcome_b,data_b)=replacement_link(None,received);incoming.send(b).unwrap_or_else(|_|panic!("fixture ingress"));
+            let(b,mut welcome_b,data_b)=replacement_link(None,received);incoming.send(BleEvent::Inbound(b)).unwrap_or_else(|_|panic!("fixture ingress"));
             assert!(matches!(welcome_b.recv().await,Some(Control::Welcome{..})));
             gate.handled.notified().await;
             assert!(gate.old_dropped.load(Ordering::SeqCst));
@@ -2450,7 +2462,7 @@ mod tests {
             let(mut a,mut welcome_a,data_a)=replacement_link(Some(gate.clone()),received.clone());
             let retirement=Arc::new(super::cache_listener_notify_control_tests::NotificationSession::new());
             a.retirement=Some(retirement.clone());
-            incoming.send(a).unwrap_or_else(|_|panic!("fixture ingress"));
+            incoming.send(BleEvent::Inbound(a)).unwrap_or_else(|_|panic!("fixture ingress"));
             assert!(matches!(welcome_a.recv().await,Some(Control::Welcome{..})));
             while status.shared.members.lock().unwrap().is_empty(){tokio::task::yield_now().await;}
             data_a.send(vec![1,2]).await.unwrap();assert_eq!(frames.recv().await,Some(vec![1,2]));
@@ -2458,7 +2470,7 @@ mod tests {
             // Apple lifetime signal is irreversibly closed by subscription replacement.
             retirement.close();
             assert!(!gate.old_dropped.load(Ordering::SeqCst));
-            let(b,mut welcome_b,data_b)=replacement_link(None,received);incoming.send(b).unwrap_or_else(|_|panic!("fixture ingress"));
+            let(b,mut welcome_b,data_b)=replacement_link(None,received);incoming.send(BleEvent::Inbound(b)).unwrap_or_else(|_|panic!("fixture ingress"));
             assert!(matches!(welcome_b.recv().await,Some(Control::Welcome{..})));
             gate.handled.notified().await;
 
@@ -2473,6 +2485,54 @@ mod tests {
             assert_eq!(status.shared.members.lock().unwrap().len(),1);
         };
         tokio::select!{biased;result=tokio::time::timeout(Duration::from_secs(2),exercise)=>result.unwrap(),_=node.run()=>panic!("node stopped")}
+    }
+
+    #[tokio::test]
+    async fn adapter_loss_retires_members_and_pending_handshakes_before_same_address_reconnects() {
+        use prns_runtime::runtime::{PrnsNode, PrnsNodeRecipe, ManuallyAttached, NoPersistence, NoRemoteControlHostControls};
+        use prns_core::{storage::GrowableHeap, remote_control::RemoteControlService};
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        let (received, mut frames) = mpsc::unbounded_channel();
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ReplacementBackend { incoming: receiver, gate: replacement_gate(), closes: closes.clone() };
+        let local = replacement_local();
+        let supervisor = BluetoothAuto::<_, 7>::new(backend, local.identity, local.endpoint, local.capabilities);
+        let status = supervisor.status();
+        let node = PrnsNode::new(PrnsNodeRecipe {
+            remote_control: RemoteControlService::Unavailable.into(), transport_identity: None,
+            pre_configured_destinations: [], app_state: NoRemoteControlHostControls,
+            storage: GrowableHeap, request_endpoints: (), on_event: |_, _| {},
+            interfaces: ManuallyAttached, persistence: NoPersistence,
+        });
+        let _supervised = node.handle().supervise(supervisor);
+        let exercise = async {
+            let send = |event| incoming.send(event).unwrap_or_else(|_| panic!("fixture ingress"));
+            let (old, mut welcome, old_data) = replacement_link(None, received.clone());
+            send(BleEvent::Inbound(old));
+            assert!(matches!(welcome.recv().await, Some(Control::Welcome { .. })));
+            old_data.send(vec![1]).await.unwrap();
+            assert_eq!(frames.recv().await, Some(vec![1]));
+
+            // This second link is still waiting for a greeting when bluetoothd disappears.
+            let (mut waiting, _welcome, _data) = replacement_link(None, received.clone());
+            let (old_control, waiting_control) = mpsc::channel(1);
+            waiting.link.control_rx = waiting_control;
+            send(BleEvent::Inbound(waiting));
+            send(BleEvent::AdapterLost);
+            let (new, mut new_welcome, new_data) = replacement_link(None, received);
+            send(BleEvent::Inbound(new));
+            assert!(matches!(new_welcome.recv().await, Some(Control::Welcome { .. })));
+            assert!(old_control.is_closed(), "the old handshake cannot call back by address");
+            new_data.send(vec![2]).await.unwrap();
+            assert_eq!(frames.recv().await, Some(vec![2]));
+            old_data.closed().await;
+            assert_eq!(status.shared.members.lock().unwrap().len(), 1);
+            assert_eq!(closes.load(Ordering::SeqCst), 0, "no address cleanup against the replacement");
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(3), exercise) => result.unwrap(),
+            _ = node.run() => panic!("node stopped"),
+        }
     }
 
     #[tokio::test]

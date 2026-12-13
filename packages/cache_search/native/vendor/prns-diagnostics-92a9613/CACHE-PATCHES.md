@@ -23,3 +23,11 @@ A record of changes Cache made to this folder that must be kept (or re-applied) 
 - **No broadcast Close:** `AcceptedLink::control_send` does not send `Control::Close` (it would reach, and could abort, another phone's handshake). The link is dropped or the handshake times out instead. Other control messages are unchanged.
 - **Narrow claim:** `FunGatt::claim` gives a device writers only for the profile it wrote to (`fun_profile`: Native is control and data, Columba is rx and tx), so a Native phone leaves no half-open Columba entry in `pending_columba`.
 - **Tests:** `concurrent_frames_on_one_notifier_never_interleave_their_fragments`, `a_close_is_not_notified_to_every_subscribed_phone`, `a_device_gets_writers_only_for_the_profile_it_wrote_to`.
+
+## linux-ble-peer, 2026-12-13 — recover registrations after bluetoothd restarts
+
+Keep the Linux system-bus owner watch and adapter-stream recovery in `prns-interfaces-tokio/src/bluetooth_auto/linux.rs`. Either loss signal invalidates the old GATT and advertisement handles. While the adapter is absent, retry after 1, 2 and 5 seconds, then every 10 seconds. Reconcile the previous advertising and scanning demand when the adapter returns. The Linux `bluetooth-auto` feature uses the same dbus and dbus-tokio packages as bluer. The watch observes org.freedesktop.DBus owner changes for org.bluez. Recovery opens a fresh bluer session so a re-enumerated adapter can register under its new name.
+
+The owner watch resubscribes independently every 10 seconds after a failure. Restoring the watch triggers registration recovery because a previous owner could have exited during the monitoring gap. When Linux reports an adapter loss, the supervisor drops handshakes and members from the old adapter before accepting new connections. The `BleEvent::AdapterLost` variant is defined in `prns-core/src/interfaces/bluetooth_auto/backend.rs` and handled in `prns-interfaces-tokio/src/bluetooth_auto/runtime.rs`.
+
+The recovery tests cover retry timing, loss coalescing, owner signals, advertising demand, resubscription without adapter events and reusing a peer address after loss. Confirm re-registration and phone subscription against a real adapter after a bluetoothd restart when updating this patch.
