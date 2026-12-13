@@ -22,7 +22,7 @@ pub mod store;
 #[cfg(test)]
 mod converge;
 
-pub use approval::{Approval, ApprovalKind, Proofs};
+pub use approval::{Approval, ApprovalKind, JoinConsent, Proofs};
 pub use key::{GroupKey, KeyError, KeyRing};
 pub use ops::{apply, diff, Applied, LeaveNote, Op, PendingOp};
 pub use roster::{Chain, GroupId, Hash, Member, Merge, Roster, RosterError, NAME_MAX};

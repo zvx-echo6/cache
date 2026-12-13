@@ -308,9 +308,10 @@ impl Chain {
         self.merge_checked(incoming, |_, _| Ok(()))
     }
 
-    /// [`Chain::merge`], with `check(parent, roster)` run on every roster that is new here, after its link checks (the proofs of
+    /// [`Chain::merge`], with `check(history, roster)` run on every roster that is new here (`history`: the rosters before it, its parent
+    /// last), after its link checks (the proofs of
     /// [`crate::approval::Proofs::check`]): a roster it refuses refuses the whole run.
-    pub fn merge_checked(&mut self, incoming: &[Roster], check: impl Fn(&Roster, &Roster) -> Result<(), RosterError>) -> Result<Merge, RosterError> {
+    pub fn merge_checked(&mut self, incoming: &[Roster], check: impl Fn(&[Roster], &Roster) -> Result<(), RosterError>) -> Result<Merge, RosterError> {
         let first = incoming.first().ok_or(RosterError::Gap)?;
         if incoming.windows(2).any(|w| w[1].parent != w[0].hash()) {
             return Err(RosterError::Gap);
@@ -323,11 +324,12 @@ impl Chain {
         }
         let b = self.rosters.iter().position(|r| r.hash() == base_hash).ok_or(RosterError::UnknownBase)?;
         let new = &incoming[j..];
-        let mut prev = &self.rosters[b];
+        // Each is checked with the rosters before it (those held up to the base, then the new ones before it), oldest first.
+        let mut history: Vec<Roster> = self.rosters[..=b].to_vec();
         for r in new {
-            r.verify(Some(prev))?;
-            check(prev, r)?;
-            prev = r;
+            r.verify(history.last())?;
+            check(&history, r)?;
+            history.push(r.clone());
         }
         let (mine, theirs) = (self.head(), new.last().expect("not empty"));
         let wins = match theirs.version.cmp(&mine.version) {

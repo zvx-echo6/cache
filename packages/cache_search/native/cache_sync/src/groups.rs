@@ -34,7 +34,7 @@ use crate::transport::GroupInviteReady;
 use crate::{ct_eq, now_ms, rns_dest_bytes, Inner, SyncEngine, NO_RETICULUM};
 use anyhow::{anyhow, bail, Context, Result};
 use cache_groups::notices::{self, Kind as NoticeKind, New as NewNotice, Target as NoticeTarget};
-use cache_groups::{apply, Approval, ApprovalKind, Chain, GroupId, GroupKey, GroupState, LeaveNote, Member, Op, PendingOp, Precision, Proofs, Roster, Saved, ShareState, NAME_MAX};
+use cache_groups::{apply, Approval, ApprovalKind, Chain, JoinConsent, GroupId, GroupKey, GroupState, LeaveNote, Member, Op, PendingOp, Precision, Proofs, Roster, Saved, ShareState, NAME_MAX};
 use cache_store::keys::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -283,7 +283,7 @@ impl Groups {
             .joining
             .into_iter()
             .filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
-            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name })
+            .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name, asks_in: None })
             .collect();
         let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
         // The names members gave, kept with each group, so a member this device is not linked to is named in what it shows.
@@ -456,6 +456,10 @@ struct JoinReq {
     /// [`withdraw_sig_bytes`], hex. Signed apart from `sig`, so an older host, which ignores this field, still reads it as a poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withdraw: Option<String>,
+    /// A device that waits on a code request and was told the group signs its consent to joining it with that request
+    /// ([`JoinConsent`]), hex: what lets the member that holds the request approve it itself. An older host ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consent: Option<String>,
 }
 
 /// What the signature of a withdrawal covers: a fixed prefix, the host's destination, the device and the request id.
@@ -580,12 +584,15 @@ pub(crate) fn check_identity(peer: &PublicKey, stored_dest: &str, reply: &[u8], 
     }
 }
 
-/// The proofs `g` holds and `approval`, for the change about to be made with it.
-fn proofs_with(g: &GroupState, approval: Option<&Approval>) -> Proofs {
+/// The proofs for a change made with `approval` (and, for a join, the joiner's `consent`).
+fn new_proofs(approval: Option<&Approval>, consent: Option<&JoinConsent>) -> Proofs {
+    Proofs { approvals: approval.into_iter().cloned().collect(), consents: consent.into_iter().cloned().collect(), ..Default::default() }
+}
+
+/// The proofs `g` holds and those of the change about to be made ([`new_proofs`]).
+fn proofs_with(g: &GroupState, approval: Option<&Approval>, consent: Option<&JoinConsent>) -> Proofs {
     let mut known = g.proofs.clone();
-    if let Some(a) = approval {
-        known.extend(&Proofs { approvals: vec![a.clone()], leaves: Vec::new() });
-    }
+    known.extend(&new_proofs(approval, consent));
     known
 }
 
@@ -613,6 +620,7 @@ fn farewell(g: &GroupState, dev: &PublicKey) -> Option<(Vec<Roster>, Proofs)> {
     let proofs = Proofs {
         approvals: g.proofs.approvals.iter().filter(|a| a.base < version && a.dev.map_or_else(|| names.contains(a.name.as_str()), |d| devs.contains(&d))).cloned().collect(),
         leaves: g.proofs.leaves.iter().filter(|l| l.version < version && devs.contains(&l.dev)).cloned().collect(),
+        consents: g.proofs.consents.iter().filter(|c| devs.contains(&c.dev)).cloned().collect(),
     };
     Some((given.to_vec(), proofs))
 }
@@ -851,12 +859,12 @@ fn rename_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
         let next = head.next(&name, head.epoch, head.members.clone(), &inner.device, now_ms());
         // Checked here as every member will check it (see `cache_groups::approval`): a change they would refuse is not made.
         if approval.is_some() && !inner.approvals_lax() {
-            proofs_with(g, approval).check(&head, &next).map_err(|_| anyhow!(NOT_FITTING))?;
+            proofs_with(g, approval, None).check_in(g.chain.rosters(), &next).map_err(|_| anyhow!(NOT_FITTING))?;
         }
         g.chain.push(next).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
         g.chain.trim(CHAIN_KEEP);
         if let Some(a) = approval {
-            g.proofs.extend(&Proofs { approvals: vec![a.clone()], leaves: Vec::new() });
+            g.proofs.extend(&Proofs::of_approval(a));
         }
         let version = g.chain.head().version;
         inner.groups.save(&s)?;
@@ -1122,7 +1130,7 @@ impl Inner {
             let mut known = g.proofs.clone();
             known.extend(proofs);
             let lax = self.approvals_lax();
-            let merged = g.chain.merge_checked(rosters, |p, r| if lax { Ok(()) } else { known.check(p, r) }).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+            let merged = g.chain.merge_checked(rosters, |h, r| if lax { Ok(()) } else { known.check_in(h, r) }).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
             if !merged.adopted {
                 return Ok(false);
             }
@@ -1446,12 +1454,17 @@ impl Inner {
                     let mut known = g.proofs.clone();
                     known.extend(&add.proofs);
                     let lax = self.approvals_lax();
-                    g.chain.merge_checked(chain.rosters(), |p, r| if lax { Ok(()) } else { known.check(p, r) }).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                    g.chain.merge_checked(chain.rosters(), |h, r| if lax { Ok(()) } else { known.check_in(h, r) }).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
                     g.keys.accept(add.key, &g.chain).map_err(|e| anyhow!("the group key was refused: {e}"))?;
                     g.chain.trim(CHAIN_KEEP);
                     g.proofs = known;
                 }
                 None => {
+                    // New to the group: the roster that added this device, and every one after it, is checked as every member checks a
+                    // roster (see `Proofs::check_from_member`; what came before it this device has nothing older to check against).
+                    if !self.approvals_lax() {
+                        add.proofs.check_from_member(chain.rosters(), &me).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                    }
                     let keys = cache_groups::KeyRing::from_keys(group, vec![add.key]);
                     let mut chain = chain;
                     chain.trim(CHAIN_KEEP);
@@ -1767,7 +1780,14 @@ impl Inner {
             sig = None;
         }
         let withdraw = request.filter(|_| withdraw).map(|id| hex(&self.device.sign(&withdraw_sig_bytes(&dest, &dev, id)).to_bytes()));
-        let body = serde_json::to_vec(&JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw })?;
+        // The group a waiting request is for, once the host said it: the consent to joining it with this request.
+        let consent = request.and_then(|id| {
+            let group = self.groups.joining.lock().unwrap().iter().find(|x| x.id == id).and_then(|x| x.asks_in)?;
+            Some(hex(&JoinConsent::sign(&self.device, group, id).sig))
+        });
+        #[cfg(feature = "test-hooks")]
+        let consent = consent.filter(|_| !self.dir.join("group-join-no-consent").exists());
+        let body = serde_json::to_vec(&JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw, consent })?;
         self.net.group_open_request(dest_hex, PATH_GROUP_JOIN, body).await
     }
 
@@ -1848,7 +1868,7 @@ impl Inner {
                 dev.verify(&withdraw_sig_bytes(&my_dest, &dev, poll), &cache_store::keys::Signature::from_bytes(&w)).map_err(|_| anyhow!("that request is not signed by the device it names"))?;
                 return self.withdraw_request(poll, dev);
             }
-            return self.join_poll(poll, dev);
+            return self.join_poll(poll, dev, req.consent.as_deref());
         }
         let proof = req.proof.to_ascii_lowercase();
         let right = |key: &[u8; 32]| ct_eq(join_proof(key, &my_dest, &fields).as_bytes(), proof.as_bytes());
@@ -1929,7 +1949,7 @@ impl Inner {
     /// Signs the next roster with `dev` in it (nothing changes when it is a member already) and gives back the rosters and the key, and
     /// when the membership the device has in the head began (its `added_at`: what an approved request's admission is bound to).
     #[allow(clippy::too_many_arguments)]
-    fn admit(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, by: Option<String>, approval: Option<&Approval>) -> Result<(Vec<u8>, u64)> {
+    fn admit(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, by: Option<String>, approval: Option<&Approval>, consent: Option<&JoinConsent>) -> Result<(Vec<u8>, u64)> {
         let me = self.device.public();
         let now = now_ms();
         let member = Member { dev, rid, vouch, admin: true, added_at: now, seniority: 0 };
@@ -1950,13 +1970,11 @@ impl Inner {
                 let applied = apply(&head, &[op], &[], &self.device, now).map_err(|err| anyhow!("could not make the new member list: {err}"))?.ok_or_else(|| anyhow!("nothing to add"))?;
                 // Checked here as every member will check it (see `cache_groups::approval`): an add they would refuse is not made.
                 if approval.is_some() && !self.approvals_lax() {
-                    proofs_with(g, approval).check(&head, &applied.roster).map_err(|_| anyhow!(NOT_FITTING))?;
+                    proofs_with(g, approval, consent).check_in(g.chain.rosters(), &applied.roster).map_err(|_| anyhow!(NOT_FITTING))?;
                 }
                 g.chain.push(applied.roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
                 g.chain.trim(CHAIN_KEEP);
-                if let Some(a) = approval {
-                    g.proofs.extend(&Proofs { approvals: vec![a.clone()], leaves: Vec::new() });
-                }
+                g.proofs.extend(&new_proofs(approval, consent));
             }
             let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
             let version = g.chain.head().version;
@@ -2107,12 +2125,12 @@ fn remove_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
         // or for another membership) is not made, so this device never rotates the key for a roster the others do not take.
         if approval.is_some() && !inner.approvals_lax() {
             if let Some(next) = apply(&head, std::slice::from_ref(&op), &[], &inner.device, now_ms()).map_err(|e| anyhow!("could not make the new member list: {e}"))? {
-                proofs_with(g, approval).check(&head, &next.roster).map_err(|_| anyhow!(NOT_FITTING))?;
+                proofs_with(g, approval, None).check_in(g.chain.rosters(), &next.roster).map_err(|_| anyhow!(NOT_FITTING))?;
             }
         }
         let (gone, rotated) = inner.commit_ops(g, &[op], &[])?.ok_or_else(|| anyhow!("nothing to remove"))?;
         if let Some(a) = approval {
-            g.proofs.extend(&Proofs { approvals: vec![a.clone()], leaves: Vec::new() });
+            g.proofs.extend(&Proofs::of_approval(a));
         }
         let (version, epoch) = (g.chain.head().version, g.chain.head().epoch);
         inner.groups.save(&s)?;
@@ -2496,7 +2514,7 @@ impl Inner {
             }
             let Some(change) = self.commit_ops(g, &[note.op()], &[])? else { bail!("the only admin of a group cannot leave it") };
             // The device's own note is the proof the other members check that it left.
-            g.proofs.extend(&Proofs { approvals: Vec::new(), leaves: vec![note.clone()] });
+            g.proofs.extend(&Proofs { leaves: vec![note.clone()], ..Default::default() });
             self.groups.save(&s)?;
             change
         };

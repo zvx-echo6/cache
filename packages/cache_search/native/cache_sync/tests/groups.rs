@@ -2991,10 +2991,10 @@ fn a_device_that_cancels_after_a_yes_it_had_not_heard_leaves_the_group_at_once()
     let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
     let r = call(&d, "group_join_code", json!({"code": code}));
     let req = r["request"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
-    wait("A holds the request", 60, || pending_at(&a, &req));
-    // D is off when A says yes: A adds it.
+    wait("B holds the request", 60, || pending_at(&b, &req));
+    // D is off when B says yes: A adds it. (A yes from A itself would wait for D's consent, which comes with its next poll.)
     d.close();
-    call(&a, "group_join_answer", json!({"request": req, "approve": true}));
+    call(&b, "group_join_answer", json!({"request": req, "approve": true}));
     wait("B lists four", 60, || members_of(&b, &g) == 4);
     // D comes back and cancels before it asks again (its first poll waits a few seconds).
     let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
@@ -3326,4 +3326,35 @@ fn after_a_restart_a_place_comes_back_only_with_its_members_signature() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(row_of(&b, &g, &a_id).is_none(), "{:?}", row_of(&b, &g, &a_id));
     b.close();
+}
+
+/// The member that made a code may let the joiner in itself only with the joiner's own signed consent to that request (every member
+/// checks it): a yes given before the consent came is held, and the device is let in when its next poll brings it. The joiner, new to
+/// the group, checks the roster that added it too.
+#[test]
+fn a_code_holder_lets_a_joiner_in_itself_only_with_the_joiners_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    strict(tmp.path(), &["a", "b", "c", "d"]);
+    let no_consent = tmp.path().join("d/group-join-no-consent");
+    std::fs::write(&no_consent, "").unwrap();
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let r = call(&d, "group_join_code", json!({"code": code}));
+    let req = r["request"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    call(&a, "group_join_answer", json!({"request": req, "approve": true}));
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    assert_eq!(members_of(&a, &g), 3, "held until D consents");
+    std::fs::remove_file(&no_consent).unwrap();
+    wait("A lets D in", 60, || members_of(&a, &g) == 4);
+    for (x, who) in [(&b, "B"), (&c, "C")] {
+        wait(&format!("{who} lists four"), 60, || members_of(x, &g) == 4);
+    }
+    wait("D holds the group", 60, || group_of(&d, &g).is_some());
+    for x in [a, b, c, d] {
+        x.close();
+    }
 }

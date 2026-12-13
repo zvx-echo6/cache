@@ -167,6 +167,12 @@ pub(super) struct Request {
     /// The admission is spent: the device left or was removed after it, so the request never gives the group again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spent: bool,
+    /// A code request: the device's signed consent to joining with it ([`JoinConsent`]'s signature, hex), from its polls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<String>,
+    /// A yes this device gave its own code request before the device's consent came: held, and carried out when it comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Approval>,
 }
 
 /// What a device keeps of its own side of the groups across a restart (`group-local.json`): the requests it made and waits on, the groups it
@@ -242,6 +248,8 @@ pub(super) struct Joining {
     pub state: &'static str,
     pub group: Option<String>,
     pub by_name: Option<String>,
+    /// The group the host said the request is for (not kept across a restart: the next answer says it again).
+    pub asks_in: Option<GroupId>,
 }
 
 fn load(p: &Path) -> std::io::Result<Vec<Request>> {
@@ -395,6 +403,8 @@ impl Inner {
             answered: None,
             admitted: None,
             spent: false,
+            consent: None,
+            held: None,
         }
     }
 
@@ -489,13 +499,13 @@ impl Inner {
         }
         let dev_s = dev.to_string();
         let found = self.groups.requests.lock().unwrap().iter().find(|r| r.host == me.to_string() && r.dev == dev_s && r.group == hex(&gid) && r.state == ReqState::Pending).cloned();
-        let reply = |r: &Request| json!({"wait": true, "request": r.id, "group_name": head.name, "expires": r.expires});
+        let reply = |r: &Request| json!({"wait": true, "request": r.id, "group": hex(&gid), "group_name": head.name, "expires": r.expires});
         if let Some(r) = found {
             return Ok(serde_json::to_vec(&reply(&r))?);
         }
         let targets = if kind == ReqKind::Join { self.others(gid, &[me, dev]) } else { self.approvers(gid, me, None) };
         if kind != ReqKind::Join && targets.is_empty() {
-            return self.admit(gid, dev, rid, vouch, name, None, None).map(|r| r.0);
+            return self.admit(gid, dev, rid, vouch, name, None, None, None).map(|r| r.0);
         }
         let mut r = self.new_request(gid, kind, &dev_s, name, "");
         r.rid = hex(&rid);
@@ -515,10 +525,13 @@ impl Inner {
     /// or, for an approved request, the group as it is now. The group is given only to the device the request was made for, and only
     /// while the membership the approval made stands (the same `added_at` and identity) and the admission is not spent: a device that was
     /// removed or left after it is told `expired`, and joining again needs a new request and a new approval.
-    pub(super) fn join_poll(self: &Arc<Self>, id: &str, dev: PublicKey) -> Result<Vec<u8>> {
+    pub(super) fn join_poll(self: &Arc<Self>, id: &str, dev: PublicKey, consent: Option<&str>) -> Result<Vec<u8>> {
         let me = self.device.public().to_string();
         self.expire_requests();
         let dev_s = dev.to_string();
+        if let Some(c) = consent {
+            self.take_consent(id, dev, c);
+        }
         let expired = || Ok(br#"{"expired":true}"#.to_vec());
         let my_name = self.saved.lock().unwrap().name.clone();
         let found = self.groups.requests.lock().unwrap().iter().find(|r| r.id == id && r.dev == dev_s && r.host == me && matches!(r.kind, ReqKind::Join | ReqKind::Add)).cloned();
@@ -528,11 +541,11 @@ impl Inner {
         let Some(g) = s.get(&gid) else { return expired() };
         let head = g.chain.head();
         match r.state {
-            ReqState::Pending => Ok(serde_json::to_vec(&json!({"wait": true, "request": r.id, "group_name": head.name, "expires": r.expires}))?),
+            ReqState::Pending => Ok(serde_json::to_vec(&json!({"wait": true, "request": r.id, "group": r.group, "group_name": head.name, "expires": r.expires}))?),
             ReqState::Rejected => Ok(serde_json::to_vec(&json!({"rejected": true, "by": r.by_name}))?),
             ReqState::Expired => expired(),
             // Approved a moment ago and still being carried out (or the change could not be made): nothing to give yet.
-            ReqState::Approved if r.admitted.is_none() && !r.spent => Ok(serde_json::to_vec(&json!({"wait": true, "request": r.id, "group_name": head.name, "expires": r.expires}))?),
+            ReqState::Approved if r.admitted.is_none() && !r.spent => Ok(serde_json::to_vec(&json!({"wait": true, "request": r.id, "group": r.group, "group_name": head.name, "expires": r.expires}))?),
             ReqState::Approved => {
                 let holds = !r.spent && r.admitted.is_some_and(|since| head.member(&dev).is_some_and(|m| m.added_at == since && hex(&m.rid) == r.rid));
                 if !holds {
@@ -541,6 +554,47 @@ impl Inner {
                 let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
                 Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs.clone(), names: names_to_give(g, &self.device.public(), &my_name) })?)
             }
+        }
+    }
+
+    /// A waiting device's consent to joining with request `id` (signed by it, checked here against the request's group): kept with the
+    /// request, and a yes held for it ([`Request::held`]) is carried out now.
+    fn take_consent(self: &Arc<Self>, id: &str, dev: PublicKey, c: &str) {
+        let me = self.device.public().to_string();
+        let held = {
+            let mut reqs = self.groups.requests.lock().unwrap();
+            let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev.to_string() && r.host == me && r.kind == ReqKind::Join && r.consent.is_none()) else { return };
+            let (Ok(gid), Ok(sig)) = (unhex::<16>(&r.group), unhex::<64>(c)) else { return };
+            if !(JoinConsent { group: gid, dev, req: id.to_string(), sig }).verify() {
+                return;
+            }
+            r.consent = Some(hex(&sig));
+            let held = (r.state == ReqState::Approved && r.admitted.is_none() && !r.spent).then(|| r.held.clone()).flatten().map(|a| (gid, a, r.clone()));
+            self.save_requests(&reqs);
+            held
+        };
+        let Some((gid, a, r)) = held else { return };
+        let consent = JoinConsent { group: gid, dev, req: id.to_string(), sig: unhex::<64>(c).unwrap_or([0; 64]) };
+        let done = match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
+            (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, Some(&a), Some(&consent)).map(|(_, since)| since),
+            _ => Err(anyhow!("the request does not say who the device is")),
+        };
+        let mut reqs = self.groups.requests.lock().unwrap();
+        if let Some(x) = reqs.iter_mut().find(|x| x.id == id) {
+            match &done {
+                Ok(since) => x.admitted = Some(*since),
+                Err(_) => {
+                    (x.state, x.by, x.by_name, x.decided, x.held) = (ReqState::Pending, None, None, None, None);
+                }
+            }
+        }
+        self.save_requests(&reqs);
+        drop(reqs);
+        if let Err(e) = done {
+            let mut data = self.request_data(&r);
+            data["error"] = json!(format!("{e:#}"));
+            self.record_activity(gid, "join_failed", data);
+            self.note(format!("Could not carry out the approved change (join): {e:#}"));
         }
     }
 
@@ -596,7 +650,7 @@ impl Inner {
                 Some(r)
             }
         };
-        let Some(r) = closed else { return self.join_poll(id, dev) };
+        let Some(r) = closed else { return self.join_poll(id, dev, None) };
         let Ok(gid) = unhex::<16>(&r.group) else { return Ok(br#"{"withdrawn":true}"#.to_vec()) };
         self.record_activity(gid, &format!("{}_withdrawn", r.kind.prefix()), self.request_data(&r));
         let info = json!({"req": r.id, "kind": r.kind.prefix(), "approve": false, "withdrawn": true, "by": "", "dev": r.dev, "name": r.name, "old": r.old, "host": r.host, "group_name": self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone())});
@@ -655,15 +709,28 @@ impl Inner {
         self.record_activity(gid, &format!("{}_{}", r.kind.prefix(), if approve { "approved" } else { "rejected" }), data);
         if approve {
             let done: Result<()> = match (r.kind, dev) {
+                // This device's own yes to a code request is good only with the device's consent to it: until that comes (with its next
+                // poll) the yes is held, and carried out then ([`Self::take_consent`]).
+                (ReqKind::Join, Some(_)) if r.consent.is_none() && approval.as_ref().is_some_and(|a| a.by == me) => {
+                    let mut reqs = self.groups.requests.lock().unwrap();
+                    if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id) {
+                        x.held = approval.clone();
+                    }
+                    self.save_requests(&reqs);
+                    Ok(())
+                }
                 (ReqKind::Join | ReqKind::Add, Some(dev)) => match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
-                    (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, approval.as_ref()).map(|(_, since)| {
+                    (Ok(rid), Ok(vouch)) => {
+                        let consent = r.consent.as_deref().and_then(|c| unhex::<64>(c).ok()).map(|sig| JoinConsent { group: gid, dev, req: r.id.clone(), sig });
+                        self.admit(gid, dev, rid, vouch, &r.name, None, approval.as_ref(), consent.as_ref()).map(|(_, since)| {
                         // The admission is bound to the membership just made: the device is given the group only while it stands.
                         let mut reqs = self.groups.requests.lock().unwrap();
                         if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id) {
                             x.admitted = Some(since);
                         }
                         self.save_requests(&reqs);
-                    }),
+                    })
+                    }
                     _ => Err(anyhow!("the request does not say who the device is")),
                 },
                 (ReqKind::Remove, Some(dev)) => remove_now(self, &json!({"group": r.group, "dev": dev.to_string()}), approval.as_ref()).map(|_| ()),
@@ -742,7 +809,7 @@ impl Inner {
                         let created = v.get("created").and_then(|x| x.as_u64()).unwrap_or_else(|| self.code_now());
                         let expires = v.get("expires").and_then(|x| x.as_u64()).unwrap_or(created + kind.window()).min(self.code_now() + kind.window());
                         let state = if self.code_now() >= expires { ReqState::Expired } else { ReqState::Pending };
-                        let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created, expires, state, by: None, by_name: None, decided: (state == ReqState::Expired).then_some(expires), answered: None, admitted: None, spent: false };
+                        let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created, expires, state, by: None, by_name: None, decided: (state == ReqState::Expired).then_some(expires), answered: None, admitted: None, spent: false, consent: None, held: None };
                         reqs.push(r.clone());
                         self.save_requests(&reqs);
                         (state == ReqState::Pending).then_some(r)
@@ -789,7 +856,7 @@ impl Inner {
                         None => {
                             // The question never arrived here: the answer still tells who answered.
                             let now = self.code_now();
-                            let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created: now, expires: now, state: if approve { ReqState::Approved } else { ReqState::Rejected }, by: Some(by.clone()), by_name: self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from)), decided: Some(now), answered: None, admitted: None, spent: false };
+                            let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created: now, expires: now, state: if approve { ReqState::Approved } else { ReqState::Rejected }, by: Some(by.clone()), by_name: self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from)), decided: Some(now), answered: None, admitted: None, spent: false, consent: None, held: None };
                             reqs.push(r.clone());
                             Some(r)
                         }
@@ -855,7 +922,7 @@ impl Inner {
     /// The device that asked to join, after the host said "wait": polls the host with the request id until it is answered.
     pub(super) fn start_joining(self: &Arc<Self>, dest: String, id: String, group_name: String, expires: u64) {
         let asked = now_ms();
-        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), dest: dest.clone(), asked, group_name, expires, state: "waiting", group: None, by_name: None });
+        self.groups.joining.lock().unwrap().push(Joining { id: id.clone(), dest: dest.clone(), asked, group_name, expires, state: "waiting", group: None, by_name: None, asks_in: None });
         self.groups.bump();
         self.save_local();
         self.spawn_join_poll(dest, id, expires, asked);
@@ -961,6 +1028,12 @@ impl Inner {
                 let v: Option<Value> = serde_json::from_slice(&reply).ok();
                 let flag = |k: &str| v.as_ref().and_then(|v| v.get(k)).cloned();
                 if flag("wait") == Some(json!(true)) {
+                    // The group the request is for, once the host says it: the next poll carries this device's consent to it.
+                    if let Some(g) = flag("group").and_then(|g| g.as_str().and_then(|g| unhex::<16>(g).ok())) {
+                        if let Some(x) = inner.groups.joining.lock().unwrap().iter_mut().find(|x| x.id == id) {
+                            x.asks_in = Some(g);
+                        }
+                    }
                     // (A host that does not know withdrawals reads one as a poll: the request runs out there by itself.)
                     continue;
                 }
