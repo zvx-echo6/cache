@@ -129,7 +129,7 @@ Future<void> openSharingAfterLayout(Future<void> layoutRead, Future<void> Functi
   try {
     await layoutRead;
   } catch (_) {
-    // not read: opened without the switch, as before it was saved
+    // LayoutState supplies Groups Off if its support folder could not be opened.
   }
   await open();
 }

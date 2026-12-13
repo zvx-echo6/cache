@@ -66,7 +66,11 @@ class IoAppFs implements AppFs {
   @override
   Future<String?> readString(AppRoot root, String path) async {
     final f = File(await _path(root, path));
-    return f.existsSync() ? f.readAsStringSync() : null;
+    try {
+      return f.readAsStringSync();
+    } on PathNotFoundException {
+      return null;
+    }
   }
 
   @override

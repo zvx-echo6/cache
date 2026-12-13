@@ -488,7 +488,7 @@ class _CacheAppState extends State<CacheApp> {
   late final SharingState sharing = SharingState(
     // Groups switched off here: the engine starts with Groups off, before anything goes out. Switched on: nothing is given, and the
     // engine keeps what it saved (an Off it took but the switch had not shown yet is then brought to the switch, never undone here).
-    groupsOffAtStart: () => layout.modulesSeeded && !layout.optionalOn(OptionalModule.groups) ? true : null,
+    groupsOffAtStart: () => layout.groupsOffAtStart,
     announceLocation: () => location.enabled && location.fixIsCurrent() ? location.fix : null,
     policy: policy,
     supportDir: () async => Directory(await appSupportPath()),

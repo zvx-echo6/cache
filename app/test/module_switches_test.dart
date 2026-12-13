@@ -27,6 +27,35 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
+  test('an unreadable layout keeps Groups off through first-start seeding', () async {
+    File('${dir.path}/layout.json').writeAsStringSync('{');
+    final reopened = await open();
+    expect(reopened.groupsOffAtStart, isTrue);
+    expect(reopened.optionalOn(OptionalModule.groups), isFalse);
+    reopened.seedModules({OptionalModule.ask, OptionalModule.groups});
+    expect(reopened.optionalOn(OptionalModule.ask), isTrue);
+    expect(reopened.optionalOn(OptionalModule.groups), isFalse);
+    reopened.setOptionalOn(OptionalModule.groups, true);
+    expect(reopened.optionalOn(OptionalModule.groups), isTrue);
+    reopened.dispose();
+  });
+
+  test('engine startup distinguishes an absent layout from a path it cannot read', () async {
+    expect(layout.groupsOffAtStart, isNull);
+    Directory('${dir.path}/layout.json').createSync();
+    final reopened = await open();
+    expect(reopened.groupsOffAtStart, isTrue);
+    reopened.dispose();
+
+    final path = '${dir.path}/unavailable';
+    File(path).createSync();
+    final unavailable = LayoutState(settingsDirOverride: Directory(path));
+    expect(unavailable.groupsOffAtStart, isTrue);
+    await expectLater(unavailable.init(), throwsA(isA<FileSystemException>()));
+    expect(unavailable.groupsOffAtStart, isTrue);
+    unavailable.dispose();
+  });
+
   test('before the first decision every module is on and nothing is hidden', () {
     expect(layout.modulesSeeded, isFalse);
     expect(layout.activeModules, ModuleId.values);
