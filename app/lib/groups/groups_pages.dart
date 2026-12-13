@@ -1608,6 +1608,8 @@ class _InviteDialogState extends State<_InviteDialog> {
       final r = await env.groups.sharing.answerGroupInvite(widget.invite.id, join: join);
       if (_cancelled) return _undo(r, nav);
       await env.groups.refresh();
+      // Cancel tapped during that refresh closed the dialog already: the join is undone all the same.
+      if (_cancelled) return _undo(r, nav);
       if (!mounted) return;
       nav.pop();
       if (r != null && r.pending) {

@@ -902,4 +902,33 @@ void main() {
     expect(h.fake.argsOf['group_join_answer']!.last, {'request': 'q1', 'approve': true});
     await h.dispose(tester);
   });
+
+  testWidgets('Cancel during the refresh after the join answered still undoes the join', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+    g.fake.name = 'Matt\'s Pixel';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    // The engine answers with the group (g9, not held before) and changes nothing else, so the refresh after the answer is this dialog's.
+    g.fake.joinGivesGroup = 'g9';
+    final refreshing = Completer<void>();
+    var answered = false;
+    g.fake.before = (method, args) async {
+      if (method == 'group_answer') answered = true;
+      if (method == 'groups' && answered && !refreshing.isCompleted) await refreshing.future;
+    };
+    await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+    await tester.tap(find.text('Join'));
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_answer']!.single['join'], isTrue, reason: 'the join answered; the refresh after it is held');
+    await tester.tap(find.text('Cancel'));
+    await g.settle(tester);
+    refreshing.complete();
+    await g.settle(tester);
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_leave']!.single['group'], 'g9', reason: 'the group it got is left');
+    expect(find.byType(GroupPage), findsNothing);
+    expect(find.text('page'), findsOneWidget);
+    await g.dispose(tester);
+  });
 }
