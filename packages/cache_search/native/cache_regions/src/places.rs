@@ -352,6 +352,42 @@ impl Inner {
         Ok(f)
     }
 
+    /// Stage voice overrides with the build's common file. CURRENT selects the matching sidecar and database together.
+    fn p_fetch_landmarks(&self, p: &PlacesPart, c: &Current, timeout: Duration) -> Result<()> {
+        let file = p.dir.join(&c.build).join(cache_places::voice::LANDMARK_FILE);
+        let clear = || match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::from(e)),
+        };
+        let (Some(path), Some(hash)) = (&c.landmark_places, &c.landmark_places_sha256) else {
+            return clear();
+        };
+        if std::fs::read(&file).is_ok_and(|raw| sha256_hex(&raw).eq_ignore_ascii_case(hash)) {
+            return Ok(());
+        }
+        if !self.may_use_network() {
+            return Err(Error::offline(NO_NETWORK));
+        }
+        let url = format!("{}{path}", p.base);
+        let bytes = match http::get(&self.agent, &url, timeout) {
+            Ok(bytes) => bytes,
+            Err(http::Fail::Status(404 | 410, _)) => return clear(),
+            Err(http::Fail::Net(m)) => return Err(Error::offline(m)),
+            Err(http::Fail::Status(_, m)) => return Err(Error::new("fetch_failed", m)),
+        };
+        let raw = if path.ends_with(".gz") {
+            gunzip(&bytes, MAX_COMMON).map_err(|e| Error::new("bad_response", format!("invalid gzip for {path}: {e}")))?
+        } else {
+            bytes
+        };
+        if !sha256_hex(&raw).eq_ignore_ascii_case(hash) {
+            return Err(Error::new("bad_response", format!("{path} does not match its checksum")));
+        }
+        write_whole(&file, &raw, self.seq())?;
+        Ok(())
+    }
+
     /// The places build on the device, with its index. With none yet, the newest is set up: current.json, the index and
     /// the common file are fetched, the database is created and `CURRENT` names it.
     pub(crate) fn p_ensure(&self, timeout: Duration) -> Result<(String, Arc<Index>)> {
@@ -372,6 +408,7 @@ impl Inner {
         let (c, common) = self.p_fetch_current(p, timeout)?;
         let idx = self.p_fetch_index(p, &c, timeout)?;
         let common_file = self.p_fetch_common(p, &c.build, &common, timeout)?;
+        self.p_fetch_landmarks(p, &c, timeout)?;
         let db = p.db_file(&c.build);
         remove_db_files(&db);
         let conn = merged::create(&db, &common_file).map_err(perr)?;
@@ -1008,6 +1045,10 @@ impl Inner {
             (st.p.build.clone(), !st.regions.iter().any(|r| r.has(PLACES)))
         };
         if dev.as_deref() == Some(c.build.as_str()) || none {
+            // An upgraded phone can already have all of this build's tiles.
+            if dev.as_deref() == Some(c.build.as_str()) {
+                self.p_fetch_landmarks(p, &c, REQUEST_TIMEOUT)?;
+            }
             let mut st = self.st();
             if none && dev.is_some() && dev.as_deref() != Some(c.build.as_str()) {
                 self.p_reset(&mut st)?;
@@ -1061,9 +1102,10 @@ impl Inner {
         }
         let idx = self.p_index_of(p, &target, REQUEST_TIMEOUT)?;
         let current = self.st().p.current.clone().filter(|c| c.build == target);
-        let common = current.ok_or_else(|| Error::offline(format!("current.json of {target} is not on this device")))?;
-        let common = common.check_places(TILE_SCHEMA).map_err(|m| Error::new("bad_response", m))?;
+        let current = current.ok_or_else(|| Error::offline(format!("current.json of {target} is not on this device")))?;
+        let common = current.check_places(TILE_SCHEMA).map_err(|m| Error::new("bad_response", m))?;
         let common_file = self.p_fetch_common(p, &target, &common, REQUEST_TIMEOUT)?;
+        self.p_fetch_landmarks(p, &current, REQUEST_TIMEOUT)?;
         let have = {
             let mut dbs = p.dbs();
             if !dbs.contains_key(&target) {

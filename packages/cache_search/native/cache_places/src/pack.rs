@@ -819,6 +819,6 @@ impl PackSet {
 }
 
 /// A build name as `CURRENT` holds it: a plain file name, nothing that leaves the folder.
-fn safe_name(b: &str) -> bool {
+pub(crate) fn safe_name(b: &str) -> bool {
     !b.is_empty() && b.len() <= 64 && !b.starts_with('.') && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')
 }

@@ -157,7 +157,15 @@ impl PackSet {
     /// The per-place landmark file in the merged database's folder, or None when there is none. Read when first asked and again
     /// when the file changes on disk (one stat per call).
     pub fn landmark_file(&self) -> Option<Arc<LandmarkFile>> {
-        let path = self.merged_dir()?.join(LANDMARK_FILE);
+        let dir = self.merged_dir()?;
+        // A downloaded sidecar belongs to the build named by CURRENT. Keep supporting the original loose file.
+        let path = std::fs::read_to_string(dir.join("CURRENT"))
+            .ok()
+            .map(|b| b.trim().to_owned())
+            .filter(|b| crate::pack::safe_name(b))
+            .map(|b| dir.join(b).join(LANDMARK_FILE))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| dir.join(LANDMARK_FILE));
         let stamp = crate::pack::fine_stamp(&path);
         let mut slot = self.landmarks.lock().unwrap_or_else(|e| e.into_inner());
         if slot.path.as_ref() != Some(&path) || slot.stamp != stamp {
