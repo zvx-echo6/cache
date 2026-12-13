@@ -589,6 +589,7 @@ void main() {
       'alerts.pop_up': SettingsGroupId.notifications,
       'alerts.quiet_hours': SettingsGroupId.notifications,
       'maps.layers_on': SettingsGroupId.maps,
+      'maps.voice_guidance': SettingsGroupId.maps,
       'ask.model': SettingsGroupId.ask,
       'ask.web_search': SettingsGroupId.ask,
     });

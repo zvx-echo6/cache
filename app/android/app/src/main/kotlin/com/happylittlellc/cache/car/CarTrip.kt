@@ -10,6 +10,8 @@ data class CarStep(
     val cue: String,
     val road: String?,
     val distanceM: Double,
+    /** The cue in the words that fit, longest first, with the cue as it is without a landmark last; empty: just [cue]. */
+    val cueVariants: List<String> = emptyList(),
 )
 
 /** A stop still ahead on the route (the phone's Add stop, or the car's). [number] is the one the turn card says when the stop
@@ -133,6 +135,7 @@ data class CarTrip(
                 cue = s["cue"] as? String ?: "",
                 road = (s["road"] as? String)?.takeIf { it.isNotBlank() },
                 distanceM = s["distanceM"].asDouble() ?: 0.0,
+                cueVariants = (s["cueVariants"] as? List<*>)?.filterIsInstance<String>()?.filter { it.isNotBlank() } ?: emptyList(),
             )
         }
     }

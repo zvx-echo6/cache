@@ -208,6 +208,18 @@ class SearchCore {
   Future<MapRoute> mapRouteById(String routeId) async => MapRoute.fromJson(
       ((await _call('mapRoute', {'request': {'route_id': routeId}})) as Map).cast<String, dynamic>());
 
+  /// The landmarks to name on a route (cs_map_voice_notes), as the core's JSON: `{"version": 1, "notes": [...]}`. [departEpochS] is
+  /// when the trip starts (Unix seconds): the core works out from it whether it is dark when each turn is reached. Places in
+  /// [hiddenPlaceIds] are never chosen.
+  Future<Map<String, dynamic>> mapVoiceNotes(MapRoute route, {required int departEpochS, String travel = 'drive', List<String> hiddenPlaceIds = const []}) async =>
+      ((await _call('mapVoiceNotes', {
+        'request': {
+          'route': route.raw,
+          'options': {'depart_epoch_s': departEpochS, 'travel': travel, 'hidden_place_ids': hiddenPlaceIds},
+        },
+      })) as Map)
+          .cast<String, dynamic>();
+
   /// Where a fix is on a route. Sends [route] too, so the core finds the route again after a restart.
   Future<MapProgress> mapProgress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset = false, double? offRouteM, int? offRouteFixes, bool sendRoute = false}) async =>
       MapProgress.fromJson(((await _call('mapProgress', {

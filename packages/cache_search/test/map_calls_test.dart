@@ -39,6 +39,12 @@ class MapFake extends FakeNative implements CsMapNative {
   }
 
   @override
+  String? mapVoiceNotes(int handle, String requestJson) {
+    mapCalls.add('voice_notes:$requestJson');
+    return mapReplies['voice_notes'];
+  }
+
+  @override
   String? placesList(int handle) => mapReplies['places'];
   @override
   String? placeSave(int handle, String placeJson) {
@@ -233,6 +239,14 @@ void main() {
       final r = e.mapRoute({'to': {'lat': 44.2, 'lon': -114.9}, 'mode': 'walk'});
       expect(r.routing, 'offroad');
       expect(n.mapCalls.last, startsWith('route:'));
+    });
+
+    test('voice notes: the request goes to the core and its JSON comes back as it is', () {
+      final n = MapFake()..mapReplies['voice_notes'] = jsonEncode({'version': 1, 'notes': []});
+      final e = SearchEngine.open(n, const []);
+      final out = e.mapVoiceNotesRaw({'route': {'route_id': 'r'}, 'options': {'depart_epoch_s': 5, 'travel': 'drive', 'hidden_place_ids': ['place:a']}});
+      expect(out, {'version': 1, 'notes': []});
+      expect(jsonDecode(n.mapCalls.last.substring('voice_notes:'.length))['options']['depart_epoch_s'], 5);
     });
 
     test('the core\'s error is raised from the thread or handle error', () {

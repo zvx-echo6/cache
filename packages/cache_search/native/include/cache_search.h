@@ -944,6 +944,15 @@ char *cs_map_search(cs_handle *h, const char *request_json);
 char *cs_places_refresh(cs_handle *h, const char *args_json);
 char *cs_map_route(cs_handle *h, const char *request_json);
 char *cs_map_progress(cs_handle *h, const char *request_json);
+/* cs_map_voice_notes: {"route": <a route object, as cs_map_route returns it>, "options": {"depart_epoch_s": <Unix seconds>, "travel"?:
+ *   "drive"|"bike"|"walk"|"offroad_drive"|"offroad_foot", "hidden_place_ids"?: ["place:..."]}}
+ *   The place worth naming at each turn and at the arrival, for the voice ("after the Shell, turn left"). Reads the places data of
+ *   the "places" section (not_configured without it); an off-road route gets no notes. Returns {"version": 1, "notes": [{"id",
+ *   "kind": "turn_landmark"|"arrival_landmark", "maneuver_index", "priority", "from_m", "to_m" (metres along the route between
+ *   which the note may be used), "phrase" ("the Shell"), "relation": "after"|"at"|"before"|"past", "side": "left"|"right"|null,
+ *   "daylight", "place": {"id","name","kind_id","brand","lat","lon"}}]}. At most one turn landmark per maneuver and one
+ *   arrival landmark per route; none when nothing qualifies. Free the result with cs_free_string. */
+char *cs_map_voice_notes(cs_handle *h, const char *request_json);
 
 /* --- videos (PeerTube; logic in the cache_video crate) ---
  *

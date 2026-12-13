@@ -5,6 +5,7 @@ import '../nav/nav_state.dart';
 import '../nav/street_names.dart';
 import '../nav/ui/lane_strip.dart';
 import '../nav/units.dart';
+import '../nav/voice_guidance/voice_scheduler.dart' show VoiceDisplay;
 import '../nav/elevation/elevation_profile.dart';
 import '../theme.dart';
 import 'car_overlay.dart';
@@ -48,7 +49,7 @@ Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading,
     'rerouting': nav.rerouting,
     if (position != null) 'position': {'lat': position.lat, 'lon': position.lon, 'heading': ?heading},
     if (nav.guiding && p != null && !nav.rerouting) ...{
-      'step': p.next == null ? null : carStep(p.next!, nav.fmt, lanes: lanesToShow(p.next!, nav.farStageM)),
+      'step': p.next == null ? null : carStep(p.next!, nav.fmt, lanes: nav.lanesFor(p.next!), landmark: nav.landmark),
       'then': p.then == null || (p.then!.isArrival && (p.next?.isArrival ?? false)) ? null : carStep(p.then!, nav.fmt),
       'currentRoad': p.current.isOffroad ? null : p.current.shownRoadName,
       'remainingM': p.remainingM,
@@ -67,15 +68,31 @@ Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading,
   };
 }
 
+/// The cue with the landmark ("Turn left onto Road 1 after the Shell"; "Your destination is on the right, just past the Shell"), then
+/// the cue as it is without one.
+List<String> carCueVariants(String cue, VoiceDisplay landmark) {
+  var base = cue.trim();
+  if (base.endsWith('.')) base = base.substring(0, base.length - 1);
+  if (base.isEmpty) return [cue];
+  final t = landmark.text;
+  final tail = t.isEmpty ? t : t[0].toLowerCase() + t.substring(1);
+  final sep = landmark.note.isArrivalLandmark ? ', ' : ' ';
+  return ['$base$sep$tail', cue];
+}
+
 /// One maneuver for the car: the turn picture (the same choice the phone's banner makes), the words, the road and how far.
 /// [lanes] are the lanes the phone shows under its banner for this maneuver at this moment (lanesToShow; none for the
 /// maneuver after next): `lanes` is then what the car draws, lane by lane, and `lanesLabel` the phone's words for them.
-Map<String, dynamic> carStep(ProgressManeuver m, Fmt fmt, {List<Lane> lanes = const []}) {
+Map<String, dynamic> carStep(ProgressManeuver m, Fmt fmt, {List<Lane> lanes = const [], VoiceDisplay? landmark}) {
   final turn = turnIconFor(m.type, offroad: m.isOffroad);
+  final cue = m.isOffroad ? _offroadCue(m, fmt) : m.shownInstruction;
   return {
     'turn': turn.name,
     'type': m.type,
-    'cue': m.isOffroad ? _offroadCue(m, fmt) : m.shownInstruction,
+    'cue': cue,
+    // The cue in the words that fit, longest first, for a host that shows the first that fits its panel (Android Auto CarText
+    // variants, CarPlay instructionVariants). With a landmark: the cue with it, then today's cue, which stays the last.
+    if (landmark != null && !m.isOffroad) 'cueVariants': carCueVariants(cue, landmark),
     'road': m.isOffroad ? null : m.shownRoadName,
     'distanceM': m.distanceM,
     'lanes': carLanes(lanes),

@@ -1,0 +1,2329 @@
+kind_id	title	place_count	day	night	spoken	by_brand	own_name	check_place
+restaurant	Restaurant	455842	2	2	restaurant	false	false	true
+park	Park	293483	2	0	park	false	false	true
+health_care	Health care	276152	0	0		false	false	true
+place_of_worship	Place of worship	270754	3	1	church	false	false	true
+christian_place_of_worship	Christian place of worship	260032	3	1	church	false	false	true
+real_estate_agent	Real estate agent	253264	0	0		false	false	true
+school	School	225389	2	1	school	false	false	true
+automotive_repair	Automotive repair	198994	1	1	auto shop	false	false	true
+historic_site	Historic site	196115	1	0		false	true	true
+fuel	Gas station	193757	3	3	gas station	true	false	false
+beauty_salon	Beauty salon	192950	1	1	salon	false	false	true
+fast_food	Fast food	191615	2	2	restaurant	true	false	true
+insurance_agency	Insurance agency	187773	0	0		false	false	true
+money_transfer_service	Money transfer service	166798	0	0		false	false	true
+real_estate_service	Real estate service	161939	0	0		false	false	true
+hair_salon	Hair salon	157752	1	1	salon	false	false	true
+doctors_office	Doctors office	146773	0	0		false	false	true
+contractor	Contractor	146717	0	0		false	false	true
+social_or_community_service	Social or community service	144553	0	0		false	false	true
+hotel	Hotel	138111	3	3	hotel	true	false	true
+mexican_restaurant	Mexican restaurant	134532	2	2	restaurant	false	false	true
+atm	Atm	133611	0	0		false	false	true
+financial_service	Financial service	119677	0	0		false	false	true
+gym	Gym	119451	2	2	gym	true	false	true
+dental_clinic	Dental clinic	115015	0	0		false	false	true
+cafe	Cafe	114668	1	1	cafe	false	false	true
+professional_service	Professional service	111780	0	0		false	false	true
+pharmacy	Pharmacy	108262	2	2	pharmacy	true	false	true
+government_office	Government office	107480	1	0		false	false	true
+convenience_store	Convenience store	104231	2	2	convenience store	true	false	true
+bank	Bank	102342	2	2	bank	true	false	true
+convenience	Convenience	101504	2	2	convenience store	true	false	true
+peak	Peak	100123	0	0		false	false	true
+legal_service	Legal service	97589	0	0		false	false	true
+attorney_or_law_firm	Attorney or law firm	95355	0	0		false	false	true
+grocery_store	Grocery store	92742	2	2	grocery store	true	false	true
+bar	Bar	91699	1	2	bar	false	false	true
+auto_dealer	Auto dealer	91665	3	2	car dealership	true	false	false
+party_and_event_planning	Party and event planning	90779	0	0		false	false	true
+pizza_restaurant	Pizza restaurant	88410	2	2	pizza place	true	false	true
+barber	Barber	87862	1	1	barber shop	false	false	true
+shopping	Shopping	85895	1	1		false	false	true
+parking	Parking	78916	1	1	parking lot	false	false	true
+nail_salon	Nail salon	77383	1	1	nail salon	false	false	true
+campground	Campground	77049	1	0	campground	false	true	true
+chiropractic	Chiropractic	75923	0	0		false	false	true
+clothing_store	Clothing store	75524	1	1	clothing store	true	false	true
+accountant	Accountant	75229	0	0		false	false	true
+post_office	Post office	75215	2	1	post office	false	false	true
+farm	Farm	75055	1	0	farm	false	false	true
+bank_or_credit_union	Bank or credit union	74293	2	2	bank	true	false	true
+spa	Spa	72324	1	1	spa	false	false	true
+religious_organization	Religious organization	71242	0	0		false	false	true
+corporate_or_business_office	Corporate or business office	70699	0	0		false	false	true
+software_development	Software development	70256	0	0		false	false	false
+hospital	Hospital	70005	3	3	hospital	false	false	false
+building_or_construction_service	Building or construction service	69571	0	0		false	false	true
+outpatient_care_facility	Outpatient care facility	69059	1	1	clinic	false	false	true
+lake	Lake	69007	2	0	lake	false	true	true
+bakery	Bakery	65938	1	1	bakery	false	false	true
+auto_parts_store	Auto parts store	65296	2	2	auto parts store	true	false	true
+coffee_shop	Coffee shop	65090	2	2	coffee shop	true	false	true
+flowers_and_gifts_store	Flowers and gifts store	63956	1	1	flower shop	false	false	true
+picnic_shelter	Picnic shelter	63919	1	0		false	false	true
+fast_food_restaurant	Fast food restaurant	63844	2	2	restaurant	true	false	true
+manufacturer	Manufacturer	61530	1	0	factory	false	false	true
+massage_therapy	Massage therapy	60134	0	0		false	false	true
+business_consulting	Business consulting	59383	0	0		false	false	false
+building_supply_store	Building supply store	58642	3	2	hardware store	true	false	true
+physical_therapy	Physical therapy	57744	0	0		false	false	true
+mobile_phone_store	Mobile phone store	57187	1	1	phone store	true	false	true
+home_service	Home service	56701	0	0		false	false	false
+clothes	Clothes	55930	1	1	clothing store	true	false	true
+fire_station	Fire station	55720	2	2	fire station	false	false	false
+grave_yard	Grave yard	55107	2	0	cemetery	false	false	true
+counseling	Counseling	54072	0	0		false	false	false
+elementary_school	Elementary school	53090	2	1	school	false	false	false
+furniture_store	Furniture store	52840	2	1	furniture store	false	false	true
+lodging	Lodging	51771	2	2	hotel	false	false	true
+car_repair	Car repair	51547	1	1	auto shop	false	false	true
+baptist_place_of_worship	Baptist place of worship	51492	3	1	church	false	false	true
+charity_organization	Charity organization	51491	0	0		false	false	true
+hairdresser	Hairdresser	51286	1	1	hair salon	false	false	true
+hvac_service	Hvac service	50968	0	0		false	false	true
+supermarket	Supermarket	50516	2	2	supermarket	true	false	false
+college_university	College university	49730	2	1	college	false	true	true
+industrial_equipment_manufacturer	Industrial equipment manufacturer	49700	1	0		false	false	true
+general_dentistry	General dentistry	49354	0	0		false	false	true
+veterinarian	Veterinarian	48527	1	1	vet clinic	false	false	true
+retirement_home	Retirement home	48447	2	1	retirement home	false	false	true
+engineering_service	Engineering service	48403	0	0		false	false	true
+self_storage_facility	Self storage facility	47981	2	2	storage facility	true	false	false
+propane_supplier	Propane supplier	47677	1	0		false	false	true
+library	Library	47071	2	1	library	false	false	true
+preschool	Preschool	46549	1	0	preschool	false	false	true
+home_health_care	Home health care	46336	0	0		false	false	false
+hardware_store	Hardware store	44604	2	2	hardware store	true	false	true
+roofing	Roofing	44582	0	0		false	false	true
+jewelry_store	Jewelry store	43907	1	1	jewelry store	false	false	true
+nature_reserve	Nature reserve	43852	1	0	nature reserve	false	true	true
+car_wash	Car wash	43468	2	2	car wash	false	false	false
+information_technology_company	Information technology company	43278	0	0		false	false	false
+womens_clothing_store	Womens clothing store	43108	1	1	clothing store	true	false	true
+property_management	Property management	41971	0	0		false	false	true
+beauty	Beauty	41868	1	1	beauty store	true	false	true
+auto_body_shop	Auto body shop	41632	1	0	body shop	false	false	true
+b2b_service	B2b service	41568	0	0		false	false	false
+community_and_government	Community and government	41488	0	0		false	false	true
+truck_rental_service	Truck rental service	41145	1	1	truck rental	true	false	true
+printing_service	Printing service	41130	1	0	print shop	false	false	true
+employment_agency	Employment agency	41008	0	0		false	false	true
+martial_arts_club	Martial arts club	40526	1	1	martial arts studio	false	false	true
+optometry	Optometry	40001	0	0		false	false	true
+it_service_and_computer_repair	It service and computer repair	39479	1	0	computer repair	false	false	true
+spring	Spring	39479	0	0		false	false	true
+plumbing	Plumbing	39083	0	0		false	false	true
+discount_store	Discount store	38815	2	2	discount store	true	false	true
+pitch	Pitch	38750	1	0	sports field	false	false	true
+seafood_restaurant	Seafood restaurant	38599	2	2	seafood restaurant	false	false	true
+travel_service	Travel service	38293	0	0		false	false	false
+trusts	Trusts	38244	0	0		false	false	false
+shelter_unspecified	Shelter (type not stated)	37782	0	0		false	false	true
+information	Information	37571	0	0		false	false	true
+tattoo_and_piercing	Tattoo and piercing	37107	1	1	tattoo shop	false	false	true
+electrician	Electrician	36259	0	0		false	false	true
+art_gallery	Art gallery	35166	1	1	art gallery	false	false	true
+tire_dealer_and_repair	Tire dealer and repair	35113	2	2	tire shop	true	false	true
+used_auto_dealer	Used auto dealer	34579	2	2	car lot	false	false	true
+american_restaurant	American restaurant	34298	2	2	restaurant	false	false	true
+liquor_store	Liquor store	34201	2	2	liquor store	false	false	true
+arts_and_entertainment	Arts and entertainment	34095	0	0		false	false	true
+sports_and_recreation	Sports and recreation	33931	0	0		false	false	true
+ice_cream_shop	Ice cream shop	33784	1	1	ice cream shop	true	false	true
+dance_studio	Dance studio	33687	1	1	dance studio	false	false	true
+civic_organization	Civic organization	33578	0	0		false	false	true
+freight_and_cargo_service	Freight and cargo service	33569	1	0		false	false	true
+interior_design	Interior design	33306	0	0		false	false	true
+clinic	Medical clinic	32729	1	1	clinic	false	false	true
+landscaping	Landscaping	32663	0	0		false	false	true
+drinking_water	Drinking water tap	32551	0	0		false	false	false
+public_health_clinic	Public health clinic	32298	1	1	health clinic	false	false	true
+memorial	Memorial	32208	1	0	memorial	false	true	true
+marketing_agency	Marketing agency	32029	0	0		false	false	false
+dentist	Dentist	31916	0	0		false	false	true
+apartment	Apartment	31885	0	0		false	false	true
+sandwich_shop	Sandwich shop	31692	1	1	sandwich shop	true	false	true
+key_and_locksmith	Key and locksmith	31405	1	0		false	false	true
+police	Police station	31360	2	2	police station	false	false	true
+mortgage_lender	Mortgage lender	31089	0	0		false	false	true
+department_store	Department store	31020	3	3	department store	true	false	true
+nursery_and_gardening_store	Nursery and gardening store	30971	2	1	garden center	false	false	true
+courier_and_delivery_service	Courier and delivery service	30890	0	0		true	false	true
+funeral_service	Funeral service	30827	2	1	funeral home	false	false	true
+motel	Motel	30721	2	2	motel	true	false	false
+shoe_store	Shoe store	30460	1	1	shoe store	true	false	true
+electronics_store	Electronics store	30458	2	2	electronics store	true	false	true
+burger_restaurant	Burger restaurant	30449	2	2	burger place	true	false	true
+pet_groomer	Pet groomer	30392	1	0	pet groomer	false	false	true
+trailhead	Trailhead	30367	1	0	trailhead	false	false	true
+obstetrics_and_gynecology	Obstetrics and gynecology	30124	0	0		false	false	true
+medical_spa	Medical spa	29711	0	0		false	false	true
+bar_and_grill_restaurant	Bar and grill restaurant	29408	2	2	restaurant	false	false	true
+advertising_agency	Advertising agency	29340	0	0		false	false	false
+car	Car	29251	3	3	car dealership	true	false	true
+second_hand_store	Second hand store	29022	1	1	thrift store	false	false	true
+tax_service	Tax service	28981	1	1		true	false	true
+pediatric_clinic	Pediatric clinic	28751	0	0		false	false	true
+mortgage_broker	Mortgage broker	28521	0	0		false	false	true
+variety_store	Variety store	28457	2	2	dollar store	true	false	true
+golf_course	Golf course	28122	2	0	golf course	false	true	true
+music_venue	Music venue	28044	1	2		false	false	true
+museum	Museum	27824	2	1	museum	false	true	true
+financial_advising	Financial advising	27500	0	0		false	false	false
+metal_fabricator	Metal fabricator	27324	1	0		false	false	true
+auto_insurance	Auto insurance	27156	0	0		false	false	true
+fitness_centre	Fitness centre	27083	2	2	gym	true	false	true
+automotive_service	Automotive service	26775	2	1	auto shop	true	false	true
+sporting_goods_store	Sporting goods store	26725	2	2	sporting goods store	true	false	true
+beach	Beach	26617	2	0	beach	false	true	true
+chinese_restaurant	Chinese restaurant	26495	1	1		false	false	true
+naturopathic_medicine	Naturopathic medicine	26448	0	0		false	false	false
+auto_detailing	Auto detailing	26213	1	0		false	false	true
+family_practice	Family practice	25677	0	0		false	false	true
+travel_and_transportation	Travel and transportation	25628	0	0		false	false	true
+artwork	Artwork	25504	1	0		false	true	true
+shopping_mall	Shopping mall	25322	3	3	mall	false	true	false
+education	Education	24929	0	0		false	false	true
+taco_restaurant	Taco restaurant	24716	2	2	taco shop	true	false	true
+dry_cleaning	Dry cleaning	24628	1	1	dry cleaner	false	false	true
+rental_kiosk	Rental kiosk	24445	0	0		false	false	true
+sport_or_fitness_facility	Sport or fitness facility	24423	2	1	sports center	false	true	true
+behavioral_or_mental_health_clinic	Behavioral or mental health clinic	24416	0	0		false	false	true
+pub	Pub	24281	1	2	pub	false	false	true
+italian_restaurant	Italian restaurant	24043	1	1		false	false	true
+pet_store	Pet store	24037	2	2	pet store	true	false	true
+antique_store	Antique store	23950	1	0	antique store	false	false	true
+storage_facility	Storage facility	23934	2	2	storage facility	true	false	true
+laundromat	Laundromat	23846	1	1	laundromat	false	false	true
+shipping_center	Shipping center	23838	1	1		true	false	true
+home_developer	Home developer	23506	0	0		false	false	true
+day_care_preschool	Day care preschool	22944	1	0	daycare	false	false	true
+roman_catholic_place_of_worship	Roman catholic place of worship	22850	3	2	church	false	false	true
+river	River	22826	2	0	river	false	true	true
+social_facility	Social facility	22824	1	0		false	false	true
+florist	Florist	22732	1	1	florist	false	false	true
+barbecue_restaurant	Barbecue restaurant	22579	2	2	barbecue restaurant	false	false	true
+sports_centre	Sports centre	22577	2	1	sports center	false	true	true
+fashion_boutique	Fashion boutique	22565	1	1	boutique	false	false	true
+high_school	High school	22413	3	1	high school	false	false	false
+home_cleaning	Home cleaning	22371	0	0		false	false	false
+machine_shop	Machine shop	22101	1	0	machine shop	false	false	true
+holiday_rental_home	Holiday rental home	21973	0	0		false	false	false
+rental_service	Rental service	21861	1	1	rental store	false	false	true
+kindergarten	Kindergarten	21092	1	0	school	false	false	true
+gift_shop	Gift shop	20956	1	1	gift shop	false	false	true
+butcher_shop	Butcher shop	20663	1	1	butcher shop	false	false	true
+orthopedics	Orthopedics	20454	0	0		false	false	true
+tobacco_shop	Tobacco shop	20235	1	1	smoke shop	false	false	true
+mobile_phone	Mobile phone	20233	1	1	phone store	true	false	true
+attraction	Attraction	20114	1	0		false	true	true
+towing_service	Towing service	20065	0	0		false	false	true
+swimming_pool	Swimming pool	19914	1	0	pool	false	false	true
+arts_crafts_and_hobby_store	Arts crafts and hobby store	19872	2	2	craft store	true	false	true
+internal_medicine	Internal medicine	19827	0	0		false	false	true
+yoga_studio	Yoga studio	19803	1	1	yoga studio	false	false	true
+car_parts	Car parts	19712	2	2	auto parts store	true	false	true
+car_rental_service	Car rental service	19697	1	1	car rental	true	false	true
+sushi_restaurant	Sushi restaurant	19624	1	1	sushi restaurant	false	false	true
+farmers_market	Farmers market	19558	1	0	farmers market	false	false	true
+cardiology	Cardiology	19516	0	0		false	false	true
+pest_control_service	Pest control service	19450	0	0		false	false	true
+fueling_station	Fueling station	19361	3	3	gas station	true	false	true
+camp_pitch	Camp pitch	18853	0	0		false	false	false
+chicken_restaurant	Chicken restaurant	18718	2	2	chicken restaurant	true	false	true
+laboratory_testing	Laboratory testing	18704	0	0		true	false	true
+alcohol	Alcohol	18530	2	2	liquor store	false	false	true
+psychology	Psychology	18518	0	0		false	false	false
+skin_care_and_makeup	Skin care and makeup	18316	1	1		false	false	true
+smoothie_juice_bar	Smoothie juice bar	18280	1	1	smoothie shop	true	false	true
+doctors	Doctors	18144	0	0		false	false	true
+painting	Painting	18099	0	0		false	false	false
+acupuncture	Acupuncture	17943	0	0		false	false	true
+b2b_business_management_service	B2b business management service	17893	0	0		false	false	false
+caterer	Caterer	17523	0	0		false	false	true
+aerodrome	Aerodrome	17376	2	1	airfield	false	true	true
+architectural_designer	Architectural designer	17272	0	0		false	false	false
+appliance_store	Appliance store	17040	2	2	appliance store	false	false	true
+eyewear_store	Eyewear store	17021	1	1		true	false	true
+food_truck_stand	Food truck stand	16956	1	0		false	false	true
+community_center	Community center	16918	2	1	community center	false	false	true
+mountain	Mountain	16886	0	0		false	true	true
+surgery	Surgery	16874	0	0		false	false	true
+playground	Playground	16751	1	0	playground	false	false	true
+community_centre	Community centre	16678	2	1	community center	false	false	true
+home_improvement_store	Home improvement store	16655	3	3	home improvement store	true	false	false
+carpet_store	Carpet store	16618	1	1	carpet store	false	false	true
+credit_union	Credit union	16394	2	2	credit union	false	false	true
+animal_or_pet_service	Animal or pet service	16353	0	0		false	false	true
+personal_injury_law	Personal injury law	16259	0	0		false	false	false
+townhall	Townhall	16167	2	1	town hall	false	false	true
+garbage_collection_service	Garbage collection service	15857	0	0		false	false	true
+tire_shop	Tire shop	15612	2	1	tire shop	true	false	true
+orthodontics	Orthodontics	15603	0	0		false	false	true
+bed_and_breakfast	Bed and breakfast	15393	1	0		false	false	true
+dermatology	Dermatology	15362	0	0		false	false	true
+podiatry	Podiatry	15339	0	0		false	false	true
+day_spa	Day spa	15322	1	1		false	false	true
+print_media	Print media	15287	0	0		false	false	true
+tree_service	Tree service	15252	0	0		false	false	false
+architect	Architect	15200	0	0		false	false	false
+music_school	Music school	15096	1	0		false	false	true
+garage_door_service	Garage door service	15069	0	0		false	false	true
+ice_cream	Ice cream	14996	1	1	ice cream shop	true	false	true
+beauty_supply_store	Beauty supply store	14963	1	1		true	false	true
+sport_league	Sport league	14858	0	0		false	false	false
+web_designer	Web designer	14696	0	0		false	false	false
+private_school	Private school	14652	2	1	school	false	false	true
+divorce_and_family_law	Divorce and family law	14634	0	0		false	false	false
+youth_organization	Youth organization	14633	0	0		false	false	true
+winery	Winery	14576	2	1	winery	false	false	true
+sign_making	Sign making	14565	1	0		false	false	true
+furniture	Furniture	14489	2	1	furniture store	false	false	true
+sports_bar	Sports bar	14216	2	2	sports bar	false	false	true
+courthouse	Courthouse	14180	3	1	courthouse	false	false	true
+child_care_and_day_care	Child care and day care	14139	1	0	daycare	false	false	true
+campus_building	Campus building	14132	1	1		false	true	true
+gift	Gift	14097	1	1	gift shop	false	false	true
+tutoring_service	Tutoring service	14074	0	0		false	false	true
+fitness_trainer	Fitness trainer	13972	0	0		false	false	false
+delicatessen	Delicatessen	13898	1	1	deli	false	false	true
+equestrian_facility	Equestrian facility	13874	2	0	stables	false	false	true
+medical_supply_store	Medical supply store	13751	1	0		false	false	true
+package_locker	Package locker	13736	0	0		false	false	true
+nursing	Nursing	13660	0	0		false	false	true
+vitamin_and_supplement_store	Vitamin and supplement store	13556	1	1	vitamin store	true	false	true
+breakfast_and_brunch_restaurant	Breakfast and brunch restaurant	13534	2	1	restaurant	false	false	true
+masonry_concrete	Masonry concrete	13534	0	0		false	false	true
+storage_rental	Storage rental	13464	2	1	storage facility	true	false	false
+warehouse_club_store	Warehouse club store	13392	3	3	warehouse store	true	false	false
+brewery	Brewery	13328	2	1	brewery	false	false	true
+diner	Diner	13316	2	2	diner	false	false	true
+agricultural_service	Agricultural service	13272	0	0		false	false	true
+monument	Monument	13265	1	1	monument	false	true	true
+t_shirt_printing_service	T shirt printing service	13123	1	0		false	false	true
+dessert_shop	Dessert shop	13115	1	1	dessert shop	false	false	true
+resort	Resort	12932	2	2	resort	false	true	true
+commercial_real_estate	Commercial real estate	12901	0	0		false	false	false
+fashion_accessories_store	Fashion accessories store	12900	1	1		false	false	true
+airport	Airport	12881	3	3	airport	false	true	true
+pawn_shop	Pawn shop	12650	1	1	pawn shop	false	false	true
+auto_glass_service	Auto glass service	12634	1	0		false	false	true
+home_goods_store	Home goods store	12512	2	2	home store	true	false	true
+travel_agent	Travel agent	12480	0	0		false	false	true
+bookstore	Bookstore	12455	1	1	bookstore	false	false	true
+japanese_restaurant	Japanese restaurant	12404	1	1	restaurant	false	false	true
+telecommunications_service	Telecommunications service	12250	0	0		true	false	true
+fire_protection_service	Fire protection service	12202	0	0		false	false	true
+animal_shelter	Animal shelter	12084	1	0	animal shelter	false	false	true
+medical_service_organization	Medical service organization	12049	0	0		false	false	true
+veterinary	Veterinary	12019	1	1	vet	false	false	true
+truck_repair	Truck repair	11982	2	1	truck repair shop	false	false	true
+smoke_and_vape_store	Smoke and vape store	11895	1	1	smoke shop	false	false	true
+motor_freight_trucking	Motor freight trucking	11811	1	0		false	false	true
+rv_park	Rv park	11761	2	1	RV park	false	false	true
+shop	Shop	11757	1	1	store	false	false	true
+commercial_industrial	Commercial industrial	11747	1	0		false	false	true
+lodge	Lodge	11713	1	1	lodge	false	false	true
+cleaning_service	Cleaning service	11696	0	0		false	false	false
+neurology	Neurology	11474	0	0		false	false	true
+assisted_living_facility	Assisted living facility	11418	2	1	senior living	false	false	true
+bicycle_rental	Bicycle rental	11377	1	0	bike rental	false	false	true
+event_venue	Event venue	11349	1	1	event venue	false	false	true
+jewelry	Jewelry	11316	1	1	jewelry store	false	false	true
+countertop_installation	Countertop installation	11304	0	0		false	false	true
+pentecostal_place_of_worship	Pentecostal place of worship	11265	2	1	church	false	false	true
+driving_school	Driving school	11193	0	0		false	false	true
+psychotherapy	Psychotherapy	11180	0	0		false	false	false
+steakhouse	Steakhouse	11090	2	2	steakhouse	true	false	true
+auto_customization	Auto customization	11089	1	1	auto shop	false	false	true
+garden	Garden	11066	1	0	garden	false	true	true
+marina	Marina	11047	2	1	marina	false	false	true
+public_school	Public school	11035	2	1	school	false	false	false
+ev_charging_station	Ev charging station	10927	1	1	charging station	false	false	true
+geographic_entities	Geographic entities	10906	0	0		false	false	true
+photography_service	Photography service	10889	0	0		false	false	true
+office_supply_store	Office supply store	10828	2	2	office supply store	true	false	false
+donut_shop	Donut shop	10826	2	2	donut shop	true	false	true
+tanning_salon	Tanning salon	10820	1	1	tanning salon	false	false	true
+mens_clothing_store	Mens clothing store	10814	1	1	clothing store	true	false	true
+graphic_designer	Graphic designer	10813	0	0		false	false	false
+town_hall	Town hall	10761	2	1	town hall	false	false	true
+middle_school	Middle school	10751	2	1	school	false	false	false
+shoes	Shoes	10747	1	1	shoe store	true	false	true
+pediatric_dentistry	Pediatric dentistry	10628	0	0		false	false	true
+motorcycle_dealer	Motorcycle dealer	10610	2	2	motorcycle dealer	true	false	true
+builder	Builder	10588	0	0		false	false	true
+wholesaler	Wholesaler	10530	1	0		false	false	true
+plastic_and_reconstructive_surgery	Plastic and reconstructive surgery	10527	0	0		false	false	true
+recycling_center	Recycling center	10505	2	0	recycling center	false	false	true
+food_and_beverage_store	Food and beverage store	10483	1	1	store	false	false	true
+check_cashing_payday_loans	Check cashing payday loans	10376	1	1	check cashing store	true	false	true
+party_supply_store	Party supply store	10372	2	2	party store	true	false	true
+psychiatry	Psychiatry	10360	0	0		false	false	false
+hair_supply_store	Hair supply store	10323	1	1	beauty supply store	true	false	true
+criminal_defense_law	Criminal defense law	10289	0	0		false	false	false
+gastroenterology	Gastroenterology	10243	0	0		false	false	true
+motorcycle_repair	Motorcycle repair	10182	1	0	motorcycle shop	false	false	true
+hardware	Hardware	10163	2	1	hardware store	true	false	true
+charging_station	Charging station	10151	1	1	charging station	true	false	true
+oncology	Oncology	10133	0	0		false	false	true
+theatre	Theatre	10121	2	2	theater	false	true	true
+laboratory	Laboratory	10116	0	0		false	false	true
+viewpoint	Viewpoint	10113	1	0	scenic overlook	false	false	true
+amusement_park	Amusement park	10094	3	2	amusement park	false	true	true
+doityourself	Doityourself	10088	3	3	hardware store	true	false	true
+specialty_school	Specialty school	10075	1	0		false	false	true
+childrens_clothing_store	Childrens clothing store	10068	1	1	clothing store	true	false	true
+music_production	Music production	10068	0	0		false	false	false
+cocktail_bar	Cocktail bar	10031	1	2	bar	false	false	true
+vision_or_eye_care_clinic	Vision or eye care clinic	9973	0	0		false	false	true
+tattoo	Tattoo	9970	1	1	tattoo shop	false	false	true
+chemist	Chemist	9933	2	2	pharmacy	true	false	true
+bus_station	Bus station	9925	1	1	bus station	false	false	true
+cabin	Cabin	9924	0	0		false	false	true
+gun_and_ammo_store	Gun and ammo store	9916	1	1	gun store	false	false	true
+specialty_foods_store	Specialty foods store	9916	1	1		false	false	true
+mobile_home_park	Mobile home park	9856	1	0	trailer park	false	false	true
+pilates_studio	Pilates studio	9846	1	1		false	false	true
+event_photography_service	Event photography service	9755	0	0		false	false	false
+weight_loss_center	Weight loss center	9749	0	0		false	false	true
+lounge	Lounge	9697	0	0		false	false	true
+history_museum	History museum	9691	2	1	museum	false	true	true
+indian_restaurant	Indian restaurant	9668	1	1	Indian restaurant	false	false	true
+stadium_arena	Stadium arena	9636	3	3	stadium	false	true	false
+radio_station	Radio station	9584	0	0		false	false	true
+dialysis_clinic	Dialysis clinic	9550	1	1	dialysis center	true	false	true
+metal_supplier	Metal supplier	9549	1	0		false	false	true
+safety_equipment_store	Safety equipment store	9545	1	0		false	false	true
+musical_instrument_store	Musical instrument store	9485	1	1	music store	true	false	true
+bike_store	Bike store	9475	1	1	bike shop	false	false	true
+latin_american_restaurant	Latin american restaurant	9440	1	1	restaurant	false	false	true
+hearing_aid_store	Hearing aid store	9425	1	1	hearing aid store	true	false	true
+carpenter	Carpenter	9340	0	0		false	false	false
+cosmetic_dentistry	Cosmetic dentistry	9281	0	0		false	false	true
+abuse_and_addiction_treatment_center	Abuse and addiction treatment center	9246	0	0		false	false	true
+toy_store	Toy store	9243	1	1	toy store	false	false	true
+movie_theater	Movie theater	9188	3	3	movie theater	true	false	true
+vocational_and_technical_school	Vocational and technical school	9167	2	1	school	false	true	true
+thai_restaurant	Thai restaurant	9133	1	1	restaurant	false	false	true
+health_food_store	Health food store	9115	1	1	health food store	false	false	true
+pet	Pet	9091	2	2	pet store	true	false	true
+laundry	Laundry	9061	1	1	laundromat	false	false	true
+bridal_shop	Bridal shop	9039	1	1	bridal shop	false	false	true
+nutrition_service	Nutrition service	9026	0	0		false	false	false
+video_and_video_game_rental	Video and video game rental	9026	1	1	video store	false	false	true
+carpet_cleaning	Carpet cleaning	9024	0	0		false	false	false
+gardener	Gardener	9015	0	0		false	false	false
+optician	Optician	8983	1	1	optician	true	false	true
+candy_store	Candy store	8922	1	1	candy store	false	false	true
+skate_park	Skate park	8898	1	0	skate park	false	false	true
+appliance_repair_service	Appliance repair service	8872	0	0		false	false	true
+home_inspector	Home inspector	8809	0	0		false	false	false
+flooring_contractor	Flooring contractor	8711	0	0		false	false	true
+investment_management_company	Investment management company	8707	0	0		false	false	false
+cosmetics_and_fragrance_store	Cosmetics and fragrance store	8581	1	1	beauty store	true	false	true
+urology	Urology	8555	0	0		false	false	true
+notary_public	Notary public	8517	0	0		false	false	false
+chemical_plant	Chemical plant	8471	3	2	chemical plant	false	false	true
+telecommunications_company	Telecommunications company	8459	0	0		true	false	true
+b2b_marketing_consultant	B2b marketing consultant	8419	0	0		false	false	false
+lumber_store	Lumber store	8417	2	1	lumber yard	false	false	true
+beer_wine_spirits_store	Beer wine spirits store	8306	2	2	liquor store	false	false	true
+dog_park	Dog park	8267	1	0	dog park	false	false	true
+outdoor_store	Outdoor store	8249	2	2	outdoor store	true	false	true
+security_service	Security service	8248	0	0		false	false	false
+warehouse	Warehouse	8228	2	1	warehouse	false	false	true
+auction_house	Auction house	8222	1	0	auction house	false	false	true
+tyres	Tyres	8201	2	1	tire shop	true	false	true
+oil_change_station	Oil change station	8162	2	2	oil change	true	false	false
+janitorial_service	Janitorial service	8157	0	0		false	false	false
+sewing_and_alterations	Sewing and alterations	8151	1	0	tailor	false	false	true
+sports	Sports	8137	2	2	sporting goods store	true	false	true
+senior_citizen_service	Senior citizen service	8105	0	0		false	false	true
+installment_loans	Installment loans	8057	1	1	loan office	true	false	true
+condominium	Condominium	8045	1	0		false	false	true
+livestock_breeder	Livestock breeder	8031	0	0		false	false	true
+theatre_venue	Theatre venue	8031	2	2	theater	false	true	true
+art_school	Art school	7972	1	0	art school	false	false	true
+broadcasting_media_production	Broadcasting media production	7901	0	0		false	false	true
+ambulance_or_ems_service	Ambulance or ems service	7841	1	1	ambulance station	false	false	true
+childcare	Childcare	7824	1	0	daycare	false	false	true
+ophthalmology	Ophthalmology	7786	0	0		false	false	true
+baseball_field	Baseball field	7707	2	1	baseball field	false	false	true
+produce_store	Produce store	7694	1	1	produce market	false	false	true
+diagnostic_imaging	Diagnostic imaging	7605	0	0		false	false	true
+dance_club	Dance club	7591	1	2	nightclub	false	false	true
+stationery	Stationery	7517	1	1	office supply store	false	false	true
+cannabis_dispensary	Cannabis dispensary	7460	1	1	dispensary	false	false	true
+slipway	Slipway	7455	1	0	boat ramp	false	false	true
+car_window_tinting	Car window tinting	7447	1	0		false	false	true
+gymnastics_center	Gymnastics center	7434	1	0	gym	false	false	true
+distribution_service	Distribution service	7415	1	0	warehouse	false	false	true
+surgery_center	Surgery center	7415	1	0	surgery center	false	false	true
+college	College	7407	2	1	college	false	true	true
+bankruptcy_law	Bankruptcy law	7395	0	0		false	false	false
+building	Building	7380	1	0		false	false	true
+pet_boarding	Pet boarding	7374	1	0	kennel	false	false	true
+bowling_alley	Bowling alley	7370	2	2	bowling alley	false	false	false
+tour_operator	Tour operator	7367	0	0		false	false	true
+social_and_human_service	Social and human service	7365	0	0		false	false	true
+events_venue	Events venue	7333	2	1	event hall	false	false	true
+mattress_store	Mattress store	7325	2	2	mattress store	true	false	true
+train_station	Train station	7314	2	2	train station	false	false	true
+massage	Massage	7300	0	0		false	false	true
+pool_cleaning	Pool cleaning	7273	0	0		false	false	false
+excavation_service	Excavation service	7248	0	0		false	false	true
+fabric_store	Fabric store	7248	1	1	fabric store	false	false	true
+video_game_store	Video game store	7222	1	1	game store	true	false	true
+glass_and_mirror_sales_service	Glass and mirror sales service	7166	1	0		false	false	true
+hospice	Hospice	7162	1	0	hospice	false	false	true
+mover	Mover	7120	0	0		false	false	true
+paint_store	Paint store	7111	2	2	paint store	true	false	true
+flooring_store	Flooring store	7109	2	1	flooring store	false	false	true
+publisher	Publisher	7105	0	0		false	false	true
+waxing	Waxing	7090	1	1		false	false	true
+personal_or_beauty_service	Personal or beauty service	7082	1	1		false	false	true
+audiology	Audiology	7056	0	0		false	false	true
+labor_union	Labor union	7036	0	0		false	false	true
+environmental_conservation_organization	Environmental conservation organization	6972	0	0		false	false	true
+immigration_law	Immigration law	6937	0	0		false	false	false
+recreational_vehicle_dealer	Recreational vehicle dealer	6900	3	2	RV dealer	false	false	false
+language_school	Language school	6848	0	0		false	false	true
+waterfall	Waterfall	6797	1	0	waterfall	false	true	true
+paving_contractor	Paving contractor	6732	0	0		false	false	true
+bridge	Bridge	6728	3	2	bridge	false	false	true
+handyman	Handyman	6695	0	0		false	false	false
+shooting_range	Shooting range	6683	1	0	shooting range	false	false	true
+disability_services_and_support_organization	Disability services and support organization	6660	0	0		false	false	true
+historic	Historic	6644	1	0		false	false	true
+military_site	Military site	6640	1	1		false	true	true
+performing_arts_venue	Performing arts venue	6615	2	2	theater	false	true	true
+vietnamese_restaurant	Vietnamese restaurant	6605	1	1	restaurant	false	false	true
+oral_and_maxillofacial_surgery	Oral and maxillofacial surgery	6591	0	0		false	false	true
+books	Books	6587	1	1	bookstore	false	false	true
+camera_and_photography_store	Camera and photography store	6587	1	1		false	false	true
+land_surveying	Land surveying	6580	0	0		false	false	false
+security_systems	Security systems	6571	0	0		false	false	true
+caravan_site	Caravan site	6528	2	1	RV park	false	false	true
+boat_dealer	Boat dealer	6522	2	1	boat dealer	false	false	true
+cinema	Cinema	6514	3	3	movie theater	true	false	true
+casino	Casino	6503	3	3	casino	false	true	true
+lawn_service	Lawn service	6502	0	0		false	false	false
+water_utility_provider	Water utility provider	6493	0	0		false	false	true
+shipping_or_delivery_service	Shipping or delivery service	6481	0	0		true	false	true
+fence_and_gate_sales_service	Fence and gate sales service	6441	1	0		false	false	true
+fire_and_water_damage_restoration	Fire and water damage restoration	6439	0	0		false	false	true
+appraisal_service	Appraisal service	6401	0	0		false	false	false
+tobacco	Tobacco	6378	1	1	smoke shop	false	false	true
+bubble_tea_shop	Bubble tea shop	6354	1	1		false	false	true
+mediterranean_restaurant	Mediterranean restaurant	6305	1	1	restaurant	false	false	true
+furniture_assembly	Furniture assembly	6296	0	0		false	false	false
+hobby_shop	Hobby shop	6254	1	1	hobby shop	false	false	true
+fishing_charter	Fishing charter	6193	0	0		false	false	true
+boundary_stone	Boundary stone	6181	0	0		false	false	true
+dog_trainer	Dog trainer	6177	0	0		false	false	true
+food_delivery_service	Food delivery service	6172	0	0		false	false	false
+second_hand_clothing_store	Second hand clothing store	6153	1	1	thrift store	false	false	true
+ear_nose_and_throat	Ear nose and throat	6140	0	0		false	false	true
+university	University	6109	2	1	university	false	true	true
+helipad	Helipad	6079	0	0		false	false	true
+plastics_company	Plastics company	6056	0	0		false	false	true
+life_insurance	Life insurance	6055	0	0		false	false	false
+lighting_store	Lighting store	6031	1	2	lighting store	false	false	true
+social_centre	Social centre	6013	1	1	community center	false	false	true
+damage_restoration	Damage restoration	5986	0	0		false	false	true
+fireworks_store	Fireworks store	5956	2	1	fireworks store	false	false	true
+investing	Investing	5956	0	0		false	false	false
+computer_store	Computer store	5938	1	1	computer store	false	false	true
+cannabis	Cannabis	5905	1	2	dispensary	false	false	true
+electric_utility_provider	Electric utility provider	5898	0	0		false	false	true
+hunting_and_fishing_store	Hunting and fishing store	5867	2	2	outdoor store	true	false	true
+trade	Trade	5858	1	1	supply store	false	false	true
+funeral_directors	Funeral directors	5822	2	1	funeral home	false	false	true
+bicycle	Bicycle	5770	1	1	bike shop	false	false	true
+bail_bonds_service	Bail bonds service	5713	1	1		false	false	true
+guest_house	Guest house	5702	1	0		false	false	true
+primary_care_or_general_clinic	Primary care or general clinic	5693	0	0		false	false	true
+mall	Mall	5671	3	3	mall	false	true	false
+uniform_store	Uniform store	5659	1	1		false	false	true
+truck_dealer	Truck dealer	5653	3	2	truck dealer	true	false	false
+b2b_scientific_lab	B2b scientific lab	5651	0	0		false	false	true
+cannabis_clinic	Cannabis clinic	5645	0	0		false	false	true
+agriculture	Agriculture	5593	0	0		false	false	true
+national_park	National park	5564	2	0	park	false	true	true
+car_rental	Car rental	5554	1	1	car rental	true	false	true
+life_coach	Life coach	5539	0	0		false	false	false
+asian_restaurant	Asian restaurant	5516	1	1	restaurant	false	false	true
+station	Station	5503	2	2	train station	false	true	true
+trailer_dealer	Trailer dealer	5436	2	1	trailer dealer	false	false	true
+music_and_dvd_store	Music and dvd store	5423	1	1	music store	false	false	true
+wine_bar	Wine bar	5395	1	1	wine bar	false	false	true
+electronic_equipment_supplier	Electronic equipment supplier	5380	0	0		false	false	true
+radiology	Radiology	5378	0	0		false	false	true
+windows_installation	Windows installation	5378	0	0		false	false	true
+pain_management	Pain management	5364	0	0		false	false	true
+race_track	Race track	5347	2	1	race track	false	true	true
+electronics	Electronics	5344	1	1	electronics store	false	false	true
+asian_fusion_restaurant	Asian fusion restaurant	5336	1	1	restaurant	false	false	true
+second_hand	Second hand	5332	1	1	thrift store	false	false	true
+specialized_health_care	Specialized health care	5326	0	0		false	false	true
+wellness_service	Wellness service	5279	0	0		false	false	true
+commercial_printer	Commercial printer	5267	1	0		false	false	true
+industrial_company	Industrial company	5266	1	0		false	false	true
+food_bank	Food bank	5260	1	0	food bank	false	false	true
+limo_service	Limo service	5239	0	0		false	false	true
+machine_and_tool_rental	Machine and tool rental	5224	2	1	equipment rental	true	false	true
+boat_service	Boat service	5198	1	0		false	false	true
+health_coaching	Health coaching	5197	0	0		false	false	false
+food_beverage_distributor	Food beverage distributor	5182	1	0		false	false	true
+department_of_motor_vehicles	Department of motor vehicles	5139	2	0	DMV	false	false	true
+mobile_phone_repair	Mobile phone repair	5104	1	1		false	false	true
+soccer_field	Soccer field	5076	1	0	soccer field	false	false	true
+food_and_drink	Food and drink	5056	1	1		false	false	true
+b2b_water_treatment_service	B2b water treatment service	5020	0	0		false	false	true
+gallery	Gallery	4996	1	0	gallery	false	false	true
+internet_marketing_service	Internet marketing service	4994	0	0		false	false	false
+complementary_and_alternative_medicine	Complementary and alternative medicine	4981	0	0		false	false	true
+ruins	Ruins	4981	1	0	ruins	false	true	true
+makeup_artist	Makeup artist	4967	0	0		false	false	false
+auto_restoration_service	Auto restoration service	4966	1	0		false	false	true
+coworking_space	Coworking space	4953	0	0		false	false	true
+marketplace	Marketplace	4914	2	1	market	false	true	true
+reproductive_perinatal_and_womens_care	Reproductive perinatal and womens care	4888	0	0		false	false	true
+beauty_product_supplier	Beauty product supplier	4802	1	1		false	false	true
+pet_breeder	Pet breeder	4800	0	0		false	false	false
+private_association	Private association	4800	0	0		false	false	true
+b2b_oil_and_gas	B2b oil and gas	4793	0	0		false	false	true
+lingerie_store	Lingerie store	4776	1	1		true	false	true
+stadium	Stadium	4772	3	2	stadium	false	true	true
+garden_centre	Garden centre	4762	2	1	garden center	false	false	true
+wedding_planning	Wedding planning	4742	0	0		false	false	false
+chicken_wings_restaurant	Chicken wings restaurant	4718	2	2	wings restaurant	true	false	true
+money_lender	Money lender	4714	1	1	loan store	true	false	true
+septic_service	Septic service	4690	0	0		false	false	true
+addiction_rehabilitation_center	Addiction rehabilitation center	4675	0	0		false	false	true
+cosmetics	Cosmetics	4664	1	1	beauty store	true	false	true
+supplier_or_distributor	Supplier or distributor	4655	0	0		false	false	true
+paint	Paint	4636	1	1	paint store	true	false	true
+butcher	Butcher	4619	1	1	butcher shop	false	false	true
+allergy_and_immunology	Allergy and immunology	4614	0	0		false	false	true
+antiques	Antiques	4608	1	1	antique store	false	false	true
+electrical_supply_store	Electrical supply store	4598	1	1	electrical supply	false	false	true
+gutter_service	Gutter service	4591	0	0		false	false	false
+housing_authority	Housing authority	4580	0	0		false	false	true
+flea_market	Flea market	4571	2	0	flea market	false	false	true
+home_decor_store	Home decor store	4571	1	1	home store	true	false	true
+arcade	Arcade	4559	1	1	arcade	false	false	true
+mobile_phone_accessory_store	Mobile phone accessory store	4554	1	1	phone store	false	false	true
+speech_therapy	Speech therapy	4531	0	0		false	false	false
+charity	Charity	4485	1	1	thrift store	true	false	true
+cultural_center	Cultural center	4474	2	1	cultural center	false	true	true
+bed	Bed	4468	1	1	mattress store	true	false	true
+urgent_care_clinic	Urgent care clinic	4427	2	2	urgent care	false	false	true
+freight_forwarding_agency	Freight forwarding agency	4418	0	0		false	false	true
+granite_supplier	Granite supplier	4418	1	0		false	false	true
+it_consultant	It consultant	4396	0	0		false	false	false
+party_equipment_rental	Party equipment rental	4373	1	0		false	false	true
+private_investigation	Private investigation	4365	0	0		false	false	false
+vending_machine	Vending machine	4362	0	0		false	false	false
+recycling	Recycling	4361	0	0		false	false	true
+internet_service_provider	Internet service provider	4335	0	0		false	false	true
+cosmetology_school	Cosmetology school	4317	1	1	beauty school	false	false	true
+educational_service	Educational service	4292	0	0		false	false	true
+forestry_service	Forestry service	4289	0	0		false	false	true
+endodontics	Endodontics	4284	0	0		false	false	true
+biotechnology_company	Biotechnology company	4259	0	0		false	false	true
+landscape_architect	Landscape architect	4252	0	0		false	false	false
+clothing_rental	Clothing rental	4249	1	1		false	false	true
+korean_restaurant	Korean restaurant	4241	1	1	restaurant	false	false	true
+comfort_food_restaurant	Comfort food restaurant	4230	2	2	restaurant	false	false	true
+taxidermist	Taxidermist	4230	1	0		false	false	true
+b2b_energy_and_utility_service	B2b energy and utility service	4227	0	0		false	false	true
+media_news_company	Media news company	4209	0	0		false	false	true
+cabinet_sales_service	Cabinet sales service	4202	1	0	cabinet store	false	false	true
+gastropub	Gastropub	4195	2	2	pub	false	false	true
+picnic_site	Picnic site	4194	0	0		false	false	true
+laundry_service	Laundry service	4164	0	0		false	false	true
+welder	Welder	4159	0	0		false	false	true
+rehabilitation_center	Rehabilitation center	4150	1	1	rehab center	false	false	true
+hardware_home_and_garden_store	Hardware home and garden store	4145	3	3	hardware store	true	false	true
+theatrical_production	Theatrical production	4133	0	0		false	false	true
+hot_dog_restaurant	Hot dog restaurant	4132	1	1	hot dog stand	false	false	true
+medical_research_institute	Medical research institute	4127	1	1		false	false	true
+e_commerce_service	E commerce service	4100	0	0		false	false	false
+sportswear_store	Sportswear store	4096	1	1		true	false	true
+texmex_restaurant	Texmex restaurant	4092	2	2	restaurant	false	false	true
+wills_trusts_and_probate	Wills trusts and probate	4085	0	0		false	false	false
+boxing_class	Boxing class	4079	0	0		false	false	true
+dive_bar	Dive bar	4079	1	2	bar	false	false	true
+occupational_therapy	Occupational therapy	4074	0	0		false	false	false
+hair_stylist	Hair stylist	4062	0	0		false	false	true
+saddle	Saddle	4044	0	0		false	false	true
+buffet_restaurant	Buffet restaurant	4003	2	2	buffet	false	false	true
+mobile_home_dealer	Mobile home dealer	3993	2	1	mobile home dealer	false	false	false
+well_drilling	Well drilling	3993	0	0		false	false	true
+bagel_shop	Bagel shop	3990	1	1	bagel shop	false	false	true
+beer_bar	Beer bar	3985	1	2	bar	false	false	true
+chalet	Chalet	3952	0	0		false	false	true
+anglican_or_episcopal_place_of_worship	Anglican or episcopal place of worship	3935	3	1	church	false	false	true
+civil_engineer	Civil engineer	3930	0	0		false	false	false
+costume_store	Costume store	3929	1	1	costume store	false	false	true
+pulmonology	Pulmonology	3929	0	0		false	false	true
+energy_company	Energy company	3928	0	0		false	false	true
+endocrinology	Endocrinology	3922	0	0		false	false	true
+public_bookcase	Public bookcase	3917	0	0		false	false	false
+junkyard	Junkyard	3914	2	0	junkyard	false	false	true
+religious_school	Religious school	3914	2	1	school	false	false	true
+tennis_court	Tennis court	3892	1	0	tennis courts	false	false	true
+arts_centre	Arts centre	3887	2	1	arts center	false	true	true
+hair_removal	Hair removal	3880	0	0		false	false	true
+deli	Deli	3870	1	1	deli	false	false	true
+pharmaceutical_company	Pharmaceutical company	3866	0	0		false	false	true
+sports_medicine	Sports medicine	3865	0	0		false	false	true
+t_shirt_store	T shirt store	3861	1	1	T-shirt shop	false	false	true
+toilets	Toilets	3855	0	0		false	false	true
+bathroom_remodeling	Bathroom remodeling	3807	0	0		false	false	true
+public_relations	Public relations	3797	0	0		false	false	false
+educational_facility	Educational facility	3774	1	1	school	false	false	true
+public_plaza	Public plaza	3767	2	1	plaza	false	true	true
+anesthesiology	Anesthesiology	3751	0	0		false	false	false
+b2b_advertising_and_marketing_service	B2b advertising and marketing service	3750	0	0		false	false	false
+dojo	Dojo	3731	1	1	martial arts studio	false	false	true
+door_sales_service	Door sales service	3728	0	0		false	false	false
+brake_service_and_repair	Brake service and repair	3715	2	1	auto shop	true	false	true
+water_park	Water park	3707	3	1	water park	false	true	true
+marriage_or_relationship_counseling	Marriage or relationship counseling	3705	0	0		false	false	false
+window_treatment_store	Window treatment store	3674	1	1	blinds store	false	false	true
+kitchen_remodeling	Kitchen remodeling	3654	0	0		false	false	true
+session_photography_service	Session photography service	3651	0	0		false	false	true
+copyshop	Copyshop	3596	1	1	print shop	true	false	true
+craft	Craft	3594	1	1	craft store	false	false	true
+orthopedic_surgery	Orthopedic surgery	3575	0	0		false	false	true
+protestant_place_of_worship	Protestant place of worship	3562	3	1	church	false	false	true
+boot_camp	Boot camp	3542	0	0		false	false	true
+trophy_store	Trophy store	3510	1	1	trophy shop	false	false	true
+pastry	Pastry	3509	1	1	bakery	false	false	true
+e_cigarette	E cigarette	3483	1	1	vape shop	false	false	true
+fairgrounds	Fairgrounds	3468	2	1	fairgrounds	false	true	true
+homeless_shelter	Homeless shelter	3452	1	0		false	false	true
+nutrition_supplements	Nutrition supplements	3443	1	1	vitamin store	true	false	true
+greek_restaurant	Greek restaurant	3439	1	1	restaurant	false	false	true
+b2b_surgical_appliances_and_supplies	B2b surgical appliances and supplies	3438	0	0		false	false	true
+studio	Studio	3437	0	0		false	false	true
+political_organization	Political organization	3434	0	0		false	false	true
+confectionery	Confectionery	3432	1	1	candy store	false	false	true
+shoe_repair	Shoe repair	3416	1	0	shoe repair	false	false	true
+laser_hair_removal	Laser hair removal	3415	0	0		false	false	true
+caribbean_restaurant	Caribbean restaurant	3414	1	1	restaurant	false	false	true
+airline	Airline	3410	0	0		false	false	false
+taxi_service	Taxi service	3396	0	0		false	false	true
+car_stereo_store	Car stereo store	3390	1	1	car stereo store	false	false	true
+tea_room	Tea room	3373	1	1	tea room	false	false	true
+prenatal_and_perinatal_care	Prenatal and perinatal care	3371	0	0		false	false	true
+wholesale	Wholesale	3359	1	1		false	false	true
+nephrology	Nephrology	3337	0	0		false	false	true
+pet_sitting	Pet sitting	3331	0	0		false	false	false
+public_utility	Public utility	3319	0	0		false	false	true
+art	Art	3309	1	1	art gallery	false	false	true
+b2b_hospital_equipment_and_supplies	B2b hospital equipment and supplies	3297	0	0		false	false	true
+pressure_washing	Pressure washing	3295	0	0		false	false	false
+pizza_delivery_service	Pizza delivery service	3230	1	1	pizza place	true	false	true
+hostel	Hostel	3221	1	1	hostel	false	false	true
+bottled_water_company	Bottled water company	3218	0	0		false	false	true
+masonry_contractor	Masonry contractor	3218	0	0		false	false	true
+rental	Rental	3214	1	1	rental store	false	false	true
+tailor	Tailor	3214	1	1	tailor	false	false	true
+distillery	Distillery	3203	2	1	distillery	false	false	true
+cottage	Cottage	3199	0	0		false	false	false
+pet_grooming	Pet grooming	3188	1	1	pet groomer	false	false	true
+temp_agency	Temp agency	3172	0	0		false	false	true
+houseware	Houseware	3168	1	1	home goods store	false	false	true
+vending_machine_supplier	Vending machine supplier	3167	0	0		false	false	true
+frozen_yogurt_shop	Frozen yogurt shop	3165	1	1	frozen yogurt shop	true	false	true
+public_transit_facility_or_service	Public transit facility or service	3162	1	1		false	false	true
+auditorium	Auditorium	3158	1	1	auditorium	false	true	true
+swimming_instructor	Swimming instructor	3156	0	0		false	false	false
+packing_supply_store	Packing supply store	3154	1	1	shipping store	true	false	true
+b2b_cleaning_and_waste_management	B2b cleaning and waste management	3152	0	0		false	false	true
+office_cleaning	Office cleaning	3150	0	0		false	false	false
+interior_decoration	Interior decoration	3145	1	1	decor store	false	false	true
+agricultural_cooperative	Agricultural cooperative	3129	2	1	co-op	false	false	true
+passport_and_visa_service	Passport and visa service	3124	0	0		false	false	true
+salad_bar	Salad bar	3116	1	1	salad place	true	false	true
+outlet_store	Outlet store	3099	1	1	outlet store	true	false	true
+family_counseling	Family counseling	3097	0	0		false	false	false
+beverage_supplier	Beverage supplier	3073	0	0		false	false	true
+prosthetics	Prosthetics	3072	0	0		false	false	true
+motorsports_store	Motorsports store	3064	1	1		false	false	true
+kitchen_and_bath_store	Kitchen and bath store	3037	1	1	kitchen and bath store	false	false	true
+horse_boarding	Horse boarding	3031	1	0	stables	false	false	true
+pawnbroker	Pawnbroker	3028	1	1	pawn shop	false	false	true
+flight_school	Flight school	3026	0	0		false	false	true
+dj_service	Dj service	2998	0	0		false	false	false
+shaved_ice_shop	Shaved ice shop	2997	1	1	shaved ice stand	false	false	true
+southern_american_restaurant	Southern american restaurant	2991	2	2	restaurant	false	false	true
+plastic_manufacturer	Plastic manufacturer	2989	1	0	factory	false	false	true
+jewish_place_of_worship	Jewish place of worship	2963	2	1	synagogue	false	false	true
+prison	Prison	2956	3	2	prison	false	false	true
+horse_riding	Horse riding	2952	1	0	stables	false	false	true
+b2b_promotional_products_and_services	B2b promotional products and services	2947	0	0		false	false	true
+sport_or_recreation_club	Sport or recreation club	2942	1	1	club	false	false	true
+french_restaurant	French restaurant	2921	1	1	restaurant	false	false	true
+automation_service	Automation service	2891	0	0		false	false	true
+blood_and_plasma_donation_center	Blood and plasma donation center	2891	1	1	plasma center	true	false	true
+video_film_production	Video film production	2891	0	0		false	false	true
+government_department	Government department	2890	0	0		false	false	true
+periodontics	Periodontics	2885	0	0		false	false	true
+jail_or_prison	Jail or prison	2878	3	2	jail	false	false	true
+event_technology_service	Event technology service	2853	0	0		false	false	true
+powder_coating_service	Powder coating service	2853	1	0		false	false	true
+health_insurance_office	Health insurance office	2848	0	0		false	false	true
+comic_books_store	Comic books store	2844	1	1	comic shop	false	false	true
+disc_golf_course	Disc golf course	2842	0	0		false	false	true
+dairy_farm	Dairy farm	2839	2	0	dairy farm	false	false	true
+media_agency	Media agency	2837	0	0		false	false	false
+recording_and_rehearsal_studio	Recording and rehearsal studio	2833	0	0		false	false	true
+chocolatier	Chocolatier	2832	1	1	chocolate shop	false	false	true
+chimney_sweep	Chimney sweep	2827	0	0		false	false	false
+video_games	Video games	2825	1	1	game store	true	false	true
+restaurant_equipment_and_supply	Restaurant equipment and supply	2821	1	0		false	false	true
+transmission_repair	Transmission repair	2821	1	0	auto shop	false	false	true
+altering_and_remodeling_contractor	Altering and remodeling contractor	2815	0	0		false	false	true
+credit_and_debt_counseling	Credit and debt counseling	2804	0	0		false	false	false
+cajun_and_creole_restaurant	Cajun and creole restaurant	2796	1	1	restaurant	false	false	true
+infectious_disease	Infectious disease	2778	0	0		false	false	true
+dance	Dance	2768	0	0		false	false	true
+boat_tour	Boat tour	2762	0	0		false	false	true
+tapas_bar	Tapas bar	2743	1	1	bar	false	false	true
+pool_and_hot_tub_service	Pool and hot tub service	2740	0	0		false	false	true
+bookkeeper	Bookkeeper	2739	0	0		false	false	false
+fashion_and_apparel_store	Fashion and apparel store	2738	1	1	clothing store	true	false	true
+golf_cart_dealer	Golf cart dealer	2725	1	1	golf cart dealer	false	false	true
+educational_camp	Educational camp	2696	0	0		false	false	true
+health_spa	Health spa	2695	1	1	spa	false	false	true
+health_food_restaurant	Health food restaurant	2691	1	1	restaurant	false	false	true
+windshield_installation_and_repair	Windshield installation and repair	2691	1	1	auto glass shop	true	false	true
+fishing	Fishing	2683	0	0		false	false	true
+outdoor	Outdoor	2681	2	2	outdoor store	true	false	true
+test_preparation	Test preparation	2672	0	0		false	false	true
+pancake_house	Pancake house	2668	2	2	pancake house	true	false	true
+screen_printing_service	Screen printing service	2664	1	0	print shop	false	false	true
+research_institute	Research institute	2662	1	1		false	false	true
+fishmonger	Fishmonger	2660	1	1	fish market	false	false	true
+meat_wholesaler	Meat wholesaler	2657	0	0		false	false	true
+kitchen_supply_store	Kitchen supply store	2650	1	1	kitchen store	false	false	true
+embroidery_and_crochet_store	Embroidery and crochet store	2633	1	1	yarn shop	false	false	true
+rheumatology	Rheumatology	2620	0	0		false	false	true
+agrarian	Agrarian	2619	2	1	farm store	false	false	true
+eyelash_service	Eyelash service	2619	1	1	lash salon	false	false	true
+window_supplier	Window supplier	2610	1	0		false	false	true
+farm_equipment_and_supply	Farm equipment and supply	2607	2	1	farm equipment dealer	true	false	true
+linen_store	Linen store	2607	1	1	linen store	false	false	true
+talent_agency	Talent agency	2603	0	0		false	false	false
+psychic_advising	Psychic advising	2568	1	1	psychic	false	false	true
+pool_billiards	Pool billiards	2561	1	1	pool hall	false	false	true
+greengrocer	Greengrocer	2551	1	1	produce market	false	false	true
+escape_room	Escape room	2541	0	0		false	false	true
+muslim_place_of_worship	Muslim place of worship	2532	2	1	mosque	false	false	true
+prep_school	Prep school	2530	2	1	school	false	false	true
+horseback_riding_service	Horseback riding service	2520	0	0		false	false	true
+audio_visual_equipment_store	Audio visual equipment store	2519	1	1	electronics store	false	false	true
+educational_research_institute	Educational research institute	2515	0	0		false	false	true
+toys	Toys	2512	1	1	toy store	false	false	true
+hot_tub_and_pool_store	Hot tub and pool store	2505	1	1	pool store	false	false	true
+hvac_supplier	Hvac supplier	2492	1	0		false	false	true
+non_governmental_association	Non governmental association	2461	0	0		false	false	true
+jewelry_and_watches_manufacturer	Jewelry and watches manufacturer	2458	0	0		false	false	true
+b2b_human_resource_service	B2b human resource service	2455	0	0		false	false	false
+kids_recreation_and_party	Kids recreation and party	2454	1	1	play center	false	false	true
+zoo	Zoo	2454	2	1	zoo	false	true	true
+travel_agency	Travel agency	2422	1	1	travel agency	false	false	true
+country_store	Country store	2418	2	1	country store	false	false	true
+computer	Computer	2413	1	1	computer store	false	false	true
+designer_clothing	Designer clothing	2407	1	1	clothing store	false	false	true
+boat_rental_and_training	Boat rental and training	2403	1	0	boat rental	false	false	true
+middle_eastern_restaurant	Middle eastern restaurant	2391	1	1	restaurant	false	false	true
+theme_restaurant	Theme restaurant	2382	2	2	restaurant	false	false	true
+machinery_and_tool_manufacturer	Machinery and tool manufacturer	2376	1	0	factory	false	false	true
+structural_engineer	Structural engineer	2370	0	0		false	false	false
+animal_rescue_service	Animal rescue service	2352	0	0		false	false	true
+engine_repair_service	Engine repair service	2350	1	0	repair shop	false	false	true
+currency_exchange	Currency exchange	2349	0	0		false	false	true
+general	General	2344	1	1	store	false	false	true
+wine	Wine	2341	1	1	wine shop	false	false	true
+ice_rink	Ice rink	2338	2	1	ice rink	false	true	true
+parking_space	Parking space	2331	0	0		false	false	false
+vacation_rental_agent	Vacation rental agent	2331	0	0		false	false	false
+fountain	Fountain	2325	1	0	fountain	false	false	true
+boat_parts_store	Boat parts store	2320	1	1	marine store	false	false	true
+alcohol_and_drug_treatment_center	Alcohol and drug treatment center	2317	0	0		false	false	true
+walk_in_clinic	Walk in clinic	2314	1	1	clinic	false	false	true
+christmas_tree_store	Christmas tree store	2312	1	1	tree lot	false	false	true
+canoe_and_kayak_hire_service	Canoe and kayak hire service	2311	1	0	kayak rental	false	false	true
+employment_law	Employment law	2296	0	0		false	false	false
+farming_service	Farming service	2290	0	0		false	false	true
+real_estate_investment	Real estate investment	2290	0	0		false	false	false
+cemetery	Cemetery	2274	2	0	cemetery	false	false	true
+soul_food	Soul food	2262	1	1	restaurant	false	false	true
+weighbridge	Weighbridge	2256	1	0	truck scale	false	false	true
+welding_supply_store	Welding supply store	2244	1	0	welding supply	true	false	true
+veterans_organization	Veterans organization	2232	1	1	VFW	false	false	true
+furniture_manufacturer	Furniture manufacturer	2229	1	0	factory	false	false	true
+internet_cafe	Internet cafe	2220	1	1	internet cafe	false	false	true
+b2b_dental_lab	B2b dental lab	2218	0	0		false	false	false
+amusement_arcade	Amusement arcade	2215	1	2	arcade	false	false	true
+social_club	Social club	2213	1	1	club	false	false	true
+solar_installation	Solar installation	2203	0	0		false	false	true
+football_stadium	Football stadium	2193	3	2	stadium	false	true	true
+b2b_clinical_lab	B2b clinical lab	2183	0	0		false	false	true
+hookah_bar	Hookah bar	2172	1	1	hookah lounge	false	false	true
+escrow_service	Escrow service	2165	0	0		false	false	false
+ski_resort	Ski resort	2165	3	1	ski resort	false	true	true
+emissions_inspection	Emissions inspection	2159	1	1	emissions station	false	false	true
+home_security	Home security	2150	0	0		false	false	false
+textile_manufacturer	Textile manufacturer	2148	1	0	factory	false	false	true
+medical_billing	Medical billing	2147	0	0		false	false	false
+estate_planning_law	Estate planning law	2144	0	0		false	false	false
+tiling	Tiling	2143	0	0		false	false	false
+event_or_party_service	Event or party service	2138	0	0		false	false	true
+movie_television_studio	Movie television studio	2135	1	1	studio	false	false	true
+musical_instrument	Musical instrument	2124	1	1	music store	false	false	true
+vegetarian_restaurant	Vegetarian restaurant	2122	1	1	restaurant	false	false	true
+nightclub	Nightclub	2120	1	2	nightclub	false	false	true
+music	Music	2118	1	1	music store	false	false	true
+maternity_center	Maternity center	2108	0	0		false	false	true
+irrigation_service	Irrigation service	2107	0	0		false	false	true
+sightseeing_tour_agency	Sightseeing tour agency	2101	0	0		false	false	true
+vehicle_shipping	Vehicle shipping	2093	0	0		false	false	true
+meditation_center	Meditation center	2088	0	0		false	false	true
+hematology	Hematology	2081	0	0		false	false	true
+adult_entertainment_venue	Adult entertainment venue	2076	1	2		false	false	true
+buddhist_place_of_worship	Buddhist place of worship	2073	2	1	temple	false	false	true
+amateur_sport_league	Amateur sport league	2069	0	0		false	false	false
+insulation_installation	Insulation installation	2066	0	0		false	false	false
+hairdresser_supply	Hairdresser supply	2065	1	1	beauty supply	true	false	true
+aircraft_manufacturer	Aircraft manufacturer	2059	2	1	plant	false	false	true
+motorcycle	Motorcycle	2054	2	1	motorcycle shop	true	false	true
+business_law	Business law	2052	0	0		false	false	false
+food_court	Food court	2041	0	0		false	false	true
+luggage_storage	Luggage storage	2040	0	0		false	false	false
+b2b_mining	B2b mining	2038	0	0		false	false	true
+trail_shelter	Trail shelter	2031	0	0		false	false	false
+wilderness_hut	Backcountry hut	2031	0	0		false	false	false
+salvadoran_restaurant	Salvadoran restaurant	2024	1	1	restaurant	false	false	true
+medical_supply	Medical supply	2022	1	1	medical supply	false	false	true
+recreation_vehicle_repair	Recreation vehicle repair	2016	2	1	RV repair	false	false	true
+beer_garden	Beer garden	2012	1	1	beer garden	false	false	true
+luggage_store	Luggage store	2010	1	1	luggage store	false	false	true
+environmental_or_ecological_service	Environmental or ecological service	1997	0	0		false	false	true
+steel_fabricator	Steel fabricator	1997	1	0	steel shop	false	false	true
+bike_rental	Bike rental	1982	1	0	bike rental	false	false	true
+business_broker	Business broker	1966	0	0		false	false	false
+appliance	Appliance	1961	2	1	appliance store	false	false	true
+mine	Mine	1957	1	0	mine	false	false	true
+wildlife_sanctuary	Wildlife sanctuary	1954	1	0	wildlife sanctuary	false	true	true
+hat_store	Hat store	1953	1	1	hat store	false	false	true
+auto_manufacturer	Auto manufacturer	1947	2	1	factory	false	false	true
+embassy	Embassy	1944	1	1	embassy	false	true	true
+environmental_testing_service	Environmental testing service	1940	0	0		false	false	true
+shredding_service	Shredding service	1937	0	0		false	false	true
+emergency_room	Emergency room	1929	3	3	hospital	false	false	true
+kitchen	Kitchen	1927	1	1	kitchen store	false	false	true
+peruvian_restaurant	Peruvian restaurant	1927	1	1	restaurant	false	false	true
+clothing_company	Clothing company	1918	0	0		false	false	false
+auto_company	Auto company	1905	0	0		false	false	true
+home_and_rental_insurance	Home and rental insurance	1899	0	0		true	false	true
+flooring	Flooring	1891	2	1	flooring store	false	false	true
+educational_supply_store	Educational supply store	1886	1	1	school supply store	false	false	true
+inn	Inn	1885	2	1	inn	false	false	true
+b2b_oil_and_gas_equipment	B2b oil and gas equipment	1883	1	0		false	false	true
+batting_cage	Batting cage	1878	1	0	batting cages	false	false	true
+airport_terminal	Airport terminal	1874	3	3	terminal	false	true	true
+post_box	Post box	1872	0	0		false	false	false
+amateur_sport_team	Amateur sport team	1868	0	0		false	false	false
+demolition_service	Demolition service	1867	0	0		false	false	true
+b2b_food_products	B2b food products	1860	0	0		false	false	true
+electronic_parts_supplier	Electronic parts supplier	1857	0	0		false	false	true
+product_design	Product design	1857	0	0		false	false	false
+natural_gas_utility_provider	Natural gas utility provider	1832	0	0		false	false	true
+nightlife_venue	Nightlife venue	1828	1	2	club	false	false	true
+pop_up_store	Pop up store	1827	1	0		false	false	true
+service_apartment	Service apartment	1824	0	0		false	false	true
+beverages	Beverages	1809	1	1	drink store	false	false	true
+furniture_reupholstery	Furniture reupholstery	1808	1	0	upholstery shop	false	false	true
+computer_hardware_company	Computer hardware company	1796	0	0		false	false	true
+sleep_medicine	Sleep medicine	1783	0	0		false	false	true
+dumpster_rental	Dumpster rental	1779	0	0		false	false	true
+heritage	Heritage	1777	1	0	historic site	false	false	true
+fraternal_organization	Fraternal organization	1770	1	1	lodge	false	false	true
+junk_removal_and_hauling	Junk removal and hauling	1770	0	0		false	false	false
+cupcake_shop	Cupcake shop	1764	1	1	bakery	false	false	true
+audiovisual_equipment_rental	Audiovisual equipment rental	1763	0	0		false	false	true
+kids_hair_salon	Kids hair salon	1762	1	1	hair salon	false	false	true
+coffee	Coffee	1757	2	2	coffee shop	true	false	true
+track	Track	1753	1	0	track	false	false	true
+career_counseling	Career counseling	1752	0	0		false	false	false
+fertility_clinic	Fertility clinic	1746	0	0		false	false	true
+craft_store	Craft store	1743	2	2	craft store	true	false	true
+animal_boarding	Animal boarding	1742	1	0	kennel	false	false	true
+sports_hall	Sports hall	1742	2	1	sports center	false	false	true
+cuban_restaurant	Cuban restaurant	1734	1	1	restaurant	false	false	true
+inspection_service	Inspection service	1733	0	0		false	false	false
+golf_instructor	Golf instructor	1732	0	0		false	false	false
+archaeological_site	Archaeological site	1731	0	0		false	true	true
+irish_pub	Irish pub	1726	1	2	pub	false	false	true
+visitor_center	Visitor center	1723	2	1	visitor center	false	false	true
+kiosk	Kiosk	1718	0	0		false	false	true
+cards_and_stationery_store	Cards and stationery store	1703	1	1	card shop	false	false	true
+medical_school	Medical school	1692	2	1	medical school	false	true	true
+home_window_tinting	Home window tinting	1690	0	0		false	false	false
+jamaican_restaurant	Jamaican restaurant	1690	1	1	restaurant	false	false	true
+exporter	Exporter	1685	0	0		false	false	true
+aquatic_pet_store	Aquatic pet store	1669	1	1	pet store	false	false	true
+aircraft_service	Aircraft service	1667	0	0		false	false	true
+haunted_house	Haunted house	1663	1	1		false	false	true
+ice_skating_rink	Ice skating rink	1661	2	1	ice rink	false	false	true
+poke_restaurant	Poke restaurant	1661	1	1	restaurant	false	false	true
+otolaryngology	Otolaryngology	1657	0	0		false	false	true
+hair_replacement	Hair replacement	1646	0	0		false	false	true
+drywall_service	Drywall service	1639	0	0		false	false	false
+airport_shuttle	Airport shuttle	1636	0	0		false	false	false
+scuba_diving_center	Scuba diving center	1631	1	1	dive shop	false	false	true
+herb_and_spice_store	Herb and spice store	1625	1	1	spice shop	false	false	true
+wig_store	Wig store	1606	1	1	wig store	false	false	true
+vegan_restaurant	Vegan restaurant	1604	1	1	restaurant	false	false	true
+air_duct_cleaning_service	Air duct cleaning service	1601	0	0		false	false	false
+organic_grocery_store	Organic grocery store	1600	2	2	grocery store	true	false	true
+custom_t_shirt_store	Custom t shirt store	1595	1	1	t-shirt shop	false	false	true
+weather_shelter	Weather shelter	1594	0	0		false	false	true
+after_school_program	After school program	1591	0	0		false	false	true
+nursing_home	Nursing home	1577	2	1	nursing home	false	false	true
+cancer_treatment_center	Cancer treatment center	1576	2	1	cancer center	false	false	true
+nursing_school	Nursing school	1573	1	0		false	false	true
+school_district_office	School district office	1563	1	0		false	false	true
+cooking_school	Cooking school	1558	1	1		false	false	true
+karaoke_venue	Karaoke venue	1551	1	2	karaoke bar	false	false	true
+chambers_of_commerce	Chambers of commerce	1550	0	0		false	false	true
+forest	Forest	1548	2	0		false	true	true
+translation_service	Translation service	1547	0	0		false	false	false
+sunglasses_store	Sunglasses store	1540	1	1		true	false	true
+hair_extensions	Hair extensions	1534	0	0		false	false	true
+urban_farm	Urban farm	1532	1	0	farm	false	false	true
+cheese_shop	Cheese shop	1531	1	1		false	false	true
+commercial_vehicle_dealer	Commercial vehicle dealer	1531	3	2	truck dealer	true	false	true
+sheet_metal_fabricator	Sheet metal fabricator	1530	1	0		false	false	true
+road_contractor	Road contractor	1529	0	0		false	false	true
+fireplace_service	Fireplace service	1523	0	0		false	false	true
+skate_store	Skate store	1508	1	1	skate shop	false	false	true
+pediatric_cardiology	Pediatric cardiology	1505	0	0		false	false	true
+bench	Bench	1492	0	0		false	false	false
+videographer	Videographer	1489	0	0		false	false	false
+threading_service	Threading service	1486	1	1		false	false	true
+water_softening_equipment_supplier	Water softening equipment supplier	1482	0	0		false	false	true
+art_museum	Art museum	1477	3	1	art museum	false	true	true
+television_station	Television station	1468	1	1	TV station	false	false	true
+apartment_agent	Apartment agent	1464	0	0		false	false	false
+pan_asian_restaurant	Pan asian restaurant	1454	1	1	restaurant	false	false	true
+real_estate_law	Real estate law	1452	0	0		false	false	false
+halal_restaurant	Halal restaurant	1446	1	1	restaurant	false	false	true
+paintball	Paintball	1445	1	0		false	false	true
+filipino_restaurant	Filipino restaurant	1441	1	1	restaurant	false	false	true
+hydraulic_equipment_supplier	Hydraulic equipment supplier	1441	1	0		false	false	true
+crane_service	Crane service	1435	0	0		false	false	true
+hearing_aids	Hearing aids	1435	1	0		false	false	true
+packaging_contractors_and_service	Packaging contractors and service	1435	0	0		false	false	true
+building_contractor	Building contractor	1434	0	0		false	false	true
+carpet	Carpet	1434	2	1	carpet store	false	false	true
+weapons	Weapons	1429	1	1		false	false	true
+district	District	1428	0	0		false	false	false
+first_aid_class	First aid class	1427	0	0		false	false	false
+health_department	Health department	1426	1	1	health department	false	false	true
+ramen_restaurant	Ramen restaurant	1421	1	1	ramen restaurant	false	false	true
+jehovahs_witness_place_of_worship	Jehovahs witness place of worship	1417	2	1	Kingdom Hall	false	false	true
+fabric	Fabric	1413	1	1	fabric store	false	false	true
+botanical_garden	Botanical garden	1412	2	0	botanical garden	false	true	true
+elevator_service	Elevator service	1408	0	0		false	false	true
+media_service	Media service	1406	0	0		false	false	false
+hypnotherapy	Hypnotherapy	1404	0	0		false	false	false
+ferry_terminal	Ferry terminal	1401	2	2	ferry terminal	false	false	true
+ticket	Ticket	1400	0	0		false	false	true
+horse_trainer	Horse trainer	1399	0	0		false	false	true
+candle_store	Candle store	1396	1	1	candle store	false	false	true
+deck_and_railing_sales_service	Deck and railing sales service	1389	0	0		false	false	true
+metal_plating_service	Metal plating service	1388	1	0		false	false	true
+books_music_and_video_store	Books music and video store	1386	1	1	bookstore	false	false	true
+collector	Collector	1375	1	1		false	false	true
+process_server	Process server	1368	0	0		false	false	false
+computer_wholesaler	Computer wholesaler	1366	0	0		false	false	true
+seafood	Seafood	1363	1	1	seafood market	false	false	true
+beach_resort	Beach resort	1356	3	2	resort	false	true	true
+battery_store	Battery store	1353	1	1	battery store	true	false	true
+electronics_repair_shop	Electronics repair shop	1347	1	1		false	false	true
+patio_covers	Patio covers	1347	0	0		false	false	true
+bike_repair_maintenance	Bike repair maintenance	1342	1	1	bike shop	false	false	true
+post_depot	Post depot	1342	1	1		false	false	true
+fashion_accessories	Fashion accessories	1341	1	1		false	false	true
+comedy_club	Comedy club	1339	1	2	comedy club	false	false	true
+recreation_ground	Recreation ground	1337	1	0	park	false	false	true
+surf_store	Surf store	1333	1	1	surf shop	false	false	true
+party	Party	1329	1	1	party store	false	false	true
+framing_store	Framing store	1327	1	1		false	false	true
+health_food	Health food	1324	1	1	health food store	false	false	true
+food_service	Food service	1317	0	0		false	false	true
+cosmetic_surgery	Cosmetic surgery	1310	0	0		false	false	true
+car_inspection	Car inspection	1303	1	1	inspection station	false	false	true
+packing_service	Packing service	1302	0	0		false	false	true
+home_automation	Home automation	1296	0	0		false	false	false
+poultry_farm	Poultry farm	1293	1	0	farm	false	false	true
+cave_entrance	Cave entrance	1292	0	0		false	false	true
+occupational_safety	Occupational safety	1287	0	0		false	false	false
+computer_coaching	Computer coaching	1281	0	0		false	false	true
+driving_range	Driving range	1280	2	1	driving range	false	false	true
+home_organization	Home organization	1279	0	0		false	false	false
+miniature_golf_course	Miniature golf course	1275	2	1	mini golf	false	false	true
+pathology	Pathology	1274	0	0		false	false	false
+maritime	Maritime	1271	1	0	museum	false	true	true
+cycling_class	Cycling class	1269	0	0		false	false	true
+collection_agency	Collection agency	1267	0	0		false	false	false
+vacant	Vacant	1265	0	0		false	false	true
+superstore	Superstore	1256	3	3	store	true	false	false
+truck_parts_and_accessories	Truck parts and accessories	1256	1	1	truck parts store	false	false	true
+brazilian_restaurant	Brazilian restaurant	1254	1	1	restaurant	false	false	true
+baby_gear_and_nursery_store	Baby gear and nursery store	1251	1	1	baby store	false	false	true
+games	Games	1245	1	1	game store	false	false	true
+payroll_service	Payroll service	1243	0	0		false	false	false
+court_reporter	Court reporter	1233	0	0		false	false	false
+golf_club	Golf club	1232	2	1	golf course	false	false	true
+ranger_station	Ranger station	1229	2	0	ranger station	false	false	true
+telecommunication	Telecommunication	1226	1	1	phone store	true	false	true
+osteopathic_medicine	Osteopathic medicine	1224	0	0		false	false	true
+repair	Repair	1223	1	1	repair shop	false	false	true
+window_washing	Window washing	1223	0	0		false	false	false
+parking_garage	Parking garage	1221	3	2	parking garage	false	false	true
+chocolate	Chocolate	1220	1	1	chocolate shop	false	false	true
+railroad_freight	Railroad freight	1215	1	0		false	false	true
+dog_walker	Dog walker	1213	0	0		false	false	false
+hindu_place_of_worship	Hindu place of worship	1213	2	1	temple	false	false	true
+pipe_supplier	Pipe supplier	1208	1	0		false	false	true
+cardiothoracic_surgery	Cardiothoracic surgery	1204	0	0		false	false	false
+auto_upholstery	Auto upholstery	1196	1	0		false	false	true
+auto_broker	Auto broker	1195	0	0		false	false	true
+bicycle_parking	Bicycle parking	1192	0	0		false	false	false
+wholesale_grocer	Wholesale grocer	1188	1	1		false	false	true
+tile_store	Tile store	1187	1	1	tile store	false	false	true
+trailer_rental_service	Trailer rental service	1183	2	1	trailer rental	true	false	true
+aircraft_parts_and_supplies	Aircraft parts and supplies	1179	0	0		false	false	true
+produce_wholesaler	Produce wholesaler	1172	0	0		false	false	true
+grocery	Grocery	1171	1	1	grocery store	false	false	true
+merchandising_service	Merchandising service	1166	0	0		false	false	false
+hawaiian_restaurant	Hawaiian restaurant	1165	1	1	restaurant	false	false	true
+fastener_supplier	Fastener supplier	1161	1	0		false	false	true
+fishing_club	Fishing club	1160	0	0		false	false	true
+gas	Gas	1158	1	0	propane dealer	false	false	true
+mediator	Mediator	1157	0	0		false	false	false
+water	Water	1154	1	1	water store	false	false	true
+taxi	Taxi	1151	0	0		false	false	true
+glass_manufacturer	Glass manufacturer	1149	1	0		false	false	true
+academic_bookstore	Academic bookstore	1145	0	0		false	false	true
+miniature_golf	Miniature golf	1145	2	1	mini golf	false	false	true
+b2b_records_storage_service	B2b records storage service	1144	0	0		false	false	true
+auto_loan_provider	Auto loan provider	1143	0	0		false	false	true
+artist_studio	Artist studio	1128	0	0		false	false	true
+aircraft	Aircraft	1127	2	1	airplane	false	false	true
+stone_supplier	Stone supplier	1126	2	0	stone yard	false	false	true
+spanish_restaurant	Spanish restaurant	1123	1	1	restaurant	false	false	true
+commercial_refrigeration	Commercial refrigeration	1120	0	0		false	false	true
+gold_buyer	Gold buyer	1118	1	1	gold buyer	false	false	true
+festival_venue	Festival venue	1114	1	1		false	false	true
+lebanese_restaurant	Lebanese restaurant	1109	1	1	restaurant	false	false	true
+bingo_hall	Bingo hall	1099	2	2	bingo hall	false	false	true
+pharmaceutical_products_wholesaler	Pharmaceutical products wholesaler	1095	0	0		false	false	true
+cremation_service	Cremation service	1094	1	0		false	false	true
+home_theater_systems_stores	Home theater systems stores	1094	1	1	electronics store	false	false	true
+sandblasting_service	Sandblasting service	1092	0	0		false	false	true
+volcano	Volcano	1085	0	0		false	true	true
+automobile_registration_service	Automobile registration service	1082	1	0		false	false	true
+lawn_mower_store	Lawn mower store	1080	1	0	mower shop	false	false	true
+dancing_school	Dancing school	1079	1	1	dance studio	false	false	true
+logging_service	Logging service	1077	0	0		false	false	true
+frame	Frame	1075	1	1	frame shop	false	false	true
+parking_lot	Parking lot	1075	1	1	parking lot	false	false	true
+swimwear_store	Swimwear store	1073	1	1	swimwear store	false	false	true
+jewelry_manufacturer	Jewelry manufacturer	1071	0	0		false	false	false
+television_service_provider	Television service provider	1071	0	0		true	false	true
+colombian_restaurant	Colombian restaurant	1068	1	1	restaurant	false	false	true
+african_restaurant	African restaurant	1063	1	1	restaurant	false	false	true
+waste_transfer_station	Waste transfer station	1062	2	0	transfer station	false	false	true
+boat	Boat	1058	2	1	boat dealer	false	false	true
+roadside_assistance	Roadside assistance	1056	0	0		false	false	true
+soccer_club	Soccer club	1056	0	0		false	false	true
+adult_education_center	Adult education center	1055	1	1	adult school	false	false	true
+basketball_court	Basketball court	1047	1	0	basketball court	false	false	true
+state_park	State park	1046	2	0	state park	false	true	true
+midwifery	Midwifery	1045	0	0		false	false	true
+pet_hospice	Pet hospice	1043	0	0		false	false	false
+archery_range	Archery range	1041	1	0	archery range	false	false	true
+broker	Broker	1041	0	0		false	false	false
+vehicle_dealer	Vehicle dealer	1034	3	2	car dealer	true	false	true
+animal_hospital	Animal hospital	1033	2	1	animal hospital	false	false	true
+water_point	Water fill point	1033	0	0		false	false	false
+auto_security	Auto security	1032	1	1		false	false	true
+tax_law	Tax law	1023	0	0		false	false	false
+cleaning_products_supplier	Cleaning products supplier	1021	0	0		false	false	true
+forklift_dealer	Forklift dealer	1021	1	0		false	false	true
+b2b_executive_search_consultants	B2b executive search consultants	1020	0	0		false	false	false
+money_transfer	Money transfer	1017	0	0		true	false	true
+aquarium	Aquarium	1016	2	1	aquarium	false	true	true
+ski_and_snowboard_store	Ski and snowboard store	1013	1	1	ski shop	false	false	true
+water_tap	Water tap	1012	0	0		false	false	false
+newspaper_and_magazines_store	Newspaper and magazines store	1009	1	1	newsstand	false	false	true
+b2b_science_and_technology_service	B2b science and technology service	1002	0	0		false	false	true
+record_label	Record label	999	0	0		false	false	false
+argentine_restaurant	Argentine restaurant	997	1	1	restaurant	false	false	true
+theme_park	Theme park	996	3	2	theme park	false	true	false
+adoption_service	Adoption service	993	0	0		false	false	true
+sand_and_gravel_supplier	Sand and gravel supplier	990	2	0	gravel yard	false	false	true
+telephone_service	Telephone service	988	0	0		false	false	true
+shades_and_blinds	Shades and blinds	985	1	0		false	false	true
+erotic	Erotic	982	1	1		false	false	true
+dancewear_store	Dancewear store	980	1	1		false	false	true
+international_grocery_store	International grocery store	980	1	1	grocery store	false	false	true
+cement_supplier	Cement supplier	975	1	0		false	false	true
+geriatric_medicine	Geriatric medicine	975	0	0		false	false	true
+occupational_medicine	Occupational medicine	974	0	0		false	false	true
+boxing_gym	Boxing gym	971	1	1	boxing gym	false	false	true
+bag	Bag	962	1	1		false	false	true
+locksmith	Locksmith	962	1	0	locksmith	false	false	true
+piercing	Piercing	953	1	1		false	false	true
+photo	Photo	935	1	1	photo shop	false	false	true
+souvenir_store	Souvenir store	935	1	1	gift shop	false	false	true
+roller_skating_rink	Roller skating rink	934	2	2	skating rink	false	false	true
+conference_centre	Conference centre	928	3	2	conference center	false	true	true
+house	House	928	1	0	historic house	false	false	true
+musician	Musician	928	0	0		false	false	false
+hydraulic_repair_service	Hydraulic repair service	927	1	0		false	false	true
+market	Market	925	2	1	market	false	true	true
+political_party_office	Political party office	924	0	0		false	false	true
+homeowner_association	Homeowner association	918	0	0		false	false	false
+parking_entrance	Parking entrance	918	1	1	parking entrance	false	false	true
+public_fountain	Public fountain	916	1	0	fountain	false	false	true
+general_litigation	General litigation	913	0	0		false	false	false
+ice_supplier	Ice supplier	913	0	0		false	false	true
+refractive_surgery_or_lasik	Refractive surgery or lasik	913	0	0		false	false	true
+car_sharing	Car sharing	910	0	0		false	false	false
+child_psychiatry	Child psychiatry	910	0	0		false	false	false
+outdoor_seating	Outdoor seating	910	0	0		false	false	true
+awning_supplier	Awning supplier	909	1	0		false	false	true
+leather_goods_store	Leather goods store	905	1	1		false	false	true
+boat_rental	Boat rental	904	1	0	boat rental	false	false	true
+laboratory_equipment_supplier	Laboratory equipment supplier	902	0	0		false	false	true
+golf_equipment_store	Golf equipment store	898	1	1	golf store	true	false	true
+firearm_training	Firearm training	895	0	0		false	false	true
+proctology	Proctology	895	0	0		false	false	true
+rodeo	Rodeo	893	2	1	rodeo grounds	false	true	true
+health_market	Health market	890	1	1	market	false	false	true
+tax_office	Tax office	889	0	0		false	false	true
+gelato_shop	Gelato shop	887	1	1	gelato shop	false	false	true
+b2b_environmental_service	B2b environmental service	885	0	0		false	false	true
+teeth_whitening	Teeth whitening	883	0	0		false	false	true
+electrical	Electrical	881	1	0		false	false	true
+seafood_market	Seafood market	874	1	1	seafood market	false	false	true
+formal_wear_store	Formal wear store	873	1	1		false	false	true
+caravan	Caravan	868	2	1	RV dealer	false	false	true
+outdoor_furniture_store	Outdoor furniture store	867	1	1		false	false	true
+dominican_restaurant	Dominican restaurant	865	1	1	restaurant	false	false	true
+grain_elevator	Grain elevator	865	3	1	grain elevator	false	false	false
+livestock_feed_and_supply_store	Livestock feed and supply store	863	2	1	feed store	false	false	true
+web_hosting_service	Web hosting service	858	0	0		false	false	false
+orthotics	Orthotics	850	0	0		false	false	true
+rock_climbing_spot	Rock climbing spot	849	0	0		false	false	true
+wheel_and_rim_repair	Wheel and rim repair	844	1	1	wheel shop	false	false	true
+public_building	Public building	842	2	1	public building	false	false	true
+payment_terminal	Payment terminal	840	0	0		false	false	false
+b2b_audio_visual_production	B2b audio visual production	839	0	0		false	false	true
+holding_company	Holding company	839	0	0		false	false	false
+reiki	Reiki	838	0	0		false	false	false
+rv_storage_facility	Rv storage facility	838	2	1	RV storage	false	false	true
+fitness_station	Fitness station	837	0	0		false	false	false
+foster_care_service	Foster care service	836	0	0		false	false	false
+siding	Siding	835	0	0		false	false	true
+tea	Tea	826	1	1	tea shop	false	false	true
+disability_law	Disability law	822	0	0		false	false	false
+waterproofing	Waterproofing	819	0	0		false	false	false
+student_union	Student union	811	1	1	student union	false	true	true
+private_equity_firm	Private equity firm	810	0	0		false	false	false
+art_supply_store	Art supply store	803	1	1	art supply store	false	false	true
+prosthodontics	Prosthodontics	803	0	0		false	false	true
+archery_store	Archery store	800	1	1	archery shop	false	false	true
+lighthouse	Lighthouse	789	3	3	lighthouse	false	true	true
+shelter	Shelter	786	0	0		false	false	true
+importer	Importer	782	0	0		false	false	true
+rubber_and_plastics_manufacturer	Rubber and plastics manufacturer	782	1	0		false	false	true
+railway	Railway	780	1	0		false	true	true
+lighting_fixture_manufacturer	Lighting fixture manufacturer	777	1	0		false	false	true
+gay_bar	Gay bar	773	1	2	bar	false	false	true
+naval	Naval	773	1	0		false	true	true
+watch_store	Watch store	773	1	1	watch store	false	false	true
+rug_store	Rug store	768	1	1	rug store	false	false	true
+stock_and_bond_broker	Stock and bond broker	767	0	0		false	false	true
+apparel_manufacturer	Apparel manufacturer	763	1	0		false	false	true
+coffee_roastery	Coffee roastery	759	1	1	coffee shop	false	false	true
+glass_blowing_venue	Glass blowing venue	759	1	0		false	false	true
+translating_and_interpreting_service	Translating and interpreting service	758	0	0		false	false	false
+puerto_rican_restaurant	Puerto rican restaurant	756	1	1	restaurant	false	false	true
+maternity_wear	Maternity wear	748	1	1		false	false	true
+massage_school	Massage school	746	0	0		false	false	true
+b2b_telemarketing_service	B2b telemarketing service	744	0	0		false	false	false
+health_and_wellness_club	Health and wellness club	743	2	2	gym	true	false	true
+fish_farm	Fish farm	742	1	0	fish hatchery	false	false	true
+water_purification_service	Water purification service	739	0	0		false	false	true
+venezuelan_restaurant	Venezuelan restaurant	737	1	1	restaurant	false	false	true
+fitness_exercise_store	Fitness exercise store	735	1	1	fitness store	false	false	true
+neuropathology	Neuropathology	735	0	0		false	false	false
+soup_restaurant	Soup restaurant	732	1	1	restaurant	false	false	true
+b2b_signage_service	B2b signage service	731	1	1	sign shop	false	false	true
+canadian_restaurant	Canadian restaurant	731	1	1	restaurant	false	false	true
+import_export_service	Import export service	728	0	0		false	false	true
+halfway_house	Halfway house	726	0	0		false	false	true
+dental_supply_store	Dental supply store	723	0	0		false	false	true
+sewing	Sewing	723	1	1	fabric store	false	false	true
+fish_and_chips_restaurant	Fish and chips restaurant	722	1	1	restaurant	false	false	true
+seafood_wholesaler	Seafood wholesaler	722	0	0		false	false	true
+piano_service	Piano service	721	0	0		false	false	true
+kickboxing_club	Kickboxing club	718	1	1	gym	false	false	true
+private_tutor	Private tutor	716	0	0		false	false	false
+mobility_equipment_service	Mobility equipment service	715	1	1		false	false	true
+water_body	Lake or other water body	715	2	0	lake	false	true	true
+military_base	Military base	712	2	1	base	false	true	true
+escape_game	Escape game	707	1	1		false	false	true
+pet_training	Pet training	705	0	0		false	false	true
+art_restoration_service	Art restoration service	704	0	0		false	false	true
+furniture_repair	Furniture repair	699	1	0		false	false	true
+printing_equipment_supplier	Printing equipment supplier	697	0	0		false	false	true
+motorsport_vehicle_dealer	Motorsport vehicle dealer	696	2	2	dealership	false	false	true
+sculpture_statue	Sculpture statue	690	1	0	statue	false	false	true
+carpet_installation	Carpet installation	688	0	0		false	false	true
+perfumery	Perfumery	687	1	1	perfume store	false	false	true
+fingerprinting_service	Fingerprinting service	685	0	0		false	false	true
+parcel_locker	Parcel locker	685	0	0		false	false	true
+bartender	Bartender	680	0	0		false	false	false
+mechanical_engineer	Mechanical engineer	678	0	0		false	false	false
+customs_broker	Customs broker	676	0	0		false	false	false
+petting_zoo	Petting zoo	673	1	0	petting zoo	false	false	true
+medical_law	Medical law	672	0	0		false	false	false
+vinyl_record_store	Vinyl record store	671	1	1	record store	false	false	true
+automotive_storage_facility	Automotive storage facility	666	1	1	storage facility	false	false	true
+crisis_intervention_service	Crisis intervention service	664	0	0		false	false	true
+baseball_stadium	Baseball stadium	663	3	2	stadium	false	true	true
+tractor_dealer	Tractor dealer	662	2	1	tractor dealer	true	false	false
+professional_sport_team	Professional sport team	660	0	0		false	false	true
+astrological_advising	Astrological advising	655	0	0		false	false	true
+bistro	Bistro	655	1	1	restaurant	false	false	true
+furniture_wholesaler	Furniture wholesaler	653	1	0		false	false	true
+billing_service	Billing service	652	0	0		false	false	false
+photo_booth_rental	Photo booth rental	651	0	0		false	false	false
+plastic_injection_molding_service	Plastic injection molding service	650	1	0	factory	false	false	true
+tortilla	Tortilla	645	1	1	tortilla shop	false	false	true
+child_protection_service	Child protection service	642	0	0		false	false	true
+ferry_boat_company	Ferry boat company	642	0	0		false	false	true
+indoor_play	Indoor play	638	1	1	play center	false	false	true
+debt_relief_service	Debt relief service	636	0	0		false	false	false
+immigration_and_naturalization_office	Immigration and naturalization office	634	1	0		false	false	true
+korean_grocery_store	Korean grocery store	632	1	1	grocery store	false	false	true
+country_club	Country club	631	2	1	country club	false	false	true
+lighting	Lighting	631	1	1	lighting store	false	false	true
+boutique	Boutique	626	1	1		false	false	true
+animation_studio	Animation studio	621	0	0		false	false	true
+refinishing_service	Refinishing service	621	0	0		false	false	true
+furniture_rental_service	Furniture rental service	620	1	1	furniture store	false	false	true
+tomb	Tomb	620	0	0		false	true	true
+cafeteria	Cafeteria	619	0	0		false	false	true
+montessori_school	Montessori school	618	1	0	school	false	false	true
+automotive_consultant	Automotive consultant	617	0	0		false	false	false
+honduran_restaurant	Honduran restaurant	616	1	1	restaurant	false	false	true
+sports_school	Sports school	616	1	1		false	false	true
+reflexology	Reflexology	615	0	0		false	false	true
+permanent_makeup	Permanent makeup	610	0	0		false	false	true
+manor	Manor	608	2	0		false	false	true
+military	Military	608	1	1	base	false	true	true
+watches	Watches	608	1	1		false	false	true
+cpr_class	Cpr class	605	0	0		false	false	false
+business_office_supplies_and_stationery	Business office supplies and stationery	603	0	0		false	false	true
+foundation_repair	Foundation repair	603	0	0		false	false	false
+kosher_restaurant	Kosher restaurant	601	1	1	restaurant	false	false	true
+emergency_or_urgent_care_facility	Emergency or urgent care facility	600	2	2	urgent care	false	false	true
+drive_in_theater	Drive in theater	597	2	1	drive-in	false	true	true
+exhibition_and_trade_fair_venue	Exhibition and trade fair venue	596	3	2	convention center	false	true	true
+bureau_de_change	Bureau de change	593	0	0		false	false	true
+adult_store	Adult store	592	1	1		false	false	true
+tiles	Tiles	592	1	1	tile store	false	false	true
+wine_wholesaler	Wine wholesaler	590	0	0		false	false	true
+volunteer_association	Volunteer association	588	0	0		false	false	true
+vacuum_cleaner	Vacuum cleaner	587	1	1	vacuum shop	false	false	true
+paralegal_service	Paralegal service	586	0	0		false	false	false
+b2b_transportation_and_storage_service	B2b transportation and storage service	583	1	0	warehouse	false	false	true
+german_restaurant	German restaurant	581	1	1	restaurant	false	false	true
+ethiopian_restaurant	Ethiopian restaurant	580	1	1	restaurant	false	false	true
+methodist_place_of_worship	Methodist place of worship	580	3	1	church	false	false	true
+boat_charter	Boat charter	579	0	0		false	false	true
+auto_leasing	Auto leasing	578	2	2	car dealer	true	false	true
+logging_contractor	Logging contractor	575	0	0		false	false	true
+turkish_restaurant	Turkish restaurant	575	1	1	restaurant	false	false	true
+woodworking_supply_store	Woodworking supply store	574	1	1	store	false	false	true
+choir	Choir	571	0	0		false	false	false
+religious_and_spiritual_goods_store	Religious and spiritual goods store	570	1	1	shop	false	false	true
+historic_mission	Historic mission	569	2	1	mission	false	true	true
+snow_removal_service	Snow removal service	568	0	0		false	false	false
+bleachers	Bleachers	561	1	0	bleachers	false	false	true
+asian_grocery_store	Asian grocery store	560	1	1	grocery store	false	false	true
+dim_sum_restaurant	Dim sum restaurant	560	1	1	restaurant	false	false	true
+do_it_yourself_store	Do it yourself store	560	3	3	hardware store	true	false	true
+observatory	Observatory	559	2	0	observatory	false	true	true
+rv_rental_service	Rv rental service	559	2	1	RV rental	true	false	true
+auto_electrical_repair	Auto electrical repair	558	1	1	auto shop	false	false	true
+3d_printing_service	3d printing service	557	0	0		false	false	true
+appliance_manufacturer	Appliance manufacturer	556	1	1	factory	false	false	true
+window_blind	Window blind	555	1	1		false	false	true
+stripclub	Stripclub	554	2	2		false	false	true
+cheese	Cheese	553	1	1	cheese shop	false	false	true
+training	Training	552	0	0		false	false	true
+spray_tanning	Spray tanning	551	1	1	tanning salon	false	false	true
+b2b_radio_and_television_commercials	B2b radio and television commercials	549	0	0		false	false	false
+pier	Pier	549	2	1	pier	false	true	true
+surfing	Surfing	543	0	0		false	false	true
+trailer_repair	Trailer repair	543	1	0	repair shop	false	false	true
+pakistani_restaurant	Pakistani restaurant	540	1	1	restaurant	false	false	true
+pretzel_shop	Pretzel shop	537	0	0		true	false	true
+sports_complex	Sports complex	536	3	2	sports complex	false	true	true
+herbalist	Herbalist	535	0	0		false	false	true
+b2b_oil_and_gas_exploration_and_development	B2b oil and gas exploration and development	534	0	0		false	false	true
+boat_storage_facility	Boat storage facility	532	2	1	boat storage	false	false	true
+student_accommodation	Student accommodation	531	1	1		false	false	true
+donation_center	Donation center	528	1	1	donation center	true	false	true
+fort	Fort	528	2	0	fort	false	true	true
+karate_club	Karate club	528	1	1	karate studio	false	false	true
+ranch	Ranch	525	1	0	ranch	false	false	true
+community_health_center	Community health center	522	1	1	health center	false	false	true
+airport_lounge	Airport lounge	514	0	0		false	false	false
+business_school	Business school	514	1	1	business school	false	true	true
+home_staging	Home staging	513	0	0		false	false	false
+soccer_stadium	Soccer stadium	513	3	2	stadium	false	true	true
+childrens_hospital	Childrens hospital	510	3	3	children's hospital	false	false	false
+planetarium	Planetarium	504	2	1	planetarium	false	true	true
+stucco_service	Stucco service	504	0	0		false	false	false
+ticket_office_or_booth	Ticket office or booth	503	0	0		false	false	true
+newsagent	Newsagent	502	1	1	newsstand	false	false	true
+cosmetic_products_manufacturer	Cosmetic products manufacturer	501	0	0		false	false	true
+fabric_wholesaler	Fabric wholesaler	501	0	0		false	false	true
+boat_hire_service	Boat hire service	499	1	0	boat rental	false	false	true
+social_security_service	Social security service	498	1	0	Social Security office	false	false	true
+summer_camp	Summer camp	496	1	0	camp	false	false	true
+custom_cakes_shop	Custom cakes shop	493	1	1	bakery	false	false	true
+doors	Doors	491	1	1	door store	false	false	true
+fencing_club	Fencing club	490	0	0		false	false	true
+vehicle_parts_manufacturer	Vehicle parts manufacturer	488	2	1	factory	false	false	true
+persian_restaurant	Persian restaurant	485	1	1	restaurant	false	false	true
+pediatric_pulmonology	Pediatric pulmonology	483	0	0		false	false	true
+candles	Candles	481	1	1	candle shop	false	false	true
+european_restaurant	European restaurant	479	1	1	restaurant	false	false	true
+go_kart_club	Go kart club	479	0	0		false	false	true
+tiki_bar	Tiki bar	479	1	2	tiki bar	false	false	true
+sugaring	Sugaring	478	0	0		false	false	true
+fertilizer_store	Fertilizer store	476	1	0	farm supply	false	false	true
+b2b_quarry	B2b quarry	475	2	0	quarry	false	false	true
+building_materials	Building materials	473	2	1	lumber yard	false	false	true
+speakeasy	Speakeasy	473	0	0		false	false	true
+estate_liquidation	Estate liquidation	472	0	0		false	false	false
+hifi	Hifi	472	1	1	audio store	false	false	true
+agriculture_association	Agriculture association	469	0	0		false	false	true
+portuguese_restaurant	Portuguese restaurant	468	1	1	restaurant	false	false	true
+outfitter	Outfitter	467	1	1	outfitter	false	false	true
+trampoline_park	Trampoline park	467	2	2	trampoline park	true	false	true
+coin_dealer	Coin dealer	463	1	1	coin shop	false	false	true
+professional_sport_league	Professional sport league	463	0	0		false	false	false
+atv_rental_tour	Atv rental tour	462	1	0	ATV rental	false	false	true
+dairy	Dairy	460	1	1	dairy	false	false	true
+mobile_dent_repair	Mobile dent repair	458	0	0		false	false	false
+pyrotechnics	Pyrotechnics	456	2	1	fireworks store	false	false	true
+truck_stop	Truck stop	451	3	3	truck stop	true	false	false
+childrens_museum	Childrens museum	449	2	1	children's museum	false	true	true
+laser_tag	Laser tag	449	1	1	laser tag	false	false	true
+adventure_sports_center	Adventure sports center	447	1	1	adventure center	false	false	true
+guitar_store	Guitar store	447	1	1	guitar store	true	false	true
+iron_fabricator	Iron fabricator	447	1	0		false	false	true
+agricultural_seed_store	Agricultural seed store	445	1	1	seed store	false	false	true
+knife_sharpening	Knife sharpening	445	0	0		false	false	true
+family_service_center	Family service center	436	0	0		false	false	true
+light_rail_and_subway_station	Light rail and subway station	436	1	1	station	false	true	true
+plant_hire	Plant hire	436	2	1	equipment rental	true	false	true
+lighting_fixtures_and_equipment	Lighting fixtures and equipment	435	1	1	lighting store	false	false	true
+travel_company	Travel company	434	0	0		false	false	true
+motorcycle_parts_store	Motorcycle parts store	430	1	1	motorcycle shop	false	false	true
+pet_adoption	Pet adoption	430	0	0		false	false	true
+hotel_bar	Hotel bar	429	0	0		false	false	true
+science_museum	Science museum	428	3	1	science museum	false	true	true
+social_security_law	Social security law	423	0	0		false	false	false
+pediatric_gastroenterology	Pediatric gastroenterology	421	0	0		false	false	true
+car_buyer	Car buyer	420	1	1		true	false	true
+clock	Clock	420	1	1	clock	false	false	true
+optometrist	Optometrist	419	0	0		false	false	true
+sky_diving	Sky diving	419	0	0		false	false	true
+firepit	Firepit	418	0	0		false	false	false
+writing_service	Writing service	418	0	0		false	false	false
+hot_spring	Hot spring	417	0	0		false	true	true
+sauna	Sauna	417	0	0		false	false	true
+aircraft_dealer	Aircraft dealer	415	1	0		false	false	true
+hydroponic_gardening_store	Hydroponic gardening store	415	1	1	hydroponics store	false	false	true
+video	Video	415	1	1	video store	false	false	true
+indoor_playcenter	Indoor playcenter	411	1	1	play center	false	false	true
+haitian_restaurant	Haitian restaurant	410	1	1	restaurant	false	false	true
+printing	Printing	408	1	1	print shop	false	false	true
+electrical_wholesaler	Electrical wholesaler	405	1	0	electrical supply	false	false	true
+vehicle_inspection	Vehicle inspection	403	1	1	inspection station	false	false	true
+volleyball_court	Volleyball court	402	0	0		false	false	true
+charter_school	Charter school	399	2	1	school	false	false	true
+diamond_dealer	Diamond dealer	395	1	1	jewelry store	false	false	true
+water_well	Water well	395	0	0		false	false	false
+cigar_bar	Cigar bar	393	1	1	cigar bar	false	false	true
+cheesesteak_restaurant	Cheesesteak restaurant	392	1	1	restaurant	false	false	true
+atv_recreation_park	Atv recreation park	391	1	0	ATV park	false	false	true
+public_safety_service	Public safety service	390	0	0		false	false	true
+truck	Truck	390	2	1	truck dealer	false	false	true
+bus_tour	Bus tour	389	0	0		false	false	false
+circus_venue	Circus venue	388	2	1	circus	false	false	true
+dive_store	Dive store	388	1	1	dive shop	false	false	true
+construction_management	Construction management	387	0	0		false	false	false
+pottery	Pottery	383	1	0	pottery studio	false	false	true
+gluten_free_restaurant	Gluten free restaurant	382	1	1	restaurant	false	false	true
+taiwanese_restaurant	Taiwanese restaurant	380	1	1	restaurant	false	false	true
+common	Common	377	1	0	common	false	true	true
+dairy_store	Dairy store	377	1	1	dairy store	false	false	true
+hockey_arena	Hockey arena	377	3	2	arena	false	true	true
+vehicle_wrap	Vehicle wrap	377	1	0		false	false	true
+bedding_and_bath_store	Bedding and bath store	376	1	1	bedding store	true	false	true
+patent_law	Patent law	376	0	0		false	false	false
+sailing_club	Sailing club	376	1	0	sailing club	false	false	true
+track_stadium	Track stadium	376	3	1	stadium	false	true	true
+wreck	Wreck	376	0	0		false	false	true
+emergency_roadside_service	Emergency roadside service	371	0	0		false	false	true
+mexican_grocery_store	Mexican grocery store	371	1	1	grocery store	false	false	true
+pool_hall	Pool hall	371	1	1	pool hall	false	false	true
+baby_goods	Baby goods	369	1	1	baby store	false	false	true
+farming_equipment_store	Farming equipment store	368	2	1	farm equipment dealer	false	false	true
+pediatric_orthopedic_surgery	Pediatric orthopedic surgery	368	0	0		false	false	true
+shower	Shower	368	0	0		false	false	false
+afghani_restaurant	Afghani restaurant	367	1	1	restaurant	false	false	true
+band_orchestra_symphony	Band orchestra symphony	367	0	0		false	false	false
+polling_station	Polling station	367	0	0		false	false	true
+ems_training	Ems training	365	0	0		false	false	true
+pediatric_endocrinology	Pediatric endocrinology	365	0	0		false	false	true
+psychic	Psychic	364	1	1	psychic shop	false	false	true
+sikh_place_of_worship	Sikh place of worship	364	2	1	gurdwara	false	false	true
+university_housing	University housing	364	1	1	dorm	false	false	true
+picnic_table	Picnic table	363	0	0		false	false	false
+strip_club	Strip club	363	2	2		false	false	true
+bandstand	Bandstand	362	1	0	bandstand	false	false	true
+groundskeeping	Groundskeeping	362	0	0		false	false	false
+island	Island	361	1	0		false	true	true
+sawmill	Sawmill	358	2	1	sawmill	false	false	true
+media_restoration_service	Media restoration service	357	0	0		false	false	false
+greenhouse	Greenhouse	356	2	1	greenhouse	false	false	true
+arts_and_crafts_space	Arts and crafts space	355	0	0		false	false	true
+pediatric_neurology	Pediatric neurology	355	0	0		false	false	true
+religion	Religion	354	1	1	religious store	false	false	true
+car_auction	Car auction	350	2	1	car auction	false	false	true
+food_and_beverage_exporter	Food and beverage exporter	346	0	0		false	false	true
+eyebrow_service	Eyebrow service	343	1	1	brow salon	false	false	true
+patisserie_cake_shop	Patisserie cake shop	343	1	1	bakery	false	false	true
+bearing_supplier	Bearing supplier	340	0	0		false	false	true
+mailbox_center	Mailbox center	340	1	1		true	false	true
+sport_equipment_rental	Sport equipment rental	340	1	1	rental shop	false	false	true
+handbag_store	Handbag store	338	1	1	handbag store	false	false	true
+public_restroom	Public restroom	337	0	0		false	false	true
+cooking_classes	Cooking classes	335	0	0		false	false	true
+dui_law	Dui law	335	0	0		false	false	false
+jazz_and_blues_venue	Jazz and blues venue	335	1	2	jazz club	false	false	true
+rafting_kayaking_area	Rafting kayaking area	335	0	0		false	false	true
+transcription_service	Transcription service	335	0	0		false	false	false
+fireplace	Fireplace	333	1	1	fireplace store	false	false	true
+community_museum	Community museum	332	1	0	museum	false	true	true
+metro_station	Metro station	332	1	1	metro station	false	true	true
+tourism	Tourism	332	1	1	visitor center	false	false	true
+bathroom_furnishing	Bathroom furnishing	331	1	1		false	false	true
+historical_tour	Historical tour	331	0	0		false	false	false
+ip_and_internet_law	Ip and internet law	331	0	0		false	false	false
+knitting_supply_store	Knitting supply store	331	1	1	yarn shop	false	false	true
+gambling	Gambling	330	1	1	casino	false	true	true
+aromatherapy	Aromatherapy	329	0	0		false	false	true
+ceiling_service	Ceiling service	329	0	0		false	false	false
+heliport	Heliport	328	1	1	heliport	false	false	true
+monastery	Monastery	328	2	1	monastery	false	true	true
+hair_loss_center	Hair loss center	327	0	0		false	false	true
+leather	Leather	326	1	1	leather shop	false	false	true
+loading_dock	Loading dock	326	0	0		false	false	true
+jet_skis_rental	Jet skis rental	325	1	0	jet ski rental	false	false	true
+laser_cutting_service	Laser cutting service	325	0	0		false	false	true
+bartending_school	Bartending school	324	0	0		false	false	true
+popcorn_shop	Popcorn shop	324	1	1	popcorn shop	false	false	true
+tool_hire	Tool hire	324	2	1	tool rental	true	false	true
+nepalese_restaurant	Nepalese restaurant	323	1	1	restaurant	false	false	true
+boat_and_ship_manufacturer	Boat and ship manufacturer	321	1	0		false	false	true
+valet_service	Valet service	321	0	0		false	false	false
+image_consultant	Image consultant	317	0	0		false	false	false
+hackerspace	Hackerspace	316	0	0		false	false	true
+taekwondo_club	Taekwondo club	316	1	1	taekwondo studio	false	false	true
+tattoo_removal	Tattoo removal	315	0	0		false	false	true
+food_and_beverage_consultant	Food and beverage consultant	313	0	0		false	false	false
+reptile_store	Reptile store	313	1	1	reptile store	false	false	true
+skating_rink	Skating rink	313	2	1	skating rink	false	false	true
+social_media_agency	Social media agency	313	0	0		false	false	false
+biergarten	Biergarten	310	1	1	beer garden	false	false	true
+trophy	Trophy	310	1	1	trophy shop	false	false	true
+business_financing	Business financing	309	0	0		false	false	false
+castle	Castle	309	3	1	castle	false	true	true
+customized_merchandise_store	Customized merchandise store	309	1	1		false	false	true
+self_defense_class	Self defense class	308	0	0		false	false	false
+adult_gaming_centre	Adult gaming centre	305	1	1	gaming hall	false	false	true
+pediatric_oncology	Pediatric oncology	305	0	0		false	false	true
+doner_kebab_restaurant	Doner kebab restaurant	303	1	1	kebab shop	false	false	true
+frozen_foods_store	Frozen foods store	302	1	1		false	false	true
+b2b_direct_mail_advertising	B2b direct mail advertising	301	0	0		false	false	false
+waste_disposal	Waste disposal	301	1	0		false	false	true
+bags_luggage_company	Bags luggage company	300	0	0		false	false	true
+grilling_equipment_store	Grilling equipment store	300	1	1	grill store	false	false	true
+guatemalan_restaurant	Guatemalan restaurant	300	1	1	restaurant	false	false	true
+hot_springs	Hot springs	299	0	0		false	true	true
+motorcycle_rental_service	Motorcycle rental service	298	1	1	motorcycle rental	false	false	true
+mountain_pass	Mountain pass	298	0	0		false	true	true
+scuba_diving	Scuba diving	298	1	1	dive shop	false	false	true
+street_art	Street art	298	1	0	mural	false	false	true
+church	Church	295	3	2	church	false	false	true
+drama_school	Drama school	294	0	0		false	false	true
+frozen_food	Frozen food	292	1	1		false	false	true
+pediatric_surgery	Pediatric surgery	290	0	0		false	false	true
+motorcycle_manufacturer	Motorcycle manufacturer	289	2	1		false	false	true
+pasta_store	Pasta store	288	1	1		false	false	true
+stone_and_masonry	Stone and masonry	288	0	0		false	false	true
+brewing_supply_store	Brewing supply store	287	1	1		false	false	true
+optical_wholesaler	Optical wholesaler	287	0	0		false	false	true
+lutheran_place_of_worship	Lutheran place of worship	285	3	2	church	false	false	true
+magician	Magician	285	0	0		false	false	false
+ecuadorian_restaurant	Ecuadorian restaurant	284	1	1	restaurant	false	false	true
+cave	Cave	283	0	0		false	false	true
+manufacturing_and_industrial_consultant	Manufacturing and industrial consultant	280	0	0		false	false	false
+music_production_service	Music production service	280	0	0		false	false	false
+engraving	Engraving	279	1	1		false	false	true
+shared_office_space	Shared office space	279	0	0		false	false	true
+b2b_equipment_maintenance_and_repair	B2b equipment maintenance and repair	278	0	0		false	false	true
+lottery_vendor	Lottery vendor	278	0	0		false	false	true
+barre_class	Barre class	277	0	0		false	false	true
+commissioned_artist	Commissioned artist	276	0	0		false	false	true
+opera_and_ballet	Opera and ballet	276	3	2	theater	false	true	true
+fitness_equipment_wholesaler	Fitness equipment wholesaler	273	0	0		false	false	true
+geological_service	Geological service	272	0	0		false	false	false
+grout_service	Grout service	272	0	0		false	false	false
+chimney_service	Chimney service	271	0	0		false	false	false
+hobby	Hobby	271	1	1		false	false	true
+public_adjuster	Public adjuster	270	0	0		false	false	false
+telephone	Telephone	270	0	0		false	false	true
+party_bus_rental	Party bus rental	269	0	0		false	false	false
+acoustical_consultant	Acoustical consultant	267	0	0		false	false	false
+mattress_manufacturing	Mattress manufacturing	266	1	0		false	false	true
+wedding_chapel	Wedding chapel	266	2	2	wedding chapel	false	false	true
+waste_basket	Waste basket	264	0	0		false	false	false
+environmental_abatement_service	Environmental abatement service	263	0	0		false	false	false
+wholesale_florist	Wholesale florist	262	0	0		false	false	true
+bicycle_repair_station	Bicycle repair station	261	0	0		false	false	false
+exhaust_and_muffler_repair	Exhaust and muffler repair	261	2	1	muffler shop	true	false	true
+volleyball_club	Volleyball club	259	0	0		false	false	true
+wildlife_hunting_range	Wildlife hunting range	258	0	0		false	false	true
+hookah_lounge	Hookah lounge	257	1	1	hookah lounge	false	false	true
+business_banking_service	Business banking service	256	0	0		false	false	true
+marker	Marker	256	0	0		false	false	true
+water_heater_installation_repair	Water heater installation repair	255	0	0		false	false	false
+lawn_mower_repair_service	Lawn mower repair service	253	1	0	repair shop	false	false	true
+dentistry_school	Dentistry school	251	1	1		false	true	true
+train	Train	251	0	0		false	false	false
+b2b_oil_refinery	B2b oil refinery	250	3	3	refinery	false	false	true
+social_welfare_center	Social welfare center	250	0	0		false	false	true
+falafel_restaurant	Falafel restaurant	247	1	1	restaurant	false	false	true
+crops_production	Crops production	245	0	0		false	false	true
+spices	Spices	245	1	1	spice shop	false	false	true
+car_stereo_installation	Car stereo installation	244	1	1	car audio shop	false	false	true
+estate_agent	Estate agent	244	0	0		false	false	true
+farm_equipment_repair_service	Farm equipment repair service	244	1	0	repair shop	false	false	true
+balloon_service	Balloon service	242	0	0		false	false	true
+hot_air_balloons_tour	Hot air balloons tour	242	0	0		false	false	false
+polish_restaurant	Polish restaurant	242	1	1	restaurant	false	false	true
+personal_chef	Personal chef	241	0	0		false	false	false
+digitizing_service	Digitizing service	240	0	0		false	false	true
+lottery	Lottery	240	0	0		false	false	true
+shipping_collection_service	Shipping collection service	239	0	0		false	false	true
+aggregate_supplier	Aggregate supplier	238	2	0	gravel yard	false	false	true
+floral_designer	Floral designer	236	0	0		false	false	true
+food_sharing	Food sharing	233	0	0		false	false	false
+wayside_shrine	Wayside shrine	232	1	0	shrine	false	false	true
+safe_store	Safe store	231	1	1	safe store	false	false	true
+watch_repair_service	Watch repair service	230	1	0		false	false	true
+acai_bowls	Acai bowls	229	1	1	smoothie shop	true	false	true
+crematorium	Crematorium	229	1	0	crematorium	false	false	true
+tai_chi_studio	Tai chi studio	229	0	0		false	false	true
+boat_storage	Boat storage	228	2	1	boat storage	false	false	true
+aluminum_supplier	Aluminum supplier	227	1	0		false	false	true
+specialized_medical_facility	Specialized medical facility	227	0	0		false	false	true
+tv_mounting	Tv mounting	227	0	0		false	false	false
+vascular_medicine	Vascular medicine	226	0	0		false	false	true
+genealogist	Genealogist	225	0	0		false	false	false
+emergency_pet_hospital	Emergency pet hospital	224	2	2	animal hospital	false	false	true
+coffee_and_tea_supplies	Coffee and tea supplies	223	1	1	tea shop	false	false	true
+eastern_european_restaurant	Eastern european restaurant	222	1	1	restaurant	false	false	true
+scale_supplier	Scale supplier	222	0	0		false	false	true
+horse_racing_track	Horse racing track	221	3	2	racetrack	false	true	true
+scuba_diving_instruction	Scuba diving instruction	221	0	0		false	false	true
+medical_transportation	Medical transportation	218	0	0		false	false	false
+engineering_school	Engineering school	216	1	1	college	false	true	true
+food	Food	216	1	1	grocery store	false	false	true
+homeopathy	Homeopathy	214	0	0		false	false	false
+pet_cemetery_and_crematorium_service	Pet cemetery and crematorium service	214	1	0	pet cemetery	false	false	true
+playground_equipment_supplier	Playground equipment supplier	214	0	0		false	false	true
+veterinary_care	Veterinary care	214	0	0		false	false	true
+bbq	Bbq	213	0	0		false	false	false
+low_income_housing	Low income housing	212	1	0		false	false	true
+military_surplus_store	Military surplus store	212	1	1	surplus store	false	false	true
+paddleboarding_center	Paddleboarding center	212	1	0		false	false	true
+salsa_club	Salsa club	210	1	1	club	false	false	true
+wildlife_control	Wildlife control	210	0	0		false	false	false
+b2b_industrial_and_machine_service	B2b industrial and machine service	208	0	0		false	false	true
+hotel_supply_service	Hotel supply service	208	0	0		false	false	true
+media_news_website	Media news website	208	0	0		false	false	false
+printer_ink	Printer ink	208	1	1		false	false	true
+musical_instrument_service	Musical instrument service	206	0	0		false	false	true
+whiskey_bar	Whiskey bar	206	1	1	bar	false	false	true
+used_bookstore	Used bookstore	205	1	1	bookstore	false	false	true
+honey_farm_shop	Honey farm shop	204	1	0	farm stand	false	false	true
+orthopedic_shoe_store	Orthopedic shoe store	204	1	1	shoe store	false	false	true
+bookbinding	Bookbinding	203	0	0		false	false	true
+camp	Camp	203	1	1	outdoor store	false	false	true
+vehicle_rental_service	Vehicle rental service	201	1	1	car rental	true	false	true
+piano_store	Piano store	199	1	1	piano store	false	false	true
+leisure	Leisure	195	0	0		false	false	true
+paternity_testing	Paternity testing	195	0	0		false	false	false
+leather_products_manufacturer	Leather products manufacturer	194	1	0		false	false	true
+behavior_analysis	Behavior analysis	192	0	0		false	false	false
+blow_dry_blow_out_service	Blow dry blow out service	192	1	1	salon	true	false	true
+doula_service	Doula service	192	0	0		false	false	false
+eating_disorder_treatment_center	Eating disorder treatment center	191	0	0		false	false	true
+indoor_golf_center	Indoor golf center	191	1	1		false	false	true
+food_tour	Food tour	190	0	0		false	false	false
+social_media_company	Social media company	190	0	0		false	false	false
+artificial_turf	Artificial turf	188	0	0		false	false	true
+furniture_accessory_store	Furniture accessory store	188	1	1	store	false	false	true
+hockey_field	Hockey field	188	1	0	hockey field	false	false	true
+hunting	Hunting	188	1	1	hunting store	false	false	true
+otology	Otology	184	0	0		false	false	true
+pie_shop	Pie shop	184	1	1	pie shop	false	false	true
+paper_mill	Paper mill	181	3	2	paper mill	false	false	true
+public_bath	Public bath	181	1	0		false	false	true
+book_magazine_distribution	Book magazine distribution	180	0	0		false	false	true
+camera	Camera	180	1	1	camera store	false	false	true
+jewelry_repair_service	Jewelry repair service	179	0	0		false	false	true
+firewood	Firewood	177	0	0		false	false	true
+restaurant_wholesale	Restaurant wholesale	177	1	1		false	false	true
+school_sport_team	School sport team	177	0	0		false	false	false
+textile_mill	Textile mill	177	2	1	mill	false	false	true
+give_box	Give box	176	0	0		false	false	false
+holiday_decor_store	Holiday decor store	176	1	1		false	false	true
+animal_training	Animal training	175	0	0		false	false	true
+moroccan_restaurant	Moroccan restaurant	175	1	1	restaurant	false	false	true
+wallpaper_store	Wallpaper store	175	1	1		false	false	true
+horse_equipment_shop	Horse equipment shop	174	1	1	tack shop	false	false	true
+medical_sciences_school	Medical sciences school	174	0	0		false	false	true
+archaeological_service	Archaeological service	173	0	0		false	false	false
+motor_race_track	Motor race track	172	3	1	race track	false	true	true
+traffic_school	Traffic school	172	0	0		false	false	true
+mongolian_restaurant	Mongolian restaurant	171	1	1	restaurant	false	false	true
+wigs	Wigs	171	1	1	wig shop	false	false	true
+fixme	Fixme	170	0	0		false	false	false
+medical_service	Medical service	170	0	0		false	false	true
+nanny_service	Nanny service	170	0	0		false	false	false
+hockey_club	Hockey club	169	0	0		false	false	true
+swimming_area	Swimming area	169	1	0	swimming area	false	false	true
+bounce_house_rental	Bounce house rental	168	0	0		false	false	false
+sports_museum	Sports museum	168	1	1	museum	false	true	true
+hunting_stand	Hunting stand	166	0	0		false	false	false
+psychiatric_hospital	Psychiatric hospital	165	2	1	hospital	false	false	true
+spring_supplier	Spring supplier	165	0	0		false	false	true
+bathtub_and_sink_repair	Bathtub and sink repair	164	0	0		false	false	false
+gerontology	Gerontology	164	0	0		false	false	false
+nicaraguan_restaurant	Nicaraguan restaurant	163	1	1	restaurant	false	false	true
+duty_free_store	Duty free store	162	0	0		false	false	true
+services_and_business	Services and business	162	0	0		false	false	true
+b2b_secretarial_service	B2b secretarial service	159	0	0		false	false	false
+road	Road	159	0	0		false	false	true
+b2b_scientific_equipment	B2b scientific equipment	157	0	0		false	false	true
+bird_hide	Bird hide	157	0	0		false	false	false
+ceiling_and_roofing_repair_and_service	Ceiling and roofing repair and service	157	0	0		false	false	false
+indian_grocery_store	Indian grocery store	157	1	1	grocery store	false	false	true
+reception_desk	Reception desk	157	0	0		false	false	false
+boating_place	Boating place	156	1	0	boat launch	false	false	true
+certification_agency	Certification agency	156	0	0		false	false	false
+diving_center	Diving center	156	1	1	dive shop	false	false	true
+towing	Towing	156	0	0		false	false	true
+abrasives_supplier	Abrasives supplier	155	0	0		false	false	true
+animal_breeding	Animal breeding	155	0	0		false	false	true
+brazilian_jiu_jitsu_club	Brazilian jiu jitsu club	155	1	1		false	false	true
+curtain	Curtain	155	1	1		false	false	true
+scooter_rental	Scooter rental	155	0	0		false	false	true
+watering_place	Watering place	155	0	0		false	false	false
+blacksmith	Blacksmith	153	1	0		false	false	true
+custom_clothing_store	Custom clothing store	153	1	1		false	false	true
+law_school	Law school	153	2	1	law school	false	true	true
+betting_center	Betting center	152	1	1		false	false	true
+board_of_education_office	Board of education office	152	0	0		false	false	true
+clock_repair_service	Clock repair service	152	1	0		false	false	true
+military_surplus	Military surplus	152	1	1	surplus store	false	false	true
+matchmaker	Matchmaker	151	0	0		false	false	false
+water_sports	Water sports	151	1	1		false	false	true
+brewing_supplies	Brewing supplies	149	1	1		false	false	true
+radiotechnics	Radiotechnics	149	1	1		false	false	true
+canal	Canal	147	2	0	canal	false	true	true
+household_linen	Household linen	147	1	1		false	false	true
+badminton_court	Badminton court	146	0	0		false	false	true
+squash_court	Squash court	146	0	0		false	false	false
+water_store	Water store	146	1	1		false	false	true
+glaziery	Glaziery	144	1	0		false	false	true
+b2b_newspaper_advertising	B2b newspaper advertising	143	0	0		false	false	false
+football_club	Football club	143	0	0		false	false	true
+rest_stop	Rest stop	143	2	1	rest area	false	false	true
+avionics_shop	Avionics shop	142	0	0		false	false	true
+pest_control	Pest control	142	1	0		false	false	true
+real_estate_photography	Real estate photography	142	0	0		false	false	false
+battlefield	Battlefield	141	1	0	battlefield	false	true	true
+fraternity	Fraternity	141	1	0		false	false	true
+british_restaurant	British restaurant	140	1	1	restaurant	false	false	true
+imported_food_store	Imported food store	140	1	1	grocery store	false	false	true
+retreat	Retreat	140	1	0		false	false	true
+dinner_theater	Dinner theater	139	2	2	theater	false	false	true
+b2b_power_plants_and_power_plant_service	B2b power plants and power plant service	138	1	1		false	false	true
+model	Model	138	1	1	hobby shop	false	false	true
+nature_centre	Nature centre	138	1	0	nature center	false	true	true
+tower_communication_service	Tower communication service	138	0	0		false	false	true
+paint_and_sip_venue	Paint and sip venue	137	1	1		true	false	true
+abortion_clinic	Abortion clinic	136	0	0		false	false	true
+snack	Snack	136	1	1	snack shop	false	false	true
+workers_compensation_law	Workers compensation law	135	0	0		false	false	false
+ferry_service	Ferry service	134	0	0		false	false	true
+general_hospital	General hospital	134	3	3	hospital	false	false	false
+childbirth_education	Childbirth education	132	0	0		false	false	false
+food_consultant	Food consultant	132	0	0		false	false	false
+vocal_coach	Vocal coach	132	0	0		false	false	false
+game_publisher	Game publisher	131	0	0		false	false	false
+malaysian_restaurant	Malaysian restaurant	131	1	1	restaurant	false	false	true
+shooting_ground	Shooting ground	131	0	0		false	false	true
+pediatric_nephrology	Pediatric nephrology	130	0	0		false	false	true
+public_market	Public market	129	2	1	market	false	true	true
+vehicle_manufacturer	Vehicle manufacturer	129	1	1		false	false	true
+copywriting_service	Copywriting service	128	0	0		false	false	false
+disused	Disused	128	0	0		false	false	true
+dumpling_restaurant	Dumpling restaurant	128	1	1	restaurant	false	false	true
+exhibition_centre	Exhibition centre	128	3	2	exhibition center	false	true	true
+hazardous_waste_disposal	Hazardous waste disposal	128	1	0		false	false	true
+ski_and_snowboard_school	Ski and snowboard school	128	0	0		false	false	true
+aviation_museum	Aviation museum	127	2	1	museum	false	true	true
+contemporary_art_museum	Contemporary art museum	127	2	1	museum	false	true	true
+housing_cooperative	Housing cooperative	127	0	0		false	false	true
+love_hotel	Love hotel	127	1	1		false	false	true
+night_market	Night market	127	0	2	night market	false	true	true
+sanitary_dump_station	Sanitary dump station	127	0	0		false	false	false
+esoteric	Esoteric	126	1	1		false	false	true
+hockey_equipment_store	Hockey equipment store	126	1	1	hockey store	false	false	true
+marble_and_granite_professional	Marble and granite professional	126	0	0		false	false	true
+sport_field	Sport field	126	1	0	sports field	false	false	true
+karaoke_box	Karaoke box	125	0	0		false	false	true
+wine_tour	Wine tour	125	0	0		false	false	false
+bangladeshi_restaurant	Bangladeshi restaurant	124	1	1	restaurant	false	false	true
+dive_centre	Dive centre	124	1	1	dive shop	false	false	true
+seaplane_base	Seaplane base	124	1	0		false	true	true
+inventory_control_service	Inventory control service	123	0	0		false	false	false
+pediatric_anesthesiology	Pediatric anesthesiology	123	0	0		false	false	false
+alternative	Alternative	121	0	0		false	false	true
+livestock_dealer	Livestock dealer	121	1	0		false	false	true
+plus_size_clothing_store	Plus size clothing store	120	1	1	clothing store	true	false	true
+cambodian_restaurant	Cambodian restaurant	119	1	1	restaurant	false	false	true
+fondue_restaurant	Fondue restaurant	119	1	1	restaurant	true	false	true
+hyperbaric_medicine	Hyperbaric medicine	119	0	0		false	false	true
+mine_shaft	Mine shaft	119	0	0		false	false	true
+blueprinter	Blueprinter	118	1	0		false	false	true
+milestone	Milestone	118	0	0		false	false	true
+iv_hydration	Iv hydration	117	0	0		false	false	true
+mixed_use_track	Mixed use track	117	0	0		false	false	true
+private_jet_charter	Private jet charter	117	0	0		false	false	true
+bird_store	Bird store	116	1	1	pet store	false	false	true
+college_counseling	College counseling	116	0	0		false	false	false
+personal_assistant	Personal assistant	116	0	0		false	false	false
+rail_facility_or_service	Rail facility or service	116	1	1	train station	false	false	true
+shipping	Shipping	116	1	1	shipping store	true	false	true
+airline_ticket_agency	Airline ticket agency	115	0	0		false	false	true
+cannon	Cannon	114	1	0	cannon	false	false	true
+nigerian_restaurant	Nigerian restaurant	114	1	1	restaurant	false	false	true
+protected_building	Protected building	114	1	0		false	false	true
+mortuary	Mortuary	113	2	1	funeral home	false	false	true
+officiating_service	Officiating service	113	0	0		false	false	false
+registry_office	Registry office	113	0	0		false	false	true
+scooter_dealer	Scooter dealer	113	1	1	scooter dealer	false	false	true
+drone_store	Drone store	112	1	1		false	false	true
+editorial_service	Editorial service	112	0	0		false	false	false
+office	Office	111	0	0		false	false	true
+pound	Pound	111	0	0		false	false	true
+home_network_installation	Home network installation	110	0	0		false	false	false
+syrian_restaurant	Syrian restaurant	110	1	1	restaurant	false	false	true
+wayside_cross	Wayside cross	110	1	0	roadside cross	false	false	true
+retina_services	Retina services	109	0	0		false	false	true
+security	Security	109	0	0		false	false	true
+civil_rights_lawyer	Civil rights lawyer	108	0	0		false	false	false
+indonesian_restaurant	Indonesian restaurant	108	1	1	restaurant	false	false	true
+b2b_international_trade_service	B2b international trade service	107	0	0		false	false	false
+egyptian_restaurant	Egyptian restaurant	107	1	1	restaurant	false	false	true
+department_of_social_service	Department of social service	106	0	0		false	false	true
+go_kart_track	Go kart track	106	2	1	go-kart track	false	false	true
+outpost	Outpost	106	1	1	store	false	false	true
+wine_tasting_room	Wine tasting room	106	1	1	tasting room	false	false	true
+aesthetic_medicine	Aesthetic medicine	105	0	0		false	false	true
+burmese_restaurant	Burmese restaurant	105	1	1	restaurant	false	false	true
+bookmaker	Bookmaker	104	1	1	betting shop	false	false	true
+public_bath_house	Public bath house	104	1	1	bathhouse	false	false	true
+armenian_restaurant	Armenian restaurant	103	1	1	restaurant	false	false	true
+palace	Palace	103	3	1	palace	false	true	true
+pumpkin_patch	Pumpkin patch	103	1	0	pumpkin patch	false	false	true
+foot_care	Foot care	102	0	0		false	false	true
+skylight_installation	Skylight installation	102	0	0		false	false	false
+healthcare	Healthcare	101	0	0		false	false	true
+payment_centre	Payment centre	101	0	0		false	false	true
+pool_and_billiards_store	Pool and billiards store	101	1	1	billiards store	false	false	true
+russian_restaurant	Russian restaurant	101	1	1	restaurant	false	false	true
+automotive_wheel_polishing_service	Automotive wheel polishing service	100	0	0		false	false	true
+threads_and_yarns_wholesaler	Threads and yarns wholesaler	100	0	0		false	false	true
+basketball_stadium	Basketball stadium	99	3	3	arena	false	true	true
+corporate_gift_supplier	Corporate gift supplier	99	0	0		false	false	true
+axe_throwing	Axe throwing	98	1	1	axe throwing	false	false	true
+trailer	Trailer	98	2	1	trailer dealer	false	false	true
+orchard	Orchard	97	2	0	orchard	false	false	true
+anime	Anime	96	1	1		false	false	true
+boudoir_photography_service	Boudoir photography service	96	0	0		false	false	true
+home_energy_auditor	Home energy auditor	96	0	0		false	false	false
+lactation_service	Lactation service	96	0	0		false	false	false
+contract_law	Contract law	95	0	0		false	false	false
+funeral_hall	Funeral hall	95	2	1	funeral home	false	false	true
+ice_hockey_club	Ice hockey club	95	0	0		false	false	true
+school_sport_league	School sport league	95	0	0		false	false	false
+sign	Sign	94	1	1	sign shop	false	false	true
+locomotive	Locomotive	93	2	0	locomotive	false	false	true
+plasterer	Plasterer	93	0	0		false	false	false
+b2b_medical_support_service	B2b medical support service	92	0	0		false	false	true
+mortuary_service	Mortuary service	91	2	1	funeral home	false	false	true
+personal_shopper	Personal shopper	91	0	0		false	false	false
+rv_parts_store	Rv parts store	91	1	1	RV store	false	false	true
+sex_therapy	Sex therapy	91	0	0		false	false	false
+spiritual_advising	Spiritual advising	91	0	0		false	false	false
+genetics	Genetics	90	0	0		false	false	false
+bus_rental	Bus rental	89	1	0		false	false	true
+tobacco_company	Tobacco company	89	0	0		false	false	true
+tractor	Tractor	89	2	1	tractor dealer	true	false	true
+community_garden	Community garden	88	1	0	community garden	false	false	true
+juvenile_detention_center	Juvenile detention center	88	2	1	detention center	false	false	true
+kiteboarding	Kiteboarding	88	0	0		false	false	true
+paint_your_own_pottery_venue	Paint your own pottery venue	88	1	1	pottery studio	false	false	true
+rock_climbing_gym	Rock climbing gym	88	2	1	climbing gym	false	false	true
+storefront_clinic	Storefront clinic	88	1	1	clinic	false	false	true
+team_building_activity	Team building activity	88	0	0		false	false	false
+tools_wholesaler	Tools wholesaler	88	1	0		false	false	true
+city_gate	City gate	87	3	1	gate	false	true	true
+coach_bus	Coach bus	87	1	1	bus station	false	false	true
+dressing_room	Dressing room	87	0	0		false	false	false
+gemstone_and_mineral_store	Gemstone and mineral store	87	1	1		false	false	true
+live_and_raw_food_restaurant	Live and raw food restaurant	87	1	1	restaurant	false	false	true
+surfing_school	Surfing school	87	0	0		false	false	true
+gay_and_lesbian_services_organization	Gay and lesbian services organization	86	0	0		false	false	true
+town_car_service	Town car service	86	0	0		false	false	false
+esthetician	Esthetician	85	0	0		false	false	true
+hvac	Hvac	85	1	0		false	false	true
+shutters	Shutters	85	0	0		false	false	true
+b2b_oil_and_gas_extraction	B2b oil and gas extraction	84	0	0		false	false	true
+specialty_hospital	Specialty hospital	84	3	3	hospital	false	false	true
+mill	Mill	83	2	1	mill	false	false	true
+nuts	Nuts	83	1	1		false	false	true
+psychoanalysis	Psychoanalysis	83	0	0		false	false	false
+seminary	Seminary	83	2	1	seminary	false	true	true
+ukrainian_restaurant	Ukrainian restaurant	83	1	1	restaurant	false	false	true
+arabian_restaurant	Arabian restaurant	82	1	1	restaurant	false	false	true
+industrial_cleaning_service	Industrial cleaning service	82	0	0		false	false	true
+backflow_service	Backflow service	81	0	0		false	false	false
+civic_center	Civic center	81	3	2	civic center	false	true	true
+makerspace	Makerspace	81	0	0		false	false	true
+railway_car	Railway car	81	1	0	rail car	false	false	true
+body_contouring	Body contouring	80	0	0		false	false	true
+duplication_service	Duplication service	80	0	0		false	false	true
+trailer_park	Trailer park	80	2	1	trailer park	false	false	true
+park_and_ride	Park and ride	79	2	1	park and ride	false	false	true
+ride_share_service	Ride share service	78	0	0		false	false	false
+arena	Arena	77	3	3	arena	false	true	false
+golf	Golf	77	1	1	golf store	true	false	true
+hepatology	Hepatology	77	0	0		false	false	true
+bus_ticket_agency	Bus ticket agency	76	0	0		false	false	true
+cidery	Cidery	76	1	1	cidery	false	false	true
+compressed_air	Compressed air	76	0	0		false	false	false
+empanada_restaurant	Empanada restaurant	76	1	1	restaurant	false	false	true
+house_sitting	House sitting	76	0	0		false	false	false
+personal_care_and_beauty_store	Personal care and beauty store	76	1	1	beauty store	true	false	true
+festival_grounds	Festival grounds	75	1	0	fairgrounds	false	true	true
+indo_chinese_restaurant	Indo chinese restaurant	75	1	1	restaurant	false	false	true
+mine_adit	Mine adit	75	0	0		false	false	true
+spices_wholesaler	Spices wholesaler	75	0	0		false	false	true
+tableware_supplier	Tableware supplier	75	0	0		false	false	true
+tea_wholesaler	Tea wholesaler	75	0	0		false	false	true
+truck_and_industrial_vehicle_services	Truck and industrial vehicle services	75	2	1	truck shop	false	false	true
+energy_management_service	Energy management service	74	0	0		false	false	false
+esports_league	Esports league	74	0	0		false	false	false
+motorcycle_rental	Motorcycle rental	74	1	1		false	false	true
+shed	Shed	74	2	0	shed lot	false	false	true
+skate	Skate	73	1	1	skate shop	false	false	true
+tabletop_games_store	Tabletop games store	73	1	1	game store	false	false	true
+car_pooling	Car pooling	72	0	0		false	false	true
+exterior_design	Exterior design	72	0	0		false	false	false
+chinese_martial_arts_club	Chinese martial arts club	71	1	1		false	false	true
+cricket_ground	Cricket ground	71	1	0	cricket field	false	false	true
+honey	Honey	71	1	0		false	false	true
+paddleboard_rental	Paddleboard rental	70	1	0		false	false	true
+wool	Wool	70	1	1	yarn shop	false	false	true
+fur_clothing	Fur clothing	69	1	1	fur store	false	false	true
+golf_cart_rental	Golf cart rental	69	0	0		false	false	true
+irish_restaurant	Irish restaurant	69	1	1	pub	false	false	true
+tanning_bed	Tanning bed	69	0	0		false	false	false
+belgian_restaurant	Belgian restaurant	68	1	1	restaurant	false	false	true
+corporate_entertainment_service	Corporate entertainment service	68	0	0		false	false	false
+industrial	Industrial	68	1	0		false	false	true
+signs	Signs	68	1	1	sign shop	false	false	true
+smokehouse	Smokehouse	68	1	1	smokehouse	false	false	true
+bank_equipment_service	Bank equipment service	67	0	0		false	false	true
+cardio_class	Cardio class	67	0	0		false	false	false
+dental_hygiene	Dental hygiene	67	0	0		false	false	false
+health_retreat	Health retreat	67	1	0		false	false	true
+indoor_landscaping	Indoor landscaping	67	0	0		false	false	false
+letter_box	Letter box	67	0	0		false	false	false
+memorial_park	Memorial park	67	2	0	park	false	true	true
+gymnastics_club	Gymnastics club	66	0	0		false	false	true
+stage	Stage	66	0	0		false	false	true
+georgian_restaurant	Georgian restaurant	65	1	1	restaurant	false	false	true
+ship	Ship	65	3	1	ship	false	true	true
+preventive_medicine	Preventive medicine	64	0	0		false	false	true
+racquetball_court	Racquetball court	64	0	0		false	false	false
+snorkeling	Snorkeling	64	0	0		false	false	false
+state_museum	State museum	64	3	2	museum	false	true	true
+cryotherapy	Cryotherapy	63	0	0		false	false	true
+generator_installation_repair	Generator installation repair	63	0	0		false	false	true
+photo_booth	Photo booth	63	0	0		false	false	false
+weather_station	Weather station	63	0	0		false	false	true
+mobile_phone_accessories	Mobile phone accessories	62	1	1	phone store	false	false	true
+sri_lankan_restaurant	Sri lankan restaurant	62	1	1	restaurant	false	false	true
+eastern_orthodox_place_of_worship	Eastern orthodox place of worship	61	3	2	church	false	false	true
+sports_psychology	Sports psychology	61	0	0		false	false	false
+trade_school	Trade school	61	2	1	school	false	false	true
+aquarium_service	Aquarium service	60	0	0		false	false	false
+memorial_site	Memorial site	60	1	0	memorial	false	true	true
+pension_office	Pension office	60	0	0		false	false	true
+photography_class	Photography class	60	0	0		false	false	false
+water_delivery	Water delivery	60	0	0		false	false	false
+retaining_wall_supplier	Retaining wall supplier	59	1	0	stone yard	false	false	true
+smoking_area	Smoking area	59	0	0		false	false	false
+stone	Stone	59	0	0		false	false	true
+weather_forecast_service	Weather forecast service	59	0	0		false	false	false
+sailing_area	Sailing area	58	0	0		false	false	true
+parenting_class	Parenting class	57	0	0		false	false	false
+scandinavian_restaurant	Scandinavian restaurant	57	1	1	restaurant	false	false	true
+aerial_tour	Aerial tour	56	0	0		false	false	true
+australian_restaurant	Australian restaurant	56	1	1	restaurant	false	false	true
+check_in	Check in	56	0	0		false	false	false
+construction	Construction	56	1	0		false	false	true
+footwear_wholesaler	Footwear wholesaler	56	0	0		false	false	true
+golf_cart	Golf cart	56	1	1	golf cart shop	false	false	true
+muay_thai_club	Muay thai club	56	1	1	gym	false	false	true
+salon	Salon	56	1	1	salon	false	false	true
+ski	Ski	56	1	1	ski shop	false	false	true
+surf	Surf	56	1	1	surf shop	false	false	true
+uzbek_restaurant	Uzbek restaurant	56	1	1	restaurant	false	false	true
+american_football_field	American football field	55	2	1	football field	false	false	true
+atv	Atv	55	2	1	ATV dealer	false	false	true
+clubhouse	Clubhouse	55	1	1	clubhouse	false	false	true
+quarry	Quarry	55	2	0	quarry	false	false	true
+olive_oil_store	Olive oil store	54	1	1		false	false	true
+drive_thru_bar	Drive thru bar	53	2	2	drive-thru	false	false	true
+pasta	Pasta	53	1	1		false	false	true
+tenant_and_eviction_law	Tenant and eviction law	53	0	0		false	false	false
+amusement_attraction	Amusement attraction	52	1	1		false	true	true
+fmcg_wholesaler	Fmcg wholesaler	52	0	0		false	false	true
+rugby_pitch	Rugby pitch	52	1	0	rugby field	false	false	true
+motorsports	Motorsports	51	1	1		false	false	true
+walking_tour	Walking tour	51	0	0		false	false	false
+aircraft_wreck	Aircraft wreck	50	0	0		false	false	true
+citywalls	Citywalls	50	3	1		false	true	true
+entertainment_law	Entertainment law	50	0	0		false	false	false
+gun	Gun	50	1	1	gun shop	false	false	true
+israeli_restaurant	Israeli restaurant	50	1	1	restaurant	false	false	true
+mobile_home	Mobile home	50	1	1		false	false	true
+whale_watching_tour	Whale watching tour	50	0	0		false	false	true
+auctioneer	Auctioneer	49	1	0		false	false	true
+country_dance_hall	Country dance hall	49	2	2	dance hall	false	false	true
+feng_shui	Feng shui	49	0	0		false	false	false
+flower_market	Flower market	49	1	0	flower market	false	false	true
+hybrid_car_repair	Hybrid car repair	49	1	1	auto shop	false	false	true
+international_fusion_restaurant	International fusion restaurant	49	1	1	restaurant	false	false	true
+motorcycle_parking	Motorcycle parking	49	0	0		false	false	false
+rowing_club	Rowing club	49	1	0	rowing club	false	false	true
+table_tennis_club	Table tennis club	49	0	0		false	false	true
+fortune_teller	Fortune teller	48	1	1		false	false	true
+instrumentation_engineer	Instrumentation engineer	48	0	0		false	false	false
+modern_art_museum	Modern art museum	48	2	1	museum	false	true	true
+window_tinting	Window tinting	48	1	1		false	false	true
+juice_bar	Juice bar	47	1	1	juice bar	true	false	true
+lsd	Lsd	47	0	0		false	false	false
+beach_bar	Beach bar	46	1	1	beach bar	false	false	true
+driver_training	Driver training	46	0	0		false	false	true
+hang_gliding_center	Hang gliding center	46	0	0		false	false	true
+hardware_and_fastener_manufacturer	Hardware and fastener manufacturer	46	1	0		false	false	true
+mobile_home_repair	Mobile home repair	46	0	0		false	false	false
+spine_surgery	Spine surgery	46	0	0		false	false	true
+street_vendor	Street vendor	46	0	0		false	false	true
+uruguayan_restaurant	Uruguayan restaurant	46	1	1	restaurant	false	false	true
+west_african_restaurant	West african restaurant	46	1	1	restaurant	false	false	true
+auction	Auction	45	1	0	auction house	false	false	true
+cleaning_supplies	Cleaning supplies	45	1	1		false	false	true
+face_painting	Face painting	45	0	0		false	false	false
+grave	Grave	45	0	0		false	false	true
+ski_rental	Ski rental	45	1	1	ski rental	false	false	true
+sake_bar	Sake bar	44	1	1		false	false	true
+bridal	Bridal	43	1	1	bridal shop	false	false	true
+canteen	Canteen	43	0	0		false	false	true
+hot_tub	Hot tub	43	0	0		false	false	false
+trail_riding_station	Trail riding station	43	1	0	stables	false	false	true
+ultrasound_imaging	Ultrasound imaging	43	0	0		false	false	true
+washer_and_dryer_repair_service	Washer and dryer repair service	43	0	0		false	false	true
+bathroom_fixture_store	Bathroom fixture store	42	1	1		false	false	true
+design_museum	Design museum	42	2	1	museum	false	true	true
+geriatric_psychiatry	Geriatric psychiatry	42	0	0		false	false	false
+metal_material_expert	Metal material expert	42	0	0		false	false	false
+skydiving_center	Skydiving center	42	1	0		false	false	true
+veterans_hospital	Veterans hospital	42	3	3	VA hospital	false	false	false
+b2b_outdoor_advertising	B2b outdoor advertising	41	0	0		false	false	true
+first_aid	First aid	41	0	0		false	false	false
+metal_detector_service	Metal detector service	41	0	0		false	false	true
+pediatric_radiology	Pediatric radiology	41	0	0		false	false	true
+civilization_museum	Civilization museum	40	2	1	museum	false	true	true
+ethical_grocery_store	Ethical grocery store	40	1	1	grocery store	false	false	true
+financial_advice	Financial advice	40	0	0		false	false	false
+household	Household	40	1	1	store	false	false	true
+mens_grooming_salon	Mens grooming salon	40	1	1	barbershop	false	false	true
+new_age	New age	40	1	1	shop	false	false	true
+shoe_factory_manufacturer	Shoe factory manufacturer	40	1	0	factory	false	false	true
+soap	Soap	40	1	1	soap shop	false	false	true
+kosher_grocery_store	Kosher grocery store	39	1	1	grocery store	false	false	true
+polynesian_restaurant	Polynesian restaurant	39	1	1	restaurant	false	false	true
+ayurveda	Ayurveda	38	0	0		false	false	true
+bike_tour	Bike tour	38	0	0		false	false	false
+climbing_service	Climbing service	38	0	0		false	false	true
+locker	Locker	38	0	0		false	false	false
+railway_station	Railway station	38	2	1	train station	false	true	true
+road_structures_and_service	Road structures and service	38	1	1		false	false	true
+speech_training	Speech training	38	0	0		false	false	false
+colonic_hydrotherapy	Colonic hydrotherapy	37	0	0		false	false	false
+equestrian	Equestrian	37	1	1	tack shop	false	false	true
+fish_farm_hatchery	Fish farm hatchery	37	1	0	fish hatchery	false	false	true
+food_safety_training	Food safety training	37	0	0		false	false	false
+glass	Glass	37	1	1	glass shop	false	false	true
+hungarian_restaurant	Hungarian restaurant	37	1	1	restaurant	false	false	true
+parasailing_ride_service	Parasailing ride service	37	0	0		false	false	false
+tennis_stadium	Tennis stadium	37	3	2	stadium	false	true	true
+unemployment_office	Unemployment office	37	0	0		false	false	true
+acne_treatment	Acne treatment	36	0	0		false	false	true
+holiday_decorating_service	Holiday decorating service	36	0	0		false	false	false
+pet_photography	Pet photography	36	0	0		false	false	true
+pick_your_own_farm	Pick your own farm	36	1	0	farm	false	false	true
+safety_equipment	Safety equipment	36	1	1	store	false	false	true
+self_catering_accommodation	Self catering accommodation	36	0	0		false	false	true
+tank	Tank	36	2	1	tank	false	false	true
+trinidadian_restaurant	Trinidadian restaurant	36	1	1	restaurant	false	false	true
+tutoring	Tutoring	36	0	0		false	false	true
+virtual_reality_center	Virtual reality center	36	1	1		false	false	true
+hong_kong_style_cafe	Hong kong style cafe	35	1	1	cafe	false	false	true
+motorcycle_parts	Motorcycle parts	35	1	1	motorcycle shop	false	false	true
+pet_waste_removal	Pet waste removal	35	0	0		false	false	false
+photo_studio	Photo studio	35	1	1	photo studio	false	false	true
+piano_bar	Piano bar	35	1	2	bar	false	false	true
+textile_museum	Textile museum	35	1	1	museum	false	true	true
+tui_na	Tui na	35	0	0		false	false	false
+boat_repair	Boat repair	34	1	0	boat shop	false	false	true
+bomb_crater	Bomb crater	34	0	0		false	false	true
+cheerleading	Cheerleading	34	1	1		false	false	true
+chiropractor	Chiropractor	34	0	0		false	false	true
+dentures	Dentures	34	1	1		false	false	true
+dormitory	Dormitory	34	1	1	dorm	false	false	true
+lawn_bowling_club	Lawn bowling club	34	1	0	bowling green	false	false	true
+macaron_shop	Macaron shop	34	1	1	bakery	false	false	true
+marine	Marine	34	1	1	marine store	false	false	true
+milk_bar	Milk bar	34	1	1		false	false	true
+pet_care_service	Pet care service	34	0	0		false	false	false
+student_accomodations	Student accomodations	34	1	1		false	false	true
+airsoft_field	Airsoft field	33	1	0		false	false	true
+beach_equipment_rental	Beach equipment rental	33	0	0		false	false	true
+closet_remodeling	Closet remodeling	33	0	0		false	false	false
+retail	Retail	33	1	1	store	false	false	true
+traffic_ticketing_law	Traffic ticketing law	33	0	0		false	false	false
+yarn	Yarn	33	1	1	yarn shop	false	false	true
+amenity	Amenity	32	0	0		false	false	true
+banquet_hall	Banquet hall	32	1	1	banquet hall	false	false	true
+casting_molding_service	Casting molding service	32	1	0		false	false	true
+molecular_gastronomy_restaurant	Molecular gastronomy restaurant	32	1	1	restaurant	false	false	true
+photography_museum	Photography museum	32	1	1	museum	false	true	true
+snack_cart	Snack cart	32	0	0		false	false	false
+car_detail	Car detail	31	1	1	car wash	false	false	true
+clown	Clown	31	0	0		false	false	false
+esports_team	Esports team	31	0	0		false	false	false
+hydro_jetting	Hydro jetting	31	0	0		false	false	false
+pen_store	Pen store	31	1	1		false	false	true
+traditional_chinese_medicine	Traditional chinese medicine	31	0	0		false	false	true
+b2b_agriculture_service	B2b agriculture service	30	0	0		false	false	true
+elder_care_planning	Elder care planning	30	0	0		false	false	false
+farm_insurance	Farm insurance	30	0	0		false	false	true
+headshop	Headshop	30	1	1	smoke shop	false	false	true
+offroad_driving	Offroad driving	30	0	0		false	false	true
+organ_and_tissue_donor_service	Organ and tissue donor service	30	0	0		false	false	false
+packaging	Packaging	30	1	1		false	false	true
+proposed	Proposed	30	0	0		false	false	false
+traditional_clothing	Traditional clothing	30	1	1	clothing store	false	false	true
+appellate_practice_lawyer	Appellate practice lawyer	29	0	0		false	false	false
+archive	Archive	29	1	0	archives	false	false	true
+concierge_medicine	Concierge medicine	29	0	0		false	false	true
+denim_wear_store	Denim wear store	29	1	1	clothing store	true	false	true
+garden_machinery	Garden machinery	29	2	1	mower shop	false	false	true
+swiss_restaurant	Swiss restaurant	29	1	1	restaurant	false	false	true
+wallpaper_installer	Wallpaper installer	29	0	0		false	false	false
+bike_sharing_location	Bike sharing location	28	0	0		false	false	true
+comics	Comics	28	1	1	comic shop	false	false	true
+dog_toilet	Dog toilet	28	0	0		false	false	false
+garden_furniture	Garden furniture	28	1	1	patio store	false	false	true
+lumber	Lumber	28	3	1	lumber yard	false	false	true
+non_alcoholic_beverage_venue	Non alcoholic beverage venue	28	1	1	cafe	false	false	true
+swingerclub	Swingerclub	28	0	0		false	false	true
+windows	Windows	28	1	1	window store	false	false	true
+attraction_farm	Attraction farm	27	2	0	farm	false	false	true
+balloon_port	Balloon port	27	0	0		false	false	true
+battery	Battery	27	1	1	battery store	true	false	true
+beauty_supply	Beauty supply	27	1	1	beauty supply	false	false	true
+float_spa	Float spa	27	1	1	spa	false	false	true
+immigration_assistance_service	Immigration assistance service	27	0	0		false	false	true
+library_dropoff	Library dropoff	27	0	0		false	false	false
+olive_oil	Olive oil	27	1	1	olive oil shop	false	false	true
+racing_experience	Racing experience	27	0	0		false	false	true
+site	Site	27	0	0		false	false	true
+storage	Storage	27	2	2	storage facility	true	false	true
+surfboard_rental	Surfboard rental	27	1	0	surf shop	false	false	true
+waffle_restaurant	Waffle restaurant	27	2	2	restaurant	true	false	true
+basque_restaurant	Basque restaurant	26	1	1	restaurant	false	false	true
+brasserie	Brasserie	26	1	1	restaurant	false	false	true
+casual_eatery	Casual eatery	26	1	1	restaurant	false	false	true
+convent	Convent	26	2	1	convent	false	false	true
+drinking_fountain	Drinking fountain	26	0	0		false	false	false
+medical_cannabis_referral	Medical cannabis referral	26	0	0		false	false	false
+music_festival_venue	Music festival venue	26	1	1		false	false	true
+shopping_centre	Shopping centre	26	3	3	shopping center	false	true	true
+softball_field	Softball field	26	2	1	ball field	false	false	true
+studio_taping	Studio taping	26	0	0		false	false	true
+tool_library	Tool library	26	0	0		false	false	true
+typing_service	Typing service	26	0	0		false	false	false
+antenna_service	Antenna service	25	0	0		false	false	false
+architectural_tour	Architectural tour	25	0	0		false	false	false
+audiologist	Audiologist	25	0	0		false	false	true
+catering	Catering	25	0	0		false	false	true
+customs	Customs	25	2	2	customs	false	false	true
+dj_equipment_store	Dj equipment store	25	1	1		false	false	true
+fish_hatchery	Fish hatchery	25	1	0	fish hatchery	false	false	true
+heritage_building	Heritage building	25	1	0		false	false	true
+map_guidepost	Map guidepost	25	0	0		false	false	false
+south_african_restaurant	South african restaurant	25	1	1	restaurant	false	false	true
+sporting_goods_manufacturer	Sporting goods manufacturer	25	1	0		false	false	true
+tower	Tower	25	3	1	tower	false	true	true
+wind_energy	Wind energy	25	3	1	wind turbine	false	false	true
+austrian_restaurant	Austrian restaurant	24	1	1	restaurant	false	false	true
+b2b_publicity_service	B2b publicity service	24	0	0		false	false	false
+beer_tour	Beer tour	24	0	0		false	false	false
+caboose	Caboose	24	2	0	caboose	false	false	true
+concert_hall	Concert hall	24	3	2	concert hall	false	true	true
+cotton_mill	Cotton mill	24	2	0	mill	false	false	true
+east_african_restaurant	East african restaurant	24	1	1	restaurant	false	false	true
+events_centre	Events centre	24	2	1	event center	false	false	true
+flour_mill	Flour mill	24	3	1	flour mill	false	false	true
+meditation_centre	Meditation centre	24	0	0		false	false	true
+nails	Nails	24	1	1	nail salon	false	false	true
+pet_transportation	Pet transportation	24	0	0		false	false	false
+restaurant_supply	Restaurant supply	24	1	1	restaurant supply	false	false	true
+senegalese_restaurant	Senegalese restaurant	24	1	1	restaurant	false	false	true
+sport	Sport	24	1	0		false	false	true
+supplements	Supplements	24	1	1		true	false	true
+tent_pad	Tent pad	24	0	0		false	false	false
+wedding	Wedding	24	1	1	bridal shop	false	false	true
+b2b_background_check_service	B2b background check service	23	0	0		false	false	false
+bleacher	Bleacher	23	1	0	bleachers	false	false	true
+cantonese_restaurant	Cantonese restaurant	23	1	1	restaurant	false	false	true
+church_supply_store	Church supply store	23	1	0		false	false	true
+counselling	Counselling	23	0	0		false	false	false
+fence	Fence	23	1	0	fence company	false	false	true
+funeral_home	Funeral home	23	2	1	funeral home	false	false	true
+insurance	Insurance	23	0	0		true	false	true
+lingerie_wholesaler	Lingerie wholesaler	23	0	0		false	false	true
+physiotherapist	Physiotherapist	23	0	0		false	false	true
+poutinerie_restaurant	Poutinerie restaurant	23	1	1	restaurant	false	false	true
+sorority	Sorority	23	1	0	sorority house	false	false	true
+technical_service	Technical service	23	0	0		false	false	true
+time_capsule	Time capsule	23	0	0		false	false	false
+tires_manufacturer	Tires manufacturer	23	2	1	tire factory	false	false	true
+fashion	Fashion	22	1	1	clothing store	true	false	true
+henna_artist	Henna artist	22	0	0		false	false	false
+hookah	Hookah	22	1	1	smoke shop	false	false	true
+immunodermatology	Immunodermatology	22	0	0		false	false	true
+industrial_spares_and_products_wholesaler	Industrial spares and products wholesaler	22	0	0		false	false	true
+iron_and_steel_store	Iron and steel store	22	1	0	steel yard	false	false	true
+karaoke_rental	Karaoke rental	22	0	0		false	false	true
+outdoor_movie_space	Outdoor movie space	22	1	1	drive-in	false	false	true
+phlebology	Phlebology	22	0	0		false	false	true
+popcorn	Popcorn	22	1	1	popcorn shop	false	false	true
+power_tools	Power tools	22	1	1	tool store	false	false	true
+sperm_clinic	Sperm clinic	22	0	0		false	false	true
+trolley_bay	Trolley bay	22	1	1	streetcar stop	false	false	true
+vehicle	Vehicle	22	1	0		false	false	true
+bathing_place	Bathing place	21	1	0	beach	false	false	true
+beach_volleyball_court	Beach volleyball court	21	0	0		false	false	true
+bell	Bell	21	0	0		false	false	true
+chilean_restaurant	Chilean restaurant	21	1	1	restaurant	false	false	true
+costa_rican_restaurant	Costa rican restaurant	21	1	1	restaurant	false	false	true
+flag	Flag	21	1	1	flag store	false	false	true
+holistic_animal_care	Holistic animal care	21	0	0		false	false	true
+nursing_room	Nursing room	21	0	0		false	false	false
+workshop	Workshop	21	1	0		false	false	true
+aqueduct	Aqueduct	20	3	1	aqueduct	false	true	true
+b2b_office_and_professional_service	B2b office and professional service	20	0	0		false	false	true
+bike_park	Bike park	20	1	0	bike park	false	false	true
+calligraphy	Calligraphy	20	0	0		false	false	true
+condo	Condo	20	2	1		false	false	true
+czech_restaurant	Czech restaurant	20	1	1	restaurant	false	false	true
+decorative_arts_museum	Decorative arts museum	20	2	1	museum	false	true	true
+desert	Desert	20	0	0		false	false	false
+ice_hockey_rink	Ice hockey rink	20	2	1	ice rink	false	true	true
+knives	Knives	20	1	1	knife shop	false	false	true
+landmark	Landmark	20	2	1	landmark	false	false	true
+mailroom	Mailroom	20	0	0		false	false	false
+memory_care_facility	Memory care facility	20	2	1	care home	false	false	true
+mobile_industrial_equipment	Mobile industrial equipment	20	1	0	equipment dealer	false	false	true
+mountain_bike_park	Mountain bike park	20	1	0	bike park	false	true	true
+shoe_shining_service	Shoe shining service	20	0	0		false	false	false
+sunglasses	Sunglasses	20	1	1	sunglasses store	true	false	true

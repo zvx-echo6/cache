@@ -45,6 +45,8 @@ class CoreDispatcher {
         result = eng().mapRouteRaw((a['request'] as Map).cast<String, dynamic>());
       case 'mapProgress':
         result = eng().mapProgressRaw((a['request'] as Map).cast<String, dynamic>());
+      case 'mapVoiceNotes':
+        result = eng().mapVoiceNotesRaw((a['request'] as Map).cast<String, dynamic>());
       case 'placesRefresh':
         result = eng().placesRefresh(packs: (a['packs'] as List?)?.cast<String>());
       case 'savedPlaces':

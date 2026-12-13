@@ -1,6 +1,7 @@
 import '../app_state.dart';
 import '../layout/layout_state.dart';
 import '../maps/maps_state.dart';
+import '../nav/voice_guidance/voice_level.dart';
 import '../models/recommendations.dart';
 import '../settings/app_settings.dart';
 import '../settings/web_search_setup.dart';
@@ -229,6 +230,18 @@ List<SyncedSetting> appSyncedSettings({
         return true;
       },
       shows: () => count(maps.layersOn.length, 'layer on', 'layers on'),
+    ),
+    SyncedSetting(
+      key: 'maps.voice_guidance',
+      group: SettingsGroupId.maps,
+      label: 'Voice guidance',
+      listenable: maps,
+      read: () => maps.voiceLevelsChosen,
+      write: (v) async {
+        maps.setVoiceLevels(v);
+        return true;
+      },
+      shows: () => maps.voiceLevelFor(VoiceTravelGroup.road).title,
     ),
     // Ask
     SyncedSetting(

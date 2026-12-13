@@ -3,6 +3,7 @@ package com.happylittlellc.cache.car
 import android.text.SpannableString
 import android.text.Spanned
 import androidx.car.app.model.CarIcon
+import androidx.car.app.model.CarText
 import androidx.car.app.model.DateTimeWithZone
 import androidx.car.app.model.CarColor
 import androidx.car.app.model.Distance
@@ -78,10 +79,18 @@ object CarModels {
         else -> Maneuver.TYPE_UNKNOWN
     }
 
+    /** The cue as a CarText with its variants (the host shows the first that fits its card): the landmark one first, today's cue last. */
+    fun cueText(s: CarStep): CarText {
+        val variants = s.cueVariants.ifEmpty { listOf(s.cue) }.map { it.ifBlank { " " } }
+        val b = CarText.Builder(variants.first())
+        variants.drop(1).forEach { b.addVariant(it) }
+        return b.build()
+    }
+
     fun step(s: CarStep, icon: CarIcon?): Step {
         val man = Maneuver.Builder(maneuverType(s.turn, s.type))
         if (icon != null) man.setIcon(icon)
-        val b = Step.Builder(s.cue.ifBlank { " " }).setManeuver(man.build())
+        val b = Step.Builder(cueText(s)).setManeuver(man.build())
         s.road?.let { b.setRoad(it) }
         return b.build()
     }

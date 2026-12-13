@@ -380,6 +380,7 @@ class Maneuver {
     this.elevGainM,
     this.elevLossM,
     this.terrain,
+    this.lanes = const [],
   });
 
   factory Maneuver.fromJson(Map<String, dynamic> j) => Maneuver(
@@ -403,6 +404,7 @@ class Maneuver {
         elevGainM: _i(j['elev_gain_m']),
         elevLossM: _i(j['elev_loss_m']),
         terrain: _s(j['terrain']),
+        lanes: Lane.listFrom(j['lanes']),
       );
 
   final int index;
@@ -432,6 +434,9 @@ class Maneuver {
   final int? elevGainM;
   final int? elevLossM;
   final String? terrain;
+
+  /// The lanes of the road at this maneuver, when the tiles gave them; empty means none (as [ProgressManeuver.lanes]).
+  final List<Lane> lanes;
 
   bool get isOffroad => kind != 'road';
   bool get isArrival => type.startsWith('destination');

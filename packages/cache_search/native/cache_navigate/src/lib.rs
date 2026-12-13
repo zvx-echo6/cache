@@ -16,6 +16,7 @@
 mod build;
 mod config;
 pub mod map;
+pub mod voice;
 mod resolve;
 
 pub use cache_offroad::{elevation::ElevError, ElevationSource, ElevationTiles, TileElevation};

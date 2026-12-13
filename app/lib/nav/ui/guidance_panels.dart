@@ -9,7 +9,10 @@ import '../guidance.dart';
 import '../nav_state.dart';
 import '../street_names.dart';
 import '../units.dart';
+import '../voice_guidance/voice_icons.dart';
+import '../voice_guidance/voice_scheduler.dart' show VoiceDisplay;
 import 'lane_strip.dart';
+import 'landmark_review.dart';
 
 IconData iconForTurn(TurnIcon t) => switch (t) {
       TurnIcon.start => Icons.navigation,
@@ -71,12 +74,13 @@ class GuidanceBanner extends StatelessWidget {
       } else {
         final icon = turnIconFor(next.type, offroad: next.isOffroad);
         // The lanes show once the turn is as close as the first voice prompt (800 m by car), read from the engine for the way of travel.
-        lanes = lanesToShow(next, nav.farStageM);
+        lanes = nav.lanesFor(next);
         body = _row(
           context,
           icon: iconForTurn(icon),
           big: fmt.distance(next.distanceM),
           small: next.isOffroad ? offroadHint(next, fmt) : next.shownInstruction,
+          landmark: next.isOffroad ? null : nav.landmark,
           then: !showThen || p.then == null || p.then!.isArrival && next.isArrival ? null : 'Then ${_thenText(p.then!)}',
         );
       }
@@ -102,7 +106,7 @@ class GuidanceBanner extends StatelessWidget {
     return t.isEmpty ? t : t[0].toLowerCase() + t.substring(1);
   }
 
-  Widget _row(BuildContext context, {required IconData icon, required String big, required String small, String? then}) {
+  Widget _row(BuildContext context, {required IconData icon, required String big, required String small, String? then, VoiceDisplay? landmark}) {
     final k = context.t;
     return _layout(
       context,
@@ -111,12 +115,13 @@ class GuidanceBanner extends StatelessWidget {
       big: big,
       small: small,
       then: then,
+      landmark: landmark,
     );
   }
 
   /// The icon, then "0.4 mi · Turn left onto Road 1" on one line (on two only when the street's name is long), then the small
   /// "Then ..." line.
-  Widget _layout(BuildContext context, {required Widget icon, required Color tint, required String big, required String small, String? then, Key? key}) {
+  Widget _layout(BuildContext context, {required Widget icon, required Color tint, required String big, required String small, String? then, VoiceDisplay? landmark, Key? key}) {
     final k = context.t;
     final text = small.endsWith('.') ? small.substring(0, small.length - 1) : small;
     return Row(
@@ -144,6 +149,17 @@ class GuidanceBanner extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(height: 1.15, color: k.text),
               ),
+              // The landmark of the turn, from the near prompt on (it is shown only when it was said): the place's map icon, then its words.
+              if (landmark != null)
+                Row(
+                  key: const ValueKey('banner-landmark'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(landmarkIcon(landmark.kindId), size: 15, color: k.secondary),
+                    const SizedBox(width: 4),
+                    Flexible(child: Text(landmark.text, key: const ValueKey('banner-landmark-text'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, height: 1.2, color: k.secondary))),
+                  ],
+                ),
               if (then != null && then.isNotEmpty)
                 Text(then, key: const ValueKey('banner-then'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, height: 1.2, color: k.secondary)),
             ],
@@ -241,11 +257,23 @@ class GuidanceBar extends StatelessWidget {
       // Inside the guidance card the elevation handle is above, so no top padding.
       padding: EdgeInsets.fromLTRB(8, bare ? 0 : 4, 8, 4),
       child: nav.arrived
-            ? Row(
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  const SizedBox(width: 8),
-                  Expanded(child: Text('You have arrived', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: k.text))),
-                  FilledButton(key: const ValueKey('guidance-done'), onPressed: nav.finish, child: const Text('Done')),
+                  Row(
+                    children: [
+                      const SizedBox(width: 8),
+                      Expanded(child: Text('You have arrived', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: k.text))),
+                      FilledButton(key: const ValueKey('guidance-done'), onPressed: nav.finish, child: const Text('Done')),
+                    ],
+                  ),
+                  // The drive summary: the landmarks the voice named, each with "Landmark was wrong".
+                  if (nav.spokenLandmarks.isNotEmpty)
+                    TextButton(
+                      key: const ValueKey('landmark-review-open'),
+                      onPressed: () => showLandmarkReview(context, nav),
+                      child: Text(nav.spokenLandmarks.length == 1 ? '1 landmark said on this drive' : '${nav.spokenLandmarks.length} landmarks said on this drive'),
+                    ),
                 ],
               )
             : Row(
