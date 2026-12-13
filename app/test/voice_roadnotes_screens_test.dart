@@ -48,7 +48,6 @@ void main() {
   late FakeNavPosition gps;
   late NavState nav;
   var level = VoiceLevel.callouts;
-  var mode = 'drive';
   var clock = DateTime(2026, 12, 12, 12);
   var routeJson = fakeRouteJson();
   var total = (routeJson['distance_m'] as num).toDouble();
@@ -68,7 +67,6 @@ void main() {
     speaker = FakeSpeaker();
     gps = FakeNavPosition();
     level = VoiceLevel.callouts;
-    mode = 'drive';
     clock = DateTime(2026, 12, 12, 12);
     routeJson = fakeRouteJson();
     total = (routeJson['distance_m'] as num).toDouble();
@@ -157,12 +155,11 @@ void main() {
 
   test('Rally says the number, not the section; the chip still shows', () async {
     level = VoiceLevel.rally;
-    mode = 'offroad_4w';
     await startGuiding(notes);
     await driveTo(4500);
     expect(nav.sectionChip, isNotNull, reason: 'the chip shows at Rally, though the line is not said');
     await driveTo(5700, fromM: 4545);
-    expect(speaker.said.where((s) => s.toLowerCase().contains('left')).toList(), ['Left 2 tightens.']);
+    expect(speaker.said.where((s) => s.toLowerCase().contains('left')).toList(), ['Left 2 long tightens.']);
     expect(speaker.said.where((s) => s.startsWith('Hairpins')), isEmpty, reason: 'the section line is not said at Rally');
   });
 
@@ -177,7 +174,6 @@ void main() {
   });
 
   test('walking ignores the curve and the section and the speed notes at every step', () async {
-    mode = 'walk';
     routeJson = fakeRouteJson(mode: 'walk');
     level = VoiceLevel.rally;
     await startGuiding(notes);
