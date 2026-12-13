@@ -16,6 +16,7 @@ import 'catalogue.dart';
 import 'catalogue_store.dart';
 import 'connector.dart';
 import 'curated.dart';
+import 'desktop_alert_client.dart';
 import 'live_core.dart';
 import 'live_folder.dart';
 import 'alert_notifier.dart';
@@ -197,6 +198,7 @@ class WeatherState extends ChangeNotifier {
     this.catalogueFiles,
     this.liveFiles,
     this.onPlan,
+    this.desktopAlerts,
     this.diagnostics,
     required this.builtIns,
     this.position,
@@ -257,6 +259,7 @@ class WeatherState extends ChangeNotifier {
   /// Told what the server's own timer should keep fetching when no tab is open (see [watchPlan]); null on a phone, whose
   /// background run reads the settings and the last place itself.
   final Future<void> Function(Map<String, dynamic> plan)? onPlan;
+  final DesktopAlertClient? desktopAlerts;
 
   /// The text of each built-in definition.
   final Future<List<String>> Function() builtIns;
@@ -2299,6 +2302,23 @@ class WeatherState extends ChangeNotifier {
 
   Future<int> _checkAlerts(DiagnosticRecorder? recorder, DiagnosticSpan? span) async {
     try {
+      final desktop = desktopAlerts;
+      if (desktop != null) {
+        // A local tab uses the same delivery and told list as the closed-tab timer.
+        // Servers predating desktop notifications continue to use the browser.
+        try {
+          final shown = await desktop.check();
+          if (shown != null) {
+            _weatherEnd(span, DiagnosticOutcome.succeeded);
+            return shown;
+          }
+        } on CacheSearchException catch (e) {
+          if (!e.message.startsWith('Unknown call desktopAlerts.') &&
+              !const {'unknown_op', 'unsupported', 'forbidden', 'unavailable'}.contains(e.code)) {
+            rethrow;
+          }
+        }
+      }
       final n = notifier, t = told;
       if (n == null || t == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return 0; }
       final byPlace = <WatchPlace, List<SourceView>>{};
@@ -2341,8 +2361,7 @@ class WeatherState extends ChangeNotifier {
   /// How [a] is shown. A place's Custom rule overrides "Pop up for": what it picked pops up (silent in quiet hours unless it
   /// is serious). Otherwise "Pop up for" and quiet hours decide; a place set to Off picked nothing.
   static AlertDelivery deliveryOf(NewAlert a, AppSettings settings, DateTime now) {
-    if (!a.custom) return settings.deliveryFor(serious: a.serious, now: now);
-    return !a.serious && settings.quiet.contains(now) ? AlertDelivery.silent : AlertDelivery.normal;
+    return decideAlertDelivery(settings.popUpFor, settings.quiet, serious: a.serious, custom: a.custom, now: now);
   }
 
   /// The place Home talks about: "Where I am" when it is watched and known, else the first watched place.

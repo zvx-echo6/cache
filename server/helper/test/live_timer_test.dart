@@ -6,6 +6,7 @@ import 'package:test/test.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/native_api.dart';
 import '../bin/live_timer.dart';
+import '../bin/desktop_alerts.dart';
 import 'fake_native.dart';
 
 /// The core with live data: downloads are jobs (cs_live_fetch_start) that finish at the first poll, and the stored data is canned.
@@ -83,6 +84,114 @@ void main() {
   test('with no plan a run does nothing', () async {
     expect(await timer.runOnce(), isNull);
     expect(fake.policy, isNull);
+  });
+
+  group('desktop delivery', () {
+    var available = true;
+    final sent = <String>[];
+    final source = {'id': 'alerts', 'title': 'Warnings', 'category': 'alerts', 'alerts': true};
+    void items(String id, List<Map<String, dynamic>> values) => fake.stored[id] = jsonEncode({'items': values});
+    Map<String, dynamic> item(String key, {String severity = 'Moderate'}) =>
+        {'address': 'live:alerts/here/$key', 'label': key, 'fields': {'Severity': severity}};
+    void put(String name, Object value) => File('${support.path}/$name').writeAsStringSync(jsonEncode(value));
+    setUp(() {
+      available = true;
+      sent.clear();
+      clock = DateTime(2026, 11, 9, 23);
+      final desktop = DesktopAlerts(support: support, enabledFile: File('${support.path}/private/enabled'),
+        available: () async => available, show: (a, how, origin) async {
+          await Future<void>.delayed(Duration.zero);
+          if (available) sent.add('${a.title}:${how.name}');
+          return available;
+        });
+      timer = LiveTimer(d, support: support, desktop: desktop, clock: () => clock);
+      writePlan(planOf([source]));
+    });
+
+    test('requires consent; a session loss retries, and the next tab and timer do not repeat it', () async {
+      items('alerts', [item('Serious', severity: 'Severe')]);
+      expect(await timer.handle('desktopAlerts.check', {}), isNull);
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, isEmpty);
+      await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://localhost:8443'});
+      available = false;
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, isEmpty);
+      available = true;
+      await Future.wait([timer.handle('desktopAlerts.check', {}), timer.handle('desktopAlerts.check', {})]);
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, ['Serious near Home:normal']);
+      await timer.handle('desktopAlerts.set', {'enabled': false});
+      expect(await timer.handle('desktopAlerts.check', {}), isNull);
+      expect(jsonDecode(File('${support.path}/alerts_told.json').readAsStringSync()), contains('live:alerts/here/Serious'));
+    });
+
+    test('quiet, suppressed and withdrawn warnings follow the same policy across overlapping places', () async {
+      final plan = planOf([source]);
+      (plan['places'] as List).add({'id': 'place:2', 'name': 'Cabin', 'request': {'key': 'cabin'}});
+      writePlan(plan);
+      put('preferences.json', {'popUpFor': 'none'});
+      await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://localhost:8443'});
+      items('alerts', [item('Unwanted')]);
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, isEmpty);
+      put('preferences.json', {'popUpFor': 'all', 'quiet': {'on': true, 'from': 1320, 'to': 360}});
+      items('alerts', [item('Unwanted'), item('Watch'), item('Old'), {
+        ...item('Cancelled'), 'app': {'message_type': 'Cancel', 'references': [{'identifier': 'Old'}]},
+      }]);
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, ['Watch near Home and Cabin:silent']);
+    });
+
+    test('a custom place rule overrides None and limits by distance; Off suppresses delivery', () async {
+      writePlan(planOf([{'id': 'quakes', 'title': 'Quakes', 'category': 'earthquakes', 'alerts': false}]));
+      put('preferences.json', {'popUpFor': 'none'});
+      put('place_alerts.json', {'here': {'mode': 'off'}});
+      items('quakes', [
+        for (final km in [1, 65]) {'address': 'live:quakes/here/$km', 'label': 'Quake $km', 'fields': {'Distance': '$km km'}, 'distances': {'Distance': {'km': km}}},
+      ]);
+      await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://localhost:8443'});
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, isEmpty);
+      put('place_alerts.json', {'here': {'mode': 'custom', 'kinds': ['earthquakes'], 'miles': 10}});
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, ['Quake 1 near Home:silent']);
+    });
+
+    test('a tab reserves one clickable notice; timer and second tab wait until it acknowledges', () async {
+      await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'http://127.0.0.1:8555'});
+      items('alerts', [item('Fire warning', severity: 'Severe')]);
+      final batch = await timer.handle('desktopAlerts.claim', {}) as Map;
+      final notice = (batch['notices'] as List).single as Map;
+      expect(jsonDecode(notice['payload'] as String), {'place': 'here', 'address': 'live:alerts/here/Fire warning'});
+      expect((await timer.handle('desktopAlerts.claim', {}) as Map)['notices'], isEmpty);
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, isEmpty);
+      expect(await timer.handle('desktopAlerts.ack', {'token': batch['token'], 'shown': [0]}), isTrue);
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, isEmpty);
+      items('alerts', [item('Abandoned', severity: 'Severe')]);
+      await timer.handle('desktopAlerts.claim', {});
+      clock = clock.add(const Duration(minutes: 1));
+      await timer.handle('desktopAlerts.check', {});
+      expect(sent, ['Abandoned near Home:normal']);
+    });
+
+    test('the native alert link uses the chosen loopback origin and carries its location only in the fragment', () async {
+      await expectLater(timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'https://remote.example'}), throwsA(anything));
+      expect(localAlertOrigin('https://localhost:8443/other'), isNull);
+      expect(localAlertOrigin('https://localhost:8443/#secret'), isNull);
+      String? link;
+      final desktop = DesktopAlerts(support: support, enabledFile: File('${support.path}/private/enabled'),
+        available: () async => true, show: (a, how, origin) async { link = desktopAlertLink(origin!, a); return true; });
+      timer = LiveTimer(d, support: support, desktop: desktop, clock: () => clock);
+      await timer.handle('desktopAlerts.set', {'enabled': true, 'origin': 'http://127.0.0.1:8555'});
+      items('alerts', [item('Fire & wind', severity: 'Severe')]);
+      await timer.handle('desktopAlerts.check', {});
+      final uri = Uri.parse(link!);
+      expect(uri.removeFragment().toString(), 'http://127.0.0.1:8555/');
+      expect(jsonDecode(Uri.decodeComponent(link!.split('#cachealert=').last)), {'place': 'here', 'address': 'live:alerts/here/Fire & wind'});
+    });
   });
 
   test('a run grants the policy for the planned sources, fetches each for each place and writes the status', () async {

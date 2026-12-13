@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../../../packages/cache_search/lib/src/native_io.dart';
 import 'core_open.dart';
+import 'desktop_alerts.dart';
 import 'own_libraries.dart';
 import 'fs_ops.dart';
 import 'guide_install.dart';
@@ -103,7 +104,13 @@ Future<void> main() async {
   });
   final rescanOp = RescanOp(dirs, dispatcher, log: log, indexer: indexer, own: own, given: givenSources, onRescanned: updateIndexes);
   // Weather, alerts and fires stay fresh with no tab open (what a phone's background run does).
-  final liveTimer = LiveTimer(dispatcher, support: dirs.support, log: log)..start();
+  const notificationBus = DesktopNotificationBus();
+  final liveTimer = LiveTimer(dispatcher, support: dirs.support, log: log, desktop: DesktopAlerts(
+    support: dirs.support,
+    enabledFile: File('${(dirs.data ?? dirs.support.parent).path}/desktop-alerts-enabled.json'),
+    available: notificationBus.available,
+    show: notificationBus.show,
+  ))..start();
   // The browser's way to the region engine (and the off-road pack downloads), which run on the server with no tab open.
   final regionsOps = RegionsOps(
     dirs.support,
@@ -213,6 +220,7 @@ Future<void> main() async {
     dispatcher,
     log: log,
     handlers: [
+      liveTimer,
       technicalRecording,
       OpenOp(dirs, dispatcher, log: log, indexer: indexer, guide: guide, own: own, given: givenSources, onOpened: () {
         updateIndexes();
