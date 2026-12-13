@@ -3477,6 +3477,53 @@ fn a_join_approved_before_admissions_were_marked_is_given_to_the_device_in_the_g
     }
 }
 
+#[test]
+fn a_declined_linked_invite_stays_gone_and_a_concurrent_offer_survives_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let host_dir = tmp.path().join("host");
+    let guest_dir = tmp.path().join("guest");
+    let host = engine_on(&host_dir, "Host", hub.clone());
+    let guest = engine_on(&guest_dir, "Guest", hub.clone());
+    let (_, guest_id) = link(&host, &guest, "Host", "Guest");
+    let group = |name| call(&host, "group_create", json!({"name": name}))["group"].clone();
+    let (first, second) = (group("Family"), group("Friends"));
+    let send = |group: Value| {
+        let mut invite = Value::Null;
+        wait("linked invite reached the guest", 60, || {
+            if let Ok(reply) = host.call("group_add_linked", &json!({"group": group, "peer": guest_id})) {
+                invite = reply["invite"].clone();
+            }
+            invite.is_string()
+        });
+        invite
+    };
+    // An old shared temporary name can remain after an interrupted save. A new save uses its own name.
+    let stale_tmp = host_dir.join("group-invites.tmp");
+    std::fs::write(&stale_tmp, b"older incomplete save").unwrap();
+    let (decline, keep) = std::thread::scope(|s| {
+        let a = s.spawn(|| send(first));
+        let b = s.spawn(|| send(second));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    call(&guest, "group_answer", json!({"invite": decline, "join": false}));
+    wait("host received the decline", 30, || call(&host, "test_group_state", json!({}))["invites_out"] == 1);
+    guest.close();
+    host.close();
+
+    let host = engine_on(&host_dir, "Host", hub.clone());
+    let guest = engine_on(&guest_dir, "Guest", hub);
+    assert_eq!(call(&host, "test_group_state", json!({}))["invites_out"], 1);
+    let saved: Value = serde_json::from_slice(&std::fs::read(host_dir.join("group-invites.json")).unwrap()).unwrap();
+    assert_eq!(saved["out"][0]["id"], keep);
+    let incoming = invites_of(&guest);
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0]["invite"], keep);
+    assert_eq!(std::fs::read(stale_tmp).unwrap(), b"older incomplete save");
+    guest.close();
+    host.close();
+}
+
 /// An invite to a linked device is good for a day, so it lasts a restart of both devices: the device says yes after both restarted,
 /// and another member approves as for any add.
 #[test]

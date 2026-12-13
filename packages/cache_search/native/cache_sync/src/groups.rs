@@ -1902,23 +1902,30 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
 }
 
 impl Inner {
-    fn invites_file(&self) -> Option<PathBuf> {
-        self.groups.file.parent().map(|d| d.join("group-invites.json"))
-    }
+    /// Holding the outgoing-invites lock through rename keeps a delayed writer from restoring an older snapshot.
+    fn write_invites(&self, out: &[InviteOut]) -> std::io::Result<()> {
+        use std::io::Write;
 
-    /// Saves the invites made for and given by linked devices ([`SavedInvites`]).
-    fn save_invites(&self) {
-        let Some(f) = self.invites_file() else { return };
+        let file = self.groups.file.with_file_name("group-invites.json");
         let saved = SavedInvites {
-            out: self.groups.invites_out.lock().unwrap().iter().filter(|o| o.linked).cloned().collect(),
+            out: out.iter().filter(|o| o.linked).cloned().collect(),
             ins: self.groups.invites_in.lock().unwrap().iter().filter(|i| i.linked).cloned().collect(),
         };
-        let tmp = f.with_extension("tmp");
-        let write = || -> std::io::Result<()> {
-            std::fs::write(&tmp, serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
-            std::fs::rename(&tmp, &f)
-        };
-        if let Err(e) = write() {
+        let bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
+        let tmp = file.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
+        let mut writer = std::fs::File::create_new(&tmp)?;
+        let result = writer.write_all(&bytes);
+        drop(writer);
+        let result = result.and_then(|_| std::fs::rename(&tmp, file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+
+    fn save_invites(&self) {
+        let out = self.groups.invites_out.lock().unwrap();
+        if let Err(e) = self.write_invites(&out) {
             self.note(format!("Could not save the invites to and from linked devices: {e}"));
         }
     }
@@ -2167,7 +2174,13 @@ impl Inner {
                 bail!("that invite is not right");
             }
             if req.decline {
-                outs.remove(pos);
+                let invite = outs.remove(pos);
+                if invite.linked {
+                    if let Err(e) = self.write_invites(&outs) {
+                        outs.insert(pos, invite);
+                        return Err(e.into());
+                    }
+                }
                 return Ok(b"ok".to_vec());
             }
             if outs[pos].invitee != dev {
