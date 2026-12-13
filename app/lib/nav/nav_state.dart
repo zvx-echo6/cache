@@ -1289,8 +1289,10 @@ class NavState extends ChangeNotifier {
         _routeStarted = true;
         if (_quietOpening) {
           _quietOpening = false;
-        } else {
-          _say(_engine!.opening(r, p.current));
+        } else if (voiceOn) {
+          final opening = _engine!.opening(r, p.current);
+          voice.turnPromptSaid(opening, _clock());
+          _say(opening);
         }
       }
       _trackSpeed(p);

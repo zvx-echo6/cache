@@ -315,7 +315,7 @@ void main() {
       final near = g.update(r.at(2700), now: t0, speedMps: 15);
       expect(near, ['In 1000 feet, take the ramp on the right, use the two right lanes.']);
       expect(v.displayFor(1), isNull, reason: 'the landmark has not been said yet');
-      final at = g.update(r.at(2910), now: t0.add(const Duration(seconds: 20)), speedMps: 15);
+      final at = g.update(r.at(2875), now: t0.add(const Duration(seconds: 12)), speedMps: 15);
       expect(at, ['After the Shell, take the ramp on the right, then, in 3 miles, you reach your destination.']);
       expect(v.displayFor(1)!.text, 'After the Shell');
     });
@@ -569,6 +569,103 @@ void main() {
   });
 
   group('the fit rule, over many cases', () {
+    test('an at-turn line fits the distance left after already queued speech', () {
+      final r = Route([
+        const S('start', 'Drive east.', 1500),
+        const S('right', 'Turn right onto Elm Street.', 4830),
+        S('left', 'Turn left onto Oak Street.', 550, lanes: five({4})),
+        const S('destination', 'You have arrived.', 0),
+      ]);
+      Duration duration(String line) => Duration(seconds: line == 'Previous prompt.' ? 2 :
+          line.contains('in 3 miles') ? 8 : line.contains('using the right lane') ? 5 : 3);
+      for (final (remaining, expected) in [
+        (175.0, 'Turn right onto Elm Street, then turn left, using the right lane.'),
+        (125.0, 'Turn right onto Elm Street, then turn left.'),
+      ]) {
+        final v = VoiceScheduler(spokenDuration: duration)..turnPromptSaid('Previous prompt.', t0);
+        final g = engine(r, v);
+        final line = g.update(r.at(1500 - remaining), now: t0, speedMps: 20).single;
+        expect(line, expected);
+        expect(2 + duration(line).inSeconds, lessThan(remaining / 20));
+        expect(v.spokenLanesFor(r.at(1500 - remaining).next!) != null, line.contains('using'));
+      }
+    });
+
+    test('a long near prompt leaves time in the playback queue for the at-turn line', () {
+      final r = Route([
+        const S('start', 'Drive east.', 2000),
+        const S('right', 'Turn right onto Elm Street.', 1609),
+        const S('left', 'Turn left.', 500),
+        const S('destination', 'You have arrived.', 0),
+      ]);
+      const speed = 25.0;
+      const speech = Duration(seconds: 8);
+      final v = VoiceScheduler(spokenDuration: (_) => speech);
+      final g = engine(r, v);
+      var playbackEnd = t0;
+      final queued = <String>[];
+      for (var m = 1000.0; m < 2000; m += 25) {
+        final now = t0.add(Duration(seconds: ((m - 1000) / speed).round()));
+        for (final line in g.update(r.at(m), now: now, speedMps: speed)) {
+          queued.add(line);
+          if (now.isAfter(playbackEnd)) playbackEnd = now;
+          playbackEnd = playbackEnd.add(speech);
+          if (queued.length == 2) {
+            // Callout protection predicts the earlier at-turn trigger.
+            final wait = g.secondsToNextPrompt(r.at(m), speed)!;
+            expect(wait, lessThan((2000 - m - 90) / speed));
+          }
+        }
+      }
+      expect(queued, hasLength(3));
+      expect(queued.last, 'Turn right onto Elm Street, then, in 1 mile, turn left.');
+      expect(playbackEnd.isBefore(t0.add(const Duration(seconds: 40))), isTrue);
+    });
+
+    // Listen pack 3: approach speed, phase of the 25 m progress fixes, and the
+    // duration of the actual Joe PCM, independent of the production estimator.
+    // Each approach has room for its full instruction before the near-stage cap.
+    final pack3 = [
+      (
+        turn: const S('exit_right', 'Take exit 2 toward Curtis Road/Fairview Avenue.', 315.9),
+        next: S('left', 'Turn left onto North Curtis Road.', 667.8, lanes: five({0, 1})),
+        speed: 26.379553, phaseM: 6.3, audioSeconds: 5.479909,
+        line: 'Take exit 2 toward Curtis Road/Fairview Avenue, then use the two left lanes.',
+      ),
+      (
+        turn: const S('stay_left', 'Keep left to take exit 49 onto Boise Connector.', 8776.8),
+        next: const S('right', 'Turn right onto South 3rd Street.', 250.7),
+        speed: 26.707288, phaseM: 13.0, audioSeconds: 6.629297,
+        line: 'Keep left to take exit 49 onto Boise Connector, then, in 5.5 miles, turn right.',
+      ),
+      (
+        turn: const S('right', 'Turn right onto South 3rd Street.', 250.7),
+        next: const S('left', 'Turn left.', 72.5),
+        speed: 23.280642, phaseM: 14.8, audioSeconds: 4.992290,
+        line: 'Turn right onto South 3rd Street, then, in 800 feet, turn left.',
+      ),
+      (
+        turn: const S('exit_right', 'Take the US 20 West/US 26 West exit toward Garden City/Fairgrounds.', 5300.7),
+        next: S('right', 'Turn right onto North Glenwood Street.', 2154, lanes: five({4})),
+        speed: 19.021000, phaseM: 12.2, audioSeconds: 9.833651,
+        line: 'Take the US 20 West/US 26 West exit toward Garden City/Fairgrounds, then, in 3.5 miles, turn right, using the right lane.',
+      ),
+    ];
+    for (final sample in pack3) {
+      test('Joe finishes before the point on the sampled approach: ${sample.turn.text}', () {
+        // Check the recorded phase first, then move the point through a fix interval.
+        for (final phase in {sample.phaseM, 0.0, 6.25, 12.5, 18.75, 24.99}) {
+          final point = 1000 + phase;
+          final r = Route([S('start', 'Drive east.', point), sample.turn, sample.next, const S('destination', 'You have arrived.', 0)]);
+          final at = drive(engine(r, VoiceScheduler()), r, speed: sample.speed, to: point - 1).where((l) => lineOf(l).contains(', then')).single;
+          expect(lineOf(at), sample.line);
+          final remaining = point - double.parse(at.split(':').first);
+          expect(remaining / sample.speed, greaterThan(sample.audioSeconds),
+              reason: '$remaining m at ${sample.speed} m/s, Joe ${sample.audioSeconds} s');
+        }
+      });
+    }
+
     const speeds = [5.0, 12.0, 25.0, 33.0];
     const streetsOf = ['Oak Street', 'Northwest Old Ridgeview Heights Boulevard', 'Northwest Old Ridgeview Heights Boulevard Extension Road North'];
     final laneSets = [const <Lane>[], [for (var i = 0; i < 5; i++) i < 2 ? const Lane(directions: {D.through}, active: D.through, valid: D.through) : const Lane(directions: {D.right})]];

@@ -79,6 +79,8 @@ class GuidanceEngine {
   final List<AheadStep> _steps;
 
   final Map<int, int> _stage = {};
+  double? _lastAlongM;
+  double _fixTravelM = 0;
   int? _lastCurrent;
   bool _arrivedSaid = false;
 
@@ -124,8 +126,8 @@ class GuidanceEngine {
     final next = p.next;
     if (next == null || speedMps == null || speedMps < 0.5) return null;
     final said = _stage[next.index] ?? -1;
-    final st = stages;
-    if (said + 1 >= st.length) return null;
+    if (said + 1 >= stages.length) return null;
+    final st = said < 0 ? stages : _timedStages(next, p, speedMps, tailFor(next, p));
     final gap = next.distanceM - st[said + 1];
     return gap <= 0 ? 0 : gap / speedMps;
   }
@@ -186,17 +188,29 @@ class GuidanceEngine {
     return math.max(st.last, st[1] - 50);
   }
 
-  /// The distance from the maneuver at which its at-turn prompt is due at [speedMps]: the stage's own (90 m by car), or farther
-  /// out when the line (landmark and tail with it, as shortened by [fitAtLine]) would not be finished by the turn at that speed,
-  /// as far as just short of the near prompt. A line that still cannot finish by then is its shortest form, said as early as that.
-  double _atTurnM(ProgressManeuver next, MapProgress p, double? speedMps, Tail? tail) {
+  /// The nominal stages are enough at low speeds. On a faster approach, leave
+  /// room for the actual utterances and crossing a threshold between fixes.
+  /// A long near prompt can start before its usual stage so its playback does
+  /// not hold up the at-turn prompt in the speaker's queue.
+  List<double> _timedStages(ProgressManeuver next, MapProgress p, double? speedMps, Tail? tail) {
     final st = stages;
     final v = voice;
-    if (v == null || !v.voiceOn || next.isArrival || next.isOffroad || speedMps == null || speedMps < 0.5) return st.last;
+    if (v == null || !v.voiceOn || next.isOffroad || speedMps == null || speedMps < 0.5 || next.distanceM > st.first) return st;
     final latest = _atLatestM;
-    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: clauseFor(next), tail: tail, speedMps: speedMps, latestM: latest);
-    final need = speedMps * v.spokenLength(line).inMilliseconds / 1000 + 10;
-    return math.min(math.max(st.last, need), latest);
+    final clause = clauseFor(next);
+    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: next.isArrival ? _arrivalClause(next, true) : clause,
+        tail: tail, speedMps: speedMps, latestM: latest);
+    // At least one second of travel (the Android fix interval). A coarser
+    // observed progress stream needs its own sampling distance.
+    final lead = math.max(speedMps, _fixTravelM);
+    final need = speedMps * v.spokenLength(line).inMicroseconds / 1e6 + atTurnMarginM + lead;
+    final atM = need.clamp(st.last, latest).toDouble();
+    if ((_stage[next.index] ?? -1) >= 1) return [st.first, st[1], atM];
+    final distance = fmt.spoken(next.distanceM);
+    final near = v.nearPrompt(next: next, alongM: p.distanceAlongM, clause: next.isArrival ? _arrivalClause(next, false) : clause,
+        distance: distance, plain: _sentence('in $distance, $clause'), laneClause: next.isArrival ? null : spokenLaneClause(next.lanes));
+    final nearM = (atM + speedMps * v.spokenLength(near).inMicroseconds / 1e6).clamp(st[1], st.first - 50).toDouble();
+    return [st.first, nearM, atM];
   }
 
   /// The prompts due for this update, in the order to say them. [now] and [speedMps] are for the voice layer (spacing, budget).
@@ -210,6 +224,9 @@ class GuidanceEngine {
       return out;
     }
     if (!p.onRoute) return out;
+    final along = p.distanceAlongM;
+    _fixTravelM = math.max(0, along - (_lastAlongM ?? along));
+    _lastAlongM = along;
     final cur = p.current;
     if (_lastCurrent != cur.index) {
       final first = _lastCurrent == null;
@@ -220,15 +237,16 @@ class GuidanceEngine {
     final next = p.next;
     if (next == null) return out;
     final st = stages;
-    final d = p.next!.distanceM;
-    final tail = d <= st[1] ? tailFor(next, p) : null;
-    final thresholds = [...st.take(st.length - 1), d <= st[1] ? _atTurnM(next, p, speedMps, tail) : st.last];
+    final said = _stage[next.index] ?? -1;
+    if (said == st.length - 1) return out;
+    final d = next.distanceM;
+    final tail = d <= st.first ? tailFor(next, p) : null;
+    final thresholds = _timedStages(next, p, speedMps, tail);
     var due = -1;
     for (var i = 0; i < thresholds.length; i++) {
       if (d <= thresholds[i]) due = i;
     }
     if (due < 0) return out;
-    final said = _stage[next.index] ?? -1;
     if (due <= said) return out;
     _stage[next.index] = due;
     final clock = now ?? DateTime.now();
@@ -252,18 +270,25 @@ class GuidanceEngine {
     // Voice off is silence: the stage is still counted as passed, nothing is said, shown or recorded.
     if (!v.voiceOn) return out;
     final stage = due == 0 ? PromptStage.far : (atIt ? PromptStage.at : PromptStage.near);
+    final words = next.isArrival ? _arrivalClause(next, atIt) : clause;
+    final distance = fmt.spoken(d);
+    final lane = next.isArrival ? null : spokenLaneClause(next.lanes);
+    // A near line can repeat the far line on a short leg. Skip it before the
+    // scheduler reserves playback time or records a landmark or hazard.
+    if (stage == PromptStage.near && _lastLine.containsKey(next.index) &&
+        _lastLine[next.index] == v.nearPrompt(next: next, alongM: along, clause: words, distance: distance, plain: plain, laneClause: lane)) return out;
     final line = v.promptLine(
       next: next,
       stage: stage,
       alongM: p.distanceAlongM,
-      clause: next.isArrival ? _arrivalClause(next, atIt) : clause,
-      distance: fmt.spoken(d),
+      clause: words,
+      distance: distance,
       plain: plain,
       now: clock,
-      laneClause: next.isOffroad || next.isArrival ? null : spokenLaneClause(next.lanes),
+      laneClause: lane,
       tail: tail,
       speedMps: speedMps != null && speedMps >= 0.5 ? speedMps : null,
-      latestM: _atLatestM,
+      latestM: d - (speedMps ?? 0) * v.queuedSpeech(clock).inMicroseconds / 1e6,
     );
     if (_isRepeat(next.index, line, atIt)) return out;
     out.add(line);

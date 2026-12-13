@@ -24,6 +24,13 @@ typedef SpokenDuration = Duration Function(String text);
 /// About 2.5 words a second, and a little for the breath before it.
 Duration estimateSpoken(String text) => Duration(milliseconds: 300 + wordCount(text) * 400);
 
+/// For directions, printed road names and mileages can stand for several spoken
+/// words. Joe reads both sides of a slash and says the point in a decimal.
+Duration _estimateDirection(String text) => estimateSpoken(
+    text.replaceAll('/', ' ').replaceAll(RegExp(r'(?<=\d)\.(?=\d)'), ' point '));
+
+const double atTurnMarginM = 10;
+
 /// Valhalla's instruction as the first sentence only ("Turn left onto West Front Street. Continue on US 20/US 26" is "turn left
 /// onto West Front Street"): the second sentence is noise once a tail follows.
 String firstSentence(String clause) {
@@ -58,9 +65,10 @@ AtFit fitAtLine({
   required String clause,
   VoiceNote? landmark,
   Tail? tail,
+  bool arrival = false,
   double? speedMps,
   double latestM = 250,
-  double marginM = 10,
+  double marginM = atTurnMarginM,
   required SpokenDuration duration,
 }) {
   final c = tail == null ? clause : firstSentence(clause);
@@ -70,8 +78,10 @@ AtFit fitAtLine({
   final cands = <(Tail?, bool)>[
     if (lmOk) ...[for (final f in forms) (f, true), (forms.last, false)] else for (final f in forms) (f, false),
   ];
-  String build((Tail?, bool) k) =>
-      k.$2 ? atLine(c, landmark!, tail: k.$1?.text) : _capital(k.$1 == null ? c : '$c, ${k.$1!.text}');
+  String build((Tail?, bool) k) {
+    if (k.$2) return arrival ? _capital('$c, ${landmarkTail(landmark!)}') : atLine(c, landmark!, tail: k.$1?.text);
+    return _capital(k.$1 == null ? c : '$c, ${k.$1!.text}');
+  }
   var pick = cands.length - 1;
   var fits = speedMps == null;
   for (var i = 0; i < cands.length; i++) {
@@ -185,9 +195,8 @@ class VoiceExtra {
 
 class VoiceScheduler {
   VoiceScheduler({this.level = VoiceLevel.landmarks, SpokenDuration? spokenDuration, this.hazardClause})
-      : _duration = spokenDuration ?? estimateSpoken {
-    hazardClause ??= _hazardClauseFor;
-  }
+      : _duration = spokenDuration ?? estimateSpoken,
+        spokenLength = spokenDuration ?? _estimateDirection;
 
   /// How much the voice says. Landmarks fold into prompts from [VoiceLevel.landmarks] up.
   VoiceLevel level;
@@ -195,8 +204,8 @@ class VoiceScheduler {
   /// The voice switch. Off is silence: nothing is composed, recorded or shown.
   bool voiceOn = true;
 
-  /// The hook for phase 3: a hazard on or just past a turn takes the turn prompt's one extra clause, and the landmark then
-  /// goes in the at-turn prompt. Null (or null returned): none.
+  /// Optional wording override, also queried when predicting the near prompt.
+  /// The default uses the route's hazard notes and consumes one only on emission.
   String? Function(ProgressManeuver next, PromptStage stage)? hazardClause;
 
   final SpokenDuration _duration;
@@ -263,15 +272,17 @@ class VoiceScheduler {
 
   /// A hazard on or just past the turn takes the near prompt's one extra clause (design 1.5): "road closure reported just past the turn".
   /// The near stage of that hazard is then said, and not again as a line of its own.
-  String? _hazardClauseFor(ProgressManeuver next, PromptStage stage) {
+  String? _hazardClauseFor(ProgressManeuver next, PromptStage stage, {required bool record}) {
     if (!voiceOn || stage != PromptStage.near) return null;
+    final override = hazardClause;
+    if (override != null) return override(next, stage);
     final m = maneuverAlong[next.index];
     if (m == null) return null;
     for (final n in _hazardNotes) {
       if (n.id.endsWith(':far') || _said.contains('extra:${n.id}') || !hazardLevelAllows(n, level)) continue;
       final at = n.atM!;
       if (at >= m - 50 && at <= m + 300) {
-        _said.add('extra:${n.id}');
+        if (record) _said.add('extra:${n.id}');
         return '${hazardKindWords(n.subtype).toLowerCase()} reported just past the turn';
       }
     }
@@ -380,14 +391,43 @@ class VoiceScheduler {
     return best;
   }
 
-  /// How long a line takes to say, as the spacing and the at-turn timing reckon it.
-  Duration spokenLength(String text) => _duration(text);
+  /// The duration used to time turn directions. Retain the independent callout
+  /// and pace-budget estimator for extras.
+  final SpokenDuration spokenLength;
+
+  /// Time until already queued speech ends, excluding the quiet period for extras.
+  Duration queuedSpeech(DateTime now) {
+    final end = _busyUntil?.subtract(resumeAfter);
+    return end != null && end.isAfter(now) ? end.difference(now) : Duration.zero;
+  }
+
+  VoiceNote? _landmarkFor(ProgressManeuver next, double alongM, {required bool record}) {
+    if (!_landmarksOn) return null;
+    final chosen = _chosen[next.index];
+    if (chosen != null) return chosen;
+    final n = _noteFor(next, alongM, record: record);
+    if (record && n != null) _chosen[next.index] = n;
+    return n;
+  }
+
+  /// Compose the near prompt for both timing and playback. A preview leaves
+  /// [spokenAt] unset so it cannot consume a hazard or commit a landmark.
+  String nearPrompt({required ProgressManeuver next, required double alongM, required String clause, required String distance,
+      required String plain, String? laneClause, DateTime? spokenAt}) {
+    final extra = _hazardClauseFor(next, PromptStage.near, record: spokenAt != null) ?? laneClause;
+    if (extra != null) return _capital('in $distance, $clause, $extra');
+    final note = _landmarkFor(next, alongM, record: spokenAt != null);
+    if (note == null) return plain;
+    final line = next.isArrival ? _capital('in $distance, $clause, ${landmarkTail(note)}') : nearLine(distance, clause, note);
+    if (line == null) return plain;
+    if (spokenAt != null) _landmarkSaid(note, next, spokenAt);
+    return line;
+  }
 
   /// The at-turn line as it would be said now, for the engine to time it (nothing is recorded): [fitAtLine]'s choice at [speedMps].
   AtFit atFitPreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail, double? speedMps, double latestM = 250}) {
-    VoiceNote? n;
-    if (_landmarksOn && !next.isArrival) n = _chosen.containsKey(next.index) ? _chosen[next.index] : _noteFor(next, alongM, record: false);
-    return fitAtLine(clause: clause, landmark: n, tail: tail, speedMps: speedMps, latestM: latestM, duration: _duration);
+    return fitAtLine(clause: clause, landmark: _landmarkFor(next, alongM, record: false), tail: tail, arrival: next.isArrival,
+        speedMps: speedMps, latestM: latestM, duration: spokenLength);
   }
 
   /// The at-turn line as it would be said now (see [atFitPreview]).
@@ -404,50 +444,19 @@ class VoiceScheduler {
   /// until it would finish within [latestM] (see [fitAtLine]).
   String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now, String? laneClause, Tail? tail, double? speedMps, double latestM = 250}) {
     if (!voiceOn || stage == PromptStage.far) return _wrap(plain, now);
-    final atIt = stage == PromptStage.at;
-    final hazard = hazardClause?.call(next, stage);
-    if (hazard != null && stage == PromptStage.near) {
-      // One extra clause: the hazard has the near prompt, and the landmark waits for the at-turn prompt.
-      return _wrap(_sentenceOf('in $distance, $clause, $hazard'), now);
+    if (stage == PromptStage.near) {
+      return _wrap(nearPrompt(next: next, alongM: alongM, clause: clause, distance: distance, plain: plain, laneClause: laneClause, spokenAt: now), now);
     }
-    if (laneClause != null && stage == PromptStage.near) {
-      // The lanes have the near prompt (time to move over); the landmark waits for the at-turn prompt.
-      return _wrap(_sentenceOf('in $distance, $clause, $laneClause'), now);
+    final n = _landmarkFor(next, alongM, record: true);
+    final f = fitAtLine(clause: clause, landmark: n, tail: tail, arrival: next.isArrival,
+        speedMps: speedMps, latestM: latestM, duration: spokenLength);
+    final used = f.tail;
+    if (used != null) {
+      _tails[next.index] = used;
+      if (used.lanes.isNotEmpty) _tailLanes[used.nextIndex] = used.lanes;
     }
-    VoiceNote? n;
-    if (_landmarksOn) {
-      if (_chosen.containsKey(next.index)) {
-        n = _chosen[next.index];
-      } else {
-        n = _noteFor(next, alongM);
-        // The choice is fixed from the first prompt that could carry it; before the note's window opens nothing is fixed.
-        if (n != null) _chosen[next.index] = n;
-      }
-    }
-    if (atIt && !next.isArrival) {
-      // The one rule for the at-turn line (fitAtLine): the landmark and the tail, shortened until it finishes before the turn.
-      final f = fitAtLine(clause: clause, landmark: n, tail: tail, speedMps: speedMps, latestM: latestM, duration: _duration);
-      final used = f.tail;
-      if (used != null) {
-        _tails[next.index] = used;
-        if (used.lanes.isNotEmpty) _tailLanes[used.nextIndex] = used.lanes;
-      }
-      if (f.landmark && n != null) _landmarkSaid(n, next, now);
-      return _wrap(used == null && !f.landmark ? plain : f.line, now);
-    }
-    String? line;
-    if (n != null) {
-      if (next.isArrival) {
-        line = atIt ? _sentenceOf('$clause, ${landmarkTail(n)}') : _sentenceOf('in $distance, $clause, ${landmarkTail(n)}');
-      } else {
-        // A near prompt that would be too long keeps the landmark for the at-turn prompt. When the at-turn prompt would be too
-        // long with its tail, this near prompt is the only place the landmark can go.
-        line = nearLine(distance, clause, n);
-      }
-    }
-    if (n == null || line == null) return _wrap(plain, now);
-    _landmarkSaid(n, next, now);
-    return _wrap(line, now);
+    if (f.landmark && n != null) _landmarkSaid(n, next, now);
+    return _wrap(used == null && !f.landmark ? plain : f.line, now);
   }
 
   void _landmarkSaid(VoiceNote n, ProgressManeuver next, DateTime now) {
@@ -457,8 +466,6 @@ class VoiceScheduler {
     _spend(now, _duration(landmarkTail(n)));
   }
 
-  static String _sentenceOf(String c) => c.isEmpty ? c : '${c[0].toUpperCase()}${c.substring(1)}.';
-
   /// A turn prompt is going to be said: no extra line while it plays and for [resumeAfter] after.
   String _wrap(String line, DateTime now) {
     turnPromptSaid(line, now);
@@ -466,8 +473,7 @@ class VoiceScheduler {
   }
 
   void turnPromptSaid(String text, DateTime now) {
-    final until = now.add(_duration(text)).add(resumeAfter);
-    if (_busyUntil == null || until.isAfter(_busyUntil!)) _busyUntil = until;
+    _busyUntil = now.add(queuedSpeech(now)).add(spokenLength(text)).add(resumeAfter);
   }
 
   Duration _spentIn(DateTime now) {
