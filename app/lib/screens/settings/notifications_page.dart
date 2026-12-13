@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../nav/notification_access.dart';
 import '../../settings/app_settings.dart';
 import '../../theme.dart';
+import '../../weather/desktop_alert_client.dart';
 import 'deps.dart';
 import 'widgets.dart';
 
@@ -22,12 +23,16 @@ class _NotificationsPageState extends State<NotificationsPage> with WidgetsBindi
 
   /// Where the phone's permission stands (iPhone); null: not known, so no line is shown.
   NotificationPermission? _permission;
+  DesktopAlertStatus? _desktop;
+  String? _desktopError;
+  bool _desktopSaving = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _readPermission();
+    _readDesktop();
   }
 
   @override
@@ -45,6 +50,29 @@ class _NotificationsPageState extends State<NotificationsPage> with WidgetsBindi
   Future<void> _readPermission() async {
     final p = await d.notificationAccess?.status();
     if (mounted && p != _permission) setState(() => _permission = p);
+  }
+
+  Future<void> _readDesktop() async {
+    final client = d.hub.weather.desktopAlerts;
+    if (client == null) return;
+    try {
+      final state = await client.status();
+      if (mounted) setState(() => _desktop = state);
+    } catch (_) {
+      // A server without desktop notification support has no switch.
+    }
+  }
+
+  Future<void> _chooseDesktop(bool enabled) async {
+    setState(() { _desktopSaving = true; _desktopError = null; });
+    try {
+      final state = await d.hub.weather.desktopAlerts!.setEnabled(enabled);
+      if (mounted) setState(() => _desktop = state);
+    } catch (_) {
+      if (mounted) setState(() => _desktopError = 'Could not change desktop notifications. Check the desktop session and try again.');
+    } finally {
+      if (mounted) setState(() => _desktopSaving = false);
+    }
   }
 
   /// None asks once: Cache will then not interrupt even for an evacuation.
@@ -107,6 +135,13 @@ class _NotificationsPageState extends State<NotificationsPage> with WidgetsBindi
                 ),
               ],
             ),
+          if (_desktop case final desktop?)
+            SettingsGroup(label: 'This Linux computer', rows: [
+              SwitchRow(key: const ValueKey('desktop-alerts'), title: 'Notify when Cache is closed',
+                status: [Part(_desktopError ?? (desktop.available ? 'Show weather and place alerts on this desktop' : 'Sign in to a desktop with notifications to receive alerts'))],
+                value: desktop.enabled,
+                onChanged: !_desktopSaving && (desktop.available || desktop.enabled) ? _chooseDesktop : null),
+            ]),
           if (_permission == NotificationPermission.notAllowed) const NoteText('Notifications are off for Cache. Allow notifications for Cache in iOS Settings, under Notifications, to get group and alert pop-ups.', key: ValueKey('notification-permission-help')),
           const NoteText('Every alert is listed in Weather either way.'),
         ],

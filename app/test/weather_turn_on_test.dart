@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cache/linux_ui.dart';
 import 'package:cache/location/position_source.dart';
+import 'package:cache/screens/settings/weather_page.dart';
 import 'package:cache/screens/weather_screen.dart';
 import 'package:cache/screens/weather_turn_on.dart';
 import 'package:cache/settings/app_settings.dart';
@@ -72,6 +74,51 @@ void main() {
     expect(r.settings.watchedPlaces, contains('place:cabin'));
     expect(_three(r), _threeIds);
     expect(r.liveCore.fetches, isNotEmpty);
+    await r.dispose(tester);
+  });
+
+  testWidgets('browser location in Weather offers permission help and keeps the place picker open', (tester) async {
+    debugLinuxUi = true;
+    addTearDown(() => debugLinuxUi = null);
+    final r = await SettingsRig.create(tester, permission: LocationPermissionState.deniedForever);
+    r.here = null;
+    r.settings.setWatchHere(false);
+    r.liveCore.saved = const [SavedPlaceRecord(key: 'cabin', name: 'Cabin', lat: 44.2, lon: -114.9)];
+    await r.show(tester, WeatherScreen(weather: r.weather, turnOn: turnOn(r)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('weather-turn-on')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('How to allow location'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('how-to-allow')), findsOneWidget);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('weather-saved-place:cabin')));
+    await tester.pumpAndSettle();
+    expect(r.settings.watchedPlaces, contains('place:cabin'));
+    expect(r.position.settingsOpened, 0);
+    await r.dispose(tester);
+  });
+
+  testWidgets('browser location in Weather settings can stop watching and explain a site block', (tester) async {
+    debugLinuxUi = true;
+    addTearDown(() => debugLinuxUi = null);
+    final r = await SettingsRig.create(tester, permission: LocationPermissionState.deniedForever);
+    r.location.permission = LocationPermissionState.deniedForever;
+    r.settings.setWatchHere(true);
+    await r.show(tester, Scaffold(body: SingleChildScrollView(child: WatchGroups(deps: r.deps))));
+    await tester.pumpAndSettle();
+    final control = find.byKey(const ValueKey('watch-here'));
+    await tester.tap(find.descendant(of: control, matching: find.byType(Switch)));
+    await tester.pumpAndSettle();
+    expect(r.settings.watchHere, isFalse);
+    await tester.tap(find.byKey(const ValueKey('watch-here-settings')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('reload-page')), findsOneWidget);
+    expect(r.position.settingsOpened, 0);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    expect(r.settings.watchHere, isFalse);
     await r.dispose(tester);
   });
 

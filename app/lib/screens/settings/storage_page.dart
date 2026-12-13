@@ -317,12 +317,11 @@ class _IndexingSpeedPageState extends State<IndexingSpeedPage> {
           title: 'Advanced',
           children: [
             ?widget.top,
-            if (!linuxUi)
-              SettingsGroup(
+            SettingsGroup(
               label: 'Background indexing speed',
               rows: [
-                choice('indexing-gentle', 'Gentle', 'Keeps the device cool and the battery longer', false),
-                choice('indexing-normal', 'Normal', 'Finishes sooner, uses more battery', true),
+                choice('indexing-gentle', 'Gentle', linuxUi ? 'Leaves more time for other work' : 'Keeps the device cool and the battery longer', false),
+                choice('indexing-normal', 'Normal', linuxUi ? 'Finishes sooner, uses more CPU' : 'Finishes sooner, uses more battery', true),
               ],
             ),
             if (recording != null) ...[

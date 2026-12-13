@@ -29,6 +29,14 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// A pop-up was tapped while the app was running.
   Stream<AlertFocus> get taps => _taps.stream;
+  AlertFocus? _pendingDesktopFocus;
+
+  bool showDesktopNotice(Map<String, dynamic> notice) {
+    final focus = AlertFocus.fromPayload(notice['payload'] as String?);
+    if (focus == null) return false;
+    return showBrowserNotification(title: notice['title'] as String, body: notice['body'] as String, tag: focus.address,
+      quiet: notice['quiet'] == true, extreme: notice['extreme'] == true, onTap: () => _taps.add(focus));
+  }
 
   final StreamController<String> _inviteTaps = StreamController<String>.broadcast();
 
@@ -211,6 +219,15 @@ class LocalAlertNotifier implements AlertNotifier {
     // A browser shows its own notifications (browser_notification.dart); the phone's plugin has nothing to set up there.
     if (plat.isWeb) {
       _ready = true;
+      listenDesktopAlertLinks((payload) {
+        final focus = AlertFocus.fromPayload(payload);
+        if (focus == null) return;
+        if (_taps.hasListener) {
+          _taps.add(focus);
+        } else {
+          _pendingDesktopFocus = focus;
+        }
+      });
       return;
     }
     await _plugin.initialize(
@@ -248,7 +265,12 @@ class LocalAlertNotifier implements AlertNotifier {
 
   /// The pop-up that opened the app, if one did.
   Future<AlertFocus?> launchFocus() async {
-    if (plat.isWeb) return null;
+    if (plat.isWeb) {
+      await init();
+      final focus = _pendingDesktopFocus;
+      _pendingDesktopFocus = null;
+      return focus;
+    }
     await init();
     final d = await _plugin.getNotificationAppLaunchDetails();
     if (d == null || !d.didNotificationLaunchApp) return null;

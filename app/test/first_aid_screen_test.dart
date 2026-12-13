@@ -11,6 +11,7 @@ import 'package:cache/firstaid/first_aid_screen.dart';
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/layout/modules.dart';
 import 'package:cache/layout/modules_screen.dart';
+import 'package:cache/linux_ui.dart';
 import 'package:cache/net/web_link.dart';
 import 'package:cache/settings/data_policy.dart';
 import 'package:cache/theme.dart';
@@ -68,6 +69,22 @@ class _Rig {
 
 void main() {
   final call = find.byKey(const ValueKey('cpr-call'));
+
+  testWidgets('on Linux, guide search finds text within a guide and opens it', (tester) async {
+    debugLinuxUi = true;
+    addTearDown(() => debugLinuxUi = null);
+    final prefs = CprPrefs();
+    addTearDown(prefs.dispose);
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: FirstAidScreen(prefs: prefs, canCall: false)));
+    await tester.tap(find.byTooltip('Search guides'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '  SLURRED  ');
+    await tester.pumpAndSettle();
+    expect(find.text('Severe bleeding'), findsNothing);
+    await tester.tap(find.text('Stroke'));
+    await tester.pumpAndSettle();
+    expect(find.text('What to do'), findsOneWidget);
+  });
 
   testWidgets('Modules has a First aid tile after Notebooks', (tester) async {
     final r = await SettingsRig.create(tester);

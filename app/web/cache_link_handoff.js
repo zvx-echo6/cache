@@ -10,15 +10,21 @@
   var maxUri = 2065;
   var invalid = 'cachelink:';
   var pending = null;
+  var alertPrefix = '#cachealert=';
+  var pendingAlert = null;
 
   function owns(hash) {
     return hash.slice(0, prefix.length) === prefix;
   }
 
+  function ownsAlert(hash) {
+    return hash.slice(0, alertPrefix.length) === alertPrefix;
+  }
+
   function fragmentFromEvent(event) {
     if (!event || typeof event.newURL !== 'string') return '';
     var at = event.newURL.indexOf('#');
-    return at < 0 ? '' : event.newURL.slice(at, at + prefix.length);
+    return at < 0 ? '' : event.newURL.slice(at, at + Math.max(prefix.length, alertPrefix.length));
   }
 
   function cleanAddress() {
@@ -28,11 +34,32 @@
   function capture(event) {
     var hash = w.location.hash;
     var current = owns(hash);
+    var alert = ownsAlert(hash);
     // popstate can already have consumed the URI by the time its queued
     // hashchange arrives. Do not let that old event reach Flutter either.
-    if (!current && !owns(fragmentFromEvent(event))) return;
+    var previous = fragmentFromEvent(event);
+    if (!current && !alert && !owns(previous) && !ownsAlert(previous)) return;
     if (event) event.stopImmediatePropagation();
-    if (!current) return;
+    if (!current && !alert) return;
+
+    if (alert) {
+      var notice = null;
+      try {
+        if (hash.length < 32768) {
+          var value = JSON.parse(decodeURIComponent(hash.slice(alertPrefix.length)));
+          if (value && typeof value.place === 'string' && value.place.length > 0 &&
+              typeof value.address === 'string' && value.address.startsWith('live:')) {
+            notice = JSON.stringify({place: value.place, address: value.address});
+          }
+        }
+      } catch (_) {}
+      try { w.history.replaceState(w.history.state, '', cleanAddress()); } catch (_) { return; }
+      if (notice !== null) {
+        pendingAlert = notice;
+        w.dispatchEvent(new w.Event('cache-alert-ready'));
+      }
+      return;
+    }
 
     var link = invalid;
     if (hash.length <= prefix.length + maxUri * 3) {
@@ -64,6 +91,11 @@
   }
 
   w.cacheLinkHandoff = Object.freeze({
+    takeAlert: function () {
+      var notice = pendingAlert;
+      pendingAlert = null;
+      return notice;
+    },
     take: function () {
       var link = pending;
       pending = null;
@@ -73,6 +105,12 @@
     // Restore only immediately before that reload; Cache consumes it again.
     // A deliberate unrelated navigation wins over an older pending handoff.
     restoreForReload: function () {
+      if (pending === null && pendingAlert !== null && !w.location.hash) {
+        try {
+          w.history.replaceState(w.history.state, '', cleanAddress() + alertPrefix + encodeURIComponent(pendingAlert));
+          return true;
+        } catch (_) { return false; }
+      }
       if (pending === null || (w.location.hash && !owns(w.location.hash))) return false;
       try {
         w.history.replaceState(w.history.state, '', cleanAddress() + prefix + encodeURIComponent(pending));

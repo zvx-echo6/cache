@@ -345,11 +345,13 @@ class RegionIndex {
 /// when it is older than [maxAge] (a month: the catalogue follows the monthly map releases); when that fails, the copy on
 /// the phone is used.
 class RegionCatalogue implements AreaSource, AreaFetcher {
-  RegionCatalogue({required this.dir, FetchBytes? fetch, DateTime Function()? now, this.base = kRegionCatalogueBase, this.maxAge = const Duration(days: 30)})
-    : _fetch = fetch ?? ((u) => fetchBytes(u, maxBytes: 64 * 1024 * 1024)),
+  RegionCatalogue({required this.dir, AppFs? serverFs, FetchBytes? fetch, DateTime Function()? now, this.base = kRegionCatalogueBase, this.maxAge = const Duration(days: 30)})
+    : _serverFs = serverFs ?? (plat.isWeb ? createAppFs() : null),
+      _fetch = fetch ?? ((u) => fetchBytes(u, maxBytes: 64 * 1024 * 1024)),
       _now = now ?? DateTime.now;
 
   final Future<Directory> Function() dir;
+  final AppFs? _serverFs;
   final String base;
   final Duration maxAge;
   final FetchBytes _fetch;
@@ -491,8 +493,8 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   Future<Map<String, dynamic>?> storedGeometry(RegionRecord r) async {
     try {
       final String? text;
-      if (plat.isWeb) {
-        text = await (_webFs ??= createAppFs()).readString(AppRoot.support, '$kRegionCatalogueDir/polygons/${r.id}.geojson');
+      if (_serverFs case final fs?) {
+        text = await fs.readString(AppRoot.support, '$kRegionCatalogueDir/polygons/${r.id}.geojson');
       } else {
         final f = File('${(await dir()).path}/polygons/${r.id}.geojson');
         text = await f.exists() ? await f.readAsString() : null;
@@ -599,8 +601,7 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   /// many. Next to the outline files, so removing the files' folder removes it.
   File _doneMarker(Directory d, String regionId) => File('${d.path}/polygons/.done-$regionId');
 
-  /// Whether the outlines of region [regionId] were all kept once (its marker). False in a browser, which keeps no files.
-  /// How many outlines region [r] wants and how many of those files are on the phone now (a stat of each).
+  /// How many outlines [r] wants and how many of those files are present.
   Future<({int wanted, int present})> outlinesCount(RegionRecord r) async {
     try {
       await shard(r.id.split('-').first);
@@ -612,8 +613,8 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   }
 
   Future<bool> outlinesDone(String regionId) async {
-    if (plat.isWeb) return false;
     try {
+      if (_serverFs case final fs?) return await fs.exists(AppRoot.support, '$kRegionCatalogueDir/polygons/.done-$regionId');
       return await _doneMarker(await dir(), regionId).exists();
     } catch (_) {
       return false;
@@ -621,10 +622,13 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   }
 
   Future<void> _unmarkOutlines(String regionId) async {
-    if (plat.isWeb) return;
     try {
-      final f = _doneMarker(await dir(), regionId);
-      if (await f.exists()) await f.delete();
+      if (_serverFs case final fs?) {
+        await fs.delete(AppRoot.support, '$kRegionCatalogueDir/polygons/.done-$regionId');
+      } else {
+        final f = _doneMarker(await dir(), regionId);
+        if (await f.exists()) await f.delete();
+      }
     } catch (_) {}
   }
 
@@ -642,17 +646,24 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   }
 
   Future<void> _markOutlinesDone(String regionId) async {
-    if (plat.isWeb) return;
     try {
-      await _doneMarker(await dir(), regionId).create(recursive: true);
+      if (_serverFs case final fs?) {
+        await fs.writeStringAtomic(AppRoot.support, '$kRegionCatalogueDir/polygons/.done-$regionId', '');
+      } else {
+        await _doneMarker(await dir(), regionId).create(recursive: true);
+      }
     } catch (_) {}
   }
 
-  /// How many of [records]' outline files are on the phone now.
+  /// Count server files with one directory listing instead of a round trip per outline.
   Future<int> _presentOutlines(List<RegionRecord> records) async {
-    if (plat.isWeb) return 0;
     var n = 0;
     try {
+      if (_serverFs case final fs?) {
+        final entries = await fs.list(AppRoot.support, '$kRegionCatalogueDir/polygons');
+        final names = {for (final e in entries) if (!e.isDir) e.name};
+        return records.where((r) => names.contains('${r.id}.geojson')).length;
+      }
       final d = await dir();
       for (final x in records) {
         if (await File('${d.path}/polygons/${x.id}.geojson').exists()) n++;
@@ -709,7 +720,7 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   /// kept), else the old copy.
   Future<String> _text(String name, {String? url, DateTime? freshAfter}) async {
     // A browser keeps the copy on Cache Server (the app's support folder there), through the app's folder seam.
-    if (plat.isWeb) return _textOnServer(name, url: url, freshAfter: freshAfter);
+    if (_serverFs case final fs?) return _textOnServer(fs, name, url: url, freshAfter: freshAfter);
     final f = File('${(await dir()).path}/$name');
     final have = await f.exists();
     if (have) {
@@ -730,11 +741,8 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
     }
   }
 
-  AppFs? _webFs;
-
   /// [_text] in a browser: the same rules, the copy in `region-catalogue/` of the server's support folder.
-  Future<String> _textOnServer(String name, {String? url, DateTime? freshAfter}) async {
-    final fs = _webFs ??= createAppFs();
+  Future<String> _textOnServer(AppFs fs, String name, {String? url, DateTime? freshAfter}) async {
     final path = '$kRegionCatalogueDir/$name';
     final stat = await fs.stat(AppRoot.support, path);
     final have = stat != null;

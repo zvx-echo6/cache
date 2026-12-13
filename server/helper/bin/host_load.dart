@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 /// What the host lets background index work do right now: bursts of [workMs] with [idleMs] rests, or nothing ([paused]).
@@ -27,7 +28,7 @@ class HostDuty {
 /// The yield the phone's IndexThrottle (app/lib/search/index_throttle.dart) does for heat, for the server: the hottest thermal
 /// zone sets a heat from 0 to 1 (70 C is 0, 95 C is 1), smoothed (it counts at once when it rises and eases off by halves when it
 /// falls); from 0.3 the share of one core falls steadily to 0.15 of itself at 0.9, where work pauses, and goes on again below 0.6.
-/// The server has no battery and no screen, so the base is the phone's desktop share (2 s on, a quarter second off). Memory has
+/// The base is the person's indexing speed: Gentle (2 s on, 1 s off) or Normal (2 s on, a quarter second off). Memory has
 /// no rule on the phone; on the server work also pauses while the memory the host can still give (MemAvailable) is under the
 /// larger of 256 MB and 5% of the whole, and goes on again at twice that, so indexing never pushes the host (or the model
 /// beside it) into swap. Nothing to read (no sensors, no /proc) means no yield.
@@ -35,8 +36,10 @@ class HostDuty {
 /// The model generating an answer pauses work on the phone; the helper cannot see that (the model runs in the server), so
 /// there is no such yield here.
 class HostLoad {
-  HostLoad({this.readTempC = readThermalC, this.readMemory = readMemInfo, this.every = const Duration(seconds: 5), DateTime Function()? clock})
+  HostLoad({this.preferences, this.readTempC = readThermalC, this.readMemory = readMemInfo, this.every = const Duration(seconds: 5), DateTime Function()? clock})
       : _clock = clock ?? DateTime.now;
+
+  final File? preferences;
 
   /// The hottest zone in degrees C, or null when none can be read.
   final double? Function() readTempC;
@@ -51,14 +54,13 @@ class HostLoad {
   static const double heatResume = 0.6;
   static const double heatFloor = 0.15;
   static const double shareNormal = 8 / 9;
+  static const double shareGentle = 2 / 3;
 
   double _heat = 0;
   bool _hot = false;
   bool _lowMem = false;
   DateTime? _readAt;
-  HostDuty _duty = HostLoad._full;
-
-  static const HostDuty _full = HostDuty(workMs: 2000, idleMs: 250);
+  HostDuty _duty = const HostDuty(workMs: 2000, idleMs: 1000);
 
   /// The smoothed heat, 0 to 1.
   double get heat => _heat;
@@ -99,9 +101,24 @@ class HostLoad {
       _duty = const HostDuty(workMs: 0, idleMs: 0, paused: true, hold: 'heat');
     } else {
       final f = _heat <= heatEase ? 1.0 : (_heat >= heatPause ? heatFloor : 1 - (1 - heatFloor) * (_heat - heatEase) / (heatPause - heatEase));
-      final s = (shareNormal * f).clamp(0.05, 1.0).toDouble();
+      final s = (_configuredShare() * f).clamp(0.05, 1.0).toDouble();
       _duty = HostDuty(workMs: 2000, idleMs: (2000 * (1 - s) / s).round(), hold: f < 1 ? 'heat' : null);
     }
+  }
+
+  double _configuredShare() {
+    final file = preferences;
+    if (file != null && file.existsSync()) {
+      try {
+        final values = jsonDecode(file.readAsStringSync());
+        if (values is Map && values['indexingSpeed'] == 'normal') return shareNormal;
+      } on FormatException {
+        return shareGentle;
+      } on FileSystemException {
+        return shareGentle;
+      }
+    }
+    return shareGentle;
   }
 }
 
