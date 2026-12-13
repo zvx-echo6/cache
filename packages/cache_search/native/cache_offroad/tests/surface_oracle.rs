@@ -21,7 +21,7 @@ impl Valhalla for FakeTrace {
             let j = (n - 1).min(i + 7);
             let k = ((coords[i].0.abs() * 1e5) as i64) % 4;
             let (u, rc, surf) = [("road", "residential", "paved_smooth"), ("road", "tertiary", "gravel"), ("track", "service_other", "dirt"), ("footway", "path", "path")][k as usize];
-            edges.push(TraceEdge { use_: Some(u.into()), road_class: Some(rc.into()), surface: Some(surf.into()), begin_shape_index: Some(i as i64), end_shape_index: Some(j as i64) });
+            edges.push(TraceEdge { use_: Some(u.into()), road_class: Some(rc.into()), surface: Some(surf.into()), begin_shape_index: Some(i as i64), end_shape_index: Some(j as i64), ..Default::default() });
             i = j;
         }
         Ok(Trace { edges, shape: Some(enc.to_string()) })

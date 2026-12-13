@@ -83,3 +83,89 @@ impl PackSet {
         out
     }
 }
+
+/// A town or village (a `localities` row) as the voice guidance town notes read it. Points only: the data has no town areas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceTown {
+    /// `loc:<source id>`.
+    pub id: String,
+    pub name: String,
+    /// `city`, `town`, `village` or `hamlet`.
+    pub kind: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub population: Option<i64>,
+}
+
+impl Pack {
+    /// `voice_places`, only the places of these kinds (the scenery notes: passes, peaks, lakes). A pack without kinds gives none.
+    pub fn voice_places_of_kinds(&self, lat: f64, lon: f64, radius_m: f64, kinds: &[&str]) -> Result<Vec<VoicePlace>> {
+        if self.format < 2 || kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let brand = if self.has_places_column("brand_wikidata") { "p.brand_wikidata" } else { "NULL" };
+        let marks = vec!["?"; kinds.len()].join(",");
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT p.source_id, p.name, p.kind_id, p.lat, p.lon, p.hours, p.confidence, {brand} FROM places_rt r JOIN places p ON p.id = r.id \
+             WHERE r.max_lat >= ? AND r.min_lat <= ? AND r.max_lon >= ? AND r.min_lon <= ? AND p.kind_id IN ({marks})"
+        ))?;
+        let (a, b, c, d) = bbox_around(lat, lon, radius_m / 1000.0);
+        let mut args: Vec<rusqlite::types::Value> = vec![a.into(), b.into(), c.into(), d.into()];
+        args.extend(kinds.iter().map(|k| rusqlite::types::Value::from(k.to_string())));
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok(VoicePlace {
+                id: format!("place:{}", r.get::<_, String>(0)?),
+                name: r.get(1)?,
+                kind_id: r.get(2)?,
+                lat: r.get(3)?,
+                lon: r.get(4)?,
+                hours: r.get(5)?,
+                confidence: r.get(6)?,
+                brand_wikidata: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for p in rows {
+            let p = p?;
+            if haversine_km(lat, lon, p.lat, p.lon) * 1000.0 <= radius_m {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl PackSet {
+    /// `Pack::voice_places_of_kinds` over every pack; a place two packs both hold is listed once.
+    pub fn voice_places_of_kinds(&self, lat: f64, lon: f64, radius_m: f64, kinds: &[&str]) -> Vec<VoicePlace> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for pack in self.current() {
+            if !pack.covers(lat, lon) {
+                continue;
+            }
+            for p in pack.voice_places_of_kinds(lat, lon, radius_m, kinds).unwrap_or_default() {
+                if seen.insert(p.id.clone()) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// The towns and villages within `radius_m` of the point, over every pack (and the context towns beyond the tiles); a town
+    /// two packs both hold is listed once.
+    pub fn voice_towns(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<VoiceTown> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for pack in self.current() {
+            for (l, _km) in pack.localities_near(lat, lon, radius_m / 1000.0).unwrap_or_default() {
+                if seen.insert(l.source_id.clone()) {
+                    out.push(VoiceTown { id: format!("loc:{}", l.source_id), name: l.name, kind: l.kind, lat: l.lat, lon: l.lon, population: l.population });
+                }
+            }
+        }
+        out
+    }
+}

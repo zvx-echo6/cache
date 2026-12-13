@@ -39,7 +39,7 @@ impl NotePlaces for Fake {
 
 fn place(id: &str, name: &str, kind: &str, x: f64, y: f64) -> NotePlace {
     let (lat, lon) = ll(x, y);
-    NotePlace { id: format!("place:{id}"), name: Some(name.into()), kind_id: Some(kind.into()), lat, lon, confidence: None, brand: false, hours: None }
+    NotePlace { id: format!("place:{id}"), name: Some(name.into()), kind_id: Some(kind.into()), lat, lon, confidence: None, brand: false, hours: None, elevation_m: None }
 }
 
 fn chain(id: &str, name: &str, kind: &str, x: f64, y: f64) -> NotePlace {

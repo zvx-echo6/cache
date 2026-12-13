@@ -91,6 +91,20 @@ pub struct NotePlace {
     pub brand: bool,
     /// The OSM `opening_hours` text.
     pub hours: Option<String>,
+    /// Elevation in metres when the data has one (the places data has none today).
+    pub elevation_m: Option<f64>,
+}
+
+/// A town as the town notes see it: a point, with its kind (`city`, `town`, `village`, `hamlet`) and population when known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteTown {
+    /// `loc:<source id>`.
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub population: Option<i64>,
 }
 
 /// The places data behind the selection.
@@ -99,6 +113,15 @@ pub trait NotePlaces {
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<NotePlace>;
     /// Whether a place with these hours is open at Unix time `t` (its own local time); None when that cannot be said exactly.
     fn open_at(&self, hours: &str, lat: f64, lon: f64, t: i64) -> Option<bool>;
+    /// Every place of one of these kinds within `radius_m` of the point (the scenery notes: passes, peaks, water). The default
+    /// filters [`NotePlaces::near`]; the places data answers it with a kind query, so a wide circle stays cheap.
+    fn near_of_kinds(&self, lat: f64, lon: f64, radius_m: f64, kinds: &[&str]) -> Vec<NotePlace> {
+        self.near(lat, lon, radius_m).into_iter().filter(|p| p.kind_id.as_deref().is_some_and(|k| kinds.contains(&k))).collect()
+    }
+    /// The towns, villages and hamlets within `radius_m` of the point (points: the data has no town areas). None by default.
+    fn towns_near(&self, _lat: f64, _lon: f64, _radius_m: f64) -> Vec<NoteTown> {
+        Vec::new()
+    }
 }
 
 // ---- the sun -----------------------------------------------------------------------------------------------------------
@@ -126,20 +149,20 @@ pub fn is_daylight(lat: f64, lon: f64, t: i64) -> bool {
 
 // ---- plane geometry around a junction ----------------------------------------------------------------------------------
 
-type P = (f64, f64);
+pub(crate) type P = (f64, f64);
 
 /// Metres east and north of an origin.
-struct Local {
-    lat0: f64,
-    lon0: f64,
+pub(crate) struct Local {
+    pub(crate) lat0: f64,
+    pub(crate) lon0: f64,
     kx: f64,
 }
 
 impl Local {
-    fn new(lat0: f64, lon0: f64) -> Local {
+    pub(crate) fn new(lat0: f64, lon0: f64) -> Local {
         Local { lat0, lon0, kx: lat0.to_radians().cos() }
     }
-    fn xy(&self, lat: f64, lon: f64) -> P {
+    pub(crate) fn xy(&self, lat: f64, lon: f64) -> P {
         const R: f64 = 6_371_008.8;
         ((lon - self.lon0).to_radians() * self.kx * R, (lat - self.lat0).to_radians() * R)
     }
@@ -311,14 +334,20 @@ fn num(v: &Value, k: &str) -> Option<f64> {
 }
 
 /// The route's points and distances, as the rest of the selection reads them.
-struct Line {
-    pts: Vec<(f64, f64)>,
-    cum: Vec<f64>,
+pub(crate) struct Line {
+    pub(crate) pts: Vec<(f64, f64)>,
+    pub(crate) cum: Vec<f64>,
 }
 
 /// `map_voice_notes`: `{"route": <route object>, "options": {"depart_epoch_s", "travel", "hidden_place_ids"}}` to
-/// `{"version": 1, "notes": [...]}` (INTERFACE.md). A route that is not a road route, or has no geometry, gets no notes.
+/// `{"version": 1, "notes": [...]}` (INTERFACE.md and INTERFACE-2.md). A route that is not a road route, or has no geometry,
+/// gets no landmarks. Without road attributes the road notes that need them (speed drops, pavement, bridges) are left out.
 pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String> {
+    voice_notes_with(req, places, &crate::roadnotes::NoRoadAttrs)
+}
+
+/// [`voice_notes`] with the road attributes along the route (the route engine's own edges).
+pub fn voice_notes_with(req: &Value, places: &dyn NotePlaces, roads: &dyn crate::roadnotes::RoadAttrs) -> Result<Value, String> {
     let route = req.get("route").filter(|r| r.is_object()).ok_or("route: required (the route object of the route operation)")?;
     let opt = req.get("options").cloned().unwrap_or(Value::Null);
     let depart = opt.get("depart_epoch_s").and_then(Value::as_i64).ok_or("options.depart_epoch_s: required (Unix seconds)")?;
@@ -330,27 +359,35 @@ pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String
         .unwrap_or_default();
     let mut notes: Vec<Value> = Vec::new();
     // Landmarks are for roads: an off-road route (and the legs of one) has other wording.
-    if !travel.starts_with("offroad") {
-        let geometry = route.get("geometry").and_then(Value::as_str).ok_or("route.geometry: required")?;
-        let pts = decode_polyline6(geometry);
-        let mans = route.get("maneuvers").and_then(Value::as_array).ok_or("route.maneuvers: required")?;
-        if pts.len() >= 2 {
-            let mut cum = Vec::with_capacity(pts.len());
-            let mut d = 0.0;
-            for (i, p) in pts.iter().enumerate() {
-                if i > 0 {
-                    d += haversine_m(pts[i - 1].0, pts[i - 1].1, p.0, p.1);
-                }
-                cum.push(d);
+    let landmarks = !travel.starts_with("offroad");
+    let geometry = route.get("geometry").and_then(Value::as_str);
+    if landmarks && geometry.is_none() {
+        return Err("route.geometry: required".into());
+    }
+    let mans: &[Value] = match route.get("maneuvers").and_then(Value::as_array) {
+        Some(m) => m,
+        None if landmarks => return Err("route.maneuvers: required".into()),
+        None => &[],
+    };
+    let pts = geometry.map(decode_polyline6).unwrap_or_default();
+    if pts.len() >= 2 {
+        let mut cum = Vec::with_capacity(pts.len());
+        let mut d = 0.0;
+        for (i, p) in pts.iter().enumerate() {
+            if i > 0 {
+                d += haversine_m(pts[i - 1].0, pts[i - 1].1, p.0, p.1);
             }
-            let line = Line { pts, cum };
-            // when each maneuver is reached: the durations of the ones before it
-            let mut at_s = Vec::with_capacity(mans.len());
-            let mut acc = 0.0;
-            for m in mans {
-                at_s.push(acc);
-                acc += num(m, "duration_s").unwrap_or(0.0);
-            }
+            cum.push(d);
+        }
+        let line = Line { pts, cum };
+        // when each maneuver is reached: the durations of the ones before it
+        let mut at_s = Vec::with_capacity(mans.len());
+        let mut acc = 0.0;
+        for m in mans {
+            at_s.push(acc);
+            acc += num(m, "duration_s").unwrap_or(0.0);
+        }
+        if landmarks {
             let sel = Selector { line: &line, places, depart, hidden: &hidden };
             for (i, m) in mans.iter().enumerate() {
                 let ty = m.get("type").and_then(Value::as_str).unwrap_or("");
@@ -374,6 +411,7 @@ pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String
                 }
             }
         }
+        notes.extend(crate::roadnotes::road_notes(route, mans, &at_s, &line, places, roads, travel, &hidden));
     }
     Ok(json!({"version": 1, "notes": notes}))
 }

@@ -16,6 +16,7 @@
 mod build;
 mod config;
 pub mod map;
+pub mod roadnotes;
 pub mod voice;
 mod resolve;
 
