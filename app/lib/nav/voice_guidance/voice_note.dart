@@ -79,6 +79,9 @@ class VoiceNote {
     this.detail,
     this.postedKph,
     this.inTown = false,
+    this.source,
+    this.angleDeg,
+    this.limitPosted,
   });
 
   /// A landmark for a turn ("the Shell" after which to turn).
@@ -98,6 +101,10 @@ class VoiceNote {
   static const String road = 'road';
   static const String crest = 'crest';
   static const String dip = 'dip';
+
+  /// A reported closure, crash or work zone on the route: made by the app from the stored road events (roads/road_route_match.dart), not
+  /// read from the core. [subtype] is `closure`, `crash` or `work`; [name] the road; [detail] the event's id; [source] "Idaho 511, 40 minutes old".
+  static const String hazard = 'hazard';
 
   static double? _num(Object? v) => v is num && v.isFinite ? v.toDouble() : null;
 
@@ -144,7 +151,9 @@ class VoiceNote {
           overCrest: j['over_crest'] == true,
           blind: j['blind'] == true,
           detail: j['detail'] is String ? j['detail'] as String : null,
-          postedKph: _num(j['posted_kph']),
+          postedKph: _num(j['limit_kph']) ?? _num(j['posted_kph']),
+          limitPosted: j['limit_posted'] is bool ? j['limit_posted'] as bool : null,
+          angleDeg: _num(j['angle_deg']),
           inTown: j['in_town'] == true,
         );
     switch (kind) {
@@ -255,9 +264,16 @@ class VoiceNote {
   final bool blind;
   final String? detail;
 
-  /// The posted limit at the note, kph, when the core says (optional, not in the contract yet) and whether it is inside a town.
+  /// The limit at the curve, kph (the core's `limit_kph`; null: not known, and the limit is inferred from the speed-limit drops), and whether it is inside a town.
   final double? postedKph;
+
+  /// For a curve: the turn in degrees (the core's `angle_deg`), and whether the limit is tagged in the map (`limit_posted`) or defaulted by road class.
+  final double? angleDeg;
+  final bool? limitPosted;
   final bool inTown;
+
+  /// For a hazard: where it came from and how old the stored copy is.
+  final String? source;
 
   bool get isTurnLandmark => kind == turnLandmark;
   bool get isArrivalLandmark => kind == arrivalLandmark;

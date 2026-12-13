@@ -9,6 +9,8 @@ library;
 
 import 'dart:math' as math;
 
+import '../../roads/road_event.dart' show RoadEventKind;
+import '../../roads/road_route_match.dart';
 import '../units.dart';
 import 'voice_level.dart';
 import 'voice_note.dart';
@@ -16,9 +18,9 @@ import 'voice_scheduler.dart';
 import 'voice_wording.dart' show wordCount;
 
 /// What a line about a curve is ranked as (design 1.5: 3 is road notes).
-const int rankRoadNote = 3, rankSpeedDrop = 4, rankTown = 5, rankScenery = 6;
+const int rankHazard = 2, rankRoadNote = 3, rankSpeedDrop = 4, rankTown = 5, rankScenery = 6;
 
-/// Used when neither the note nor a speed-limit drop tells the limit (the contract does not carry the posted limit on a curve yet).
+/// Used only when the curve has no `limit_kph` and no speed-limit drop tells the limit.
 const double kAssumedPostedKph = 80;
 
 /// A curve is called at Co-pilot when its comfortable speed is at least this far below the posted limit (5 mph).
@@ -72,8 +74,9 @@ String copilotWord(VoiceNote n) {
 
 String _cap(String s) => s.isEmpty ? s : '${s[0].toUpperCase()}${s.substring(1)}';
 
-/// The curve's turn in radians (arc length over radius), when known.
+/// The curve's turn in degrees: the core's `angle_deg`, else the arc length over the radius.
 double? curveAngleDeg(VoiceNote n) {
+  if (n.angleDeg != null) return n.angleDeg;
   final r = n.minRadiusM ?? n.radiusM, l = n.lengthM;
   if (r == null || r <= 0 || l == null) return null;
   return l / r * 180 / math.pi;
@@ -228,7 +231,8 @@ double _latest(double pointM, String text, CalloutContext c, {double endBeforeS 
 /// The lines that could be said now. Nothing at the steps below Landmarks and callouts, nothing without a speed (nothing is said
 /// standing still), and on foot no curve or speed notes at any step.
 List<VoiceExtra> calloutCandidates(CalloutContext c) {
-  if (c.level.index < VoiceLevel.callouts.index || c.speedMps < 0.5) return const [];
+  if (c.speedMps < 0.5) return const [];
+  final callouts = c.level.index >= VoiceLevel.callouts.index;
   final foot = c.group == VoiceTravelGroup.foot;
   final out = <VoiceExtra>[];
   final drops = [for (final n in c.notes) if (n.kind == VoiceNote.speedDrop) n]..sort((a, b) => a.atM!.compareTo(b.atM!));
@@ -252,10 +256,29 @@ List<VoiceExtra> calloutCandidates(CalloutContext c) {
     final at = n.atM;
     if (at == null) continue;
     if (n.kind == VoiceNote.speedDrop) dropOrdinal++;
+    final hazardKind = n.kind == VoiceNote.hazard || n.kind == VoiceNote.road;
+    if (!hazardKind && !callouts) continue;
+    if (n.kind == VoiceNote.hazard && !hazardLevelAllows(n, c.level)) continue;
+    if (n.kind == VoiceNote.road && (!pavementEnds(n) || c.level.index < VoiceLevel.landmarks.index)) continue;
     if (at > horizon || at < c.alongM) continue;
     final key = noteKey(n, ordinal: n.kind == VoiceNote.speedDrop ? dropOrdinal : 0);
     if (c.said.contains('extra:$key')) continue;
     switch (n.kind) {
+      case VoiceNote.hazard:
+        final forms = hazardForms(n, c.fmt, c.alongM);
+        final f = _fit(forms, at, c);
+        out.add(VoiceExtra(
+          id: key,
+          rank: rankHazard,
+          text: f.text,
+          startM: n.fromM,
+          latestM: math.min(f.latestM, n.toM),
+          pointM: at,
+          card: VoiceCard(kind: 'hazard', text: f.text, subtype: n.subtype, title: '${hazardKindWords(n.subtype)} · ${n.name}', detail: n.source),
+        ));
+      case VoiceNote.road:
+        final f = _fit(const ['Pavement ends ahead.'], at, c);
+        out.add(VoiceExtra(id: key, rank: rankHazard, text: f.text, startM: math.max(n.fromM, at - 1500), latestM: math.min(f.latestM, n.toM), pointM: at));
       case VoiceNote.section:
         if (foot || c.level == VoiceLevel.rally) break;
         final f = _fit([sectionLine(n, c.fmt), if (n.subtype == 'hairpins') 'Hairpins ahead.' else 'Winding road ahead.'], at, c);
@@ -434,3 +457,65 @@ _Line? _rallyGroup(List<VoiceNote> curves, int i, List<VoiceNote> crests, Callou
 
 /// Words in a line, for tests and logs.
 int lineWords(String s) => wordCount(s);
+
+/// "Road closure", "Crash or incident", "Road work": the road-event card's words (roads/road_event_card.dart).
+String hazardKindWords(String? subtype) => switch (subtype) {
+      'closure' => 'Road closure',
+      'crash' => 'Crash or incident',
+      _ => 'Road work',
+    };
+
+/// A closure or crash is said at every step, Directions only included; a work zone from Landmarks up (design 3.4).
+bool hazardLevelAllows(VoiceNote n, VoiceLevel level) => n.subtype != 'work' || level.index >= VoiceLevel.landmarks.index;
+
+/// A `road` note about the pavement ending (the core's subtype is `pavement_ends`, or `gravel` for the stretch that follows).
+bool pavementEnds(VoiceNote n) => n.subtype == 'pavement_ends' || n.subtype == 'gravel';
+
+/// The lines of a hazard, longest first. A closure said far out: "Road closure reported ahead on your route."; close in it and a
+/// crash say the distance: "Crash reported ahead, in 1 mile."; work: "Road work reported ahead, in 2 miles, for half a mile."
+List<String> hazardForms(VoiceNote n, Fmt fmt, double alongM) {
+  final ahead = math.max(50.0, (n.atM ?? 0) - alongM);
+  final dist = fmt.spoken(ahead);
+  final far = n.id.endsWith(':far');
+  switch (n.subtype) {
+    case 'closure':
+      return [far ? 'Road closure reported ahead on your route.' : 'Road closure reported ahead, in $dist.'];
+    case 'crash':
+      return ['Crash reported ahead, in $dist.'];
+    default:
+      final len = (n.endM ?? 0) - (n.atM ?? 0);
+      return [if (len >= 150) 'Road work reported ahead, in $dist, for ${fmt.spoken(len)}.', 'Road work reported ahead, in $dist.'];
+  }
+}
+
+/// The hazard notes for the events found on the route: a closure and a crash at about 2 km and again at 300 m, a work zone once at
+/// about 2 miles. Ids are the event's, so a re-route does not say one again.
+List<VoiceNote> hazardNotesFrom(List<RouteHazard> found, {required DateTime now}) {
+  final out = <VoiceNote>[];
+  for (final h in found) {
+    final e = h.event;
+    final sub = switch (e.kind) { RoadEventKind.closure => 'closure', RoadEventKind.crash => 'crash', RoadEventKind.work => 'work' };
+    final age = e.age == null ? '' : ', ${e.age}';
+    final credit = e.credit.replaceFirst(RegExp(r'^[^:]*:\s*'), '');
+    VoiceNote note(String stage, double from, double to) => VoiceNote(
+          id: 'hz:${e.id}:$stage',
+          kind: VoiceNote.hazard,
+          priority: 2,
+          fromM: from,
+          toM: to,
+          atM: h.atM,
+          endM: h.endM,
+          subtype: sub,
+          name: e.road,
+          detail: e.id,
+          source: '$credit$age',
+        );
+    if (sub == 'work') {
+      out.add(note('far', h.atM - 3600, h.atM - 1000));
+    } else {
+      out.add(note('far', h.atM - 2400, h.atM - 1200));
+      out.add(note('near', h.atM - 450, h.atM - 300));
+    }
+  }
+  return out;
+}

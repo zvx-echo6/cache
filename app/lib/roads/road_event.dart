@@ -57,6 +57,7 @@ class RoadEvent {
     this.credit = '',
     this.stale = false,
     this.age,
+    this.fetchedAt,
   });
 
   /// A stable id: the source's id and the event's key.
@@ -92,6 +93,9 @@ class RoadEvent {
 
   /// How old the stored copy is, as the core words it ("40 minutes old").
   final String? age;
+
+  /// When the stored copy was fetched (null: not known). Voice guidance says an event only from a copy at most 6 hours old.
+  final DateTime? fetchedAt;
 
   /// Every point of the geometry the event has (the line, or its point).
   List<LL> get geometry => line.isEmpty ? [point] : line;

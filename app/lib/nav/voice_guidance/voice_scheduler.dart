@@ -110,11 +110,15 @@ class VoiceDisplay {
 /// What the screens show for a callout that was said: a card for about ten seconds (scenery, towns, speed-limit drops). The text is
 /// the line that was said.
 class VoiceCard {
-  const VoiceCard({required this.kind, required this.text, this.subtype});
+  const VoiceCard({required this.kind, required this.text, this.subtype, this.title, this.detail});
 
-  /// `scenery`, `town` or `speed_drop`.
+  /// `scenery`, `town`, `speed_drop` or `hazard`.
   final String kind;
   final String text;
+
+  /// A hazard card in the road-event card's words: the road ("Road closure · US 20") and the source with its age ("Idaho 511, 40 minutes old").
+  final String? title;
+  final String? detail;
 
   /// For scenery: `pass`, `peak` or `water` (picks the icon).
   final String? subtype;
@@ -181,7 +185,9 @@ class VoiceExtra {
 
 class VoiceScheduler {
   VoiceScheduler({this.level = VoiceLevel.landmarks, SpokenDuration? spokenDuration, this.hazardClause})
-      : _duration = spokenDuration ?? estimateSpoken;
+      : _duration = spokenDuration ?? estimateSpoken {
+    hazardClause ??= _hazardClauseFor;
+  }
 
   /// How much the voice says. Landmarks fold into prompts from [VoiceLevel.landmarks] up.
   VoiceLevel level;
@@ -228,6 +234,12 @@ class VoiceScheduler {
 
   /// Crests and dips the app made from its elevation profile (voice_crests.dart), kept with the core's notes.
   List<VoiceNote> _demNotes = const [];
+
+  /// The reported hazards on the route, made from the stored road events (see [hazardNotesFrom]).
+  List<VoiceNote> _hazardNotes = const [];
+
+  /// Where each maneuver is along the route, by its index (a hazard on or just past a turn takes the turn prompt's one extra clause).
+  Map<int, double> maneuverAlong = const {};
   final Map<String, DateTime> _lastByKey = {};
   VoiceCard? _card;
   DateTime? _cardUntil;
@@ -243,9 +255,28 @@ class VoiceScheduler {
   List<VoiceNote> get notes => _notes;
 
   /// Every note the callouts work from: the core's and the app's own crests and dips.
-  List<VoiceNote> get roadNotes => [for (final n in _notes) if (!n.isLandmark) n, ..._demNotes];
+  List<VoiceNote> get roadNotes => [for (final n in _notes) if (!n.isLandmark) n, ..._demNotes, ..._hazardNotes];
 
   void setDemNotes(List<VoiceNote> notes) => _demNotes = notes;
+
+  void setHazardNotes(List<VoiceNote> notes) => _hazardNotes = notes;
+
+  /// A hazard on or just past the turn takes the near prompt's one extra clause (design 1.5): "road closure reported just past the turn".
+  /// The near stage of that hazard is then said, and not again as a line of its own.
+  String? _hazardClauseFor(ProgressManeuver next, PromptStage stage) {
+    if (!voiceOn || stage != PromptStage.near) return null;
+    final m = maneuverAlong[next.index];
+    if (m == null) return null;
+    for (final n in _hazardNotes) {
+      if (n.id.endsWith(':far') || _said.contains('extra:${n.id}') || !hazardLevelAllows(n, level)) continue;
+      final at = n.atM!;
+      if (at >= m - 50 && at <= m + 300) {
+        _said.add('extra:${n.id}');
+        return '${hazardKindWords(n.subtype).toLowerCase()} reported just past the turn';
+      }
+    }
+    return null;
+  }
 
   /// The posted limit at [alongM], from the core's speed-limit drops (see [postedKphAt]).
   double postedKphAtM(double alongM) => postedKphAt([for (final n in _notes) if (n.kind == VoiceNote.speedDrop) n]..sort((a, b) => a.atM!.compareTo(b.atM!)), alongM);
@@ -306,6 +337,7 @@ class VoiceScheduler {
     _tails.clear();
     _tailLanes.clear();
     _demNotes = const [];
+    _hazardNotes = const [];
     _lastByKey.clear();
     _card = null;
     _cardUntil = null;

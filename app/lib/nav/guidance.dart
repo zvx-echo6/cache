@@ -53,11 +53,14 @@ class GuidanceEngine {
     // The road notes need to know the way of travel and where the maneuvers and their turn prompts fall along the route.
     v.group = VoiceTravelGroup.of(mode);
     final points = <double>[];
+    final byIndex = <int, double>{};
     var at = 0.0;
     for (final m in maneuvers) {
       points.add(at);
+      byIndex[m.index] = at;
       at += m.distanceM;
     }
+    v.maneuverAlong = byIndex;
     v.maneuverPoints = points.skip(1).toList();
     v.turnPromptPoints = [for (final p in v.maneuverPoints) for (final s in stages) p - s];
   }
