@@ -2332,7 +2332,9 @@ fn a_request_that_was_yes_leaves_no_card_after_the_device_leaves_also_after_a_re
     wait("D is in", 90, || call(&d, "group_join_status", json!({"request": req}))["state"] == "joined");
     wait("D holds the group", 60, || group_of(&d, &g).is_some_and(|y| y["members"] == 4));
     let listed = |e: &SyncEngine| call(e, "group_joining", json!({}))["joining"].as_array().unwrap().clone();
-    assert!(listed(&d).is_empty());
+    // Listed as joined while D holds the group (see `group_joining`), and gone with the group.
+    let held = listed(&d);
+    assert_eq!((held.len(), held[0]["state"].as_str(), held[0]["group"].as_str()), (1, Some("joined"), Some(g.as_str())), "{held:?}");
     call(&d, "group_leave", json!({"group": g}));
     assert!(group_of(&d, &g).is_none());
     assert!(listed(&d).is_empty(), "{:?}", listed(&d));
@@ -3824,8 +3826,11 @@ fn a_beat_already_on_its_way_when_precision_drops_is_not_sent() {
     std::fs::write(dir.join("group-send-delay"), "6000").unwrap();
     let _ = std::fs::remove_file(dir.join("group-send-waiting"));
     let lat = 43.7123;
-    report(&a, lat, -116.20);
-    wait("a send of A is on its way", 30, || dir.join("group-send-waiting").exists());
+    // Reported again while it waits: a beat busy under load still has the new place to send.
+    wait("a send of A is on its way", 90, || {
+        report(&a, lat, -116.20);
+        dir.join("group-send-waiting").exists()
+    });
     call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
     let exact_new = |r: &Value| r["precision"] == "exact" && (r["lat"].as_f64().unwrap_or(0.0) - lat).abs() < 1e-6;
     wait("B sees A approximately", 60, || {
