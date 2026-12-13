@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+import '../linux_ui.dart';
 import '../net/web_link.dart';
 import '../platform/app_log.dart';
 import '../platform/screen_awake.dart';
@@ -56,9 +57,22 @@ class FirstAidScreen extends StatelessWidget {
 
   bool get _canCall => canCall ?? emergencyDialerAvailable;
 
+  Future<void> _findGuide(BuildContext context) async {
+    final guide = await Navigator.of(context).push<FirstAidGuide>(
+      MaterialPageRoute(builder: (_) => const _FirstAidGuideSearch()),
+    );
+    if (guide != null && context.mounted) _openGuide(context, guide);
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('First aid')),
+    appBar: AppBar(
+      title: const Text('First aid'),
+      actions: [
+        if (linuxUi)
+          IconButton(tooltip: 'Search guides', icon: const Icon(Icons.search), onPressed: () => _findGuide(context)),
+      ],
+    ),
     // On a phone the call is pinned where a thumb reaches it.
     bottomNavigationBar: _canCall
         ? FirstAidBottomBar(child: SizedBox(
@@ -142,6 +156,39 @@ class FirstAidScreen extends StatelessWidget {
             tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => _openGuide(context, guide), icon: Icons.medical_services_outlined),
         ]),
       ],
+    );
+  }
+}
+
+class _FirstAidGuideSearch extends StatefulWidget {
+  const _FirstAidGuideSearch();
+
+  @override
+  State<_FirstAidGuideSearch> createState() => _FirstAidGuideSearchState();
+}
+
+class _FirstAidGuideSearchState extends State<_FirstAidGuideSearch> {
+  String query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final words = query.trim().toLowerCase().split(RegExp(r'\s+'));
+    final matches = firstAidGuides.where((guide) {
+      final text = [guide.title, guide.subtitle, guide.emergency, ...guide.signs, ...guide.actions].join(' ').toLowerCase();
+      return words.every(text.contains);
+    });
+    return Scaffold(
+      appBar: AppBar(title: TextField(
+        autofocus: true,
+        decoration: const InputDecoration(hintText: 'Search guides'),
+        onChanged: (value) => setState(() => query = value),
+      )),
+      body: matches.isEmpty
+          ? const Center(child: Text('No matching guides'))
+          : ListView(children: [
+              for (final guide in matches)
+                ListTile(title: Text(guide.title), subtitle: Text(guide.subtitle), onTap: () => Navigator.pop(context, guide)),
+            ]),
     );
   }
 }
