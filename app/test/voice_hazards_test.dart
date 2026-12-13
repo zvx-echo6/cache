@@ -20,7 +20,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
-import 'voice_roadnotes_fixtures.dart';
 
 class _NoSource implements PositionSource {
   @override
@@ -112,7 +111,6 @@ void main() {
   group('what is said, and when', () {
     List<VoiceNote> notes(RoadEvent e) => hazardNotesFrom(hazardsOnRoute(route, [e], now), now: now);
     VoiceScheduler sched(VoiceLevel l, List<VoiceNote> n) => VoiceScheduler(level: l)..setHazardNotes(n);
-    Duration noSpacing(String _) => Duration.zero;
     List<(double, String)> drive(VoiceScheduler v, {double from = 8000, double to = 12100, double speed = 20}) {
       final out = <(double, String)>[];
       var t = 0;
