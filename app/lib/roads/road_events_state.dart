@@ -53,7 +53,7 @@ List<LL> _lineOf(Object? g) {
 }
 
 /// A 511 site's stored item as a road event; null for an item with no place to draw (no point and no line).
-RoadEvent? roadEventFrom511(LiveItem item, {required String sourceId, required String credit, bool stale = false, String? age}) {
+RoadEvent? roadEventFrom511(LiveItem item, {required String sourceId, required String credit, bool stale = false, String? age, DateTime? fetchedAt}) {
   final a = item.app;
   if (a.isEmpty && item.fields.isEmpty) return null;
   final line = decodePolyline(a['line'] is String ? a['line'] as String : null);
@@ -81,6 +81,7 @@ RoadEvent? roadEventFrom511(LiveItem item, {required String sourceId, required S
     credit: credit,
     stale: stale,
     age: age,
+    fetchedAt: fetchedAt,
   );
 }
 
@@ -90,7 +91,7 @@ LL? _pointOf(LiveItem item) {
 }
 
 /// A WZDx feed's stored item as a road event.
-RoadEvent? roadEventFromWzdx(LiveItem item, {required String sourceId, required String credit, bool stale = false, String? age}) {
+RoadEvent? roadEventFromWzdx(LiveItem item, {required String sourceId, required String credit, bool stale = false, String? age, DateTime? fetchedAt}) {
   final a = item.app;
   final line = _lineOf(a['geom']);
   final pt = _pointOf(item) ?? (line.isEmpty ? null : middleOf(line));
@@ -114,6 +115,7 @@ RoadEvent? roadEventFromWzdx(LiveItem item, {required String sourceId, required 
     credit: credit,
     stale: stale,
     age: age,
+    fetchedAt: fetchedAt,
   );
 }
 
@@ -230,7 +232,7 @@ Future<List<RoadEvent>> readRoadEvents(WeatherState weather, RoadSources roads) 
       final credit = isSite ? 'Road events: ${s.site!.name} 511' : 'Road work: ${s.feed?.publisher ?? c.provider}';
       for (final item in v.items) {
         if (item.noneActive) continue;
-        final e = isSite ? roadEventFrom511(item, sourceId: c.id, credit: credit, stale: v.expired, age: v.age) : roadEventFromWzdx(item, sourceId: c.id, credit: credit, stale: v.expired, age: v.age);
+        final e = isSite ? roadEventFrom511(item, sourceId: c.id, credit: credit, stale: v.expired, age: v.age, fetchedAt: DateTime.tryParse(v.fetchedAt ?? '')) : roadEventFromWzdx(item, sourceId: c.id, credit: credit, stale: v.expired, age: v.age, fetchedAt: DateTime.tryParse(v.fetchedAt ?? ''));
         if (e != null) found.putIfAbsent(e.id, () => e);
       }
     }

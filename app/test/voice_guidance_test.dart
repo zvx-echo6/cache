@@ -149,10 +149,14 @@ void main() {
       expect(VoiceTravelGroup.of('offroad_4w'), VoiceTravelGroup.offroadVehicle);
       expect(VoiceTravelGroup.of('walk').defaultLevel, VoiceLevel.callouts);
       expect(VoiceTravelGroup.of('offroad_foot'), VoiceTravelGroup.foot);
-      // Not built: only the first two steps show, and the default is brought down to the highest shown.
-      expect(VoiceTravelGroup.road.offered, [VoiceLevel.directionsOnly, VoiceLevel.landmarks]);
-      expect(VoiceTravelGroup.road.effective(null), VoiceLevel.landmarks);
-      expect(VoiceTravelGroup.offroadVehicle.effective(null), VoiceLevel.landmarks);
+      // Every step is built: nothing is hidden, and the defaults stand (Rally only off-road on a vehicle).
+      expect(VoiceTravelGroup.road.offered, [VoiceLevel.directionsOnly, VoiceLevel.landmarks, VoiceLevel.callouts, VoiceLevel.copilot]);
+      expect(VoiceTravelGroup.offroadVehicle.offered, VoiceLevel.values);
+      expect(VoiceTravelGroup.foot.offered, [VoiceLevel.directionsOnly, VoiceLevel.landmarks, VoiceLevel.callouts]);
+      expect(VoiceTravelGroup.road.effective(null), VoiceLevel.callouts);
+      expect(VoiceTravelGroup.offroadVehicle.effective(null), VoiceLevel.copilot);
+      expect(VoiceTravelGroup.road.effective(VoiceLevel.rally), VoiceLevel.copilot, reason: 'on-road modes top out at Co-pilot');
+      expect(VoiceTravelGroup.foot.effective(VoiceLevel.copilot), VoiceLevel.callouts);
       expect(VoiceTravelGroup.road.effective(VoiceLevel.directionsOnly), VoiceLevel.directionsOnly);
       expect(VoiceLevel.parse('rally'), VoiceLevel.rally);
       expect(VoiceLevel.parse('nope'), isNull);

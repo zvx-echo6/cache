@@ -382,6 +382,8 @@ class _ShellState extends State<Shell> {
   void initState() {
     unawaited(_cprPrefs.init());
     super.initState();
+    // The stored road events go to guidance, which matches them to the route and says closures, crashes and work ahead.
+    _roadEvents?.addListener(_pushRoadEvents);
     // PDF indexing's messages ("Another device finished this. Using its index.").
     pdfIndexShared?.say = _sayIfMounted;
     _noModelSeen = widget.app.started && widget.app.models.isEmpty;
@@ -603,9 +605,12 @@ class _ShellState extends State<Shell> {
   /// The last of [MapsState.asks] answered (those from before this shell are not).
   int _mapsAsks = 0;
 
+  void _pushRoadEvents() => widget.nav.setRoadEvents(_roadEvents?.events ?? const []);
+
   @override
   void dispose() {
     _cprPrefs.dispose();
+    _roadEvents?.removeListener(_pushRoadEvents);
     _roadEvents?.dispose();
     if (pdfIndexShared?.say == _sayIfMounted) pdfIndexShared?.say = null;
     linkInbox.removeListener(_openIncomingLink);

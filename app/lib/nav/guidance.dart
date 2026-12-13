@@ -5,6 +5,7 @@ import 'package:cache_search/cache_search.dart';
 import 'street_names.dart';
 import 'ui/lane_strip.dart' show spokenLaneClause;
 import 'units.dart';
+import 'voice_guidance/voice_level.dart' show VoiceTravelGroup;
 import 'voice_guidance/voice_scheduler.dart';
 import 'voice_guidance/voice_tail.dart';
 
@@ -46,7 +47,23 @@ String _sentence(String clause) => clause.isEmpty ? clause : '${clause[0].toUppe
 /// distance to it falls through three stages (far, near, at it), a stage is never said twice, and a stage that was already
 /// passed when the first fix came is skipped. Off-road legs are announced when they begin, with the way to head.
 class GuidanceEngine {
-  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice, this.maneuvers = const []}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)];
+  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice, this.maneuvers = const []}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)] {
+    final v = voice;
+    if (v == null) return;
+    // The road notes need to know the way of travel and where the maneuvers and their turn prompts fall along the route.
+    v.group = VoiceTravelGroup.of(mode);
+    final points = <double>[];
+    final byIndex = <int, double>{};
+    var at = 0.0;
+    for (final m in maneuvers) {
+      points.add(at);
+      byIndex[m.index] = at;
+      at += m.distanceM;
+    }
+    v.maneuverAlong = byIndex;
+    v.maneuverPoints = points.skip(1).toList();
+    v.turnPromptPoints = [for (final p in v.maneuverPoints) for (final s in stages) p - s];
+  }
 
   final Fmt fmt;
   final String mode;
@@ -118,6 +135,18 @@ class GuidanceEngine {
     final v = voice;
     if (v == null || !p.onRoute || p.arrived) return null;
     return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: p.distanceAlongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
+  }
+
+  /// The road note or callout to say now (a section, a speed-limit drop, a town, scenery; at Co-pilot and Rally the curve calls and
+  /// pace notes), or null. At most one line, spaced by the scheduler ([VoiceScheduler.nextExtra]); every line is fitted to finish
+  /// before its point at [speedMps]. Nothing without a speed.
+  String? calloutLine(MapProgress p, {DateTime? now, double? speedMps}) {
+    final v = voice;
+    if (v == null || !p.onRoute || p.arrived || speedMps == null || speedMps < 0.5) return null;
+    final alongM = p.distanceAlongM;
+    final candidates = v.calloutsFor(fmt: fmt, alongM: alongM, speedMps: speedMps);
+    if (candidates.isEmpty) return null;
+    return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: alongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
   }
 
   /// The arrival's words as a clause a landmark can end. Valhalla's "Your destination is on the right." says the side, and is used

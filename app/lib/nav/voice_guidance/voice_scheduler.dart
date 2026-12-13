@@ -10,6 +10,8 @@ library;
 
 import 'package:cache_search/cache_search.dart';
 
+import '../units.dart';
+import 'voice_callouts.dart';
 import 'voice_level.dart';
 import 'voice_note.dart';
 import 'voice_tail.dart';
@@ -105,24 +107,87 @@ class VoiceDisplay {
   String get kindId => note.place?.kindId ?? '';
 }
 
-/// A note that is spoken as a line of its own (hazards, callouts: later phases).
+/// What the screens show for a callout that was said: a card for about ten seconds (scenery, towns, speed-limit drops). The text is
+/// the line that was said.
+class VoiceCard {
+  const VoiceCard({required this.kind, required this.text, this.subtype, this.title, this.detail});
+
+  /// `scenery`, `town`, `speed_drop` or `hazard`.
+  final String kind;
+  final String text;
+
+  /// A hazard card in the road-event card's words: the road ("Road closure · US 20") and the source with its age ("Idaho 511, 40 minutes old").
+  final String? title;
+  final String? detail;
+
+  /// For scenery: `pass`, `peak` or `water` (picks the icon).
+  final String? subtype;
+}
+
+/// How long the card stays on the screens.
+const Duration kCardShown = Duration(seconds: 10);
+
+/// What a section chip shows while the car is in the section: "Hairpins · 4 mi".
+class VoiceSectionChip {
+  const VoiceSectionChip({required this.subtype, required this.text});
+  final String subtype;
+  final String text;
+}
+
+/// A note that is spoken as a line of its own (hazards, callouts and road notes).
 class VoiceExtra {
-  const VoiceExtra({required this.id, required this.rank, required this.text, required this.startM, required this.latestM});
+  const VoiceExtra({
+    required this.id,
+    required this.rank,
+    required this.text,
+    required this.startM,
+    required this.latestM,
+    this.sub = 0,
+    this.pointM,
+    this.minClearS,
+    this.cooldownKey,
+    this.card,
+    this.covers = const [],
+    this.exempt = false,
+  });
 
   final String id;
 
   /// 2 hazards, 3 road notes, 4 speed drops, 5 towns, 6 scenery (design, 1.5). Lower is more important.
   final int rank;
+
+  /// Orders within a rank (scenery: passes, then peaks, then water).
+  final int sub;
   final String text;
 
   /// Earliest and latest distance along the route at which it may start. Past the latest it is dropped, never said late.
   final double startM;
   final double latestM;
+
+  /// The point on the route the line is about, for the fit rule (the line ends before it).
+  final double? pointM;
+
+  /// Needs this many seconds clear of the next turn prompt (scenery: 30).
+  final double? minClearS;
+
+  /// Lines with the same key are spaced by the scheduler's cooldown for it (scenery: 5 minutes, 10 on foot).
+  final String? cooldownKey;
+
+  /// What the screens show when the line is said.
+  final VoiceCard? card;
+
+  /// Other notes this line says (a curve chained to the next); they are said with it.
+  final List<String> covers;
+
+  /// Not charged against the pace budget, nor held by it (Rally: hairpins, 1s and 2s are never dropped for budget).
+  final bool exempt;
 }
 
 class VoiceScheduler {
   VoiceScheduler({this.level = VoiceLevel.landmarks, SpokenDuration? spokenDuration, this.hazardClause})
-      : _duration = spokenDuration ?? estimateSpoken;
+      : _duration = spokenDuration ?? estimateSpoken {
+    hazardClause ??= _hazardClauseFor;
+  }
 
   /// How much the voice says. Landmarks fold into prompts from [VoiceLevel.landmarks] up.
   VoiceLevel level;
@@ -159,6 +224,25 @@ class VoiceScheduler {
   /// The lanes a spoken "then" named: by the maneuver being made (its at-turn prompt carried the tail), and by the maneuver they
   /// belong to. The banner and the car show them from the moment the tail is said.
   final Map<int, Tail> _tails = {};
+
+  /// The way of travel group of the drive (walking ignores curve and speed notes).
+  VoiceTravelGroup group = VoiceTravelGroup.road;
+
+  /// Where each maneuver is along the route, and where its turn prompts are due (set from the route).
+  List<double> maneuverPoints = const [];
+  List<double> turnPromptPoints = const [];
+
+  /// Crests and dips the app made from its elevation profile (voice_crests.dart), kept with the core's notes.
+  List<VoiceNote> _demNotes = const [];
+
+  /// The reported hazards on the route, made from the stored road events (see [hazardNotesFrom]).
+  List<VoiceNote> _hazardNotes = const [];
+
+  /// Where each maneuver is along the route, by its index (a hazard on or just past a turn takes the turn prompt's one extra clause).
+  Map<int, double> maneuverAlong = const {};
+  final Map<String, DateTime> _lastByKey = {};
+  VoiceCard? _card;
+  DateTime? _cardUntil;
   final Map<int, List<Lane>> _tailLanes = {};
 
   /// Notes dropped for being late or over the budget: a count for the log, never words.
@@ -169,6 +253,70 @@ class VoiceScheduler {
   final List<VoiceNote> spoken = [];
 
   List<VoiceNote> get notes => _notes;
+
+  /// Every note the callouts work from: the core's and the app's own crests and dips.
+  List<VoiceNote> get roadNotes => [for (final n in _notes) if (!n.isLandmark) n, ..._demNotes, ..._hazardNotes];
+
+  void setDemNotes(List<VoiceNote> notes) => _demNotes = notes;
+
+  void setHazardNotes(List<VoiceNote> notes) => _hazardNotes = notes;
+
+  /// A hazard on or just past the turn takes the near prompt's one extra clause (design 1.5): "road closure reported just past the turn".
+  /// The near stage of that hazard is then said, and not again as a line of its own.
+  String? _hazardClauseFor(ProgressManeuver next, PromptStage stage) {
+    if (!voiceOn || stage != PromptStage.near) return null;
+    final m = maneuverAlong[next.index];
+    if (m == null) return null;
+    for (final n in _hazardNotes) {
+      if (n.id.endsWith(':far') || _said.contains('extra:${n.id}') || !hazardLevelAllows(n, level)) continue;
+      final at = n.atM!;
+      if (at >= m - 50 && at <= m + 300) {
+        _said.add('extra:${n.id}');
+        return '${hazardKindWords(n.subtype).toLowerCase()} reported just past the turn';
+      }
+    }
+    return null;
+  }
+
+  /// The posted limit at [alongM], from the core's speed-limit drops (see [postedKphAt]).
+  double postedKphAtM(double alongM) => postedKphAt([for (final n in _notes) if (n.kind == VoiceNote.speedDrop) n]..sort((a, b) => a.atM!.compareTo(b.atM!)), alongM);
+
+  /// The keys said or dropped so far (`extra:...`), for the candidate builder.
+  Set<String> get saidKeys => _said;
+
+  /// The callout card to show now: for [kCardShown] after a scenery, town or speed-limit line was said; null otherwise or voice off.
+  VoiceCard? cardAt(DateTime now) => voiceOn && _card != null && _cardUntil != null && now.isBefore(_cardUntil!) ? _card : null;
+
+  /// The chip for the section [alongM] is in: shown from the first curve to the end of the last at Landmarks and callouts and up
+  /// (also at Rally, which does not say the line), never on foot.
+  VoiceSectionChip? sectionChip(double alongM, Fmt fmt) {
+    if (!voiceOn || level.index < VoiceLevel.callouts.index || group == VoiceTravelGroup.foot) return null;
+    for (final n in _notes) {
+      if (n.kind != VoiceNote.section || n.atM == null || n.endM == null) continue;
+      if (alongM >= n.atM! && alongM <= n.endM!) {
+        final title = n.subtype == 'hairpins' ? 'Hairpins' : 'Winding road';
+        return VoiceSectionChip(subtype: n.subtype!, text: '$title · ${fmt.distance(n.endM! - alongM)}');
+      }
+    }
+    return null;
+  }
+
+  /// The lines that could be said now at [alongM] and [speedMps] (see [calloutCandidates]).
+  List<VoiceExtra> calloutsFor({required Fmt fmt, required double alongM, required double? speedMps}) {
+    if (!voiceOn || speedMps == null) return const [];
+    return calloutCandidates(CalloutContext(
+      notes: roadNotes,
+      level: level,
+      group: group,
+      fmt: fmt,
+      alongM: alongM,
+      speedMps: speedMps,
+      duration: _duration,
+      maneuverPoints: maneuverPoints,
+      turnPromptPoints: turnPromptPoints,
+      said: _said,
+    ));
+  }
 
   /// A new route's notes (the first route, or a re-route). What was said stays said: a place already named is not named again,
   /// and the choices made for the old route's turns are forgotten (the turns are numbered afresh).
@@ -188,6 +336,11 @@ class VoiceScheduler {
     _display.clear();
     _tails.clear();
     _tailLanes.clear();
+    _demNotes = const [];
+    _hazardNotes = const [];
+    _lastByKey.clear();
+    _card = null;
+    _cardUntil = null;
     _spent.clear();
     _busyUntil = null;
     spoken.clear();
@@ -345,16 +498,33 @@ class VoiceScheduler {
     if (live.isEmpty) return null;
     if (_busyUntil != null && now.isBefore(_busyUntil!)) return null;
     if (secondsToTurnPrompt != null && secondsToTurnPrompt < protectBefore.inSeconds) return null;
-    live.sort((a, b) => a.rank != b.rank ? a.rank - b.rank : a.startM.compareTo(b.startM));
+    live.sort((a, b) => a.rank != b.rank ? a.rank - b.rank : (a.sub != b.sub ? a.sub - b.sub : a.startM.compareTo(b.startM)));
     final left = budget - _spentIn(now);
     for (final c in live) {
+      if (c.minClearS != null && secondsToTurnPrompt != null && secondsToTurnPrompt < c.minClearS!) continue;
+      final key = c.cooldownKey;
+      if (key != null) {
+        final last = _lastByKey[key];
+        if (last != null && now.difference(last) < _cooldown(key)) continue;
+      }
       final d = _duration(c.text);
-      if (c.rank > 2 && d > left) continue;
+      if (c.rank > 2 && !c.exempt && d > left) continue;
       _said.add('extra:${c.id}');
-      _spend(now, d);
+      for (final o in c.covers) {
+        _said.add('extra:$o');
+      }
+      if (key != null) _lastByKey[key] = now;
+      if (c.card != null) {
+        _card = c.card;
+        _cardUntil = now.add(kCardShown);
+      }
+      if (!c.exempt) _spend(now, d);
       _busyUntil = now.add(d).add(resumeAfter);
       return c.text;
     }
     return null;
   }
+
+  /// The gap between lines with the same key: scenery 5 minutes (decision 4), 10 on foot.
+  Duration _cooldown(String key) => group == VoiceTravelGroup.foot ? const Duration(minutes: 10) : const Duration(minutes: 5);
 }
