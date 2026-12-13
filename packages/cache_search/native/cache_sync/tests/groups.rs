@@ -3360,6 +3360,70 @@ fn after_a_restart_a_place_comes_back_only_with_its_members_signature() {
     b.close();
 }
 
+/// An older host could save both signatures in separate writes without carrying out the approval.
+#[test]
+fn held_yes_retries_already_saved_consent_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let host_dir = tmp.path().join("host");
+    let guest_dir = tmp.path().join("guest");
+    let open_host = || engine_on(&host_dir, "Host", hub.clone());
+    let open_guest = || engine_on(&guest_dir, "Guest", hub.clone());
+    let host = open_host();
+    let guest = open_guest();
+    let group = call(&host, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    let code = call(&host, "group_invite_code", json!({"group": group}))["code"].clone();
+    let req = call(&guest, "group_join_code", json!({"code": code}))["request"].clone();
+    let file = host_dir.join("group-requests.json");
+    let read = || serde_json::from_slice::<Vec<Value>>(&std::fs::read(&file).unwrap()).unwrap();
+    wait("host saved the applicant's signed consent", 45, || read()[0]["consent"].is_string());
+    guest.close();
+    host.close();
+
+    // Recreate the old on-disk state using signatures obtained through the ordinary join and approval calls.
+    let mut requests = read();
+    let consent = requests[0].as_object_mut().unwrap().remove("consent").unwrap();
+    std::fs::write(&file, serde_json::to_vec(&requests).unwrap()).unwrap();
+    let host = open_host();
+    call(&host, "group_join_answer", json!({"request": req, "approve": true}));
+    assert_eq!(members_of(&host, &group), 1);
+    host.close();
+    let mut requests = read();
+    assert!(requests[0]["held"].is_object());
+    requests[0]["consent"] = consent;
+    std::fs::write(&file, serde_json::to_vec(&requests).unwrap()).unwrap();
+
+    let host = open_host();
+    let guest = open_guest();
+    wait("the next poll completes the saved approval", 60, || group_of(&guest, &group).is_some());
+    assert_eq!(members_of(&host, &group), 2);
+    guest.close();
+    host.close();
+}
+
+#[test]
+fn held_yes_can_be_withdrawn_before_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let host = engine_on(&tmp.path().join("host"), "Host", hub.clone());
+    let guest_dir = tmp.path().join("guest");
+    let guest = engine_on(&guest_dir, "Guest", hub);
+    std::fs::write(guest_dir.join("group-join-no-consent"), "").unwrap();
+    let group = call(&host, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    let code = call(&host, "group_invite_code", json!({"group": group}))["code"].clone();
+    let req = call(&guest, "group_join_code", json!({"code": code}))["request"].clone();
+    call(&host, "group_join_answer", json!({"request": req, "approve": true}));
+    call(&guest, "group_join_dismiss", json!({"request": req}));
+    wait("host closed the held approval", 45, || kinds_of(&host, &group).iter().any(|k| k == "join_withdrawn"));
+    std::fs::remove_file(guest_dir.join("group-join-no-consent")).unwrap();
+    let reply = call(&guest, "test_group_join_poll", json!({"dest": dest_of(&host), "request": req}));
+    assert_eq!(reply["expired"], true);
+    assert_eq!(members_of(&host, &group), 1);
+    assert!(group_of(&guest, &group).is_none());
+    guest.close();
+    host.close();
+}
+
 /// The member that made a code may let the joiner in itself only with the joiner's own signed consent to that request (every member
 /// checks it): a yes given before the consent came is held, and the device is let in when its next poll brings it. The joiner, new to
 /// the group, checks the roster that added it too.

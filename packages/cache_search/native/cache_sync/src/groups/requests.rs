@@ -591,20 +591,30 @@ impl Inner {
     /// request, and a yes held for it ([`Request::held`]) is carried out now.
     fn take_consent(self: &Arc<Self>, id: &str, dev: PublicKey, c: &str) {
         let me = self.device.public().to_string();
+        let _admission = self.groups.held_admission.lock().unwrap();
         let held = {
             let mut reqs = self.groups.requests.lock().unwrap();
-            let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev.to_string() && r.host == me && r.kind == ReqKind::Join && r.consent.is_none()) else { return };
-            let (Ok(gid), Ok(sig)) = (unhex::<16>(&r.group), unhex::<64>(c)) else { return };
-            if !(JoinConsent { group: gid, dev, req: id.to_string(), sig }).verify() {
+            let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev.to_string() && r.host == me && r.kind == ReqKind::Join) else { return };
+            let waiting = r.state == ReqState::Approved && r.held.is_some() && r.admitted.is_none() && !r.spent;
+            if !waiting && (r.state != ReqState::Pending || r.consent.is_some() || r.spent) {
                 return;
             }
-            r.consent = Some(hex(&sig));
-            let held = (r.state == ReqState::Approved && r.admitted.is_none() && !r.spent).then(|| r.held.clone()).flatten().map(|a| (gid, a, r.clone()));
-            self.save_requests(&reqs);
+            let (Ok(gid), Ok(sig)) = (unhex::<16>(&r.group), unhex::<64>(c)) else { return };
+            let consent = JoinConsent { group: gid, dev, req: id.to_string(), sig };
+            if !consent.verify() {
+                return;
+            }
+            let new_consent = r.consent.is_none();
+            if new_consent {
+                r.consent = Some(hex(&sig));
+            }
+            let held = r.held.clone().filter(|_| waiting).map(|a| (gid, a, consent, r.clone()));
+            if new_consent {
+                self.save_requests(&reqs);
+            }
             held
         };
-        let Some((gid, a, r)) = held else { return };
-        let consent = JoinConsent { group: gid, dev, req: id.to_string(), sig: unhex::<64>(c).unwrap_or([0; 64]) };
+        let Some((gid, a, consent, r)) = held else { return };
         let done = match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
             (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, Some(&a), Some(&consent)).map(|(_, since)| since),
             _ => Err(anyhow!("the request does not say who the device is")),
@@ -612,7 +622,10 @@ impl Inner {
         let mut reqs = self.groups.requests.lock().unwrap();
         if let Some(x) = reqs.iter_mut().find(|x| x.id == id) {
             match &done {
-                Ok(since) => x.admitted = Some(*since),
+                Ok(since) => {
+                    x.admitted = Some(*since);
+                    x.held = None;
+                }
                 Err(_) => {
                     (x.state, x.by, x.by_name, x.decided, x.held) = (ReqState::Pending, None, None, None, None);
                 }
@@ -666,13 +679,17 @@ impl Inner {
         self.expire_requests();
         let dev_s = dev.to_string();
         let closed = {
+            let _admission = self.groups.held_admission.lock().unwrap();
             let mut reqs = self.groups.requests.lock().unwrap();
             let Some(r) = reqs.iter_mut().find(|r| r.id == id && r.dev == dev_s && r.host == me.to_string() && matches!(r.kind, ReqKind::Join | ReqKind::Add)) else {
                 return Ok(br#"{"expired":true}"#.to_vec());
             };
-            if r.state != ReqState::Pending {
+            let held = r.state == ReqState::Approved && r.held.is_some() && r.admitted.is_none();
+            if r.state != ReqState::Pending && !held {
                 None
             } else {
+                r.held = None;
+                r.spent = true;
                 r.state = ReqState::Expired;
                 r.decided = Some(self.code_now());
                 let r = r.clone();
@@ -724,6 +741,10 @@ impl Inner {
                 bail!("an approval from an older Cache cannot be used; update Cache on that device, or another member can answer");
             }
             r.state = if approve { ReqState::Approved } else { ReqState::Rejected };
+            if approve && r.kind == ReqKind::Join && by == me && r.consent.is_none() {
+                // A polling applicant must see the signed vote as soon as it sees Approved.
+                r.held = approval.clone();
+            }
             r.by = Some(by.to_string());
             r.by_name = self.shown_name(&by.to_string());
             r.decided = Some(self.code_now());
@@ -741,14 +762,7 @@ impl Inner {
             let done: Result<()> = match (r.kind, dev) {
                 // This device's own yes to a code request is good only with the device's consent to it: until that comes (with its next
                 // poll) the yes is held, and carried out then ([`Self::take_consent`]).
-                (ReqKind::Join, Some(_)) if r.consent.is_none() && approval.as_ref().is_some_and(|a| a.by == me) => {
-                    let mut reqs = self.groups.requests.lock().unwrap();
-                    if let Some(x) = reqs.iter_mut().find(|x| x.id == r.id) {
-                        x.held = approval.clone();
-                    }
-                    self.save_requests(&reqs);
-                    Ok(())
-                }
+                (ReqKind::Join, Some(_)) if r.held.is_some() => Ok(()),
                 (ReqKind::Join | ReqKind::Add, Some(dev)) => match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
                     (Ok(rid), Ok(vouch)) => {
                         let consent = r.consent.as_deref().and_then(|c| unhex::<64>(c).ok()).map(|sig| JoinConsent { group: gid, dev, req: r.id.clone(), sig });
@@ -885,9 +899,12 @@ impl Inner {
                             if r.host != asker.to_string() || r.group != hex(&gid) {
                                 bail!("not the device that holds that request");
                             }
-                            if r.state == ReqState::Approved || r.state == ReqState::Rejected {
+                            if r.spent || r.state == ReqState::Rejected || (r.state == ReqState::Approved && !withdrawn) {
                                 None
                             } else {
+                                if withdrawn {
+                                    r.spent = true;
+                                }
                                 r.state = if withdrawn { ReqState::Expired } else if approve { ReqState::Approved } else { ReqState::Rejected };
                                 r.by = Some(by.clone());
                                 r.by_name = self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from));

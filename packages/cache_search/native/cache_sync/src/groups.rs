@@ -291,6 +291,8 @@ pub(crate) struct Groups {
     gone: Mutex<Vec<(GroupId, String, u64, String)>>,
     /// Join requests this device holds (as the host or as a member asked), in `group-requests.json`, and the ones this device made.
     requests: Mutex<Vec<requests::Request>>,
+    /// Serialize application of a held approval with another poll or a withdrawal while the roster is being saved.
+    held_admission: Mutex<()>,
     requests_file: PathBuf,
     joining: Mutex<Vec<requests::Joining>>,
     /// Advances whenever a group is installed or a genuine join succeeds. Checked under the roster lock before a conditional leave.
@@ -471,6 +473,7 @@ impl Groups {
                 local_file,
                 removed_log: Mutex::new(local.removed),
                 requests: Mutex::new(requests::open(&dir.join("group-requests.json"))),
+                held_admission: Mutex::new(()),
                 requests_file: dir.join("group-requests.json"),
                 joining: Mutex::new(joining),
                 admitted: Mutex::new(HashMap::new()),
