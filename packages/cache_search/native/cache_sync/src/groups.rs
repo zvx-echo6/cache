@@ -1451,7 +1451,7 @@ impl Inner {
                 bail!("This device asks before it joins a group. Update Cache on your device to add it");
                 #[cfg(feature = "test-hooks")]
                 {
-                    self.take_group(body)?;
+                    self.take_group_new(body, None)?;
                     Ok(b"ok".to_vec())
                 }
             }
@@ -1538,7 +1538,7 @@ impl Inner {
         });
     }
 
-    /// [`Inner::take_group`] for a device that asked to join (a code, a Nearby invite): when the group is new here, its log starts with what
+    /// [`Inner::take_group_new`] for a device that asked to join (a code, a Nearby invite): when the group is new here, its log starts with what
     /// happened to this device: that it asked (`asked_at`, Unix ms, when a member had to say yes), who said yes, and that it joined.
     /// `request`: the id of the request this device made and polled for it (none: a code or an invite answered at once).
     pub(super) fn take_joined(self: &Arc<Self>, body: &[u8], asked_at: Option<u64>, request: Option<&str>, anchor: Option<&Anchor>) -> Result<GroupId> {
@@ -1574,12 +1574,7 @@ impl Inner {
     }
 
     /// A linked device hands over a group: its rosters and the key. The rosters are checked in full, this device must be in the
-    /// head roster with the identity it has, and the key must be bound to one of the rosters.
-    fn take_group(self: &Arc<Self>, body: &[u8]) -> Result<GroupId> {
-        self.take_group_new(body, None).map(|(g, _)| g)
-    }
-
-    /// [`Self::take_group`], and whether the group is new here (it was not held before). With the invite's [`Anchor`], the group must be
+    /// head roster with the identity it has, and the key must be bound to one of the rosters. Says whether the group is new here (it was not held before). With the invite's [`Anchor`], the group must be
     /// the one invited to and the rosters must reach back to the roster it named ([`STALE_INVITE`] when they no longer do).
     fn take_group_new(self: &Arc<Self>, body: &[u8], anchor: Option<&Anchor>) -> Result<(GroupId, bool)> {
         let add: AddBody = serde_json::from_slice(body).map_err(|_| anyhow!("not a group"))?;
