@@ -534,16 +534,19 @@ void main() {
 
   testWidgets('a reading is classed when it is taken: one read for the car screen with the phone closed stays a background one', (tester) async {
     final g = await GroupsRig.create(tester);
-    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
+    var screen = AppLifecycleState.resumed;
+    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir, phoneScreen: () => screen);
     final front = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
     loc.publish(front);
     expect(loc.takenInFront(front), isTrue);
     loc.carScreen(true);
+    screen = AppLifecycleState.paused;
     loc.didChangeAppLifecycleState(AppLifecycleState.paused);
     final car = Fix(lat: 1, lon: 2.1, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 1));
     loc.publish(car);
     expect(loc.takenInFront(car), isFalse);
     // Cache comes to the front before it is sent: still a background reading.
+    screen = AppLifecycleState.resumed;
     loc.didChangeAppLifecycleState(AppLifecycleState.resumed);
     expect(loc.takenInFront(car), isFalse);
     expect(groupFixIsBackground(car, backgroundFix: null, takenInFront: loc.takenInFront(car)), isTrue);
@@ -828,6 +831,30 @@ void main() {
     expect(find.byType(JoinGroupPage), findsOneWidget);
     await tapKey(tester, g, 'join-go');
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'anchor': anchor});
+    await g.dispose(tester);
+  });
+
+  testWidgets('a car-only cold start (no phone screen has come) reads as background until the phone\'s screen is actually in front', (tester) async {
+    final g = await GroupsRig.create(tester);
+    AppLifecycleState? screen; // Android Auto started Cache with the phone app closed: the platform has said nothing (or detached)
+    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir, phoneScreen: () => screen);
+    loc.carScreen(true);
+    final cold = Fix(lat: 1, lon: 2, accuracyM: 5, time: DateTime(2026, 12, 12, 9));
+    loc.publish(cold);
+    expect(loc.takenInFront(cold), isFalse, reason: 'the start counts as in front for the stream, not for the groups');
+    expect(groupFixIsBackground(cold, backgroundFix: null, takenInFront: loc.takenInFront(cold)), isTrue);
+    screen = AppLifecycleState.detached;
+    final still = Fix(lat: 1, lon: 2.1, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 1));
+    loc.publish(still);
+    expect(loc.takenInFront(still), isFalse);
+    // The phone app is opened: from then on its fixes are in front.
+    screen = AppLifecycleState.resumed;
+    loc.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    final opened = Fix(lat: 1, lon: 2.2, accuracyM: 5, time: DateTime(2026, 12, 12, 9, 2));
+    loc.publish(opened);
+    expect(loc.takenInFront(opened), isTrue);
+    loc.dispose();
+    await g.start(tester);
     await g.dispose(tester);
   });
 }
