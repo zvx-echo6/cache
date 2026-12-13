@@ -150,18 +150,21 @@ impl Inner {
         pg.retain(|id, _| s.get(id).is_some());
         let mut changed = pg.len() != before;
         for g in &s.groups {
-            let tags: Vec<MemberTag> = g.chain.head().members.iter().map(|m| member_tag(&m.dev)).collect();
+            let members = g.chain.head().members.iter().map(|m| m.dev);
             match pg.get_mut(&g.id()) {
                 Some(p) => {
                     let held = p.table.known().count();
-                    let before = p.table.others();
-                    let others = before.len();
-                    p.table.set_roster(tags);
+                    let before: HashSet<_> = p.table.others().iter().filter_map(|tag| p.table.member_key(tag).copied()).collect();
+                    p.table.set_members(members);
                     // A new member is owed this device's own record as it is now (an Off said before it came, too).
-                    for t in p.table.others().into_iter().filter(|t| !before.contains(t)) {
-                        p.beat.owe(t);
+                    let mut joined = false;
+                    for t in p.table.others() {
+                        if p.table.member_key(&t).is_some_and(|dev| !before.contains(dev)) {
+                            p.beat.owe(t);
+                            joined = true;
+                        }
                     }
-                    if p.table.others().len() > others {
+                    if joined {
                         // A member came: it has not been told where this device is (what was sent before it was in the group is not what it
                         // holds), so the own record is due again, a little later so the new member has taken the group by then.
                         p.beat.last = None;
@@ -177,7 +180,8 @@ impl Inner {
                 }
                 None => {
                     let seed = beat::slot_offset_ms(&g.id(), &self.device.public(), 1 << 40);
-                    let mut table = Table::new(me, tags);
+                    let mut table = Table::new(me, []);
+                    table.set_members(members);
                     // Every record is passed on with its member's own signature (and only then): see `positions_take`.
                     table.set_signed(true);
                     // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
@@ -208,7 +212,6 @@ impl Inner {
     fn positions_load(&self, g: &GroupState, table: &mut Table) -> usize {
         let gid = g.id();
         let Some(file) = self.positions_file(&gid) else { return 0 };
-        let devs: HashMap<MemberTag, PublicKey> = g.chain.head().members.iter().map(|m| (member_tag(&m.dev), m.dev)).collect();
         const PLAIN: usize = 4 + cache_groups::position::POSITION_LEN;
         let Ok(bytes) = std::fs::read(&file) else { return 0 };
         let Ok(saved) = serde_json::from_slice::<SavedPositions>(&bytes) else { return 0 };
@@ -220,7 +223,7 @@ impl Inner {
                 let pos = cache_groups::position::Position::from_bytes(raw[4..PLAIN].try_into().ok()?).ok()?;
                 let r = bundle::Record { tag: raw[..4].try_into().ok()?, pos };
                 let sig: bundle::RecordSig = raw[PLAIN..].try_into().ok()?;
-                bundle::record_signed_by(devs.get(&r.tag)?, &gid, &r, &sig).then_some((r, Some(sig)))
+                bundle::record_signed_by(table.member_key(&r.tag)?, &gid, &r, &sig).then_some((r, Some(sig)))
             })
             .collect();
         table.restore_signed(&records, self.code_now() / 1000)
@@ -522,14 +525,12 @@ impl Inner {
     pub(super) fn positions_take(&self, sender: &PublicKey, payload: &[u8]) {
         let pos = &self.groups.pos;
         let Ok(header) = bundle::peek_header(payload) else { return };
-        let gid = {
-            let s = self.groups.saved.lock().unwrap();
-            let Some(g) = s.groups.iter().find(|g| cache_groups::tag(&g.id()) == header.group && g.chain.head().member(sender).is_some()) else {
-                pos.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            g.id()
+        let s = self.groups.saved.lock().unwrap();
+        let Some(g) = s.groups.iter().find(|g| cache_groups::tag(&g.id()) == header.group && g.chain.head().member(sender).is_some()) else {
+            pos.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         };
+        let gid = g.id();
         let Ok((_, records)) = bundle::decode_any(payload) else {
             pos.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -539,21 +540,15 @@ impl Inner {
         // carries the signature of the member it is about, checked against that member's key in the roster. A record passed on without
         // one (an older Cache passes records on unsigned), or with one that does not check, is dropped: the member passing it on could
         // have made it up. A record from its own member with a signature that does not check is dropped too, so it is never passed on.
-        let records: Vec<(bundle::Record, Option<bundle::RecordSig>)> = {
-            let s = self.groups.saved.lock().unwrap();
-            let Some(g) = s.get(&gid) else { return };
-            let devs: HashMap<MemberTag, PublicKey> = g.chain.head().members.iter().map(|m| (member_tag(&m.dev), m.dev)).collect();
-            records
-                .into_iter()
-                .filter(|(r, sig)| match (sig, devs.get(&r.tag)) {
-                    (Some(sig), Some(dev)) => bundle::record_signed_by(dev, &gid, r, sig),
-                    (None, _) => r.tag == tag,
-                    (Some(_), None) => false,
-                })
-                .collect()
-        };
         let mut pg = pos.groups.lock().unwrap();
         let Some(p) = pg.get_mut(&gid) else { return };
+        let records: Vec<_> = records.into_iter().filter(|(r, sig)| {
+            let Some(dev) = p.table.member_key(&r.tag) else { return false };
+            g.chain.head().member(dev).is_some() && match sig {
+                Some(sig) => bundle::record_signed_by(dev, &gid, r, sig),
+                None => sender == dev,
+            }
+        }).collect();
         pos.received.fetch_add(1, Ordering::Relaxed);
         // The first word from a member, or the first after 30 minutes or more of silence (it was away, and may have missed a change: an
         // Off said to a few members, a pause): it is owed this device's own record as it is now.
@@ -738,9 +733,9 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         (members, s.share_state(&gid, now), g.location.precision, g.location.background)
     };
     let fix = inner.groups.pos.fix_for(background).filter(|(_, t)| now.saturating_sub(t / 1000) <= FIX_MAX_AGE_S);
-    let heard: HashMap<MemberTag, cache_groups::position::Position> = {
+    let heard: HashMap<PublicKey, cache_groups::position::Position> = {
         let pg = inner.groups.pos.groups.lock().unwrap();
-        pg.get(&gid).map(|p| p.table.known().map(|(t, pos)| (*t, *pos)).collect()).unwrap_or_default()
+        pg.get(&gid).map(|p| p.table.known().filter_map(|(t, pos)| Some((*p.table.member_key(t)?, *pos))).collect()).unwrap_or_default()
     };
     let mut rows = Vec::new();
     for dev in members {
@@ -769,7 +764,7 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
             rows.push(row);
             continue;
         }
-        let Some(p) = heard.get(&member_tag(&dev)) else { continue };
+        let Some(p) = heard.get(&dev) else { continue };
         let t = unix_time(p.t);
         let age = now.saturating_sub(t);
         rows.push(match p.state {

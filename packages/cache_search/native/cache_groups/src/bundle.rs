@@ -259,7 +259,8 @@ struct Entry {
 #[derive(Debug, Clone)]
 pub struct Table {
     own: MemberTag,
-    roster: BTreeSet<MemberTag>,
+    /// Each unambiguous tag and its full device key when supplied by the caller.
+    roster: BTreeMap<MemberTag, Option<PublicKey>>,
     entries: BTreeMap<MemberTag, Entry>,
     /// The member's own signature of the record held for it, when it came with one ([`Table::ingest_signed`]).
     sigs: BTreeMap<MemberTag, RecordSig>,
@@ -273,7 +274,7 @@ pub struct Table {
 impl Table {
     /// `roster` is every member tag of the current roster; this device's own may be in it.
     pub fn new(own: MemberTag, roster: impl IntoIterator<Item = MemberTag>) -> Self {
-        let mut t = Self { own, roster: BTreeSet::new(), entries: BTreeMap::new(), sigs: BTreeMap::new(), signed: false, sent: HashMap::new(), beat: 0 };
+        let mut t = Self { own, roster: BTreeMap::new(), entries: BTreeMap::new(), sigs: BTreeMap::new(), signed: false, sent: HashMap::new(), beat: 0 };
         t.set_roster(roster);
         t
     }
@@ -282,18 +283,35 @@ impl Table {
     /// the key's hash, so a member could make a key to match another's) says nothing for sure about either: it is left out, so no record
     /// with it is held, taken or passed on.
     pub fn set_roster(&mut self, roster: impl IntoIterator<Item = MemberTag>) {
-        let (mut seen, mut shared) = (BTreeSet::new(), BTreeSet::new());
-        for t in roster {
-            if !seen.insert(t) {
-                shared.insert(t);
+        self.set_tagged_members(roster.into_iter().map(|tag| (tag, None)));
+    }
+
+    /// Install the current device keys so a replacement at the same tag starts without its predecessor's records.
+    pub fn set_members(&mut self, members: impl IntoIterator<Item = PublicKey>) {
+        self.set_tagged_members(members.into_iter().map(|dev| (member_tag(&dev), Some(dev))));
+    }
+
+    fn set_tagged_members(&mut self, members: impl IntoIterator<Item = (MemberTag, Option<PublicKey>)>) {
+        let mut next = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for (tag, owner) in members {
+            if next.insert(tag, owner).is_some() {
+                ambiguous.insert(tag);
             }
         }
-        seen.retain(|t| !shared.contains(t));
-        self.roster = seen;
-        let r = &self.roster;
-        self.entries.retain(|t, _| r.contains(t));
-        self.sigs.retain(|t, _| r.contains(t));
-        self.sent.retain(|(a, b), _| r.contains(a) && r.contains(b));
+        for tag in ambiguous {
+            next.remove(&tag);
+        }
+        let same_owner = |tag: &MemberTag| next.get(tag).is_some_and(|owner| self.roster.get(tag) == Some(owner));
+        self.entries.retain(|tag, _| same_owner(tag));
+        self.sigs.retain(|tag, _| same_owner(tag));
+        self.sent.retain(|(from, to), _| same_owner(from) && same_owner(to));
+        self.roster = next;
+    }
+
+    /// The device owning an unambiguous tag in a roster installed with full device keys.
+    pub fn member_key(&self, tag: &MemberTag) -> Option<&PublicKey> {
+        self.roster.get(tag)?.as_ref()
     }
 
     /// Signed bundles from now on: a bundle passes on only records that came with their member's signature, at most
@@ -332,7 +350,7 @@ impl Table {
     pub fn ingest_signed(&mut self, records: &[(Record, Option<RecordSig>)], now: u64) -> usize {
         let mut taken = 0;
         for (r, sig) in records {
-            if r.tag == self.own || !self.roster.contains(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
+            if r.tag == self.own || !self.roster.contains_key(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
                 continue;
             }
             let mut pos = r.pos;
@@ -386,7 +404,7 @@ impl Table {
         let learned = self.beat - NEWS_BEATS;
         let mut taken = 0;
         for (r, sig) in records {
-            if r.tag == self.own || !self.roster.contains(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
+            if r.tag == self.own || !self.roster.contains_key(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
                 continue;
             }
             if self.entries.get(&r.tag).is_some_and(|e| e.pos.t >= r.pos.t) {
@@ -409,7 +427,7 @@ impl Table {
 
     /// Every other member of the roster, in tag order (the targets a beat can pick from).
     pub fn others(&self) -> Vec<MemberTag> {
-        self.roster.iter().filter(|t| **t != self.own).copied().collect()
+        self.roster.keys().filter(|t| **t != self.own).copied().collect()
     }
 
     /// Members with a record, in tag order.
@@ -1060,6 +1078,25 @@ mod tests {
         // A newer record without a signature replaces the signed one, and is not passed on either.
         t.ingest_signed(&[(rec(2, 9_995, 0), None)], NOW);
         assert_eq!(t.sig(&tg(2)), None);
+    }
+
+    #[test]
+    fn a_replacement_at_the_same_tag_starts_without_the_previous_pin() {
+        let old = SecretKey::from_bytes(&[1; 32]).public();
+        let replacement = SecretKey::from_bytes(&[2; 32]).public();
+        let steady = SecretKey::from_bytes(&[3; 32]).public();
+        // Supply the wire tags directly so this exercises replacement deterministically.
+        for signature in [Some([8; 64]), None] {
+            let mut table = Table::new(tg(0), []);
+            table.set_tagged_members([(tg(1), Some(old)), (tg(2), Some(steady))]);
+            assert_eq!(table.ingest_signed(&[(rec(1, 9_998, 0), signature), (rec(2, 9_999, 0), None)], NOW), 2);
+            table.set_tagged_members([(tg(1), Some(replacement)), (tg(2), Some(steady))]);
+            assert!(table.get(&tg(1)).is_none(), "the old pin belongs to the departed device");
+            assert!(table.sig(&tg(1)).is_none());
+            assert!(table.get(&tg(2)).is_some());
+            // Even an earlier fix from the incoming member is new for that identity.
+            assert_eq!(table.ingest(&[rec(1, 9_995, 0)], NOW), 1);
+        }
     }
 
     #[test]
