@@ -931,4 +931,23 @@ void main() {
     expect(find.text('page'), findsOneWidget);
     await g.dispose(tester);
   });
+
+  testWidgets('an invite from a linked device that is the group\'s only member does not promise another member\'s yes', (tester) async {
+    for (final members in [1, 3]) {
+      final g = await GroupsRig.create(tester);
+      g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': members, 'from': 'Matt\'s Pixel', 'linked': true, 'words': <String>[], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+      g.fake.name = 'Matt\'s Tablet';
+      await g.start(tester);
+      await tester.runAsync(g.sharing.refresh);
+      await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+      await g.settle(tester);
+      if (members == 1) {
+        expect(find.text('Matt\'s Pixel is the only member of Family, so no one else needs to say yes.'), findsOneWidget);
+        expect(find.textContaining('Someone else'), findsNothing);
+      } else {
+        expect(find.text('Someone else in Family says yes before you are in.'), findsOneWidget);
+      }
+      await g.dispose(tester);
+    }
+  });
 }

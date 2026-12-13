@@ -1661,7 +1661,7 @@ class _InviteDialogState extends State<_InviteDialog> {
     final from = i.from.isEmpty ? 'A device' : i.from;
     final text = _waiting
         ? (i.linked ? 'Joining…' : 'Waiting for $from to confirm…')
-        : (i.linked ? 'Someone else in ${i.name} says yes before you are in.' : 'Check that $from shows the same three words.');
+        : (i.linked ? linkedInviteText(from, i.name, i.memberCount) : 'Check that $from shows the same three words.');
     return WordsDialog(
       title: '$from invites you to ${i.name}',
       text: text,
