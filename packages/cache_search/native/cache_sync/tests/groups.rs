@@ -3627,3 +3627,20 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
 fn create(e: &SyncEngine, name: &str) -> String {
     call(e, "group_create", json!({"name": name}))["group"].as_str().unwrap().to_string()
 }
+
+/// What each member was told of A's stops (kept to close a stop with the place it was told) goes when A leaves the group: no address
+/// of it is left on A's disk.
+#[test]
+fn leaving_a_group_takes_what_its_members_were_told_of_stops_off_the_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, _) = a_stop_owed_to_c(tmp.path(), false);
+    let file = tmp.path().join("a/group-place-told.json");
+    let told = || String::from_utf8(std::fs::read(&file).unwrap_or_default()).unwrap();
+    wait("A keeps what B was told", 30, || told().contains("North Main Avenue"));
+    call(&a, "group_leave", json!({"group": g}));
+    wait("A holds no group", 30, || group_of(&a, &g).is_none());
+    assert!(!told().contains("North Main Avenue") && !told().contains(&g), "{}", told());
+    for x in [a, b] {
+        x.close();
+    }
+}

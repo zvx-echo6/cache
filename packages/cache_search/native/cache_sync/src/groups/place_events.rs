@@ -114,15 +114,42 @@ impl Inner {
         told.push(Told { group: group.to_string(), to: to.to_string(), event: event.clone() });
         let n = told.len().saturating_sub(TOLD_KEPT);
         told.drain(..n);
-        if let Some(f) = self.place_told_file() {
-            let tmp = f.with_extension("tmp");
-            let write = || -> std::io::Result<()> {
-                std::fs::write(&tmp, serde_json::to_vec(&*told).map_err(std::io::Error::other)?)?;
-                std::fs::rename(&tmp, &f)
-            };
-            if let Err(e) = write() {
-                self.note(format!("Could not save the stops told: {e}"));
-            }
+        self.place_save_told(&told);
+    }
+
+    /// Saves what each member was told ([`Told`]).
+    fn place_save_told(&self, told: &[Told]) {
+        let Some(f) = self.place_told_file() else { return };
+        let tmp = f.with_extension("tmp");
+        let write = || -> std::io::Result<()> {
+            std::fs::write(&tmp, serde_json::to_vec(told).map_err(std::io::Error::other)?)?;
+            std::fs::rename(&tmp, &f)
+        };
+        if let Err(e) = write() {
+            self.note(format!("Could not save the stops told: {e}"));
+        }
+    }
+
+    /// What members were told of stops, and what is owed to them, is kept only for the groups this device holds and the members they list
+    /// now: a group left or cleaned up, or a member gone from one, takes its stops (and their addresses) with it, in memory and on disk.
+    /// Called whenever the rosters change.
+    pub(super) fn place_told_prune(&self) {
+        let listed: HashSet<(String, String)> = {
+            let s = self.groups.saved.lock().unwrap();
+            s.groups.iter().flat_map(|g| g.chain.head().members.iter().map(move |m| (hex(&g.id()), m.dev.to_string()))).collect()
+        };
+        let mut told = self.groups.places.told.lock().unwrap();
+        let n = told.len();
+        told.retain(|t| listed.contains(&(t.group.clone(), t.to.clone())));
+        if told.len() != n {
+            self.place_save_told(&told);
+        }
+        drop(told);
+        let mut out = self.groups.places.outbox.lock().unwrap();
+        let n = out.len();
+        out.retain(|o| listed.contains(&(o.group.clone(), o.to.dev.to_string())));
+        if out.len() != n {
+            self.place_save_outbox(&out);
         }
     }
 
@@ -488,6 +515,11 @@ impl Inner {
         let mut out = w.outbox.lock().unwrap();
         out.retain(|o| o.group != hex(gid));
         self.place_save_outbox(&out);
+        drop(out);
+        // What each member was told of its stops (their places and addresses) goes too.
+        let mut told = w.told.lock().unwrap();
+        told.retain(|t| t.group != hex(gid));
+        self.place_save_told(&told);
     }
 
     /// The group's log, loaded if need be (the closure reads or changes it).

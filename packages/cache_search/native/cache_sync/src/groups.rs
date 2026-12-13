@@ -1123,6 +1123,8 @@ impl Inner {
         // The position tables follow the rosters: a member that is gone loses its records at once.
         self.positions_sync();
         self.refresh_departing();
+        // What members gone from a group were told of stops goes with them.
+        self.place_told_prune();
     }
 
     /// Tells the other members of `group` (but `skip`) that its roster has a new version; each fetches it. Owed from now: each notice
