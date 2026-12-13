@@ -44,6 +44,17 @@ struct SavedPositions {
     records: Vec<String>,
 }
 
+/// What a beat goes by ([`Inner::beat_snap`]).
+struct BeatSnap {
+    share: ShareState,
+    precision: Precision,
+    background: bool,
+    others: Vec<(MemberTag, [u8; 64])>,
+    n: usize,
+    version: u64,
+    epoch: u32,
+}
+
 /// What this device holds of every group's positions, and the settings the beat task reads.
 #[derive(Default)]
 pub(super) struct Positions {
@@ -342,34 +353,29 @@ impl Inner {
         pg.values().filter(|p| p.next_ms != 0).map(|p| p.next_ms.saturating_sub(now_ms)).min().unwrap_or(500).clamp(20, 500)
     }
 
+    /// What a beat of `gid` at `now` (Unix seconds) goes by: the choice, the precision and the members, read now.
+    fn beat_snap(&self, gid: &GroupId, now: u64) -> Option<BeatSnap> {
+        let me = self.device.public();
+        let s = self.groups.saved.lock().unwrap();
+        let g = s.get(gid)?;
+        let head = g.chain.head();
+        Some(BeatSnap {
+            share: s.share_state(gid, now),
+            precision: g.location.precision,
+            background: g.location.background,
+            others: head.members.iter().filter(|m| m.dev != me).map(|m| (member_tag(&m.dev), m.rid)).collect(),
+            n: head.members.len(),
+            version: head.version,
+            epoch: head.epoch,
+        })
+    }
+
     /// One beat of one group at `now_ms`: what the beat decides to send (see [`cache_groups::beat::Beat::run`]), sent.
     async fn run_beat(self: &Arc<Self>, gid: GroupId, now_ms: u64) {
         self.groups.pos.beats.fetch_add(1, Ordering::Relaxed);
         let now = now_ms / 1000;
         let me = self.device.public();
-        struct Snap {
-            share: ShareState,
-            precision: Precision,
-            background: bool,
-            others: Vec<(MemberTag, [u8; 64])>,
-            n: usize,
-            version: u64,
-            epoch: u32,
-        }
-        let snap = {
-            let s = self.groups.saved.lock().unwrap();
-            let Some(g) = s.get(&gid) else { return };
-            let head = g.chain.head();
-            Snap {
-                share: s.share_state(&gid, now),
-                precision: g.location.precision,
-                background: g.location.background,
-                others: head.members.iter().filter(|m| m.dev != me).map(|m| (member_tag(&m.dev), m.rid)).collect(),
-                n: head.members.len(),
-                version: head.version,
-                epoch: head.epoch,
-            }
-        };
+        let Some(snap) = self.beat_snap(&gid, now) else { return };
         // Members one hop away, so one target of the beat can be near.
         let mut one_hop: Vec<MemberTag> = Vec::new();
         if snap.share != ShareState::Off || self.groups.pos.groups.lock().unwrap().get(&gid).is_some_and(|p| p.table.has_news()) {
@@ -383,6 +389,15 @@ impl Inner {
             };
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), look).await;
         }
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::fs::read_to_string(self.dir.join("group-beat-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+            // Test hook: the beat waits here (as for a slow route lookup) and says so.
+            let _ = std::fs::write(self.dir.join("group-beat-waiting"), "");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        // Taken again after the lookup (which waits): what is sent follows the choice, the precision and the members as they are now,
+        // never as they were before it.
+        let Some(snap) = self.beat_snap(&gid, now) else { return };
         let fix = self.groups.pos.fix_for(snap.background).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, _)| {
             if snap.precision == Precision::Approx {
                 // The cell is about 1.6 km across: no better accuracy is claimed.
@@ -426,8 +441,11 @@ impl Inner {
             carried_own |= records.iter().any(|r| r.tag == me_tag);
             self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
+            let (share, precision, background) = (snap.share, snap.precision, snap.background);
             sends.push(self.runtime.spawn(async move {
-                let ok = inner.net.group_send(rid, plain).await.is_ok();
+                // Checked once more just before it goes: the choice, the precision and the recipient are still those it was made for.
+                let still = inner.beat_snap(&gid, now).is_some_and(|s| s.share == share && s.precision == precision && s.background == background && s.others.iter().any(|(t, _)| *t == tag));
+                let ok = still && inner.net.group_send(rid, plain).await.is_ok();
                 if ok {
                     inner.groups.pos.delivered.fetch_add(1, Ordering::Relaxed);
                 }

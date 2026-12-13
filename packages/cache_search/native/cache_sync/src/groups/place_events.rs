@@ -411,6 +411,19 @@ impl Inner {
     /// One try of one owed event: sent; dropped when taken or no longer wanted, or its next try put further off.
     async fn place_try(self: Arc<Self>, o: Owed) {
         let _slot = self.groups.notices_slots.clone().acquire_owned().await.ok();
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::fs::read_to_string(self.dir.join("group-place-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+            // Test hook: the send waits here (as for a slot or a path) and says so.
+            let _ = std::fs::write(self.dir.join("group-place-waiting"), "");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        // The entry as it is now, read again just before it is sent: a change of the choice since it was due rewrote it (coarser) or
+        // dropped it, and the copy taken when it was due is never what goes.
+        let current = self.groups.places.outbox.lock().unwrap().iter().find(|x| x.id == o.id).cloned();
+        let Some(o) = current else {
+            self.groups.places.busy.lock().unwrap().remove(&o.id);
+            return;
+        };
         // What the member is told follows this device's choice now, not when the event was made: nothing while it is not sharing with the
         // group (only the close of a stop, which says no place), and no more than the grid when it shares Approximately now.
         let event = unhex::<16>(&o.group).ok().and_then(|gid| {
