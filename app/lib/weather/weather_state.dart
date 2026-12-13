@@ -953,7 +953,7 @@ class WeatherState extends ChangeNotifier {
       final plan = <String, dynamic>{
         'sources': [
           for (final c in enabledSources)
-            if (keyReady(c)) {'id': c.id, 'title': c.title, 'alerts': c.category == 'alerts' || c.category == 'fire' || c.id == 'alerts'},
+            if (keyReady(c)) {'id': c.id, 'title': c.title, 'category': c.category, 'alerts': c.category == 'alerts' || c.category == 'fire' || c.id == 'alerts'},
         ],
         'places': [for (final p in places) {'id': p.id, 'name': p.name, 'request': placeRequest(p)}],
       };
