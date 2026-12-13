@@ -79,7 +79,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('a request that came while Cache was in front is announced when Cache goes to the back, once, and goes when Cache comes back', (tester) async {
+  testWidgets('a request that came while Cache was in front is announced when Cache goes to the back, once, and stays until it is answered', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('kid', 'Kid')]);
     await g.start(tester);
@@ -100,9 +100,14 @@ void main() {
     n.onBack();
     await g.settle(tester);
     expect(sink.shown.length, 1, reason: 'once');
-    // Back in front: the card is there, the notification goes.
+    // Back in front: the person may not open the group page, so the notification stays (it is still there after Cache was opened).
     back = false;
     n.onFront();
+    await g.settle(tester);
+    expect(sink.cancelled, isEmpty);
+    // Answered: now it goes.
+    g.fake.joinRequests.first['state'] = 'approved';
+    await g.groups.refresh();
     await g.settle(tester);
     expect(sink.cancelled, [GroupChangeNotices.requestId('r1')]);
     n.dispose();

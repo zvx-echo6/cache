@@ -25,7 +25,7 @@ Map<String, Object?> _invite() => {
 };
 
 void main() {
-  testWidgets('an invite shows over a page that is not Sharing, with the words, Join and Not now', (tester) async {
+  testWidgets('an invite shows over a page that is not Sharing, with the words, Join and No thanks', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.invites.add(_invite());
     await g.start(tester);
@@ -34,7 +34,7 @@ void main() {
     expect(find.text('Matt\'s Pixel invites you to Family'), findsOneWidget);
     expect(find.text('maple · river · lamp'), findsOneWidget);
     expect(find.text('Join'), findsOneWidget);
-    expect(find.text('Not now'), findsOneWidget);
+    expect(find.text('No thanks'), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -61,7 +61,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('Not now answers no, closes, and leaves nothing behind', (tester) async {
+  testWidgets('No thanks answers no, closes, and leaves nothing behind', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.invites.add(_invite());
     await g.start(tester);

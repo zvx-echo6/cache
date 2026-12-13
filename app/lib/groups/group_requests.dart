@@ -46,6 +46,8 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
     final r = widget.request;
     final open = r.state == JoinRequestState.pending;
     final mine = open && !r.canAnswer;
+    // This device answered and the member that holds the request has not had it yet: the answer goes when that member is back.
+    final queued = open && r.answered != null && !r.hostIsMe;
     final title = mine ? requestWaiting(r) : (open ? requestQuestion(r) : requestAnswered(r));
     return Container(
       key: ValueKey('join-request-${r.id}'),
@@ -55,7 +57,16 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title, style: Theme.of(context).textTheme.titleMedium),
-          if (open && r.canAnswer) ...[
+          if (queued) ...[
+            const SizedBox(height: 4),
+            Text(queuedAnswerText(r), key: const ValueKey('answer-queued'), style: TextStyle(color: k.secondary)),
+          ],
+          if (open && r.canAnswer && !queued) ...[
+            // A phone that kept the name Cache gave it ("iPhone") cannot be told from the others: approve only an expected join.
+            if ((r.kind == 'join' || r.kind == 'add') && isDefaultName(r.name)) ...[
+              const SizedBox(height: 4),
+              Text(kUnnamedRequestNote, key: const ValueKey('unnamed-note'), style: TextStyle(color: k.warning)),
+            ],
             if (widget.groups.othersCanAnswer(r)) ...[
               const SizedBox(height: 4),
               Text('Anyone else in the group can answer. The first answer counts.', style: TextStyle(color: k.secondary)),
@@ -168,7 +179,10 @@ class _ActivityPageState extends State<ActivityPage> {
 /// A device that asked to join (a code, or a Nearby invite another member's yes is needed for) waits here: it asks the engine how the
 /// request stands every few seconds, and says so when it is answered or has run out.
 class JoinWaitingCard extends StatefulWidget {
-  const JoinWaitingCard({super.key, required this.env, required this.request, required this.groupName, required this.onJoined, required this.onBack, this.initial = JoinWait.waiting});
+  const JoinWaitingCard({super.key, required this.env, required this.request, required this.groupName, required this.onJoined, required this.onBack, this.initial = JoinWait.waiting, this.expires});
+
+  /// When the request stops waiting (null: the engine did not say).
+  final DateTime? expires;
 
   /// How the request stood when the card was made (after a restart it may already be refused or have run out).
   final JoinWait initial;
@@ -206,12 +220,18 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
     super.dispose();
   }
 
-  /// Stops asking about this request (the engine does not ask again) and leaves the card.
+  /// Cancels the request (the engine withdraws it at the group in the background, so nobody can still let this device in) and leaves
+  /// the card. One the engine would not take is said, and the card keeps waiting.
   Future<void> _cancel() async {
     _poll?.cancel();
     try {
       await widget.env.groups.dismissJoining(widget.request);
-    } catch (_) {}
+    } catch (_) {
+      if (!mounted) return;
+      say(context, kJoinCancelFailed);
+      _poll = Timer.periodic(JoinWaitingCard.kPollEvery, (_) => unawaited(_check()));
+      return;
+    }
     widget.onBack();
   }
 
@@ -240,12 +260,15 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
       case JoinWait.rejected:
         title = 'Not accepted';
         body = 'A member of $asked said no, so you were not added.';
+      case JoinWait.cancelling:
+        title = 'Request cancelled';
+        body = 'You cancelled your request to join $asked. Nobody can let this device in with it now.';
       case JoinWait.expired:
         title = 'Nobody answered';
         body = 'Nobody in $asked said yes in time. Ask a member to try again.';
       default:
         title = 'Waiting for a yes';
-        body = 'Waiting for someone in $asked to say yes. You can leave this page open; it asks again by itself. A request lasts up to a day.';
+        body = waitingText(asked, widget.expires, widget.env.groups.now);
     }
     final open = _wait == JoinWait.waiting;
     return Container(
@@ -273,11 +296,12 @@ class _JoinWaitingCardState extends State<JoinWaitingCard> {
 
 /// The page a Nearby invite's Join leads to when another member has to say yes first.
 class JoinWaitingPage extends StatelessWidget {
-  const JoinWaitingPage({super.key, required this.env, required this.request, required this.groupName});
+  const JoinWaitingPage({super.key, required this.env, required this.request, required this.groupName, this.expires});
 
   final GroupsEnv env;
   final String request;
   final String groupName;
+  final DateTime? expires;
 
   @override
   Widget build(BuildContext context) => SettingsPage(
@@ -287,6 +311,7 @@ class JoinWaitingPage extends StatelessWidget {
         env: env,
         request: request,
         groupName: groupName,
+        expires: expires,
         onBack: () => Navigator.of(context).pop(),
         onJoined: (id) async {
           await env.groups.refresh();
@@ -295,4 +320,20 @@ class JoinWaitingPage extends StatelessWidget {
       ),
     ],
   );
+}
+
+/// Which request cards a page shows: every open one, and an answered one only in the first visit that shows it (the answer then lives
+/// in Activity). Made when the page opens.
+class AnsweredCards {
+  AnsweredCards(this.groups) : _before = {...groups.answeredShown};
+
+  final GroupsController groups;
+  final Set<String> _before;
+
+  bool shows(JoinRequest r) {
+    if (r.state == JoinRequestState.pending) return true;
+    if (_before.contains(r.id)) return false;
+    groups.answeredShown.add(r.id);
+    return true;
+  }
 }

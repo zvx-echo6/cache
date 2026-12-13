@@ -110,3 +110,14 @@ class GroupsLocationFeed {
     unawaited(send(fix).catchError((Object _) {}).whenComplete(() => _sending = false));
   }
 }
+
+/// Whether [fix] goes to the engine as a background one (only groups that chose "Keep sharing when Cache is closed" get those): it came
+/// from the background location service ([backgroundFix], the very same reading, however late it is sent), or it was not read with the
+/// phone's screen in front ([takenInFront], noted by LocationService when the reading arrived: a car-screen reading with the phone
+/// closed stays a background one). Classified when the reading was taken, never by whether Cache is in front when it is sent.
+bool groupFixIsBackground(Fix fix, {required Fix? backgroundFix, required bool takenInFront}) => identical(fix, backgroundFix) || !takenInFront;
+
+/// Whether fixes may go to the engine for the groups at all: the Groups switch is on and the engine has said Groups is on
+/// ([engineOff] false). Before the engine has said (null, as at startup), nothing goes, so an Off made while the engine could not be
+/// told is never undercut by a fix sent before the two are brought in line.
+bool groupsMaySend({required bool seeded, required bool moduleOn, required bool? engineOff}) => seeded && moduleOn && engineOff == false;

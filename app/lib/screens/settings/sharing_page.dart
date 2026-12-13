@@ -22,10 +22,17 @@ import 'widgets.dart';
 import 'internal_acceptance_page.dart';
 import '../../update/update_ui.dart' show updateCacheSnackAction;
 import '../../platform/device_lock.dart';
+import '../../platform/fresh_auth.dart';
+import '../../platform/owner_check.dart';
 
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword});
+
+  /// The owner check before an unlink (see [SharingDevicePage]); null: the groups' own, else the phone's screen lock or, in a browser,
+  /// the server's sign-in password. Tests give theirs.
+  final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
+  final Future<FreshAuthAnswer> Function(String password)? serverPassword;
 
   /// The groups this device is in (the Groups section and their screens); null where the app has none (tests).
   final GroupsEnv? groups;
@@ -149,7 +156,7 @@ class _SharingPageState extends State<SharingPage> {
       }
       if (!mounted) return;
       // A group invite's QR and link are made the same way as a device link code; its code goes to the group invite, not to linking.
-      if (isGroupInviteCode(code) && await _openGroupJoin(code, groupName: linkGroupNameFrom(link))) return;
+      if (isGroupInviteCode(code) && await _openGroupJoin(code, groupName: linkGroupNameFrom(link), anchor: linkAnchorFrom(link))) return;
       await _enterCode(initial: code);
     } finally {
       _incomingOpen = false;
@@ -157,10 +164,10 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   /// Opens "Join a group" with [code] filled in, when this app has groups. False when it has none (the code is then left to linking).
-  Future<bool> _openGroupJoin(String code, {String? groupName}) async {
+  Future<bool> _openGroupJoin(String code, {String? groupName, String? anchor}) async {
     final env = widget.groups;
     if (env == null) return false;
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code, groupName: groupName)));
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code, groupName: groupName, initialAnchor: anchor)));
     return true;
   }
 
@@ -212,7 +219,7 @@ class _SharingPageState extends State<SharingPage> {
       sync,
       peer,
       s.peerOf(peer)?['name'] as String? ?? 'the other device',
-      openDevice: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: peer, settingsSync: widget.settingsSync))),
+      openDevice: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: peer, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword))),
     );
   }
 
@@ -287,7 +294,7 @@ class _SharingPageState extends State<SharingPage> {
     // A group invite code typed, pasted or scanned here goes to the group invite too.
     try {
       final c = linkCodeFrom(code);
-      if (isGroupInviteCode(c) && await _openGroupJoin(c, groupName: linkGroupNameFrom(code))) return;
+      if (isGroupInviteCode(c) && await _openGroupJoin(c, groupName: linkGroupNameFrom(code), anchor: linkAnchorFrom(code))) return;
     } on BadLinkCode {
       // said below, with the same messages as before
     }
@@ -318,7 +325,7 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   Future<void> _peer(Map<String, dynamic> p) =>
-      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync)));
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword)));
 
   Future<void> _kind(DataKind k) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingKindPage(sharing: s, kind: k, onOpenItem: widget.onOpenItem)));
 
@@ -808,7 +815,7 @@ class _ItemRow extends StatelessWidget {
 /// how settings go between the two (Settings), Sync now with it alone, Rename (what
 /// this device calls it) and Unlink.
 class SharingDevicePage extends StatefulWidget {
-  const SharingDevicePage({super.key, required this.sharing, required this.peer, this.settingsSync});
+  const SharingDevicePage({super.key, required this.sharing, required this.peer, this.settingsSync, this.confirmLock, this.serverPassword});
 
   final SharingState sharing;
 
@@ -817,6 +824,13 @@ class SharingDevicePage extends StatefulWidget {
 
   /// The device's key.
   final String peer;
+
+  /// The screen lock before Unlink; the phone's own when null (tests give their own).
+  final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
+
+  /// Cache on Linux (a browser): checks the sign-in password typed again before Unlink; when null, a browser uses the server's own
+  /// check ([confirmServerPassword]) and a phone asks its screen lock.
+  final Future<FreshAuthAnswer> Function(String password)? serverPassword;
 
   @override
   State<SharingDevicePage> createState() => _SharingDevicePageState();
@@ -854,18 +868,26 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
     if (name != null && name.isNotEmpty && name != now) await _run(() => s.renamePeer(widget.peer, name));
   }
 
-  /// Both Unlink controls (the row and the button for a device never reached) ask once first, then for the
-  /// phone's own screen lock (with none set, the confirm alone is enough).
+  /// Both Unlink controls (the row and the button for a device never reached) ask once first, then for proof that it is the owner: the
+  /// phone's screen lock must say yes (with none set it does not unlink and says why), and a browser asks for Cache Server's sign-in
+  /// password again (the same rule as removing a member from a group).
   Future<void> _unlink(String name) async {
     if (!await confirmUnlink(context, name)) return;
-    final lock = await DeviceLock.confirm(title: 'Unlink $name?', description: "Confirm it's you to unlink $name.");
     if (!mounted) return;
-    if (lock == DeviceLockResult.cancelled) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Not unlinked')));
-      return;
-    }
+    final browser = s.onServer;
+    final proof = await confirmOwner(
+      context,
+      title: 'Unlink $name?',
+      description: browser ? 'Type the Cache Server password to unlink $name.' : "Confirm it's you to unlink $name.",
+      noLock: 'Set up a screen lock before unlinking a device.',
+      noPassword: 'Set a sign-in password for Cache Server before unlinking a device.',
+      lock: widget.confirmLock,
+      serverPassword: widget.serverPassword ?? (browser ? (p) => confirmServerPassword(p) : null),
+      onCancelled: () => ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Not unlinked'))),
+    );
+    if (proof == null || !mounted) return;
     await _run(() async {
-      await s.unlink(widget.peer);
+      await s.unlink(widget.peer, fresh: proof.fresh);
       if (mounted) Navigator.of(context).pop();
     });
   }

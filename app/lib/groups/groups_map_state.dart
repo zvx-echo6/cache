@@ -11,15 +11,17 @@ import 'groups_text.dart';
 
 /// One member of a group, as the map draws and the member sheet describes them.
 class MapMember {
-  const MapMember({required this.group, required this.groupName, required this.position});
+  const MapMember({required this.group, required this.groupName, required this.position, this.label});
 
   final String group;
   final String groupName;
   final GroupPosition position;
+  /// What the member is called, numbered where two share a name ("iPhone (2)"); null: just their name.
+  final String? label;
 
   String get dev => position.dev;
   String get key => '$group|$dev';
-  String get name => memberName(position.name);
+  String get name => label ?? memberName(position.name);
   String get initial => memberInitial(position.name);
   Color get color => memberColor(position.dev);
   bool get approximate => position.precision == GroupPrecision.approx;
@@ -122,14 +124,21 @@ class GroupsMapState extends ChangeNotifier {
   /// How many in [group] are sharing now (the layer sheet's "3 sharing"); other devices only.
   int sharingCount(String group) => positionsOf(group).where((p) => !p.thisDevice && p.state == GroupPositionState.live).length;
 
+  /// The names in [group], numbered where two share one (the same rule as the group page: see [memberLabels]).
+  Map<String, String> _labelsOf(String group) => memberLabels([for (final p in positionsOf(group)) (dev: p.dev, name: p.name, me: p.thisDevice)]);
+
   /// The members to draw: other devices with a place, in a group and as a member not hidden.
-  List<MapMember> get members => [
-    for (final g in groups.groups)
-      if (groupShown(g.id))
-        for (final p in positionsOf(g.id))
-          if (!p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(g.id, p.dev))
-            MapMember(group: g.id, groupName: g.name, position: p),
-  ];
+  List<MapMember> get members {
+    final out = <MapMember>[];
+    for (final g in groups.groups) {
+      if (!groupShown(g.id)) continue;
+      final labels = _labelsOf(g.id);
+      for (final p in positionsOf(g.id)) {
+        if (!p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(g.id, p.dev)) out.add(MapMember(group: g.id, groupName: g.name, position: p, label: labels[p.dev]));
+      }
+    }
+    return out;
+  }
 
   /// The groups this device shares with now or has paused (the chip's and its sheet's subject).
   List<Group> get mine => [for (final g in groups.groups) if (g.sharing.isSharing || g.sharing.isPaused) g];
@@ -185,4 +194,13 @@ class GroupsMapState extends ChangeNotifier {
     _subs.clear();
     super.dispose();
   }
+}
+
+/// The box an approximate member's area fills, for "Show approximate area": the area drawn on the map, with a little room around it.
+({double south, double west, double north, double east}) groupAreaBox(GroupPosition p) {
+  final r = math.max((p.accuracyM ?? 0) / 2, kApproxRadiusM) * 1.3;
+  const m = 6371000.0;
+  final dLat = r / m * 180 / math.pi;
+  final dLon = r / (m * math.cos(p.lat! * math.pi / 180).abs().clamp(0.01, 1.0)) * 180 / math.pi;
+  return (south: p.lat! - dLat, west: p.lon! - dLon, north: p.lat! + dLat, east: p.lon! + dLon);
 }
