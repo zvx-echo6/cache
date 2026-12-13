@@ -3,6 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
+import '../../../app/lib/weather/alert_source_view.dart';
+import '../../../app/lib/weather/alert_policy.dart' show withoutCancelled;
+import '../../../app/lib/weather/watch_place.dart';
+import '../../../packages/cache_search/lib/src/errors.dart';
+import 'desktop_alerts.dart';
+import 'line_protocol.dart';
 
 /// Keeps live data (weather, alerts, fires) fresh on the server with no tab open. On a phone the system starts
 /// app/lib/weather/background.dart every 30 minutes (runBackgroundUpdate); the core has no scheduler of its own, so this is that run
@@ -16,14 +22,14 @@ import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 /// sources in the plan, starts every download as a job (as the app does, so the helper keeps answering lines while the network
 /// waits), and records the time in `live-catalogues/status.json`, the file the Weather status line reads. It then lists the
 /// alerts and fires now in force near each place in `alerts_inbox.json` (support folder), newest last, once each, so a tab opened
-/// later can see what arrived. Whether and how an alert pops up (Pop up for, quiet hours, the place's rule, the told list) stays
-/// the browser's: it decides when a tab is open.
+/// later can see what arrived. The local desktop can opt into notifications even with the tab closed.
 ///
 /// The helper answers one line at a time and this runs between lines, so a tick never overlaps a request.
-class LiveTimer {
+class LiveTimer implements OpHandler {
   LiveTimer(
     this.dispatcher, {
     required this.support,
+    this.desktop,
     this.log,
     this.every = const Duration(minutes: 30),
     this.firstAfter = const Duration(minutes: 2),
@@ -34,6 +40,7 @@ class LiveTimer {
 
   final CoreDispatcher dispatcher;
   final Directory support;
+  final DesktopAlerts? desktop;
   final void Function(String message)? log;
   final Duration every;
   final Duration firstAfter;
@@ -52,6 +59,62 @@ class LiveTimer {
   File get planFile => File('${support.path}/live_plan.json');
   File get statusFile => File('${support.path}/live-catalogues/status.json');
   File get inboxFile => File('${support.path}/alerts_inbox.json');
+
+  @override
+  bool handles(String op) => op.startsWith('desktopAlerts.');
+
+  @override
+  Future<Object?> handle(String op, Map<String, dynamic> args) async {
+    final alerts = desktop;
+    if (alerts == null) throw const CacheSearchException('unavailable', 'Desktop notifications are unavailable.');
+    switch (op) {
+      case 'desktopAlerts.state':
+        return alerts.state();
+      case 'desktopAlerts.set':
+        final enabled = args['enabled'];
+        if (enabled is! bool) throw const CacheSearchException('bad_args', 'A notification choice is required.');
+        final origin = localAlertOrigin(args['origin']);
+        if (enabled && origin == null) throw const CacheSearchException('bad_args', 'A local Cache origin is required.');
+        return alerts.setEnabled(enabled, origin: origin);
+      case 'desktopAlerts.claim':
+        return alerts.claim(_desktopViews, _now());
+      case 'desktopAlerts.ack':
+        return alerts.acknowledge(args['token'], args['shown']);
+      case 'desktopAlerts.check':
+        if (!alerts.enabled) return null; // The browser owns its notifications.
+        return alerts.check(_desktopViews, _now());
+      default:
+        throw const CacheSearchException('unknown_op', 'Unknown desktop alert operation.');
+    }
+  }
+
+  Map<WatchPlace, List<AlertSourceView<AlertSource>>> _desktopViews() {
+    final plan = _readJson(planFile);
+    final views = <WatchPlace, List<AlertSourceView<AlertSource>>>{};
+    if (plan == null) return views;
+    for (final p in (plan['places'] as List? ?? const []).whereType<Map>()) {
+      final id = p['id'], name = p['name'], request = p['request'];
+      if (id is! String || name is! String || request is! Map) continue;
+      final place = WatchPlace(id: id, name: name, subtitle: '', kind: id == 'here' ? PlaceKind.here : id.startsWith('region:') ? PlaceKind.region : PlaceKind.saved);
+      final items = views[place] = [];
+      for (final s in (plan['sources'] as List? ?? const []).whereType<Map>()) {
+        final source = s['id'];
+        if (source is! String) continue;
+        final category = s['category'] as String? ?? (s['alerts'] == true ? 'alerts' : 'other');
+        try {
+          final got = dispatcher.handle('liveGet', {'request': {'source': source, 'place': request, 'now': _isoWithOffset(_now())}}) as Map;
+          if (got['expired'] == true) continue;
+          items.add(AlertSourceView(source: AlertSource(source, category), place: place, items: withoutCancelled([
+            for (final item in (got['items'] as List? ?? const []).whereType<Map>())
+              if (item['address'] is String && (item['address'] as String).isNotEmpty) LiveItem.fromJson(item.cast<String, dynamic>()),
+          ])));
+        } catch (_) {
+          // A feed that has never fetched has nothing to notify about.
+        }
+      }
+    }
+    return views;
+  }
 
   void start() {
     _timer?.cancel();
@@ -181,6 +244,7 @@ class LiveTimer {
     log?.call('live update: $ok done, $failed failed');
     _writeStatus(ok: ok, failure: failure);
     _recordAlerts(sources, places, now);
+    await desktop?.check(_desktopViews, _now());
     return (ok: ok, failed: failed);
   }
 

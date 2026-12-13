@@ -741,34 +741,63 @@ impl crate::handle::Handle {
     pub fn map_voice_notes(&self, request_json: &str) -> Result<String> {
         let v = parse_json(request_json, "request")?;
         let core = self.ext.map_places.as_ref().ok_or_else(|| Error::new(ErrorCode::NotConfigured, "landmarks need the places data (a \"places\" section in the cs_open config)"))?;
-        let out = cache_navigate::voice::voice_notes(&v, &VoicePlaces(core.packs.clone())).map_err(Error::bad_json)?;
+        let places = VoicePlaces { packs: core.packs.clone(), file: core.packs.landmark_file() };
+        let nav = self.ext.nav.as_ref().filter(|n| n.routing_installed());
+        let out = match nav {
+            Some(n) => cache_navigate::voice::voice_notes_with(&v, &places, &**n),
+            None => cache_navigate::voice::voice_notes(&v, &places),
+        }
+        .map_err(Error::bad_json)?;
         Ok(out.to_string())
     }
 }
 
 /// The places data as the landmark selection reads it (the same packs and merged database as the map's search).
-struct VoicePlaces(Arc<cache_places::PackSet>);
+struct VoicePlaces {
+    packs: Arc<cache_places::PackSet>,
+    /// The per-place file beside the places data (landmark-places.tsv), when there is one.
+    file: Option<Arc<cache_places::voice::LandmarkFile>>,
+}
 
 impl cache_navigate::voice::NotePlaces for VoicePlaces {
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<cache_navigate::voice::NotePlace> {
-        self.0
-            .voice_places(lat, lon, radius_m)
-            .into_iter()
-            .map(|p| cache_navigate::voice::NotePlace {
-                id: p.id,
-                name: p.name,
-                kind_id: p.kind_id,
-                lat: p.lat,
-                lon: p.lon,
-                confidence: p.confidence,
-                brand: p.brand_wikidata.is_some_and(|b| !b.trim().is_empty()),
-                hours: p.hours,
-            })
-            .collect()
+        self.packs.voice_places(lat, lon, radius_m).into_iter().map(note_place).collect()
     }
 
     fn open_at(&self, hours: &str, lat: f64, lon: f64, t: i64) -> Option<bool> {
         cache_places::hours::open_at(hours, lat, lon, t)
+    }
+
+    fn landmark(&self, place_id: &str) -> Option<cache_navigate::voice::PlaceOverride> {
+        let r = self.file.as_ref()?.get(place_id)?;
+        Some(cache_navigate::voice::PlaceOverride { day: r.day, night: r.night, phrase: r.phrase.clone(), brand: r.brand.clone() })
+    }
+
+    fn near_of_kinds(&self, lat: f64, lon: f64, radius_m: f64, kinds: &[&str]) -> Vec<cache_navigate::voice::NotePlace> {
+        self.packs.voice_places_of_kinds(lat, lon, radius_m, kinds).into_iter().map(note_place).collect()
+    }
+
+    fn towns_near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<cache_navigate::voice::NoteTown> {
+        self.packs
+            .voice_towns(lat, lon, radius_m)
+            .into_iter()
+            .map(|t| cache_navigate::voice::NoteTown { id: t.id, name: t.name, kind: t.kind, lat: t.lat, lon: t.lon, population: t.population })
+            .collect()
+    }
+}
+
+fn note_place(p: cache_places::voice::VoicePlace) -> cache_navigate::voice::NotePlace {
+    cache_navigate::voice::NotePlace {
+        id: p.id,
+        name: p.name,
+        kind_id: p.kind_id,
+        lat: p.lat,
+        lon: p.lon,
+        confidence: p.confidence,
+        brand: p.brand_wikidata.is_some_and(|b| !b.trim().is_empty()),
+        hours: p.hours,
+        // the places data holds no elevation today
+        elevation_m: None,
     }
 }
 

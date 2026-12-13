@@ -86,6 +86,21 @@ test('cold handoff preserves the exact URI in RAM and removes it before delivery
   assert.equal(b.writes.length, 1);
 });
 
+test('a desktop weather notice opens its place and alert once, even after sign-in', () => {
+  const payload = {place: 'place:home', address: 'live:nws-alerts/at:43.5,-116/fire & wind'};
+  const fragment = '#cachealert=' + encodeURIComponent(JSON.stringify(payload));
+  const b = browser('https://localhost:8443/' + fragment);
+  assert.equal(b.address, 'https://localhost:8443/');
+  assert.equal(b.w.cacheLinkHandoff.take(), null);
+  assert.equal(b.w.cacheLinkHandoff.restoreForReload(), true);
+  const app = browser(b.address);
+  assert.deepEqual(JSON.parse(app.w.cacheLinkHandoff.takeAlert()), payload);
+  assert.equal(app.w.cacheLinkHandoff.takeAlert(), null);
+  assert.equal(app.address, 'https://localhost:8443/');
+  app.navigate('#cachealert=' + encodeURIComponent(JSON.stringify({place:'home', address:'https://other.example'})));
+  assert.equal(app.w.cacheLinkHandoff.takeAlert(), null);
+});
+
 test('the maximum payload is accepted and an extra byte is rejected', () => {
   const exact = 'cachelink://link/' + 'A'.repeat(2048);
   assert.equal(exact.length, 2065);

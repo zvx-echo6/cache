@@ -1648,7 +1648,9 @@ class _InviteDialogState extends State<_InviteDialog> {
         await groups.dismissJoining(r.request!);
       } else if (r != null && r.group != null && !r.alreadyMember && _heldBefore != null && !_heldBefore!.contains(r.group)) {
         // Left only when this join brought the group in.
-        await groups.leave(r.group!);
+        // With the admission this join was given: if another way in let the device in meanwhile, the engine keeps the group (kept) and
+        // the refresh in leave lists it as joined.
+        await groups.leave(r.group!, admission: r.admission);
       }
     } catch (_) {
       if (ctx.mounted) say(ctx, inviteCancelUndoFailed(widget.invite.name));

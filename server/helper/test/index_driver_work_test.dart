@@ -229,7 +229,7 @@ void main() {
     final driver = make(load: load)..useSources([_src('a.zim')]);
     addTearDown(driver.stop);
     driver.tick();
-    expect(params(jobs().single, 'index_source')['duty'], {'work_ms': 2000, 'idle_ms': 250});
+    expect(params(jobs().single, 'index_source')['duty'], {'work_ms': 2000, 'idle_ms': 1000});
     driver.tick();
     expect(fake.calls.where((c) => c.startsWith('jobSet')), isEmpty, reason: 'the duty did not change');
     temp = 82; // warm: slower
@@ -237,7 +237,7 @@ void main() {
     final set = fake.calls.singleWhere((c) => c.startsWith('jobSet'));
     final pace = jsonDecode(set.substring(set.indexOf('{'))) as Map;
     expect(pace['paused'], isFalse);
-    expect(pace['idle_ms'], greaterThan(250));
+    expect(pace['idle_ms'], greaterThan(1000));
   });
 
   test('a hot or memory-starved host starts nothing new, and the timer keeps looking', () {

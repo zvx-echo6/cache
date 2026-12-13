@@ -4,6 +4,7 @@
 import 'dart:async';
 
 import 'package:cache/layout/layout_state.dart';
+import 'package:cache/linux_ui.dart';
 import 'package:cache/location/position_source.dart' show LocationPermissionState;
 import 'package:cache/screens/home_screen.dart';
 import 'package:cache/screens/weather_turn_on.dart';
@@ -267,6 +268,26 @@ void main() {
     expect(r.position.asked, 0, reason: 'the system does not ask again');
     expect(r.position.settingsOpened, 1);
     expect(_inCard(find.text('Waiting for your position')), findsOneWidget, reason: 'the card stays as it was');
+    layout.dispose();
+    await r.dispose(tester);
+  });
+
+  testWidgets('browser location from Home shows site permission instructions after a block', (tester) async {
+    debugLinuxUi = true;
+    addTearDown(() => debugLinuxUi = null);
+    final r = await SettingsRig.create(tester, permission: LocationPermissionState.deniedForever);
+    final layout = LayoutState(settingsDirOverride: r.dir);
+    await tester.runAsync(layout.init);
+    r.here = null;
+    r.location.permission = LocationPermissionState.deniedForever;
+    await r.show(tester, _home(r, layout, turnOn: true));
+    await _settle(tester);
+    await tester.tap(find.byKey(const ValueKey('weather-use-location')));
+    await _settle(tester);
+    expect(find.byKey(const ValueKey('how-to-allow')), findsOneWidget);
+    expect(r.position.settingsOpened, 0);
+    await tester.tap(find.text('Close'));
+    await _settle(tester);
     layout.dispose();
     await r.dispose(tester);
   });

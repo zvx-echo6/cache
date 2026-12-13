@@ -60,6 +60,9 @@ pub use nearby::{InviteInfo, InviteReady, NearbyDevice, PairSelf, PairStatus};
 pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
 
 /// Cache's Reticulum destination name: `cache.sync.v1`.
+/// A checked send ([`RnsNode::request_checked`], [`RnsNode::request_member_checked`], [`RnsNode::send_lxmf_checked`]) whose content
+/// was no longer due when it would have gone out: nothing was sent.
+pub const NOT_DUE: &str = "not sent: no longer due";
 pub const APP_NAME: &str = "cache";
 pub const ASPECTS: &[&str] = &["sync", "v1"];
 /// LXMF's delivery destination name (`lxmf.delivery`), registered on the device's identity next to `cache.sync.v1`.
@@ -89,6 +92,9 @@ impl std::error::Error for Unlisted {}
 
 /// What a device answers to the hello of a device it used to be linked with and is not linked with now.
 pub const NOT_LINKED: &[u8] = b"not linked";
+/// This peer was unlinked but still has authenticated group access. Linked requests see the unlink;
+/// member requests proceed under the current roster or recovery-only policy.
+const GROUP_ONLY: &[u8] = b"group only";
 
 /// The text of the error a request fails with when the hello was answered [`NOT_LINKED`]: the caller looks for it
 /// (see [`is_not_linked`]).
@@ -352,7 +358,7 @@ pub type GroupId = [u8; 16];
 /// A member's Reticulum public identity (X25519 then Ed25519 public keys, 64 bytes): what an LXMF message is addressed to
 /// and verified against.
 pub type Rid = [u8; 64];
-/// One device of a group roster: its device key, its Reticulum identity and the groups it is in.
+/// A device's key, Reticulum identity and current groups. An empty group list in the membership table permits only roster recovery.
 pub type MemberRow = (PublicKey, Rid, Vec<GroupId>);
 /// The request paths a [`Asker::Member`] may use, all of them under this prefix. The caller lists them in [`Config::paths`].
 pub const GROUP_PATH_PREFIX: &str = "/cache/group/";
@@ -1073,7 +1079,7 @@ impl SetupContext {
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 Ok(rtt.millis())
             },
-            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => {
+            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED || b == GROUP_ONLY) => {
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 bail!(NOT_LINKED_ERROR)
@@ -1905,7 +1911,12 @@ impl RnsNode {
                                         Some(&b"ok"[..])
                                     } else if s.former.contains(device.as_bytes()) {
                                         _verdict=ProviderVerdict::FormerPeerNotLinked;
-                                        Some(NOT_LINKED)
+                                        if s.members.contains_key(device.as_bytes()) {
+                                            s.verified_members.insert(token.link_id, (*device.as_bytes(), id));
+                                            Some(GROUP_ONLY)
+                                        } else {
+                                            Some(NOT_LINKED)
+                                        }
                                     } else if s.members.contains_key(device.as_bytes()) {
                                         // Not linked, but in a group roster: the hello is answered, and the link may use the group paths only.
                                         _verdict=ProviderVerdict::MemberAccepted;
@@ -1945,7 +1956,7 @@ impl RnsNode {
                                 let s = state.lock().unwrap();
                                 verified_device(&s, &token.link_id, identity)
                                     .map(Asker::Linked)
-                                    .or_else(|| verified_member(&s, &token.link_id, identity).map(Asker::Member))
+                                    .or_else(|| verified_member(&s, &token.link_id, identity, &name).map(Asker::Member))
                                     .unwrap_or(Asker::Unlinked)
                             };
                             // A member may use the group paths only (blob windows of a group's items are not served yet): anything else is refused
@@ -2879,7 +2890,6 @@ impl RnsNode {
         self.request_diagnosed(peer,path,body,timeout,&mut blobs::RequestPhase::Unknown).await
     }
 
-    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
     pub(crate) async fn request_diagnosed(
         &self,
         peer: &PublicKey,
@@ -2887,6 +2897,24 @@ impl RnsNode {
         body: &[u8],
         timeout: Duration,
         phase: &mut blobs::RequestPhase,
+    ) -> Result<RequestReceipt> {
+        self.request_diagnosed_checked(peer, path, body, timeout, phase, None).await
+    }
+
+    /// [`RnsNode::request`], sent only if `still` says so at the moment it goes out (after the link is up): otherwise [`NOT_DUE`].
+    pub async fn request_checked(&self, peer: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: &(dyn Fn() -> bool + Send + Sync)) -> Result<Vec<u8>> {
+        self.request_diagnosed_checked(peer, path, body, timeout, &mut blobs::RequestPhase::Unknown, Some(still)).await.map(|reply| reply.body)
+    }
+
+    #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_request", skip_all, fields(operationCode=12u64,nodeGeneration=self.diagnostic_generation,objectKindCode=2u64,objectGeneration=self.diagnostic_generation,requestKindCode=diagnostic_request_kind(path))))]
+    async fn request_diagnosed_checked(
+        &self,
+        peer: &PublicKey,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+        phase: &mut blobs::RequestPhase,
+        still: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<RequestReceipt> {
         #[cfg(feature="diagnostics")]
         let observe_request=!tracing::Span::current().is_disabled();
@@ -2901,6 +2929,10 @@ impl RnsNode {
         if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=2u64,outcomeCode=0u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
         let (receipt_via,receipt_owner)={let mut state=self.state.lock().unwrap();(state.link_via.get(&link).cloned(),state.contact_owner(link))};
         let observed_down = self.state.lock().unwrap().down.get(peer.as_bytes()).cloned();
+        // What the caller sends may no longer be due once the link is up (the link and a probe can take a while): asked now.
+        if still.is_some_and(|f| !f()) {
+            bail!(NOT_DUE);
+        }
         // Counted while the request is on the link: a link the device is moving away from stays open for it.
         let _inflight = link_supervisor::Inflight::new(&self.state, link);
         let r = tokio::time::timeout(
@@ -3000,11 +3032,32 @@ impl RnsNode {
     /// packet to the `lxmf.delivery` destination of `to_rid`. (For a caller that packs its own, and for tests of what a receiver
     /// refuses.)
     pub async fn send_lxmf_packed(&self, to_rid: &Rid, packed: &lxmf::Packed) -> Result<LxmfReceipt> {
+        self.send_lxmf_packed_checked(to_rid, packed, None).await
+    }
+
+    /// [`RnsNode::send_lxmf`], each try (the first, and the one after the path is found) sent only if `still` says so then: otherwise
+    /// [`NOT_DUE`].
+    pub async fn send_lxmf_checked(&self, to_rid: &Rid, payload: &[u8], still: &(dyn Fn() -> bool + Send + Sync)) -> Result<LxmfReceipt> {
+        if payload.len() > lxmf::MAX_OPPORTUNISTIC_PAYLOAD {
+            bail!("the message is {} bytes; one packet carries at most {}", payload.len(), lxmf::MAX_OPPORTUNISTIC_PAYLOAD);
+        }
+        let to = PublicIdentityMaterial::from_bytes(*to_rid);
+        let dest = lxmf::delivery_hash(&to);
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let me = PrivateIdentityMaterial::from_bytes(identity_secret_for(&self.device));
+        let packed = lxmf::pack_cache(&me, dest, timestamp, payload);
+        self.send_lxmf_packed_checked(to_rid, &packed, Some(still)).await
+    }
+
+    async fn send_lxmf_packed_checked(&self, to_rid: &Rid, packed: &lxmf::Packed, still: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<LxmfReceipt> {
         use personal_rns::engine::{SendSinglePacketFailure as F, SendSinglePacketRejection as R};
         let dest = DestinationHash::new(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*to_rid)));
         let data = packed.opportunistic();
         let mut asked = false;
         loop {
+            if still.is_some_and(|f| !f()) {
+                bail!(NOT_DUE);
+            }
             let sent = tokio::time::timeout(LXMF_SEND_WAIT, self.handle.send_single_packet(dest, data)).await;
             match sent {
                 Ok(Ok(receipt)) => return Ok(LxmfReceipt { message_id: packed.message_id, rtt_ms: receipt.rtt.millis() }),
@@ -3028,9 +3081,19 @@ impl RnsNode {
     /// hello it answers as a member, then the request. The reply may be long (a Resource). `member` must be in the table given to
     /// [`RnsNode::set_members`].
     pub async fn request_member(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        self.request_member_inner(member, path, body, timeout, None).await
+    }
+
+    /// [`RnsNode::request_member`], sent only if `still` says so at the moment it goes out (after the link and the hello): otherwise
+    /// [`NOT_DUE`].
+    pub async fn request_member_checked(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: &(dyn Fn() -> bool + Send + Sync)) -> Result<Vec<u8>> {
+        self.request_member_inner(member, path, body, timeout, Some(still)).await
+    }
+
+    async fn request_member_inner(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<Vec<u8>> {
         let rid = {
             let s = self.state.lock().unwrap();
-            s.members.get(member.as_bytes()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
+            s.members.get(member.as_bytes()).filter(|m| !m.groups.is_empty()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
         }
         .ok_or_else(|| anyhow!("not a group member"))?;
         let identity_hash = PublicIdentityMaterial::from_bytes(rid).identity_hash();
@@ -3052,10 +3115,14 @@ impl RnsNode {
                     .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
                     .await
                     .map_err(|e| anyhow::Error::new(Unlisted).context(format!("no hello answer: {e:?}")))?;
-                if unpack_bin(hello.0)? != b"ok" {
+                let answer = unpack_bin(hello.0)?;
+                if answer != b"ok" && !(path.starts_with(GROUP_PATH_PREFIX) && answer == GROUP_ONLY) {
                     return Err(Unlisted.into());
                 }
                 hello_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                if still.is_some_and(|f| !f()) {
+                    bail!(NOT_DUE);
+                }
                 let (reply, _) = self
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(path), body, exact(timeout))
@@ -3491,7 +3558,9 @@ fn member_table(rows: &[MemberRow]) -> MemberTables {
     let mut table = HashMap::new();
     let mut by_delivery = HashMap::new();
     for (dev, rid, groups) in rows {
-        by_delivery.insert(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*rid)), *dev.as_bytes());
+        if !groups.is_empty() {
+            by_delivery.insert(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*rid)), *dev.as_bytes());
+        }
         table.insert(*dev.as_bytes(), MemberInfo { rid: *rid, groups: groups.clone() });
     }
     (table, by_delivery)
@@ -3499,9 +3568,10 @@ fn member_table(rows: &[MemberRow]) -> MemberTables {
 
 /// The member (not linked) whose hello checked out on `link`, if it still does: the identity on the link is the one the hello was
 /// for, and the device is still a member and still not linked.
-fn verified_member(s: &State, link: &LinkId, identity: Option<IdentityHash>) -> Option<PublicKey> {
+fn verified_member(s: &State, link: &LinkId, identity: Option<IdentityHash>, path: &str) -> Option<PublicKey> {
     let (device, hello_id) = s.verified_members.get(link)?;
-    if identity != Some(*hello_id) || s.peers.contains(device) || !s.members.contains_key(device) {
+    let member = s.members.get(device)?;
+    if identity != Some(*hello_id) || s.peers.contains(device) || (member.groups.is_empty() && path != GROUP_ROSTER_PATH) {
         return None;
     }
     PublicKey::from_bytes(device).ok()
@@ -4021,6 +4091,23 @@ mod link_via_now_tests {
         assert_eq!(current_link_via(&s, &peer), Some(Via::Entry("e1".into())));
         s.link_to.remove(&peer);
         assert_eq!(current_link_via(&s, &peer), None);
+    }
+
+    #[test]
+    fn roster_recovery_only_devices_have_no_lxmf_delivery_entry() {
+        let device = SecretKey::generate();
+        let rid = rid_for(&device);
+        let (members, delivery) = member_table(&[(device.public(), rid, Vec::new())]);
+        assert!(delivery.is_empty());
+        let link = LinkId::new([1; 16]);
+        let identity = identity_hash_for(&device);
+        let mut state = State { members, ..State::default() };
+        state.verified_members.insert(link, (*device.public().as_bytes(), identity));
+        assert_eq!(verified_member(&state, &link, Some(identity), GROUP_ROSTER_PATH), Some(device.public()));
+        assert_eq!(verified_member(&state, &link, Some(identity), GROUP_SNAPSHOT_PATH), None);
+        assert_eq!(verified_member(&state, &link, None, GROUP_ROSTER_PATH), None);
+        let (_, delivery) = member_table(&[(device.public(), rid, vec![[1; 16]])]);
+        assert_eq!(delivery.len(), 1);
     }
 
     #[test]

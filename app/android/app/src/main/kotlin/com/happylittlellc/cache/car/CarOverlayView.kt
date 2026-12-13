@@ -50,6 +50,14 @@ class CarOverlayView(context: Context, private val density: Float) : View(contex
     private var guidingNow = false
     private var phoneDrive = false
     private val fade = CarExtrasFade()
+
+    /** Which road-note card shows, and for how long (hazard over callout, about ten seconds): the car keeps that time itself,
+     * since the phone pushes a trip only when something changes. The chip is the trip's own (CarOverlayPainter.drawNotes). */
+    private val cards = CarCardClock()
+    private val cardTick = Runnable {
+        invalidate()
+        scheduleCard()
+    }
     private var said = false
 
     /** The steady area and the surface the class was last measured on: the class is kept while they stay the same. */
@@ -118,6 +126,13 @@ class CarOverlayView(context: Context, private val density: Float) : View(contex
         step(SystemClock.elapsedRealtime())
         invalidate()
         schedule()
+    }
+
+    /** Draws again when a card's time runs out; nothing is scheduled while no card is waiting on its time. */
+    private fun scheduleCard() {
+        main.removeCallbacks(cardTick)
+        val wait = cards.nextIn(SystemClock.elapsedRealtime()) ?: return
+        main.postDelayed(cardTick, wait + 1L)
     }
 
     private fun schedule() {
@@ -239,6 +254,8 @@ class CarOverlayView(context: Context, private val density: Float) : View(contex
      * once too. A trip that is not guiding is never held back for a step: the pieces of the route that ended go in this frame,
      * and no waiting step can bring them back. */
     fun setTrip(t: CarTrip, now: Boolean) {
+        cards.update(t, SystemClock.elapsedRealtime())
+        scheduleCard()
         val recolored = (pending ?: shown).palette != t.palette
         // The phone's drive screen, and the drive itself. A drive's first frame has the pieces or has not (on an in-between
         // screen: not, for the first moment, see onCar); after that a change waits its pause and fades.
@@ -288,6 +305,7 @@ class CarOverlayView(context: Context, private val density: Float) : View(contex
         main.removeCallbacks(flush)
         main.removeCallbacks(settle)
         main.removeCallbacks(tick)
+        main.removeCallbacks(cardTick)
         main.removeCallbacks(startSettled)
     }
 
@@ -300,12 +318,12 @@ class CarOverlayView(context: Context, private val density: Float) : View(contex
         val a = fade.alpha(now)
         if (a <= 0f) return
         if (a >= 1f) {
-            CarOverlayPainter.draw(canvas, shown, surfaceW(), surfaceH(), visible, density, stable, overview)
+            CarOverlayPainter.draw(canvas, shown, surfaceW(), surfaceH(), visible, density, stable, overview, card = cards.card(now))
             return
         }
         // Part of the way through a fade: both pieces together, as one picture at that opacity.
         val layer = canvas.saveLayerAlpha(null, (a * 255f).roundToInt())
-        CarOverlayPainter.draw(canvas, shown, surfaceW(), surfaceH(), visible, density, stable, overview)
+        CarOverlayPainter.draw(canvas, shown, surfaceW(), surfaceH(), visible, density, stable, overview, card = cards.card(now))
         canvas.restoreToCount(layer)
     }
 
@@ -331,13 +349,15 @@ class CarOverlayView(context: Context, private val density: Float) : View(contex
 
         const val PIECE_MINI_MAP = 1
         const val PIECE_CLIMB = 2
+        const val PIECE_NOTES = 4
 
         /** Which pieces [t] has the data for (as CarOverlayPainter.draw decides), as bits. */
         fun pieces(t: CarTrip): Int {
             if (!t.guiding) return 0
             val mini = if (t.overview != null) PIECE_MINI_MAP else 0
             val climb = if (t.climb != null && !t.arrived) PIECE_CLIMB else 0
-            return mini or climb
+            val notes = if (t.section != null || t.callout != null || t.hazard != null) PIECE_NOTES else 0
+            return mini or climb or notes
         }
     }
 }

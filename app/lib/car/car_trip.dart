@@ -52,6 +52,12 @@ Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading,
       'step': p.next == null ? null : carStep(p.next!, nav.fmt, lanes: nav.lanesFor(p.next!), landmark: nav.landmark),
       'then': p.then == null || (p.then!.isArrival && (p.next?.isArrival ?? false)) ? null : carStep(p.then!, nav.fmt),
       'currentRoad': p.current.isOffroad ? null : p.current.shownRoadName,
+      // The road notes the voice just said, for the car's map surface: the card for a scenery, town or speed-limit line (about ten
+      // seconds), and the chip while in a hairpin or winding-road section. Plain data from the same scheduler the phone's banner reads.
+      if (nav.callout case final c? when c.kind != 'hazard') 'callout': {'kind': c.kind, 'text': c.text, 'subtype': c.subtype},
+      // A reported closure, crash or work zone just said, in the road-event card's words (kind and road, the line said, the source and its age).
+      if (nav.callout case final c? when c.kind == 'hazard') 'hazard': {'subtype': c.subtype, 'title': c.title, 'text': c.text, 'source': c.detail},
+      if (nav.sectionChip case final c? when !nav.arrived) 'section': {'subtype': c.subtype, 'text': c.text},
       'remainingM': p.remainingM,
       // The minutes the phone's bar shows, in seconds (shownSeconds; none once arrived), and the arrival clock that goes with
       // them: the car's host writes the time itself, and a whole number of minutes reads the same however it rounds.

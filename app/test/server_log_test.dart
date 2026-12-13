@@ -48,6 +48,24 @@ class _Fake extends ServerLog {
 }
 
 void main() {
+  testWidgets('Linux Advanced saves the background index speed', (tester) async {
+    debugLinuxUi = true;
+    addTearDown(() => debugLinuxUi = null);
+    final dir = Directory.systemTemp.createTempSync('desktop-index-speed');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final settings = AppSettings(settingsDirOverride: dir);
+    await tester.runAsync(settings.init);
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.light),
+      home: IndexingSpeedPage(settings: settings, serverLog: _Fake()),
+    ));
+    expect(find.descendant(of: find.byKey(const ValueKey('indexing-gentle')), matching: find.byIcon(Icons.check)), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('indexing-normal')));
+    await tester.pump();
+    final saved = jsonDecode(File('${dir.path}/preferences.json').readAsStringSync());
+    expect(saved['indexingSpeed'], 'normal');
+  });
+
   test('ServerLog reads and sets the level, reads the text and clears, all through /api/log', () async {
     final seen = <String>[];
     final client = MockClient((r) async {

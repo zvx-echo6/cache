@@ -72,6 +72,9 @@ class GroupsController extends ChangeNotifier {
   final Set<String> _waitingIds = {};
   final Map<String, int> _statusMisses = {};
 
+  /// Requests whose join was announced already (a request is told once, whether it was seen waiting first or only seen joined).
+  final Set<String> _announcedJoins = {};
+
   Future<List<Group>> _joinedNow(List<Group> g, List<PendingJoin> j) async {
     final here = {for (final x in g) x.id: x};
     final nowById = {for (final p in j) p.request: p};
@@ -100,7 +103,22 @@ class GroupsController extends ChangeNotifier {
       final hit = group == null ? null : here[group];
       if (hit == null) continue; // in, but the group is not listed yet: the next refresh looks again
       _waitingIds.remove(id);
+      _announcedJoins.add(id);
       out.add(hit);
+    }
+    // A request that let this device in is kept by the engine as a "joined" row while the group is held here (so a join that completed
+    // while the app was closed is still told). Once its group is listed it is announced (once), then dismissed: the group stays.
+    for (final p in j) {
+      if (p.state != JoinWait.joined || _cancelled.contains(p.request)) continue;
+      final hit = p.group == null ? null : here[p.group];
+      if (hit == null) continue; // in, but the group is not listed yet: the next refresh looks again
+      _waitingIds.remove(p.request);
+      if (_announcedJoins.add(p.request)) out.add(hit);
+      try {
+        await sharing.dismissJoin(p.request);
+      } catch (_) {
+        // not cleared: the row is still there next time, and is not announced again
+      }
     }
     for (final p in j) {
       if (p.state == JoinWait.waiting && !_cancelled.contains(p.request)) _waitingIds.add(p.request);
@@ -166,7 +184,7 @@ class GroupsController extends ChangeNotifier {
           }
           invites = i;
           requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
-          joining = [for (final p in j) if (!_cancelled.contains(p.request)) p];
+          joining = [for (final p in j) if (p.state != JoinWait.joined && !_cancelled.contains(p.request)) p];
           error = null;
           for (final x in came) {
             _joined.add(x);
@@ -245,11 +263,26 @@ class GroupsController extends ChangeNotifier {
   /// A group's activity, newest first.
   Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
-  Future<void> leave(String group) {
+  /// True: the engine kept the group ([admission] was no longer its latest one: another way in let this device in meanwhile).
+  Future<bool> leave(String group, {int? admission}) async {
     _held(group);
     leftGroups.add(group);
-    _hideDecided({group});
-    return _then(sharing.leaveGroup(group));
+    if (admission == null) {
+      _hideDecided({group});
+      return _then(sharing.leaveGroup(group));
+    }
+    var kept = false;
+    try {
+      kept = await sharing.leaveGroup(group, admission: admission);
+      if (kept) {
+        leftGroups.remove(group);
+      } else {
+        _hideDecided({group});
+      }
+    } finally {
+      await refresh();
+    }
+    return kept;
   }
 
   /// Ids of answered requests of a group this device left or was removed from: the engine keeps them for an hour, and they must not show
@@ -490,7 +523,7 @@ class GroupsController extends ChangeNotifier {
       // No await between this check and the write: a Stop tapped here before it is seen.
       if (_heldAll > began) return;
       if ((_heldAt[g.id] ?? 0) > began) continue;
-      await setOn(g.id, on: true);
+      await _then(sharing.setGroupLocation(g.id, on: true, clearPause: true, onlyIfPaused: true));
     }
   }
 

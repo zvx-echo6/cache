@@ -51,6 +51,8 @@ void main() {
   late VoiceHiddenPlaces hidden;
   late String? build;
   var level = VoiceLevel.landmarks;
+  final departure = DateTime.utc(2026, 12, 13, 15);
+  late DateTime clock;
   final routeJson = fakeRouteJson();
   final total = (routeJson['distance_m'] as num).toDouble();
   final turn1 = ((routeJson['maneuvers'] as List)[1]['begin_index'] as int) / 40 * total;
@@ -79,6 +81,7 @@ void main() {
     hidden = VoiceHiddenPlaces(dirOverride: dir);
     build = 'places-2026-12';
     level = VoiceLevel.landmarks;
+    clock = departure;
     nav = NavState(
       backend: backend,
       location: location,
@@ -88,6 +91,7 @@ void main() {
       searchDebounce: const Duration(milliseconds: 5),
       meaningDebounce: const Duration(milliseconds: 25),
       voiceLevel: (mode) => level,
+      clock: () => clock,
       hiddenPlaces: hidden,
       placesBuild: () => build,
     );
@@ -108,6 +112,8 @@ void main() {
   }
 
   Future<void> at(double alongM) async {
+    // Drive the fixture at 5 m/s regardless of how long the widget takes to render.
+    clock = departure.add(Duration(milliseconds: (alongM / 5 * 1000).round()));
     backend.progressQueue.add(MapProgress.fromJson(fakeProgressJson(routeJson, alongM / total)));
     gps.controller.add(fixAt(42.5, -113.8 + 0.3 * alongM / total, heading: 90));
     await settle();
@@ -121,6 +127,7 @@ void main() {
       expect(backend.voiceNoteOptions.single['hidden_place_ids'], isEmpty);
       expect(backend.voiceNoteOptions.single['depart_epoch_s'], isA<int>());
       await at(turn1 - 700);
+      await at(turn1 - 325);
       await at(turn1 - 250);
       await at(turn1 - 60);
       expect(speaker.said.where((s) => s.contains('Shell')).toList(), ['In 800 feet, turn left onto Road 1, after the Shell.', 'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.']);
@@ -179,6 +186,7 @@ void main() {
       });
       await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: Scaffold(body: ListenableBuilder(listenable: nav, builder: (_, _) => GuidanceBanner(nav: nav, fmt: fmt)))));
       expect(find.byKey(const ValueKey('banner-landmark')), findsNothing, reason: 'the far prompt shows nothing');
+      await tester.runAsync(() => at(turn1 - 325));
       await tester.runAsync(() => at(turn1 - 250));
       await tester.pump();
       expect(tester.widget<Text>(find.byKey(const ValueKey('banner-landmark-text'))).data, 'After the Shell');

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:cache/weather/desktop_alert_client.dart';
 
 import 'package:cache/app_state.dart';
 import 'package:cache/browse/browse_screen.dart';
@@ -175,6 +176,7 @@ class SettingsRig {
 
   static Future<SettingsRig> create(
     WidgetTester tester, {
+    DesktopAlertClient? desktopAlerts,
     ConnectionKind connection = ConnectionKind.wifi,
     LocationAccess locationAccess = LocationAccess.always,
     LocationPermissionState permission = LocationPermissionState.granted,
@@ -248,6 +250,7 @@ class SettingsRig {
     r.liveCore = FakeLiveCore(r.liveDir);
     r.web = FakeWeb()..serve('https://data.cached.info/connectors/', standardCatalogue());
     r.weather = WeatherState(
+      desktopAlerts: desktopAlerts,
       settings: r.settings,
       policy: r.policy,
       core: r.liveCore,

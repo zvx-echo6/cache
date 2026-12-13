@@ -85,6 +85,9 @@ final class CarMapViewController: UIViewController, MLNMapViewDelegate, CarLinkL
   private var extrasLayout: CarExtras.Layout?
   private var extrasFade = CarExtrasFade(shown: true)
   private var extrasTimer: Timer?
+  /// Which road-note card shows and for how long (CarCardClock), and the timer that draws again when its time runs out.
+  private let cardClock = CarCardClock()
+  private var noteTimer: Timer?
   /// The word last told to the phone about how this screen carries the two, in this drive.
   private var toldCarries: String?
 
@@ -181,6 +184,8 @@ final class CarMapViewController: UIViewController, MLNMapViewDelegate, CarLinkL
     onRoomChanged = nil
     extrasTimer?.invalidate()
     extrasTimer = nil
+    noteTimer?.invalidate()
+    noteTimer = nil
     extrasView?.removeFromSuperview()
     extrasView = nil
     extrasLayout = nil
@@ -634,6 +639,13 @@ final class CarMapViewController: UIViewController, MLNMapViewDelegate, CarLinkL
   /// drive screen shows and back in when it stops, after one pause (CarExtrasFade).
   private func applyExtras(_ t: CarTrip) {
     guard let extras = extrasView else { return }
+    cardClock.update(t, now: Self.now())
+    let card = cardClock.card(now: Self.now())
+    noteTimer?.invalidate()
+    noteTimer = nil
+    if let wait = cardClock.nextIn(now: Self.now()) {
+      noteTimer = Timer.scheduledTimer(withTimeInterval: wait + 0.05, repeats: false) { [weak self] _ in self?.applyExtras(CarLink.shared.trip) }
+    }
     guard CarExtras.onMap, t.guiding, !overview, let layout = extrasLayout, layout.fits else {
       if !extras.isHidden {
         extras.isHidden = true
@@ -648,7 +660,7 @@ final class CarMapViewController: UIViewController, MLNMapViewDelegate, CarLinkL
       }
       return
     }
-    extras.show(layout, trip: t)
+    extras.show(layout, trip: t, noteColumn: CarExtras.noteColumn(free: view.bounds.inset(by: view.safeAreaInsets)), card: card)
     let carries = CarExtras.carries(layout.screenClass, phoneDrive: t.phoneDrive)
     if extras.isHidden {
       extras.isHidden = false

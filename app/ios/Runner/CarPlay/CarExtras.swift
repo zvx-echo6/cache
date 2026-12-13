@@ -197,6 +197,29 @@ enum CarExtras {
     }
   }
 
+  // ---- the road notes: the section chip and the callout or hazard card (Android's noteColumn) ------------------------------
+
+  /// The chip's height, the gap under it, and the card's height under it (the one-line card's): the Android car's, at this scale.
+  static let noteChipHeight: Double = 44 * scale
+  static let noteGap: Double = 8 * scale
+
+  /// The column the road notes are drawn in: the top leading corner of the free map, `margin` in, from the chip's top down to the
+  /// room for the card under it, as wide as `lineMaxWidth` allows without reaching the vehicle's column (`keepClear`). It is
+  /// inside the free map, so never over CarPlay's own maneuver panel, and above the climb and the mini map. Nil where it is
+  /// narrower than `lineMinWidth` or too low for both.
+  static func noteColumn(free: CGRect) -> CGRect? {
+    if free.width <= 0 || free.height <= 0 { return nil }
+    let keep = keepClear(free)
+    let edge = CGFloat(margin)
+    let left = free.minX + edge
+    let limit = free.maxX - edge
+    let right = min(left + CGFloat(lineMaxWidth), left >= keep.maxX ? limit : min(limit, keep.minX))
+    let top = free.minY + edge
+    let height = CGFloat(noteChipHeight + noteGap + lineHeight)
+    if right - left < CGFloat(lineMinWidth) || top + height > free.maxY { return nil }
+    return CGRect(x: left, y: top, width: right - left, height: height)
+  }
+
   // ---- the mini map's picture ---------------------------------------------------------------------------------------
 
   /// The route's points ([latitude, longitude]) in a box, one scale, centred, with `pad` around: longitude narrowed by the
@@ -316,5 +339,47 @@ struct CarExtrasFade: Equatable {
   mutating func set(_ on: Bool) {
     shown = on
     wanted = on
+  }
+}
+
+/// Which road-note card shows, and for how long (the Android car's CarCardClock): a note is shown for about ten seconds from the
+/// moment the car first sees it, and not again while the phone keeps sending the same one, because the phone pushes a trip only when
+/// something changes. A hazard outranks a callout. Pure sums on a clock that is handed in.
+final class CarCardClock {
+  static let shownSeconds: Double = 10
+
+  private var callout: CarNote?
+  private var calloutAt: Double = 0
+  private var hazard: CarNote?
+  private var hazardAt: Double = 0
+
+  /// Takes what `trip` carries as of `now`. Nothing is kept while the trip is not guiding or has arrived.
+  func update(_ trip: CarTrip, now: Double) {
+    let live = trip.guiding && !trip.arrived
+    let c = live ? trip.callout : nil
+    let h = live ? trip.hazard : nil
+    if c != callout {
+      callout = c
+      calloutAt = now
+    }
+    if h != hazard {
+      hazard = h
+      hazardAt = now
+    }
+  }
+
+  /// The card at `now`: the hazard if its time is not over, else the callout if its time is not over, else none.
+  func card(now: Double) -> (note: CarNote, hazard: Bool)? {
+    if let h = hazard, now - hazardAt < Self.shownSeconds { return (h, true) }
+    if let c = callout, now - calloutAt < Self.shownSeconds { return (c, false) }
+    return nil
+  }
+
+  /// How long from `now` until the card next changes by itself (a time running out), or nil while nothing will.
+  func nextIn(now: Double) -> Double? {
+    var left: [Double] = []
+    if hazard != nil { left.append(hazardAt + Self.shownSeconds - now) }
+    if callout != nil { left.append(calloutAt + Self.shownSeconds - now) }
+    return left.filter { $0 > 0 }.min()
   }
 }

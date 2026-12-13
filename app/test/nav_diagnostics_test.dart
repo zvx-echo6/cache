@@ -241,7 +241,9 @@ void main() {
     await start();
     final route = Completer<MapRoute>(); backend.onRoute = (_, mode, from) => route.future;
     backend.onProgress = (_, lat, lon) async => progress(off: true);
-    gps.controller.add(fix()); await Future<void>.delayed(const Duration(milliseconds: 50));
+    final notice = nav.events.firstWhere((event) => event is NavNotice);
+    gps.controller.add(fix());
+    await notice;
     expect(_ends(r, DiagnosticSuboperation.navReroute).single.outcome, DiagnosticOutcome.timedOut);
     expect(nav.rerouting, isFalse); expect(nav.route!.routeId, 'PRIVATE-ROUTE-ID');
     route.complete(MapRoute.fromJson(fakeRouteJson(id: 'late'))); await pumpEventQueue();

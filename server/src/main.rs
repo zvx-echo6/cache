@@ -3,7 +3,7 @@
 
 use cache_server::auth::{Auth, AuthFile, Sessions, StoredPassword};
 use cache_server::helper::{Helper, HelperConfig};
-use cache_server::http::{serve_connection, App};
+use cache_server::http::{serve_connection_from, App};
 use cache_server::library::Library;
 use cache_server::{config, tls, VERSION};
 use std::io::{BufRead, Write};
@@ -251,15 +251,15 @@ fn serve(argv: &[String]) -> Result<(), String> {
             tokio::select! {
                 _ = &mut stop => break,
                 accepted = listener.accept() => {
-                    let Ok((tcp, _)) = accepted else { continue };
+                    let Ok((tcp, peer)) = accepted else { continue };
                     let (app, acceptor) = (app.clone(), tls_config.clone());
                     tokio::spawn(async move {
                         match acceptor {
                             Some(t) => match t.accept(tcp).await {
-                                Ok(s) => serve_connection(app, s).await,
+                                Ok(s) => serve_connection_from(app, s, peer.ip().is_loopback()).await,
                                 Err(e) => eprintln!("TLS handshake failed: {e}"),
                             },
-                            None => serve_connection(app, tcp).await,
+                            None => serve_connection_from(app, tcp, peer.ip().is_loopback()).await,
                         }
                     });
                 }

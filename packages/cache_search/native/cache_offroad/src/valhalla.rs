@@ -118,6 +118,11 @@ pub struct TraceEdge {
     pub surface: Option<String>,
     pub begin_shape_index: Option<i64>,
     pub end_shape_index: Option<i64>,
+    /// Posted speed limit in km/h (absent where the tiles have none).
+    pub speed_limit_kph: Option<f64>,
+    pub bridge: Option<bool>,
+    pub tunnel: Option<bool>,
+    pub lane_count: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +250,11 @@ pub trait Valhalla: Send + Sync {
     }
     /// `/trace_attributes` of a polyline6 shape with auto costing and the attributes the reference server filters for.
     fn trace_attributes(&self, encoded_polyline6: &str) -> Result<Trace, ValhallaError>;
+    /// `trace_attributes` of a route's OWN shape with `shape_match: edge_walk`: the edges are the ones the route runs on and their
+    /// shape indices are indices into that shape (voice guidance road notes). The default is the map-matching call.
+    fn trace_route(&self, encoded_polyline6: &str) -> Result<Trace, ValhallaError> {
+        self.trace_attributes(encoded_polyline6)
+    }
     /// Up to `count` alternative routes besides the best one (Valhalla's `alternates`), best first; none when the router gives
     /// none or cannot ask. Only the map's route preview uses this.
     fn alternatives(&self, _from: (f64, f64), _to: (f64, f64), _costing: &str, _count: usize) -> Vec<Trip> {

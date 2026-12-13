@@ -2,6 +2,30 @@ import 'dart:js_interop';
 
 import 'package:web/web.dart' as web;
 
+bool browserAlertPermissionGranted() {
+  try { return web.Notification.permission == 'granted'; } catch (_) { return false; }
+}
+
+@JS('cacheLinkHandoff')
+external _DesktopHandoff? get _desktopHandoff;
+
+extension type _DesktopHandoff._(JSObject _) implements JSObject {
+  external JSString? takeAlert();
+}
+
+void listenDesktopAlertLinks(void Function(String) offer) {
+  void drain() {
+    try {
+      final value = _desktopHandoff?.takeAlert()?.toDart;
+      if (value != null) offer(value);
+    } catch (_) {
+      // Older bootstrap scripts only know about device links.
+    }
+  }
+  web.window.addEventListener('cache-alert-ready', ((web.Event _) => drain()).toJS);
+  drain();
+}
+
 /// Asks the browser for permission to show notifications (once; an answer already given is kept by the browser). True when granted.
 Future<bool> askBrowserNotifications() async {
   try {

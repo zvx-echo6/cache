@@ -341,7 +341,11 @@ class GroupPositions {
 
 /// What `group_join_code` gave: the group joined at once, or (a code asks the members first) the request that waits for an answer.
 class GroupJoin {
-  const GroupJoin({this.group, this.request, this.groupName = '', this.expires, this.alreadyMember = false});
+  const GroupJoin({this.group, this.request, this.groupName = '', this.expires, this.alreadyMember = false, this.admission});
+
+  /// Which admission of this device to the group this reply is (the engine's `admission`; null: an engine that does not say). A leave
+  /// that passes it only takes effect while it is still the group's latest admission.
+  final int? admission;
 
   /// The engine found this device in the group already (`already_member`): nothing was joined, so nothing is to be undone.
   final bool alreadyMember;
@@ -358,7 +362,7 @@ class GroupJoin {
 
   bool get pending => group == null && request != null;
 
-  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, alreadyMember: j['already_member'] == true, request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '', expires: _fromMillis(j['expires']));
+  factory GroupJoin.fromJson(Map<String, dynamic> j) => GroupJoin(group: j['group'] as String?, alreadyMember: j['already_member'] == true, admission: (j['admission'] as num?)?.toInt(), request: j['pending'] == true ? j['request'] as String? : null, groupName: j['group_name'] as String? ?? '', expires: _fromMillis(j['expires']));
 }
 
 /// How a request this device made stands (`group_join_status`).

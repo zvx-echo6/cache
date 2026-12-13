@@ -264,11 +264,13 @@ class _AskScreenState extends State<AskScreen> {
           final blocked = location.permission == LocationPermissionState.deniedForever || location.problem == LocationProblem.permissionBlocked;
           final serviceOff = location.problem == LocationProblem.serviceOff;
           // In the browser the words are Settings' own for a blocked browser, and the way out is the how-to-allow dialog.
-          final webBlocked = blocked && linuxUi;
+          final webBlocked = linuxUi && webLocationBlocked(location);
           final why = webBlocked
               ? 'Blocked in this browser'
               : blocked
               ? "Blocked in the device's settings"
+              : serviceOff && linuxUi
+              ? 'This computer cannot find its location'
               : serviceOff
               ? "The device's location is switched off"
               : 'Cache finds things near you';
@@ -293,16 +295,18 @@ class _AskScreenState extends State<AskScreen> {
                           }
                         : location.setEnabled,
                   ),
-                  if (blocked || serviceOff)
+                  if (webBlocked || blocked || serviceOff)
                     Align(
                       alignment: Alignment.centerLeft,
                       child: TextButton(
                         onPressed: webBlocked
                             ? () => showHowToAllow(ctx)
+                            : linuxUi
+                            ? () => location.request(explain: () => showLocationPrePrompt(ctx))
                             : blocked
                             ? location.openAppSettings
                             : location.openLocationSettings,
-                        child: Text(webBlocked ? 'How to allow' : "Open the device's settings"),
+                        child: Text(webBlocked ? 'How to allow' : linuxUi ? 'Try again' : "Open the device's settings"),
                       ),
                     ),
                 ],

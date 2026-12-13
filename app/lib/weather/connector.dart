@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'alert_source_view.dart' show AlertSource;
 import 'catalogue.dart';
 
 /// Where a source came from: shipped in the app, or a catalogue.
@@ -15,7 +16,7 @@ class Origin {
 
 /// One live data source the app can use: its definition (data, never code) and what is known about it. The core reads the definition;
 /// the app reads the same file for the words it shows.
-class Connector {
+class Connector implements AlertSource {
   Connector._(this.id, this.defText, this.def, this.entry, this.origin, this.rateHost);
 
   /// Reads a definition. The id comes from the file; [entry] is the catalogue's own description of it, when there is one.
@@ -32,6 +33,7 @@ class Connector {
     return Connector._(id, defText, j, entry, origin, rateHost);
   }
 
+  @override
   final String id;
   final String defText;
   final Map<String, dynamic> def;
@@ -50,6 +52,7 @@ class Connector {
   String get attribution => _s('attribution').isNotEmpty ? _s('attribution') : (entry?.attribution ?? '');
   String get license => entry?.license ?? '';
   String get coverage => entry?.coverage ?? '';
+  @override
   String get category => entry?.category ?? 'other';
   String? get docs => entry?.docs;
 

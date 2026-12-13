@@ -34,7 +34,24 @@ class _Handle implements ZimFrameHandle {
 
   final web.HTMLIFrameElement frame;
 
-  void _tell(String kind) => frame.contentWindow?.postMessage({'cacheZim': kind}.jsify(), '*'.toJS);
+  int _request = 0;
+  void Function(int, int)? _onFindResult;
+
+  void _tell(String kind, [Map<String, Object> fields = const {}]) =>
+      frame.contentWindow?.postMessage({'cacheZim': kind, ...fields}.jsify(), '*'.toJS);
+
+  @override
+  void findText(String text, void Function(int, int) onResult) {
+    _onFindResult = onResult;
+    _tell('find', {'text': text, 'request': ++_request});
+  }
+
+  @override
+  void stepFind(bool forward) => _tell('findStep', {'forward': forward, 'request': _request});
+
+  void _found(ZimFrameFindResult result) {
+    if (result.request == _request) _onFindResult?.call(result.active, result.total);
+  }
 
   @override
   void load(String url) => frame.src = url;
@@ -79,6 +96,7 @@ class _ZimFrameViewState extends State<_ZimFrameView> {
       ..height = '100%'
       ..background = 'white';
     ui_web.platformViewRegistry.registerViewFactory(_type, (int _) => _frame);
+    final handle = _Handle(_frame);
     _listener = ((web.MessageEvent e) {
       // Only what this frame says; its page has no origin, so the source is the one thing that can be checked.
       if (!identical(e.source, _frame.contentWindow)) return;
@@ -88,12 +106,14 @@ class _ZimFrameViewState extends State<_ZimFrameView> {
           widget.onPage(m.href, m.title);
         case ZimFrameExternal():
           widget.onExternal(m.url);
+        case ZimFrameFindResult():
+          handle._found(m);
         case null:
           break;
       }
     }).toJS;
     web.window.addEventListener('message', _listener);
-    widget.onCreated(_Handle(_frame));
+    widget.onCreated(handle);
   }
 
   @override

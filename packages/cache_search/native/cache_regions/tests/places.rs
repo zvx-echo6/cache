@@ -151,6 +151,18 @@ impl Server {
         self.files.lock().unwrap()[&format!("/places/{build}/{path}.sqlite.gz")].len() as u64
     }
 
+    fn advertise_landmarks(&self, path: &str, raw: &[u8], served: Option<Vec<u8>>) {
+        let mut files = self.files.lock().unwrap();
+        let manifest = files.get_mut("/places/current.json").unwrap();
+        let mut value: Value = serde_json::from_slice(manifest).unwrap();
+        value["landmark_places"] = json!(path);
+        value["landmark_places_sha256"] = json!(hex(raw));
+        *manifest = serde_json::to_vec(&value).unwrap();
+        if let Some(body) = served {
+            files.insert(format!("/places/{path}"), body);
+        }
+    }
+
     fn common_gz(&self, build: &str) -> u64 {
         self.files.lock().unwrap()[&format!("/places/{build}/common.sqlite.gz")].len() as u64
     }
@@ -235,6 +247,67 @@ fn merged_tiles(e: &Regions) -> Vec<String> {
 
 fn rusqlite_open(p: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+#[test]
+fn a_places_region_downloads_with_an_unavailable_optional_landmark_file() {
+    let srv = Server::start("optional-landmark");
+    srv.publish_places("p1");
+    let path = "p1/landmark-places.tsv";
+    srv.advertise_landmarks(path, b"missing", None);
+    let t = Tmp::new("optional-landmark");
+    let e = engine(&t.0, &srv, json!({}));
+    call(&e, "add", json!({"id":"a","geometry":region_a(),"parts":["places"]}));
+    wait_state(&e, "a", "ready");
+    assert_eq!(merged_tiles(&e), vec![burley()]);
+    assert!(!t.0.join("places").join(path).exists());
+}
+
+#[test]
+fn landmark_download_checks_the_unpacked_bytes_and_follows_the_active_build() {
+    let srv = Server::start("download-landmarks");
+    srv.publish_places("p1");
+    let first = b"place_id\tday\tnight\tphrase\tbrand\nosm:n1\t3\t2\tthe church\t\n";
+    let next = b"place_id\tday\tnight\tphrase\tbrand\nosm:n2\t3\t2\tthe bank\t\n";
+    let path = "p1/landmark-places.tsv.gz";
+    srv.advertise_landmarks(path, first, Some(gz(first)));
+    let t = Tmp::new("download-landmarks");
+    let e = engine(&t.0, &srv, json!({}));
+    call(&e, "add", json!({"id":"a","geometry":region_a(),"parts":["places"]}));
+    wait_state(&e, "a", "ready");
+    let p = PackSet::new(vec![], Some(t.0.join("places")));
+    let active = || p.landmark_file().unwrap();
+    assert_eq!(active().get("osm:n1").unwrap().phrase, "the church");
+    let places = json!({"component": "places"});
+    call(&e, "check_update", places.clone());
+    assert_eq!(srv.hits_of(&format!("/places/{path}")), 1, "verified bytes are reused");
+
+    srv.publish_places("p2");
+    let path = "p2/landmark-places.tsv";
+    srv.advertise_landmarks(path, next, Some(first.to_vec()));
+    call(&e, "check_update", places.clone());
+    let err = e.call("update", &places).unwrap_err();
+    assert_eq!(err.code, "bad_response");
+    assert!(err.message.contains("checksum"));
+    assert!(!t.0.join("places").join(path).exists());
+    assert!(active().get("osm:n1").is_some(), "the failed update leaves p1 active");
+    srv.advertise_landmarks(path, next, Some(next.to_vec()));
+    call(&e, "update", places.clone());
+    wait("p2 active", 20, || call(&e, "status", json!({}))["places"]["build"] == "p2");
+    assert_eq!(active().get("osm:n2").unwrap().phrase, "the bank");
+    assert!(active().get("osm:n1").is_none());
+
+    srv.publish_places("p3");
+    call(&e, "check_update", places.clone());
+    call(&e, "update", places.clone());
+    wait("p3 active", 20, || call(&e, "status", json!({}))["places"]["build"] == "p3");
+    assert!(p.landmark_file().is_none(), "a build without the field uses the kind table");
+    srv.advertise_landmarks("p3/landmark-places.tsv", first, Some(first.to_vec()));
+    call(&e, "check_update", places.clone());
+    assert!(active().get("osm:n1").is_some(), "a phone already on p3 can acquire its sidecar");
+    srv.publish_places("p3");
+    call(&e, "check_update", places);
+    assert!(p.landmark_file().is_none(), "a manifest rollback clears this build's downloaded overrides");
 }
 
 #[test]

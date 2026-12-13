@@ -300,7 +300,7 @@ pub trait Transport: Send + Sync + 'static {
         None
     }
     /// The devices of the groups this device is in, each with its public identity and its groups: who may use the group paths
-    /// without being linked. The whole list each time; kept to give a Reticulum node that starts again.
+    /// without being linked. An empty group list means roster recovery only for a former member in retained history.
     fn group_set_members(&self, _rows: Vec<GroupMemberRow>) {}
     /// Devices that just left a roster and must still be reached by this device's own requests (told they were removed, or handed a
     /// leave note): not members, so nothing they send is answered. The whole list each time.
@@ -313,6 +313,25 @@ pub trait Transport: Send + Sync + 'static {
     /// delivery receipt comes. Best effort: an error is the member being out of reach for now.
     fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    /// [`Transport::group_request`], sent only if `still` says so at the moment it goes out (after a link has come up): otherwise an error
+    /// and nothing sent. A transport that cannot ask late asks once, before.
+    fn group_request_checked<'a>(&'a self, peer: &'a str, linked: bool, path: &'a str, body: Vec<u8>, still: Arc<dyn Fn() -> bool + Send + Sync>) -> BoxFut<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            if !still() {
+                return Err(anyhow!("not sent: no longer due"));
+            }
+            self.group_request(peer, linked, path, body).await
+        })
+    }
+    /// [`Transport::group_send`], each try sent only if `still` says so then (the first, and one after a route was found).
+    fn group_send_checked<'a>(&'a self, rid: [u8; 64], payload: Vec<u8>, still: Arc<dyn Fn() -> bool + Send + Sync>) -> BoxFut<'a, Result<()>> {
+        Box::pin(async move {
+            if !still() {
+                return Err(anyhow!("not sent: no longer due"));
+            }
+            self.group_send(rid, payload).await
+        })
     }
     /// How many hops away a group member's identity is, when a route is held (0 or 1 is "nearby").
     fn group_hops<'a>(&'a self, _rid: [u8; 64]) -> BoxFut<'a, Option<u8>> {

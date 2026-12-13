@@ -51,6 +51,10 @@ data class CarTrip(
     val overview: CarOverview? = null,
     val palette: CarOverlayColors? = null,
     val stops: List<CarStop> = emptyList(),
+    /** The road notes the voice just said (CarRoadNotes.kt): a scenery, town or speed-limit card, a hazard card, and the chip while in a winding-road section. */
+    val callout: CarNote? = null,
+    val hazard: CarNote? = null,
+    val section: CarSection? = null,
 ) {
     val guiding: Boolean get() = phase == "guiding"
     val previewing: Boolean get() = phase == "previewing"
@@ -63,7 +67,7 @@ data class CarTrip(
     fun ended(): CarTrip = copy(
         phase = "browsing", routing = false, error = null, routes = emptyList(), routeIndex = 0, routeId = null, arrived = false,
         rerouting = false, step = null, then = null, currentRoad = null, remainingM = null, remainingS = null, etaMs = null,
-        climb = null, overview = null, stops = emptyList(),
+        climb = null, overview = null, stops = emptyList(), callout = null, hazard = null, section = null,
     )
 
     companion object {
@@ -114,6 +118,9 @@ data class CarTrip(
                 climb = CarClimb.from(m["climb"]),
                 overview = CarOverview.from(m["overview"]),
                 palette = CarOverlayColors.from(m["palette"]),
+                callout = CarNote.from(m["callout"]),
+                hazard = CarNote.from(m["hazard"]),
+                section = CarSection.from(m["section"]),
                 stops = (m["stops"] as? List<*>).orEmpty().mapIndexedNotNull { i, s ->
                     val x = s.asMap() ?: return@mapIndexedNotNull null
                     CarStop(

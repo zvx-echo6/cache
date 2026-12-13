@@ -151,6 +151,10 @@ class LayoutState extends ChangeNotifier {
   final Set<HomeBlock> _off = {};
   final List<Shortcut> _shortcuts = [];
   AppFs? _fs;
+  bool? _groupsReadFailed;
+
+  /// Only an established On or a readable legacy layout may preserve the engine's previous setting.
+  bool? get groupsOffAtStart => !ready || !optionalOn(OptionalModule.groups) ? true : null;
 
   /// The modules in the bar between Home and Modules, in bar order (at most [kMaxPinned]).
   List<ModuleId> get pinned => [for (final m in _pinned) if (moduleOn(m)) m];
@@ -161,7 +165,7 @@ class LayoutState extends ChangeNotifier {
 
   /// Whether the first-start decision for the optional modules has been made.
   /// layout.json has been read (switches can be seeded).
-  bool get ready => _fs != null;
+  bool get ready => _groupsReadFailed != null;
 
   bool get modulesSeeded => _modulesOn != null;
 
@@ -171,7 +175,7 @@ class LayoutState extends ChangeNotifier {
     return o == null || optionalOn(o);
   }
 
-  bool optionalOn(OptionalModule o) => _modulesOn == null || _modulesOn!.contains(o);
+  bool optionalOn(OptionalModule o) => !(o == OptionalModule.groups && _groupsReadFailed == true) && (_modulesOn == null || _modulesOn!.contains(o));
 
   /// The modules that are on, in the Modules list's order.
   List<ModuleId> get activeModules => [for (final m in ModuleId.values) if (moduleOn(m)) m];
@@ -184,6 +188,7 @@ class LayoutState extends ChangeNotifier {
   void seedModules(Set<OptionalModule> on) {
     if (_modulesOn != null) return;
     _modulesOn = Set.of(on);
+    if (_groupsReadFailed == true) _modulesOn!.remove(OptionalModule.groups);
     _pinned.removeWhere((m) => !moduleOn(m));
     _save();
   }
@@ -191,7 +196,11 @@ class LayoutState extends ChangeNotifier {
   /// Turns [o] on or off. Turning on puts its module in the free bar spot when there is one; otherwise it is only in the Modules
   /// list. Turning off hides it and takes it off the bar (its data stays).
   void setOptionalOn(OptionalModule o, bool on) {
-    final set = _modulesOn ??= {...OptionalModule.values};
+    final set = _modulesOn ??= OptionalModule.values.where(optionalOn).toSet();
+    if (o == OptionalModule.groups && _groupsReadFailed == true) {
+      set.remove(o);
+      _groupsReadFailed = false;
+    }
     if (on ? !set.add(o) : !set.remove(o)) return;
     final m = o.module;
     if (m != null) {
@@ -233,7 +242,10 @@ class LayoutState extends ChangeNotifier {
   Future<void> _read() async {
     try {
       final text = await _fs!.readString(AppRoot.support, _name);
-      if (text == null) return;
+      if (text == null) {
+        _groupsReadFailed = false;
+        return;
+      }
       final j = jsonDecode(text) as Map<String, dynamic>;
       final pinned = <ModuleId>[];
       for (final n in (j['pinned'] as List? ?? const [])) {
@@ -265,8 +277,10 @@ class LayoutState extends ChangeNotifier {
       }
       // The card could be hidden before it was a block: hidden is the block switched off.
       if (j['setupHidden'] == true) _off.add(HomeBlock.setup);
+      _groupsReadFailed = false;
     } catch (_) {
-      // A damaged file is ignored; the defaults apply.
+      // A damaged or inaccessible layout might be the only saved record of Groups being off.
+      _groupsReadFailed = true;
     }
   }
 

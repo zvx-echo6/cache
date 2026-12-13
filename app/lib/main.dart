@@ -146,6 +146,7 @@ import 'weather/alert_notifier.dart';
 import 'weather/alert_watch.dart';
 import 'weather/background.dart';
 import 'weather/browser_notification.dart';
+import 'weather/desktop_alert_client.dart';
 import 'weather/foreground_updates.dart';
 import 'weather/weather_files.dart';
 import 'weather/live_core.dart';
@@ -390,6 +391,8 @@ class _CacheAppState extends State<CacheApp> {
       return null;
     },
     notifier: LocalAlertNotifier.instance,
+    desktopAlerts: plat.isWeb && isDesktopAlertOrigin(Uri.base) ? DesktopAlertClient(HttpTransport(),
+      canNotifyInTab: browserAlertPermissionGranted, notifyInTab: LocalAlertNotifier.instance.showDesktopNotice) : null,
     onPlacesChanged: () => appActions.publishWatch(),
     told: plat.isWeb ? ToldStore.appFs(_appFs) : ToldStore.lazy(() async => File('${await appSupportPath()}/alerts_told.json')),
   )..placeAlerts = placeAlerts;
@@ -489,7 +492,7 @@ class _CacheAppState extends State<CacheApp> {
   late final SharingState sharing = SharingState(
     // Groups switched off here: the engine starts with Groups off, before anything goes out. Switched on: nothing is given, and the
     // engine keeps what it saved (an Off it took but the switch had not shown yet is then brought to the switch, never undone here).
-    groupsOffAtStart: () => layout.modulesSeeded && !layout.optionalOn(OptionalModule.groups) ? true : null,
+    groupsOffAtStart: () => layout.groupsOffAtStart,
     announceLocation: () => location.enabled && location.fixIsCurrent() ? location.fix : null,
     policy: policy,
     supportDir: () async => Directory(await appSupportPath()),
@@ -1206,6 +1209,9 @@ class _CacheAppState extends State<CacheApp> {
     WidgetsBinding.instance.addObserver(_noRoutePushes);
     _backupSweeper.start();
     ModelDownloads.shared = modelDownloads;
+    // The route's elevation profile feeds the voice's crests and dips (Co-pilot and Rally): one reader of the elevation tiles.
+    nav.addListener(_voiceElevation);
+    routeElevation.addListener(_voiceElevation);
     // A download is named as its row in Models names it (the recommended list's name, once the list is read), not only while
     // Models is open: Settings says "Downloading Gemma 4 E2B", not the file name. Without the list, the file name without .gguf.
     modelDownloads.nameOf = (f) {
@@ -1764,8 +1770,16 @@ class _CacheAppState extends State<CacheApp> {
     }
   }
 
+  void _voiceElevation() {
+    final r = nav.route, prof = routeElevation.profile;
+    if (r == null || !nav.guiding || prof == null || routeElevation.loading) return;
+    nav.setVoiceElevation(prof, routeM: r.distanceM, key: '${r.routeId}:${identityHashCode(prof)}');
+  }
+
   @override
   void dispose() {
+    nav.removeListener(_voiceElevation);
+    routeElevation.removeListener(_voiceElevation);
     _recordingOwnerAlive = false;
     sharing.removeListener(_onSharingForRecording);
     sharing.removeListener(_onSharingForConnection);

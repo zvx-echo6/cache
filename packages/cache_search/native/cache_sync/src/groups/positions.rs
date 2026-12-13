@@ -46,6 +46,7 @@ struct SavedPositions {
 
 /// What a beat goes by ([`Inner::beat_snap`]).
 struct BeatSnap {
+    off_generation: u64,
     share: ShareState,
     precision: Precision,
     background: bool,
@@ -59,6 +60,8 @@ struct BeatSnap {
 #[derive(Default)]
 pub(super) struct Positions {
     groups: Mutex<HashMap<GroupId, PosGroup>>,
+    /// Incremented under the saved settings lock each time Groups turns off. A prepared send keeps the generation it was built in.
+    off_generation: AtomicU64,
     /// The phone's latest fix and when it was taken (Unix ms).
     fix: Mutex<Option<(Fix, u64)>>,
     /// The latest fix taken while Cache was open: what a group that was not given sharing while Cache is closed is told.
@@ -147,18 +150,21 @@ impl Inner {
         pg.retain(|id, _| s.get(id).is_some());
         let mut changed = pg.len() != before;
         for g in &s.groups {
-            let tags: Vec<MemberTag> = g.chain.head().members.iter().map(|m| member_tag(&m.dev)).collect();
+            let members = g.chain.head().members.iter().map(|m| m.dev);
             match pg.get_mut(&g.id()) {
                 Some(p) => {
                     let held = p.table.known().count();
-                    let before = p.table.others();
-                    let others = before.len();
-                    p.table.set_roster(tags);
+                    let before: HashSet<_> = p.table.others().iter().filter_map(|tag| p.table.member_key(tag).copied()).collect();
+                    p.table.set_members(members);
                     // A new member is owed this device's own record as it is now (an Off said before it came, too).
-                    for t in p.table.others().into_iter().filter(|t| !before.contains(t)) {
-                        p.beat.owe(t);
+                    let mut joined = false;
+                    for t in p.table.others() {
+                        if p.table.member_key(&t).is_some_and(|dev| !before.contains(dev)) {
+                            p.beat.owe(t);
+                            joined = true;
+                        }
                     }
-                    if p.table.others().len() > others {
+                    if joined {
                         // A member came: it has not been told where this device is (what was sent before it was in the group is not what it
                         // holds), so the own record is due again, a little later so the new member has taken the group by then.
                         p.beat.last = None;
@@ -174,7 +180,8 @@ impl Inner {
                 }
                 None => {
                     let seed = beat::slot_offset_ms(&g.id(), &self.device.public(), 1 << 40);
-                    let mut table = Table::new(me, tags);
+                    let mut table = Table::new(me, []);
+                    table.set_members(members);
                     // Every record is passed on with its member's own signature (and only then): see `positions_take`.
                     table.set_signed(true);
                     // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
@@ -205,7 +212,6 @@ impl Inner {
     fn positions_load(&self, g: &GroupState, table: &mut Table) -> usize {
         let gid = g.id();
         let Some(file) = self.positions_file(&gid) else { return 0 };
-        let devs: HashMap<MemberTag, PublicKey> = g.chain.head().members.iter().map(|m| (member_tag(&m.dev), m.dev)).collect();
         const PLAIN: usize = 4 + cache_groups::position::POSITION_LEN;
         let Ok(bytes) = std::fs::read(&file) else { return 0 };
         let Ok(saved) = serde_json::from_slice::<SavedPositions>(&bytes) else { return 0 };
@@ -217,7 +223,7 @@ impl Inner {
                 let pos = cache_groups::position::Position::from_bytes(raw[4..PLAIN].try_into().ok()?).ok()?;
                 let r = bundle::Record { tag: raw[..4].try_into().ok()?, pos };
                 let sig: bundle::RecordSig = raw[PLAIN..].try_into().ok()?;
-                bundle::record_signed_by(devs.get(&r.tag)?, &gid, &r, &sig).then_some((r, Some(sig)))
+                bundle::record_signed_by(table.member_key(&r.tag)?, &gid, &r, &sig).then_some((r, Some(sig)))
             })
             .collect();
         table.restore_signed(&records, self.code_now() / 1000)
@@ -360,6 +366,7 @@ impl Inner {
         let g = s.get(gid)?;
         let head = g.chain.head();
         Some(BeatSnap {
+            off_generation: self.groups.pos.off_generation.load(Ordering::Relaxed),
             share: s.share_state(gid, now),
             precision: g.location.precision,
             background: g.location.background,
@@ -398,6 +405,12 @@ impl Inner {
         // Taken again after the lookup (which waits): what is sent follows the choice, the precision and the members as they are now,
         // never as they were before it.
         let Some(snap) = self.beat_snap(&gid, now) else { return };
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::fs::read_to_string(self.dir.join("group-beat-assemble-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+            // Test hook: the beat waits here, between reading the members and making its bundles, and says so.
+            let _ = std::fs::write(self.dir.join("group-beat-assemble-waiting"), "");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
         let fix = self.groups.pos.fix_for(snap.background).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, _)| {
             if snap.precision == Precision::Approx {
                 // The cell is about 1.6 km across: no better accuracy is claimed.
@@ -427,7 +440,16 @@ impl Inner {
         let mut carried_own = false;
         let mut sends = Vec::new();
         for (tag, records) in out {
-            let Some((_, rid)) = snap.others.iter().find(|(t, _)| *t == tag) else { continue };
+            let Some((_, rid)) = snap.others.iter().find(|(t, _)| *t == tag) else {
+                // A member the beat picked that the members read before it do not list yet (added in between): a notice that sharing
+                // is off or paused stays owed to it, for the next beat.
+                if snap.share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag) {
+                    if let Some(p) = self.groups.pos.groups.lock().unwrap().get_mut(&gid) {
+                        p.beat.owe(tag);
+                    }
+                }
+                continue;
+            };
             // Each record goes with the signature of the member it is about: this device signs its own; the others' came with theirs
             // (the table passes on no record without one).
             let signed: Vec<(bundle::Record, bundle::RecordSig)> = records
@@ -442,16 +464,30 @@ impl Inner {
             self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
             let (share, precision, background) = (snap.share, snap.precision, snap.background);
+            let off_generation = snap.off_generation;
             // A notice that sharing is off or paused, for this member: it stays owed until the network takes it.
             let notice = share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag);
             sends.push(self.runtime.spawn(async move {
-                // Checked once more just before it goes: the choice, the precision and the recipient are still those it was made for.
-                let still = inner.beat_snap(&gid, now).is_some_and(|s| s.share == share && s.precision == precision && s.background == background && s.others.iter().any(|(t, _)| *t == tag));
+                // Checked just before it goes, and again at the moment each try goes out (one after a route was found too): the choice, the
+                // precision and the recipient are still those it was made for.
+                let i2 = inner.clone();
+                let check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    i2.beat_snap(&gid, now).is_some_and(|s| {
+                        s.off_generation == off_generation && s.share == share && s.precision == precision && s.background == background && s.others.contains(&(tag, rid))
+                    })
+                });
+                let still = check();
                 // Test hook: while this file names a device, the network takes no beat for it.
                 #[cfg(feature = "test-hooks")]
                 let still = still
                     && std::fs::read_to_string(inner.dir.join("group-beat-drop")).ok().and_then(|s| s.trim().parse::<PublicKey>().ok()).is_none_or(|d| member_tag(&d) != tag);
-                let ok = still && inner.net.group_send(rid, plain).await.is_ok();
+#[cfg(feature = "test-hooks")]
+                if let Some(ms) = std::fs::read_to_string(inner.dir.join("group-send-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+                    // Test hook: the send is held here, after it was checked and before it goes (as while a link comes up), and says so.
+                    let _ = std::fs::write(inner.dir.join("group-send-waiting"), "");
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                                let ok = still && inner.net.group_send_checked(rid, plain, check).await.is_ok();
                 if !ok && notice {
                     if let Some(p) = inner.groups.pos.groups.lock().unwrap().get_mut(&gid) {
                         p.beat.owe(tag);
@@ -489,14 +525,12 @@ impl Inner {
     pub(super) fn positions_take(&self, sender: &PublicKey, payload: &[u8]) {
         let pos = &self.groups.pos;
         let Ok(header) = bundle::peek_header(payload) else { return };
-        let gid = {
-            let s = self.groups.saved.lock().unwrap();
-            let Some(g) = s.groups.iter().find(|g| cache_groups::tag(&g.id()) == header.group && g.chain.head().member(sender).is_some()) else {
-                pos.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            g.id()
+        let s = self.groups.saved.lock().unwrap();
+        let Some(g) = s.groups.iter().find(|g| cache_groups::tag(&g.id()) == header.group && g.chain.head().member(sender).is_some()) else {
+            pos.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         };
+        let gid = g.id();
         let Ok((_, records)) = bundle::decode_any(payload) else {
             pos.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -506,21 +540,15 @@ impl Inner {
         // carries the signature of the member it is about, checked against that member's key in the roster. A record passed on without
         // one (an older Cache passes records on unsigned), or with one that does not check, is dropped: the member passing it on could
         // have made it up. A record from its own member with a signature that does not check is dropped too, so it is never passed on.
-        let records: Vec<(bundle::Record, Option<bundle::RecordSig>)> = {
-            let s = self.groups.saved.lock().unwrap();
-            let Some(g) = s.get(&gid) else { return };
-            let devs: HashMap<MemberTag, PublicKey> = g.chain.head().members.iter().map(|m| (member_tag(&m.dev), m.dev)).collect();
-            records
-                .into_iter()
-                .filter(|(r, sig)| match (sig, devs.get(&r.tag)) {
-                    (Some(sig), Some(dev)) => bundle::record_signed_by(dev, &gid, r, sig),
-                    (None, _) => r.tag == tag,
-                    (Some(_), None) => false,
-                })
-                .collect()
-        };
         let mut pg = pos.groups.lock().unwrap();
         let Some(p) = pg.get_mut(&gid) else { return };
+        let records: Vec<_> = records.into_iter().filter(|(r, sig)| {
+            let Some(dev) = p.table.member_key(&r.tag) else { return false };
+            g.chain.head().member(dev).is_some() && match sig {
+                Some(sig) => bundle::record_signed_by(dev, &gid, r, sig),
+                None => sender == dev,
+            }
+        }).collect();
         pos.received.fetch_add(1, Ordering::Relaxed);
         // The first word from a member, or the first after 30 minutes or more of silence (it was away, and may have missed a change: an
         // Off said to a few members, a pause): it is owed this device's own record as it is now.
@@ -568,6 +596,10 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         Some(_) => bail!("precision must be \"exact\" or \"approx\""),
     };
     let paused = opt_u64(args, "paused_until")?;
+    let only_if_paused = match args.get("only_if_paused") {
+        Some(value) => value.as_bool().ok_or_else(|| anyhow!("only_if_paused must be true or false"))?,
+        None => false,
+    };
     let background = match args.get("background") {
         None => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| anyhow!("background must be true or false"))?),
@@ -575,6 +607,12 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let now = inner.code_now() / 1000;
     {
         let mut s = inner.groups.saved.lock().unwrap();
+        // Compare under the same lock as the write. Another client may have stopped
+        // sharing since the caller last listed the groups.
+        if only_if_paused && !matches!(s.share_state(&gid, now), ShareState::Paused { .. }) {
+            drop(s);
+            return Ok(list_one(inner, &gid));
+        }
         let g = s.get_mut(&gid).ok_or_else(|| anyhow!("no such group"))?;
         if let Some(on) = on {
             g.location.on = on;
@@ -643,16 +681,19 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
     }
     let acc = args.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
-    if inner.groups.is_off() {
-        return Ok(json!({"ok": true, "ignored": "groups_off"}));
-    }
     let now = inner.code_now();
     // A time in the future is taken as now.
     let t = args.get("t").and_then(|v| v.as_u64()).unwrap_or(now).min(now);
     let fix = Some((Fix { lat: e7(lat), lon: e7(lon), accuracy: accuracy_class(acc) }, t));
-    *inner.groups.pos.fix.lock().unwrap() = fix;
-    if !background {
-        *inner.groups.pos.fg.lock().unwrap() = fix;
+    {
+        let settings = inner.groups.saved.lock().unwrap();
+        if settings.off {
+            return Ok(json!({"ok": true, "ignored": "groups_off"}));
+        }
+        *inner.groups.pos.fix.lock().unwrap() = fix;
+        if !background {
+            *inner.groups.pos.fg.lock().unwrap() = fix;
+        }
     }
     inner.groups.pos.bump();
     // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the fix was
@@ -692,9 +733,9 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         (members, s.share_state(&gid, now), g.location.precision, g.location.background)
     };
     let fix = inner.groups.pos.fix_for(background).filter(|(_, t)| now.saturating_sub(t / 1000) <= FIX_MAX_AGE_S);
-    let heard: HashMap<MemberTag, cache_groups::position::Position> = {
+    let heard: HashMap<PublicKey, cache_groups::position::Position> = {
         let pg = inner.groups.pos.groups.lock().unwrap();
-        pg.get(&gid).map(|p| p.table.known().map(|(t, pos)| (*t, *pos)).collect()).unwrap_or_default()
+        pg.get(&gid).map(|p| p.table.known().filter_map(|(t, pos)| Some((*p.table.member_key(t)?, *pos))).collect()).unwrap_or_default()
     };
     let mut rows = Vec::new();
     for dev in members {
@@ -723,7 +764,7 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
             rows.push(row);
             continue;
         }
-        let Some(p) = heard.get(&member_tag(&dev)) else { continue };
+        let Some(p) = heard.get(&dev) else { continue };
         let t = unix_time(p.t);
         let age = now.saturating_sub(t);
         rows.push(match p.state {
@@ -755,10 +796,11 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
             s.off = on;
             return Err(e);
         }
-    }
-    if !on {
-        *inner.groups.pos.fix.lock().unwrap() = None;
-        *inner.groups.pos.fg.lock().unwrap() = None;
+        if !on {
+            inner.groups.pos.off_generation.fetch_add(1, Ordering::Relaxed);
+            *inner.groups.pos.fix.lock().unwrap() = None;
+            *inner.groups.pos.fg.lock().unwrap() = None;
+        }
     }
     inner.place_unshared();
     inner.groups.pos.bump();

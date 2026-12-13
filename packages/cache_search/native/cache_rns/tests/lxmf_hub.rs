@@ -254,6 +254,19 @@ async fn a_member_who_is_not_linked_gets_the_group_paths() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlink_preserves_current_group_membership_and_later_roster_recovery() {
+    let (a, b) = members_pair().await;
+    a.node.set_former(&[b.key.public()]);
+    b.node.send_snapshot(&a.key.public(), b"current", T).await.expect("current group access survives unlink");
+    let mut former = row(&b.key);
+    former.2.clear();
+    a.node.set_members(&[former]);
+    let roster = b.node.request_member(&a.key.public(), GROUP_ROSTER_PATH, b"recovery", T).await.expect("roster recovery");
+    assert_eq!(roster, pattern(3000, 1));
+    assert!(a.node.member_groups(&b.key.public()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_is_refused_in_silence_off_the_group_paths() {
     let (ka, kb, kl) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
     // A: B is a member, L is linked. L lists A as linked too.
