@@ -318,7 +318,7 @@ impl Inner {
         let (dev, name, since) = match r.kind {
             ReqKind::Rename => (None, r.name.as_str(), 0),
             // For the membership the removal was asked about, and only while it stands (one that left and came back is another).
-            ReqKind::Remove => (dev, "", head.member(&dev?).map(|m| m.added_at).filter(|a| r.member_since.is_none_or(|s| s == *a))?),
+            ReqKind::Remove => (dev, "", head.member(&dev?).map(|m| m.added_at).filter(|a| r.member_since == Some(*a))?),
             _ => (dev, "", 0),
         };
         #[allow(unused_mut)]
@@ -345,7 +345,10 @@ impl Inner {
             let mut reqs = self.groups.requests.lock().unwrap();
             let before = reqs.len();
             for r in reqs.iter_mut() {
-                if r.state == ReqState::Pending && now >= r.expires {
+                // A removal card that does not say which membership it is about (saved, or sent, by a Cache from before removals said it)
+                // could otherwise remove a member that left and came back: it ends as expired, and the removal is asked again.
+                let unbound = r.kind == ReqKind::Remove && r.member_since.is_none();
+                if r.state == ReqState::Pending && (now >= r.expires || unbound) {
                     r.state = ReqState::Expired;
                     r.decided = Some(now);
                     done.push(r.clone());
@@ -768,7 +771,7 @@ impl Inner {
                 (ReqKind::Remove, Some(dev)) => {
                     // Only the membership the removal was asked about: one that left and came back since is not removed by it.
                     let now_since = self.groups.saved.lock().unwrap().get(&gid).and_then(|g| g.chain.head().member(&dev).map(|m| m.added_at));
-                    if r.member_since.is_some_and(|s| now_since.is_some_and(|n| n != s)) {
+                    if r.member_since.is_none() || now_since != r.member_since {
                         Err(anyhow!("that member left and came back since the removal was asked; ask again"))
                     } else {
                         remove_now(self, &json!({"group": r.group, "dev": dev.to_string()}), approval.as_ref()).map(|_| ())

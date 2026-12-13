@@ -3957,3 +3957,44 @@ fn a_member_added_while_a_beat_is_made_is_still_told_off() {
         x.close();
     }
 }
+
+/// A removal card saved by a Cache from before removals said which membership they are about is not answered with a yes after the
+/// update: it ends as expired, so it can never remove a member that left and came back.
+#[test]
+fn a_removal_card_from_before_it_named_the_membership_ends_as_expired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let join = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("C holds the join", 60, || pending_at(&c, &join));
+    call(&c, "group_join_answer", json!({"request": join, "approve": true}));
+    wait("D is in", 60, || group_of(&d, &g).is_some() && members_of(&b, &g) == 4);
+    let d_id = id_of(&d);
+    let req = call(&a, "group_remove", json!({"group": g, "dev": d_id}))["request"].as_str().unwrap().to_string();
+    wait("B holds the removal", 60, || pending_at(&b, &req));
+    // B's card as an older Cache saved it: no membership named.
+    b.close();
+    let file = tmp.path().join("b/group-requests.json");
+    let mut rows: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let mut found = false;
+    for r in rows.as_array_mut().unwrap() {
+        if r["id"] == req.as_str() {
+            found = r.as_object_mut().unwrap().remove("member_since").is_some();
+        }
+    }
+    assert!(found, "B kept the membership the removal is about");
+    std::fs::write(&file, serde_json::to_vec(&rows).unwrap()).unwrap();
+    let b = engine_on(&tmp.path().join("b"), "Phone", hub);
+    assert!(!pending_at(&b, &req), "the card ends as expired");
+    let r = call(&b, "group_join_answer", json!({"request": req, "approve": true}));
+    assert_eq!(r["state"], "expired", "{r}");
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    assert_eq!((members_of(&a, &g), members_of(&b, &g)), (4, 4), "D is still a member");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
