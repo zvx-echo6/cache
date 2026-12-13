@@ -300,7 +300,7 @@ pub trait Transport: Send + Sync + 'static {
         None
     }
     /// The devices of the groups this device is in, each with its public identity and its groups: who may use the group paths
-    /// without being linked. The whole list each time; kept to give a Reticulum node that starts again.
+    /// without being linked. An empty group list means roster recovery only for a former member in retained history.
     fn group_set_members(&self, _rows: Vec<GroupMemberRow>) {}
     /// Devices that just left a roster and must still be reached by this device's own requests (told they were removed, or handed a
     /// leave note): not members, so nothing they send is answered. The whole list each time.

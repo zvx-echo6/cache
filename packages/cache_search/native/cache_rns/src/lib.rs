@@ -92,6 +92,9 @@ impl std::error::Error for Unlisted {}
 
 /// What a device answers to the hello of a device it used to be linked with and is not linked with now.
 pub const NOT_LINKED: &[u8] = b"not linked";
+/// This peer was unlinked but still has authenticated group access. Linked requests see the unlink;
+/// member requests proceed under the current roster or recovery-only policy.
+const GROUP_ONLY: &[u8] = b"group only";
 
 /// The text of the error a request fails with when the hello was answered [`NOT_LINKED`]: the caller looks for it
 /// (see [`is_not_linked`]).
@@ -355,7 +358,7 @@ pub type GroupId = [u8; 16];
 /// A member's Reticulum public identity (X25519 then Ed25519 public keys, 64 bytes): what an LXMF message is addressed to
 /// and verified against.
 pub type Rid = [u8; 64];
-/// One device of a group roster: its device key, its Reticulum identity and the groups it is in.
+/// A device's key, Reticulum identity and current groups. An empty group list in the membership table permits only roster recovery.
 pub type MemberRow = (PublicKey, Rid, Vec<GroupId>);
 /// The request paths a [`Asker::Member`] may use, all of them under this prefix. The caller lists them in [`Config::paths`].
 pub const GROUP_PATH_PREFIX: &str = "/cache/group/";
@@ -1076,7 +1079,7 @@ impl SetupContext {
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 Ok(rtt.millis())
             },
-            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED) => {
+            Ok(Ok((reply, _))) if unpack_bin(reply.clone()).is_ok_and(|b| b == NOT_LINKED || b == GROUP_ONLY) => {
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=11u64,phaseCode=6u64,outcomeCode=2u64,reasonCode=63u64,rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 bail!(NOT_LINKED_ERROR)
@@ -1908,7 +1911,12 @@ impl RnsNode {
                                         Some(&b"ok"[..])
                                     } else if s.former.contains(device.as_bytes()) {
                                         _verdict=ProviderVerdict::FormerPeerNotLinked;
-                                        Some(NOT_LINKED)
+                                        if s.members.contains_key(device.as_bytes()) {
+                                            s.verified_members.insert(token.link_id, (*device.as_bytes(), id));
+                                            Some(GROUP_ONLY)
+                                        } else {
+                                            Some(NOT_LINKED)
+                                        }
                                     } else if s.members.contains_key(device.as_bytes()) {
                                         // Not linked, but in a group roster: the hello is answered, and the link may use the group paths only.
                                         _verdict=ProviderVerdict::MemberAccepted;
@@ -1948,7 +1956,7 @@ impl RnsNode {
                                 let s = state.lock().unwrap();
                                 verified_device(&s, &token.link_id, identity)
                                     .map(Asker::Linked)
-                                    .or_else(|| verified_member(&s, &token.link_id, identity).map(Asker::Member))
+                                    .or_else(|| verified_member(&s, &token.link_id, identity, &name).map(Asker::Member))
                                     .unwrap_or(Asker::Unlinked)
                             };
                             // A member may use the group paths only (blob windows of a group's items are not served yet): anything else is refused
@@ -3085,7 +3093,7 @@ impl RnsNode {
     async fn request_member_inner(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<Vec<u8>> {
         let rid = {
             let s = self.state.lock().unwrap();
-            s.members.get(member.as_bytes()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
+            s.members.get(member.as_bytes()).filter(|m| !m.groups.is_empty()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
         }
         .ok_or_else(|| anyhow!("not a group member"))?;
         let identity_hash = PublicIdentityMaterial::from_bytes(rid).identity_hash();
@@ -3107,7 +3115,8 @@ impl RnsNode {
                     .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
                     .await
                     .map_err(|e| anyhow::Error::new(Unlisted).context(format!("no hello answer: {e:?}")))?;
-                if unpack_bin(hello.0)? != b"ok" {
+                let answer = unpack_bin(hello.0)?;
+                if answer != b"ok" && !(path.starts_with(GROUP_PATH_PREFIX) && answer == GROUP_ONLY) {
                     return Err(Unlisted.into());
                 }
                 hello_pending.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3549,7 +3558,9 @@ fn member_table(rows: &[MemberRow]) -> MemberTables {
     let mut table = HashMap::new();
     let mut by_delivery = HashMap::new();
     for (dev, rid, groups) in rows {
-        by_delivery.insert(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*rid)), *dev.as_bytes());
+        if !groups.is_empty() {
+            by_delivery.insert(lxmf::delivery_hash(&PublicIdentityMaterial::from_bytes(*rid)), *dev.as_bytes());
+        }
         table.insert(*dev.as_bytes(), MemberInfo { rid: *rid, groups: groups.clone() });
     }
     (table, by_delivery)
@@ -3557,9 +3568,10 @@ fn member_table(rows: &[MemberRow]) -> MemberTables {
 
 /// The member (not linked) whose hello checked out on `link`, if it still does: the identity on the link is the one the hello was
 /// for, and the device is still a member and still not linked.
-fn verified_member(s: &State, link: &LinkId, identity: Option<IdentityHash>) -> Option<PublicKey> {
+fn verified_member(s: &State, link: &LinkId, identity: Option<IdentityHash>, path: &str) -> Option<PublicKey> {
     let (device, hello_id) = s.verified_members.get(link)?;
-    if identity != Some(*hello_id) || s.peers.contains(device) || !s.members.contains_key(device) {
+    let member = s.members.get(device)?;
+    if identity != Some(*hello_id) || s.peers.contains(device) || (member.groups.is_empty() && path != GROUP_ROSTER_PATH) {
         return None;
     }
     PublicKey::from_bytes(device).ok()
@@ -4079,6 +4091,23 @@ mod link_via_now_tests {
         assert_eq!(current_link_via(&s, &peer), Some(Via::Entry("e1".into())));
         s.link_to.remove(&peer);
         assert_eq!(current_link_via(&s, &peer), None);
+    }
+
+    #[test]
+    fn roster_recovery_only_devices_have_no_lxmf_delivery_entry() {
+        let device = SecretKey::generate();
+        let rid = rid_for(&device);
+        let (members, delivery) = member_table(&[(device.public(), rid, Vec::new())]);
+        assert!(delivery.is_empty());
+        let link = LinkId::new([1; 16]);
+        let identity = identity_hash_for(&device);
+        let mut state = State { members, ..State::default() };
+        state.verified_members.insert(link, (*device.public().as_bytes(), identity));
+        assert_eq!(verified_member(&state, &link, Some(identity), GROUP_ROSTER_PATH), Some(device.public()));
+        assert_eq!(verified_member(&state, &link, Some(identity), GROUP_SNAPSHOT_PATH), None);
+        assert_eq!(verified_member(&state, &link, None, GROUP_ROSTER_PATH), None);
+        let (_, delivery) = member_table(&[(device.public(), rid, vec![[1; 16]])]);
+        assert_eq!(delivery.len(), 1);
     }
 
     #[test]

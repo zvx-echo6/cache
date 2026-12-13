@@ -751,6 +751,7 @@ fn a_member_removes_a_device_which_drops_the_group_and_is_refused_after() {
     let (d_id, b_id) = (id_of(&d), id_of(&b));
     let dfile = tmp.path().join("d/groups.json");
     let before_removal = std::fs::read(&dfile).unwrap();
+    let old = key_at(&d, &g, 0).unwrap();
     // A device cannot remove itself that way, nor a device that is not in the group.
     let e = a.call("test_group_remove_now", &json!({"group": g, "dev": id_of(&a)})).unwrap_err().to_string();
     assert!(e.contains("leave"), "{e}");
@@ -779,21 +780,18 @@ fn a_member_removes_a_device_which_drops_the_group_and_is_refused_after() {
     assert_eq!(key_at(&b, &g, 1).unwrap(), k1);
     assert_eq!(key_at(&c, &g, 1).unwrap(), k1);
 
-    // D, as it was before it was told (its saved file put back), is refused: the others no longer take it for a member, and what
-    // was made after the removal cannot be opened with what D holds.
+    // Restore D's pre-removal state. Its authenticated roster recovery must revoke that
+    // stale membership without giving D the rotated key or access to later content.
     d.close();
     std::fs::write(&dfile, before_removal).unwrap();
     let d = engine(&tmp.path().join("d"), "Dancer");
-    assert_eq!(group_of(&d, &g).unwrap()["version"], 4, "D is back to what it knew");
-    for path in ["/cache/group/roster", "/cache/group/key"] {
-        let r = call(&d, "test_group_raw", json!({"peer": b_id, "path": path, "body": {"group": g, "epoch": 1}}));
-        assert_eq!(r["ok"], false, "{path}: {r}");
-    }
+    let r = call(&d, "test_group_raw", json!({"peer": b_id, "path": "/cache/group/key", "body": {"group": g, "epoch": 1}}));
+    assert_eq!(r["ok"], false, "a former member got a key reply");
+    wait("the restored unlinked device learns that its membership ended", 120, || group_of(&d, &g).is_none());
     let sealed = seal(&k1, b"item-1", b"meet at the lake");
     assert_eq!(open(&key_at(&b, &g, 1).unwrap(), b"item-1", &sealed).as_deref(), Some(&b"meet at the lake"[..]));
     assert_eq!(open(&key_at(&c, &g, 1).unwrap(), b"item-1", &sealed).as_deref(), Some(&b"meet at the lake"[..]));
     assert!(key_at(&d, &g, 1).is_none(), "D never got the new key");
-    let old = key_at(&d, &g, 0).unwrap();
     assert!(open(&old, b"item-1", &sealed).is_none(), "the old key does not open what was sealed after the removal");
     assert_ne!(old.key, k1.key);
     // Items sealed before the removal still open for the others with the old key they kept.
@@ -1365,7 +1363,11 @@ fn a_removal_notice_survives_a_restart_and_reaches_a_device_that_comes_back_hour
     skew(&a, 3 * HOUR_MS);
     wait("A tried and failed", 120, || owes(&a, "gone", &d_id).is_some_and(|x| x["tries"].as_u64() > n2["tries"].as_u64()));
     assert!(group_of(&a, &g).is_some());
-    // D comes back (it still holds the group as it was) and, hours after, A's next try reaches it.
+    // Only A can deliver the farewell here. A separate test covers D recovering by pulling its roster.
+    b.close();
+    c.close();
+    std::fs::write(tmp.path().join("d/group-roster-pull-unavailable"), b"").unwrap();
+    // D comes back with its stale group, and A retries the persisted notice.
     let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
     assert!(group_of(&d, &g).is_some_and(|x| x["version"] == 4), "D is stale");
     skew(&a, 9 * HOUR_MS);
@@ -1373,7 +1375,7 @@ fn a_removal_notice_survives_a_restart_and_reaches_a_device_that_comes_back_hour
     wait("A's notice is done", 60, || owes(&a, "gone", &d_id).is_none());
     assert!(d.call("group_positions", &json!({"group": g})).is_err());
     assert!(!std::fs::read_to_string(tmp.path().join("d/groups.json")).unwrap_or_default().contains(&g));
-    for x in [a, b, c, d] {
+    for x in [a, d] {
         x.close();
     }
 }
@@ -4447,3 +4449,5 @@ fn an_unreadable_saved_groups_file_keeps_the_events_owed_for_its_groups() {
         x.close();
     }
 }
+
+include!("support/groups_removal_attribution.rs");

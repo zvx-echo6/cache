@@ -285,7 +285,7 @@ pub(crate) struct Groups {
     events: Mutex<HashMap<GroupId, VecDeque<Event>>>,
     /// The names devices that joined gave, as members told of it (device id to name); advisory, for events.
     hints: Mutex<HashMap<String, String>>,
-    /// Devices a member said it removed (device id to the member that did it), told with the roster notice: advisory, for the log.
+    /// Removal hints keyed by group and device, for attribution when the corresponding roster arrives.
     removed_hints: Mutex<HashMap<String, String>>,
     /// Groups this device was taken out of (the group is gone with its log, so the fact is kept here, in memory, for the notification).
     gone: Mutex<Vec<(GroupId, String, u64, String)>>,
@@ -302,7 +302,7 @@ pub(crate) struct Groups {
     roster_unread: bool,
     /// `group-local.json`: the requests this device made, the groups it was taken out of, and who removed whom, kept across a restart.
     local_file: PathBuf,
-    /// Devices removed from a group and the member that removed each (device id to member id), told to a member that learns of it by its roster.
+    /// Removal attribution keyed by group and device, given only to members of that group.
     removed_log: Mutex<HashMap<String, String>>,
     /// What this device still owes other devices (a roster notice, a key, a farewell, a leave note), kept in `group-notices.json`
     /// and tried again for 7 days ([`cache_groups::notices`]). The devices a farewell or a leave note is owed to stay reachable for
@@ -373,6 +373,12 @@ struct SavedInvites {
     out: Vec<InviteOut>,
     #[serde(default, rename = "in")]
     ins: Vec<InviteIn>,
+}
+
+/// The key for advisory removal attribution in memory and in group-local.json. Device IDs have no slash.
+/// Legacy device-only keys carry no group and consequently cannot match a scoped lookup.
+fn removal_key(group: &GroupId, dev: &str) -> String {
+    format!("{}/{dev}", hex(group))
 }
 
 /// Something that happened to a group's members.
@@ -1228,7 +1234,18 @@ impl Inner {
             for g in &s.groups {
                 for m in &g.chain.head().members {
                     if m.dev != me {
-                        rows.entry(m.dev).or_insert((m.rid, Vec::new())).1.push(g.id());
+                        let row = rows.entry(m.dev).or_insert_with(|| (m.rid, Vec::new()));
+                        row.0 = m.rid;
+                        row.1.push(g.id());
+                    }
+                }
+                // Empty group lists identify a device for roster recovery only. Once its departure falls
+                // out of retained history there is no farewell to serve and this permission disappears.
+                for roster in g.chain.rosters().iter().rev().skip(1) {
+                    for m in &roster.members {
+                        if m.dev != me {
+                            rows.entry(m.dev).or_insert_with(|| (m.rid, Vec::new()));
+                        }
                     }
                 }
             }
@@ -1257,6 +1274,10 @@ impl Inner {
     /// Asks `from` (a linked device or a member) for the rosters of `group`, checks them with the chain rules and adopts the winner.
     /// Whether this device's roster changed. A fetch for the group already running ends at once (`false`).
     pub(crate) async fn fetch_roster(self: &Arc<Self>, group: GroupId, from: &str) -> Result<bool> {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("group-roster-pull-unavailable").exists() {
+            bail!("test: outbound roster request unavailable");
+        }
         if !self.groups.fetching.lock().unwrap().insert(group) {
             return Ok(false);
         }
@@ -1273,7 +1294,7 @@ impl Inner {
                 if h.len() >= HINTS_MAX {
                     h.clear();
                 }
-                h.insert(d.clone(), b.clone());
+                h.insert(removal_key(&group, d), b.clone());
             }
         }
         let adopted = self.adopt_rosters(group, &got.rosters, &got.proofs)?;
@@ -1521,7 +1542,13 @@ impl Inner {
                 }
                 // Who removed the devices that were in this group and are not listed any more, as far as this device knows (advisory,
                 // for the other's log): never a device removed from another group.
-                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter(|(d, _)| d.parse::<PublicKey>().is_ok_and(|d| g.chain.head().member(&d).is_none() && g.chain.rosters().iter().any(|r| r.member(&d).is_some()))).map(|(d, b)| (d.clone(), b.clone())).collect();
+                let prefix = removal_key(&gid, "");
+                let removed: HashMap<String, String> = self.groups.removed_log.lock().unwrap().iter().filter_map(|(key, by)| {
+                    let dev = key.strip_prefix(&prefix)?;
+                    let id = dev.parse::<PublicKey>().ok()?;
+                    (g.chain.head().member(&id).is_none() && g.chain.rosters().iter().any(|r| r.member(&id).is_some()))
+                        .then(|| (dev.to_string(), by.clone()))
+                }).collect();
                 Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed, "proofs": g.proofs, "names": names_to_give(g, &self.device.public(), &my_name)}))?)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
@@ -1972,13 +1999,13 @@ impl Inner {
     }
 
     /// Keeps who removed `dev` (kept across a restart), so a member that only learns of the removal from a roster can still say "removed".
-    pub(super) fn note_removed(&self, dev: &str, by: &str) {
+    fn note_removed(&self, group: &GroupId, dev: &str, by: &str) {
         {
             let mut l = self.groups.removed_log.lock().unwrap();
             if l.len() >= 200 {
                 l.clear();
             }
-            l.insert(dev.to_string(), by.to_string());
+            l.insert(removal_key(group, dev), by.to_string());
         }
         self.save_local();
     }
@@ -2004,9 +2031,9 @@ impl Inner {
             }
         }
         // A member that was removed (a member told this device so) is "removed", by that member; any other that is gone, "left".
-        let removed_by = if kind == "left" { self.groups.removed_hints.lock().unwrap().remove(dev) } else { None };
+        let removed_by = if kind == "left" { self.groups.removed_hints.lock().unwrap().remove(&removal_key(&group, dev)) } else { None };
         if let Some(by) = &removed_by {
-            self.note_removed(dev, by);
+            self.note_removed(&group, dev, by);
         }
         let me = self.device.public().to_string();
         let (logged, by_me) = match (&removed_by, kind) {
@@ -2451,8 +2478,8 @@ fn remove_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
         inner.groups.save(&s)?;
         (version, epoch, gone, rotated)
     };
-    inner.groups.removed_hints.lock().unwrap().insert(dev.to_string(), me.to_string());
-    inner.note_removed(&dev.to_string(), &me.to_string());
+    inner.groups.removed_hints.lock().unwrap().insert(removal_key(&gid, &dev.to_string()), me.to_string());
+    inner.note_removed(&gid, &dev.to_string(), &me.to_string());
     inner.finish_change(gid, gone, rotated);
     Ok(json!({"ok": true, "version": version, "epoch": epoch}))
 }
@@ -2520,7 +2547,7 @@ impl Inner {
             (g.keys.current().cloned(), head.version, head.members.iter().filter(|m| m.dev != me).map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect::<Vec<_>>())
         };
         // The members this device removed (not the ones that left) are told to the others, so their log says "removed".
-        let removed: Vec<String> = { let h = self.groups.removed_hints.lock().unwrap(); gone.iter().map(|m| m.dev.to_string()).filter(|d| h.get(d).is_some_and(|by| *by == me.to_string())).collect() };
+        let removed: Vec<String> = { let h = self.groups.removed_hints.lock().unwrap(); gone.iter().map(|m| m.dev.to_string()).filter(|d| h.get(&removal_key(&gid, d)).is_some_and(|by| *by == me.to_string())).collect() };
         let info = (!removed.is_empty()).then(|| json!({"removed": removed}));
         self.spend_admissions(&gid, &gone.iter().map(|m| m.dev).collect::<Vec<_>>());
         for m in &gone {
@@ -2738,7 +2765,7 @@ impl Inner {
                         if h.len() >= HINTS_MAX {
                             h.clear();
                         }
-                        h.insert(d.clone(), asker.to_string());
+                        h.insert(removal_key(&gid, d), asker.to_string());
                     }
                 }
                 // The rosters first: the key is bound to the newest, and the sender must be listed there.
