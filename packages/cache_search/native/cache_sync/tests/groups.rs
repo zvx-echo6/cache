@@ -31,6 +31,22 @@ fn engine_on(dir: &Path, name: &str, hub: String) -> SyncEngine {
     SyncEngine::open(cfg).unwrap()
 }
 
+#[test]
+fn conditional_resume_preserves_a_stop_written_after_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = engine(tmp.path(), "Phone");
+    let g = call(&a, "group_create", json!({"name": "Family"}))["group"].clone();
+    let pause = json!({"group": g, "on": true, "paused_until": u64::MAX});
+    let resume = json!({"group": g, "on": true, "paused_until": null, "only_if_paused": true});
+    assert_eq!(call(&a, "group_set_location", pause.clone())["location"]["state"], "paused");
+    assert_eq!(call(&a, "group_set_location", resume.clone())["location"]["state"], "sharing");
+    call(&a, "group_set_location", pause);
+    assert_eq!(call(&a, "groups", json!({}))["groups"][0]["location"]["state"], "paused");
+    call(&a, "group_set_location", json!({"group": g, "on": false, "paused_until": null}));
+    assert_eq!(call(&a, "group_set_location", resume)["location"]["state"], "off");
+    assert_eq!(call(&a, "groups", json!({}))["groups"][0]["location"]["state"], "off");
+}
+
 /// Links `b` (called `b_name`) to `a` (called `a_name`) by a code; returns (a's id, b's id).
 fn link(a: &SyncEngine, b: &SyncEngine, a_name: &str, b_name: &str) -> (String, String) {
     let code = call(a, "link_code", json!({}))["code"].as_str().unwrap().to_string();

@@ -657,8 +657,9 @@ class SharingState extends ChangeNotifier {
   /// What this device shares with [group]; what is left out stays as it was. [pausedUntil] pauses until that time; [clearPause] ends
   /// a pause (with [pausedUntil] set, the pause wins). Answers the setting as it is now.
   /// [background]: whether positions go to the group while Cache is closed ("Yes, keep sharing") or only while it is open.
-  Future<GroupSharing> setGroupLocation(String group, {bool? on, GroupPrecision? precision, DateTime? pausedUntil, bool clearPause = false, bool? background}) async {
+  Future<GroupSharing> setGroupLocation(String group, {bool? on, GroupPrecision? precision, DateTime? pausedUntil, bool clearPause = false, bool? background, bool onlyIfPaused = false}) async {
     final r = await _call('group_set_location', {
+      if (onlyIfPaused) 'only_if_paused': true,
       'group': group,
       'on': ?on,
       'background': ?background,

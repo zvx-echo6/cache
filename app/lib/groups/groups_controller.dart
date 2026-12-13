@@ -523,7 +523,7 @@ class GroupsController extends ChangeNotifier {
       // No await between this check and the write: a Stop tapped here before it is seen.
       if (_heldAll > began) return;
       if ((_heldAt[g.id] ?? 0) > began) continue;
-      await setOn(g.id, on: true);
+      await _then(sharing.setGroupLocation(g.id, on: true, clearPause: true, onlyIfPaused: true));
     }
   }
 

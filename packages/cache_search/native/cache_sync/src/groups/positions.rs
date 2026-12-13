@@ -594,6 +594,10 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         Some(_) => bail!("precision must be \"exact\" or \"approx\""),
     };
     let paused = opt_u64(args, "paused_until")?;
+    let only_if_paused = match args.get("only_if_paused") {
+        Some(value) => value.as_bool().ok_or_else(|| anyhow!("only_if_paused must be true or false"))?,
+        None => false,
+    };
     let background = match args.get("background") {
         None => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| anyhow!("background must be true or false"))?),
@@ -601,6 +605,12 @@ pub(super) fn set_location(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let now = inner.code_now() / 1000;
     {
         let mut s = inner.groups.saved.lock().unwrap();
+        // Compare under the same lock as the write. Another client may have stopped
+        // sharing since the caller last listed the groups.
+        if only_if_paused && !matches!(s.share_state(&gid, now), ShareState::Paused { .. }) {
+            drop(s);
+            return Ok(list_one(inner, &gid));
+        }
         let g = s.get_mut(&gid).ok_or_else(|| anyhow!("no such group"))?;
         if let Some(on) = on {
             g.location.on = on;

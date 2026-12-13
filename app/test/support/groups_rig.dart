@@ -141,6 +141,9 @@ class GroupsFake extends FakeSync {
         await super.call(method, args);
         final g = _group(args['group']);
         final loc = Map<String, Object?>.of(g['location']! as Map<String, Object?>);
+        if (args['only_if_paused'] == true && _shown(loc)['state'] != 'paused') {
+          return {'ok': true, 'group': args['group'], 'location': _shown(loc)};
+        }
         if (args['on'] == true) loc['state'] = 'sharing';
         if (args['on'] == false) loc['state'] = 'off';
         if (args['precision'] != null) loc['precision'] = args['precision'];

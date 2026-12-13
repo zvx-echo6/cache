@@ -756,6 +756,22 @@ void main() {
     expect(GroupJoin.fromJson({'ok': true, 'group': 'g1', 'already_member': true}).alreadyMember, isTrue);
   });
 
+  testWidgets('Resume all preserves a Stop between its final list and write', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final row = g.fake.add('g1', 'Family', state: 'paused', pausedUntil: DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000);
+    await g.start(tester);
+    var stopped = false;
+    g.fake.before = (method, args) async {
+      if (method != 'group_set_location') return;
+      stopped = true;
+      row['location'] = {...row['location']! as Map<String, Object?>, 'state': 'off', 'paused_until': null};
+    };
+    await tester.runAsync(g.groups.resumeAll);
+    expect(stopped, isTrue);
+    expect((row['location']! as Map)['state'], 'off');
+    await g.dispose(tester);
+  });
+
   testWidgets('Resume all resumes a group only while it is still paused when its turn comes: a newer Pause, Stop or pause over all wins', (tester) async {
     final g = await GroupsRig.create(tester);
     final until = DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000;
