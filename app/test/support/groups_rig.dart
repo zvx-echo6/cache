@@ -35,6 +35,11 @@ class GroupsFake extends FakeSync {
   String? joinGivesGroup;
   bool? joinAlreadyFlag;
 
+  /// The `admission` a join answer carries (null: an engine that does not say), and the group's latest admission as the engine holds it
+  /// (null: the same as the answer's). A `group_leave` with an `admission` other than the latest keeps the group and answers `kept`.
+  int? joinAdmission;
+  int? latestAdmission;
+
   /// What `group_invite_code` gives: the code, and the anchor (null: an engine without it).
   String inviteCode = 'CACHE-AAAA-BBBB-CCCC-DDDD';
   String? inviteAnchor;
@@ -214,7 +219,7 @@ class GroupsFake extends FakeSync {
         // A join that takes a while (the inviter confirms): held until the test lets it go.
         if (args['join'] == true && holdJoin != null) await holdJoin!.future;
         // An invite to a group this device is in already: the engine gives that group back.
-        if (args['join'] == true && joinGivesGroup != null) return {'ok': true, 'group': joinGivesGroup, 'already_member': ?joinAlreadyFlag};
+        if (args['join'] == true && joinGivesGroup != null) return {'ok': true, 'group': joinGivesGroup, 'already_member': ?joinAlreadyFlag, 'admission': ?joinAdmission};
         if (args['join'] == true && changeWaits) return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family'};
         if (args['join'] == true) {
           final id = 'joined${groups.length}';
@@ -223,12 +228,13 @@ class GroupsFake extends FakeSync {
             {'dev': 'me', 'name': 'Test phone', 'admin': false, 'added_at': 1700000000000, 'this_device': true},
           ]);
           invites.clear();
-          return {'ok': true, 'group': id};
+          return {'ok': true, 'group': id, 'admission': ?joinAdmission};
         }
         invites.clear();
         return {'ok': true};
       case 'group_leave':
         await super.call(method, args);
+        if (args['admission'] != null && args['admission'] != (latestAdmission ?? joinAdmission)) return {'ok': true, 'kept': true};
         groups.removeWhere((g) => g['group'] == args['group']);
         bump();
         return {'ok': true};

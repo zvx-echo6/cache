@@ -263,11 +263,26 @@ class GroupsController extends ChangeNotifier {
   /// A group's activity, newest first.
   Future<List<ActivityEntry>> activity(String group) => sharing.groupActivity(group: group);
 
-  Future<void> leave(String group) {
+  /// True: the engine kept the group ([admission] was no longer its latest one: another way in let this device in meanwhile).
+  Future<bool> leave(String group, {int? admission}) async {
     _held(group);
     leftGroups.add(group);
-    _hideDecided({group});
-    return _then(sharing.leaveGroup(group));
+    if (admission == null) {
+      _hideDecided({group});
+      return _then(sharing.leaveGroup(group));
+    }
+    var kept = false;
+    try {
+      kept = await sharing.leaveGroup(group, admission: admission);
+      if (kept) {
+        leftGroups.remove(group);
+      } else {
+        _hideDecided({group});
+      }
+    } finally {
+      await refresh();
+    }
+    return kept;
   }
 
   /// Ids of answered requests of a group this device left or was removed from: the engine keeps them for an hour, and they must not show

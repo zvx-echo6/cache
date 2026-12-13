@@ -644,7 +644,10 @@ class SharingState extends ChangeNotifier {
   }
 
   /// Leaves [group]: dropped here at once.
-  Future<void> leaveGroup(String group) => _call('group_leave', {'group': group});
+  /// With [admission] (from the join reply), the engine leaves only while that is still the group's latest admission; otherwise it
+  /// keeps the group and answers `kept`. True: the group was kept.
+  Future<bool> leaveGroup(String group, {int? admission}) async =>
+      (await _call('group_leave', {'group': group, 'admission': ?admission}))['kept'] == true;
 
   /// Takes [dev] out of [group] (the app asks for the screen lock first): done at once when no other member could answer, else a
   /// request the others answer.

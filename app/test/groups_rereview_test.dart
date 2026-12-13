@@ -932,6 +932,63 @@ void main() {
     await g.dispose(tester);
   });
 
+  // Cancel during the refresh after an invite join; [letInMeanwhile] lets the device into g9 another way (a newer admission) first.
+  Future<GroupsRig> cancelDuringRefresh(WidgetTester tester, {int? admission, bool letInMeanwhile = false}) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
+    g.fake.name = 'Matt\'s Pixel';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refresh);
+    g.fake.joinGivesGroup = 'g9';
+    g.fake.joinAdmission = admission;
+    final refreshing = Completer<void>();
+    var answered = false;
+    g.fake.before = (method, args) async {
+      if (method == 'group_answer') answered = true;
+      if (method == 'groups' && answered && !refreshing.isCompleted) await refreshing.future;
+    };
+    await show(tester, g, GroupInviteGate(env: g.env, child: const Scaffold(body: Text('page'))));
+    await tester.tap(find.text('Join'));
+    await g.settle(tester);
+    await tester.tap(find.text('Cancel'));
+    await g.settle(tester);
+    if (letInMeanwhile) {
+      // An approved join request let the device in as well: a newer admission, and the group is listed.
+      g.fake.latestAdmission = (admission ?? 0) + 1;
+      g.fake.add('g9', 'Family', admin: false, who: [
+        {'dev': 'adm', 'name': 'Matt\'s Pixel', 'admin': true, 'added_at': 1700000000000, 'this_device': false},
+        {'dev': 'me', 'name': 'Test phone', 'admin': false, 'added_at': 1700000000000, 'this_device': true},
+      ]);
+    }
+    refreshing.complete();
+    await g.settle(tester);
+    await g.settle(tester);
+    return g;
+  }
+
+  testWidgets('Cancel during the refresh passes the join\'s admission to group_leave', (tester) async {
+    final g = await cancelDuringRefresh(tester, admission: 7);
+    expect(g.fake.argsOf['group_leave']!.single, {'group': 'g9', 'admission': 7});
+    await g.dispose(tester);
+  });
+
+  testWidgets('Cancel during the refresh: the engine keeps the group a newer admission let in, and the app keeps it listed', (tester) async {
+    final g = await cancelDuringRefresh(tester, admission: 7, letInMeanwhile: true);
+    expect(g.fake.argsOf['group_leave']!.single['admission'], 7);
+    expect(g.env.groups.groups.map((x) => x.id), contains('g9'), reason: 'kept: the group stays listed');
+    expect(g.env.groups.leftGroups, isNot(contains('g9')), reason: 'kept: no left message');
+    expect(find.text(inviteCancelUndoFailed('Family')), findsNothing);
+    expect(find.byType(GroupPage), findsNothing);
+    await g.dispose(tester);
+  });
+
+  testWidgets('Cancel during the refresh with a reply that has no admission leaves as before', (tester) async {
+    final g = await cancelDuringRefresh(tester);
+    expect(g.fake.argsOf['group_leave']!.single, {'group': 'g9'}, reason: 'no admission sent');
+    expect(g.env.groups.leftGroups, contains('g9'));
+    await g.dispose(tester);
+  });
+
   testWidgets('an invite from a linked device that is the group\'s only member does not promise another member\'s yes', (tester) async {
     for (final members in [1, 3]) {
       final g = await GroupsRig.create(tester);
