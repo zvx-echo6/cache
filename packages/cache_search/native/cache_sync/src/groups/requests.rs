@@ -1006,7 +1006,7 @@ impl Inner {
     pub(super) fn save_local(&self) {
         let now = now_ms();
         let local = Local {
-            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS))).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked, anchor: j.anchor.map(|a| a.text()) }).collect(),
+            joining: self.groups.joining.lock().unwrap().iter().filter(|j| j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(JOINING_KEEP_MS)).map(|j| SavedJoining { id: j.id.clone(), dest: j.dest.clone(), group_name: j.group_name.clone(), expires: j.expires, state: j.state.to_string(), group: j.group.clone(), by_name: j.by_name.clone(), asked: j.asked, anchor: j.anchor.map(|a| a.text()) }).collect(),
             gone: self.groups.gone.lock().unwrap().iter().map(|(g, name, t, by)| SavedGone { group: hex(g), name: name.clone(), t: *t, by: by.clone(), by_name: self.shown_name(by) }).collect(),
             removed: self.groups.removed_log.lock().unwrap().clone(),
         };
@@ -1259,7 +1259,9 @@ pub(super) fn activity(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
 }
 
 /// `group_joining`: the requests this device made and has not finished with: waiting, or answered (a yes whose group is not taken in
-/// yet, a no, a time-out), so the screen can show them again after a restart. A request whose group is held here is not listed.
+/// yet, a no, a time-out), so the screen can show them again after a restart. A request that let this device in is listed as `joined`
+/// with its group (while the group is held here, for a day, across a restart, until dismissed), so a screen that never saw it waiting
+/// still learns it succeeded; any other request whose group is held here is not listed.
 pub(super) fn joining(inner: &Arc<Inner>) -> Value {
     let s = inner.groups.saved.lock().unwrap();
     let rows: Vec<Value> = inner
@@ -1268,8 +1270,8 @@ pub(super) fn joining(inner: &Arc<Inner>) -> Value {
         .lock()
         .unwrap()
         .iter()
-        .filter(|j| j.state != "joined" && j.state != "cancelling")
-        .filter(|j| !j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()))
+        .filter(|j| j.state != "cancelling")
+        .filter(|j| j.group.as_deref().and_then(|g| unhex::<16>(g).ok()).is_some_and(|g| s.get(&g).is_some()) == (j.state == "joined"))
         .map(|j| json!({"request": j.id, "group_name": j.group_name, "state": j.state, "group": j.group, "by_name": j.by_name, "expires": j.expires, "asked": j.asked}))
         .collect();
     json!({"joining": rows})

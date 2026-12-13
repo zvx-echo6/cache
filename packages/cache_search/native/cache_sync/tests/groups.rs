@@ -2261,7 +2261,7 @@ fn a_device_that_waits_for_a_yes_goes_on_waiting_after_a_restart_and_is_let_in()
     let req = r["request"].as_str().unwrap().to_string();
     // D is closed while it waits, and started again.
     d.close();
-    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
     let listed = call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().clone();
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!((listed[0]["request"].as_str(), listed[0]["state"].as_str(), listed[0]["group_name"].as_str()), (Some(req.as_str()), Some("waiting"), Some("Family")), "{listed:?}");
@@ -2272,7 +2272,19 @@ fn a_device_that_waits_for_a_yes_goes_on_waiting_after_a_restart_and_is_let_in()
     wait("D is in", 90, || call(&d, "group_join_status", json!({"request": req}))["state"] == "joined");
     wait("D holds the group", 60, || group_of(&d, &g).is_some_and(|y| y["members"] == 4));
     assert_eq!(kinds_of(&d, &g), ["join_requested", "join_approved", "joined"]);
-    assert!(call(&d, "group_joining", json!({}))["joining"].as_array().unwrap().is_empty(), "a request whose group is held is not listed");
+    // The request that let D in is listed as joined, with its group, even to a screen that never saw it waiting: after a restart too.
+    let joined = |d: &SyncEngine| call(d, "group_joining", json!({}))["joining"].as_array().unwrap().clone();
+    let listed = joined(&d);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!((listed[0]["request"].as_str(), listed[0]["state"].as_str(), listed[0]["group"].as_str()), (Some(req.as_str()), Some("joined"), Some(g.as_str())), "{listed:?}");
+    d.close();
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let listed = joined(&d);
+    assert_eq!((listed.len(), listed[0]["state"].as_str(), listed[0]["group"].as_str()), (1, Some("joined"), Some(g.as_str())), "{listed:?}");
+    assert_eq!(call(&d, "group_join_status", json!({"request": req}))["state"], "joined");
+    call(&d, "group_join_dismiss", json!({"request": req}));
+    assert!(joined(&d).is_empty(), "dismissed");
+    assert!(group_of(&d, &g).is_some(), "and the group is kept");
     for x in [a, b, c, d] {
         x.close();
     }

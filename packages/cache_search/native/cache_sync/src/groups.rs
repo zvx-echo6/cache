@@ -393,7 +393,7 @@ impl Groups {
         let joining: Vec<requests::Joining> = local
             .joining
             .into_iter()
-            .filter(|j| j.state != "joined" && (j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000)))
+            .filter(|j| j.state == "waiting" || j.state == "cancelling" || now < j.asked.saturating_add(24 * 60 * 60 * 1000))
             .map(|j| requests::Joining { id: j.id, dest: j.dest, asked: j.asked, group_name: j.group_name, expires: j.expires, state: requests::joining_state(&j.state), group: j.group, by_name: j.by_name, asks_in: None, anchor: j.anchor.as_deref().and_then(|a| Anchor::parse(a).ok()) })
             .collect();
         let mut hints: HashMap<String, String> = local.gone.iter().filter_map(|g| Some((g.by.clone(), g.by_name.clone()?))).collect();
