@@ -4,7 +4,8 @@
 use crate::geo::{bbox_around, haversine_km};
 use crate::pack::{Pack, PackSet, Result};
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// What the landmark selection reads of a place.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,5 +82,89 @@ impl PackSet {
             }
         }
         out
+    }
+}
+
+// ---- the per-place landmark file ---------------------------------------------------------------------------------------
+
+/// The file beside the places data (in the merged database's folder) that gives single places their own landmark scores and words.
+pub const LANDMARK_FILE: &str = "landmark-places.tsv";
+
+/// One row of `landmark-places.tsv` (columns `place_id`, `day`, `night`, `phrase`, `brand`; the first line is a header).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LandmarkRow {
+    pub day: Option<i32>,
+    pub night: Option<i32>,
+    /// The spoken phrase; empty: never spoken (unless a brand is filled).
+    pub phrase: String,
+    pub brand: String,
+}
+
+/// The parsed file, by place id without the `place:` prefix.
+#[derive(Debug, Default)]
+pub struct LandmarkFile {
+    rows: HashMap<String, LandmarkRow>,
+}
+
+fn bare(id: &str) -> &str {
+    id.strip_prefix("place:").unwrap_or(id)
+}
+
+impl LandmarkFile {
+    pub fn parse(text: &str) -> LandmarkFile {
+        let mut rows = HashMap::new();
+        for line in text.lines() {
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() < 4 || c[0].trim().is_empty() || c[0] == "place_id" {
+                continue;
+            }
+            rows.insert(
+                bare(c[0].trim()).to_string(),
+                LandmarkRow {
+                    day: c[1].trim().parse().ok(),
+                    night: c[2].trim().parse().ok(),
+                    phrase: c[3].trim().to_string(),
+                    brand: c.get(4).map(|b| b.trim().to_string()).unwrap_or_default(),
+                },
+            );
+        }
+        LandmarkFile { rows }
+    }
+
+    /// The row of a place id (`place:<source id>` or the bare source id).
+    pub fn get(&self, id: &str) -> Option<&LandmarkRow> {
+        self.rows.get(bare(id))
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// What a pack set remembers of the file: where, its (length, modified time) when read, and what it held.
+#[derive(Default)]
+pub struct LandmarkSlot {
+    path: Option<std::path::PathBuf>,
+    stamp: Option<(u64, u128)>,
+    file: Option<Arc<LandmarkFile>>,
+}
+
+impl PackSet {
+    /// The per-place landmark file in the merged database's folder, or None when there is none. Read when first asked and again
+    /// when the file changes on disk (one stat per call).
+    pub fn landmark_file(&self) -> Option<Arc<LandmarkFile>> {
+        let path = self.merged_dir()?.join(LANDMARK_FILE);
+        let stamp = crate::pack::fine_stamp(&path);
+        let mut slot = self.landmarks.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.path.as_ref() != Some(&path) || slot.stamp != stamp {
+            slot.file = stamp.and_then(|_| std::fs::read_to_string(&path).ok()).map(|t| Arc::new(LandmarkFile::parse(&t)));
+            slot.path = Some(path);
+            slot.stamp = stamp;
+        }
+        slot.file.clone()
     }
 }

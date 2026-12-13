@@ -399,3 +399,165 @@ fn a_one_off_restaurant_is_never_named() {
     // a kind known by its own name still is (a stadium)
     assert!(voice::kinds()["stadium_arena"].own_name);
 }
+
+// ---- the per-place file and the no_landmark reasons --------------------------------------------------------------------
+
+use cache_navigate::voice::PlaceOverride;
+
+/// Places plus the per-place file's rows (by place id).
+struct FakeOv(Vec<NotePlace>, Vec<(&'static str, PlaceOverride)>);
+
+impl NotePlaces for FakeOv {
+    fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<NotePlace> {
+        Fake(self.0.clone()).near(lat, lon, radius_m)
+    }
+    fn open_at(&self, hours: &str, lat: f64, lon: f64, t: i64) -> Option<bool> {
+        Fake::default().open_at(hours, lat, lon, t)
+    }
+    fn landmark(&self, id: &str) -> Option<PlaceOverride> {
+        self.1.iter().find(|(i, _)| *i == id).map(|(_, o)| o.clone())
+    }
+}
+
+fn ov(day: Option<i32>, night: Option<i32>, phrase: &str, brand: &str) -> PlaceOverride {
+    PlaceOverride { day, night, phrase: phrase.into(), brand: brand.into() }
+}
+
+fn full(places: Vec<NotePlace>, rows: Vec<(&'static str, PlaceOverride)>, hidden: &[&str]) -> Value {
+    let req = json!({"route": route("right", [30.0, 30.0]), "options": {"depart_epoch_s": NOON, "travel": "drive", "hidden_place_ids": hidden}});
+    voice::voice_notes(&req, &FakeOv(places, rows)).expect("notes")
+}
+
+fn note_of(out: &Value) -> Option<&Value> {
+    out["notes"].as_array().unwrap().iter().find(|n| n["kind"] == "turn_landmark")
+}
+
+fn reason_of(out: &Value) -> (&str, Option<&Value>) {
+    let e = &out["no_landmark"].as_array().unwrap()[0];
+    assert_eq!(e["maneuver_index"], 1);
+    (e["reason"].as_str().unwrap(), e.get("nearest"))
+}
+
+#[test]
+fn an_override_raises_a_place() {
+    // an artwork scores 1 and has no word: unspoken until the file says "the statue", day 3
+    let art = || vec![place("art", "Big Horse", "artwork", 12.0, -40.0)];
+    assert!(note_of(&full(art(), vec![], &[])).is_none());
+    let out = full(art(), vec![("place:art", ov(Some(3), Some(2), "the statue", ""))], &[]);
+    let n = note_of(&out).expect("raised");
+    assert_eq!((n["phrase"].as_str(), n["place"]["id"].as_str()), (Some("the statue"), Some("place:art")));
+}
+
+#[test]
+fn an_override_lowers_a_place() {
+    let shell = || vec![chain("shell", "Shell", "fuel", 12.0, -40.0), place("c", "St Mary", "place_of_worship", 12.0, -60.0)];
+    assert_eq!(note_of(&full(shell(), vec![], &[])).unwrap()["place"]["id"], "place:shell");
+    // the file lowers the Shell to 1: the church (3) is chosen instead
+    let out = full(shell(), vec![("place:shell", ov(Some(1), Some(1), "the Shell", ""))], &[]);
+    assert_eq!(note_of(&out).unwrap()["place"]["id"], "place:c");
+    // lowered and alone: no landmark, and the reason is the score
+    let out = full(vec![chain("shell", "Shell", "fuel", 12.0, -40.0)], vec![("place:shell", ov(Some(1), Some(1), "the Shell", ""))], &[]);
+    assert!(note_of(&out).is_none());
+    assert_eq!(reason_of(&out).0, "below score 2");
+}
+
+#[test]
+fn an_override_silences_a_place() {
+    let out = full(vec![chain("shell", "Shell", "fuel", 12.0, -40.0)], vec![("place:shell", ov(Some(3), Some(3), "", ""))], &[]);
+    assert!(note_of(&out).is_none());
+    let (why, nearest) = reason_of(&out);
+    assert_eq!(why, "silenced by the per-place file");
+    assert_eq!(nearest.unwrap()["id"], "place:shell");
+}
+
+#[test]
+fn an_override_fills_a_brand() {
+    // no phrase and a brand: "the <brand>"; the place now counts as a chain
+    let out = full(vec![place("p", "Joe Pizza Co", "restaurant", 12.0, -40.0)], vec![("place:p", ov(Some(2), Some(2), "", "Pizza Hut"))], &[]);
+    let n = note_of(&out).unwrap();
+    assert_eq!((n["phrase"].as_str(), n["place"]["brand"].as_str()), (Some("the Pizza Hut"), Some("Pizza Hut")));
+    // a phrase in the row is kept; the brand is still filled in
+    let out = full(vec![place("p", "Joe Pizza Co", "restaurant", 12.0, -40.0)], vec![("place:p", ov(Some(2), Some(2), "the pizza place", "Pizza Hut"))], &[]);
+    let n = note_of(&out).unwrap();
+    assert_eq!((n["phrase"].as_str(), n["place"]["brand"].as_str()), (Some("the pizza place"), Some("Pizza Hut")));
+    // a place that has a brand already keeps it
+    let out = full(vec![chain("s", "Shell", "fuel", 12.0, -40.0)], vec![("place:s", ov(Some(3), Some(3), "the Shell", "Other"))], &[]);
+    assert_eq!(note_of(&out).unwrap()["place"]["brand"], "Shell");
+}
+
+#[test]
+fn an_override_fixes_a_mislabelled_kind() {
+    // labelled police (a station, 2) but really a city office: the row's words and scores are used
+    let p = || vec![place("clerk", "Hansen City Clerk", "police", 12.0, -40.0)];
+    assert_eq!(note_of(&full(p(), vec![], &[])).unwrap()["phrase"], "the police station");
+    let out = full(p(), vec![("place:clerk", ov(Some(2), Some(2), "the government office", ""))], &[]);
+    assert_eq!(note_of(&out).unwrap()["phrase"], "the government office");
+    // a kind the table does not know is no obstacle when the row gives the scores
+    let mut odd = place("odd", "Thing", "no_such_kind", 12.0, -40.0);
+    assert!(note_of(&full(vec![odd.clone()], vec![], &[])).is_none());
+    assert_eq!(reason_of(&full(vec![odd.clone()], vec![], &[])).0, "no kind");
+    odd.kind_id = None;
+    let out = full(vec![odd], vec![("place:odd", ov(Some(2), Some(2), "the shed", ""))], &[]);
+    assert_eq!(note_of(&out).unwrap()["phrase"], "the shed");
+}
+
+#[test]
+fn a_big_row_is_seen_from_90_m_and_night_uses_the_night_score() {
+    let far = || vec![place("a", "Hall", "artwork", 12.0, -80.0)];
+    assert!(note_of(&full(far(), vec![("place:a", ov(Some(2), Some(2), "the hall", ""))], &[])).is_none());
+    assert!(note_of(&full(far(), vec![("place:a", ov(Some(3), Some(2), "the hall", ""))], &[])).is_some());
+    let req = json!({"route": route("right", [30.0, 30.0]), "options": {"depart_epoch_s": NIGHT, "travel": "drive", "hidden_place_ids": []}});
+    let rows = vec![("place:a", ov(Some(3), Some(1), "the hall", ""))];
+    let out = voice::voice_notes(&req, &FakeOv(vec![place("a", "Hall", "artwork", 12.0, -40.0)], rows)).unwrap();
+    assert!(note_of(&out).is_none());
+}
+
+#[test]
+fn a_missing_file_changes_nothing() {
+    let ps = vec![chain("shell", "Shell", "fuel", 12.0, -40.0), place("c", "St Mary", "place_of_worship", 12.0, -60.0), place("art", "Horse", "artwork", -12.0, -30.0)];
+    let plain = run("right", NOON, ps.clone(), &[]);
+    let out = full(ps, vec![], &[]);
+    assert_eq!(out["notes"].as_array().unwrap(), &plain);
+}
+
+#[test]
+fn every_turn_without_a_landmark_gets_one_reason() {
+    // a landmark: the list is there and empty
+    let out = full(vec![chain("shell", "Shell", "fuel", 12.0, -40.0)], vec![], &[]);
+    assert_eq!(out["no_landmark"].as_array().unwrap().len(), 0);
+    // nothing near
+    let out = full(vec![], vec![], &[]);
+    assert_eq!(reason_of(&out), ("no candidate within 60 m", None));
+    // too low a score (an artwork is 1), with the nearest place named
+    let out = full(vec![place("art", "Horse", "artwork", 12.0, -40.0)], vec![], &[]);
+    let (why, near) = reason_of(&out);
+    assert_eq!(why, "below score 2");
+    let near = near.unwrap();
+    assert_eq!((near["id"].as_str(), near["kind_id"].as_str()), (Some("place:art"), Some("artwork")));
+    // too little confidence
+    let mut p = chain("s", "Shell", "fuel", 12.0, -40.0);
+    p.confidence = Some(0.5);
+    assert_eq!(reason_of(&full(vec![p], vec![], &[])).0, "confidence below 0.8");
+    // clash
+    let two = vec![chain("a", "Shell", "fuel", 12.0, -30.0), chain("b", "Shell", "fuel", 12.0, -60.0)];
+    assert_eq!(reason_of(&full(two, vec![], &[])).0, "clash");
+    // hidden
+    assert_eq!(reason_of(&full(vec![chain("s", "Shell", "fuel", 12.0, -40.0)], vec![], &["place:s"])).0, "hidden");
+    // seen from too far for its score (a park is 2: 60 m)
+    assert_eq!(reason_of(&full(vec![place("p", "Elm Park", "park", 12.0, -80.0)], vec![], &[])).0, "outside radius");
+    // not on either road
+    assert_eq!(reason_of(&full(vec![place("p", "Elm Park", "park", -45.0, -35.0)], vec![], &[])).0, "off the road");
+    // on the road turned onto
+    assert_eq!(reason_of(&full(vec![place("p", "Elm Park", "park", 40.0, 30.0)], vec![], &[])).0, "on the road turned onto");
+    // a kind without a word and no brand
+    assert_eq!(reason_of(&full(vec![place("r", "Church of X", "religious_organization", 12.0, -40.0)], vec![], &[])).0, "nothing to say");
+}
+
+#[test]
+fn only_turns_are_listed_and_the_list_is_in_every_answer() {
+    let out = voice::voice_notes(&json!({"route": route("right", [30.0, 30.0]), "options": {"depart_epoch_s": NOON, "travel": "offroad_foot"}}), &Fake::default()).unwrap();
+    assert_eq!(out["no_landmark"], json!([]));
+    // the start and the arrival are not turns
+    let out = full(vec![], vec![], &[]);
+    assert_eq!(out["no_landmark"].as_array().unwrap().len(), 1);
+}

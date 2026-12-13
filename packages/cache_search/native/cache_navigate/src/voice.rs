@@ -93,12 +93,30 @@ pub struct NotePlace {
     pub hours: Option<String>,
 }
 
+/// What the per-place file (`landmark-places.tsv`, beside the places data) says about one place. It replaces the kind's way of
+/// scoring and naming that place.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlaceOverride {
+    /// Replaces the kind's day score; None keeps the kind's.
+    pub day: Option<i32>,
+    /// Replaces the kind's night score; None keeps the kind's.
+    pub night: Option<i32>,
+    /// The complete spoken phrase ("the church"). Empty: the place is never spoken, unless `brand` is set (then "the <brand>").
+    pub phrase: String,
+    /// A brand for a place the places data has none for; empty for none.
+    pub brand: String,
+}
+
 /// The places data behind the selection.
 pub trait NotePlaces {
     /// Every place within `radius_m` of the point.
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<NotePlace>;
     /// Whether a place with these hours is open at Unix time `t` (its own local time); None when that cannot be said exactly.
     fn open_at(&self, hours: &str, lat: f64, lon: f64, t: i64) -> Option<bool>;
+    /// The per-place file's row for a place id (`place:<source id>`); None when the file is absent or has no row for it.
+    fn landmark(&self, _place_id: &str) -> Option<PlaceOverride> {
+        None
+    }
 }
 
 // ---- the sun -----------------------------------------------------------------------------------------------------------
@@ -221,9 +239,12 @@ impl Rel {
 /// A place that can be spoken, with what it is worth at the time and place of the note.
 struct Cand<'a> {
     place: &'a NotePlace,
-    kind: &'a Kind,
+    /// Seen from far (day score 3): looked for within [`BIG_RADIUS_M`].
+    big: bool,
     phrase: String,
     branded: bool,
+    /// The brand the per-place file filled in for a place that had none.
+    brand_fill: Option<String>,
     score: i32,
     xy: P,
 }
@@ -268,18 +289,42 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// The speakable form of a place now: None when it has no kind, no words, too little confidence, or too low a score.
-    fn cand<'a>(&self, p: &'a NotePlace, local: &Local) -> Option<Cand<'a>> {
-        let kind = kinds().get(p.kind_id.as_deref()?)?;
-        if p.confidence.is_some_and(|c| c < MIN_CONFIDENCE) {
-            return None;
-        }
-        let phrase = phrase_of(p, kind)?;
-        let mut score = if self.night { kind.night } else { kind.day };
+    /// The speakable form of a place now, or why it is not: no kind, no words, too little confidence. (The score is judged by
+    /// the caller.) A place the per-place file has a row for takes its scores and words from the row.
+    fn cand<'a>(&self, p: &'a NotePlace, local: &Local) -> Result<Cand<'a>, &'static str> {
+        let kind = p.kind_id.as_deref().and_then(|k| kinds().get(k));
+        let ov = self.places.landmark(&p.id);
+        let (phrase, day, night, brand_fill) = match &ov {
+            Some(o) => {
+                let (day, night) = (o.day.or(kind.map(|k| k.day)), o.night.or(kind.map(|k| k.night)));
+                let (Some(day), Some(night)) = (day, night) else { return Err("no kind") };
+                if p.confidence.is_some_and(|c| c < MIN_CONFIDENCE) {
+                    return Err("confidence below 0.8");
+                }
+                let fill = Some(o.brand.trim().to_string()).filter(|b| !b.is_empty() && !p.brand);
+                let phrase = if !o.phrase.trim().is_empty() {
+                    o.phrase.trim().to_string()
+                } else {
+                    match fill.as_deref().filter(|b| words(b) <= 3) {
+                        Some(b) => the(b),
+                        None => return Err("silenced by the per-place file"),
+                    }
+                };
+                (phrase, day, night, fill)
+            }
+            None => {
+                let kind = kind.ok_or("no kind")?;
+                if p.confidence.is_some_and(|c| c < MIN_CONFIDENCE) {
+                    return Err("confidence below 0.8");
+                }
+                (phrase_of(p, kind).ok_or("nothing to say")?, kind.day, kind.night, None)
+            }
+        };
+        let mut score = if self.night { night } else { day };
         if self.night && p.hours.as_deref().is_some_and(|h| self.places.open_at(h, p.lat, p.lon, self.t) == Some(false)) {
             score -= 1;
         }
-        Some(Cand { place: p, kind, phrase, branded: p.brand, score, xy: local.xy(p.lat, p.lon) })
+        Ok(Cand { place: p, big: day == 3, phrase, branded: p.brand || brand_fill.is_some(), brand_fill, score, xy: local.xy(p.lat, p.lon) })
     }
 }
 
@@ -302,8 +347,10 @@ fn is_turn(t: &str) -> bool {
     matches!(t, "left" | "right" | "sharp_left" | "sharp_right" | "slight_left" | "slight_right")
 }
 
-fn place_json(p: &NotePlace) -> Value {
-    json!({"id": p.id, "name": p.name, "kind_id": p.kind_id, "brand": if p.brand { p.name.clone() } else { None }, "lat": p.lat, "lon": p.lon})
+fn place_json(c: &Cand) -> Value {
+    let p = c.place;
+    let brand = if p.brand { p.name.clone() } else { c.brand_fill.clone() };
+    json!({"id": p.id, "name": p.name, "kind_id": p.kind_id, "brand": brand, "lat": p.lat, "lon": p.lon})
 }
 
 fn num(v: &Value, k: &str) -> Option<f64> {
@@ -316,8 +363,21 @@ struct Line {
     cum: Vec<f64>,
 }
 
+/// Why a turn got no landmark: the reason, and the nearest place that was turned down (debug).
+struct NoLm {
+    reason: String,
+    nearest: Option<Value>,
+}
+
+impl NoLm {
+    fn plain(reason: &str) -> NoLm {
+        NoLm { reason: reason.to_string(), nearest: None }
+    }
+}
+
 /// `map_voice_notes`: `{"route": <route object>, "options": {"depart_epoch_s", "travel", "hidden_place_ids"}}` to
-/// `{"version": 1, "notes": [...]}` (INTERFACE.md). A route that is not a road route, or has no geometry, gets no notes.
+/// `{"version": 1, "notes": [...], "no_landmark": [...]}` (INTERFACE.md, INTERFACE-2.md). A route that is not a road route, or
+/// has no geometry, gets no notes.
 pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String> {
     let route = req.get("route").filter(|r| r.is_object()).ok_or("route: required (the route object of the route operation)")?;
     let opt = req.get("options").cloned().unwrap_or(Value::Null);
@@ -329,6 +389,7 @@ pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String
         .map(|a| a.iter().filter_map(Value::as_str).map(|s| s.strip_prefix("place:").unwrap_or(s).to_string()).collect())
         .unwrap_or_default();
     let mut notes: Vec<Value> = Vec::new();
+    let mut no_landmark: Vec<Value> = Vec::new();
     // Landmarks are for roads: an off-road route (and the legs of one) has other wording.
     if !travel.starts_with("offroad") {
         let geometry = route.get("geometry").and_then(Value::as_str).ok_or("route.geometry: required")?;
@@ -363,8 +424,15 @@ pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String
                     continue;
                 }
                 if is_turn(ty) {
-                    if let Some(n) = sel.turn(idx, begin, ty, at_s[i]) {
-                        notes.push(n);
+                    match sel.turn(idx, begin, ty, at_s[i]) {
+                        Ok(n) => notes.push(n),
+                        Err(no) => {
+                            let mut e = json!({"maneuver_index": idx, "reason": no.reason});
+                            if let Some(n) = no.nearest {
+                                e["nearest"] = n;
+                            }
+                            no_landmark.push(e);
+                        }
                     }
                 } else if ty.starts_with("destination") && i + 1 == mans.len() {
                     let to_id = route.get("to").and_then(|t| t.get("id")).and_then(Value::as_str).map(|s| s.strip_prefix("place:").unwrap_or(s).to_string());
@@ -375,7 +443,7 @@ pub fn voice_notes(req: &Value, places: &dyn NotePlaces) -> Result<Value, String
             }
         }
     }
-    Ok(json!({"version": 1, "notes": notes}))
+    Ok(json!({"version": 1, "notes": notes, "no_landmark": no_landmark}))
 }
 
 struct Selector<'a> {
@@ -434,11 +502,11 @@ impl Selector<'_> {
         Ctx { places: self.places, t, night: !is_daylight(lat, lon, t) }
     }
 
-    /// The landmark of a turn, or None.
-    fn turn(&self, idx: u64, begin: usize, ty: &str, at_s: f64) -> Option<Value> {
+    /// The landmark of a turn, or why there is none.
+    fn turn(&self, idx: u64, begin: usize, ty: &str, at_s: f64) -> Result<Value, NoLm> {
         let (jlat, jlon) = self.line.pts[begin];
         let local = Local::new(jlat, jlon);
-        let (before, after, u) = self.roads(begin, &local)?;
+        let Some((before, after, u)) = self.roads(begin, &local) else { return Err(NoLm::plain("no road geometry at the junction")) };
         let ahead: Vec<P> = vec![(0.0, 0.0), (u.0 * 60.0, u.1 * 60.0)];
         let corner = first_metres(&after, CORNER_SPAN_M);
         let ctx = self.ctx(at_s, jlat, jlon);
@@ -458,20 +526,38 @@ impl Selector<'_> {
         // a far-side place's side is said; a turn-side place's is not
         let said = |p: P| side_of(p).filter(|s| *s != turn_side);
         let all = self.places.near(jlat, jlon, BIG_RADIUS_M + CLASH_M);
-        let cands: Vec<Cand> = all.iter().filter_map(|p| ctx.cand(p, &local)).collect();
+        // every place turned down, with its distance from the junction and why (the nearest one is the debug reason)
+        let mut rejected: Vec<(f64, &NotePlace, &'static str)> = Vec::new();
+        let mut cands: Vec<Cand> = Vec::new();
+        for p in &all {
+            match ctx.cand(p, &local) {
+                Ok(c) => cands.push(c),
+                Err(why) => {
+                    let xy = local.xy(p.lat, p.lon);
+                    rejected.push((xy.0.hypot(xy.1), p, why));
+                }
+            }
+        }
         let mut best: Option<(&Cand, Rel)> = None;
         let mut best_key: Option<(i32, bool, u8, i64, bool)> = None;
         for c in &cands {
-            if self.hidden(c.place) || c.score < MIN_SCORE {
+            let dj = c.xy.0.hypot(c.xy.1);
+            if self.hidden(c.place) {
+                rejected.push((dj, c.place, "hidden"));
                 continue;
             }
-            let radius = if c.kind.day == 3 { BIG_RADIUS_M } else { RADIUS_M };
-            let dj = c.xy.0.hypot(c.xy.1);
+            if c.score < MIN_SCORE {
+                rejected.push((dj, c.place, "below score 2"));
+                continue;
+            }
+            let radius = if c.big { BIG_RADIUS_M } else { RADIUS_M };
             if dj > radius {
+                rejected.push((dj, c.place, "outside radius"));
                 continue;
             }
             let (d1, d2, d3) = (poly_dist(c.xy, &before), poly_dist(c.xy, &ahead), poly_dist(c.xy, &after));
             if d1.min(d2).min(d3) > ROAD_M {
+                rejected.push((dj, c.place, "off the road"));
                 continue;
             }
             let rel = if dj <= CORNER_M || poly_dist(c.xy, &corner) <= CORNER_M {
@@ -481,14 +567,17 @@ impl Selector<'_> {
             } else if d2 <= d3 {
                 // just past the junction on the road being left: only a place that stands out
                 if c.score < 3 {
+                    rejected.push((dj, c.place, "before needs score 3"));
                     continue;
                 }
                 Rel::Before
             } else {
                 // on the road being turned onto: seen only after the turn
+                rejected.push((dj, c.place, "on the road turned onto"));
                 continue;
             };
             if clashes(c, &cands, &said) {
+                rejected.push((dj, c.place, "clash"));
                 continue;
             }
             // highest score, then the turn side, then at / after / before, then nearer, then a chain
@@ -499,9 +588,18 @@ impl Selector<'_> {
                 best = Some((c, rel));
             }
         }
-        let (c, rel) = best?;
+        let Some((c, rel)) = best else {
+            let near = rejected.iter().filter(|r| r.0 <= BIG_RADIUS_M).min_by(|a, b| a.0.total_cmp(&b.0));
+            return Err(match near {
+                None => NoLm::plain("no candidate within 60 m"),
+                Some((d, p, why)) => NoLm {
+                    reason: why.to_string(),
+                    nearest: Some(json!({"id": p.id, "name": p.name, "kind_id": p.kind_id, "dist_m": (d * 10.0).round() / 10.0})),
+                },
+            });
+        };
         let at_m = self.line.cum[begin];
-        Some(json!({
+        Ok(json!({
             "id": format!("lm:{idx}"),
             "kind": "turn_landmark",
             "maneuver_index": idx,
@@ -512,7 +610,7 @@ impl Selector<'_> {
             "relation": rel.name(),
             "side": said(c.xy).map(|s| if s > 0 { "left" } else { "right" }),
             "daylight": !ctx.night,
-            "place": place_json(c.place),
+            "place": place_json(c),
         }))
     }
 
@@ -523,7 +621,7 @@ impl Selector<'_> {
         let (before, _after, u) = self.roads(begin, &local)?;
         let ctx = self.ctx(at_s, dlat, dlon);
         let all = self.places.near(dlat, dlon, BIG_RADIUS_M + CLASH_M);
-        let cands: Vec<Cand> = all.iter().filter_map(|p| ctx.cand(p, &local)).collect();
+        let cands: Vec<Cand> = all.iter().filter_map(|p| ctx.cand(p, &local).ok()).collect();
         let said = |_: P| -> Option<i32> { None };
         let mut best: Option<&Cand> = None;
         let mut best_key: Option<(i32, i64, bool)> = None;
@@ -531,7 +629,7 @@ impl Selector<'_> {
             if self.hidden(c.place) || c.score < MIN_SCORE || to_id.is_some_and(|t| c.place.id.strip_prefix("place:").unwrap_or(&c.place.id) == t) {
                 continue;
             }
-            let radius = if c.kind.day == 3 { BIG_RADIUS_M } else { RADIUS_M };
+            let radius = if c.big { BIG_RADIUS_M } else { RADIUS_M };
             let dd = c.xy.0.hypot(c.xy.1);
             // the destination is just past it: it stands before the end, along the way the traveller came
             let along = c.xy.0 * u.0 + c.xy.1 * u.1;
@@ -560,7 +658,7 @@ impl Selector<'_> {
             "relation": Rel::Past.name(),
             "side": Value::Null,
             "daylight": !ctx.night,
-            "place": place_json(c.place),
+            "place": place_json(c),
         }))
     }
 }
