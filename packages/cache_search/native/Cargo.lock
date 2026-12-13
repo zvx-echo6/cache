@@ -5481,6 +5481,8 @@ dependencies = [
  "bluer",
  "btleplug",
  "cfg-if",
+ "dbus",
+ "dbus-tokio",
  "futures-util",
  "getrandom 0.2.17",
  "heapless 0.8.0",
