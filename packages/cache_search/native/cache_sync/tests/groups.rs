@@ -3747,3 +3747,39 @@ fn groups_turned_off_while_the_engine_was_not_running_shares_nothing_when_it_sta
         x.close();
     }
 }
+
+/// A removal is about the membership it was asked about: D, whose removal A asked for, leaves and comes back, and B's yes to the old
+/// card afterwards does not take the new D out.
+#[test]
+fn a_yes_to_an_old_removal_does_not_remove_a_member_that_left_and_came_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let d_id = id_of(&d);
+    let join = || {
+        let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+        let r = call(&d, "group_join_code", json!({"code": code}));
+        let req = r["request"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+        wait("C holds the join", 60, || pending_at(&c, &req));
+        call(&c, "group_join_answer", json!({"request": req, "approve": true}));
+        wait("D is in", 60, || group_of(&d, &g).is_some() && members_of(&a, &g) == 4 && members_of(&b, &g) == 4);
+    };
+    join();
+    let req = call(&a, "group_remove", json!({"group": g, "dev": d_id}))["request"].as_str().unwrap().to_string();
+    wait("B holds the removal", 60, || pending_at(&b, &req));
+    call(&d, "group_leave", json!({"group": g}));
+    wait("D is out", 60, || members_of(&a, &g) == 3 && members_of(&b, &g) == 3);
+    join();
+    // B's card is about the membership D left: B cannot say yes to it for the new one.
+    let err = b.call("group_join_answer", &json!({"request": req, "approve": true})).expect_err("a yes for a membership that ended");
+    assert!(format!("{err:#}").contains("left and came back"), "{err:#}");
+    std::thread::sleep(std::time::Duration::from_secs(15));
+    assert!(group_of(&d, &g).is_some(), "D still holds the group");
+    assert_eq!((members_of(&a, &g), members_of(&b, &g)), (4, 4), "and is still a member");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
