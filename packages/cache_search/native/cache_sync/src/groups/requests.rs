@@ -1088,9 +1088,9 @@ impl Inner {
                     // leaves it at once, so it is not left listed in a group it does not hold. Only a group this admission brought: one this
                     // device already held (through another admission, another request) is kept as it is, never left.
                     if flag("withdrawn") != Some(json!(true)) && flag("rejected") != Some(json!(true)) && flag("expired") != Some(json!(true)) {
-                        match inner.take_joined_new(&reply, Some(asked), Some(&id), anchor().as_ref()) {
-                            Ok((_, None)) => {}
-                            Ok((g, Some(n))) => {
+                        match inner.take_group_new(&reply, anchor().as_ref(), true) {
+                            Ok((_, took)) if !took.new => {}
+                            Ok((g, took)) => {
                                 #[cfg(feature = "test-hooks")]
                                 if let Some(ms) = std::fs::read_to_string(inner.dir.join("group-cancel-leave-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
                                     // Test hook: the group was taken in for a cancelled request; it is left after this wait, and the hook
@@ -1100,7 +1100,7 @@ impl Inner {
                                 }
                                 // Left only while this is still the last admission, checked with the leave: a yes to another request
                                 // (or an invite, or a linked device) that came meanwhile keeps the group.
-                                if let Err(e) = super::leave_unless_admitted(&inner, g, n) {
+                                if let Err(e) = super::leave_unless_admitted(&inner, g, took.admission) {
                                     inner.note(format!("Could not leave the group after the request was cancelled: {e:#}"));
                                 }
                             }

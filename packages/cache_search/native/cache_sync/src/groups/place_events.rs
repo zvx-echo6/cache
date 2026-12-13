@@ -151,22 +151,25 @@ impl Inner {
     pub(super) fn place_told_prune(&self) {
         // The members are read under each lock (told, then the outbox), never before it: an entry made meanwhile for a member just
         // added is judged by the rosters that list it.
-        let listed = || -> HashSet<(String, String)> {
+        let roster = || -> HashMap<String, HashSet<String>> {
             let s = self.groups.saved.lock().unwrap();
-            s.groups.iter().flat_map(|g| g.chain.head().members.iter().map(move |m| (hex(&g.id()), m.dev.to_string()))).collect()
+            s.groups.iter().map(|g| (hex(&g.id()), g.chain.head().members.iter().map(|m| m.dev.to_string()).collect())).collect()
+        };
+        let keep = |listed: &HashMap<String, HashSet<String>>, group: &str, dev: &str| {
+            listed.get(group).map_or(self.groups.roster_unread, |members| members.contains(dev))
         };
         let mut told = self.groups.places.told.lock().unwrap();
-        let listed_now = listed();
+        let listed_now = roster();
         let n = told.len();
-        told.retain(|t| listed_now.contains(&(t.group.clone(), t.to.clone())));
+        told.retain(|t| keep(&listed_now, &t.group, &t.to));
         if told.len() != n {
             self.place_save_told(&told);
         }
         drop(told);
         let mut out = self.groups.places.outbox.lock().unwrap();
-        let listed_now = listed();
+        let listed_now = roster();
         let n = out.len();
-        out.retain(|o| listed_now.contains(&(o.group.clone(), o.to.dev.to_string())));
+        out.retain(|o| keep(&listed_now, &o.group, &o.to.dev.to_string()));
         if out.len() != n {
             self.place_save_outbox(&out);
         }
@@ -290,14 +293,19 @@ impl Inner {
     /// the choice and with each fix (through [`Self::place_unshared`]).
     fn place_owed_follow(&self) {
         let now = self.code_now() / 1000;
-        let rows: HashMap<String, (bool, Precision, bool)> = {
-            let s = self.groups.saved.lock().unwrap();
-            s.groups.iter().map(|g| (hex(&g.id()), (s.share_state(&g.id(), now) == ShareState::Sharing, g.location.precision, g.location.background))).collect()
-        };
         let mut out = self.groups.places.outbox.lock().unwrap();
+        let saved = self.groups.saved.lock().unwrap();
+        let off = saved.off;
+        let rows: HashMap<String, (bool, Precision, bool)> = saved.groups.iter().map(|g| (hex(&g.id()), (saved.share_state(&g.id(), now) == ShareState::Sharing, g.location.precision, g.location.background))).collect();
+        drop(saved);
         let before = out.clone();
         out.retain_mut(|o| {
-            let Some(&(sharing, precision, bg_ok)) = rows.get(&o.group) else { return false };
+            let (sharing, precision, bg_ok) = match rows.get(&o.group) {
+                Some(&policy) => policy,
+                // The group may still exist. Hold its deliveries unless the device explicitly stopped sharing.
+                None if self.groups.roster_unread && off => (false, Precision::Approx, false),
+                None => return self.groups.roster_unread,
+            };
             if !sharing || (o.background && !bg_ok) {
                 if o.event.kind == places::Kind::Stop && o.event.closed {
                     o.event = o.event.clone().place_left_out();
@@ -475,9 +483,14 @@ impl Inner {
             self.groups.places.busy.lock().unwrap().remove(&o.id);
             return;
         };
+        // Check before selecting the event: if the missing roster is recovered concurrently, defer once and
+        // evaluate the recipient and sharing policy together on the next attempt.
+        let roster_missing = self.groups.roster_unread && unhex::<16>(&o.group).is_ok_and(|g| self.groups.saved.lock().unwrap().get(&g).is_none());
         let event = self.place_event_now(&o);
         let told = event.clone().filter(|e| e.kind == places::Kind::Stop && !e.is_stop_close());
-        let sent = if event.is_none() {
+        let sent = if roster_missing {
+            Some(false)
+        } else if event.is_none() {
             Some(true)
         } else if self.stop.load(Ordering::Relaxed) {
             None

@@ -4108,3 +4108,157 @@ fn a_linked_invite_with_an_unreadable_roster_is_refused() {
         x.close();
     }
 }
+
+/// A linked device's invite whose roster hash is the wrong length (a truncated hash that still reads as hex) is refused too: only an
+/// invite with no roster hash at all is from an older inviter and is checked against the group alone.
+#[test]
+fn a_linked_invite_with_a_truncated_roster_hash_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let a = engine_on(&tmp.path().join("a"), "Desk", hub.clone());
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub);
+    let (_, d_id) = link(&a, &d, "Desk", "Dancer");
+    let mut body = json!({
+        "id": "01".repeat(16), "group": "02".repeat(16), "name": "Family", "members": 1,
+        "from": "Desk", "dest": "03".repeat(16), "key": "04".repeat(32), "expires": u64::MAX,
+    });
+    let send = |body: &Value| call(&a, "test_group_raw", json!({"peer": d_id, "path": "/cache/group/invite", "body": body}));
+    // The same receiver must accept a legacy invite that omits the hash.
+    wait("D received the legacy invite", 30, || send(&body)["ok"] == true);
+    assert_eq!(invites_of(&d).len(), 1);
+    body["id"] = json!("05".repeat(16));
+    body["roster"] = json!("06".repeat(31));
+    let result = send(&body);
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("does not check out"), "{result}");
+    assert_eq!(invites_of(&d).len(), 1, "only the legacy invite was stored");
+    a.close();
+    d.close();
+}
+
+/// Both requests were approved while D was away. Neither withdrawal is a reason for D to keep the group.
+#[test]
+fn two_cancelled_requests_for_one_group_leave_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let ask = |host: &SyncEngine| {
+        let code = call(host, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+        let r = call(&d, "group_join_code", json!({"code": code}));
+        r["request"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    };
+    let (r1, r2) = (ask(&a), ask(&b));
+    wait("C holds both requests", 60, || pending_at(&c, &r1) && pending_at(&c, &r2));
+    d.close();
+    call(&c, "group_join_answer", json!({"request": r1, "approve": true}));
+    wait("both hosts list the approved member", 60, || members_of(&a, &g) == 4 && members_of(&b, &g) == 4);
+    call(&c, "group_join_answer", json!({"request": r2, "approve": true}));
+    wait("the second host approved its request", 60, || requests_of(&b).iter().any(|r| r["request"] == r2.as_str() && r["state"] == "approved"));
+    let dir = tmp.path().join("d");
+    std::fs::write(dir.join("group-cancel-leave-delay"), "8000").unwrap();
+    let d = engine_on(&dir, "Dancer", hub);
+    call(&d, "group_join_dismiss", json!({"request": r1}));
+    call(&d, "group_join_dismiss", json!({"request": r2}));
+    wait("D installed the group for a withdrawal", 60, || dir.join("group-cancel-leave-waiting").exists());
+    wait("A lists three again", 90, || members_of(&a, &g) == 3);
+    assert!(group_of(&d, &g).is_none());
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// While D holds a group only to leave it for a cancelled request, D uses an anchored code for that same group: the reply says
+/// already_member, and counts as an admission, so D keeps the group.
+#[test]
+fn an_already_member_reply_keeps_a_group_a_cancelled_request_was_leaving() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = private_hub();
+    let (a, b, c, g, _) = family_on(tmp.path(), hub.clone());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let d = engine_on(&tmp.path().join("d"), "Dancer", hub.clone());
+    let code = call(&a, "group_invite_code", json!({"group": g}));
+    let (code, anchor) = (code["code"].as_str().unwrap().to_string(), code["anchor"].as_str().unwrap().to_string());
+    let r1 = call(&d, "group_join_code", json!({"code": code}))["request"].as_str().unwrap().to_string();
+    wait("C holds the request", 60, || pending_at(&c, &r1));
+    d.close();
+    call(&c, "group_join_answer", json!({"request": r1, "approve": true}));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let dir = tmp.path().join("d");
+    std::fs::write(dir.join("group-cancel-leave-delay"), "20000").unwrap();
+    let d = engine_on(&dir, "Dancer", hub);
+    call(&d, "group_join_dismiss", json!({"request": r1}));
+    wait("D took the group in to leave it", 60, || dir.join("group-cancel-leave-waiting").exists());
+    let r = call(&d, "group_join_code", json!({"code": code, "anchor": anchor}));
+    assert_eq!((r["group"].as_str(), r["already_member"].as_bool()), (Some(g.as_str()), Some(true)), "{r}");
+    wait("the withdrawal finished", 60, || d.call("group_join_status", &json!({"request": r1})).is_err_and(|e| e.to_string().contains("no such request")));
+    assert!(group_of(&d, &g).is_some(), "D still holds the group");
+    assert_eq!(members_of(&a, &g), 4, "and is still a member");
+    for x in [a, b, c, d] {
+        x.close();
+    }
+}
+
+/// A leave that names the admission it undoes (`group_leave{group, admission}`) leaves only while that is still the group's latest
+/// admission: B joins by a Nearby invite (admission n), a second admission follows (a code for the group B holds), and the leave naming
+/// n keeps the group; the one naming the second leaves it.
+#[test]
+fn a_leave_naming_an_older_admission_keeps_the_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, _d) = nearby_trio(tmp.path());
+    let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    let first = invite_nearby_and_join(&a, &b, &g, "Phone");
+    assert_eq!((first["group"].as_str(), first["already_member"].as_bool()), (Some(g.as_str()), Some(false)), "{first}");
+    let n = first["admission"].as_u64().unwrap_or_else(|| panic!("{first}"));
+    wait("A holds two", 30, || group_of(&a, &g).is_some_and(|x| x["members"] == 2));
+    let code = call(&a, "group_invite_code", json!({"group": g}));
+    let r = call(&b, "group_join_code", json!({"code": code["code"], "anchor": code["anchor"]}));
+    let n2 = r["admission"].as_u64().unwrap_or_else(|| panic!("{r}"));
+    assert!(n2 > n, "{n} {n2}");
+    assert!(b.call("group_leave", &json!({"group": g, "admission": "invalid"})).is_err());
+    let r = call(&b, "group_leave", json!({"group": g, "admission": n}));
+    assert_eq!(r["kept"], true, "{r}");
+    assert!(group_of(&b, &g).is_some(), "B still holds the group");
+    let r = call(&b, "group_leave", json!({"group": g, "admission": n2}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r.get("kept").is_none(), "{r}");
+    assert!(group_of(&b, &g).is_none(), "the latest admission is undone");
+    for x in [a, b, _d] {
+        x.close();
+    }
+}
+
+/// Saved groups that do not read at start do not erase what is owed for them: A's stop owed to C stays in the outbox file across a
+/// restart in which A's `groups.json` is garbled (A holds no group then).
+#[test]
+fn an_unreadable_saved_groups_file_keeps_the_events_owed_for_its_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    a.close();
+    let dir = tmp.path().join("a");
+    let file = dir.join("group-place-outbox.json");
+    let queued = || -> Vec<Value> { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let before = queued();
+    assert!(before.iter().any(|o| o["group"] == g.as_str() && o["event"]["kind"] == "stop"));
+    let roster = dir.join("groups.json");
+    let healthy = std::fs::read(&roster).unwrap();
+    std::fs::write(&roster, b"{").unwrap();
+    for _ in 0..2 {
+        let a = engine(&dir, "Desk");
+        assert!(group_of(&a, &g).is_none());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        a.close();
+        assert_eq!(queued(), before, "future deliveries must survive until the roster is restored");
+    }
+    std::fs::write(&roster, healthy).unwrap();
+    let a = engine(&dir, "Desk");
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C receives its queued stop after roster recovery", 120, || place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop"));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
