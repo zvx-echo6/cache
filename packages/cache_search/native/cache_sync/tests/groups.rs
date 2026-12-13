@@ -3935,6 +3935,34 @@ fn a_member_joining_does_not_take_away_what_is_owed_to_the_others() {
     }
 }
 
+#[test]
+fn leaving_and_rejoining_invalidates_a_pending_stop_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    let dir = tmp.path().join("a");
+    let hold = dir.join(format!("group-told-hold-{}", peer_id(&a, "Tablet")));
+    std::fs::write(&hold, "").unwrap();
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("receipt is pending", 120, || dir.join("group-told-held").exists());
+
+    let sender = id_of(&a);
+    call(&a, "group_leave", json!({"group": g}));
+    wait("B knows A left", 60, || members_of(&b, &g) == 2);
+    add(&b, &g, &sender);
+    wait("A has rejoined", 60, || members_of(&a, &g) == 3);
+    let file = dir.join("group-place-told.json");
+    let told = || -> Vec<Value> { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    assert!(told().is_empty());
+
+    std::fs::remove_file(hold).unwrap();
+    wait("receipt was handled", 30, || dir.join("group-told-finished").exists());
+    assert!(told().is_empty(), "a receipt from the previous membership repopulated the stop history");
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
 /// A member's answer that comes after this device left the group writes nothing back: what C was told of A's stop is not on A's disk
 /// once A left, even when C took the stop just before (test hook `group-told-delay` holds the note after the answer).
 #[test]

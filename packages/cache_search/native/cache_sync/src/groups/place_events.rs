@@ -28,6 +28,10 @@ struct PlaceBody {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Owed {
     id: u64,
+    /// Shared by successive pending updates of this member's stop. Purging the entry invalidates
+    /// its outstanding receipts, even if the same member and group return before the answer.
+    #[serde(skip)]
+    receipt: Arc<()>,
     group: String,
     to: NoticeTarget,
     event: LocationEvent,
@@ -113,20 +117,24 @@ impl Inner {
         self.groups.places.told.lock().unwrap().iter().rfind(|t| t.group == group && t.to == to && t.event.id == id).map(|t| t.event.clone())
     }
 
-    /// `to` was told `event` (a stop) in `group`: kept, and saved.
-    fn place_note_told(&self, group: &str, to: &str, event: &LocationEvent) {
+    fn place_memberships(&self, group: &str, to: &PublicKey) -> Option<(u64, u64)> {
+        let gid = unhex::<16>(group).ok()?;
+        let saved = self.groups.saved.lock().unwrap();
+        let roster = saved.get(&gid)?.chain.head();
+        Some((roster.member(&self.device.public())?.added_at, roster.member(to)?.added_at))
+    }
+
+    /// Keep a stop acknowledgment only for the two memberships that exchanged it.
+    fn place_note_told(&self, group: &str, member: &PublicKey, memberships: (u64, u64), event: &LocationEvent) {
         let mut told = self.groups.places.told.lock().unwrap();
         // Only for a member of a group this device holds, read under the lock: an answer that comes after the group was left or the
         // member went (and what it was told was cleared) writes nothing back.
-        let listed = unhex::<16>(group).ok().is_some_and(|gid| {
-            let s = self.groups.saved.lock().unwrap();
-            s.get(&gid).is_some_and(|g| g.chain.head().members.iter().any(|m| m.dev.to_string() == to))
-        });
-        if !listed {
+        if self.place_memberships(group, member) != Some(memberships) {
             return;
         }
+        let to = member.to_string();
         told.retain(|t| !(t.group == group && t.to == to && t.event.id == event.id));
-        told.push(Told { group: group.to_string(), to: to.to_string(), event: event.clone() });
+        told.push(Told { group: group.to_string(), to, event: event.clone() });
         let n = told.len().saturating_sub(TOLD_KEPT);
         told.drain(..n);
         self.place_save_told(&told);
@@ -355,8 +363,10 @@ impl Inner {
             let mut out = w.outbox.lock().unwrap();
             for to in targets {
                 // A newer entry of the same stop for the same member replaces the older (it says what the older did).
-                out.retain(|o| !(o.group == hex(&gid) && o.event.id == ev.id && o.to.dev == to.dev));
-                out.push(Owed { id: w.next_id.fetch_add(1, Ordering::Relaxed), group: hex(&gid), to, event: ev.clone(), created: now, next: now, tries: 0, background });
+                let group = hex(&gid);
+                let previous = out.iter().position(|o| o.group == group && o.event.id == ev.id && o.to.dev == to.dev);
+                let receipt = previous.map(|i| out.remove(i).receipt).unwrap_or_default();
+                out.push(Owed { id: w.next_id.fetch_add(1, Ordering::Relaxed), receipt, group, to, event: ev.clone(), created: now, next: now, tries: 0, background });
             }
             out.clone()
         };
@@ -490,7 +500,8 @@ impl Inner {
         // evaluate the recipient and sharing policy together on the next attempt.
         let roster_missing = self.groups.roster_unread && unhex::<16>(&o.group).is_ok_and(|g| self.groups.saved.lock().unwrap().get(&g).is_none());
         let event = self.place_event_now(&o);
-        let told = event.clone().filter(|e| e.kind == places::Kind::Stop && !e.is_stop_close());
+        let told = event.clone().filter(|e| e.kind == places::Kind::Stop && !e.is_stop_close())
+            .and_then(|event| self.place_memberships(&o.group, &o.to.dev).map(|memberships| (event, memberships)));
         let sent = if roster_missing {
             Some(false)
         } else if event.is_none() {
@@ -518,6 +529,15 @@ impl Inner {
             }
         };
         #[cfg(feature = "test-hooks")]
+        let held_receipt = sent == Some(true) && told.is_some() && self.dir.join(format!("group-told-hold-{}", o.to.dev)).exists();
+        #[cfg(feature = "test-hooks")]
+        if held_receipt {
+            let _ = std::fs::write(self.dir.join("group-told-held"), "");
+            while self.dir.join(format!("group-told-hold-{}", o.to.dev)).exists() && !self.stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        #[cfg(feature = "test-hooks")]
         if sent == Some(true) {
             if let Some(ms) = std::fs::read_to_string(self.dir.join("group-told-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
                 // Test hook: the member took the event; what it was told is noted after this wait, and the hook says it waits.
@@ -527,8 +547,10 @@ impl Inner {
         }
         {
             let mut out = self.groups.places.outbox.lock().unwrap();
-            if let (Some(true), Some(ev)) = (sent, &told) {
-                self.place_note_told(&o.group, &o.to.dev.to_string(), ev);
+            if let (Some(true), Some((ev, memberships))) = (sent, &told) {
+                if out.iter().any(|row| Arc::ptr_eq(&row.receipt, &o.receipt)) {
+                    self.place_note_told(&o.group, &o.to.dev, *memberships, ev);
+                }
             }
             match sent {
                 Some(true) => out.retain(|x| x.id != o.id),
@@ -544,6 +566,10 @@ impl Inner {
             self.place_save_outbox(&out);
         }
         self.groups.places.busy.lock().unwrap().remove(&o.id);
+        #[cfg(feature = "test-hooks")]
+        if held_receipt {
+            let _ = std::fs::write(self.dir.join("group-told-finished"), "");
+        }
     }
 
     /// What the outbox entry `o` tells its member now. It follows this device's choice now, not when the event was made: nothing while it
