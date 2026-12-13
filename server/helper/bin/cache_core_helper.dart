@@ -82,8 +82,9 @@ Future<void> main() async {
 
   // The source list the server last gave, so the helper can give the core its sources again after a sync changed the indexes share.
   final givenSources = GivenSources();
+  final load = HostLoad(preferences: File('${dirs.support.path}/preferences.json'));
   final indexer = IndexDriver(dispatcher,
-      log: log, extra: extras, load: HostLoad(), pdf: pdf, savedVideos: () => videoOps.savedVideos(), videoDir: '${dirs.docs.path}/videos');
+      log: log, extra: extras, load: load, pdf: pdf, savedVideos: () => videoOps.savedVideos(), videoDir: '${dirs.docs.path}/videos');
   videoOps = VideoOps(dirs, () => FfiCsNative(lib), log: log, resolve: keys.resolve, onSaved: () {
     indexer.kick();
     updateIndexes();

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:test/test.dart';
 
 import '../bin/host_load.dart';
@@ -21,13 +23,28 @@ void main() {
     return load.duty();
   }
 
-  test('a cool host with memory to spare runs at the desktop share (2 s on, a quarter second off)', () {
+  test('a cool host with memory to spare defaults to Gentle', () {
     final d = load.duty();
     expect(d.paused, isFalse);
     expect(d.workMs, 2000);
-    expect(d.idleMs, 250);
+    expect(d.idleMs, 1000);
     expect(d.hold, isNull);
-    expect(d.pace(), {'work_ms': 2000, 'idle_ms': 250, 'paused': false});
+    expect(d.pace(), {'work_ms': 2000, 'idle_ms': 1000, 'paused': false});
+  });
+
+  test('a running host indexer applies saved speed changes and keeps thermal protection', () {
+    final dir = Directory.systemTemp.createTempSync('index-speed');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final preferences = File('${dir.path}/preferences.json');
+    load = HostLoad(preferences: preferences, readTempC: () => temp, readMemory: () => mem, clock: () => now);
+    expect(load.duty().idleMs, 1000);
+    preferences.writeAsStringSync('{"indexingSpeed":"normal"}');
+    expect(at(const Duration(seconds: 5)).idleMs, 250);
+    preferences.writeAsStringSync('{"indexingSpeed":"gentle"}');
+    expect(at(const Duration(seconds: 5)).idleMs, 1000);
+    preferences.writeAsStringSync('{"indexingSpeed":"normal"}');
+    temp = 99;
+    expect(at(const Duration(seconds: 5)).paused, isTrue);
   });
 
   test('heat slows the work, pauses it at the top, and lets it go on again only when well down', () {
@@ -96,6 +113,6 @@ void main() {
     expect(slept, hasLength(1), reason: 'still inside the burst');
     now = now.add(const Duration(seconds: 3));
     await pacer.permit();
-    expect(slept.last, const Duration(milliseconds: 250), reason: 'the burst is over: rest');
+    expect(slept.last, const Duration(seconds: 1), reason: 'the burst is over: rest');
   });
 }
