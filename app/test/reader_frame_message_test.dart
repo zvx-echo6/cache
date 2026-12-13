@@ -15,6 +15,19 @@ void main() {
     expect((m as ZimFrameExternal).url, 'https://example.org/');
   });
 
+  test('find result counts must describe a real match or an empty result', () {
+    ZimFrameMessage? report(Object request, Object active, Object total) =>
+        parseZimFrameMessage({'cacheZim': 'findResult', 'request': request, 'active': active, 'total': total});
+    expect(report(1, 0, 0), isA<ZimFrameFindResult>());
+    final result = report(2, 1, 3) as ZimFrameFindResult;
+    expect((result.request, result.active, result.total), (2, 1, 3));
+    expect(report(1, 4, 3), isNull);
+    expect(report(1, 0, 1), isNull);
+    expect(report(0, 1, 3), isNull);
+    expect(report(1, -1, 3), isNull);
+    expect(report(1, '1', 3), isNull);
+  });
+
   test('anything else is ignored', () {
     expect(parseZimFrameMessage(null), isNull);
     expect(parseZimFrameMessage('page'), isNull);

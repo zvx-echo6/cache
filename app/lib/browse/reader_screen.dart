@@ -295,6 +295,11 @@ class _ZimReaderScreenState extends State<ZimReaderScreen> {
       _canBack = _frameHistory.canBack;
       _canForward = _frameHistory.canForward;
     });
+    if (_finding && _find.text.isNotEmpty) {
+      _findText(_find.text);
+    } else {
+      _markQuote();
+    }
   }
 
   /// Opens [address] in the frame (a browser).
@@ -460,10 +465,38 @@ class _ZimReaderScreenState extends State<ZimReaderScreen> {
       _searching = false;
     });
     if (!_finding) {
-      _findController.clearMatches();
       _find.clear();
-      _matchActive = 0;
-      _matchTotal = 0;
+      _findText('');
+    }
+  }
+
+  void _findText(String text) {
+    if (_isWeb) {
+      _frame?.findText(text, (active, total) {
+        if (!mounted || !_finding || _find.text != text) return;
+        setState(() {
+          _matchActive = active;
+          _matchTotal = total;
+        });
+      });
+    } else if (text.isEmpty) {
+      _findController.clearMatches();
+    } else {
+      _findController.findAll(find: text);
+    }
+    if (text.isEmpty || _isWeb) {
+      setState(() {
+        _matchActive = 0;
+        _matchTotal = 0;
+      });
+    }
+  }
+
+  void _stepFind(bool forward) {
+    if (_isWeb) {
+      _frame?.stepFind(forward);
+    } else {
+      _findController.findNext(forward: forward);
     }
   }
 
@@ -523,7 +556,7 @@ class _ZimReaderScreenState extends State<ZimReaderScreen> {
       _finding = true;
       _find.text = probe;
     });
-    _findController.findAll(find: probe);
+    _findText(probe);
   }
 
   void _openPdfEntry(String address) {
@@ -612,20 +645,21 @@ class _ZimReaderScreenState extends State<ZimReaderScreen> {
               IconButton(
                 tooltip: 'Search this ZIM',
                 icon: const Icon(Icons.search),
-                onPressed: () => setState(() {
-                  _searching = true;
-                  _finding = false;
-                }),
+                onPressed: () {
+                  if (_isWeb && _finding) _toggleFind();
+                  setState(() {
+                    _searching = true;
+                    _finding = false;
+                  });
+                },
               ),
-              // The browser's own find (Ctrl+F) reaches into the frame; the page has no origin, so the app cannot search it.
-              if (!_isWeb)
-                IconButton(
-                  tooltip: 'Find in page',
-                  icon: Icon(
-                    _finding ? Icons.find_in_page : Icons.find_in_page_outlined,
-                  ),
-                  onPressed: _toggleFind,
+              IconButton(
+                tooltip: 'Find in page',
+                icon: Icon(
+                  _finding ? Icons.find_in_page : Icons.find_in_page_outlined,
                 ),
+                onPressed: _toggleFind,
+              ),
               if (widget.itemMenu != null)
                 IconButton(
                   key: const ValueKey('item-menu'),
@@ -870,18 +904,8 @@ class _ZimReaderScreenState extends State<ZimReaderScreen> {
                   hintText: 'Find in page',
                   border: InputBorder.none,
                 ),
-                onChanged: (v) {
-                  if (v.isEmpty) {
-                    _findController.clearMatches();
-                    setState(() {
-                      _matchActive = 0;
-                      _matchTotal = 0;
-                    });
-                  } else {
-                    _findController.findAll(find: v);
-                  }
-                },
-                onSubmitted: (_) => _findController.findNext(forward: true),
+                onChanged: _findText,
+                onSubmitted: (_) => _stepFind(true),
               ),
             ),
             Text(
@@ -891,12 +915,12 @@ class _ZimReaderScreenState extends State<ZimReaderScreen> {
             IconButton(
               tooltip: 'Previous',
               icon: const Icon(Icons.keyboard_arrow_up),
-              onPressed: () => _findController.findNext(forward: false),
+              onPressed: () => _stepFind(false),
             ),
             IconButton(
               tooltip: 'Next',
               icon: const Icon(Icons.keyboard_arrow_down),
-              onPressed: () => _findController.findNext(forward: true),
+              onPressed: () => _stepFind(true),
             ),
           ],
         ),

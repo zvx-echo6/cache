@@ -713,8 +713,9 @@ async fn api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) -> R
 /// The script added to every HTML page under /zim/. The page runs in a sandboxed frame (no origin), so the app cannot reach into
 /// it: the script tells the app where the frame is and what the page is called, takes "back" and "forward" from it, and sends
 /// a click on a link that leaves the ZIM to the app, which opens it in a new tab. Links inside the ZIM are left to the browser.
-const ZIM_FRAME_SCRIPT: &str = r#"<script>(function(){
+const ZIM_FRAME_SCRIPT: &str = concat!(r#"<script>(function(){
 var post=function(m){try{parent.postMessage(m,'*')}catch(e){}};
+"#, include_str!("zim_frame_find.js"), r#"
 var report=function(){post({cacheZim:'page',href:location.pathname+location.search+location.hash,title:document.title||''})};
 addEventListener('load',report);addEventListener('hashchange',report);addEventListener('popstate',report);
 addEventListener('message',function(e){if(e.source!==parent||!e.data)return;if(e.data.cacheZim==='back')history.back();else if(e.data.cacheZim==='forward')history.forward()});
@@ -723,7 +724,7 @@ var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a||e.defau
 var u;try{u=new URL(a.href,location.href)}catch(x){return}
 if(u.origin===location.origin&&(u.protocol==='https:'||u.protocol==='http:'))return;
 e.preventDefault();if(u.protocol==='https:'||u.protocol==='http:'||u.protocol==='mailto:')post({cacheZim:'external',url:u.href})},true);
-})();</script>"#;
+})();</script>"#);
 
 /// The tag that loads the storage stand-in (`app/assets/reader/zim_storage.js`, one copy for the server and the phones). The sandboxed
 /// frame has no origin, so the browser denies the page IndexedDB and Web Storage; the script gives it in-memory ones, always.

@@ -9,6 +9,11 @@ abstract class ZimFrameHandle {
   void back();
   void forward();
 
+  /// Searches the current frame. The active match is one-based, or zero when none match.
+  void findText(String text, void Function(int active, int total) onResult);
+
+  void stepFind(bool forward);
+
   /// True: pointer events pass through the frame (a sheet, dialog or menu is open over it); false: the frame takes them again.
   void ignorePointer(bool ignore);
 }
@@ -39,7 +44,14 @@ class ZimFrameExternal extends ZimFrameMessage {
   final String url;
 }
 
-/// Reads a message from the frame. Anything that is not exactly a page report or an external link, with string fields, is null.
+class ZimFrameFindResult extends ZimFrameMessage {
+  const ZimFrameFindResult(this.request, this.active, this.total);
+  final int request;
+  final int active;
+  final int total;
+}
+
+/// Reads a page, external link or match report. Rejects missing fields and invalid counts.
 /// (The frame's page is other people's content: nothing in it is trusted.)
 ZimFrameMessage? parseZimFrameMessage(Object? data) {
   if (data is! Map) return null;
@@ -53,6 +65,13 @@ ZimFrameMessage? parseZimFrameMessage(Object? data) {
       final url = data['url'];
       if (url is! String) return null;
       return ZimFrameExternal(url);
+    case 'findResult':
+      final request = data['request'], active = data['active'], total = data['total'];
+      if (request is! int || active is! int || total is! int || request <= 0 ||
+          total < 0 || active < 0 || active > total || (active == 0 && total != 0)) {
+        return null;
+      }
+      return ZimFrameFindResult(request, active, total);
   }
   return null;
 }
