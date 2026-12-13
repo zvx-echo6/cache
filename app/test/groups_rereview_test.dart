@@ -750,4 +750,49 @@ void main() {
     }
     expect(GroupJoin.fromJson({'ok': true, 'group': 'g1', 'already_member': true}).alreadyMember, isTrue);
   });
+
+  testWidgets('Resume all resumes a group only while it is still paused when its turn comes: a newer Pause, Stop or pause over all wins', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final until = DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000;
+    g.fake
+      ..add('g1', 'Family', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g2', 'Camp', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g3', 'Work', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g4', 'Club', state: 'off', precision: 'exact', who: family());
+    await g.start(tester);
+    var once = false;
+    g.fake.before = (method, args) async {
+      if (once || method != 'group_set_location' || args['group'] != 'g1' || args['on'] != true) return;
+      once = true;
+      // While Family's write is under way: Camp is paused again here, and Work is turned off from another device.
+      unawaited(g.groups.pause('g2', DateTime.now().add(const Duration(hours: 3))));
+      final w = g.fake.groups.firstWhere((x) => x['group'] == 'g3');
+      w['location'] = {...w['location']! as Map<String, Object?>, 'state': 'off', 'paused_until': null};
+    };
+    await tester.runAsync(g.groups.resumeAll);
+    await g.settle(tester);
+    final on = [for (final a in g.fake.argsOf['group_set_location']!) if (a['on'] == true) a['group']];
+    expect(on, ['g1'], reason: 'Camp (paused again), Work (turned off) and Club (off) are not turned on');
+    await tester.runAsync(g.groups.refresh);
+    expect(g.groups.byId('g2')!.sharing.isPaused, isTrue);
+    expect(g.groups.byId('g3')!.sharing.isSharing, isFalse);
+    expect(g.groups.byId('g4')!.sharing.isSharing, isFalse);
+    await g.dispose(tester);
+
+    final h = await GroupsRig.create(tester);
+    h.fake
+      ..add('g1', 'Family', state: 'paused', precision: 'exact', pausedUntil: until, who: family())
+      ..add('g2', 'Camp', state: 'paused', precision: 'exact', pausedUntil: until, who: family());
+    await h.start(tester);
+    var first = false;
+    h.fake.before = (method, args) async {
+      if (first || method != 'group_set_location' || args['on'] != true) return;
+      first = true;
+      unawaited(h.groups.pauseAll(DateTime.now().add(const Duration(hours: 2))));
+    };
+    await tester.runAsync(h.groups.resumeAll);
+    await h.settle(tester);
+    expect([for (final a in h.fake.argsOf['group_set_location']!) if (a['on'] == true) a['group']], ['g1'], reason: 'a new pause over all stops the rest');
+    await h.dispose(tester);
+  });
 }
