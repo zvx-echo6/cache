@@ -16,6 +16,10 @@ const int maxLandmarkWords = 4;
 /// prompt only.
 const int maxNearWords = 16;
 
+/// The at-turn prompt, tail included, is at most this many words; past it the landmark goes to the near prompt (when that has no
+/// lane clause) or is dropped, and the tail stays.
+const int maxAtWords = 20;
+
 int wordCount(String s) => s.trim().isEmpty ? 0 : s.trim().split(RegExp(r'\s+')).length;
 
 /// True when the note can be spoken: a phrase of at most [maxLandmarkWords] words.
@@ -64,4 +68,4 @@ String? nearLine(String distance, String clause, VoiceNote n) {
 
 /// The at-turn (or at-arrival) prompt: "LEAD, CLAUSE." The street stays (decision 1), and there is no cap beyond the
 /// phrase's four words.
-String atLine(String clause, VoiceNote n) => '${landmarkLead(n)}, $clause.';
+String atLine(String clause, VoiceNote n, {String? tail}) => tail == null ? '${landmarkLead(n)}, $clause.' : '${landmarkLead(n)}, $clause, $tail.';

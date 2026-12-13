@@ -123,7 +123,7 @@ void main() {
       await at(turn1 - 700);
       await at(turn1 - 250);
       await at(turn1 - 60);
-      expect(speaker.said.where((s) => s.contains('Shell')).toList(), ['In 800 feet, turn left onto Road 1, after the Shell.', 'After the Shell, turn left onto Road 1.']);
+      expect(speaker.said.where((s) => s.contains('Shell')).toList(), ['In 800 feet, turn left onto Road 1, after the Shell.', 'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.']);
       expect(nav.landmark!.text, 'After the Shell');
       expect(nav.spokenLandmarks.map((n) => n.id), ['lm:1']);
     });

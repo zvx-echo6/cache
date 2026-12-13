@@ -163,7 +163,14 @@ void main() {
     test('no notes: the prompts are the plain ones', () {
       final plain = drive(engine(null), route);
       final withVoice = drive(engine(VoiceScheduler()), route);
-      expect(withVoice, plain);
+      // The plain prompts, but for the "then" that ends every at-turn prompt (the next maneuver that needs action).
+      expect(withVoice.map(lineOf).toList(), [
+        for (final l in plain.map(lineOf)) switch (l) {
+          'Turn left onto Road 1.' => 'Turn left onto Road 1, then, in 5.5 miles, turn right.',
+          'Turn right onto Road 2.' => 'Turn right onto Road 2, then, in 5 miles, you reach your destination.',
+          _ => l,
+        },
+      ]);
     });
 
     test('golden: a landmark on turn 1 and one on the arrival, in the near and at-turn prompts only', () {
@@ -173,10 +180,10 @@ void main() {
       expect(said.map(lineOf).toList(), [
         'In half a mile, turn left onto Road 1.',
         'In 900 feet, turn left onto Road 1, after the Shell.',
-        'After the Shell, turn left onto Road 1.',
+        'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.',
         'In half a mile, turn right onto Road 2.',
         'In 1000 feet, turn right onto Road 2.',
-        'Turn right onto Road 2.',
+        'Turn right onto Road 2, then, in 5 miles, you reach your destination.',
         'In half a mile, you reach your destination.',
         'In 1000 feet, your destination is on the right, just past the library.',
         'Your destination is on the right, just past the library.',
@@ -189,14 +196,14 @@ void main() {
       final r = routeWith(turnInstruction: 'Turn left onto Fairview Street.');
       final v = VoiceScheduler()..setNotes([note('lm:1')]);
       final said = drive(engine(v), r, toM: turnAt(1));
-      expect(lineOf(said.last), 'After the Shell, turn left onto Fairview Street.');
+      expect(lineOf(said.last), 'After the Shell, turn left onto Fairview Street, then, in 5.5 miles, turn right.');
     });
 
     test('a no-name road keeps no street', () {
       final r = routeWith(turnInstruction: 'Turn left.');
       final v = VoiceScheduler()..setNotes([note('lm:1', phrase: "the McDonald's")]);
       final said = drive(engine(v), r, toM: turnAt(1)).map(lineOf);
-      expect(said, contains("After the McDonald's, turn left."));
+      expect(said, contains("After the McDonald's, turn left, then, in 5.5 miles, turn right."));
       expect(said, contains("In 900 feet, turn left, after the McDonald's."));
     });
 
@@ -205,7 +212,7 @@ void main() {
       final v = VoiceScheduler()..setNotes([note('lm:1', phrase: 'the big red barn')]);
       final said = drive(engine(v), r, toM: turnAt(1)).map(lineOf).toList();
       expect(said.where((s) => s.startsWith('In ') && !s.contains('half a mile')).single, isNot(contains('barn')));
-      expect(said.last, 'After the big red barn, turn left onto Northwest Old Ridgeview Heights Boulevard Extension.');
+      expect(said.last, 'After the big red barn, turn left onto Northwest Old Ridgeview Heights Boulevard Extension, then, in 5.5 miles, turn right.');
       expect(v.displayFor(1)!.text, 'After the big red barn');
     });
 
@@ -213,7 +220,7 @@ void main() {
       final v = VoiceScheduler()..setNotes([note('lm:1', priority: 2), note('lm:b', phrase: 'the bank', placeId: 'p2', priority: 1, from: turnAt(1) - 200)]);
       final g = engine(v);
       expect(g.update(at(route, turnAt(1) - 250), now: t0).single, 'In 800 feet, turn left onto Road 1, after the Shell.');
-      expect(g.update(at(route, turnAt(1) - 60), now: t0).single, 'After the Shell, turn left onto Road 1.');
+      expect(g.update(at(route, turnAt(1) - 60), now: t0).single, 'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.');
     });
 
     test('one maneuver, two notes: the better (lower priority number) is chosen and kept to the at-turn prompt', () {
@@ -246,7 +253,7 @@ void main() {
       final v = VoiceScheduler()..setNotes([note('lm:1', from: turnAt(1) - 100)]);
       final g = engine(v);
       expect(g.update(at(route, turnAt(1) - 250), now: t0).single, 'In 800 feet, turn left onto Road 1.');
-      expect(g.update(at(route, turnAt(1) - 60), now: t0).single, 'After the Shell, turn left onto Road 1.');
+      expect(g.update(at(route, turnAt(1) - 60), now: t0).single, 'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.');
     });
 
     test('Directions only: no landmarks; Landmarks and up: landmarks', () {
@@ -288,7 +295,7 @@ void main() {
       expect(said, [
         'In half a mile, turn left onto Road 1.',
         'In 900 feet, turn left onto Road 1, with a crash reported ahead.',
-        'After the Shell, turn left onto Road 1.',
+        'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.',
       ]);
     });
 
@@ -297,7 +304,7 @@ void main() {
       final g = engine(v, mode: 'walk');
       expect(g.update(at(route, turnAt(1) - 140), now: t0).single, startsWith('In 500 feet'));
       expect(g.update(at(route, turnAt(1) - 55), now: t0).single, endsWith(', after the Shell.'));
-      expect(g.update(at(route, turnAt(1) - 10), now: t0).single, 'After the Shell, turn left onto Road 1.');
+      expect(g.update(at(route, turnAt(1) - 10), now: t0).single, 'After the Shell, turn left onto Road 1, then, in 5.5 miles, turn right.');
     });
   });
 

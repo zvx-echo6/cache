@@ -12,6 +12,7 @@ import 'package:cache_search/cache_search.dart';
 
 import 'voice_level.dart';
 import 'voice_note.dart';
+import 'voice_tail.dart';
 import 'voice_wording.dart';
 
 /// How long a line takes to say. The real one will come from Joe's synthesised audio length (`PcmAudio.duration`; see the
@@ -89,6 +90,11 @@ class VoiceScheduler {
   final List<(DateTime, Duration)> _spent = [];
   DateTime? _busyUntil;
 
+  /// The lanes a spoken "then" named: by the maneuver being made (its at-turn prompt carried the tail), and by the maneuver they
+  /// belong to. The banner and the car show them from the moment the tail is said.
+  final Map<int, Tail> _tails = {};
+  final Map<int, List<Lane>> _tailLanes = {};
+
   /// Notes dropped for being late or over the budget: a count for the log, never words.
   int dropped = 0;
   final Set<String> _late = {};
@@ -104,6 +110,8 @@ class VoiceScheduler {
     _notes = [for (final n in notes) if (!_said.contains(_key(n))) n];
     _chosen.clear();
     _display.clear();
+    _tails.clear();
+    _tailLanes.clear();
   }
 
   /// A new drive: everything forgotten.
@@ -112,6 +120,8 @@ class VoiceScheduler {
     _said.clear();
     _chosen.clear();
     _display.clear();
+    _tails.clear();
+    _tailLanes.clear();
     _spent.clear();
     _busyUntil = null;
     spoken.clear();
@@ -124,15 +134,25 @@ class VoiceScheduler {
   /// The landmark for the turn ahead, once its near or at-turn prompt has said it; null before that and after the turn.
   VoiceDisplay? displayFor(int maneuverIndex) => voiceOn ? _display[maneuverIndex] : null;
 
+  /// The lanes the banner and the car show for the turn ahead when a spoken "then" has named lanes: the next maneuver'"'"'s own, once
+  /// the at-turn prompt of [next] said them (while [next] is still ahead), and from then on for the maneuver they belong to, at any
+  /// distance. Null: nothing was said, so the usual rule applies.
+  List<Lane>? spokenLanesFor(ProgressManeuver next) {
+    if (!voiceOn) return null;
+    final said = _tails[next.index];
+    if (said != null && said.lanes.isNotEmpty) return said.lanes;
+    return _tailLanes[next.index];
+  }
+
   bool get _landmarksOn => voiceOn && level.index >= VoiceLevel.landmarks.index;
 
-  VoiceNote? _noteFor(ProgressManeuver m, double alongM) {
+  VoiceNote? _noteFor(ProgressManeuver m, double alongM, {bool record = true}) {
     VoiceNote? best;
     for (final n in _notes) {
       final mine = m.isArrival ? n.isArrivalLandmark : (n.isTurnLandmark && n.maneuverIndex == m.index);
       if (!mine || !noteIsWordable(n)) continue;
       if (alongM > n.toM) {
-        if (_late.add(n.id)) dropped++;
+        if (record && _late.add(n.id)) dropped++;
         continue;
       }
       if (!n.windowHas(alongM)) continue;
@@ -141,38 +161,83 @@ class VoiceScheduler {
     return best;
   }
 
+  /// How long a line takes to say, as the spacing and the at-turn timing reckon it.
+  Duration spokenLength(String text) => _duration(text);
+
+  /// The at-turn line with its landmark [n] (when it has one that fits) and [tail]: the one rule for what is said and for the
+  /// timing check. A landmark that would take the line past [maxAtWords] words is left out (the near prompt carried it, or it is
+  /// dropped); the tail always stays.
+  String _atText(VoiceNote? n, String clause, Tail? tail) {
+    if (n != null) {
+      final full = atLine(clause, n, tail: tail?.text);
+      if (tail == null || wordCount(full) <= maxAtWords) return full;
+    }
+    return _sentenceOf(tail == null ? clause : '$clause, ${tail.text}');
+  }
+
+  /// The at-turn line as it would be said now, for the engine to time it (nothing is recorded).
+  String atLinePreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail}) {
+    VoiceNote? n;
+    if (_landmarksOn && !next.isArrival) n = _chosen.containsKey(next.index) ? _chosen[next.index] : _noteFor(next, alongM, record: false);
+    return _atText(n, clause, tail);
+  }
+
   /// The turn or arrival prompt for [stage], with its one extra clause: [plain] is the line without one, [clause] the turn's
   /// words ("turn left onto Fairview"), [distance] how the near prompt says the distance ("1000 feet"). Returns [plain] when
   /// there is nothing to add, so the caller always has the line to say. Call it once per prompt, as the prompt is said.
-  String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now}) {
+  ///
+  /// [laneClause] is the lanes of this maneuver when they matter ("use the two left lanes"): the near prompt's one extra clause,
+  /// ahead of a landmark (the landmark then waits for the at-turn prompt). [tail] is the "then" of the at-turn prompt, on every
+  /// at-turn prompt. Neither is charged to the pace budget; a hazard still outranks both.
+  String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now, String? laneClause, Tail? tail}) {
     if (!voiceOn || stage == PromptStage.far) return _wrap(plain, now);
+    final atIt = stage == PromptStage.at;
     final hazard = hazardClause?.call(next, stage);
     if (hazard != null && stage == PromptStage.near) {
       // One extra clause: the hazard has the near prompt, and the landmark waits for the at-turn prompt.
       return _wrap(_sentenceOf('in $distance, $clause, $hazard'), now);
     }
-    if (!_landmarksOn) return _wrap(plain, now);
+    if (laneClause != null && stage == PromptStage.near) {
+      // The lanes have the near prompt (time to move over); the landmark waits for the at-turn prompt.
+      return _wrap(_sentenceOf('in $distance, $clause, $laneClause'), now);
+    }
     VoiceNote? n;
-    if (_chosen.containsKey(next.index)) {
-      n = _chosen[next.index];
-    } else {
-      n = _noteFor(next, alongM);
-      // The choice is fixed from the first prompt that could carry it; before the note's window opens nothing is fixed.
-      if (n != null) _chosen[next.index] = n;
+    if (_landmarksOn) {
+      if (_chosen.containsKey(next.index)) {
+        n = _chosen[next.index];
+      } else {
+        n = _noteFor(next, alongM);
+        // The choice is fixed from the first prompt that could carry it; before the note's window opens nothing is fixed.
+        if (n != null) _chosen[next.index] = n;
+      }
     }
-    if (n == null) return _wrap(plain, now);
-    final String? line;
-    if (next.isArrival) {
-      line = stage == PromptStage.near ? _sentenceOf('in $distance, $clause, ${landmarkTail(n)}') : _sentenceOf('$clause, ${landmarkTail(n)}');
-    } else {
-      line = stage == PromptStage.near ? nearLine(distance, clause, n) : atLine(clause, n);
+    final bool tailed = atIt && tail != null && !next.isArrival;
+    final Tail? t = tailed ? tail : null;
+    String? line;
+    if (n != null) {
+      if (next.isArrival) {
+        line = atIt ? _sentenceOf('$clause, ${landmarkTail(n)}') : _sentenceOf('in $distance, $clause, ${landmarkTail(n)}');
+      } else if (atIt) {
+        line = _atText(n, clause, t);
+        // Too long with the tail: the landmark is not in it.
+        if (t != null && wordCount(atLine(clause, n, tail: t.text)) > maxAtWords) n = null;
+      } else {
+        // A near prompt that would be too long keeps the landmark for the at-turn prompt. When the at-turn prompt would be too
+        // long with its tail, this near prompt is the only place the landmark can go.
+        line = nearLine(distance, clause, n);
+      }
     }
-    // A near prompt that would be too long keeps the landmark for the at-turn prompt.
-    if (line == null) return _wrap(plain, now);
+    if (n == null || line == null) {
+      if (t != null) _tails[next.index] = t;
+      if (t != null && t.lanes.isNotEmpty) _tailLanes[t.nextIndex] = t.lanes;
+      return _wrap(t != null ? _sentenceOf('$clause, ${t.text}') : plain, now);
+    }
     _said.add(_key(n));
     if (!spoken.contains(n)) spoken.add(n);
     _display[next.index] = VoiceDisplay(maneuverIndex: next.index, text: landmarkBannerText(n), note: n);
     _spend(now, _duration(landmarkTail(n)));
+    if (t != null) _tails[next.index] = t;
+    if (t != null && t.lanes.isNotEmpty) _tailLanes[t.nextIndex] = t.lanes;
     return _wrap(line, now);
   }
 

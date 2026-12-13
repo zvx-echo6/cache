@@ -49,7 +49,7 @@ Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading,
     'rerouting': nav.rerouting,
     if (position != null) 'position': {'lat': position.lat, 'lon': position.lon, 'heading': ?heading},
     if (nav.guiding && p != null && !nav.rerouting) ...{
-      'step': p.next == null ? null : carStep(p.next!, nav.fmt, lanes: lanesToShow(p.next!, nav.farStageM), landmark: nav.landmark),
+      'step': p.next == null ? null : carStep(p.next!, nav.fmt, lanes: nav.lanesFor(p.next!), landmark: nav.landmark),
       'then': p.then == null || (p.then!.isArrival && (p.next?.isArrival ?? false)) ? null : carStep(p.then!, nav.fmt),
       'currentRoad': p.current.isOffroad ? null : p.current.shownRoadName,
       'remainingM': p.remainingM,

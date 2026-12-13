@@ -1,8 +1,12 @@
+import 'dart:math' as math;
+
 import 'package:cache_search/cache_search.dart';
 
 import 'street_names.dart';
+import 'ui/lane_strip.dart' show spokenLaneClause;
 import 'units.dart';
 import 'voice_guidance/voice_scheduler.dart';
+import 'voice_guidance/voice_tail.dart';
 
 /// The picture for a maneuver: Valhalla's maneuver type names (and "via" for a stop) choose it.
 enum TurnIcon { start, straight, slightLeft, left, sharpLeft, slightRight, right, sharpRight, uTurn, roundabout, merge, ramp, exit, ferry, via, arrive, offroad }
@@ -42,7 +46,7 @@ String _sentence(String clause) => clause.isEmpty ? clause : '${clause[0].toUppe
 /// distance to it falls through three stages (far, near, at it), a stage is never said twice, and a stage that was already
 /// passed when the first fix came is skipped. Off-road legs are announced when they begin, with the way to head.
 class GuidanceEngine {
-  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice});
+  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice, this.maneuvers = const []}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)];
 
   final Fmt fmt;
   final String mode;
@@ -51,6 +55,11 @@ class GuidanceEngine {
   /// The voice layer (landmarks and, later, the other notes). Null: the prompts are exactly the plain ones. It outlives a
   /// re-route (a new engine is made, the same scheduler is kept), so what was said stays said.
   final VoiceScheduler? voice;
+
+  /// The route's maneuvers, for the "then" tail of an at-turn prompt (the next one that needs action, with its lanes and the distance
+  /// and time to it). Empty: the tail looks one maneuver ahead, at the progress answer's `then`.
+  final List<Maneuver> maneuvers;
+  final List<AheadStep> _steps;
 
   final Map<int, int> _stage = {};
   int? _lastCurrent;
@@ -118,6 +127,42 @@ class GuidanceEngine {
     return atIt || said.startsWith('your destination') ? said : clauseFor(m);
   }
 
+  /// The "then" that ends the at-turn prompt of [next]: the next maneuver that needs action (see [nextAction]), worded by
+  /// [tailClause]. Null for an arrival, an off-road leg, or when nothing needing action follows.
+  Tail? tailFor(ProgressManeuver next, MapProgress p) {
+    if (next.isArrival || next.isOffroad) return null;
+    final at = _steps.indexWhere((s) => s.index == next.index);
+    final AheadStep from;
+    final Iterable<AheadStep> following;
+    if (at >= 0) {
+      from = _steps[at];
+      following = _steps.skip(at + 1);
+    } else {
+      final then = p.then;
+      if (then == null) return null;
+      from = AheadStep.fromProgress(next, lengthM: then.distanceM);
+      following = [AheadStep.fromProgress(then, lengthM: 0)];
+    }
+    final n = nextAction(from, following);
+    if (n == null) return null;
+    final st = stages;
+    final (text, lanesSpoken) = tailClause(n, fmt, nearM: st[0], immediateM: st[1] / 2);
+    return Tail(text: text, nextIndex: n.step.index, lanes: lanesSpoken ? n.step.lanes : const []);
+  }
+
+  /// The distance from the maneuver at which its at-turn prompt is due at [speedMps]: the stage\x27s own (90 m by car), or farther
+  /// out when the line (landmark and tail with it) would not be finished by the turn at that speed, as far as just short of the
+  /// near prompt. A line that still cannot finish by then is said as early as that.
+  double _atTurnM(ProgressManeuver next, MapProgress p, double? speedMps, Tail? tail) {
+    final st = stages;
+    final v = voice;
+    if (v == null || !v.voiceOn || next.isArrival || next.isOffroad || speedMps == null || speedMps < 0.5) return st.last;
+    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: clauseFor(next), tail: tail);
+    final need = speedMps * v.spokenLength(line).inMilliseconds / 1000 + 10;
+    final latest = math.max(st.last, st[1] - 50);
+    return math.min(math.max(st.last, need), latest);
+  }
+
   /// The prompts due for this update, in the order to say them. [now] and [speedMps] are for the voice layer (spacing, budget).
   List<String> update(MapProgress p, {DateTime? now, double? speedMps}) {
     final out = <String>[];
@@ -140,9 +185,11 @@ class GuidanceEngine {
     if (next == null) return out;
     final st = stages;
     final d = p.next!.distanceM;
+    final tail = d <= st[1] ? tailFor(next, p) : null;
+    final thresholds = [...st.take(st.length - 1), d <= st[1] ? _atTurnM(next, p, speedMps, tail) : st.last];
     var due = -1;
-    for (var i = 0; i < st.length; i++) {
-      if (d <= st[i]) due = i;
+    for (var i = 0; i < thresholds.length; i++) {
+      if (d <= thresholds[i]) due = i;
     }
     if (due < 0) return out;
     final said = _stage[next.index] ?? -1;
@@ -174,6 +221,8 @@ class GuidanceEngine {
       distance: fmt.spoken(d),
       plain: plain,
       now: now ?? DateTime.now(),
+      laneClause: next.isOffroad || next.isArrival ? null : spokenLaneClause(next.lanes),
+      tail: tail,
     ));
     return out;
   }

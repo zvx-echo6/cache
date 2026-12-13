@@ -74,7 +74,7 @@ class GuidanceBanner extends StatelessWidget {
       } else {
         final icon = turnIconFor(next.type, offroad: next.isOffroad);
         // The lanes show once the turn is as close as the first voice prompt (800 m by car), read from the engine for the way of travel.
-        lanes = lanesToShow(next, nav.farStageM);
+        lanes = nav.lanesFor(next);
         body = _row(
           context,
           icon: iconForTurn(icon),

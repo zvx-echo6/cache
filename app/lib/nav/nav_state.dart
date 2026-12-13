@@ -19,6 +19,7 @@ import 'nav_backend.dart';
 import 'nav_position.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
+import 'ui/lane_strip.dart' show lanesToShow;
 import 'voice_guidance/voice_hidden_places.dart';
 import 'voice_guidance/voice_level.dart';
 import 'voice_guidance/voice_note.dart';
@@ -1429,7 +1430,7 @@ class NavState extends ChangeNotifier {
 
   GuidanceEngine _makeEngine(MapRoute r) {
     unawaited(_loadVoiceNotes(r));
-    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: voice);
+    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: voice, maneuvers: r.maneuvers);
   }
 
   /// The core's voice notes for the route (the first one, a re-route, an added stop). Until they come, and when none do, the
@@ -1475,6 +1476,10 @@ class NavState extends ChangeNotifier {
     final v = ((p.distanceAlongM - lastAlong) / dt).clamp(0.0, 80.0);
     _speedMps = _speedMps == null ? v : _speedMps! * 0.6 + v * 0.4;
   }
+
+  /// The lanes the phone's banner and the car show for [next]: the next maneuver's own when a spoken "then" has named them (from
+  /// the moment it is said), else the usual rule ([lanesToShow]).
+  List<Lane> lanesFor(ProgressManeuver next) => (guiding ? voice.spokenLanesFor(next) : null) ?? lanesToShow(next, farStageM);
 
   /// The landmark the banner and the car show for the turn ahead: from the near prompt on, and only if it was said.
   VoiceDisplay? get landmark {
