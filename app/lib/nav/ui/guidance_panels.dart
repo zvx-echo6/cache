@@ -10,7 +10,7 @@ import '../nav_state.dart';
 import '../street_names.dart';
 import '../units.dart';
 import '../voice_guidance/voice_icons.dart';
-import '../voice_guidance/voice_scheduler.dart' show VoiceDisplay;
+import '../voice_guidance/voice_scheduler.dart' show VoiceCard, VoiceDisplay, VoiceSectionChip;
 import 'lane_strip.dart';
 import 'landmark_review.dart';
 
@@ -85,6 +85,14 @@ class GuidanceBanner extends StatelessWidget {
         );
       }
     }
+    // The section chip (while in a hairpin or winding-road section) and the card for a scenery, town or speed-limit line that was
+    // just said: everything shown is what the scheduler said (voice_scheduler.dart), so a screen never shows a note that was not said.
+    final chip = nav.rerouting || nav.arrived ? null : nav.sectionChip;
+    final card = nav.rerouting || nav.arrived ? null : nav.callout;
+    final extras = <Widget>[
+      if (chip != null) _SectionChip(chip: chip),
+      if (card != null) _CalloutCard(card: card),
+    ];
     return Container(
       key: const ValueKey('guidance-banner'),
       decoration: BoxDecoration(
@@ -95,7 +103,13 @@ class GuidanceBanner extends StatelessWidget {
       // Compact, so more of the map shows: how far and the turn on one line. The type stays large enough to read from the
       // dashboard and grows with the phone's text size. Solid surface and text colours, so it holds its contrast in sunlight.
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-      child: lanes.isEmpty ? body : Column(mainAxisSize: MainAxisSize.min, children: [body, const SizedBox(height: 6), LaneStrip(lanes: lanes)]),
+      child: extras.isEmpty && lanes.isEmpty
+          ? body
+          : Column(mainAxisSize: MainAxisSize.min, children: [
+              body,
+              if (lanes.isNotEmpty) ...[const SizedBox(height: 6), LaneStrip(lanes: lanes)],
+              ...extras,
+            ]),
     );
   }
 
@@ -306,6 +320,64 @@ class GuidanceBar extends StatelessWidget {
                   ),
                 ],
               ),
+    );
+  }
+}
+
+/// The small chip under the banner while in a hairpin or winding-road section: "Hairpins · 4 mi".
+class _SectionChip extends StatelessWidget {
+  const _SectionChip({required this.chip});
+  final VoiceSectionChip chip;
+
+  @override
+  Widget build(BuildContext context) {
+    final k = context.t;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Container(
+          key: const ValueKey('banner-section-chip'),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+          decoration: BoxDecoration(color: k.accent.withValues(alpha: 0.16), borderRadius: BorderRadius.circular(12)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(Icons.turn_slight_right, size: 14, color: k.accent),
+            const SizedBox(width: 4),
+            Text(chip.text, key: const ValueKey('banner-section-chip-text'), style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: k.text)),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// The card for a scenery, town or speed-limit line, for about ten seconds after it is said.
+class _CalloutCard extends StatelessWidget {
+  const _CalloutCard({required this.card});
+  final VoiceCard card;
+
+  static IconData icon(VoiceCard c) => switch (c.kind) {
+        'speed_drop' => Icons.speed,
+        'town' => Icons.location_city,
+        _ => switch (c.subtype) { 'peak' => Icons.terrain, 'water' => Icons.water, _ => Icons.landscape },
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final k = context.t;
+    final text = card.text.endsWith('.') ? card.text.substring(0, card.text.length - 1) : card.text;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Container(
+        key: const ValueKey('banner-callout-card'),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(color: k.background, borderRadius: BorderRadius.circular(10)),
+        child: Row(children: [
+          Icon(icon(card), size: 18, color: k.accent),
+          const SizedBox(width: 8),
+          Expanded(child: Text(text, key: const ValueKey('banner-callout-text'), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, height: 1.2, color: k.text))),
+        ]),
+      ),
     );
   }
 }
