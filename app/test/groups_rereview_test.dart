@@ -795,4 +795,17 @@ void main() {
     expect([for (final a in h.fake.argsOf['group_set_location']!) if (a['on'] == true) a['group']], ['g1'], reason: 'a new pause over all stops the rest');
     await h.dispose(tester);
   });
+
+  test('the sharing engine opens only once the saved layout (the Groups switch) was read; a layout that fails to read does not block it', () async {
+    final layout = Completer<void>();
+    var opened = 0;
+    final done = openSharingAfterLayout(layout.future, () async => opened++);
+    await Future<void>.delayed(Duration.zero);
+    expect(opened, 0, reason: 'not before the layout is read: groups_off would be left out');
+    layout.complete();
+    await done;
+    expect(opened, 1);
+    await openSharingAfterLayout(Future<void>.error(StateError('unreadable')), () async => opened++);
+    expect(opened, 2);
+  });
 }
