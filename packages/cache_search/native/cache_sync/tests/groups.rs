@@ -4045,3 +4045,23 @@ fn a_yes_to_another_request_while_a_cancelled_one_is_left_keeps_the_group() {
         x.close();
     }
 }
+
+/// A code for a group this device holds already says so (`already_member`), so a screen never undoes the join by leaving: by link (the
+/// group is known, nothing is asked) and typed (the member gives the group as it is).
+#[test]
+fn a_code_for_a_group_held_already_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, _) = family(tmp.path());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let v = call(&a, "group_invite_code", json!({"group": g}));
+    let (code, anchor) = (v["code"].as_str().unwrap().to_string(), v["anchor"].as_str().unwrap().to_string());
+    let r = call(&b, "group_join_code", json!({"code": code, "anchor": anchor}));
+    assert_eq!((r["group"].as_str(), r["already_member"].as_bool(), r.get("pending")), (Some(g.as_str()), Some(true), None), "{r}");
+    let r = call(&c, "group_join_code", json!({"code": code}));
+    assert_eq!((r["group"].as_str(), r["already_member"].as_bool(), r.get("pending")), (Some(g.as_str()), Some(true), None), "{r}");
+    assert_eq!((members_of(&a, &g), members_of(&b, &g), members_of(&c, &g)), (3, 3, 3));
+    for x in [a, b, c] {
+        x.close();
+    }
+}

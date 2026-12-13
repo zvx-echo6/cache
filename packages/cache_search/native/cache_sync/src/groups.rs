@@ -1705,6 +1705,11 @@ fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
         Some(a) => Some(Anchor::parse(a)?),
         None => tag.map(Anchor::Tag),
     };
+    // A link, QR or Nearby code for a group this device holds already: said so, and nothing is asked (the screen shows the group; it
+    // never undoes a join that changed nothing).
+    if let Some(g) = anchor.and_then(|a| a.group()).filter(|g| inner.groups.saved.lock().unwrap().get(g).is_some()) {
+        return Ok(json!({"ok": true, "group": hex(&g), "already_member": true}));
+    }
     // A shorter wait is for tests of the plain failure.
     let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
     let my_dest = inner.rns_info().map(|r| r.0);
@@ -1788,6 +1793,13 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         let i = v.iter().find(|i| i.id == id).ok_or_else(|| anyhow!("that invite is not there any more"))?;
         (i.admin_dest.clone(), i.key, Anchor::of_hex(&i.group, &i.roster))
     };
+    // Join, for a group this device holds already: said so, and nothing is asked; the invite is done with.
+    if let Some(g) = anchor.and_then(|a| a.group()).filter(|g| join && inner.groups.saved.lock().unwrap().get(g).is_some()) {
+        inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
+        inner.save_invites();
+        inner.groups.bump();
+        return Ok(json!({"ok": true, "group": hex(&g), "already_member": true}));
+    }
     if !join {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
         inner.save_invites();
@@ -1819,7 +1831,9 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
-            break Ok(json!({"ok": true, "group": hex(&i2.take_joined(&reply, None, None, anchor.as_ref())?)}));
+            // `already_member`: the group was held here before (the inviter gave it as it is): nothing changed by this join.
+            let (g, new) = i2.take_joined_new(&reply, None, None, anchor.as_ref())?;
+            break Ok(json!({"ok": true, "group": hex(&g), "already_member": new.is_none()}));
         }
     })?;
     inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -2019,8 +2033,9 @@ impl Inner {
                             self.start_joining(dest.clone(), id.clone(), group_name.clone(), expires, anchor);
                             return Ok(json!({"ok": true, "pending": true, "request": id, "group_name": group_name, "expires": expires}));
                         }
-                        let group = self.take_joined(&reply, None, None, anchor.as_ref())?;
-                        return Ok(json!({"ok": true, "group": hex(&group)}));
+                        // `already_member`: the group was held here before (the member gave it as it is): nothing changed by this join.
+                        let (group, new) = self.take_joined_new(&reply, None, None, anchor.as_ref())?;
+                        return Ok(json!({"ok": true, "group": hex(&group), "already_member": new.is_none()}));
                     }
                     Err(err) => {
                         // A device that answered and said no is not asked again; one that could not be reached is.
