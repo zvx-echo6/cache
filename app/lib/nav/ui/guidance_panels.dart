@@ -357,6 +357,7 @@ class _CalloutCard extends StatelessWidget {
   final VoiceCard card;
 
   static IconData icon(VoiceCard c) => switch (c.kind) {
+        'hazard' => Icons.warning_amber_rounded,
         'speed_drop' => Icons.speed,
         'town' => Icons.location_city,
         _ => switch (c.subtype) { 'peak' => Icons.terrain, 'water' => Icons.water, _ => Icons.landscape },
@@ -375,7 +376,18 @@ class _CalloutCard extends StatelessWidget {
         child: Row(children: [
           Icon(icon(card), size: 18, color: k.accent),
           const SizedBox(width: 8),
-          Expanded(child: Text(text, key: const ValueKey('banner-callout-text'), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, height: 1.2, color: k.text))),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // A hazard in the road-event card's words: the kind and road, what was said, the source and its age.
+                if (card.title != null) Text(card.title!, key: const ValueKey('banner-hazard-title'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, height: 1.2, color: k.warning)),
+                Text(text, key: const ValueKey('banner-callout-text'), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, height: 1.2, color: k.text)),
+                if (card.detail != null && card.detail!.isNotEmpty) Text(card.detail!, key: const ValueKey('banner-hazard-source'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, height: 1.2, color: k.secondary)),
+              ],
+            ),
+          ),
         ]),
       ),
     );

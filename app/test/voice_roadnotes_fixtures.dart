@@ -86,6 +86,9 @@ List<Map<String, dynamic>> id21CurveJson() {
       'into_next': gap != null && gap < 100,
       'gap_to_next_m': gap,
       'over_crest': false,
+      'angle_deg': c.$6 / c.$5 * 180 / 3.141592653589793,
+      'limit_kph': at < routeM(16.76) ? 72 : 56,
+      'limit_posted': true,
     });
   }
   return out;

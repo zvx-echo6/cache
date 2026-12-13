@@ -336,6 +336,28 @@ void main() {
       expect(said, inInclusiveRange(30, 40));
     });
 
+    test('with a reported closure at km 20.0 and the pavement ending at km 22.5: hazards come first, at every step, ahead of the callouts', () {
+      VoiceNote hz(String stage, double from, double to) => VoiceNote(id: 'hz:e1:$stage', kind: VoiceNote.hazard, priority: 2, fromM: routeM(20.0) + from, toM: routeM(20.0) + to, atM: routeM(20.0), endM: routeM(20.0) + 200, subtype: 'closure', name: 'ID-21');
+      final extra = [
+        hz('far', -2400, -1200),
+        hz('near', -450, -300),
+        VoiceNote.tryParse({'id': 'pe', 'kind': 'road', 'from_m': routeM(22.5) - 2000, 'to_m': routeM(22.5), 'at_m': routeM(22.5), 'subtype': 'pavement_ends'})!,
+      ];
+      for (final l in [VoiceLevel.callouts, VoiceLevel.copilot, VoiceLevel.rally]) {
+        final v = schedulerFor(l, id21Notes());
+        v.setHazardNotes([extra[0], extra[1]]);
+        v.setNotes([...id21Notes(), extra[2]]);
+        final t = driveExtras(v, fmt: imperial);
+        // ignore: avoid_print
+        print('--- ${l.title} with hazards ---\n${t.map((e) => '${e.$1 ~/ 60}:${(e.$1 % 60).toString().padLeft(2, '0')}  ${e.$2}').join('\n')}');
+        final lines = t.map((e) => e.$2).toList();
+        expect(lines, contains('Road closure reported ahead on your route.'), reason: l.title);
+        expect(lines.where((x) => x.startsWith('Road closure reported ahead, in')), hasLength(1), reason: l.title);
+        expect(lines, contains('Pavement ends ahead.'), reason: l.title);
+        expect(lines.where((x) => x.startsWith('Speed limit')), hasLength(1));
+      }
+    });
+
     test('a mountain road in a town says nothing; one already inside a town gets no curve calls', () {
       final notes = [for (final j in id21CurveJson()) VoiceNote.tryParse({...j, 'in_town': true})!];
       expect(driveExtras(schedulerFor(VoiceLevel.rally, notes), fmt: imperial), isEmpty);

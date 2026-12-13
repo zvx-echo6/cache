@@ -13,6 +13,8 @@ import '../location/position_source.dart';
 import '../maps/geo.dart';
 import '../maps/maps_state.dart';
 import '../platform/app_log.dart';
+import '../roads/road_event.dart';
+import '../roads/road_route_match.dart';
 import 'elevation/elevation_profile.dart';
 import 'eta_blend.dart';
 import 'guidance.dart';
@@ -21,6 +23,7 @@ import 'nav_position.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
 import 'ui/lane_strip.dart' show lanesToShow;
+import 'voice_guidance/voice_callouts.dart' show hazardNotesFrom;
 import 'voice_guidance/voice_crests.dart';
 import 'voice_guidance/voice_hidden_places.dart';
 import 'voice_guidance/voice_level.dart';
@@ -1438,6 +1441,7 @@ class NavState extends ChangeNotifier {
     // The crests and dips belong to the route they were made for: the new route's come when its profile is read.
     voice.setDemNotes(const []);
     _voiceElevKey = null;
+    _matchHazards(r);
     unawaited(_loadVoiceNotes(r));
     return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: voice, maneuvers: r.maneuvers);
   }
@@ -1514,6 +1518,21 @@ class NavState extends ChangeNotifier {
   }
 
   String? _voiceElevKey;
+
+  List<RoadEvent> _storedRoadEvents = const [];
+
+  /// The road events stored on the phone (the map draws them): the ones on the route are said as hazards (closures and crashes at
+  /// every step, work zones from Landmarks up). Matching is roads/road_route_match.dart's.
+  void setRoadEvents(List<RoadEvent> events) {
+    _storedRoadEvents = events;
+    final r = route;
+    if (r != null && guiding) _matchHazards(r);
+  }
+
+  void _matchHazards(MapRoute r) {
+    final now = _clock();
+    voice.setHazardNotes(hazardNotesFrom(hazardsOnRoute(r.points, _storedRoadEvents, now), now: now));
+  }
 
   /// The landmarks spoken on this drive, for the drive summary (see [wrongLandmark]).
   List<VoiceNote> get spokenLandmarks => List.unmodifiable(voice.spoken);
