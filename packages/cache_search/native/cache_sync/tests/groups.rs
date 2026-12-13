@@ -3896,3 +3896,24 @@ fn a_member_joining_does_not_take_away_what_is_owed_to_the_others() {
         x.close();
     }
 }
+
+/// A member's answer that comes after this device left the group writes nothing back: what C was told of A's stop is not on A's disk
+/// once A left, even when C took the stop just before (test hook `group-told-delay` holds the note after the answer).
+#[test]
+fn an_answer_that_comes_after_leaving_writes_no_address_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, g, there) = a_stop_owed_to_c(tmp.path(), false);
+    let dir = tmp.path().join("a");
+    std::fs::write(dir.join("group-told-delay"), "10000").unwrap();
+    let c = engine(&tmp.path().join("c"), "Tablet");
+    skew(&a, there + 3 * 3600 * 1000);
+    wait("C took the stop", 120, || dir.join("group-told-waiting").exists() && place_events(&c, &g).iter().any(|ev| ev["kind"] == "stop"));
+    call(&a, "group_leave", json!({"group": g}));
+    wait("A holds no group", 30, || group_of(&a, &g).is_none());
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    let told = String::from_utf8(std::fs::read(dir.join("group-place-told.json")).unwrap_or_default()).unwrap();
+    assert!(!told.contains("North Main Avenue") && !told.contains(&g), "{told}");
+    for x in [a, b, c] {
+        x.close();
+    }
+}

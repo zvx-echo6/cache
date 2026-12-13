@@ -116,6 +116,15 @@ impl Inner {
     /// `to` was told `event` (a stop) in `group`: kept, and saved.
     fn place_note_told(&self, group: &str, to: &str, event: &LocationEvent) {
         let mut told = self.groups.places.told.lock().unwrap();
+        // Only for a member of a group this device holds, read under the lock: an answer that comes after the group was left or the
+        // member went (and what it was told was cleared) writes nothing back.
+        let listed = unhex::<16>(group).ok().is_some_and(|gid| {
+            let s = self.groups.saved.lock().unwrap();
+            s.get(&gid).is_some_and(|g| g.chain.head().members.iter().any(|m| m.dev.to_string() == to))
+        });
+        if !listed {
+            return;
+        }
         told.retain(|t| !(t.group == group && t.to == to && t.event.id == event.id));
         told.push(Told { group: group.to_string(), to: to.to_string(), event: event.clone() });
         let n = told.len().saturating_sub(TOLD_KEPT);
@@ -492,6 +501,14 @@ impl Inner {
                 _ => Some(true),
             }
         };
+        #[cfg(feature = "test-hooks")]
+        if sent == Some(true) {
+            if let Some(ms) = std::fs::read_to_string(self.dir.join("group-told-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
+                // Test hook: the member took the event; what it was told is noted after this wait, and the hook says it waits.
+                let _ = std::fs::write(self.dir.join("group-told-waiting"), "");
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
         {
             let mut out = self.groups.places.outbox.lock().unwrap();
             if let (Some(true), Some(ev)) = (sent, &told) {
