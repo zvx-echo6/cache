@@ -12,6 +12,10 @@
 //!                                              the half cookie, which is the only thing they take it for)
 //!   POST /auth/logout                       -> 204
 //!   GET  /auth/check                        -> 204 signed in, 401 not
+//!   POST /auth/confirm  {"password"}        -> {"ok":true,"result":{"fresh","ttl"}} (signed in): the password given again, for one
+//!                                              change that needs it within 120 s (a `sharing.call` of `group_remove` or `unlink` with
+//!                                              `args.fresh`); one use, tied to this session; 401 wrong (held back after repeated
+//!                                              failures) or not signed in; 403 `password_not_used` when the setting takes no password
 //!   POST /api/core      {"op","args"}       -> the core helper's {"ok":true,"result"} or {"ok":false,"error"} (200 either way);
 //!                                              "open", "close" and "setSources" are answered here, not forwarded: the server owns the
 //!                                              one engine and its source list; "sources.rescan" is refused (only the server calls it)
@@ -879,6 +883,48 @@ async fn login(app: &App, body: &[u8]) -> Reply {
     }
 }
 
+/// `POST /auth/confirm {"password"}` (signed in): the password given again just now, for a change that needs it (see [`FRESH_METHODS`]).
+async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
+    let Some(password) = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["password"].as_str().map(str::to_string)) else {
+        return Reply::error(400, "bad_json", "\"password\" (string) is required");
+    };
+    let (auth, session) = (app.auth.clone(), session.to_string());
+    match tokio::task::spawn_blocking(move || auth.confirm_password(&session, &password)).await {
+        Ok(Ok(Login::Full(fresh))) => ok(json!({"fresh": fresh, "ttl": crate::auth::FRESH_SECS})),
+        Ok(Ok(Login::Wrong)) => denied(app).await,
+        Ok(Ok(Login::NotAllowed)) => Reply::error(403, "password_not_used", "This server signs in with a key, not a password"),
+        _ => Reply::empty(500),
+    }
+}
+
+/// The engine methods a browser may call through `sharing.call` only with fresh authentication: the password given again just now
+/// (`POST /auth/confirm`), as the phones ask for the screen lock. Being signed in is not enough to take a device out of a group or to
+/// unlink one.
+pub(crate) const FRESH_METHODS: &[&str] = &["group_remove", "unlink"];
+
+/// A browser's `/api/core` body as the helper is given it: for `sharing.call` of a [`FRESH_METHODS`] method, the `fresh` token (in
+/// `args` or in the method's own `args`) is used up here and, when it is this session's and still good, replaced by `fresh_ok: true`,
+/// which the helper requires. A `fresh_ok` the browser sent is always taken out; the token never reaches the helper. Any other body is
+/// passed on as it came.
+fn fresh_auth_args(app: &App, session: &str, body: &[u8]) -> Vec<u8> {
+    let Ok(mut req) = serde_json::from_slice::<Value>(body) else { return body.to_vec() };
+    if req["op"] != "sharing.call" {
+        return body.to_vec();
+    }
+    let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) else { return body.to_vec() };
+    args.remove("fresh_ok");
+    let mut fresh = args.remove("fresh");
+    if let Some(inner) = args.get_mut("args").and_then(Value::as_object_mut) {
+        inner.remove("fresh_ok");
+        fresh = inner.remove("fresh").or(fresh);
+    }
+    let method = args.get("method").and_then(Value::as_str).unwrap_or("");
+    if FRESH_METHODS.contains(&method) && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh(f, session)) {
+        args.insert("fresh_ok".into(), json!(true));
+    }
+    serde_json::to_vec(&req).unwrap_or_else(|_| body.to_vec())
+}
+
 async fn keyfile(app: &App, half: Option<&str>, body: &[u8]) -> Reply {
     if body.len() > KEYFILE_MAX {
         return Reply::empty(413);
@@ -1040,6 +1086,10 @@ pub async fn route(app: &App, method: &str, target: &str, cookie: Option<&str>, 
             Reply::empty(204).with("Set-Cookie", app.auth.cookie("", 0))
         }
         ("GET", "/auth/check") => Reply::empty(if signed_in { 204 } else { 401 }),
+        ("POST", "/auth/confirm") => match token.filter(|_| signed_in) {
+            Some(t) => confirm(app, t, body).await,
+            None => Reply::error(401, "unauthorized", "sign in first"),
+        },
         // The storage stand-in for ZIM pages: public, because the sandboxed frame that loads it has no cookies. Same for every caller.
         ("GET" | "HEAD", "/zim-storage.js") => Reply {
             status: 200,
@@ -1063,6 +1113,10 @@ pub async fn route(app: &App, method: &str, target: &str, cookie: Option<&str>, 
                     Ok(z) => ok(json!({"token": z, "ttl": app.auth.zim_secs})),
                     Err(_) => Reply::error(500, "internal", "no token could be made"),
                 };
+            }
+            if let (Some(t), "POST", "/api/core") = (token, method, path) {
+                let body = fresh_auth_args(app, t, body);
+                return api(app, method, path, query, &body).await;
             }
             api(app, method, path, query, body).await
         }
@@ -2188,5 +2242,54 @@ mod tests {
         assert_eq!(json_call(&a, "DELETE", "/api/build/removed", &c, "").await.0, 200);
         // unknown build endpoints are 404 like the rest
         assert_eq!(json_call(&a, "GET", "/api/build/nope", &c, "").await.0, 404);
+    }
+
+    /// Removing a device from a group or unlinking one from a browser needs the password given again just now: `/auth/confirm` gives a
+    /// one-use token tied to the session, and only that token turns into the `fresh_ok` the helper requires.
+    #[tokio::test]
+    async fn a_removal_or_unlink_needs_the_password_given_again_just_now() {
+        let d = TempDir::new("http-fresh");
+        let a = file_app(&d);
+        // Not signed in: no token.
+        assert_eq!(route(&a, "POST", "/auth/confirm", None, br#"{"password":"pw"}"#).await.status, 401);
+        let c = sign_in(&a).await;
+        let session = c.strip_prefix("cache_session=").unwrap().to_string();
+        assert_eq!(json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"nope"}"#).await.0, 401);
+        let (status, v) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
+        assert_eq!((status, v["result"]["ttl"].as_u64()), (200, Some(crate::auth::FRESH_SECS)), "{v}");
+        let fresh = v["result"]["fresh"].as_str().unwrap().to_string();
+        let gated = |body: Value| -> Value { serde_json::from_slice(&fresh_auth_args(&a, &session, body.to_string().as_bytes())).unwrap() };
+        // A browser cannot say it was checked itself, and a call without the token gets no say.
+        let forged = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "fresh_ok": true, "args": {"group": "g", "dev": "d", "fresh_ok": true}}}));
+        assert!(forged["args"].get("fresh_ok").is_none() && forged["args"]["args"].get("fresh_ok").is_none(), "{forged}");
+        // A token from another session is refused (and used up).
+        let (_, other) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
+        let other = other["result"]["fresh"].as_str().unwrap().to_string();
+        let r = serde_json::from_slice::<Value>(&fresh_auth_args(&a, "another-session", json!({"op": "sharing.call", "args": {"method": "unlink", "fresh": other, "args": {"peer": "p"}}}).to_string().as_bytes())).unwrap();
+        assert!(r["args"].get("fresh_ok").is_none(), "{r}");
+        // The token of this session: accepted once, and it never reaches the helper.
+        let ok = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "args": {"group": "g", "dev": "d", "fresh": fresh}}}));
+        assert_eq!(ok["args"]["fresh_ok"], true, "{ok}");
+        assert!(ok["args"]["args"].get("fresh").is_none(), "{ok}");
+        let again = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "args": {"group": "g", "dev": "d", "fresh": fresh}}}));
+        assert!(again["args"].get("fresh_ok").is_none(), "one use: {again}");
+        // Other calls are passed on as they came.
+        let body = json!({"op": "sharing.call", "args": {"method": "groups", "args": {}}});
+        assert_eq!(gated(body.clone()), body);
+        // An expired token is refused.
+        let (_, late) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
+        let late = late["result"]["fresh"].as_str().unwrap().to_string();
+        assert!(!a.auth.take_fresh_at(&late, &session, crate::auth::now() + crate::auth::FRESH_SECS + 1));
+    }
+
+    /// A server that signs in with keys only has no password to give again: it says so.
+    #[tokio::test]
+    async fn fresh_authentication_without_a_password_says_so() {
+        let d = TempDir::new("http-fresh-keys");
+        let a = file_app(&d);
+        let c = sign_in(&a).await;
+        a.auth.update(|f| { f.mode = crate::auth::Mode::Key; Ok(()) }).unwrap();
+        let (status, v) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
+        assert_eq!((status, v["error"]["code"].as_str()), (403, Some("password_not_used")), "{v}");
     }
 }
