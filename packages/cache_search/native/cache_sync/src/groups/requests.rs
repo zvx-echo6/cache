@@ -1073,7 +1073,7 @@ impl Inner {
                     // The group the request is for, once the host says it: the next poll carries this device's consent to it.
                     // Never a group other than the one the invite named.
                     if let Some(g) = flag("group").and_then(|g| g.as_str().and_then(|g| unhex::<16>(g).ok())) {
-                        if let Some(x) = inner.groups.joining.lock().unwrap().iter_mut().find(|x| x.id == id && x.anchor.is_none_or(|a| a.group == g)) {
+                        if let Some(x) = inner.groups.joining.lock().unwrap().iter_mut().find(|x| x.id == id && x.anchor.is_none_or(|a| a.group().is_none_or(|ag| ag == g))) {
                             x.asks_in = Some(g);
                         }
                     }

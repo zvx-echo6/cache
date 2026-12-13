@@ -76,39 +76,91 @@ const CODE_DEST_BYTES: usize = 7;
 /// What a joiner is told when the roster its invite named is no longer among those the group keeps.
 const STALE_INVITE: &str = "this invite is too old to check: ask for a fresh invite";
 
-/// What an invite says, through the inviter's own channel (a code's link or QR, Nearby, a linked device), of the group it is for: the
-/// group and the hash of its roster when the invite was made. The device that joins takes the group only if the rosters it is given
-/// are that group's and descend from that roster, every change after it with the approvals the members require.
+/// What an invite says, through the inviter's own channel, of the group it is for. The device that joins takes the group only if the
+/// rosters it is given are that group's and descend from the roster named, every change after it with the approvals the members
+/// require.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Anchor {
-    pub group: GroupId,
-    pub roster: cache_groups::roster::Hash,
+pub(super) enum Anchor {
+    /// A code's link or QR, Nearby, a linked device: the group and the hash of its roster when the invite was made.
+    Full { group: GroupId, roster: cache_groups::roster::Hash },
+    /// A typed code: 20 bits of [`code_tag`] over the group and that roster's hash (the code's fifth group of four characters). It
+    /// catches an answer from another group or a substituted list by accident; it is short to type, not proof against a forger.
+    Tag(u32),
+}
+
+/// The 20 bits a typed code carries of the group and the roster it was made from ([`Anchor::Tag`]).
+fn code_tag(group: &GroupId, roster: &cache_groups::roster::Hash) -> u32 {
+    let mut h = blake3::Hasher::new_derive_key("cache group code anchor v1");
+    h.update(group);
+    h.update(roster);
+    let d = h.finalize();
+    let b = d.as_bytes();
+    (u32::from(b[0]) << 12) | (u32::from(b[1]) << 4) | (u32::from(b[2]) >> 4)
 }
 
 impl Anchor {
     /// The group's anchor now: its head roster.
     fn of(group: GroupId, head: &Roster) -> Self {
-        Self { group, roster: head.hash() }
+        Self::Full { group, roster: head.hash() }
     }
 
-    /// The text form (`group_invite_code`'s `anchor`, kept with a request): the group id and the roster hash, in hex (96 characters).
+    /// The group it names (a typed code's tag names none by itself).
+    pub fn group(&self) -> Option<GroupId> {
+        match self {
+            Self::Full { group, .. } => Some(*group),
+            Self::Tag(_) => None,
+        }
+    }
+
+    /// The text form (`group_invite_code`'s `anchor`, kept with a request): the group id and the roster hash, in hex (96 characters);
+    /// a typed code's tag is `tag:` and its four characters.
     pub fn text(&self) -> String {
-        format!("{}{}", hex(&self.group), hex(&self.roster))
+        match self {
+            Self::Full { group, roster } => format!("{}{}", hex(group), hex(roster)),
+            Self::Tag(t) => format!("tag:{}", tag_chars(*t)),
+        }
     }
 
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim();
         let bad = || anyhow!("that invite does not check out (its group is unreadable)");
+        if let Some(t) = s.strip_prefix("tag:") {
+            return tag_of_chars(t).map(Self::Tag).ok_or_else(bad);
+        }
         if s.len() != 96 || !s.is_ascii() {
             return Err(bad());
         }
-        Ok(Self { group: unhex::<16>(&s[..32]).map_err(|_| bad())?, roster: unhex::<32>(&s[32..]).map_err(|_| bad())? })
+        Ok(Self::Full { group: unhex::<16>(&s[..32]).map_err(|_| bad())?, roster: unhex::<32>(&s[32..]).map_err(|_| bad())? })
     }
 
     /// From an invite's group id and roster hash (hex; an older inviter sends no roster: no anchor).
     fn of_hex(group: &str, roster: &str) -> Option<Self> {
-        Some(Self { group: unhex::<16>(group).ok()?, roster: unhex::<32>(roster).ok()? })
+        Some(Self::Full { group: unhex::<16>(group).ok()?, roster: unhex::<32>(roster).ok()? })
     }
+
+    /// The roster of `chain` it names, when the chain still holds it; never a roster of another group.
+    fn named_in(&self, chain: &Chain) -> Option<cache_groups::roster::Hash> {
+        let group = chain.head().group;
+        match *self {
+            Self::Full { group: g, roster } => (g == group && chain.by_hash(&roster).is_some()).then_some(roster),
+            // The oldest that fits: every change after it is checked.
+            Self::Tag(t) => chain.rosters().iter().map(|r| r.hash()).find(|h| code_tag(&group, h) == t),
+        }
+    }
+}
+
+const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// A code tag (20 bits) as four base32 characters.
+fn tag_chars(t: u32) -> String {
+    (0..4).rev().map(|i| B32[((t >> (5 * i)) & 31) as usize] as char).collect()
+}
+
+fn tag_of_chars(s: &str) -> Option<u32> {
+    if s.len() != 4 {
+        return None;
+    }
+    s.bytes().try_fold(0u32, |acc, c| B32.iter().position(|&x| x == c.to_ascii_uppercase()).map(|v| (acc << 5) | v as u32))
 }
 
 /// How long a code or a Nearby invite lasts, and how many wrong proofs end it.
@@ -557,29 +609,36 @@ fn join_sig_bytes(dest: &[u8; 16], f: &JoinFields, request: Option<&str>) -> Vec
     d
 }
 
-/// `CACHE-` and 16 base32 characters, in four groups of 4: the first 7 bytes of the admin's destination and the 3 byte secret.
-fn encode_code(dest: &[u8; 16], secret: &[u8; 3]) -> String {
+/// `CACHE-` and 16 base32 characters, in four groups of 4: the first 7 bytes of the admin's destination and the 3 byte secret; then,
+/// when given, a fifth group: the [`code_tag`] of the group and its roster ([`Anchor::Tag`]).
+fn encode_code(dest: &[u8; 16], secret: &[u8; 3], tag: Option<u32>) -> String {
     let mut raw = dest[..CODE_DEST_BYTES].to_vec();
     raw.extend_from_slice(secret);
-    let body = data_encoding::BASE32_NOPAD.encode(&raw);
+    let mut body = data_encoding::BASE32_NOPAD.encode(&raw);
+    if let Some(t) = tag {
+        body.push_str(&tag_chars(t));
+    }
     let groups: Vec<&str> = body.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
     format!("{CODE_PREFIX}{}", groups.join("-"))
 }
 
-/// Reads a group code: the destination prefix and the secret. Case, spaces and dashes do not matter.
-fn decode_code(s: &str) -> Result<([u8; CODE_DEST_BYTES], [u8; 3])> {
+/// Reads a group code: the destination prefix, the secret and the tag (a code from an older Cache has none). Case, spaces and dashes do
+/// not matter.
+fn decode_code(s: &str) -> Result<([u8; CODE_DEST_BYTES], [u8; 3], Option<u32>)> {
     let s: String = s.trim().chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase();
     let not = || anyhow!("that is not a group code");
     let body = s.strip_prefix("CACHE").ok_or_else(not)?;
     if body.len() == 34 {
         bail!("that is a link code, not a group code");
     }
-    if body.len() != CODE_BODY_LEN {
-        return Err(not());
-    }
+    let (body, tag) = match body.len() {
+        CODE_BODY_LEN => (body, None),
+        n if n == CODE_BODY_LEN + 4 => (&body[..CODE_BODY_LEN], Some(tag_of_chars(&body[CODE_BODY_LEN..]).ok_or_else(not)?)),
+        _ => return Err(not()),
+    };
     let raw = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).map_err(|_| not())?;
     let (Ok(prefix), Ok(secret)) = (<[u8; CODE_DEST_BYTES]>::try_from(&raw[..CODE_DEST_BYTES]), <[u8; 3]>::try_from(&raw[CODE_DEST_BYTES..])) else { return Err(not()) };
-    Ok((prefix, secret))
+    Ok((prefix, secret, tag))
 }
 
 /// The key a code's secret gives, and the key a Nearby invite's exchange gives, for the join proof.
@@ -1531,14 +1590,16 @@ impl Inner {
         if mine.rid != self.group_rid()? {
             bail!("the member list has another identity for this device");
         }
-        if let Some(a) = anchor {
-            if a.group != head.group {
-                bail!("that is not the group this device was invited to");
+        // The roster the invite named, as this chain holds it.
+        let named = match anchor {
+            Some(a) => {
+                if a.group().is_some_and(|g| g != head.group) {
+                    bail!("that is not the group this device was invited to");
+                }
+                Some(a.named_in(&chain).ok_or_else(|| anyhow!(STALE_INVITE))?)
             }
-            if chain.by_hash(&a.roster).is_none() {
-                bail!(STALE_INVITE);
-            }
-        }
+            None => None,
+        };
         if !add.key.bound_in(&chain) {
             bail!("the group key does not belong to that member list");
         }
@@ -1562,8 +1623,8 @@ impl Inner {
                     // roster (see `Proofs::check_from_member`; what came before it this device has nothing older to check against).
                     if !self.approvals_lax() {
                         add.proofs.check_from_member(chain.rosters(), &me).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
-                        if let Some(a) = anchor {
-                            add.proofs.check_from_anchor(chain.rosters(), &a.roster).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                        if let Some(roster) = named {
+                            add.proofs.check_from_anchor(chain.rosters(), &roster).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
                         }
                     }
                     let keys = cache_groups::KeyRing::from_keys(group, vec![add.key]);
@@ -1624,7 +1685,7 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, secret, expires_ms: expires, strikes: 0, gen });
     let i2 = inner.clone();
     inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
-    Ok(json!({"code": encode_code(&dest, &secret), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
+    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
 }
 
 /// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
@@ -1632,11 +1693,12 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
 fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let inner = &e.inner;
     let code = args.get("code").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("code is required"))?;
-    let (prefix, secret) = decode_code(code)?;
-    // The link or QR the code came in carries the group and its roster (`group_invite_code`'s `anchor`); a typed code does not.
+    let (prefix, secret, tag) = decode_code(code)?;
+    // The link or QR the code came in carries the group and its roster (`group_invite_code`'s `anchor`); a typed code carries their tag
+    // (one from an older Cache, nothing).
     let anchor = match args.get("anchor").and_then(|v| v.as_str()).filter(|a| !a.trim().is_empty()) {
         Some(a) => Some(Anchor::parse(a)?),
-        None => None,
+        None => tag.map(Anchor::Tag),
     };
     // A shorter wait is for tests of the plain failure.
     let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
@@ -1939,8 +2001,8 @@ impl Inner {
                         if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
                             // A device that asks for another group than the invite named is not the inviter: not asked again.
                             let said = v.get("group").and_then(|g| g.as_str()).and_then(|g| unhex::<16>(g).ok());
-                            if let (Some(a), Some(g)) = (anchor, said) {
-                                if a.group != g {
+                            if let (Some(a), Some(g)) = (anchor.and_then(|a| a.group()), said) {
+                                if a != g {
                                     refused.insert(dest.clone());
                                     last = Some(anyhow!("that is not the group this device was invited to"));
                                     continue;
@@ -2727,12 +2789,20 @@ mod tests {
     fn a_code_holds_a_destination_prefix_and_a_secret_and_reads_back_loosely() {
         let dest: [u8; 16] = std::array::from_fn(|i| 0x30 + i as u8);
         let secret = [1u8, 2, 3];
-        let code = encode_code(&dest, &secret);
+        let code = encode_code(&dest, &secret, None);
         assert_eq!(code.len(), "CACHE-".len() + 16 + 3);
-        let (prefix, got) = decode_code(&code).unwrap();
-        assert_eq!((&prefix[..], got), (&dest[..CODE_DEST_BYTES], secret));
+        let (prefix, got, tag) = decode_code(&code).unwrap();
+        assert_eq!((&prefix[..], got, tag), (&dest[..CODE_DEST_BYTES], secret, None));
+        // With the tag of the group and its roster: a fifth group of four.
+        let t = code_tag(&[9; 16], &[7; 32]);
+        let tagged = encode_code(&dest, &secret, Some(t));
+        assert_eq!(tagged.len(), "CACHE-".len() + 20 + 4);
+        assert_eq!(decode_code(&tagged).unwrap(), (prefix, secret, Some(t)));
+        assert_eq!(decode_code(&tagged.to_lowercase()).unwrap().2, Some(t));
+        assert!(t < 1 << 20);
+        assert_eq!(Anchor::parse(&Anchor::Tag(t).text()).unwrap(), Anchor::Tag(t));
         assert_eq!(decode_code(&format!("  {}\n", code.to_lowercase().replace('-', " "))).unwrap().1, secret);
-        for bad in ["", "CACHE", "CACHE-AAAA", &format!("{code}A"), "SOMETHING-AAAA-BBBB-CCCC-DDDD", "CACHE-AAAA-BBBB-CCCC-DDD", "CACHE-AAAA-BBBB-CCCC-DD11"] {
+        for bad in ["", "CACHE", "CACHE-AAAA", &format!("{code}A"), "SOMETHING-AAAA-BBBB-CCCC-DDDD", "CACHE-AAAA-BBBB-CCCC-DDD", "CACHE-AAAA-BBBB-CCCC-DD11", &format!("{code}-AAA"), &format!("{code}-AAAAA"), &format!("{code}-AA1A")] {
             assert!(decode_code(bad).is_err(), "{bad}");
         }
     }

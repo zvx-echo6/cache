@@ -310,11 +310,13 @@ fn id_of(e: &SyncEngine) -> String {
 /// A group code with its secret changed (still well formed).
 fn wrong_code(code: &str) -> String {
     let body: String = code.strip_prefix("CACHE-").unwrap().chars().filter(|c| *c != '-').collect();
-    let mut raw = data_encoding::BASE32_NOPAD.decode(body.as_bytes()).unwrap();
+    let mut raw = data_encoding::BASE32_NOPAD.decode(&body.as_bytes()[..16]).unwrap();
     assert_eq!(raw.len(), 10);
     raw[9] ^= 0x5a;
     let b = data_encoding::BASE32_NOPAD.encode(&raw);
-    format!("CACHE-{}-{}-{}-{}", &b[0..4], &b[4..8], &b[8..12], &b[12..])
+    // The tag (a fifth group, from a Cache that adds it) as it was.
+    let tag = if body.len() > 16 { format!("-{}", &body[16..]) } else { String::new() };
+    format!("CACHE-{}-{}-{}-{}{tag}", &b[0..4], &b[4..8], &b[8..12], &b[12..])
 }
 
 fn events_of(e: &SyncEngine, g: &str) -> Vec<Value> {
@@ -344,9 +346,9 @@ fn a_joiner_that_hears_the_admin_only_through_a_hub_resolves_the_code() {
     let (a, d, g, _hub) = admin_and_stranger(tmp.path());
     let shown = call(&a, "group_invite_code", json!({"group": g}));
     let code = shown["code"].as_str().unwrap().to_string();
-    // `CACHE-` and 16 base32 characters in groups of 4-4-4-4.
+    // `CACHE-` and 20 base32 characters in groups of 4-4-4-4-4 (the fifth: the tag of the group and its roster).
     let groups: Vec<&str> = code.strip_prefix("CACHE-").unwrap().split('-').collect();
-    assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![4, 4, 4, 4], "{code}");
+    assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![4, 4, 4, 4, 4], "{code}");
     assert!(groups.concat().chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)), "{code}");
     assert_eq!(shown["valid_secs"], 900);
     println!("RESULT group_code {code} len={}", code.len());
@@ -3619,7 +3621,20 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     let f = at("Fern");
     wait("F's request ends", 90, || call(&f, "group_join_status", json!({"request": req}))["state"] == "expired");
     assert!(group_of(&f, &old).is_none());
-    for x in [a, d, e, f] {
+
+    // A typed code carries the tag of the group and the roster it was made from: past the history kept, its request ends the same way.
+    let older = create(&a, "Older");
+    let (typed, _) = invite(&older);
+    for i in 0..18 {
+        assert_eq!(call(&a, "group_rename", json!({"group": older, "name": format!("Older {i}")}))["direct"], true);
+    }
+    let h = at("Hazel");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let req = h.call("group_join_code", &json!({"code": typed})).unwrap()["request"].as_str().unwrap().to_string();
+    approve(&req);
+    wait("H's request ends", 90, || call(&h, "group_join_status", json!({"request": req}))["state"] == "expired");
+    assert!(group_of(&h, &older).is_none());
+    for x in [a, d, e, f, h] {
         x.close();
     }
 }
