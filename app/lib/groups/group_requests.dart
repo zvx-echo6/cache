@@ -30,6 +30,7 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
   bool _busy = false;
 
   Future<void> _answer(bool approve) async {
+    if (_busy) return;
     setState(() => _busy = true);
     try {
       await widget.groups.answerRequest(widget.request.id, approve: approve);
@@ -49,6 +50,8 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
     // This device answered and the member that holds the request has not had it yet: the answer goes when that member is back.
     final queued = open && r.answered != null && !r.hostIsMe;
     final title = mine ? requestWaiting(r) : (open ? requestQuestion(r) : requestAnswered(r));
+    // Locked from the first tap until the answer is recorded (and after): one answer per request from this device.
+    final locked = _busy || widget.groups.answeredHere(r.id);
     return Container(
       key: ValueKey('join-request-${r.id}'),
       padding: const EdgeInsets.all(16),
@@ -74,9 +77,9 @@ class _JoinRequestCardState extends State<JoinRequestCard> {
             const SizedBox(height: 12),
             Row(
               children: [
-                Expanded(child: OutlinedButton(key: const ValueKey('request-reject'), onPressed: _busy ? null : () => _answer(false), child: const Text('Reject'))),
+                Expanded(child: OutlinedButton(key: const ValueKey('request-reject'), onPressed: locked ? null : () => _answer(false), child: const Text('Reject'))),
                 const SizedBox(width: 12),
-                Expanded(child: FilledButton(key: const ValueKey('request-approve'), onPressed: _busy ? null : () => _answer(true), child: const Text('Approve'))),
+                Expanded(child: FilledButton(key: const ValueKey('request-approve'), onPressed: locked ? null : () => _answer(true), child: const Text('Approve'))),
               ],
             ),
           ],

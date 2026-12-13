@@ -8,6 +8,7 @@ import 'dart:io';
 
 import 'package:cache/background/sync_background.dart' show readSyncConfig;
 import 'package:cache/groups/group_change_notices.dart';
+import 'package:cache/groups/group_requests.dart' show JoinRequestCard;
 import 'package:cache/groups/groups_controller.dart';
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/groups_location_feed.dart';
@@ -856,5 +857,49 @@ void main() {
     loc.dispose();
     await g.start(tester);
     await g.dispose(tester);
+  });
+
+  testWidgets('a join request is answered once from this device: a second tap or a notification\'s button before the refresh sends nothing', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
+    await g.start(tester);
+    final hold = Completer<void>();
+    g.fake.before = (method, args) async {
+      if (method == 'group_join_answer') await hold.future;
+    };
+    await show(tester, g, Scaffold(body: ListenableBuilder(listenable: g.groups, builder: (_, _) => JoinRequestCard(request: g.groups.requests.single, groups: g.groups))));
+    await tester.tap(find.byKey(const ValueKey('request-approve')));
+    await tester.pump();
+    expect(tester.widget<OutlinedButton>(find.byKey(const ValueKey('request-reject'))).onPressed, isNull, reason: 'locked from the first tap');
+    await tester.tap(find.byKey(const ValueKey('request-reject')));
+    await tester.pump();
+    // An old notification's No arrives too.
+    unawaited(g.groups.answerRequest('q1', approve: false));
+    hold.complete();
+    await g.settle(tester);
+    expect(g.fake.argsOf['group_join_answer'], [{'request': 'q1', 'approve': true}]);
+    expect(g.groups.answeredHere('q1'), isTrue);
+    await g.dispose(tester);
+
+    // One that did not go through can be answered again.
+    final h = await GroupsRig.create(tester);
+    h.fake.add('g1', 'Family', who: family());
+    h.fake.joinRequests.add({...joinRequest('q1', 'Bob\'s Pixel'), 'host_name': 'Mom\'s Pixel', 'host_is_me': false});
+    await h.start(tester);
+    h.fake.refuse['group_join_answer'] = 'offline';
+    Object? err;
+    await tester.runAsync(() async {
+      try {
+        await h.groups.answerRequest('q1', approve: true);
+      } catch (e) {
+        err = e;
+      }
+    });
+    expect(err, isA<CacheSearchException>());
+    expect(h.groups.answeredHere('q1'), isFalse);
+    await tester.runAsync(() => h.groups.answerRequest('q1', approve: true));
+    expect(h.fake.argsOf['group_join_answer']!.last, {'request': 'q1', 'approve': true});
+    await h.dispose(tester);
   });
 }

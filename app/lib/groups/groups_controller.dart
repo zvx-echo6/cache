@@ -221,8 +221,23 @@ class GroupsController extends ChangeNotifier {
   Future<void> answerRequest(String request, {required bool approve}) async {
     final r = requests.where((x) => x.id == request).firstOrNull;
     if (r != null && r.answered != null && !r.hostIsMe) return;
-    await _then(sharing.answerJoinRequest(request, approve: approve));
+    // The first tap counts: a second answer (a double tap, the other button, a notification's) goes nowhere, even before a refresh shows
+    // the first.
+    if (!_answeredHere.add(request)) return;
+    notifyListeners();
+    try {
+      await _then(sharing.answerJoinRequest(request, approve: approve));
+    } catch (_) {
+      // not sent: it can be answered again
+      _answeredHere.remove(request);
+      notifyListeners();
+      rethrow;
+    }
   }
+
+  /// Requests answered from this device in this run (the answer sent, or on its way): never answered again from here.
+  final Set<String> _answeredHere = {};
+  bool answeredHere(String request) => _answeredHere.contains(request);
 
   /// The requests still waiting for an answer, for [group] when given.
   List<JoinRequest> openRequests({String? group}) => [for (final r in requests) if (r.state == JoinRequestState.pending && (group == null || r.group == group)) r];
