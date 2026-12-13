@@ -8,6 +8,39 @@ use std::time::{Duration, Instant};
 
 pub const INBOUND_GATT_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
 
+// cache patch (linux-ble-peer, 2026-12-13): a Linux dial stops discovery and
+// can disconnect/remove the device. Give the controller time after a failure.
+const FAILED_DIAL_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub struct FailedDials<const LIMIT: usize> {
+    retry_at: HashMap<[u8; 6], Instant>,
+    untracked_retry_at: Option<Instant>,
+}
+
+impl<const LIMIT: usize> FailedDials<LIMIT> {
+    pub fn ready(&self, address: [u8; 6], now: Instant) -> bool {
+        if let Some(at) = self.retry_at.get(&address) {
+            return now >= *at;
+        }
+        // If the table is full of recent failures, wait for a slot. Rotating
+        // addresses must not evict another peer's cooldown or grow the table.
+        self.untracked_retry_at.is_none_or(|at| now >= at)
+            && (self.retry_at.len() < LIMIT || self.retry_at.values().any(|at| now >= *at))
+    }
+
+    pub fn record(&mut self, address: [u8; 6], now: Instant) {
+        self.retry_at.retain(|_, at| now < *at);
+        if self.retry_at.len() < LIMIT || self.retry_at.contains_key(&address) {
+            self.retry_at.insert(address, now + FAILED_DIAL_COOLDOWN);
+        } else {
+            // A dial already in flight can fail after the last slot was taken.
+            // Cover its address even if an older slot expires a moment later.
+            self.untracked_retry_at = Some(now + FAILED_DIAL_COOLDOWN);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceEvidence {
     None,
@@ -156,6 +189,38 @@ mod tests {
     use super::*;
 
     const PEER: [u8; 6] = [1; 6];
+
+    #[test]
+    fn repeated_sightings_leave_discovery_running_until_the_failed_peer_can_retry() {
+        let now = Instant::now();
+        let mut failures = FailedDials::<8>::default();
+        failures.record(PEER, now);
+        for secs in 0..FAILED_DIAL_COOLDOWN.as_secs() {
+            let sighting = now + Duration::from_secs(secs);
+            assert!(!failures.ready(PEER, sighting));
+            assert!(failures.ready([2; 6], sighting));
+        }
+        assert!(failures.ready(PEER, now + FAILED_DIAL_COOLDOWN));
+    }
+
+    #[test]
+    fn a_full_failure_table_recovers_without_displacing_another_peers_cooldown() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let mut failures = FailedDials::<2>::default();
+        failures.record(PEER, now);
+        failures.record([2; 6], later);
+        failures.record([3; 6], later); // another in-flight dial just failed
+        assert!(!failures.ready([4; 6], later));
+        let expired = now + FAILED_DIAL_COOLDOWN;
+        assert!(failures.ready(PEER, expired));
+        assert!(!failures.ready([3; 6], expired));
+        assert!(!failures.ready([2; 6], expired));
+        assert!(!failures.ready([4; 6], expired));
+        assert!(failures.ready([2; 6], later + FAILED_DIAL_COOLDOWN));
+        assert!(failures.ready([3; 6], later + FAILED_DIAL_COOLDOWN));
+        assert!(failures.ready([4; 6], later + FAILED_DIAL_COOLDOWN));
+    }
 
     #[test]
     fn ordinary_adapter_connections_never_acquire_cleanup_deadlines() {

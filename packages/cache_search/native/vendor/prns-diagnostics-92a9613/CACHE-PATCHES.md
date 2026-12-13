@@ -23,3 +23,9 @@ A record of changes Cache made to this folder that must be kept (or re-applied) 
 - **No broadcast Close:** `AcceptedLink::control_send` does not send `Control::Close` (it would reach, and could abort, another phone's handshake). The link is dropped or the handshake times out instead. Other control messages are unchanged.
 - **Narrow claim:** `FunGatt::claim` gives a device writers only for the profile it wrote to (`fun_profile`: Native is control and data, Columba is rx and tx), so a Native phone leaves no half-open Columba entry in `pending_columba`.
 - **Tests:** `concurrent_frames_on_one_notifier_never_interleave_their_fragments`, `a_close_is_not_notified_to_every_subscribed_phone`, `a_device_gets_writers_only_for_the_profile_it_wrote_to`.
+
+## linux-ble-peer, 2026-12-13 — Limit Linux controller work during repeated peer setup
+
+The Linux backend keeps the live advertisement handle for at least 30 seconds between peer-triggered replacements. Multiple requests share one deadline. Stopping the radio or advertising cancels a pending refresh. A failed outbound dial also gets a 30-second cooldown before that peer may interrupt discovery again. The failure table holds at most eight peers. If another in-flight dial fails while that table is full, one shared deadline covers addresses outside the table.
+
+Both changes are local to the Linux backend. Reapply the registration changes in `linux.rs` and the failed-dial state in `linux_peer_lifecycle.rs` on a vendor update. The registration tests exercise bursts and cancellation. The lifecycle tests exercise repeat sightings, independent peers and bounded capacity.
