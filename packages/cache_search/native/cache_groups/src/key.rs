@@ -81,6 +81,21 @@ impl KeyRing {
         &self.keys
     }
 
+    /// A key to send with this history. Keep an existing binding; a legacy prefix may have
+    /// lost the issuing roster of its first epoch. That key survives conflict cleanup (see
+    /// `drop_unbound`), so bind its outgoing copy to the first held roster of that epoch.
+    pub fn for_chain(&self, epoch: u32, chain: &Chain) -> Option<GroupKey> {
+        let mut key = self.get(epoch)?.clone();
+        if !key.bound_in(chain) {
+            let first = &chain.rosters()[0];
+            if first.epoch != epoch {
+                return None;
+            }
+            key.roster_hash = first.hash();
+        }
+        Some(key)
+    }
+
     /// The newest key.
     pub fn current(&self) -> Option<&GroupKey> {
         self.keys.last()

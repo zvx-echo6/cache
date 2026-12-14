@@ -581,8 +581,8 @@ impl Inner {
                 if !holds {
                     return expired();
                 }
-                let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
-                Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs.clone(), names: names_to_give(g, &self.device.public(), &my_name) })?)
+                let key = g.keys.for_chain(head.epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key"))?;
+                Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs_for(g.chain.rosters()), names: names_to_give(g, &self.device.public(), &my_name) })?)
             }
         }
     }
