@@ -125,9 +125,12 @@ void main() {
     expect(inDialog('on this device'), findsNothing, reason: 'the plan has not arrived');
     core.planGate!.complete();
     await _settleUntil(tester, () => inDialog('Takes ').evaluate().isNotEmpty);
-    final plan = (await tester.runAsync(() => regions.plan(county)))!.routing!;
-    expect(plan.bytes - plan.downloadBytes, 70 << 20, reason: 'the cached routing bytes are excluded from the transfer');
-    expect(inDialog('Takes ${formatBytes(plan.bytes)} on this device (${formatBytes(plan.downloadBytes)} to download)'), findsOneWidget);
+    final heights = s.engine.profileElevation;
+    final terrain = heights == null ? 0 : (await s.engine.estimate(heights.id, county.bounds!, zoom: heights.profileZoom)).bytes;
+    final storage = formatBytes((120 << 20) + terrain);
+    final transfer = formatBytes((50 << 20) + terrain);
+    expect(inDialog('Takes $storage on this device ($transfer to download)'), findsOneWidget,
+        reason: 'the 70 MiB already cached is excluded from transfer');
     expect(inDialog('About '), findsNothing, reason: 'the plan has replaced the catalogue estimate');
     expect(find.byType(AlertDialog), findsOneWidget);
     await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Cancel')));
