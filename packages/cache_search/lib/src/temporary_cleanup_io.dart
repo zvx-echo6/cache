@@ -60,11 +60,12 @@ int _nativeCleanup(Directory root, int flags) {
   } finally {
     malloc.free(path);
   }
-  if (native < 0)
+  if (native < 0) {
     throw FileSystemException(
       'Temporary files could not be checked',
       root.path,
     );
+  }
   return native;
 }
 
