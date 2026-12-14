@@ -104,7 +104,7 @@ void main() {
   test('a list row labels the catalogue\'s figure as the download, so it never reads like disk space', () {
     const rec = RegionRecord(id: 'x', name: 'Example', kind: 'county', country: 'US');
     final download = RegionOffer(RegionOfferKind.download, routing: true, map: true, bytes: 15 << 20);
-    expect(offerLine(rec, download), 'County · ${formatBytes(15 << 20)} to download', reason: 'before: "County · 15 MB"');
+    expect(offerLine(rec, download), 'County · About ${formatBytes(15 << 20)} to download');
     expect(offerLine(rec, const RegionOffer(RegionOfferKind.download)), 'County · Size unknown');
     expect(offerLine(rec, const RegionOffer(RegionOfferKind.carryOn, bytes: 5 << 20)), 'County · ${formatBytes(5 << 20)} to download');
   });
@@ -113,15 +113,25 @@ void main() {
     final (regions, core, s) = await _boot(tester);
     core.sizes[_county] = 120 << 20;
     core.alreadyBytes = 70 << 20;
+    for (final l in s.maps.catalogueLayers) {
+      s.maps.setOn(l.id, false);
+    }
     core.planGate = Completer<void>();
     await _openDialog(tester, s, regions);
     Finder inDialog(String t) => find.descendant(of: find.byType(AlertDialog), matching: find.textContaining(t, findRichText: true));
     expect(find.byType(AlertDialog), findsOneWidget, reason: 'before: the pop-up waited for the plan (up to 12 s)');
-    expect(inDialog('to download'), findsOneWidget, reason: 'the catalogue\'s figure, said to be the download');
+    final county = regions.loadedRecord(_county)!;
+    expect(inDialog('About ${formatBytes(regions.offer(county).bytes!)} to download'), findsOneWidget);
     expect(inDialog('on this device'), findsNothing, reason: 'the plan has not arrived');
     core.planGate!.complete();
     await _settleUntil(tester, () => inDialog('Takes ').evaluate().isNotEmpty);
-    expect(inDialog('Takes '), findsOneWidget, reason: 'updated in place, the same pop-up');
+    final heights = s.engine.profileElevation;
+    final terrain = heights == null ? 0 : (await s.engine.estimate(heights.id, county.bounds!, zoom: heights.profileZoom)).bytes;
+    final storage = formatBytes((120 << 20) + terrain);
+    final transfer = formatBytes((50 << 20) + terrain);
+    expect(inDialog('Takes $storage on this device ($transfer to download)'), findsOneWidget,
+        reason: 'the 70 MiB already cached is excluded from transfer');
+    expect(inDialog('About '), findsNothing, reason: 'the plan has replaced the catalogue estimate');
     expect(find.byType(AlertDialog), findsOneWidget);
     await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Cancel')));
     await tester.pumpWidget(const SizedBox());

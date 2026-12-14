@@ -290,6 +290,8 @@ fn gzip_if_mvt(mut d: Vec<u8>, gzip_mvt: bool) -> Vec<u8> {
 struct Prepared {
     req: AreaReq,
     base: LayerDef,
+    version: String,
+    replaces_elevation: bool,
     dl: LayerDef,
     src: Source,
     zmin: u8,
@@ -441,17 +443,24 @@ impl Inner {
         } else if req.update {
             return Err(Error::not_found(format!("no area {area:?} to update")));
         }
-        let newest = base.version().to_string();
+        let version = self.latest_versions().remove(&base.id).unwrap_or_else(|| base.version().to_owned());
+        let mut replaces_elevation = false;
         // one range query of the store per zoom, not one query per tile
         let (mut need, mut already) = (Vec::new(), (0u64, 0u64));
-        each_held(store.as_deref(), Table::Tiles, &cover, &newest, |t, have| match (have, mode) {
+        each_held(store.as_deref(), Table::Tiles, &cover, &version, |t, have| match (have, mode) {
             (None, _) | (Some((_, false)), "update") => need.push(*t),
+            (Some((_, false)), _) if base.kind == crate::def::Kind::Elevation => {
+                // Another area may own this tile at an older height-data revision. Keep its usable
+                // copy until the requested revision is ready, just as for an explicit area update.
+                replaces_elevation = true;
+                need.push(*t);
+            }
             (Some((n, _)), _) => {
                 already.0 += 1;
                 already.1 += n;
             }
         })?;
-        Ok(Prepared { req, base, dl, src, zmin, zmax, area, cover, need, already, located: None, mode, existing })
+        Ok(Prepared { req, base, version, replaces_elevation, dl, src, zmin, zmax, area, cover, need, already, located: None, mode, existing })
     }
 
     /// The dry run: how many tiles the area covers, how many of them are not on the device yet, and what fetching
@@ -476,7 +485,7 @@ impl Inner {
         } else if p.src.kind == "pmtiles" {
             // The download's own reader (its own limit of requests in flight, not the map's), whose directory pages every engine
             // of the process shares: the job that follows reads none of them again.
-            let r = self.download_pmtiles(&p.dl, &p.src.url)?;
+            let r = self.download_pmtiles_at(&p.dl, &p.src.url, &p.version)?;
             let located = locate(&r, &p.need)?;
             let (mut bytes, mut have) = (0u64, 0u64);
             for (_, l) in located.iter().flatten() {
@@ -533,7 +542,7 @@ impl Inner {
                 "max_parallel": p.base.max_parallel(),
             },
             "free_bytes": free,
-            "version": p.base.version(),
+            "version": p.version,
             "exists": p.existing.as_ref().map(|e| e.0 == "complete").unwrap_or(false),
             "resumable": p.existing.as_ref().map(|e| e.0 == "partial").unwrap_or(false),
             "ok_to_start": problems.is_empty(),
@@ -630,7 +639,7 @@ impl Inner {
             });
         }
         let store = self.store_create(&p.base.id)?;
-        let ver = p.base.version().to_string();
+        let ver = p.version.clone();
         let bounds = p.req.bounds()?;
         let name = p.req.name.clone().or_else(|| p.existing.as_ref().and_then(|e| e.1["name"].as_str().map(String::from))).unwrap_or_else(|| p.area.clone());
         let mut meta = json!({
@@ -641,14 +650,14 @@ impl Inner {
         if let Some((_, old)) = &p.existing {
             meta["created"] = old["created"].clone();
         }
-        let updating = p.mode == "update";
+        let updating = p.mode == "update" || p.replaces_elevation;
         if p.existing.is_none() {
             store.put_area(&p.area, "partial", &meta)?;
         }
         let total = p.need.len() as u64;
         let max_bytes = p.base.offline.as_ref().and_then(|o| o.max_bytes_per_download);
         let gzip_mvt = p.src.kind != "pmtiles" && (type_of(p.src.format()) == Some(pmtiles::TYPE_MVT) || p.src.format().is_none() && p.base.kind == crate::def::Kind::Vector);
-        let reader = if p.src.kind == "pmtiles" { Some(self.download_pmtiles(&p.dl, &p.src.url)?) } else { None };
+        let reader = if !p.need.is_empty() && p.src.kind == "pmtiles" { Some(self.download_pmtiles_at(&p.dl, &p.src.url, &p.version)?) } else { None };
         let table = if updating { Table::Staging } else { Table::Tiles };
         if updating {
             store.staging_keep_only(&ver)?;
@@ -738,6 +747,9 @@ impl Inner {
             store.apply_staging(&p.area, &meta)?;
         }
         let (present, bytes) = self.cover_stats(&store, &p.cover)?;
+        if p.base.kind == crate::def::Kind::Elevation {
+            meta["version"] = json!(ver);
+        }
         meta["tiles_present"] = json!(present);
         meta["bytes"] = json!(bytes);
         if meta["created"].is_null() || p.mode == "new" || p.mode == "resume" {

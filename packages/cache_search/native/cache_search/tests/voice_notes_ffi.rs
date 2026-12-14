@@ -77,6 +77,8 @@ fn notes_come_from_the_places_of_the_core() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let pack = dir.0.join("places.sqlite");
     write_fixture_pack(&pack);
+    let table = dir.0.join(cache_places::voice::LANDMARK_KINDS_FILE);
+    std::fs::write(&table, "kind_id\ttitle\tcount\tday\tnight\tspoken\tby_brand\town_name\tcheck_place\nfuel\tFuel\t1\t3\t3\tgas station\ttrue\tfalse\tfalse\n").unwrap();
     let cfg = json!({"sources": [], "places": {"packs": [pack]}});
     let h = unsafe { cs_open(cstr(&cfg.to_string()).as_ptr()) };
     assert!(!h.is_null());
@@ -94,6 +96,11 @@ fn notes_come_from_the_places_of_the_core() {
     let id = n["place"]["id"].as_str().unwrap().to_string();
     let hidden = json!({"route": route(), "options": {"depart_epoch_s": 1_797_274_800, "hidden_place_ids": [id]}});
     assert!(call(h, &hidden).unwrap()["notes"].as_array().unwrap().is_empty());
+    let updated = std::fs::read_to_string(&table).unwrap().replace("gas station", "fuel stop");
+    std::fs::write(&table, updated).unwrap();
+    assert_eq!(call(h, &req).unwrap()["notes"][0]["phrase"], "the fuel stop", "the next route reads the updated package");
+    std::fs::remove_file(&table).unwrap();
+    assert!(call(h, &req).unwrap()["notes"].as_array().unwrap().is_empty(), "no bundled scoring data");
     // a request without the route is bad_json
     assert!(call(h, &json!({"options": {"depart_epoch_s": 1}})).is_none());
     assert_eq!(last_error(h)["code"], "bad_json");

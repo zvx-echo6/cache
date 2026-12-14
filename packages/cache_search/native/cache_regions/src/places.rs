@@ -59,6 +59,9 @@ pub(crate) struct PlacesPart {
     pub cap: u64,
     /// `<dir>/places`.
     pub dir: PathBuf,
+    landmark_kinds: Option<DirectionsFile>,
+    /// Verification for the expected-length file at this modification time.
+    kinds_check: Mutex<Option<(SystemTime, bool)>>,
     /// The writers, one per build's database (the device's, and an update's while it fills).
     dbs: Mutex<HashMap<String, Connection>>,
     indexes: Mutex<HashMap<String, Arc<Index>>>,
@@ -67,6 +70,8 @@ pub(crate) struct PlacesPart {
     generation: AtomicU64,
     /// Held while the first places build is set up, so two callers never make two databases.
     init: Mutex<()>,
+    /// Serialize manifest checks and installation so a slow response cannot replace a newer receipt.
+    pub updates: Mutex<()>,
     /// Where the places indexes are kept (snapshots, or `<dir>/places/index`).
     pub store: crate::snap::IndexStore,
     /// The indexes folder, when the config has one: never cleaned by `open` (a snapshot synced in lives there).
@@ -98,16 +103,19 @@ fn remove_db_files(db: &Path) {
 }
 
 impl PlacesPart {
-    pub fn new(dir: &Path, base: String, cap: u64, indexes_dir: Option<&Path>) -> PlacesPart {
+    pub fn new(dir: &Path, base: String, cap: u64, indexes_dir: Option<&Path>, landmark_kinds: Option<DirectionsFile>) -> PlacesPart {
         PlacesPart {
             base,
             cap,
+            landmark_kinds,
+            kinds_check: Mutex::new(None),
             dir: dir.join("places"),
             dbs: Mutex::new(HashMap::new()),
             indexes: Mutex::new(HashMap::new()),
             inflight: (Mutex::new(HashSet::new()), Condvar::new()),
             generation: AtomicU64::new(0),
             init: Mutex::new(()),
+            updates: Mutex::new(()),
             store: crate::snap::IndexStore::new(indexes_dir, true, dir.join("places").join("index")),
             indexes_root: indexes_dir.map(Path::to_path_buf),
         }
@@ -119,6 +127,35 @@ impl PlacesPart {
 
     fn common_file(&self, build: &str) -> PathBuf {
         self.dir.join(build).join("common.sqlite")
+    }
+
+    fn landmark_file(&self, build: &str) -> PathBuf {
+        self.dir.join(build).join(cache_places::voice::LANDMARK_FILE)
+    }
+
+    /// Each build has one common database and one landmark file, independent of how many regions use its tiles.
+    pub fn shared_bytes(&self, build: &str) -> u64 {
+        [self.common_file(build), self.landmark_file(build), self.dir.join(cache_places::voice::LANDMARK_KINDS_FILE)]
+            .iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    }
+
+    /// Reuse verified bytes across regions and across places builds.
+    fn missing_kinds(&self) -> Option<&DirectionsFile> {
+        let f = self.landmark_kinds.as_ref()?;
+        let path = self.dir.join(cache_places::voice::LANDMARK_KINDS_FILE);
+        let mut checked = lock(&self.kinds_check);
+        let modified = std::fs::metadata(&path).ok().filter(|m| m.len() == f.bytes).and_then(|m| m.modified().ok());
+        let Some(stamp) = modified else {
+            *checked = None;
+            return Some(f);
+        };
+        if let Some((_, valid)) = checked.filter(|(time, _)| *time == stamp) {
+            return (!valid).then_some(f);
+        }
+        let Ok(bytes) = std::fs::read(path) else { return Some(f) };
+        let valid = bytes.len() as u64 == f.bytes && sha256_hex(&bytes).eq_ignore_ascii_case(&f.sha256);
+        *checked = Some((stamp, valid));
+        (!valid).then_some(f)
     }
 
     fn current_file(&self) -> PathBuf {
@@ -185,7 +222,7 @@ impl PlacesPart {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let p = e.path();
-                if name == "CURRENT" || name == "index" {
+                if name == "CURRENT" || name == "index" || name == cache_places::voice::LANDMARK_KINDS_FILE {
                     continue;
                 }
                 // Never touch the indexes folder (or a folder holding it): snapshots synced in live there.
@@ -352,9 +389,42 @@ impl Inner {
         Ok(f)
     }
 
+    /// Pending transfer bytes, including a zero-byte removal when a manifest drops its sidecar.
+    /// The published manifest has no length field. Servers without HEAD can still supply the file at install time.
+    fn p_landmark_change(&self, p: &PlacesPart, c: &Current) -> Option<u64> {
+        let file = p.landmark_file(&c.build);
+        let (Some(path), Some(hash)) = (&c.landmark_places, &c.landmark_places_sha256) else {
+            return file.is_file().then_some(0);
+        };
+        if std::fs::read(file).is_ok_and(|raw| sha256_hex(&raw).eq_ignore_ascii_case(hash)) {
+            return None;
+        }
+        let size = if self.may_use_network() {
+            http::content_length(&self.agent, &format!("{}{path}", p.base), REQUEST_TIMEOUT)
+        } else {
+            None
+        };
+        Some(size.unwrap_or(0))
+    }
+
+    fn p_fetch_kinds(&self, p: &PlacesPart, timeout: Duration) -> Result<()> {
+        if !self.st().any_routing() {
+            return Ok(());
+        }
+        // Two regions can be added concurrently. Recheck the shared receipt after the first writer has finished.
+        let _one = lock(&p.init);
+        let Some(f) = p.missing_kinds() else { return Ok(()) };
+        let raw = self.p_get(&f.url, timeout)?;
+        if raw.len() as u64 != f.bytes || !sha256_hex(&raw).eq_ignore_ascii_case(&f.sha256) {
+            return Err(Error::new("bad_response", "landmark kind table does not match its size or checksum"));
+        }
+        write_whole(&p.dir.join(cache_places::voice::LANDMARK_KINDS_FILE), &raw, self.seq())?;
+        Ok(())
+    }
+
     /// Stage voice overrides with the build's common file. CURRENT selects the matching sidecar and database together.
     fn p_fetch_landmarks(&self, p: &PlacesPart, c: &Current, timeout: Duration) -> Result<()> {
-        let file = p.dir.join(&c.build).join(cache_places::voice::LANDMARK_FILE);
+        let file = p.landmark_file(&c.build);
         let clear = || match std::fs::remove_file(&file) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -372,7 +442,9 @@ impl Inner {
         let url = format!("{}{path}", p.base);
         let bytes = match http::get(&self.agent, &url, timeout) {
             Ok(bytes) => bytes,
-            Err(http::Fail::Status(404 | 410, _)) => return clear(),
+            // Places can also be used alone for search. An advertised voice file is required for an installed
+            // directions package; a failed replacement leaves the existing verified file available.
+            Err(http::Fail::Status(404 | 410, _)) if !self.st().any_routing() => return Ok(()),
             Err(http::Fail::Net(m)) => return Err(Error::offline(m)),
             Err(http::Fail::Status(_, m)) => return Err(Error::new("fetch_failed", m)),
         };
@@ -828,25 +900,42 @@ impl Inner {
     // ---- regions ----
 
     /// The places part of `plan`: the tiles of the outline in the device's build (or the newest, with none yet).
-    pub(crate) fn p_plan(&self, shape: &geo::Shape) -> Result<Value> {
+    pub(crate) fn p_plan(&self, shape: &geo::Shape, has_roads: bool) -> Result<Value> {
         let p = self.places()?;
         let dev = self.st().p.build.clone();
-        let (build, idx, common_gz) = match dev {
-            Some(b) => (b.clone(), self.p_index_of(p, &b, REQUEST_TIMEOUT)?, 0),
+        let (build, idx, current) = match dev {
+            Some(b) => {
+                let idx = self.p_index_of(p, &b, REQUEST_TIMEOUT)?;
+                let current = self.st().p.current.clone().filter(|c| c.build == b);
+                (b, idx, current)
+            }
             None => match self.p_fetch_current(p, REQUEST_TIMEOUT) {
-                Ok((c, common)) => (c.build.clone(), self.p_fetch_index(p, &c, REQUEST_TIMEOUT)?, common.gz),
+                Ok((c, _)) => (c.build.clone(), self.p_fetch_index(p, &c, REQUEST_TIMEOUT)?, Some(c)),
                 Err(e) => {
                     let known = self.st().p.current.clone();
                     match known.and_then(|c| Some((self.p_cached_index(p, &c.build)?, c))) {
-                        Some((i, c)) => (c.build.clone(), i, c.common_gz_bytes.unwrap_or(0)),
+                        Some((i, c)) => (c.build.clone(), i, Some(c)),
                         None => return Err(e),
                     }
                 }
             },
         };
+        let (shared_bytes, shared_download) = if let Some(c) = current {
+            let common_on_disk = std::fs::metadata(p.common_file(&build)).ok().map(|m| m.len());
+            let common = if common_on_disk.is_some() { 0 } else { c.common_gz_bytes.unwrap_or(0) };
+            let landmark = self.p_landmark_change(p, &c);
+            // Older manifests omit the sidecar; a new uncompressed TSV's transfer length is its disk size.
+            let landmark_bytes = landmark.unwrap_or_else(|| std::fs::metadata(p.landmark_file(&build)).map_or(0, |m| m.len()));
+            (c.common_bytes.or(common_on_disk).unwrap_or(common) + landmark_bytes, common + landmark.unwrap_or(0))
+        } else {
+            let existing = [p.common_file(&build), p.landmark_file(&build)].iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+            (existing, 0)
+        };
+        let shared_bytes = shared_bytes + if has_roads { p.landmark_kinds.as_ref().map_or(0, |f| f.bytes) } else { 0 };
+        let shared_download = shared_download + if has_roads { p.missing_kinds().map_or(0, |f| f.bytes) } else { 0 };
         let tiles = idx.tiles_for_level(shape, 1);
         let st = self.st();
-        let (mut bytes, mut download, mut shared) = (0u64, common_gz, 0u64);
+        let (mut bytes, mut download, mut shared) = (shared_bytes, shared_download, 0u64);
         for t in &tiles {
             bytes += t.bytes;
             if st.p_has(&build, &t.path) {
@@ -855,7 +944,8 @@ impl Inner {
                 download += t.gz;
             }
         }
-        Ok(json!({"tiles": tiles.len(), "bytes": bytes, "download_bytes": download, "shared_tiles": shared}))
+        Ok(json!({"tiles": tiles.len(), "bytes": bytes, "download_bytes": download, "shared_tiles": shared,
+            "shared_bytes": shared_bytes, "shared_download_bytes": shared_download}))
     }
 
     /// The places part of `add` (the region is recorded with its parts): its tile lists of the device's build (set up when
@@ -864,6 +954,7 @@ impl Inner {
         let res = (|| -> Result<Value> {
             let p = self.places()?;
             let (build, idx) = self.p_ensure(REQUEST_TIMEOUT)?;
+            self.p_fetch_kinds(p, REQUEST_TIMEOUT)?;
             let updating = self.st().p.updating.clone();
             let uidx = match &updating {
                 Some(u) => Some((u.clone(), self.p_index_of(p, u, REQUEST_TIMEOUT)?)),
@@ -913,10 +1004,10 @@ impl Inner {
     }
 
     /// The places part of a region in `status`.
-    pub(crate) fn p_region_status(&self, st: &State, r: &Region) -> Value {
+    pub(crate) fn p_region_status(&self, st: &State, r: &Region, shared_bytes: u64) -> Value {
         let target = st.p.build.clone();
         let list = target.as_ref().and_then(|b| r.places.get(b));
-        let (mut tiles, mut bytes, mut done, mut done_bytes) = (0u64, 0u64, 0u64, 0u64);
+        let (mut tiles, mut bytes, mut done, mut done_bytes) = (0u64, shared_bytes, 0u64, shared_bytes);
         for t in list.into_iter().flat_map(|l| l.values()) {
             tiles += 1;
             bytes += t.bytes;
@@ -956,7 +1047,7 @@ impl Inner {
             json!({"build": b, "download_bytes": left, "downloading": downloading})
         });
         let update = update.unwrap_or(Value::Null);
-        let places = json!({
+        let mut places = json!({
             "build": build,
             "db": build.as_ref().map(|b| p.db_file(b).to_string_lossy().into_owned()),
             "tiles": build.as_ref().and_then(|b| st.p.present.get(b)).map(|s| s.len()).unwrap_or(0),
@@ -964,6 +1055,9 @@ impl Inner {
             "stream": {"tiles": s_tiles, "bytes": s_bytes, "cap": p.cap},
             "update": update,
         });
+        if p.landmark_kinds.is_some() {
+            places["kind_table_download_bytes"] = json!(p.missing_kinds().map_or(0, |f| f.bytes));
+        }
         (places, update)
     }
 
@@ -1044,11 +1138,11 @@ impl Inner {
             let st = self.st();
             (st.p.build.clone(), !st.regions.iter().any(|r| r.has(PLACES)))
         };
-        if dev.as_deref() == Some(c.build.as_str()) || none {
-            // An upgraded phone can already have all of this build's tiles.
-            if dev.as_deref() == Some(c.build.as_str()) {
-                self.p_fetch_landmarks(p, &c, REQUEST_TIMEOUT)?;
-            }
+        let same = dev.as_deref() == Some(c.build.as_str());
+        let landmarks = if none { None } else { self.p_landmark_change(p, &c) };
+        let kinds = if self.st().any_routing() { p.missing_kinds() } else { None };
+        let needs_common = !p.common_file(&c.build).is_file();
+        if none || (same && landmarks.is_none() && kinds.is_none() && !needs_common) {
             let mut st = self.st();
             if none && dev.is_some() && dev.as_deref() != Some(c.build.as_str()) {
                 self.p_reset(&mut st)?;
@@ -1060,18 +1154,21 @@ impl Inner {
             self.meta_set(&db, "places.updating", None)?;
             return Ok(json!({"build": c.build, "update": null}));
         }
-        let idx = self.p_fetch_index(p, &c, REQUEST_TIMEOUT)?;
-        let mut st = self.st();
-        let mut seen = HashSet::new();
-        let mut bytes = if p.common_file(&c.build).is_file() { 0 } else { common.gz };
-        for r in st.regions.iter().filter(|r| r.has(PLACES)) {
-            let Ok(shape) = geo::Shape::parse(&Value::String(r.geometry.clone())) else { continue };
-            for t in idx.tiles_for_level(&shape, 1) {
-                if !st.p_has(&c.build, &t.path) && seen.insert(t.path.clone()) {
-                    bytes += t.gz;
+        let mut bytes = landmarks.unwrap_or(0) + kinds.map_or(0, |f| f.bytes) + if needs_common { common.gz } else { 0 };
+        if !same {
+            let idx = self.p_fetch_index(p, &c, REQUEST_TIMEOUT)?;
+            let st = self.st();
+            let mut seen = HashSet::new();
+            for r in st.regions.iter().filter(|r| r.has(PLACES)) {
+                let Ok(shape) = geo::Shape::parse(&Value::String(r.geometry.clone())) else { continue };
+                for t in idx.tiles_for_level(&shape, 1) {
+                    if !st.p_has(&c.build, &t.path) && seen.insert(t.path.clone()) {
+                        bytes += t.gz;
+                    }
                 }
             }
         }
+        let mut st = self.st();
         if st.p.updating.as_deref().map(|u| u != c.build).unwrap_or(false) {
             // An update to a build that is no longer the newest: it starts over at the newest.
             st.p.updating = None;
@@ -1097,15 +1194,20 @@ impl Inner {
                 None => return Ok(json!({"ok": true, "build": self.st().p.build, "download_bytes": 0})),
             },
         };
-        if self.st().p.build.as_deref() == Some(target.as_str()) {
-            return Ok(json!({"ok": true, "build": target, "download_bytes": 0}));
-        }
-        let idx = self.p_index_of(p, &target, REQUEST_TIMEOUT)?;
         let current = self.st().p.current.clone().filter(|c| c.build == target);
         let current = current.ok_or_else(|| Error::offline(format!("current.json of {target} is not on this device")))?;
         let common = current.check_places(TILE_SCHEMA).map_err(|m| Error::new("bad_response", m))?;
         let common_file = self.p_fetch_common(p, &target, &common, REQUEST_TIMEOUT)?;
+        self.p_fetch_kinds(p, REQUEST_TIMEOUT)?;
         self.p_fetch_landmarks(p, &current, REQUEST_TIMEOUT)?;
+        if self.st().p.build.as_deref() == Some(target.as_str()) {
+            let mut st = self.st();
+            self.meta_set(&self.db(), "places.update", None)?;
+            st.p.update = None;
+            p.bump();
+            return Ok(json!({"ok": true, "build": target, "download_bytes": 0}));
+        }
+        let idx = self.p_index_of(p, &target, REQUEST_TIMEOUT)?;
         let have = {
             let mut dbs = p.dbs();
             if !dbs.contains_key(&target) {

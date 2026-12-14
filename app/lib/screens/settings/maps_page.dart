@@ -12,6 +12,7 @@ import '../../notebook/map_icons.dart';
 import '../../notebook/pin_image.dart';
 import '../../notebook/place_style.dart';
 import '../../regions/regions_state.dart';
+import '../../regions/directions_elevation.dart';
 import '../../theme.dart';
 import '../../regions/ui/region_page.dart';
 import '../../regions/ui/regions_screen.dart';
@@ -71,7 +72,7 @@ class _MapsPageState extends State<MapsPage> {
         final layers = maps.catalogueLayers;
         final on = layers.where((l) => maps.isOn(l.id)).length;
         final local = regions?.local ?? const <LocalRegion>[];
-        final areas = regions == null ? maps.engine.allAreas : const <DownloadedArea>[];
+        final areas = regions == null ? maps.engine.allAreas.where((a) => !DirectionsElevation.owns(a)) : const <DownloadedArea>[];
         return SettingsPage(
           title: 'Maps settings',
           children: [
@@ -84,7 +85,7 @@ class _MapsPageState extends State<MapsPage> {
                     key: const ValueKey('regions-row'),
                     icon: Icons.add_location_alt_outlined,
                     title: local.isEmpty ? 'Download a region' : 'Download another region',
-                    status: const [Part('Directions, map, places and off-road for an area')],
+                    status: const [Part('Map and directions, with off-road data where available')],
                     onTap: openRegions,
                   ),
                 ] else ...[

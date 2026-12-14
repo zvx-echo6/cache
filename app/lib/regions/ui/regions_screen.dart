@@ -78,9 +78,9 @@ Widget _list(List<Widget> children) => LayoutBuilder(builder: (context, cts) => 
 /// The small line under a region's name: what of it is on the phone, or nothing.
 List<Part> localParts(RegionsState regions, LocalRegion? l) => l == null ? const [] : regionStatusParts(regions, l);
 
-/// The parts a region has on the phone, in order: "Road routing, map and places".
+/// The packages a region has on the phone.
 String partsWords(LocalRegion l) {
-  final parts = [if (l.hasRouting) 'road routing', if (l.hasMap) 'map', if (l.hasPlaces) 'places', if (l.hasOffroad) 'off-road'];
+  final parts = [if (l.hasRouting) 'directions', if (l.hasMap) 'map', if (l.hasPlaces && !l.hasRouting) 'places', if (l.hasOffroad) 'off-road'];
   if (parts.isEmpty) return '';
   final words = parts.length == 1 ? parts.single : '${parts.sublist(0, parts.length - 1).join(', ')} and ${parts.last}';
   return words[0].toUpperCase() + words.substring(1);
@@ -479,6 +479,26 @@ class _UpdatesTabState extends State<UpdatesTab> {
   RegionsState get r => widget.regions;
   bool _busy = false;
 
+  List<Part> _directionsStatus(LocalRegion region) {
+    final directions = region.parts.firstWhere((p) => p.kind == RegionPartKind.directions);
+    if (directions.state == PartState.failed || directions.state == PartState.stopped) {
+      return [Part(partStateWords(directions), Tone.warn)];
+    }
+    final pending = r.directionsUpdatePending(region);
+    final reason = r.paused;
+    if (pending && reason != null) {
+      return [Part(reason, Tone.warn)];
+    }
+    if (r.directionsUpdateInProgress(region)) {
+      return [const Part('Updating')];
+    }
+    if (pending) {
+      final bytes = r.directionsUpdateBytes(region);
+      return [Part(bytes == null ? 'Update available' : 'About ${formatBytes(bytes)} to download')];
+    }
+    return [Part(directions.ready ? 'Installed · ${formatBytes(directions.bytes)}' : partStateWords(directions))];
+  }
+
   Future<void> _run(Future<void> Function() f, {Future<void> Function()? anyway}) async {
     if (_busy) return;
     setState(() => _busy = true);
@@ -501,27 +521,32 @@ class _UpdatesTabState extends State<UpdatesTab> {
       listenable: r,
       builder: (context, _) {
         final k = context.t;
-        final up = r.routingUpdate;
+        final directions = r.localDirections;
+        final hasStandalonePlaces = r.local.any((l) => l.hasPlaces && !l.hasRouting);
         final placesUp = r.placesUpdate;
         final maps = r.withMap;
-        final any = up != null || (placesUp != null && placesUp['downloading'] != true) || maps.isNotEmpty;
+        final any = directions.any(r.directionsUpdatePending) ||
+            (hasStandalonePlaces && placesUp != null && placesUp['downloading'] != true) ||
+            maps.isNotEmpty;
         return _list([
           SettingsGroup(
-            label: 'Road routing',
+            label: 'Directions',
             rows: [
-              if (r.routingUnavailable != null)
-                SettingsRow(title: 'Road routing', status: [Part(r.routingUnavailable!, Tone.warn)])
-              else if (up != null)
+              if (directions.isEmpty)
                 SettingsRow(
-                  key: const ValueKey('routing-update'),
-                  title: 'New road routing',
-                  status: [Part('${up['build']} · About ${formatBytes((up['download_bytes'] as num?)?.toInt() ?? 0)} to download')],
-                )
-              else
-                const SettingsRow(title: 'Road routing', status: [Part('Up to date', Tone.ok)]),
+                  title: 'No region directions downloaded',
+                  status: r.routingUnavailable == null ? null : [Part(r.routingUnavailable!, Tone.warn)],
+                ),
+              for (final l in directions)
+                SettingsRow(
+                  key: ValueKey('directions-${l.id}'),
+                  title: l.name,
+                  status: _directionsStatus(l),
+                  onTap: () => openRegionPage(context, r, l.id),
+                ),
             ],
           ),
-          if (r.placesAvailable)
+          if (hasStandalonePlaces)
             SettingsGroup(
               label: 'Places',
               rows: [
@@ -556,7 +581,7 @@ class _UpdatesTabState extends State<UpdatesTab> {
                     icon: Icon(Icons.refresh, color: k.secondary),
                     onPressed: _busy || l.phase != RegionPhase.ready
                         ? null
-                        : () => _run(() => r.updateRegion(l.id), anyway: () => r.updateRegion(l.id, anyway: true)),
+                        : () => _run(() => r.updateMap(l.id), anyway: () => r.updateMap(l.id, anyway: true)),
                   ),
                 ),
             ],

@@ -71,7 +71,9 @@ class VoiceManager extends ChangeNotifier {
     this.networkRetryAfter = const Duration(minutes: 1),
     this.noSpaceRetryAfter = const Duration(minutes: 10),
     this.waitingRetryAfter = const Duration(seconds: 30),
-  })  : _espeak = espeak ?? EspeakDataInstaller(),
+  })  : _espeak = espeak ?? EspeakDataInstaller(assets: FlutterEspeakAssets(
+          (path) => fetcher.small(Uri.parse('$kPronunciationFilesUrl/$path'), maxBytes: 1 << 20),
+        )),
         _freeSpace = freeSpace ?? usableBytesOnDisk,
         _clock = clock ?? DateTime.now;
 
@@ -106,6 +108,16 @@ class VoiceManager extends ChangeNotifier {
   PreparedVoice? get prepared => status == VoiceStatus.ready ? _prepared : null;
   PreparedVoice? _prepared;
 
+  // Rechecking a ready package after a resume or network change should not
+  // need to hash the 63 MB model again unless its file or receipt changed.
+  ({String path, int size, DateTime modified, DateTime changed, String digest})? _verifiedStamp;
+  int _pronunciationBytes = 0;
+  int? _missingBytes;
+  int get packageBytes => entry.totalBytes + _pronunciationBytes;
+  int get downloadBytes => status == VoiceStatus.ready ? 0 : _missingBytes ?? packageBytes;
+  Duration? get retryIn => _notBefore?.difference(_clock());
+
+  Future<void>? _inspection;
   Future<bool>? _running;
   CancelToken? _cancel;
   DateTime? _notBefore;
@@ -133,11 +145,18 @@ class VoiceManager extends ChangeNotifier {
   File _file(Directory dir, String name) => File('${dir.path}/$name');
 
   /// Looks at the disk: ready when a finished voice of this catalogue version is there, else absent. Starts nothing.
-  Future<void> refresh() async {
-    if (_running != null) return;
+  Future<void> refresh() {
+    if (_disposed) return Future.value();
+    final running = _running;
+    if (running != null) return running.then((_) {});
+    return _inspection ??= _inspect().whenComplete(() => _inspection = null);
+  }
+
+  Future<void> _inspect() async {
     try {
       final dir = await _voiceDir();
-      if (await _finished(dir)) {
+      final files = await _inventory(dir);
+      if (files.prepared && files.remaining == 0 && _tokensPresent(dir)) {
         await _markReady(dir);
       } else {
         _prepared = null;
@@ -152,6 +171,9 @@ class VoiceManager extends ChangeNotifier {
   /// and the retry times). Never throws. True when the voice is ready. [force] skips the waiting for space and for Wi-Fi (a
   /// connection or setting changed); a failed try is not repeated before its retry time either way.
   Future<bool> ensure({bool force = false}) {
+    if (_disposed) return Future.value(false);
+    final inspection = _inspection;
+    if (inspection != null) return inspection.then((_) => ensure(force: force));
     final running = _running;
     if (running != null) return running;
     if (status == VoiceStatus.ready) return Future.value(true);
@@ -160,9 +182,17 @@ class VoiceManager extends ChangeNotifier {
       final blockedFailure = status == VoiceStatus.failed;
       if (blockedFailure || !force) return Future.value(false);
     }
+    _notBefore = null;
+    _cancel = CancelToken();
     final f = _try().whenComplete(() => _running = null);
     _running = f;
     return f;
+  }
+
+  /// An explicit retry of this region's directions can clear a timed failure.
+  Future<bool> retry() {
+    _notBefore = null;
+    return ensure();
   }
 
   /// The data policy now blocks downloads: a download that is running stops and keeps what it has.
@@ -182,9 +212,9 @@ class VoiceManager extends ChangeNotifier {
       return _failed('${e.name} did not match its pinned size and SHA-256 and was not kept', failedRetryAfter);
     } on FileSystemException catch (e) {
       final full = (e.osError?.errorCode ?? 0) == 28;
-      if (full) _set(VoiceStatus.noSpace, why: 'the phone ran out of space');
       if (full) {
         _notBefore = _clock().add(noSpaceRetryAfter);
+        _set(VoiceStatus.noSpace, why: 'the phone ran out of space');
         return false;
       }
       return _failed('a file could not be written (${e.osError?.errorCode ?? 0})', failedRetryAfter);
@@ -220,11 +250,13 @@ class VoiceManager extends ChangeNotifier {
 
   Future<bool> _pass() async {
     final dir = await _voiceDir();
-    if (await _finished(dir)) {
+    final files = await _inventory(dir);
+    if (files.prepared && files.remaining == 0 && _tokensPresent(dir)) {
       await _markReady(dir);
       return true;
     }
-    if (await downloadsBlocked()) {
+    final cancel = _cancel!;
+    if (_disposed || await downloadsBlocked() || cancel.isCancelled) {
       _notBefore = _clock().add(waitingRetryAfter);
       _set(VoiceStatus.waitingForWifi, why: 'the data policy blocks downloads');
       return false;
@@ -234,12 +266,9 @@ class VoiceManager extends ChangeNotifier {
     final card = _file(dir, entry.card.name);
     final source = _file(dir, 'source.onnx');
     final part = _file(dir, 'source.onnx.part');
-
-    // Room for what is still to come: the small files, the rest of the model, and the prepared copy beside it.
-    var needed = entry.model.size + downloadMargin(entry.model.size);
-    if (!await _fileOk(config, entry.config)) needed += entry.config.size;
-    if (!await _fileOk(card, entry.card)) needed += entry.card.size;
-    if (!source.existsSync()) needed += entry.model.size - (part.existsSync() ? part.lengthSync().clamp(0, entry.model.size) : 0);
+    final localWork = (files.prepared ? 0 : entry.model.size) +
+        (files.reusable && !source.existsSync() ? entry.model.size : 0);
+    final needed = files.remaining + localWork + downloadMargin(entry.model.size);
     final free = _freeSpace((await supportDir()).path);
     if (free != null && free < needed) {
       _notBefore = _clock().add(noSpaceRetryAfter);
@@ -249,34 +278,46 @@ class VoiceManager extends ChangeNotifier {
 
     // The folder is made only now that a download begins.
     await dir.create(recursive: true);
-    _set(VoiceStatus.downloading);
     done = 0;
-    total = entry.model.size;
+    total = _missingBytes!;
+    _set(VoiceStatus.downloading);
+    void checkAllowed() {
+      if (cancel.isCancelled) throw const DownloadException('Stopped', code: 'cancelled');
+    }
+    void advance(int bytes) {
+      done = bytes.clamp(0, total);
+      _missingBytes = total - done;
+      if (!_disposed) notifyListeners();
+    }
     for (final (file, pin) in [(config, entry.config), (card, entry.card)]) {
       if (await _fileOk(file, pin)) continue;
+      checkAllowed();
       final bytes = await fetcher.small(Uri.parse(pin.url), maxBytes: pin.size + 1);
       if (bytes.length != pin.size || sha256.convert(bytes).toString() != pin.sha256) {
         throw _PinMismatch(pin.name);
       }
       await writeBytesAtomic(file, bytes);
+      advance(done + bytes.length);
     }
 
-    if (!source.existsSync()) {
-      done = part.existsSync() ? part.lengthSync() : 0;
-      notifyListeners();
-      final cancel = _cancel = CancelToken();
+    if (files.reusable && !source.existsSync()) {
+      // The prepared ONNX is the original file followed by engine metadata. A
+      // config-only update can prepare it again without transferring the model.
+      final copy = _file(dir, 'source.onnx.tmp');
+      await _file(dir, 'model.onnx').openRead(0, entry.model.size).pipe(copy.openWrite());
+      await copy.rename(source.path);
+    }
+    if (!files.prepared && !source.existsSync()) {
+      final previous = part.existsSync() ? part.lengthSync() : 0;
+      final smallBytes = done;
+      checkAllowed();
       await fetcher.big(
         url: Uri.parse(entry.model.url),
         part: part,
         sha256: entry.model.sha256,
         cancel: cancel,
-        onProgress: (d, t) {
-          done = d;
-          total = t;
-          if (!_disposed) notifyListeners();
-        },
+        onProgress: (d, _) => advance(smallBytes + d - previous),
       );
-      _cancel = null;
       part.renameSync(source.path);
     }
 
@@ -284,22 +325,21 @@ class VoiceManager extends ChangeNotifier {
     final voiceConfig = PiperVoiceConfig.fromJsonString(await config.readAsString());
     final model = _file(dir, 'model.onnx');
     // A prepare the app was killed in leaves its half behind: it is redone from the downloaded model.
-    final stale = File('${model.path}.part');
-    if (stale.existsSync()) stale.deleteSync();
-    try {
-      await prepareSherpaModel(sourcePath: source.path, expectedSha256: entry.model.sha256, destPath: model.path, config: voiceConfig);
-    } on ModelPrepException {
-      for (final f in [source, model]) {
-        if (f.existsSync()) f.deleteSync();
+    if (!files.prepared) {
+      try {
+        await prepareSherpaModel(sourcePath: source.path, expectedSha256: entry.model.sha256, destPath: model.path, config: voiceConfig);
+      } on ModelPrepException {
+        if (source.existsSync()) source.deleteSync();
+        rethrow;
       }
-      rethrow;
     }
     await writeStringAtomic(_file(dir, 'tokens.txt'), sherpaTokensTxt(voiceConfig));
-    await _espeak.ensureInstalled(await _voicesRoot());
+    await _espeak.ensureInstalled(await _voicesRoot(), beforeFetch: checkAllowed);
     final manifest = {
       'voice': entry.id,
       'version': entry.version,
       'sourceSha256': entry.model.sha256,
+      'configSha256': entry.config.sha256,
       'modelBytes': model.lengthSync(),
       'modelSha256': (await sha256.bind(model.openRead()).first).toString(),
     };
@@ -322,25 +362,57 @@ class VoiceManager extends ChangeNotifier {
     return sha256.convert(await f.readAsBytes()).toString() == pin.sha256;
   }
 
-  /// A finished voice of this catalogue version: a manifest, the prepared model at its size, its tokens and the voice's json.
-  Future<bool> _finished(Directory dir) async {
+  bool _tokensPresent(Directory dir) {
+    final tokens = _file(dir, 'tokens.txt');
+    return tokens.existsSync() && tokens.lengthSync() > 0;
+  }
+
+  Future<({bool prepared, bool reusable, int remaining})> _inventory(Directory dir) async {
+    final pronunciation = await _espeak.sizes(dir.parent.path);
+    _pronunciationBytes = pronunciation.total;
+    var missing = pronunciation.missing;
+    for (final pin in [entry.config, entry.card]) {
+      if (!await _fileOk(_file(dir, pin.name), pin)) missing += pin.size;
+    }
+    final receipt = await _verifiedModel(dir);
+    final prepared = receipt != null && receipt['version'] == entry.version &&
+        (receipt['configSha256'] == null || receipt['configSha256'] == entry.config.sha256);
+    if (receipt == null && !_file(dir, 'source.onnx').existsSync()) {
+      final part = _file(dir, 'source.onnx.part');
+      missing += entry.model.size - (part.existsSync() ? part.lengthSync().clamp(0, entry.model.size) : 0);
+    }
+    _missingBytes = missing;
+    return (prepared: prepared, reusable: receipt != null && !prepared, remaining: missing);
+  }
+
+  Future<Map<String, dynamic>?> _verifiedModel(Directory dir) async {
     final manifest = _file(dir, 'manifest.json');
-    if (!manifest.existsSync()) return false;
+    if (!manifest.existsSync()) return null;
     try {
       final m = jsonDecode(await manifest.readAsString()) as Map<String, dynamic>;
-      if (m['voice'] != entry.id || m['version'] != entry.version || m['sourceSha256'] != entry.model.sha256) return false;
+      if (m['voice'] != entry.id || m['sourceSha256'] != entry.model.sha256) return null;
       final model = _file(dir, 'model.onnx');
-      if (!model.existsSync() || model.lengthSync() != m['modelBytes']) return false;
-      final tokens = _file(dir, 'tokens.txt');
-      if (!tokens.existsSync() || tokens.lengthSync() == 0) return false;
-      return await _fileOk(_file(dir, entry.config.name), entry.config);
-    } catch (_) {
-      return false;
+      final stat = await model.stat();
+      final digest = m['modelSha256'];
+      if (stat.type != FileSystemEntityType.file || stat.size != m['modelBytes'] || digest is! String) return null;
+      final stamp = (path: model.path, size: stat.size, modified: stat.modified, changed: stat.changed, digest: digest);
+      if (_verifiedStamp != stamp) {
+        if ((await sha256.bind(model.openRead()).first).toString() != digest) return null;
+        _verifiedStamp = stamp;
+      }
+      return m;
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
     }
   }
 
   Future<void> _markReady(Directory dir) async {
-    final espeakDir = await _espeak.ensureInstalled(await _voicesRoot());
+    final espeakDir = await _espeak.ensureInstalled(await _voicesRoot(), beforeFetch: () {
+      throw StateError('Pronunciation file changed during inspection');
+    });
+    if (status == VoiceStatus.ready && _prepared?.modelPath == _file(dir, 'model.onnx').path) return;
     _prepared = PreparedVoice(
       id: entry.id,
       modelPath: '${dir.path}/model.onnx',
@@ -353,6 +425,7 @@ class VoiceManager extends ChangeNotifier {
       sampleRate: entry.sampleRate,
     );
     _notBefore = null;
+    _missingBytes = 0;
     if (status != VoiceStatus.ready) log?.call('Voice ${entry.id}: ready');
     _set(VoiceStatus.ready);
   }

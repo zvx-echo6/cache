@@ -232,8 +232,11 @@ class TestLayerEngine extends LayerEngine {
     notifyListeners();
   }
 
+  final updatedAreas = <String>[];
+
   @override
   Future<void> update(String areaId, {bool anyway = false}) async {
+    updatedAreas.add(areaId);
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.where((x) => x.id == areaId).firstOrNull;
     if (a == null || a.phase == AreaPhase.running) return;

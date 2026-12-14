@@ -2,7 +2,7 @@ import 'package:cache/downloads/download_row.dart';
 import 'package:cache/maps/geo.dart';
 import 'package:cache/maps/layers/layer_def.dart';
 import 'package:cache/maps/ui/area_page.dart';
-import 'package:cache/maps/ui/catalogue_screen.dart' show areaDl;
+import 'package:cache/maps/ui/catalogue_screen.dart' show CatalogueScreen, areaDl;
 import 'package:cache/maps/ui/format.dart';
 import 'package:cache/screens/settings/maps_page.dart';
 import 'package:flutter/material.dart';
@@ -50,6 +50,19 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
     }
   }
+
+  testWidgets('directions terrain never gets standalone map area controls', (tester) async {
+    final (r, saved) = await boot(tester);
+    final terrain = await r.engine.download(saved.layerId, _box, label: 'Directions elevation · us-id', zoom: 12);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(ValueKey('area-${saved.id}')), findsOneWidget);
+    expect(find.byKey(ValueKey('area-${terrain.id}')), findsNothing);
+    await r.show(tester, CatalogueScreen(maps: r.maps));
+    expect(find.byKey(ValueKey('area-row-${saved.id}')), findsOneWidget);
+    expect(find.byKey(ValueKey('area-row-${terrain.id}')), findsNothing);
+    expect(find.text(terrain.label), findsNothing);
+    await r.dispose(tester);
+  });
 
   testWidgets('the Settings > Maps row of a downloaded area opens its page', (tester) async {
     final (r, a) = await boot(tester);

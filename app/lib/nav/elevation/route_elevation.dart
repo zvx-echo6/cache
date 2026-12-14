@@ -4,7 +4,6 @@ import 'dart:isolate';
 import 'package:cache_search/cache_search.dart' show MapRoute;
 import 'package:flutter/foundation.dart';
 
-import '../../maps/layers/layer_def.dart';
 import '../../maps/layers/layer_engine.dart';
 import '../../platform/app_log.dart';
 import 'elevation_profile.dart';
@@ -243,12 +242,11 @@ ElevationStarter tileServerElevationJobs(LayerEngine engine, {double Function(Ma
       final total = route.distanceM;
       ElevationJob none() => ElevationJob(Future<ElevationProfile>.value(ElevationProfile.none(total)));
       if (!engine.ready) return none();
-      LayerDef? def = engine.layer('elevation');
-      def ??= engine.layers.where((l) => l.kind == LayerKind.elevation).firstOrNull;
+      final def = engine.profileElevation;
       if (def == null) return none();
       final url = engine.tilesUrl(def.id);
       if (url.contains(':0/')) return none();
-      final zoom = def.maxZoom.clamp(0, 12);
+      final zoom = def.profileZoom;
       final points = [for (final p in route.points) (p.lat, p.lon)];
       return profileJob(url, zoom, points, fromM: along?.call(route) ?? 0);
     };

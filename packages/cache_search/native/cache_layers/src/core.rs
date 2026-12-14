@@ -369,7 +369,7 @@ impl Inner {
         Ok(out)
     }
 
-    fn latest_versions(&self) -> HashMap<String, String> {
+    pub(crate) fn latest_versions(&self) -> HashMap<String, String> {
         std::fs::read_to_string(self.dir.join("latest.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
@@ -512,12 +512,16 @@ impl Inner {
     /// The archive for a download job: its own reader with its own limit of requests in flight
     /// ([`LayerDef::pmtiles_download_parallel`]), so a download neither waits behind the map's tile fetches nor holds them up.
     pub fn download_pmtiles(&self, l: &LayerDef, url: &str) -> Result<Arc<Reader>> {
-        let key = format!("{url}#download");
+        self.download_pmtiles_at(l, url, l.version())
+    }
+
+    pub(crate) fn download_pmtiles_at(&self, l: &LayerDef, url: &str, version: &str) -> Result<Arc<Reader>> {
+        let key = format!("{url}#download:{version}");
         if let Some(r) = self.pm_remote.lock().map_err(|_| Error::internal("poisoned"))?.get(&key) {
             return Ok(r.clone());
         }
         let gate = http::gate_for(&format!("{}#download", l.id), l.pmtiles_download_parallel());
-        let r = Arc::new(Reader::open(Box::new(pmtiles::HttpSource { url: url.to_string(), gate }))?);
+        let r = Arc::new(Reader::open_versioned(Box::new(pmtiles::HttpSource { url: url.to_string(), gate }), version)?);
         self.pm_remote.lock().map_err(|_| Error::internal("poisoned"))?.insert(key, r.clone());
         Ok(r)
     }

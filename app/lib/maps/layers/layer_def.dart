@@ -83,6 +83,9 @@ class LayerDef {
   /// The elevation encoding of the tiles ("terrarium"), when the layer is elevation.
   final String encoding;
 
+  /// Route profiles sample one zoom of the elevation tiles.
+  int get profileZoom => maxZoom.clamp(0, 12);
+
   /// A live service whose terms do not allow keeping it offline.
   final bool onlineOnly;
 

@@ -3,14 +3,13 @@
 //! `results/2026-12-12_10-40-00 - Landmarks design proposal/Report.html` section 3 and `Evidence/phase1/INTERFACE.md`.
 //!
 //! The selection is pure: it reads the route object (as `cs_map_route` writes it), the options, the kind table
-//! (`data/kind-table.tsv`, parsed once) and a [`NotePlaces`] (the places data; the search host plugs the places packs in).
+//! supplied by the installed directions package and a [`NotePlaces`] (the places data; the search host plugs the places packs in).
 //! It does no model work and no network.
 
 use cache_offroad::grid::haversine_m;
 use cache_offroad::valhalla::decode_polyline6;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 /// Candidates for a turn: within this many metres of the junction, and within [`BIG_RADIUS_M`] for a kind that is seen from far.
 pub const RADIUS_M: f64 = 60.0;
@@ -49,14 +48,6 @@ pub struct Kind {
     pub by_brand: bool,
     pub own_name: bool,
     pub check_place: bool,
-}
-
-static KIND_TSV: &str = include_str!("../data/kind-table.tsv");
-
-/// The kind table, parsed once.
-pub fn kinds() -> &'static HashMap<String, Kind> {
-    static T: OnceLock<HashMap<String, Kind>> = OnceLock::new();
-    T.get_or_init(|| parse_kinds(KIND_TSV))
 }
 
 pub fn parse_kinds(tsv: &str) -> HashMap<String, Kind> {
@@ -123,6 +114,10 @@ pub struct PlaceOverride {
 
 /// The places data behind the selection.
 pub trait NotePlaces {
+    /// A kind's scores and spoken name from this device's directions package.
+    fn kind(&self, _id: &str) -> Option<&Kind> {
+        None
+    }
     /// Every place within `radius_m` of the point.
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<NotePlace>;
     /// Whether a place with these hours is open at Unix time `t` (its own local time); None when that cannot be said exactly.
@@ -315,7 +310,7 @@ impl Ctx<'_> {
     /// The speakable form of a place now, or why it is not: no kind, no words, too little confidence. (The score is judged by
     /// the caller.) A place the per-place file has a row for takes its scores and words from the row.
     fn cand<'a>(&self, p: &'a NotePlace, local: &Local) -> Result<Cand<'a>, &'static str> {
-        let kind = p.kind_id.as_deref().and_then(|k| kinds().get(k));
+        let kind = p.kind_id.as_deref().and_then(|k| self.places.kind(k));
         let ov = self.places.landmark(&p.id);
         let (phrase, day, night, brand_fill) = match &ov {
             Some(o) => {

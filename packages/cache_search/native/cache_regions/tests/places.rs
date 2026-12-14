@@ -304,10 +304,108 @@ fn landmark_download_checks_the_unpacked_bytes_and_follows_the_active_build() {
     assert!(p.landmark_file().is_none(), "a build without the field uses the kind table");
     srv.advertise_landmarks("p3/landmark-places.tsv", first, Some(first.to_vec()));
     call(&e, "check_update", places.clone());
+    call(&e, "update", places.clone());
     assert!(active().get("osm:n1").is_some(), "a phone already on p3 can acquire its sidecar");
     srv.publish_places("p3");
-    call(&e, "check_update", places);
+    call(&e, "check_update", places.clone());
+    call(&e, "update", places);
     assert!(p.landmark_file().is_none(), "a manifest rollback clears this build's downloaded overrides");
+}
+
+#[test]
+fn installed_directions_acquire_and_replace_landmarks_without_downloading_tiles() {
+    let srv = Server::start("directions-sidecar");
+    srv.publish_routing("r1");
+    srv.publish_places("p1"); // The original manifest had no voice sidecar.
+    let t = Tmp::new("directions-sidecar");
+    let e = engine(&t.0, &srv, json!({}));
+    call(&e, "add", json!({"id":"a", "geometry":region_a(), "parts":["routing", "places"]}));
+    wait_state(&e, "a", "ready");
+    let counts = |e: &Regions| {
+        let r = region(e, "a");
+        (r["parts"]["routing"]["done_tiles"].clone(), r["parts"]["places"]["done_tiles"].clone())
+    };
+    let installed = counts(&e);
+    drop(e);
+
+    let path = "p1/landmark-places.tsv";
+    let local = t.0.join("places").join(path);
+    let places = json!({"component":"places"});
+    let e = engine(&t.0, &srv, json!({}));
+    for contents in ["first version", "second version with changed bytes"] {
+        let bytes = contents.as_bytes();
+        let previous = std::fs::read(&local).ok();
+        srv.advertise_landmarks(path, bytes, Some(bytes.to_vec()));
+        srv.hits.lock().unwrap().clear();
+        let offer = call(&e, "check_update", places.clone());
+        assert_eq!(offer["update"], json!({"build":"p1", "download_bytes":bytes.len()}));
+        assert_eq!(std::fs::read(&local).ok(), previous, "discovery leaves the current package intact");
+        let plan = call(&e, "plan", json!({"geometry":region_a()}));
+        assert_eq!(plan["parts"]["places"]["download_bytes"], bytes.len());
+        assert_eq!(plan["parts"]["routing"]["download_bytes"], 0);
+
+        call(&e, "set_policy", json!({"network":false}));
+        assert!(e.call("update", &places).is_err());
+        assert_eq!(std::fs::read(&local).ok(), previous);
+        call(&e, "set_policy", json!({"network":true}));
+        call(&e, "update", places.clone());
+        assert_eq!(std::fs::read(&local).unwrap(), bytes);
+        assert_eq!(counts(&e), installed);
+        assert!(call(&e, "check_update", places.clone())["update"].is_null());
+        let another = call(&e, "plan", json!({"geometry":region_a()}));
+        assert_eq!(another["parts"]["places"]["download_bytes"], 0, "overlapping directions share the installed file");
+        assert_eq!(another["parts"]["places"]["bytes"], region(&e, "a")["parts"]["places"]["bytes"]);
+        let hits = srv.hits.lock().unwrap();
+        assert!(hits.iter().all(|url| url.ends_with("/current.json") || url.ends_with(path)), "{hits:?}");
+    }
+    let previous = std::fs::read(&local).unwrap();
+    srv.advertise_landmarks("p1/absent.tsv", b"not yet available", None);
+    assert!(call(&e, "check_update", places.clone())["update"].is_object());
+    assert!(e.call("update", &places).is_err());
+    assert_eq!(std::fs::read(&local).unwrap(), previous);
+    assert!(call(&e, "status", json!({}))["updates"]["places"].is_object(), "the failed transfer is still due");
+}
+
+#[test]
+fn installed_regions_acquire_verified_landmark_kinds_once_without_refetching_tiles() {
+    let srv = Server::start("landmark-kinds");
+    srv.publish_routing("r1");
+    srv.publish_places("p1");
+    let t = Tmp::new("landmark-kinds");
+    let legacy = engine(&t.0, &srv, json!({}));
+    call(&legacy, "add", json!({"id":"a", "geometry":region_a(), "parts":["routing", "places"]}));
+    wait_state(&legacy, "a", "ready");
+    drop(legacy);
+
+    let rows = include_bytes!("../../cache_navigate/data/kind-table.tsv");
+    let path = "/shared/kind-table.tsv";
+    let cfg = json!({"landmark_kinds":{"url":format!("{}shared/kind-table.tsv", srv.base()), "bytes":rows.len(), "sha256":hex(rows)}});
+    let e = engine(&t.0, &srv, cfg.clone());
+    srv.hits.lock().unwrap().clear();
+    let places = json!({"component":"places"});
+    let installed = t.0.join("places").join(cache_places::voice::LANDMARK_KINDS_FILE);
+    let missing_bytes = |e: &Regions| call(e, "status", json!({}))["places"]["kind_table_download_bytes"].as_u64().unwrap();
+    assert_eq!(missing_bytes(&e), rows.len() as u64);
+    std::fs::write(&installed, vec![0; rows.len()]).unwrap();
+    assert_eq!(missing_bytes(&e), rows.len() as u64, "size alone is insufficient");
+    std::fs::write(&installed, b"previous version").unwrap();
+    assert_eq!(call(&e, "check_update", places.clone())["update"]["download_bytes"], rows.len());
+    let plan = call(&e, "plan", json!({"geometry":region_a()}));
+    assert_eq!(plan["parts"]["places"]["shared_download_bytes"], rows.len());
+    srv.files.lock().unwrap().insert(path.into(), vec![0; rows.len()]);
+    assert_eq!(e.call("update", &places).unwrap_err().code, "bad_response");
+    assert_eq!(std::fs::read(&installed).unwrap(), b"previous version");
+    srv.files.lock().unwrap().insert(path.into(), rows.to_vec());
+    call(&e, "update", places.clone());
+    assert_eq!(std::fs::read(&installed).unwrap(), rows.as_slice());
+    assert_eq!(missing_bytes(&e), 0, "a verified table is reusable");
+    assert!(srv.hits.lock().unwrap().iter().all(|url| url.ends_with("/current.json") || url == path));
+    drop(e);
+    let e = engine(&t.0, &srv, cfg);
+    assert!(call(&e, "check_update", places)["update"].is_null(), "reopening keeps the verified shared file");
+    assert_eq!(call(&e, "plan", json!({"geometry":region_a()}))["parts"]["places"]["shared_download_bytes"], 0);
+    call(&e, "add", json!({"id":"b","geometry":region_b(),"parts":["routing","places"]}));
+    assert_eq!(srv.hits_of(path), 2, "one failed transfer and one good copy serve both regions");
 }
 
 #[test]

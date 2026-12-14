@@ -66,6 +66,9 @@ impl Pack {
     }
 }
 
+/// The shared landmark scoring table, beside CURRENT and independent of the active places build.
+pub const LANDMARK_KINDS_FILE: &str = "kind-table.tsv";
+
 impl PackSet {
     /// `Pack::voice_places` over every pack (the merged database first); a place two packs both hold is listed once.
     pub fn voice_places(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<VoicePlace> {

@@ -81,16 +81,36 @@ void main() {
     expect(fetcher.calls, isEmpty);
   });
 
-  test('a voice prepared at another catalogue version is not used; it is downloaded again', () async {
+  test('repairing pronunciation data reuses the prepared model and counts only missing bytes', () async {
+    await make().ensure();
+    fetcher.calls.clear();
+    File('${support.path}/voices/espeak-ng-data/en_dict').writeAsStringSync('oops');
+    final again = make();
+    await again.refresh();
+    expect(again.status, VoiceStatus.absent);
+    expect(again.downloadBytes, 4);
+    expect(again.packageBytes, voice.entry.totalBytes + 4);
+    blocked = true;
+    expect(await again.ensure(), isFalse);
+    blocked = false;
+    expect(await again.ensure(force: true), isTrue);
+    expect(again.downloadBytes, 0);
+    expect(fetcher.calls, isEmpty);
+    expect(File('${support.path}/voices/espeak-ng-data/en_dict').readAsStringSync(), 'data');
+  });
+
+  test('a new catalogue version can prepare the same model again without a transfer', () async {
     await make().ensure();
     final v2 = TestVoice(version: 2);
-    final again = make(v: v2, f: FakeFetcher(v2));
+    final nextFetcher = FakeFetcher(v2);
+    final again = make(v: v2, f: nextFetcher);
     // Same folder name: the version in the manifest is the old one.
     await again.refresh();
     expect(again.status, VoiceStatus.absent);
     expect(again.prepared, isNull);
     expect(await again.ensure(), isTrue);
     expect(jsonDecode(File('${dirOf(v2).path}/manifest.json').readAsStringSync())['version'], 2);
+    expect(nextFetcher.calls, isEmpty);
   });
 
   test('a wrong file from the network is thrown away, never used, and tried again later', () async {
@@ -218,6 +238,22 @@ void main() {
     expect(fetcher.calls, isNot(contains('big')));
     expect(names(dir), ['MODEL_CARD', 'manifest.json', 'model.onnx', 'test.onnx.json', 'tokens.txt']);
     expect(File('${dir.path}/model.onnx').lengthSync(), voice.modelBytes.length + 160);
+  });
+
+  test('rechecking an installed voice repairs a removed part without waking playback on an unchanged check', () async {
+    final m = make();
+    await m.ensure();
+    var signals = 0;
+    m.addListener(() => signals++);
+    await m.refresh();
+    expect(signals, 0);
+    File('${dirOf(voice).path}/MODEL_CARD').deleteSync();
+    fetcher.calls.clear();
+    await m.refresh();
+    expect(m.status, VoiceStatus.absent);
+    expect(m.downloadBytes, voice.entry.card.size);
+    expect(await m.ensure(), isTrue);
+    expect(fetcher.calls, ['small MODEL_CARD']);
   });
 
   test('a manifest with a model of the wrong size is not a finished voice', () async {

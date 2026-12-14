@@ -23,7 +23,7 @@ String regionSetupValue(LocalRegion r, {String? age}) {
     RegionPartKind.places => 'places',
     RegionPartKind.offroad => 'off-road',
   };
-  final parts = r.parts;
+  final parts = r.installedComponents;
   // What the assistant reads stays as it was. Road routing with no tile over the area is "not available yet" on the Regions
   // screens now (it read "Ready" with no road data); here it still counts as ready, as it always has, because saying "routing
   // not available yet" would change a tool result, and that waits for its own approval.

@@ -697,6 +697,15 @@ pub(crate) fn fine_stamp(path: &Path) -> Option<(u64, u128)> {
 }
 
 impl PackSet {
+    /// The shared directions table in a merged install or alongside a legacy loose places pack.
+    pub fn landmark_kinds_path(&self) -> Option<PathBuf> {
+        let dir = self.merged_dir().or_else(|| {
+            let legacy = self.legacy.lock().unwrap_or_else(|e| e.into_inner());
+            legacy.paths.first()?.parent().map(Path::to_owned)
+        })?;
+        Some(dir.join(crate::voice::LANDMARK_KINDS_FILE))
+    }
+
     pub fn new(paths: Vec<PathBuf>, merged_dir: Option<PathBuf>) -> PackSet {
         let n = paths.len();
         PackSet { legacy: Mutex::new(Legacy { paths, open: vec![None; n] }), merged_dir: RwLock::new(merged_dir), merged: Mutex::new(Merged::default()), peers: Mutex::new(HashMap::new()), landmarks: Mutex::new(Default::default()) }

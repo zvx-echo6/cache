@@ -37,6 +37,20 @@ void main() {
     expect(Directory('${tmp.path}/espeak-ng-data.tmp').existsSync(), isFalse);
   });
 
+  test('a paused directions download resumes from its last verified pronunciation file', () async {
+    final all = await installer.sizes(tmp.path);
+    var reads = 0;
+    await expectLater(installer.ensureInstalled(tmp.path, beforeFetch: () {
+      if (++reads == 2) throw StateError('paused');
+    }), throwsStateError);
+    final pending = await installer.sizes(tmp.path);
+    expect(pending.missing, inExclusiveRange(0, all.total));
+    var resumed = 0;
+    await installer.ensureInstalled(tmp.path, beforeFetch: () => resumed++);
+    expect(resumed, 5);
+    expect((await installer.sizes(tmp.path)).missing, 0);
+  });
+
   test('a stage left by a crash is cleared', () async {
     Directory('${tmp.path}/espeak-ng-data.tmp').createSync();
     File('${tmp.path}/espeak-ng-data.tmp/junk').writeAsStringSync('x');

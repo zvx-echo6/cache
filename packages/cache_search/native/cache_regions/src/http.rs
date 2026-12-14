@@ -64,6 +64,15 @@ pub fn get(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<Vec<u8>,
     }
 }
 
+/// Some manifests give a file's digest but omit its transfer size. Ask for headers only.
+pub fn content_length(agent: &ureq::Agent, url: &str, timeout: Duration) -> Option<u64> {
+    if !url_ok(url) {
+        return None;
+    }
+    let response = agent.head(url).timeout(timeout).call().ok()?;
+    response.header("Content-Length")?.parse::<u64>().ok().filter(|&n| n <= MAX_BODY)
+}
+
 /// Whether the server has `url`, without fetching it: a GET for its first byte only (a server that ignores the range sends
 /// the whole file, which is dropped unread). Ok when it answers 200 or 206.
 pub fn probe(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<(), Fail> {

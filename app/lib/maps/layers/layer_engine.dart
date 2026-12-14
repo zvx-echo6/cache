@@ -31,6 +31,21 @@ abstract class LayerEngine extends ChangeNotifier {
     return null;
   }
 
+  /// The height source used by route profiles and their offline region packages.
+  LayerDef? get profileElevation {
+    final preferred = layer('elevation');
+    if (preferred?.kind == LayerKind.elevation) return preferred;
+    return layers.where((l) => l.kind == LayerKind.elevation).firstOrNull;
+  }
+
+  String? latestVersion(String id) {
+    final update = layer(id)?.raw['update'];
+    return update is Map ? update['version'] as String? : null;
+  }
+
+  /// Version recorded by the tile store when this area completed.
+  String? installedVersion(DownloadedArea area) => null;
+
   /// `http://127.0.0.1:<port>/layers/<id>/{z}/{x}/{y}` for MapLibre's `tiles` list.
   String tilesUrl(String id);
 
