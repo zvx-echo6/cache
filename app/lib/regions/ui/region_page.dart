@@ -326,7 +326,7 @@ class _NotAvailableRowState extends State<_NotAvailableRow> {
           if (_open) ...[
             const SizedBox(height: 6),
             Text(
-              '${widget.part} are not published for ${widget.region} yet. Cache will check again when you check for updates.',
+              '${widget.part} are not published for ${widget.region} yet. Cache checks again automatically.',
               key: const ValueKey('part-note'),
               style: TextStyle(fontSize: 13, height: 1.4, color: k.text),
             ),

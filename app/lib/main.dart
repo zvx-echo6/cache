@@ -100,6 +100,7 @@ import 'maps/user_layers.dart';
 import 'screens/notebooks/notebook_screen.dart' show NotebookDeps;
 import 'screens/notebooks/notebooks_screen.dart' show NotebooksScreen;
 import 'screens/notebooks/places_screen.dart' show PlaceNotebookDeps, placeDirections;
+import 'regions/directions_elevation.dart';
 import 'regions/offroad_catalogue.dart';
 import 'regions/region_catalogue.dart';
 import 'regions/regions_state.dart';
@@ -720,7 +721,7 @@ class _CacheAppState extends State<CacheApp> {
     layerJobs: () => [
       for (final a in maps.engine.allAreas)
         if (a.phase == AreaPhase.running)
-          FgsLayerJob(id: a.id, label: a.label, done: a.doneTiles, total: a.totalTiles, bytes: a.bytes),
+          FgsLayerJob(id: a.id, label: DirectionsElevation.owns(a) ? 'Directions' : a.label, done: a.doneTiles, total: a.totalTiles, bytes: a.bytes),
     ],
     onLayerPause: () async {
       for (final a in maps.engine.allAreas.where((a) => a.phase == AreaPhase.running).toList()) {
@@ -936,6 +937,7 @@ class _CacheAppState extends State<CacheApp> {
   // tiles and the map layers' area downloads. When the ready regions change, the routing the search core opens with is built again.
   // When a region's places are merged or removed, the search core reads the places again and an open map search runs again.
   late final RegionsState regions = RegionsState(
+    voice: _navVoice.manager,
     diagnostics: _diagnostics,
     policy: policy,
     focus: askFocus,
@@ -1241,12 +1243,13 @@ class _CacheAppState extends State<CacheApp> {
     // Making a ZIM's PDFs searchable on this device.
     pdfIndexShared = pdfIndex;
     _guidanceAwake;
-    unawaited(_navVoice.start(nav: nav, guiding: () => nav.guiding, routeShown: () => nav.routes.isNotEmpty, regions: regions, routingReady: () => regions.local.any((l) => l.routingState == 'ready')));
+    _navVoice.start(nav: nav, guiding: () => nav.guiding, routeShown: () => nav.routes.isNotEmpty);
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
     _lifecycle = AppLifecycleListener(
       onResume: () {
         device?.onFocus();
+        unawaited(regions.resumeInstalledChecks());
         unawaited(weather.updateIfDue(kBackgroundEvery));
         _foregroundUpdates.front();
         if (!plat.isWeb) unawaited(connections.syncAll());
@@ -1843,6 +1846,7 @@ class _CacheAppState extends State<CacheApp> {
     layout.dispose();
     location.dispose();
     regions.dispose();
+    _navVoice.dispose();
     maps.dispose();
     webSearch.dispose();
     weather.dispose();

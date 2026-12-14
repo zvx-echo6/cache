@@ -129,6 +129,19 @@ class CoreLayerEngine extends LayerEngine {
   bool get blockedByPermission => _blocked;
   @override
   List<LayerDef> get layers => List.unmodifiable(_layers);
+
+  @override
+  String? latestVersion(String id) => _entries[id]?['latest_version'] as String? ?? super.latestVersion(id);
+
+  @override
+  String? installedVersion(DownloadedArea area) {
+    final installed = _entries[area.layerId]?['installed'];
+    if (installed is! Map) return null;
+    for (final item in installed['areas'] as List? ?? const []) {
+      if (item is Map && item['id'] == area.id) return item['version'] as String?;
+    }
+    return null;
+  }
   @override
   bool get online => _online;
 

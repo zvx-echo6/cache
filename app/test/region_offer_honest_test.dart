@@ -129,17 +129,31 @@ void main() {
     await _close(tester, regions, s);
   });
 
-  testWidgets('Idaho-shaped: sized, routing, places and a pack over it: "Map, directions, places and off-road."', (tester) async {
+  testWidgets('the download includes navigation places in Directions and lists off-road separately', (tester) async {
     final (regions, _, s) = await _open(tester, sized: true, packs: [idaho], places: true);
     await _settleUntil(tester, () => _inDialog('Takes ').evaluate().isNotEmpty);
-    expect(_inDialog('Map, directions, places and off-road.'), findsOneWidget);
+    expect(_inDialog('Map, directions and off-road.'), findsOneWidget);
+    expect(_inDialog('Joe'), findsNothing);
+    expect(_inDialog('landmarks'), findsNothing);
     await _close(tester, regions, s);
   });
 
   testWidgets('a sized region whose off-road catalogue has no pack over it does not say off-road', (tester) async {
     final (regions, _, s) = await _open(tester, sized: true, packs: [maine]);
-    await _settleUntil(tester, () => _inDialog('Map, directions and places.').evaluate().isNotEmpty);
+    await _settleUntil(tester, () => _inDialog('Map and directions.').evaluate().isNotEmpty);
     expect(_inDialog('off-road'), findsNothing);
+    await _close(tester, regions, s);
+  });
+
+  testWidgets('accepting an unsized region before its plan arrives includes its directions', (tester) async {
+    final gate = Completer<void>();
+    final (regions, core, s) = await _open(tester, sized: false, packs: [maine], gate: gate);
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Download')));
+    await tester.pump();
+    gate.complete();
+    await _settleUntil(tester, () => core.added.isNotEmpty);
+    expect(core.added.single['id'], _county);
+    expect(regions.regionOf(_county)?.hasRouting, isTrue);
     await _close(tester, regions, s);
   });
 

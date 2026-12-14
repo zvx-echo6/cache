@@ -6,6 +6,7 @@ import 'browse/zim_download_test.dart' show FakeKiwix;
 
 import 'package:cache/browse/zim_download.dart';
 import 'package:cache/maps/geo.dart';
+import 'package:cache/regions/directions_elevation.dart';
 import 'package:cache/regions/offroad_catalogue.dart';
 import 'package:cache/regions/region_catalogue.dart';
 import 'package:cache/regions/regions_state.dart';
@@ -356,12 +357,12 @@ void main() {
     expect(file.existsSync(), isTrue);
     expect(File('${file.parent.path}/.offroad.sqlite.part').existsSync(), isFalse);
     // the terrain heights: z12 only, over the county
-    final area = s.engine.areasOf(kOffroadElevationLayer).single;
+    final area = s.engine.areasOf(kOffroadElevationLayer).singleWhere((a) => !DirectionsElevation.owns(a));
     expect((area.label, area.minZoom, area.maxZoom), ('Off-road terrain for Twin Falls County', 12, 12));
     expect([area.bounds.west, area.bounds.south, area.bounds.east, area.bounds.north], [countyBox.west, countyBox.south, countyBox.east, countyBox.north]);
     final l = regions.regionOf(_county)!;
     expect(l.hasOffroad, isTrue);
-    expect(partsWords(l), 'Road routing and off-road');
+    expect(partsWords(l), 'Directions and off-road');
 
     // a second region in the same pack shares the pack and the terrain heights
     final idahoState = (await tester.runAsync(() async {
@@ -386,7 +387,7 @@ void main() {
     await tester.pump();
     await tester.runAsync(() => regions.download(idahoState, routing: false, map: false, offroad: true, anyway: true));
     expect(packs.fetched, hasLength(1), reason: 'the pack is downloaded once');
-    expect(s.engine.areasOf(kOffroadElevationLayer), hasLength(2), reason: 'each region its own terrain heights');
+    expect(s.engine.areasOf(kOffroadElevationLayer).where((a) => !DirectionsElevation.owns(a)), hasLength(2), reason: 'each region keeps its own off-road terrain');
     // Storage > Regions lists the pack once, with the regions that use it
     expect(regions.offroadPacks.map((p) => p.name), ['Idaho']);
     expect(regions.offroadPacks.single.usedBy, unorderedEquals(['Twin Falls County', 'Idaho']));

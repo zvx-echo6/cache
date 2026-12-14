@@ -24,7 +24,16 @@ fn ll(x: f64, y: f64) -> (f64, f64) {
 #[derive(Default)]
 struct Fake(Vec<NotePlace>);
 
+/// Test fixtures use the same pinned source bytes that a phone downloads.
+fn kinds() -> &'static std::collections::HashMap<String, voice::Kind> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<String, voice::Kind>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| voice::parse_kinds(include_str!("../data/kind-table.tsv")))
+}
+
 impl NotePlaces for Fake {
+    fn kind(&self, id: &str) -> Option<&voice::Kind> {
+        kinds().get(id)
+    }
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<NotePlace> {
         self.0.iter().filter(|p| cache_offroad::grid::haversine_m(lat, lon, p.lat, p.lon) <= radius_m).cloned().collect()
     }
@@ -80,12 +89,11 @@ fn turn_note(notes: &[Value]) -> Option<&Value> {
 }
 
 #[test]
-fn kind_table_is_shipped_and_parsed_once() {
-    let k = voice::kinds();
+fn published_kind_table_has_the_expected_columns_and_scores() {
+    let k = kinds();
     assert!(k.len() > 2000);
     let fuel = &k["fuel"];
     assert_eq!((fuel.day, fuel.night, fuel.spoken.as_str(), fuel.by_brand), (3, 3, "gas station", true));
-    assert!(std::ptr::eq(voice::kinds(), voice::kinds()));
 }
 
 #[test]
@@ -394,9 +402,9 @@ fn boise_sample_junction() {
 fn a_one_off_restaurant_is_never_named() {
     let n = run("right", NOON, vec![place("d", "Joe's Diner", "restaurant", 12.0, -40.0)], &[]);
     assert_eq!(turn_note(&n).unwrap()["phrase"], "the restaurant");
-    assert!(!voice::kinds()["restaurant"].own_name);
+    assert!(!kinds()["restaurant"].own_name);
     // a kind known by its own name still is (a stadium)
-    assert!(voice::kinds()["stadium_arena"].own_name);
+    assert!(kinds()["stadium_arena"].own_name);
 }
 
 // ---- the per-place file and the no_landmark reasons --------------------------------------------------------------------
@@ -407,6 +415,9 @@ use cache_navigate::voice::PlaceOverride;
 struct FakeOv(Vec<NotePlace>, Vec<(&'static str, PlaceOverride)>);
 
 impl NotePlaces for FakeOv {
+    fn kind(&self, id: &str) -> Option<&voice::Kind> {
+        kinds().get(id)
+    }
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<NotePlace> {
         Fake(self.0.clone()).near(lat, lon, radius_m)
     }

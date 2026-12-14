@@ -494,6 +494,11 @@ pub struct Reader {
 
 impl Reader {
     pub fn open(src: Box<dyn RangeSource>) -> Result<Reader> {
+        Self::open_versioned(src, "")
+    }
+
+    /// Providers can replace a PMTiles archive at a stable URL. Never reuse the old version's leaf offsets.
+    pub(crate) fn open_versioned(src: Box<dyn RangeSource>, version: &str) -> Result<Reader> {
         let first = src.read(0, 16384)?;
         let header = Header::parse(&first)?;
         let root_raw = if (header.root_offset + header.root_len) as usize <= first.len() {
@@ -507,6 +512,7 @@ impl Reader {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 id.hash(&mut h);
+                version.hash(&mut h);
                 first[..HEADER_LEN].hash(&mut h);
                 h.finish() & !(1 << 63)
             }

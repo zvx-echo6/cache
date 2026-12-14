@@ -5,6 +5,7 @@
 
 import 'package:cache/maps/layers/layer_def.dart';
 import 'package:cache/maps/ui/format.dart';
+import 'package:cache/regions/directions_elevation.dart';
 import 'package:cache/regions/problem_words.dart';
 import 'package:cache/regions/region_catalogue.dart';
 import 'package:cache/regions/regions_state.dart';
@@ -33,7 +34,7 @@ void main() {
     // Hillshade (one of the two), BLM, motor vehicle use map and the Forest Service download are Idaho's map now.
     expect(idaho.areas.map((a) => a.id), unorderedEquals([o.legacy['blm']!.id, o.legacy['mvum']!.id, o.legacy['usfs']!.id, anyOf(o.legacy['hillshade']!.id, o.legacy['hillshade again']!.id)]));
     // The duplicate hillshade is removed (its tiles are the other one's); the rest stay, the stopped one too.
-    expect(engine.allAreas, hasLength(5));
+    expect(engine.allAreas.where((a) => !DirectionsElevation.owns(a)), hasLength(5));
     expect(engine.allAreas.where((a) => a.layerId == 'hillshade' && a.label == 'Idaho'), hasLength(1));
     expect(o.regions.tidyNote, contains('Removed 1 duplicate'));
     // The old download outside every region is an area of its own: map only, never offered places or off-road.
@@ -43,7 +44,7 @@ void main() {
     expect(o.regions.missesPlaces(utah), isFalse);
     // Running the migration again changes nothing.
     await tester.runAsync(o.regions.migrateOldDownloads);
-    expect(engine.allAreas, hasLength(5));
+    expect(engine.allAreas.where((a) => !DirectionsElevation.owns(a)), hasLength(5));
     await o.dispose(tester);
   });
 
@@ -51,7 +52,7 @@ void main() {
     final o = await OwnerState.boot(tester);
     final l = o.regions.regionOf('us-id')!;
     expect(l.phase, RegionPhase.stopped);
-    expect(l.partsLine, matches(RegExp(r'^Map stopped at \d+% · Places 40% · Off-road waiting$')));
+    expect(l.partsLine, matches(RegExp(r'^Map stopped at \d+% · Directions \d+% · Off-road waiting$')));
     expect(l.error, isNull, reason: 'nothing failed: it stopped part way');
     // The catalogue's sizes, at once: what is left, what is here.
     final offer = o.regions.offer(o.idaho);
@@ -113,7 +114,7 @@ void main() {
   testWidgets('the Idaho page: each part with its state, the fix beside what stopped, Delete', (tester) async {
     final o = await OwnerState.boot(tester);
     await _show(tester, o, RegionPage(regions: o.regions, id: 'us-id'));
-    for (final k in ['part-map', 'part-routing', 'part-places', 'part-offroad']) {
+    for (final k in ['part-map', 'part-routing', 'part-offroad']) {
       expect(find.byKey(ValueKey(k.replaceFirst('routing', 'directions'))), findsOneWidget, reason: k);
     }
     expect(find.byKey(const ValueKey('part-map-resume')), findsOneWidget, reason: 'the part that stopped resumes; the others wait for it');

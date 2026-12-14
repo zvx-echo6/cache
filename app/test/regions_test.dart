@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -10,6 +11,8 @@ import 'package:cache/maps/ui/layer_sheet.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/ui/search_panel.dart';
 import 'package:cache/nav/units.dart';
+import 'package:cache/nav/voice/voice_manager.dart';
+import 'package:cache_voice/prepare.dart' show EspeakDataInstaller;
 import 'package:cache/regions/problem_words.dart';
 import 'package:cache/regions/region_catalogue.dart';
 import 'package:cache/regions/ui/region_actions.dart';
@@ -39,6 +42,7 @@ import 'nav_fakes.dart';
 import 'navigation_camera_test.dart' show NoSurface;
 import 'support/regions_fake.dart';
 import 'support/settings_rig.dart';
+import 'voice_fakes.dart' show FakeEspeakAssets, FakeFetcher, TestVoice;
 
 const _county = 'us-id-twin-falls-county';
 
@@ -59,6 +63,8 @@ class _Rig {
     ConnectionKind connection = ConnectionKind.wifi,
     bool places = false,
     bool placesBuildOnlyWithRegion = false,
+    VoiceManager Function(SettingsRig)? makeVoice,
+    Duration installedCheckInterval = const Duration(minutes: 15),
     Future<void> Function()? onPlacesChanged,
     bool Function()? synced,
     bool appFsShare = false,
@@ -74,6 +80,8 @@ class _Rig {
     r.catalogue = RegionCatalogue(dir: () async => Directory('${r.s.dir.path}/region-catalogue'), fetch: wrapFetch == null ? web.fetch : (u) => wrapFetch(u, web.fetch));
     r.regions = RegionsState(
       policy: r.s.policy,
+      voice: makeVoice?.call(r.s),
+      installedCheckInterval: installedCheckInterval,
       supportDir: () async => r.s.dir,
       catalogue: r.catalogue,
       maps: r.s.maps,
@@ -708,8 +716,8 @@ void main() {
       offroad: const [OffroadPackState(name: 'Idaho', bytes: 1000, doneBytes: 0, done: false)],
     );
     // the parts that are ready are not named: they work already
-    expect(l.partsLine, 'Directions 40% · Off-road waiting');
-    expect([for (final p in l.parts) '${p.name} ${p.words}'], ['Map ready', 'Directions 40%', 'Places ready', 'Off-road waiting']);
+    expect(l.partsLine, 'Directions 45% · Off-road waiting');
+    expect([for (final p in l.parts) '${p.name} ${p.words}'], ['Map ready', 'Directions 45%', 'Off-road waiting']);
     s.dispose();
     await rig.dispose(tester);
   });
@@ -737,34 +745,65 @@ void main() {
     await r.dispose(tester);
   });
 
-  testWidgets('Updates groups road routing and maps, and Update all updates both', (tester) async {
+  testWidgets('Downloads shows one Directions package per region, including its navigation data', (tester) async {
+    final r = await _Rig.boot(tester, places: true);
+    final records = [r.us['us-id']!, r.county];
+    await tester.runAsync(() async {
+      for (final rec in records) {
+        await r.regions.download(rec, routing: true, map: false, places: true);
+        r.core.finish(rec.id);
+      }
+      await r.regions.refresh();
+      await r.regions.recheckPublished();
+    });
+    await r.s.show(tester, RegionsScreen(regions: r.regions));
+    for (final rec in records) {
+      await tester.enterText(find.byKey(const ValueKey('region-search')), rec.name);
+      final hit = find.byKey(ValueKey('hit-${rec.id}'));
+      await r.settleUntil(tester, () => _shown(hit));
+      await tester.tap(hit);
+      final directions = find.byKey(const ValueKey('part-directions'));
+      await r.settleUntil(tester, () => _shown(directions));
+      expect(find.text('Directions'), findsOneWidget);
+      expect(find.descendant(of: directions, matching: find.text('Ready · 140 MB')), findsOneWidget);
+      expect(find.byKey(const ValueKey('part-places')), findsNothing);
+      expect(find.textContaining(RegExp('Joe|landmarks?|road notes', caseSensitive: false)), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+    await r.dispose(tester);
+  });
+
+  testWidgets('Updates lists the region’s directions and applies their update without refreshing the map', (tester) async {
     final r = await _Rig.boot(tester);
     await tester.runAsync(() => r.regions.download(r.county, routing: true, map: true));
     r.core.finish(_county);
     await r.refreshUntil(tester, () => r.regions.regionOf(_county)?.phase == RegionPhase.ready);
+    await tester.runAsync(r.regions.recheckPublished);
+    r.s.engine.autoFinish = false;
     await r.s.show(tester, RegionsScreen(regions: r.regions, initialTab: 2));
     await tester.pump();
-    expect(find.text('ROAD ROUTING'), findsOneWidget);
+    expect(find.text('DIRECTIONS'), findsOneWidget);
     expect(find.text('MAP'), findsOneWidget);
-    expect(find.text('Up to date'), findsOneWidget);
+    final directions = find.byKey(const ValueKey('directions-$_county'));
+    expect(directions, findsOneWidget);
+    expect(find.descendant(of: directions, matching: find.text(r.county.name)), findsOneWidget);
+    expect(find.text('Installed · 120 MB'), findsOneWidget);
     expect(find.byKey(const ValueKey('map-$_county')), findsOneWidget);
 
     r.core.update = {'build': '2026-11', 'download_bytes': 5 << 20};
-    await tester.tap(find.text('Check for updates'));
-    await r.settleUntil(tester, () => r.core.calls.contains('check_update') && _shown(find.text('New road routing')));
-    expect(r.core.calls, contains('check_update'));
-    expect(find.text('New road routing'), findsOneWidget);
-    expect(find.text('2026-11 · About 5.0 MB to download'), findsOneWidget);
+    await tester.runAsync(r.regions.refresh);
+    await tester.pump();
+    expect(find.descendant(of: directions, matching: find.text('About 5.0 MB to download')), findsOneWidget);
 
     // below the fold on the test's screen: scrolled to, as on a phone
     await tester.ensureVisible(find.byKey(const ValueKey('update-all')));
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('update-all')));
-    await r.settleUntil(tester, () => r.core.build == '2026-11' && _shown(find.text('Up to date')) && r.s.engine.areasOf('basemap').single.phase.name == 'done');
+    await r.settleUntil(tester, () => r.core.build == '2026-11' && _shown(find.text('Installed · 120 MB')));
     expect(r.core.calls, contains('update'));
     expect(r.core.build, '2026-11');
-    expect(find.text('Up to date'), findsOneWidget);
-    expect(r.s.engine.areasOf('basemap').single.phase.name, 'done', reason: 'the map was fetched again');
+    expect(r.s.engine.areasOf('basemap').single.phase, AreaPhase.done, reason: 'a refreshed map would still be running');
     await r.dispose(tester);
   });
 
@@ -1066,6 +1105,167 @@ void main() {
     await r.dispose(tester);
   });
 
+  testWidgets('late installed directions get shared Joe and a same-build landmark update under the data policy', (tester) async {
+    final entry = TestVoice();
+    final fetcher = FakeFetcher(entry);
+    final ready = (await tester.runAsync(() async => Completer<void>()))!;
+    final r = await _Rig.boot(tester, connection: ConnectionKind.mobile, places: true, makeVoice: (s) {
+      final manager = VoiceManager(supportDir: () async => s.dir, fetcher: fetcher, downloadsBlocked: s.policy.blocksDownload,
+          entry: entry.entry, espeak: EspeakDataInstaller(assets: FakeEspeakAssets()), freeSpace: (_) => 1 << 40);
+      manager.addListener(() {
+        if (manager.status == VoiceStatus.ready && !ready.isCompleted) ready.complete();
+      });
+      return manager;
+    });
+    try {
+      await tester.runAsync(() async {
+        // Native restoration finishes *after* RegionsState has already initialized with an empty inventory.
+        for (final id in ['us-id', 'us-ut']) {
+          await r.core.call('add', {'id': id, 'name': id, 'parts': ['routing', 'places']});
+          r.core.finish(id);
+        }
+        r.core.placesUpdate = {'build': 'na-places-2026-11-15', 'download_bytes': 132, 'downloading': false};
+        await r.regions.refresh();
+        expect(r.regions.localDirections, hasLength(2));
+        expect(r.regions.sharedDirectionsDownloadBytes, greaterThanOrEqualTo(entry.entry.totalBytes));
+        expect(fetcher.calls, isEmpty);
+        expect(r.core.checkedComponents, isEmpty);
+
+        r.s.probe.change(ConnectionKind.wifi);
+        await ready.future.timeout(const Duration(seconds: 15), onTimeout: () =>
+            fail('Directions voice ${r.regions.voice!.status}: ${r.regions.voice!.reason}; transfers ${fetcher.calls}, checks ${r.core.checkedComponents}'));
+        await r.regions.recheckPublished();
+        expect(r.core.updatedComponents, ['places']);
+        expect(fetcher.calls.where((c) => c == 'big'), hasLength(1));
+        expect(r.regions.sharedDirectionsDownloadBytes, 0);
+        expect(r.s.engine.updatedAreas, isEmpty);
+        expect(r.s.engine.allAreas, isEmpty);
+        for (final region in r.regions.localDirections) {
+          expect(region.parts.single.kind, RegionPartKind.directions);
+          expect(region.parts.single.bytes, (140 << 20) + r.regions.voice!.packageBytes);
+        }
+      });
+    } finally {
+      await r.dispose(tester);
+      r.regions.voice!.dispose();
+    }
+  });
+
+  testWidgets('routing restored during a running inventory check starts Joe on existing Wi-Fi', (tester) async {
+    final entry = TestVoice();
+    final fetcher = FakeFetcher(entry);
+    final ready = (await tester.runAsync(() async => Completer<void>()))!;
+    final r = await _Rig.boot(tester, places: true, makeVoice: (s) {
+      final manager = VoiceManager(supportDir: () async => s.dir, fetcher: fetcher, downloadsBlocked: s.policy.blocksDownload,
+          entry: entry.entry, espeak: EspeakDataInstaller(assets: FakeEspeakAssets()), freeSpace: (_) => 1 << 40);
+      manager.addListener(() {
+        if (manager.status == VoiceStatus.ready && !ready.isCompleted) ready.complete();
+      });
+      return manager;
+    });
+    final gate = (await tester.runAsync(() async => Completer<void>()))!;
+    try {
+      await tester.runAsync(() async {
+        // The old region's map is restored first. Its check is still in flight when native routing arrives.
+        r.core.placesCheckGate = gate;
+        final started = r.core.placesCheckStarted = Completer<void>();
+        await r.regions.download(r.county, routing: false, map: true);
+        await started.future.timeout(const Duration(seconds: 15));
+        r.s.engine.finishAll();
+        final areas = r.regions.regionOf(_county)!.areas.map((a) => a.id).toList();
+        expect(areas, isNotEmpty);
+        expect(fetcher.calls, isEmpty);
+
+        await r.core.call('add', {'id': _county, 'name': r.county.name, 'parts': ['routing', 'places']});
+        r.core.finish(_county);
+        await r.regions.refresh(); // The ordinary inventory notification is the sole trigger.
+        gate.complete();
+        await ready.future.timeout(const Duration(seconds: 15), onTimeout: () =>
+            fail('Directions voice ${r.regions.voice!.status}: ${r.regions.voice!.reason}; transfers ${fetcher.calls}, checks ${r.core.checkedComponents}'));
+        expect(fetcher.calls.where((call) => call == 'big'), hasLength(1));
+        expect(r.s.engine.updatedAreas, isEmpty);
+        expect(r.regions.regionOf(_county)!.areas.map((a) => a.id), areas);
+      });
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+      await r.dispose(tester);
+      r.regions.voice!.dispose();
+    }
+  });
+
+  testWidgets('installed directions acquire and retain their elevation tiles without refreshing existing maps', (tester) async {
+    final r = await _Rig.boot(tester);
+    try {
+      await tester.runAsync(() async {
+        await r.regions.download(r.county, routing: true, map: true);
+        r.core.finish(_county);
+        r.s.engine.finishAll();
+        await r.regions.refresh();
+        await r.regions.recheckPublished();
+        final maps = r.regions.regionOf(_county)!.areas.map((a) => a.id).toList();
+        expect(maps, isNotEmpty);
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.recheckPublished();
+        r.s.engine.finishAll();
+        await r.regions.refresh();
+        final installed = r.regions.regionOf(_county)!;
+        final height = installed.directionsTerrain.single;
+        expect(height.layerId, 'elevation');
+        expect(installed.parts.map((p) => p.kind), [RegionPartKind.map, RegionPartKind.directions]);
+        expect(installed.parts.last.bytes, (120 << 20) + height.bytes);
+        expect(installed.areas.map((a) => a.id), maps);
+        expect(r.s.engine.updatedAreas, isEmpty);
+
+        final restored = RegionsState(policy: r.s.policy, maps: r.s.maps, supportDir: () async => r.s.dir,
+            catalogue: r.catalogue, opener: (_) async => r.core);
+        try {
+          await restored.init();
+          await restored.recheckPublished();
+          expect(restored.regionOf(_county)!.directionsTerrain.single.id, height.id);
+          expect(restored.local.map((l) => l.id), [_county]);
+          expect(r.s.engine.areasOf('elevation'), hasLength(1));
+          expect(r.s.engine.updatedAreas, isEmpty);
+        } finally {
+          restored.dispose();
+        }
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('a failed directions member retries while the app stays idle', (tester) async {
+    final entry = TestVoice();
+    final fetcher = FakeFetcher(entry)..dropAfter = 200;
+    final ready = (await tester.runAsync(() async => Completer<void>()))!;
+    final statuses = <VoiceStatus>[];
+    final r = await _Rig.boot(tester, makeVoice: (s) {
+      final manager = VoiceManager(supportDir: () async => s.dir, fetcher: fetcher, downloadsBlocked: s.policy.blocksDownload,
+          entry: entry.entry, espeak: EspeakDataInstaller(assets: FakeEspeakAssets()), freeSpace: (_) => 1 << 40,
+          networkRetryAfter: const Duration(milliseconds: 100));
+      manager.addListener(() {
+        statuses.add(manager.status);
+        if (manager.status == VoiceStatus.ready && !ready.isCompleted) ready.complete();
+      });
+      return manager;
+    });
+    try {
+      await tester.runAsync(() async {
+        await r.core.call('add', {'id': 'us-id', 'name': 'Idaho'});
+        r.core.finish('us-id');
+        await r.regions.refresh();
+        await ready.future.timeout(const Duration(seconds: 15), onTimeout: () =>
+            fail('Directions voice ${r.regions.voice!.status}: ${r.regions.voice!.reason}; transfers ${fetcher.calls}, checks ${r.core.checkedComponents}'));
+        expect(statuses, contains(VoiceStatus.failed));
+        expect(fetcher.partAtStart, [0, 200], reason: 'the retry resumes the shared model');
+        expect(r.s.engine.allAreas, isEmpty);
+      });
+    } finally {
+      await r.dispose(tester);
+      r.regions.voice!.dispose();
+    }
+  });
+
   group('places and addresses', () {
     testWidgets('places are offered once they are published (the catalogue has their size), and downloaded first', (tester) async {
       final r = await _Rig.boot(tester, places: true);
@@ -1133,16 +1333,17 @@ void main() {
     test('places not published for the area: not available yet, the region complete, nothing to try again', () {
       // the places server has no current.json
       final none = LocalRegion(id: 'r', name: 'R', routing: {'state': 'ready', 'bytes': 100}, places: {'state': 'failed', 'error': 'HTTP 404 from https://data.cached.info/places/current.json'});
-      final p = none.parts.firstWhere((p) => p.kind == RegionPartKind.places);
-      expect(p.state, PartState.notAvailable);
+      final p = none.parts.single;
+      expect(p.kind, RegionPartKind.directions);
+      expect(p.state, PartState.ready);
       expect(p.complete, isTrue);
       expect(p.problem, isNull);
-      expect(partStateWords(p), 'Not available yet');
+      expect(p.words, 'ready');
       expect(none.placesNotAvailable, isTrue);
       expect(none.phase, RegionPhase.ready);
       expect(none.error, isNull);
       expect(none.fraction, 1.0);
-      expect(none.partsLine, 'Places not available yet');
+      expect(none.partsLine, isEmpty);
       // the published index has no tile over the area
       final empty = LocalRegion(id: 'r', name: 'R', routing: {'state': 'ready', 'bytes': 100}, places: {'state': 'ready', 'tiles': 0, 'bytes': 0});
       expect(empty.placesNotAvailable, isTrue);
@@ -1180,8 +1381,8 @@ void main() {
       expect(regionDoneLine(none), 'On this device · ${formatBytes(none.bytes)} · Directions not available yet');
       // places in the same situation say it in the same words, the ones their row has always had
       final noPlaces = LocalRegion(id: 'r', name: 'R', routing: {'state': 'ready', 'tiles': 4, 'bytes': 100}, places: {'state': 'ready', 'tiles': 0, 'bytes': 0});
-      expect(noPlaces.notAvailableNotes, [kPlacesNotAvailableShort]);
-      expect(regionDoneLine(noPlaces), 'On this device · ${formatBytes(noPlaces.bytes)} · $kPlacesNotAvailableShort');
+      expect(noPlaces.notAvailableNotes, isEmpty);
+      expect(regionDoneLine(noPlaces), 'On this device · ${formatBytes(noPlaces.bytes)}');
       // road data that is there reads ready as before, also from a core that names no tile count
       expect(LocalRegion(id: 'r', name: 'R', routing: {'state': 'ready', 'tiles': 4, 'bytes': 100}).parts.single.state, PartState.ready);
       expect(LocalRegion(id: 'r', name: 'R', routing: {'state': 'ready', 'bytes': 100}).parts.single.state, PartState.ready);
@@ -1190,28 +1391,19 @@ void main() {
       expect(LocalRegion(id: 'r', name: 'R', routing: {'state': 'downloading', 'tiles': 0, 'bytes': 0}).parts.single.state, PartState.downloading);
     });
 
-    testWidgets('places published after a region was downloaded: Check for update finds them, its page offers them, Update adds them', (tester) async {
+    testWidgets('getting directions includes available places without a separate action', (tester) async {
       final r = await _Rig.boot(tester, places: true, placesBuildOnlyWithRegion: true);
       await tester.runAsync(() async {
         await r.regions.download(r.us['us-id']!, routing: true, map: false);
         r.core.finish('us-id');
         await r.regions.refresh();
+        await r.regions.recheckPublished();
       });
-      expect(r.regions.regionOf('us-id')!.hasPlaces, isFalse);
-      expect(r.regions.placesPublished, isFalse, reason: 'the core names a places build only once a region has places');
-      expect(r.regions.placesNowAvailable(r.regions.regionOf('us-id')!), isFalse);
-      await tester.runAsync(r.regions.checkUpdates);
-      expect(r.regions.placesNowAvailable(r.regions.regionOf('us-id')!), isTrue, reason: 'check_update read the server: places are published');
-      await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: RegionPage(regions: r.regions, id: 'us-id')));
-      await r.settleUntil(tester, () => _shown(find.byKey(const ValueKey('part-places-add'))));
-      expect(find.byKey(const ValueKey('part-places-add')), findsOneWidget);
-      expect(find.text('Now available'), findsOneWidget);
-      expect(find.byKey(const ValueKey('add-places')), findsOneWidget);
-      await tester.runAsync(() => r.regions.updateRegion('us-id', anyway: true));
-      await r.settleUntil(tester, () => r.regions.regionOf('us-id')!.hasPlaces && _shown(find.byKey(const ValueKey('part-places'))));
-      expect(r.regions.regionOf('us-id')!.hasPlaces, isTrue, reason: 'Update adds the newly published part');
-      expect(find.byKey(const ValueKey('part-places-add')), findsNothing);
-      expect(find.byKey(const ValueKey('part-places')), findsOneWidget);
+      expect(r.core.added.single['parts'], ['places', 'routing']);
+      final region = r.regions.regionOf('us-id')!;
+      expect(region.parts.single.kind, RegionPartKind.directions);
+      expect(region.parts.single.bytes, (120 + 20) << 20);
+      expect(r.regions.placesNowAvailable(region), isFalse);
       await r.dispose(tester);
     });
 
@@ -1228,7 +1420,7 @@ void main() {
       await tester.runAsync(again.init);
       await r.settleUntil(tester, () => again.regionOf('us-id')?.phase == RegionPhase.stopped);
       final l = again.regionOf('us-id')!;
-      expect([for (final p in l.parts) (p.kind, p.state)], [(RegionPartKind.directions, PartState.stopped), (RegionPartKind.places, PartState.stopped)],
+      expect([for (final p in l.parts) (p.kind, p.state)], [(RegionPartKind.directions, PartState.stopped)],
           reason: 'not "waiting" for ever: nothing is queued for it');
       expect(l.phase, RegionPhase.stopped);
       expect(again.offer(r.us['us-id']!).kind, RegionOfferKind.carryOn);
@@ -1244,15 +1436,18 @@ void main() {
       await tester.runAsync(() async {
         await r.regions.download(r.us['us-id']!, routing: true, map: false, places: true);
         r.core.finish('us-id', part: 'routing');
+        r.core.placesMissing = true;
         // places were not published then: the core's places part failed for want of current.json
         final parts = r.core.regions['us-id']!['parts'] as Map<String, dynamic>;
         parts['places'] = {'state': 'failed', 'tiles': 0, 'bytes': 0, 'done_tiles': 0, 'done_bytes': 0, 'error': 'HTTP 404 from https://data.cached.info/places/current.json'};
         await r.regions.refresh();
       });
+      await tester.runAsync(r.regions.recheckPublished);
       final before = r.regions.regionOf('us-id')!;
       expect(before.placesNotAvailable, isTrue);
       expect(before.phase, RegionPhase.ready);
       final adds = r.core.added.length;
+      r.core.placesMissing = false;
       // places are published now (the core reads a build); the app starts again
       final again = RegionsState(policy: r.s.policy, supportDir: () async => r.s.dir, catalogue: r.catalogue, maps: r.s.maps, opener: (_) async => r.core);
       await tester.runAsync(() async {
@@ -1263,45 +1458,29 @@ void main() {
       expect(r.core.added.last['parts'], ['places']);
       final now = again.regionOf('us-id')!;
       expect(now.placesNotAvailable, isFalse);
-      expect(now.parts.firstWhere((p) => p.kind == RegionPartKind.places).state, PartState.downloading);
+      expect(now.parts.single.kind, RegionPartKind.directions);
+      expect(now.parts.single.state, PartState.downloading);
       again.dispose();
       await r.dispose(tester);
     });
 
-    testWidgets('Local names the parts; a region from before places offers them, and Update adds only that part', (tester) async {
+    testWidgets('Update all adds missing places to legacy directions without updating the map', (tester) async {
       final r = await _Rig.boot(tester, places: true);
       await tester.runAsync(() async {
-        await r.regions.download(r.us['us-id']!, routing: true, map: false, places: true);
         await r.regions.download(r.county, routing: true, map: true);
+        r.core.finish(_county);
+        await r.regions.refresh();
+        await r.regions.recheckPublished();
+        expect(r.regions.regionOf(_county)!.areas, isNotEmpty);
+        r.s.engine.updatedAreas.clear();
+        // Older releases recorded only routing in the core's inventory.
+        (r.core.regions[_county]!['parts'] as Map).remove('places');
+        await r.regions.updateAll();
+        expect(r.core.added.last['parts'], ['places']);
+        expect(r.s.engine.updatedAreas, isEmpty);
+        expect(r.regions.regionOf(_county)!.hasPlaces, isTrue);
+        expect(r.regions.regionOf(_county)!.parts.where((p) => p.kind == RegionPartKind.directions), hasLength(1));
       });
-      r.core.finish('us-id');
-      r.core.finish(_county);
-      await r.refreshUntil(tester, () => r.regions.regionOf('us-id')?.phase == RegionPhase.ready && r.regions.regionOf(_county)?.phase == RegionPhase.ready);
-      await r.s.show(tester, RegionsScreen(regions: r.regions, initialTab: 1));
-      await tester.pump();
-      expect(find.text('On this device · ${formatBytes(140 << 20)}'), findsOneWidget);
-      expect(r.regions.missesPlaces(r.regions.regionOf(_county)!), isTrue);
-      expect(r.core.added.last['parts'], ['routing']);
-
-      await tester.longPress(find.byKey(const ValueKey('local-$_county')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('region-action-update')));
-      await r.settleUntil(tester, () => r.core.added.last['id'] == _county && (r.core.added.last['parts'] as List).join(',') == 'places');
-      expect(r.core.added.last['id'], _county);
-      expect(r.core.added.last['parts'], ['places'], reason: 'only the missing part');
-      r.core.finish(_county);
-      await tester.runAsync(r.regions.refresh);
-      await tester.pump();
-      expect(r.regions.regionOf(_county)!.hasPlaces, isTrue);
-      expect(r.regions.missesPlaces(r.regions.regionOf(_county)!), isFalse);
-
-      await tester.longPress(find.byKey(const ValueKey('local-$_county')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('region-action-delete')));
-      await tester.pumpAndSettle();
-      expect(find.text('Delete this region?'), findsOneWidget);
-      await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
       await r.dispose(tester);
     });
 
@@ -1322,30 +1501,32 @@ void main() {
       await r.dispose(tester);
     });
 
-    testWidgets('Updates has a Places group: a new build, Update all starts it', (tester) async {
+    testWidgets('a new places build updates the region’s directions in their existing row', (tester) async {
       final r = await _Rig.boot(tester, places: true);
       await tester.runAsync(() async {
         await r.regions.download(r.county, routing: true, map: false, places: true);
         r.core.finish(_county);
         await r.regions.refresh();
+        await r.regions.recheckPublished();
       });
       await r.s.show(tester, RegionsScreen(regions: r.regions, initialTab: 2));
       await tester.pump();
-      expect(find.text('PLACES'), findsOneWidget);
-      expect(find.text('Up to date'), findsNWidgets(2));
+      final directions = find.byKey(const ValueKey('directions-$_county'));
+      expect(directions, findsOneWidget);
+      expect(find.text('PLACES'), findsNothing);
+      expect(find.text('Installed · 140 MB'), findsOneWidget);
 
       r.core.placesUpdate = {'build': 'na-places-2026-12-15', 'download_bytes': 23 << 20, 'downloading': false};
-      await tester.tap(find.text('Check for updates'));
-      await r.settleUntil(tester, () => _shown(find.text('New places')));
-      expect(find.text('New places'), findsOneWidget);
-      expect(find.text('na-places-2026-12-15 · About 23 MB to download'), findsOneWidget);
+      await tester.runAsync(r.regions.refresh);
+      await tester.pump();
+      expect(find.descendant(of: directions, matching: find.text('About 23 MB to download')), findsOneWidget);
 
       await tester.ensureVisible(find.byKey(const ValueKey('update-all')));
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('update-all')));
-      await r.settleUntil(tester, () => _shown(find.text('Downloading na-places-2026-12-15')));
+      await r.settleUntil(tester, () => _shown(find.text('Updating')));
       expect(r.core.calls.where((c) => c == 'update'), hasLength(1), reason: 'only places had a new build');
-      expect(find.text('Downloading na-places-2026-12-15'), findsOneWidget);
+      expect(find.descendant(of: directions, matching: find.text('Updating')), findsOneWidget);
       await r.dispose(tester);
     });
 
@@ -1415,7 +1596,7 @@ void main() {
     await tester.tap(find.text('open'));
     await r.settleUntil(tester, () => _shown(find.text('Twin Falls County')));
     expect(find.text('Regions'), findsOneWidget);
-    expect(find.text('Each region has directions, map, places and off-road.'), findsOneWidget);
+    expect(find.text('Directions come with the region wherever road data is available.'), findsOneWidget);
     expect(find.textContaining('County · ${formatBytes(r.regions.offer(r.county).bytes!)}'), findsOneWidget, reason: 'sizes at once');
     expect(find.text('Twin Falls County'), findsOneWidget);
     expect(find.byType(Checkbox), findsNothing, reason: 'no tick boxes until Select');

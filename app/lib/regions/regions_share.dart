@@ -33,6 +33,7 @@ class PeerRegion {
     this.areas = const [],
     this.offroad = const [],
     this.terrain = const [],
+    this.directionsTerrain = const [],
     this.routingPart,
     this.placesPart,
   });
@@ -50,6 +51,7 @@ class PeerRegion {
   final List<String> areas;
   final List<Map<String, dynamic>> offroad;
   final List<String> terrain;
+  final List<String> directionsTerrain;
 
   /// How the other device's parts stood when it wrote this (`state`, and `bytes` once ready).
   final Map<String, dynamic>? routingPart;
@@ -67,6 +69,7 @@ class PeerRegion {
     areas: [for (final a in (j['areas'] as List? ?? const [])) a as String],
     offroad: [for (final p in (j['offroad'] as List? ?? const [])) if (p is Map) p.cast<String, dynamic>()],
     terrain: [for (final a in (j['terrain'] as List? ?? const [])) a as String],
+    directionsTerrain: [for (final a in (j['directionsTerrain'] as List? ?? const [])) a as String],
     routingPart: (j['routingPart'] as Map?)?.cast<String, dynamic>(),
     placesPart: (j['placesPart'] as Map?)?.cast<String, dynamic>(),
   );

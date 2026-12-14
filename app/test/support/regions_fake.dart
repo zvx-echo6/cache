@@ -48,6 +48,11 @@ class FakeRegions implements RegionsCoreLike {
   /// The places index answers 404 (places not published yet).
   bool placesMissing = false;
 
+  final checkedComponents = <String>[];
+  final updatedComponents = <String>[];
+  Completer<void>? placesCheckGate;
+  Completer<void>? placesCheckStarted;
+
   /// `places.generation`: one more on every merge, removal and build switch.
   int generation = 0;
 
@@ -200,14 +205,27 @@ class FakeRegions implements RegionsCoreLike {
         if ((r?['parts'] as Map?)?.containsKey('places') ?? false) generation++;
         return {'ok': true};
       case 'check_update':
-        return {'build': build, 'update': update, if (placesEnabled) 'places': {'build': 'na-places-2026-11-15', 'update': null}};
+        final component = args['component'] as String?;
+        if (component != null) checkedComponents.add(component);
+        final placesReply = {'build': 'na-places-2026-11-15', 'update': placesUpdate};
+        if (component == 'places') {
+          final started = placesCheckStarted;
+          if (started != null && !started.isCompleted) started.complete();
+          await placesCheckGate?.future;
+          if (placesMissing) throw const CacheSearchException('fetch_failed', 'HTTP 404 from https://data.cached.info/places/current.json');
+          return placesReply;
+        }
+        return {'build': build, 'update': update, if (placesEnabled && component == null) 'places': placesReply};
       case 'update':
         final c = args['component'];
+        if (c is String) updatedComponents.add(c);
         if (c == null || c == 'routing') {
           if (update != null) build = update!['build'] as String;
           update = null;
         }
-        if ((c == null || c == 'places') && placesUpdate != null) placesUpdate = {...placesUpdate!, 'downloading': true};
+        if ((c == null || c == 'places') && placesUpdate != null) {
+          placesUpdate = placesUpdate!['build'] == 'na-places-2026-11-15' ? null : {...placesUpdate!, 'downloading': true};
+        }
         return {'ok': true};
       default:
         return {'ok': true};

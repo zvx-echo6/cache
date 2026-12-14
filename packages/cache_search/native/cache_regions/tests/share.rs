@@ -152,6 +152,7 @@ fn the_places_database_is_shared_as_a_snapshot_under_this_devices_name() {
         user_agent: None,
         reserve_bytes: None,
         places_base_url: Some("http://127.0.0.1:1/".into()),
+        landmark_kinds: None,
         places_stream_cap_bytes: 0,
         indexes_dir: None,
     })

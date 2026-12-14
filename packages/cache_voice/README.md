@@ -23,7 +23,7 @@ The app uses it for the navigation voice (`app/lib/nav/voice`). Beyond the text 
 ## Use
 
 ```dart
-final dataDir = await EspeakDataInstaller().ensureInstalled(supportDir.path); // once; later calls do nothing
+final dataDir = await EspeakDataInstaller(assets: pronunciationFiles).ensureInstalled(supportDir.path); // the directions package supplies pronunciationFiles
 final config = PiperVoiceConfig.fromJsonString(await File('en_US-joe-medium.onnx.json').readAsString());
 final phonemizer = PiperPhonemizer(config, NativeEspeak(dataDir));
 for (final s in phonemizer.sentences('In 300 feet, turn left onto West Main Street.')) {

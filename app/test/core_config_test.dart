@@ -92,6 +92,7 @@ void main() {
         'dir': '${support.path}/regions',
         'base_url': 'https://data.cached.info/routing/',
         'places_base_url': 'https://data.cached.info/places/',
+        'landmark_kinds': kDirectionsLandmarkKinds,
         // the fetched tile indexes are snapshots in the syncable indexes folder
         'indexes_dir': '${support.path}/shared-indexes',
       });

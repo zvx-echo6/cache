@@ -85,8 +85,7 @@ class _RegionsListSheetState extends State<RegionsListSheet> {
       listenable: r,
       builder: (context, _) {
         final picked = [for (final rec in list ?? const <RegionRecord>[]) if (_picked.contains(rec.id)) rec];
-        final sizes = [for (final rec in picked) r.offer(rec).bytes];
-        final total = sizes.every((b) => b != null) ? sizes.fold<int>(0, (s, b) => s + b!) : null;
+        final total = offeredRegionBytes(r, picked.map((rec) => knownOffer(r, rec, r.offer(rec))));
         return SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.75),
@@ -115,7 +114,7 @@ class _RegionsListSheetState extends State<RegionsListSheet> {
                         ),
                     ],
                   ),
-                  Text('Each region has directions, map, places and off-road.', style: TextStyle(fontSize: 13, color: k.secondary)),
+                  Text('Directions come with the region wherever road data is available.', style: TextStyle(fontSize: 13, color: k.secondary)),
                   const SizedBox(height: 8),
                   if (_error != null)
                     Text(_error!, style: TextStyle(fontSize: 14, color: k.warning))

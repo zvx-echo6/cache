@@ -15,9 +15,9 @@ import 'region_page.dart';
 import 'regions_list_sheet.dart';
 import '../../layout/adaptive.dart' show showFittedSheet;
 
-/// "Map, directions, places and off-road.": the parts a download brings, as one sentence.
+/// The packages included in a region. Places used by directions come with that package.
 String partsSentence({bool map = false, bool routing = false, bool places = false, bool offroad = false}) {
-  final p = [if (map) 'map', if (routing) 'directions', if (places) 'places', if (offroad) 'off-road'];
+  final p = [if (map) 'map', if (routing) 'directions' else if (places) 'places', if (offroad) 'off-road'];
   if (p.isEmpty) return '';
   final words = p.length == 1 ? p.single : '${p.sublist(0, p.length - 1).join(', ')} and ${p.last}';
   return '${words[0].toUpperCase()}${words.substring(1)}.';
@@ -83,17 +83,23 @@ List<String> regionMapNotes(RegionPlan p) {
 /// then shows the catalogue's download figure alone.
 Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsState regions, List<(RegionRecord, RegionOffer)> list) async {
   var onDevice = 0, download = 0;
+  var includedSharedDirections = false;
   final notes = <String>[];
   for (final (rec, o) in list) {
     try {
       final p = await regions.plan(rec);
       if (o.routing) {
         final r = p.routing;
-        if (r == null || p.routingProblem != null) return null;
+        if (r == null || p.routingProblem != null || (o.places && p.placesProblem != null)) return null;
         onDevice += r.bytes;
         download += r.downloadBytes;
+        if (includedSharedDirections) {
+          onDevice -= r.sharedDirectionsDiskBytes;
+          download -= r.sharedDirectionsBytes;
+        }
+        if (r.sharedDirectionsDiskBytes > 0 || r.sharedDirectionsBytes > 0) includedSharedDirections = true;
       }
-      if (o.places) {
+      if (o.places && !o.routing) {
         final pl = p.places;
         if (pl == null || p.placesProblem != null) return null;
         onDevice += pl.bytes;
@@ -105,12 +111,12 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
         for (final n in regionMapNotes(p)) {
           if (!notes.contains(n)) notes.add(n);
         }
-        onDevice += p.mapBytes + p.mapBytesAlready;
-        download += p.mapBytes;
+        onDevice += p.mapBytes + p.mapBytesAlready - (o.routing ? p.sharedMapTerrainDiskBytes : 0);
+        download += p.mapBytes - (o.routing ? p.sharedMapTerrainBytes : 0);
       }
       if (o.offroad && p.offroadAllowed) {
-        onDevice += p.offroad!.downloadBytes + p.offroad!.bytesAlready;
-        download += p.offroad!.downloadBytes;
+        onDevice += p.offroad!.downloadBytes + p.offroad!.bytesAlready - (o.routing ? p.sharedOffroadTerrainDiskBytes : 0);
+        download += p.offroad!.downloadBytes - (o.routing ? p.sharedOffroadTerrainBytes : 0);
       }
     } catch (_) {
       return null;
@@ -168,7 +174,8 @@ Future<int?> drawnSizeOf(BuildContext context, RegionsState regions, RegionRecor
   try {
     final p = await regions.plan(rec);
     m.hideCurrentSnackBar();
-    return (p.routing?.downloadBytes ?? 0) + p.mapBytes + (p.offroadAllowed ? p.offroad!.downloadBytes : 0);
+    return (p.routing?.downloadBytes ?? 0) + p.mapBytes - p.sharedMapTerrainBytes +
+        (p.offroadAllowed ? p.offroad!.downloadBytes - p.sharedOffroadTerrainBytes : 0);
   } catch (_) {
     m.hideCurrentSnackBar();
     return null;
@@ -176,6 +183,22 @@ Future<int?> drawnSizeOf(BuildContext context, RegionsState regions, RegionRecor
 }
 
 String _flags(List<(RegionRecord, RegionOffer)> l) => [for (final t in l) '${t.$2.map}${t.$2.routing}${t.$2.places}${t.$2.offroad}'].join(',');
+
+/// Downloading several regions transfers shared directions files once.
+int? offeredRegionBytes(RegionsState regions, Iterable<RegionOffer> offers) {
+  var total = 0;
+  var includedSharedDirections = false;
+  for (final offer in offers) {
+    final bytes = offer.bytes;
+    if (bytes == null) return null;
+    total += bytes;
+    if (offer.routing) {
+      if (includedSharedDirections) total -= regions.sharedDirectionsDownloadBytes;
+      includedSharedDirections = true;
+    }
+  }
+  return total;
+}
 
 /// A catalogue region (not an area drawn on the map): the only kind whose parts line is checked against what is really there.
 bool _checked(RegionRecord r) => !r.isDrawn && r.kind != kAreaRegionKind;
@@ -193,15 +216,21 @@ RegionOffer knownOffer(RegionsState regions, RegionRecord rec, RegionOffer o) {
 }
 
 /// [knownOffer] once the checks are in: directions only when the routing plan has data, off-road only when the off-road catalogue has
-/// a pack over the region (the rule that greys "Add off-road"). A check that cannot be made now (offline) leaves the part as it was
-/// known: it never blocks or fails the pop-up.
+/// a pack over the region. An unsized region queued offline requests directions so it can fetch coverage on reconnect.
 Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOffer o) async {
   if (!_checked(rec) || o.kind != RegionOfferKind.download) return o;
-  var routing = o.routing;
+  // A region without catalogue sizes can still be queued offline. Keep directions
+  // in its request unless the plan establishes that there is no coverage.
+  var routing = o.routing || (rec.sizes == null && regions.routingAvailable);
   try {
     final p = await regions.plan(rec);
     final r = p.routing;
-    if (p.routingProblem == null) routing = r != null && (r.bytes > 0 || r.downloadBytes > 0);
+    if (r != null) {
+      // A terrain estimate can fail even when the region's roads are confirmed.
+      routing = r.bytes > 0 || r.downloadBytes > 0;
+    } else if (p.routingProblem == null) {
+      routing = false;
+    }
   } catch (_) {}
   bool? covered;
   try {
@@ -224,12 +253,12 @@ RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad})
 );
 
 /// The download pop-up for regions not on the phone, then each starts (now, or once on Wi-Fi). One region: "Download Jerome County?",
-/// "Map, directions, places and off-road." and its size; several: "Download 3 regions?" and their sizes in all.
+/// The included packages and size are shown for one region, or the combined size for several.
 Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List<RegionRecord> list, {Future<int?> Function()? drawnSize}) async {
   final offers = [for (final r in list) (r, knownOffer(regions, r, regions.offer(r)))];
   var todo = [for (final o in offers) if (o.$2.kind == RegionOfferKind.download) o];
   if (todo.isEmpty) return;
-  var bytes = todo.every((t) => t.$2.bytes != null) ? todo.fold<int>(0, (s, t) => s + t.$2.bytes!) : null;
+  var bytes = offeredRegionBytes(regions, todo.map((t) => t.$2));
   if (bytes == null && drawnSize != null && todo.length == 1) bytes = await drawnSize();
   final dir = await regions.supportDir();
   if (!context.mounted) return;
@@ -251,11 +280,12 @@ Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List
   final live = ValueNotifier<DownloadUpdate?>(null);
   var closed = false;
   final startFlags = _flags(todo);
+  final checked = (() async => [for (final t in todo) (t.$1, await honestOffer(regions, t.$1, t.$2))])();
   unawaited(() async {
     // The parts line first (the checks never hold the pop-up back), then the size of exactly those parts.
-    final checked = [for (final t in todo) (t.$1, await honestOffer(regions, t.$1, t.$2))];
+    final resolved = await checked;
     if (closed) return;
-    todo = checked;
+    todo = resolved;
     final planned = await planSizeOf(regions, todo);
     if (closed) return;
     // Without a plan (offline) the catalogue's figure stays only if the parts are what it counted.
@@ -283,7 +313,8 @@ Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List
   if (choice == DownloadChoice.cancel) return;
   final names = one0?.$1.name ?? '${todo.length} regions';
   tell(m, choice == DownloadChoice.now ? 'Downloading $names' : '$names will download on Wi-Fi');
-  for (final (rec, o) in todo) {
+  // An immediate tap on an unsized region still includes all the available packages.
+  for (final (rec, o) in await checked) {
     unawaited(_run(m, 'download ${rec.name}', () async {
       if (choice == DownloadChoice.now) {
         await regions.download(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, anyway: true);
@@ -459,8 +490,9 @@ Future<void> askStartAgain(BuildContext context, RegionsState regions, LocalRegi
   if (rec == null || !context.mounted) return;
   final cost = regions.costOf(rec);
   final routing = l.hasRouting, map = l.hasMap, places = l.hasPlaces && !l.placesNotAvailable, offroad = l.hasOffroad;
-  final sizes = [if (map) cost.map, if (routing) cost.routing, if (places) cost.places, if (offroad) cost.offroad];
-  final bytes = sizes.contains(null) ? null : sizes.fold<int>(0, (s, b) => s + b!);
+  final sizes = [if (map) cost.map, if (routing) cost.routing else if (places) cost.places, if (offroad) cost.offroad];
+  final bytes = sizes.contains(null) ? null : sizes.fold<int>(0, (s, b) => s + b!) -
+      (routing && offroad ? cost.sharedOffroadTerrainBytes : 0);
   final dir = await regions.supportDir();
   if (!context.mounted) return;
   final m = ScaffoldMessenger.of(context);
@@ -536,7 +568,6 @@ Future<void> checkRegionUpdate(BuildContext context, RegionsState regions, Local
   tell(m, 'Checking ${l.name} for updates');
   final noPlaces = l.placesNotAvailable || (!l.hasPlaces && !l.isArea);
   try {
-    await regions.checkUpdates();
     await regions.updateRegion(l.id, anyway: anyway);
     // Places that were not published for the area are added by the update once they are: say so.
     final now = regions.regionOf(l.id);

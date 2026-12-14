@@ -16,6 +16,13 @@ const String kRoutingBaseUrl = '$kDataBaseUrl/routing/';
 /// Where the core's region engine fetches places tiles from (docs/PLACES-TILES.md).
 const String kPlacesBaseUrl = '$kDataBaseUrl/places/';
 
+/// One copy of the landmark scoring and naming data serves every directions region.
+const kDirectionsLandmarkKinds = {
+  'url': 'https://raw.githubusercontent.com/zvx-echo6/cache/b64ebfeb145e157739ca72d7752118a9f8c277cc/packages/cache_search/native/cache_navigate/data/kind-table.tsv',
+  'bytes': 149992,
+  'sha256': '7ace3a8caa861aaed3a7b73012284054b302401f088e7860912e1dfce27540fa',
+};
+
 /// The sections of the cs_open config besides the ZIM sources (cache_search.h): saved places (`user`), live data (`live`), places
 /// (`places`: nearby and locate), routing (`routing`: navigate) and the region engine (`regions`).
 ///
@@ -73,6 +80,7 @@ Map<String, Object?> regionsConfig(Directory supportDir, {String routingBaseUrl 
   'dir': '${supportDir.path}/regions',
   'base_url': routingBaseUrl,
   'places_base_url': placesBaseUrl,
+  'landmark_kinds': kDirectionsLandmarkKinds,
   'indexes_dir': '${supportDir.path}/$kIndexesDirName',
 };
 

@@ -70,6 +70,11 @@ class VoiceEntry {
 /// The Hugging Face repository the Piper voices are published in, at the commit these files were checked at.
 const String _piperVoices = 'https://huggingface.co/rhasspy/piper-voices/resolve/3aa81dc90fa03bbac332095ba85e1f705d495d13';
 
+/// Immutable source of the English pronunciation files listed in cache_voice's
+/// manifest. Existing phones can reuse the files unpacked by earlier app builds.
+const String kPronunciationFilesUrl =
+    'https://raw.githubusercontent.com/zvx-echo6/cache/23ea04343aee566d61f797b6eaad1b0a10310f47/packages/cache_voice/assets/espeak-ng-data';
+
 /// Joe, the retrained US English voice (Piper 1.5): CC0 dataset, trained by the Piper project.
 const VoiceEntry kJoeVoice = VoiceEntry(
   id: 'en_US-joe-medium',

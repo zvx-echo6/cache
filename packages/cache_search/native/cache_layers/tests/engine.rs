@@ -52,6 +52,38 @@ fn tile_bytes(o: TileOut) -> (Vec<u8>, &'static str) {
 }
 
 #[test]
+fn directions_reuse_elevation_tiles_and_only_fetch_changed_heights() {
+    let scratch = Scratch::new("directions-elevation");
+    let heights = tile_host(0);
+    let maps = tile_host(0);
+    let feed = fake_host(0, |_, _| (200, br#"{"version":"new"}"#.to_vec()));
+    let inner = engine(&scratch);
+    inner.save_user_def(&xyz_def("map", maps.port, json!({}))).unwrap();
+    let src = json!({"type":"xyz","url":heights.url("/{z}/{x}/{y}"),"minzoom":0,"maxzoom":12,"encoding":"terrarium","tile_format":"png"});
+    let def = xyz_def("elevation", heights.port, json!({"kind":"elevation","source":src,"update":{"version":"old","check_url":feed.url("/version")}}));
+    inner.save_user_def(&def).unwrap();
+    let area = |id: &str| json!({"layer":"elevation","area":id,"bbox":[-114.01,42.01,-114.0,42.02],"minzoom":12,"maxzoom":12}).to_string();
+    let run_area = |req: &str| assert!(matches!(run(&inner, req, None).0.unwrap(), Done::Finished));
+    run_area(&area("terrain"));
+    let original_requests = heights.stats.hits.load(Ordering::SeqCst);
+    assert!(original_requests > 0);
+    run_area(&area("directions"));
+    assert_eq!(heights.stats.hits.load(Ordering::SeqCst), original_requests);
+    assert_eq!(inner.refresh().unwrap()["updates"]["elevation"], "new");
+    let req = r#"{"layer":"elevation","area":"directions","update":true}"#;
+    run_area(req);
+    let updated_requests = heights.stats.hits.load(Ordering::SeqCst);
+    assert!(updated_requests > original_requests);
+    run_area(req);
+    run_area(&area("another-region"));
+    assert_eq!(heights.stats.hits.load(Ordering::SeqCst), updated_requests);
+    assert_eq!(inner.areas("elevation").iter().find(|a| a.meta["id"] == "directions").unwrap().meta["version"], "new");
+    inner.delete_areas("elevation", Some("directions")).unwrap();
+    assert!(inner.store_read("elevation").unwrap().tile_count() > 0, "another region still owns these heights");
+    assert_eq!(maps.stats.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn starter_definitions_all_load() {
     let sc = Scratch::new("starter");
     let inner = cache_layers::Inner::open(cache_layers::LayersCfg {

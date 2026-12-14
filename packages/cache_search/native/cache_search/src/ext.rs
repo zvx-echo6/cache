@@ -38,6 +38,7 @@ pub struct Ext {
     pub layers: Option<cache_layers::Layers>,
     /// The places packs behind the map's search box (`cs_map_search`), from the `places` section.
     pub map_places: Option<std::sync::Arc<cache_places::PlacesCore>>,
+    landmark_kinds: std::sync::Mutex<LandmarkKinds>,
     /// The routing engine the `navigate` tool and the map's route call share, from the `routing` section.
     pub nav: Option<std::sync::Arc<cache_navigate::NavCore>>,
     /// The routes `cs_map_route` made, which `cs_map_progress` follows.
@@ -741,7 +742,8 @@ impl crate::handle::Handle {
     pub fn map_voice_notes(&self, request_json: &str) -> Result<String> {
         let v = parse_json(request_json, "request")?;
         let core = self.ext.map_places.as_ref().ok_or_else(|| Error::new(ErrorCode::NotConfigured, "landmarks need the places data (a \"places\" section in the cs_open config)"))?;
-        let places = VoicePlaces { packs: core.packs.clone(), file: core.packs.landmark_file() };
+        let kinds = self.ext.landmark_kinds.lock().unwrap_or_else(|e| e.into_inner()).load(core.packs.landmark_kinds_path());
+        let places = VoicePlaces { packs: core.packs.clone(), file: core.packs.landmark_file(), kinds };
         let nav = self.ext.nav.as_ref().filter(|n| n.routing_installed());
         let out = match nav {
             Some(n) => cache_navigate::voice::voice_notes_with(&v, &places, &**n),
@@ -752,14 +754,43 @@ impl crate::handle::Handle {
     }
 }
 
+type KindRows = std::collections::HashMap<String, cache_navigate::voice::Kind>;
+
+/// One parsed table per handle. An atomic package replacement or a change of data folder takes effect on the next route.
+#[derive(Default)]
+struct LandmarkKinds {
+    source: Option<(std::path::PathBuf, u64, std::time::SystemTime)>,
+    rows: Arc<KindRows>,
+}
+
+impl LandmarkKinds {
+    fn load(&mut self, path: Option<std::path::PathBuf>) -> Arc<KindRows> {
+        let source = path.and_then(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            Some((path, meta.len(), meta.modified().ok()?))
+        });
+        if self.source != source {
+            self.rows = source.as_ref().and_then(|(p, _, _)| std::fs::read_to_string(p).ok())
+                .map(|s| Arc::new(cache_navigate::voice::parse_kinds(&s))).unwrap_or_default();
+            self.source = source;
+        }
+        self.rows.clone()
+    }
+}
+
 /// The places data as the landmark selection reads it (the same packs and merged database as the map's search).
 struct VoicePlaces {
+    kinds: Arc<KindRows>,
     packs: Arc<cache_places::PackSet>,
     /// The per-place file beside the places data (landmark-places.tsv), when there is one.
     file: Option<Arc<cache_places::voice::LandmarkFile>>,
 }
 
 impl cache_navigate::voice::NotePlaces for VoicePlaces {
+    fn kind(&self, id: &str) -> Option<&cache_navigate::voice::Kind> {
+        self.kinds.get(id)
+    }
+
     fn near(&self, lat: f64, lon: f64, radius_m: f64) -> Vec<cache_navigate::voice::NotePlace> {
         self.packs.voice_places(lat, lon, radius_m).into_iter().map(note_place).collect()
     }

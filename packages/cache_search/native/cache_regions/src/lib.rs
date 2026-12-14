@@ -166,6 +166,14 @@ fn default_places_cap() -> u64 {
     DEFAULT_PLACES_STREAM_CAP
 }
 
+/// Immutable shared directions data supplied by the app's package manifest.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectionsFile {
+    pub url: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
 /// The `cs_regions_open` config (and the `regions` section of the `cs_open` config).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -186,6 +194,8 @@ pub struct Config {
     /// The places server ([`DEFAULT_PLACES_BASE_URL`]). Without it, regions have no places part (as before places).
     #[serde(default)]
     pub places_base_url: Option<String>,
+    #[serde(default)]
+    pub landmark_kinds: Option<DirectionsFile>,
     /// Cap of the places tiles fetched for searches that belong to no downloaded region.
     #[serde(default = "default_places_cap")]
     pub places_stream_cap_bytes: u64,
@@ -1067,6 +1077,7 @@ impl Inner {
         let empty = HashSet::new();
         let build = st.build.clone();
         let present = build.as_ref().and_then(|b| st.present.get(b)).unwrap_or(&empty);
+        let places_shared = self.places.as_ref().zip(st.p.build.as_deref()).map_or(0, |(p, b)| p.shared_bytes(b));
         let regions: Vec<Value> = st
             .regions
             .iter()
@@ -1110,7 +1121,7 @@ impl Inner {
                         parts.insert(ROUTING.into(), json!({"state": state, "tiles": tiles, "bytes": bytes, "done_tiles": done, "done_bytes": done_bytes, "error": r.error}));
                     }
                     if r.has(PLACES) {
-                        parts.insert(PLACES.into(), self.p_region_status(&st, r));
+                        parts.insert(PLACES.into(), self.p_region_status(&st, r, places_shared));
                     }
                     let states: Vec<&str> = parts.values().filter_map(|p| p["state"].as_str()).collect();
                     let all = ["failed", "paused", "downloading"].into_iter().find(|s| states.contains(s)).unwrap_or("ready");
@@ -1232,7 +1243,8 @@ impl Inner {
         if self.places.is_none() {
             return routing.unwrap_or_else(|| Err(Error::bad_args("no part to plan")));
         }
-        let places = parts.iter().any(|p| p == PLACES).then(|| self.p_plan(&shape));
+        let has_roads = routing.as_ref().and_then(|r| r.as_ref().ok()).and_then(|p| p["tiles"].as_u64()).unwrap_or(0) > 0;
+        let places = parts.iter().any(|p| p == PLACES).then(|| self.p_plan(&shape, has_roads));
         // One part that cannot be planned does not fail the other; only a plan with nothing planned is an error.
         let first_err = [&routing, &places].into_iter().flatten().find_map(|r| r.as_ref().err().cloned());
         if [&routing, &places].into_iter().flatten().all(|r| r.is_err()) {
@@ -1819,7 +1831,7 @@ impl Regions {
             if !base.ends_with('/') {
                 base.push('/');
             }
-            PlacesPart::new(&cfg.dir, base, cfg.places_stream_cap_bytes, cfg.indexes_dir.as_deref())
+            PlacesPart::new(&cfg.dir, base, cfg.places_stream_cap_bytes, cfg.indexes_dir.as_deref(), cfg.landmark_kinds.clone())
         });
         if let Some(p) = &places {
             p.open(&db, &mut st)?;
@@ -1941,7 +1953,11 @@ impl Regions {
             }
             "check_update" | "update" => {
                 let routing = |m: &str| if m == "update" { inner.update() } else { inner.check_update() };
-                let places = |m: &str| if m == "update" { inner.p_update() } else { inner.p_check_update() };
+                let places = |m: &str| {
+                    let p = inner.places()?;
+                    let _update = p.updates.lock().unwrap_or_else(|e| e.into_inner());
+                    if m == "update" { inner.p_update() } else { inner.p_check_update() }
+                };
                 match component {
                     Some(PLACES) => places(method),
                     Some(_) => routing(method),

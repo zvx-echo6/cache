@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../downloads/download_row.dart';
+import '../../regions/directions_elevation.dart';
 
 import '../../settings/data_policy.dart';
 import '../../theme.dart';
@@ -55,7 +56,7 @@ class _LayerCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final k = context.t;
-    final areas = maps.areasOfCard(def);
+    final areas = maps.areasOfCard(def).where((a) => !DirectionsElevation.owns(a));
     final stored = maps.storageOfCard(def);
     // A tap on the card: the Maps tab, with the layer sheet open at this layer's switch.
     return Padding(
