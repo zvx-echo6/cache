@@ -182,7 +182,9 @@ pub fn apply_manifest(
     let (json, _n) = load_manifest_json(&req.library)?;
     progress(2, MANIFEST_STEPS);
     let name = req.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = req.out.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let writer = cache_temp::Writer::external(&req.out).map_err(|e| op("locking manifest", e))?;
+    writer.legacy(&format!(".{name}."), ".tmp", true).map_err(|e| op("recovering manifest", e))?;
+    let tmp = writer.path().to_path_buf();
     std::fs::write(&tmp, json.as_bytes()).map_err(|e| op(&format!("writing {}", tmp.display()), e))?;
     if let Err(e) = std::fs::rename(&tmp, &req.out) {
         let _ = std::fs::remove_file(&tmp);

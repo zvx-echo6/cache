@@ -671,6 +671,9 @@ fn books_added_after_the_keyword_index_was_sealed_are_found_by_their_words_once_
     assert_eq!(g0.len(), 1);
     assert_eq!(generation(&g0[0]), 0);
     let g0_files = file_hashes(&g0[0]);
+    let abandoned = g0[0].parent().unwrap().parent().unwrap().join(".build/publish-interrupted-run");
+    std::fs::create_dir_all(&abandoned).unwrap();
+    std::fs::write(abandoned.join("unfinished-segment"), b"stranded derived index").unwrap();
 
     add_book(&svc, &tmp.0, &lib, "Nebula Guide", "nebula", 5);
     let h = sealed::open(&lib, &indexes);
@@ -682,6 +685,7 @@ fn books_added_after_the_keyword_index_was_sealed_are_found_by_their_words_once_
     let r = sealed::extend(&lib, &indexes);
     assert_eq!(r["state"], "done", "{r}");
     assert_eq!(r["result"]["extended"], true, "{r}");
+    assert!(!abandoned.exists(), "the next extension reclaims an interrupted older generation");
     assert_eq!(r["result"]["generation"], 1);
     assert!(r["result"]["added"].as_u64().unwrap() >= 3);
     assert!(r["result"]["reused"].as_u64().unwrap() >= 1, "the old segment files are linked, not rewritten: {r}");

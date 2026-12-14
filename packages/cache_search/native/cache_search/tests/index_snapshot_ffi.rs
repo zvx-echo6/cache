@@ -330,6 +330,9 @@ fn seal_by_hard_link_then_switch_with_identical_results() {
     let before_other = search(h, "water");
     assert!(before_text.contains("Flood notes"));
     let legacy_meta = std::fs::metadata(e.legacy.join("meta.json")).unwrap();
+    let abandoned = cache_search::idxsnap::dir_for(&e.idx, "zim", UUID).join(".build/publish-interrupted-run");
+    std::fs::create_dir_all(&abandoned).unwrap();
+    std::fs::write(abandoned.join("unfinished-index-copy"), b"stranded sealing attempt").unwrap();
 
     // the index is open in this handle: hard links still work, so it seals
     let j = try_start("index_seal", json!({"indexes_dir": e.idx, "kind": "zim", "source_id": UUID})).expect("start");
@@ -339,6 +342,7 @@ fn seal_by_hard_link_then_switch_with_identical_results() {
     assert_eq!(p["phase"], "publish");
     assert_eq!(p["result"]["adopted"], false);
     assert_eq!(p["result"]["method"], "link");
+    assert!(!abandoned.exists());
     let snaps = snapshots(&e.idx, UUID);
     assert_eq!(snaps, vec![p["result"]["snapshot"].as_str().unwrap().to_string()]);
     let dir = zim_root(&e.idx, UUID).join("snap").join(&snaps[0]);

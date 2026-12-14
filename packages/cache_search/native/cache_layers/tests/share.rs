@@ -11,6 +11,136 @@ use std::time::Duration;
 
 const NOW: Duration = Duration::ZERO;
 
+#[test]
+fn killed_export_child() {
+    let Some(dir) = std::env::var_os("CACHE_LAYER_CHILD_DIR") else { return };
+    let inner = Inner::open(LayersCfg { dir: dir.to_string_lossy().into_owned(), defs_dirs: vec![], catalogue_urls: vec![], cache_max_bytes: 1 << 20, online: false }).unwrap();
+    assert!(inner.export_share("basemap", NOW).unwrap());
+}
+
+#[test]
+fn a_killed_sqlite_export_is_removed_on_the_next_open_and_the_last_good_snapshot_survives() {
+    struct ChildOwner(std::process::Child);
+    impl Drop for ChildOwner {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let sc = Scratch::new("killed-sqlite-export");
+    let a = device(&sc, "a");
+    hold(&a, "idaho", 0, 0, 100);
+    assert!(a.export_share("basemap", NOW).unwrap());
+    let target = a.export_path("basemap");
+    let published = std::fs::read(&target).unwrap();
+    hold(&a, "utah", 1, 0, 101);
+    let marker = sc.path("export-paused");
+    let mut child = ChildOwner(std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_export_child", "--nocapture"])
+        .env("CACHE_LAYER_CHILD_DIR", &a.dir).env("CACHE_LAYER_EXPORT_PAUSE", &marker).spawn().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !marker.exists() {
+        assert!(child.0.try_wait().unwrap().is_none(), "export child exited before pausing in SQLite");
+        assert!(std::time::Instant::now() < deadline, "export child did not reach its open transaction");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pending = target.parent().unwrap().join(format!(".{}.sqlite.cache-pending", a.share_id()));
+    assert!(pending.is_file());
+    assert!(Path::new(&format!("{}-journal", pending.display())).is_file());
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert!(pending.exists(), "SIGKILL does not run normal cleanup");
+    let b = Inner::open(a.cfg.clone()).unwrap();
+    for suffix in ["", "-journal", "-wal", "-shm"] { assert!(!Path::new(&format!("{}{suffix}", pending.display())).exists()); }
+    assert_eq!(std::fs::read(&target).unwrap(), published);
+    assert!(b.export_share("basemap", NOW).unwrap());
+    assert_eq!(Store::open_peer(&target).unwrap().tile_count(), 2);
+}
+
+#[test]
+fn stranded_other_pid_snapshots_and_orphan_logs_are_recovered_on_open() {
+    let sc = Scratch::new("share-stranded-open");
+    let a = device(&sc, "a");
+    let cfg = a.cfg.clone();
+    let root = a.share_root().join("elevation");
+    std::fs::create_dir_all(&root).unwrap();
+    let prefix = format!(".{}.sqlite.tmp2147483647", a.share_id());
+    for suffix in ["", "-journal", "-wal", "-shm"] { std::fs::write(root.join(format!("{prefix}{suffix}")), b"stranded").unwrap(); }
+    std::fs::write(root.join(".peer.sqlite.tmp2147483646-journal"), b"orphan").unwrap();
+    std::fs::write(root.join("peer.sqlite"), b"published snapshot").unwrap();
+    drop(a);
+    let _reopened = Inner::open(cfg).unwrap();
+    #[cfg(unix)]
+    assert!(std::fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tmp")));
+    assert_eq!(std::fs::read(root.join("peer.sqlite")).unwrap(), b"published snapshot");
+}
+
+#[test]
+fn export_recovers_stranded_temps_even_when_snapshot_is_unchanged() {
+    let sc = Scratch::new("share-stranded-export");
+    let a = device(&sc, "a");
+    hold(&a, "idaho", 0, 0, 100);
+    assert!(a.export_share("basemap", NOW).unwrap());
+    let target = a.export_path("basemap");
+    let dead = target.parent().unwrap().join(format!(".{}.sqlite.tmp2147483647", a.share_id()));
+    std::fs::write(&dead, b"partial database").unwrap();
+    std::fs::write(format!("{}-journal", dead.display()), b"partial journal").unwrap();
+    assert!(!a.export_share("basemap", NOW).unwrap());
+    #[cfg(unix)]
+    assert!(!dead.exists() && !Path::new(&format!("{}-journal", dead.display())).exists());
+}
+
+#[test]
+fn opening_and_exporting_preserve_an_active_snapshot_writer() {
+    let sc = Scratch::new("share-active-export");
+    let a = device(&sc, "a");
+    hold(&a, "idaho", 0, 0, 100);
+    let target = a.export_path("basemap");
+    let writer = cache_temp::Writer::new(&target).unwrap();
+    std::fs::write(writer.path(), b"active output").unwrap();
+    assert!(!a.export_share("basemap", NOW).unwrap());
+    let _other = Inner::open(a.cfg.clone()).unwrap();
+    assert_eq!(std::fs::read(writer.path()).unwrap(), b"active output");
+    drop(writer);
+    assert!(a.export_share("basemap", NOW).unwrap());
+}
+
+#[test]
+fn reopening_an_unchanged_store_does_not_export_it_again() {
+    let sc = Scratch::new("share-reopen-churn");
+    let a = device(&sc, "a");
+    hold(&a, "idaho", 0, 0, 100);
+    assert!(a.export_share("basemap", NOW).unwrap());
+    let cfg = a.cfg.clone();
+    drop(a);
+    let b = Inner::open(cfg).unwrap();
+    assert!(!b.export_share("basemap", NOW).unwrap(), "launching without edits must not copy the whole store");
+}
+
+#[test]
+fn atomic_layer_metadata_recovers_a_previous_pid() {
+    let sc = Scratch::new("layer-metadata-recovery");
+    let target = sc.path("catalogue.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let stranded = target.with_extension("tmp2147483647");
+    std::fs::write(&stranded, b"partial metadata").unwrap();
+    cache_layers::core::write_atomic(&target, b"[]").unwrap();
+    #[cfg(unix)]
+    assert!(!stranded.exists());
+    assert_eq!(std::fs::read(target).unwrap(), b"[]");
+}
+
+#[test]
+fn delete_record_write_recovers_a_previous_pid() {
+    let sc = Scratch::new("share-delete-record-recovery");
+    let a = device(&sc, "a");
+    std::fs::create_dir_all(a.share_root()).unwrap();
+    let stranded = a.share_root().join(format!(".{}.deletes.json.tmp2147483647", a.share_id()));
+    std::fs::write(&stranded, b"partial delete record").unwrap();
+    a.record_delete("basemap", "idaho").unwrap();
+    #[cfg(unix)]
+    assert!(!stranded.exists());
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(a.share_root().join(format!("{}.deletes.json", a.share_id()))).unwrap()).unwrap();
+    assert_eq!(record["deletes"][0]["area"], "idaho");
+}
+
 fn device(sc: &Scratch, name: &str) -> Inner {
     let i = Inner::open(LayersCfg { dir: sc.path(name).to_string_lossy().into_owned(), defs_dirs: vec![], catalogue_urls: vec![], cache_max_bytes: 1 << 20, online: false }).unwrap();
     i.save_user_def(r#"{"format":1,"id":"basemap","title":"Base map","kind":"vector","transform":"as_is","source":{"type":"xyz","url":"https://example.org/{z}/{x}/{y}.mvt","tile_format":"mvt"}}"#).unwrap();

@@ -114,9 +114,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).map_err(|e| io_at("creating", p, e))?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| io_at("writing", &tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| io_at("renaming to", path, e))
+    let writer = cache_temp::Writer::new(path).map_err(|e| io_at("locking", path, e))?;
+    let legacy = path.with_extension("tmp");
+    let prefix = legacy.file_name().unwrap().to_string_lossy();
+    writer.legacy(&prefix, "", true).map_err(|e| io_at("recovering", path, e))?;
+    std::fs::write(writer.path(), bytes).map_err(|e| io_at("writing", writer.path(), e))?;
+    std::fs::rename(writer.path(), path).map_err(|e| io_at("renaming to", path, e))
 }
 
 /// Tiles in the world of a zoom, longitude/latitude of a tile corner.
@@ -134,6 +137,7 @@ impl Inner {
         let cache = TileCache::open(&dir.join("tiles.sqlite"), cfg.cache_max_bytes)?;
         let online = AtomicBool::new(cfg.online);
         let share_id = crate::share::share_id(&dir);
+        crate::share::recover_share(&dir)?;
         let i = Inner {
             share_id,
             peers: Default::default(),

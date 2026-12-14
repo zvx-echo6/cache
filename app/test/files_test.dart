@@ -11,6 +11,30 @@ void main() {
 
   List<String> names() => [for (final e in dir.listSync()) e.path.split(RegExp(r'[\\/]')).last]..sort();
 
+  test('atomic writes recover old processes and aged legacy temps while preserving active writers', () async {
+    for (final kind in ['bytes', 'text', 'sync']) {
+      final target = File('${dir.path}/$kind.json');
+      final dead = File('${dir.path}/.$kind.json.pid-2147483647-1-1.tmp')..writeAsStringSync('killed writer');
+      final active = File('${dir.path}/.$kind.json.pid-$pid-1-1.tmp')..writeAsStringSync('live writer');
+      active.setLastModifiedSync(DateTime.now().subtract(const Duration(days: 1)));
+      final old = File('${dir.path}/.$kind.json.123-1.tmp')..writeAsStringSync('old timestamp temp');
+      old.setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
+      final recent = File('${dir.path}/.$kind.json.456-2.tmp')..writeAsStringSync('recent old writer');
+      if (kind == 'bytes') {
+        await writeBytesAtomic(target, [1, 2, 3]);
+      } else if (kind == 'text') {
+        await writeStringAtomic(target, 'complete');
+      } else {
+        writeStringAtomicSync(target, 'complete');
+      }
+      if (!Platform.isWindows) expect(dead.existsSync(), isFalse);
+      expect(active.readAsStringSync(), 'live writer');
+      expect(old.existsSync(), isFalse);
+      expect(recent.readAsStringSync(), 'recent old writer');
+      expect(target.existsSync(), isTrue);
+    }
+  });
+
   test('the temp file is hidden and next to the file it is for', () {
     final t = hiddenTempFor(File('${dir.path}/settings.json'));
     expect(t.parent.path, dir.path);

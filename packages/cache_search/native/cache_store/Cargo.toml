@@ -7,6 +7,7 @@ publish = false
 description = "Cache's own file store: BLAKE3-addressed files with verified pieces, indexed in SQLite"
 
 [dependencies]
+cache_temp.workspace = true
 # The same tree, chunk groups and verified-piece encoding as iroh-blobs (MIT OR Apache-2.0); 0.16 is what cache_rns uses today.
 bao-tree = "0.16"
 blake3 = "1.8"

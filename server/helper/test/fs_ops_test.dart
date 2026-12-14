@@ -51,6 +51,23 @@ void main() {
     expect((top.single as Map)['name'], 'bin.dat');
   });
 
+  test('opening the helper reclaims aged browser exports, preserving active descendants and uploaded archives', () {
+    final incoming = Directory('${docs.path}/incoming')..createSync();
+    final settings = File('${incoming.path}/.settings-123.json')..writeAsStringSync('left over');
+    final template = Directory('${incoming.path}/.template-123')..createSync();
+    File('${template.path}/archive.tar').writeAsStringSync('unfinished template');
+    final active = Directory('${incoming.path}/.template-456')..createSync();
+    final future = DateTime.now().add(const Duration(days: 2));
+    File('${active.path}/archive.tar').writeAsStringSync('still writing');
+    File('${active.path}/archive.tar').setLastModifiedSync(future);
+    final upload = File('${incoming.path}/manual.cache-library')..writeAsStringSync('user upload');
+    FsOps(support: support, docs: docs, clock: () => future);
+    expect(settings.existsSync(), isFalse);
+    expect(template.existsSync(), isFalse);
+    expect(active.existsSync(), isTrue);
+    expect(upload.readAsStringSync(), 'user upload');
+  });
+
   test('onWritten gets the support-relative path after a successful write or rename on support, and nothing for docs or a refused path', () {
     final told = <String>[];
     final f = FsOps(support: support, docs: docs, onWritten: told.add);
@@ -105,14 +122,17 @@ void main() {
   });
 
   test('a write is atomic: replaces whole, leaves no temp file, and a failed write keeps the old file', () {
+    final stranded = File('${support.path}/.f.json.2147483647.tmp');
+    if (!Platform.isWindows) stranded.writeAsStringSync('interrupted');
     fs.handle('fs.write', {'root': 'support', 'path': 'f.json', 'string': 'old'});
+    if (!Platform.isWindows) expect(stranded.existsSync(), isFalse);
     fs.handle('fs.write', {'root': 'support', 'path': 'f.json', 'string': 'new!'});
     expect(File('${support.path}/f.json').readAsStringSync(), 'new!');
-    expect(support.listSync().map((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last), ['f.json']);
+    expect(support.listSync().where((e) => !e.path.endsWith('.cache-write-lock')).map((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last), ['f.json']);
     // a target that is a folder fails and leaves no temp file
     Directory('${support.path}/d').createSync();
     expect(codeOf(() => fs.handle('fs.write', {'root': 'support', 'path': 'd', 'string': 'x'})), 'io_error');
-    expect(support.listSync().length, 2);
+    expect(support.listSync().where((e) => !e.path.endsWith('.cache-write-lock')).length, 2);
     // a bad payload fails before touching the file
     expect(codeOf(() => fs.handle('fs.write', {'root': 'support', 'path': 'f.json', 'string': null})), 'bad_path');
     expect(File('${support.path}/f.json').readAsStringSync(), 'new!');

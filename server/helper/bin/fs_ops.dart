@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../../../packages/cache_search/lib/src/errors.dart';
+import '../../../packages/cache_search/lib/temporary_file.dart';
 import 'line_protocol.dart';
 
 /// The `fs.*` ops: the browser's only way to the app's files, which live on the server. Not core ops; the helper answers them
@@ -21,7 +22,34 @@ import 'line_protocol.dart';
 /// A write goes to a temp file beside the target and is renamed over it, and makes missing parent folders. Errors: not_found,
 /// bad_path, io_error.
 class FsOps implements OpHandler {
-  FsOps({required this.support, required this.docs, this.onWritten});
+  FsOps({required this.support, required this.docs, this.onWritten, DateTime Function()? clock}) : _clock = clock ?? DateTime.now {
+    _recoverIncoming();
+  }
+  final DateTime Function() _clock;
+
+  // Browser library settings/template exports are explicitly hidden scratch,
+  // not uploaded archives. Keep a full day's grace, checking every descendant's
+  // mtime so a large template still being written is preserved.
+  void _recoverIncoming() {
+    final root = Directory('${docs.path}/incoming');
+    if (FileSystemEntity.typeSync(root.path, followLinks: false) != FileSystemEntityType.directory) return;
+    for (final entry in root.listSync(followLinks: false)) {
+      final name = entry.uri.pathSegments.where((s) => s.isNotEmpty).last;
+      if (!(entry is File && RegExp(r'^\.settings-[0-9]+\.json$').hasMatch(name)) &&
+          !(entry is Directory && RegExp(r'^\.template-[0-9]+$').hasMatch(name))) continue;
+      try {
+        var latest = entry.statSync().modified;
+        if (entry is Directory) {
+          for (final child in entry.listSync(recursive: true, followLinks: false)) {
+            if (child is Link) continue;
+            final modified = child.statSync().modified;
+            if (modified.isAfter(latest)) latest = modified;
+          }
+        }
+        if (_clock().difference(latest) >= const Duration(days: 1)) entry.deleteSync(recursive: true);
+      } on FileSystemException { /* A concurrent operation may have finished it. */ }
+    }
+  }
 
   /// Told the path under `support` (with "/") of a file a successful fs.write or fs.rename put in place (the settings sync).
   final void Function(String path)? onWritten;
@@ -51,6 +79,7 @@ class FsOps implements OpHandler {
           throw const CacheSearchException('io_error', 'The file is not UTF-8 text');
         }
       case 'fs.write':
+        if (identical(root, docs) && rel.isNotEmpty && rel.first == 'incoming') _recoverIncoming();
         if (rel.isEmpty) throw const CacheSearchException('bad_path', 'A file path is needed');
         final data = a['bytes'] ?? a['string'];
         final Uint8List bytes;
@@ -68,8 +97,10 @@ class FsOps implements OpHandler {
           if (FileSystemEntity.typeSync(dest.path, followLinks: false) == FileSystemEntityType.directory) {
             throw const FileSystemException('is a directory');
           }
-          final tmp = File('${dest.parent.path}/.${dest.uri.pathSegments.last}.$pid.tmp');
+          final writer = TemporaryFile.acquireSync(dest);
+          final tmp = writer.file;
           try {
+            writer.recoverLegacy('.${dest.uri.pathSegments.last}.', '.tmp', pidToken: true);
             final h = tmp.openSync(mode: FileMode.write);
             try {
               h.writeFromSync(bytes);
@@ -83,7 +114,7 @@ class FsOps implements OpHandler {
               if (tmp.existsSync()) tmp.deleteSync();
             } catch (_) {}
             rethrow;
-          }
+          } finally { writer.close(); }
         });
         if (identical(root, support)) onWritten?.call(rel.join('/'));
         return null;
@@ -94,6 +125,7 @@ class FsOps implements OpHandler {
           final out = <Map<String, Object?>>[];
           for (final e in d.listSync(followLinks: false)) {
             final name = e.uri.pathSegments.where((s) => s.isNotEmpty).last;
+            if (name.endsWith('.cache-write-lock') || name.endsWith('.cache-pending')) continue;
             var isDir = e is Directory;
             if (e is Link) {
               // A link is listed only if it resolves to something inside the root.

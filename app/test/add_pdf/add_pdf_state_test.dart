@@ -35,6 +35,19 @@ void main() {
     return run.finished;
   }
 
+  test('saving the durable queue reclaims an old instance temp without deleting jobs', () async {
+    final dir = Directory('${tmp.path}/ingest')..createSync();
+    final stale = File('${dir.path}/jobs.json.oldinstance.tmp')..writeAsStringSync('interrupted queue');
+    stale.setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
+    final state = testAddPdfState(dir);
+    final job = await addOne(state);
+    await state.save();
+    expect(stale.existsSync(), isFalse);
+    final reloaded = testAddPdfState(dir);
+    await reloaded.load();
+    expect(reloaded.active.single.id, job.id);
+  });
+
   test('a text PDF: start, steps through reading, embedding and writing, done; the PDF goes beside its book', () async {
     final calls = FakeIngestCalls({
       'step': steps([

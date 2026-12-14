@@ -22,6 +22,7 @@ path = "testbin/fake_helper.rs"
 test = false
 
 [dependencies]
+cache_temp.workspace = true
 # The embedder loader (libloading + cl_embed settings shared with the cs command line and the places pack builder); workspace member.
 cache_embed = { path = "../packages/cache_search/native/cache_embed" }
 # The device identity (the device key pair in <data>/sync/identity.key); its id names this server's Bookshelves log. Nothing else of cache_sync is used.

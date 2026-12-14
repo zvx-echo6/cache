@@ -53,6 +53,13 @@ pub fn child_main(args: &[String]) -> i32 {
         eprintln!("pdf-text is run by Cache itself, not by hand");
         return 64;
     };
+    let _lease = match std::env::var_os("CACHE_PDF_SCRATCH_LEASE") {
+        Some(path) => match cache_temp::Lease::shared(std::path::Path::new(&path)) {
+            Ok(lease) => Some(lease),
+            Err(_) => return 1,
+        },
+        None => None,
+    };
     #[cfg(unix)]
     {
         if let Some(bytes) = std::env::var("CACHE_PDF_TEXT_MEM").ok().and_then(|v| v.parse::<u64>().ok()) {

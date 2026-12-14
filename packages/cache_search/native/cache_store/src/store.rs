@@ -798,15 +798,16 @@ impl Store {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
+        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let writer = cache_temp::Writer::external(&target)?;
+        writer.legacy(&format!(".{name}.cache-store-"), "", true)?;
         if let (ExportMode::Move, Source::Owned(own)) = (mode, &src) {
             // A file an outside view reads is never moved out from under it.
             if !Self::set_of(&self.inner.opts.lent).contains(hash) && self.move_out(hash, own, &target, size)? {
                 return Ok(Exported { size, how: ExportHow::Moved });
             }
         }
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let n = self.inner.seq.fetch_add(1, Ordering::SeqCst);
-        let tmp = target.with_file_name(format!(".{name}.cache-store-{}-{n}", std::process::id()));
+        let tmp = writer.path().to_path_buf();
         let mut guard = Tmp::default();
         guard.add(tmp.clone());
         let how = match &src {

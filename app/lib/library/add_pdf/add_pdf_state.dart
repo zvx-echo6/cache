@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:cache_ocr/cache_ocr.dart';
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/temporary_file.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:saf_util/saf_util.dart';
@@ -542,8 +543,11 @@ class AddPdfState extends ChangeNotifier implements IndexWorkSource {
           final f = await _listFile();
           if (f == null) return;
           await f.parent.create(recursive: true);
+          final writer = await TemporaryFile.acquire(f);
+          try {
           await _adoptPausesFromDisk(f);
-          final tmp = File('${f.path}.${identityHashCode(this).toRadixString(36)}.tmp');
+          writer.recoverLegacy('${f.uri.pathSegments.last}.', '.tmp');
+          final tmp = writer.file;
           // the 20 newest finished jobs are kept for their result cards; every job not finished is kept
           final done = [for (final j in _jobs) if (j.status == AddPdfStatus.done) j].take(20).toSet();
           final text = jsonEncode({'jobs': [for (final j in _jobs) if (j.status != AddPdfStatus.done || done.contains(j)) j.toJson()]});
@@ -553,6 +557,7 @@ class AddPdfState extends ChangeNotifier implements IndexWorkSource {
           }
           await tmp.writeAsString(text, flush: true);
           await tmp.rename(f.path);
+          } finally { writer.close(); }
         } while (_saveAgain);
       } catch (e) {
         logError('Add PDF: the jobs list could not be written', error: e);

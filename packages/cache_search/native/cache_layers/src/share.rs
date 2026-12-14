@@ -120,9 +120,30 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or_else(|| Error::io("no folder"))?;
     std::fs::create_dir_all(dir).map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| Error::io(format!("writing {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, path).map_err(|e| Error::io(format!("renaming to {}: {e}", path.display())))
+    let writer = cache_temp::Writer::new(path).map_err(|e| Error::io(format!("locking {}: {e}", path.display())))?;
+    writer.legacy(&format!(".{name}.tmp"), "", true).map_err(|e| Error::io(format!("recovering {}: {e}", path.display())))?;
+    std::fs::write(writer.path(), bytes).map_err(|e| Error::io(format!("writing {}: {e}", writer.path().display())))?;
+    std::fs::rename(writer.path(), path).map_err(|e| Error::io(format!("renaming to {}: {e}", path.display())))
+}
+
+/// Recover all devices' interrupted snapshots, including a layer no longer in
+/// the catalogue. Each destination lock also excludes an app/server exporter.
+pub(crate) fn recover_share(dir: &Path) -> Result<()> {
+    let root = dir.join(SHARE_DIR);
+    for layer in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        if !layer.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        cache_temp::recover(&layer.path()).map_err(|e| Error::io(format!("recovering share: {e}")))?;
+        for entry in std::fs::read_dir(layer.path()).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((id, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".sqlite.tmp")) else { continue };
+            if !safe_device(id) { continue; }
+            let target = layer.path().join(format!("{id}.sqlite"));
+            if let Some(writer) = cache_temp::Writer::try_new(&target).map_err(|e| Error::io(format!("locking share: {e}")))? {
+                writer.legacy(&format!(".{id}.sqlite.tmp"), "", true).map_err(|e| Error::io(format!("recovering share: {e}")))?;
+            }
+        }
+    }
+    cache_temp::recover(&root).map_err(|e| Error::io(format!("recovering share records: {e}")))
 }
 
 /// What one pass of [`Inner::maintain_share`] did.
@@ -276,14 +297,15 @@ impl Inner {
     /// Writes this device's snapshot of `layer` when its store changed since the last one and has been quiet for `quiet`.
     /// Returns whether one was written.
     pub fn export_share(&self, layer: &str, quiet: Duration) -> Result<bool> {
+        let to = self.export_path(layer);
+        let Some(writer) = cache_temp::Writer::try_new(&to).map_err(|e| Error::io(format!("locking snapshot: {e}")))? else { return Ok(false) };
+        writer.legacy(&format!(".{}.sqlite.tmp", self.share_id), "", true).map_err(|e| Error::io(format!("recovering snapshot: {e}")))?;
         let live = self.store_path(layer);
         if !live.is_file() {
             return Ok(false);
         }
         // fold the log into the file first, so the snapshot and the stamp describe one state
-        if let Some(st) = self.store_read(layer) {
-            st.checkpoint();
-        }
+        let checkpointed = self.store_read(layer).is_some_and(|st| st.checkpoint());
         let wal = PathBuf::from(format!("{}-wal", live.display()));
         for f in [&live, &wal] {
             if age_of(f).is_some_and(|a| a < quiet) {
@@ -291,8 +313,10 @@ impl Inner {
             }
         }
         let stamp = |f: &Path| stamp_of(f).map(|(l, t)| format!("{l}:{t}")).unwrap_or_default();
-        let now = format!("{}|{}", stamp(&live), stamp(&wal));
-        let to = self.export_path(layer);
+        // A fully checkpointed WAL is redundant. Its removal on close and its
+        // new mtime on open are not changes to the tiles. Retain the WAL stamp
+        // only when a reader prevented the checkpoint from finishing.
+        let now = if checkpointed { format!("db:{}", stamp(&live)) } else { format!("{}|{}", stamp(&live), stamp(&wal)) };
         if to.is_file() {
             let c = rusqlite::Connection::open_with_flags(&to, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
             let had: Option<String> = c.ok().and_then(|c| c.query_row("SELECT value FROM share WHERE key='src'", [], |r| r.get(0)).ok());
@@ -302,16 +326,8 @@ impl Inner {
         }
         let dir = to.parent().ok_or_else(|| Error::io("no folder"))?;
         std::fs::create_dir_all(dir).map_err(|e| Error::io(format!("creating {}: {e}", dir.display())))?;
-        let tmp = dir.join(format!(".{}.sqlite.tmp{}", self.share_id, std::process::id()));
-        for ext in ["", "-journal", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", tmp.display()));
-        }
-        let made = Store::export_to(&live, &tmp, &now);
-        if let Err(e) = made {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        std::fs::rename(&tmp, &to).map_err(|e| Error::io(format!("renaming to {}: {e}", to.display())))?;
+        Store::export_to(&live, writer.path(), &now)?;
+        std::fs::rename(writer.path(), &to).map_err(|e| Error::io(format!("renaming to {}: {e}", to.display())))?;
         Ok(true)
     }
 

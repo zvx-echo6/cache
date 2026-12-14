@@ -549,7 +549,11 @@ impl BuildService {
     fn drop_install(&self, e: &Entry, ext: &str) -> Result<(), String> {
         let tmp = self.data.join("tmp");
         std::fs::create_dir_all(&tmp).map_err(|x| format!("Could not make a work folder: {x}"))?;
-        let part = tmp.join(format!("drop-{}.part", random_hex()));
+        let writer = cache_temp::Writer::new(&tmp.join("drop-install"))
+            .map_err(|x| format!("Could not lock drop-folder installation: {x}"))?;
+        writer.legacy("drop-", ".part", false)
+            .map_err(|x| format!("Could not recover drop-folder work: {x}"))?;
+        let part = writer.path().to_path_buf();
         let result = (|| -> Result<(), String> {
             match ext {
                 "zim" => {

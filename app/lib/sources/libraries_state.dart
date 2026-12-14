@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/temporary_file.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -1305,7 +1306,8 @@ class LibrariesState extends ChangeNotifier {
   Future<LibraryItem> _makeOwn(String title) async {
     final core = sources.core ?? await sources.whenCoreReady();
     if (core == null || dir == null || _dev != null) throw StateError(sources.unavailable ?? 'Search is not ready yet. Try again in a moment.');
-    final tmp = await (tempDirOverride ?? Directory(await appTempPath())).createTemp('own-library');
+    final scratch = await TemporaryDirectory.create(tempDirOverride ?? Directory(await appTempPath()), 'own-library');
+    final tmp = scratch.directory;
     final stagePath = _child('.add-${DateTime.now().microsecondsSinceEpoch}');
     var installed = false;
     try {
@@ -1320,7 +1322,7 @@ class LibrariesState extends ChangeNotifier {
       return libraries.firstWhere((l) => l.path == folder, orElse: () => LibraryItem.at(path: folder, settings: settings));
     } finally {
       if (!installed) await _deleteQuietlyPath(stagePath);
-      _deleteQuietly(tmp);
+      await scratch.close();
     }
   }
 
@@ -1332,7 +1334,8 @@ class LibrariesState extends ChangeNotifier {
     error = null;
     notifyListeners();
     if (_dev != null) return _saveTemplateOnDevice(core);
-    final tmp = await (tempDirOverride ?? Directory(await appTempPath())).createTemp('template');
+    final scratch = await TemporaryDirectory.create(tempDirOverride ?? Directory(await appTempPath()), 'template');
+    final tmp = scratch.directory;
     try {
       final out = File('${tmp.path}${Platform.pathSeparator}$kLibraryTemplateName');
       final p = await _wait(await core.startJob('library_template', {'out_path': out.path}), (_) {});
@@ -1345,7 +1348,7 @@ class LibrariesState extends ChangeNotifier {
       error = 'Could not make the template: ${_words(e)}';
       return false;
     } finally {
-      _deleteQuietly(tmp);
+      await scratch.close();
       makingTemplate = false;
       notifyListeners();
     }

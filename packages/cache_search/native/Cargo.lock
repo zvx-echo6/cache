@@ -827,6 +827,7 @@ dependencies = [
  "cache_pack",
  "cache_search",
  "cache_shelves",
+ "cache_temp",
  "edge",
  "flate2",
  "jpeg-encoder",
@@ -903,7 +904,9 @@ dependencies = [
 name = "cache_layers"
 version = "0.1.0"
 dependencies = [
+ "cache_layers",
  "cache_netguard",
+ "cache_temp",
  "flate2",
  "image-webp",
  "libc",
@@ -1026,6 +1029,7 @@ dependencies = [
  "cache_places",
  "cache_snapshot",
  "cache_sync",
+ "cache_temp",
  "flate2",
  "fs4 1.1.0",
  "personal-rns",
@@ -1086,6 +1090,7 @@ dependencies = [
  "cache_shelves",
  "cache_snapshot",
  "cache_sync",
+ "cache_temp",
  "cache_tool",
  "cache_user",
  "cache_video",
@@ -1145,6 +1150,7 @@ dependencies = [
  "cache_netguard",
  "cache_shelves",
  "cache_sync",
+ "cache_temp",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1188,6 +1194,7 @@ dependencies = [
  "blake3",
  "bytes",
  "cache_store",
+ "cache_temp",
  "data-encoding",
  "ed25519-dalek",
  "postcard",
@@ -1212,6 +1219,7 @@ dependencies = [
  "cache_rns",
  "cache_store",
  "cache_sync",
+ "cache_temp",
  "data-encoding",
  "fs4 1.1.0",
  "n0-future",
@@ -1223,6 +1231,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cache_temp"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -5416,6 +5431,7 @@ version = "0.3.8"
 dependencies = [
  "aes",
  "base64 0.22.1",
+ "cache_temp",
  "cbc",
  "cfg-if",
  "chacha20",
@@ -5480,6 +5496,7 @@ version = "0.3.8"
 dependencies = [
  "bluer",
  "btleplug",
+ "cache_temp",
  "cfg-if",
  "futures-util",
  "getrandom 0.2.17",

@@ -684,6 +684,8 @@ fn library_manifest_job_writes_the_same_manifest_as_the_cli_helper() {
     let h = open(&f.lib);
     let before = shard_open_count(&f.lib);
     let out = f.lib.parent().unwrap().join("job-manifest.json");
+    let stranded = f.lib.parent().unwrap().join(".job-manifest.json.2147483647.tmp");
+    std::fs::write(&stranded, b"interrupted manifest export").unwrap();
     let j = start_kind("library_manifest", manifest_params(&f, &out, 600));
     // the library is closed meanwhile: marked updating, search skips it
     let v = status(h);
@@ -700,6 +702,8 @@ fn library_manifest_job_writes_the_same_manifest_as_the_cli_helper() {
 
     assert_eq!(String::from_utf8(std::fs::read(&out).unwrap()).unwrap(), String::from_utf8(std::fs::read(&cli_file).unwrap()).unwrap(), "same bytes as the CLI subcommand");
     let m: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    #[cfg(unix)]
+    assert!(!stranded.exists());
     assert_eq!(m.as_object().unwrap().len(), cli_n);
     assert_eq!(m.as_object().unwrap().keys().cloned().collect::<BTreeSet<_>>(), segment_ids(&f.lib));
     assert_eq!(listed_in_manifest_file(&f.lib), segment_ids(&f.lib));

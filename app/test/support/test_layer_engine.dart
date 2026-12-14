@@ -176,6 +176,14 @@ class TestLayerEngine extends LayerEngine {
   /// Whether a download finishes by itself, 20 ms after it starts (in real time). A test that checks a download while it runs
   /// turns this off and calls [finishAll] when it wants them done: under load the 20 ms ran out before the check.
   bool autoFinish = true;
+  final _finishTimers = <Timer>{};
+
+  @override
+  void dispose() {
+    for (final timer in _finishTimers) { timer.cancel(); }
+    _finishTimers.clear();
+    super.dispose();
+  }
 
   /// Finishes every running download now (with [autoFinish] off).
   void finishAll() {
@@ -193,7 +201,9 @@ class TestLayerEngine extends LayerEngine {
 
   void _finish(DownloadedArea a) {
     if (!autoFinish) return;
-    Timer(const Duration(milliseconds: 20), () {
+    late final Timer timer;
+    timer = Timer(const Duration(milliseconds: 20), () {
+      _finishTimers.remove(timer);
       if (!_areas.contains(a) || a.phase != AreaPhase.running) return;
       installedVersions[a.id] = latestVersion(downloadLayerOf(a.layerId)) ?? '';
       a
@@ -203,6 +213,7 @@ class TestLayerEngine extends LayerEngine {
         ..fetchedAt = clock();
       notifyListeners();
     });
+    _finishTimers.add(timer);
   }
 
   @override

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
+import '../../../packages/cache_search/lib/temporary_file.dart';
 import 'line_protocol.dart';
 
 /// The server's keystore: the web search key, the data-source keys, the video tokens and the app PIN, kept on the server so every
@@ -61,8 +62,12 @@ class KeyStore implements OpHandler, CoreHook {
 
   void _save([Map<String, String>? values]) {
     final dir = file.parent;
-    final tmp = File('${dir.path}/.${file.uri.pathSegments.last}.$pid.tmp');
+    TemporaryFile? writer;
+    File? tmp;
     try {
+      writer = TemporaryFile.acquireSync(file);
+      tmp = writer.file;
+      writer.recoverLegacy('.${file.uri.pathSegments.last}.', '.tmp', pidToken: true);
       dir.createSync(recursive: true);
       tmp.createSync();
       try {
@@ -72,10 +77,10 @@ class KeyStore implements OpHandler, CoreHook {
       tmp.renameSync(file.path);
     } catch (e) {
       try {
-        if (tmp.existsSync()) tmp.deleteSync();
+        if (tmp != null && tmp.existsSync()) tmp.deleteSync();
       } catch (_) {}
       throw CacheSearchException('io_error', 'The keystore could not be saved: $e');
-    }
+    } finally { writer?.close(); }
   }
 
   static String _check(Object? name) {

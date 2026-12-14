@@ -6,6 +6,7 @@ license = "AGPL-3.0-or-later"
 description = "Cache's map layer engine: layer definitions, the local tile server, area downloads, contours and land-cover windows"
 
 [dependencies]
+cache_temp.workspace = true
 # Same HTTP stack as cache_live: blocking ureq with rustls and bundled roots (nothing from the platform).
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # The public-address guard on the client (installed only by the Linux server's helper; a phone never has it).
@@ -30,5 +31,10 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+cache_layers = { path = ".", features = ["test-hooks"] }
 # Loopback hooks for the guard tests; a dev-dependency only, so a release build never has them.
 cache_netguard = { path = "../cache_netguard", features = ["test-hooks"] }
+
+[features]
+# Deterministic interrupted-export proof; never enabled in application builds.
+test-hooks = []

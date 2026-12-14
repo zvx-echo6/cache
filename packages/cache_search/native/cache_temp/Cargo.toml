@@ -1,0 +1,9 @@
+[package]
+name = "cache_temp"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Locked, recoverable temporary writes for Cache"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -24,6 +24,7 @@ name = "halow_datagram"
 required-features = ["wifi-halow"]
 
 [dependencies]
+cache_temp = { path = "../../../cache_temp", optional = true }
 cfg-if = "1.0"
 prns-config = { version = "=0.3.8", git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", optional = true }
 shlex = { version = "1", optional = true }
@@ -92,14 +93,14 @@ backbone = ["tcp"]
 websocket-server = ["dep:tokio", "tokio/net", "dep:tokio-tungstenite", "dep:futures-util"]
 websocket = ["websocket-server", "dep:rustls", "tokio-tungstenite/rustls-tls-native-roots"]
 browser-rendezvous = ["websocket", "network-device-selection", "dep:serde", "dep:serde_json", "dep:url", "dep:mdns-sd"]
-i2p = ["dep:tokio", "tokio/net", "dep:socket2", "dep:getrandom", "prns-core/i2p"]
+i2p = ["dep:tokio", "tokio/net", "dep:socket2", "dep:getrandom", "prns-core/i2p", "dep:cache_temp"]
 weave = ["serial", "dep:getrandom"]
 shared-instance = ["dep:tokio", "tokio/net", "dep:getrandom", "dep:serde-pickle", "prns-core/shared-instance-rpc", "prns-runtime/rns-management"]
 network-device-selection = ["dep:if-addrs", "dep:netdev"]
 wifi-auto = ["tcp", "network-device-selection"]
 wifi-auto-apple = ["wifi-auto", "dep:prns-ffi", "dep:getrandom"]
 wifi-auto-mdns = ["wifi-auto", "dep:mdns-sd", "dep:getrandom"]
-wifi-direct = ["tcp", "tokio/process", "dep:zbus", "dep:futures-util", "dep:if-addrs"]
+wifi-direct = ["tcp", "tokio/process", "dep:zbus", "dep:futures-util", "dep:if-addrs", "dep:cache_temp"]
 wifi-aware = ["tcp"]
 wifi-halow = ["dep:tokio", "tokio/net", "dep:prns-ffi", "prns-ffi/linux-packet"]
 usb = ["serial", "tcp", "dep:futures-util", "dep:prns-ffi", "dep:nusb"]

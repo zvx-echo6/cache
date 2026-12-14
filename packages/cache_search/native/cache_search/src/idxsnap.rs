@@ -805,6 +805,9 @@ enum Placed {
 pub fn seal(req: &SealRequest, h: &Hooks) -> Result<Outcome> {
     let (kind, sid, sd, legacy) = (req.kind, req.source_id.as_str(), req.sd.as_path(), req.legacy.as_path());
     if let Some(name) = adopted(sd, kind, sid) {
+        // The request owns the kernel build lock and a published snapshot is
+        // already usable; interrupted sealing scratch is now redundant.
+        clear_build(&snapshot::build_dir(sd));
         (h.set_result)(json!({"adopted": true, "snapshot": name}));
         return Ok(Outcome::Done);
     }
@@ -868,7 +871,10 @@ pub fn seal(req: &SealRequest, h: &Hooks) -> Result<Outcome> {
 
     let build = snapshot::build_dir(sd);
     let build_id = snapshot::new_build_id();
-    let stage = build.join(format!("publish-{build_id}"));
+    // The complete legacy index above remains the source until publication.
+    // Reclaim older seal attempts under the request's exclusive build lock.
+    clear_build(&build);
+    let stage = build.join("seal-pending");
     std::fs::create_dir_all(&stage).map_err(|e| Error::io(format!("{}: {e}", stage.display())))?;
     // what every file looked like before it was linked: a rewrite while sealing (a writer or a merge still finishing) shows as a change
     let before: Vec<Option<FileId>> = names.iter().map(|n| file_id(&legacy.join(n))).collect();
@@ -1120,6 +1126,10 @@ fn extend_from(r: &ExtendRequest, h: &Hooks, base: &snapshot::Picked, generation
     written_by_this_core(&base.manifest).map_err(Error::unsupported)?;
     let sd = r.sd;
     let build = snapshot::build_dir(sd);
+    // The caller holds the kernel build lock. The published base remains
+    // untouched, so older unfinished derived generations can be discarded even
+    // when this attempt finds no new pieces. Never leave one folder per run.
+    clear_build(&build);
     let tokenizer = base.manifest.tokenizer.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| crate::libindex::TOKENIZER.into());
     // 1. what the shard has that the snapshot lacks
     (h.phase)("scan", 0, 1);
@@ -1152,7 +1162,7 @@ fn extend_from(r: &ExtendRequest, h: &Hooks, base: &snapshot::Picked, generation
     drop(opened);
     // 2. the new snapshot's folder: the old files, linked
     let build_id = snapshot::new_build_id();
-    let stage = build.join(format!("publish-{build_id}"));
+    let stage = build.join("append-pending");
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| Error::io(format!("{}: {e}", stage.display())))?;
     let undo = || {

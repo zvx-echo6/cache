@@ -8,6 +8,8 @@ environment:
   flutter: '>=3.3.0'
 
 dependencies:
+  cache_files:
+    path: ../cache_files
   flutter:
     sdk: flutter
   ffi: ^2.1.3

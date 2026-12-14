@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'diagnostics.dart';
+import 'temporary_file.dart';
 
 /// Owns a dedicated schema directory, never AppLog or its mixed content files.
 /// A writer has one recording lifetime. Recovering does not activate recording.
@@ -379,11 +380,15 @@ class FileDiagnosticRecordWriter implements DiagnosticRecordWriter {
 
 // A spool checkpoint is installed whole, beside its segments. This file is also
 // used by the plain Dart Linux helper, which cannot import the Flutter app.
-var _checkpointTemps = 0;
 Future<void> _writeStringAtomic(File file, String text) async {
   final name = file.uri.pathSegments.last;
-  final tmp = File('${file.parent.path}/.$name.${DateTime.now().microsecondsSinceEpoch}-${++_checkpointTemps}.tmp');
+  // Keep the owned-spool schema unchanged. One fixed temp satisfies its bound;
+  // the kernel lock is outside the spool and its recording-owner directory.
+  final tmp = File('${file.parent.path}/.$name.0.tmp');
+  final writer = await TemporaryFile.acquire(file,
+      lockFile: TemporaryFile.externalLockFor(file), temporary: tmp, manageTemporary: false);
   try {
+    writer.recoverLegacy('.$name.', '.tmp');
     await tmp.writeAsString(text, flush: true);
     for (var attempt = 0;; attempt++) {
       try {
@@ -398,5 +403,7 @@ Future<void> _writeStringAtomic(File file, String text) async {
   } catch (_) {
     try { if (await tmp.exists()) await tmp.delete(); } catch (_) {}
     rethrow;
+  } finally {
+    try { if (await tmp.exists()) await tmp.delete(); } finally { writer.close(); }
   }
 }

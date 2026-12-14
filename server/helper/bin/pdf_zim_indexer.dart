@@ -8,6 +8,7 @@ import '../../../app/lib/pdf/index/pdf_chunk.dart';
 import '../../../app/lib/pdf/index/pdf_index_core.dart';
 import '../../../app/lib/pdf/index/pdf_title.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
+import '../../../packages/cache_search/lib/temporary_file.dart';
 
 /// Making the PDFs inside ZIMs searchable on the server, with no browser open. The phone does it in app/lib/pdf/index/
 /// (PdfIndexRun): the core lists the PDFs, the app reads each one's pages with pdfrx and hands them back to the core, which chunks
@@ -67,12 +68,15 @@ class PdfTextProcess {
 
   Future<PdfTextResult> read(Uint8List bytes, {required bool hashOnly}) async {
     Directory(tmp).createSync(recursive: true);
-    final dir = await Directory(tmp).createTemp('pdf-text-');
+    final scratch = await TemporaryDirectory.create(Directory(tmp), 'pdf-text-');
+    final dir = scratch.directory;
     try {
       final input = '${dir.path}/in.pdf', output = '${dir.path}/out.json';
       await File(input).writeAsBytes(bytes, flush: true);
       final mem = math.min(8 << 30, (2 << 30) + 64 * bytes.length);
-      final p = await Process.start(exe, ['pdf-text', input, output, if (hashOnly) 'hash'], environment: {'CACHE_PDF_TEXT_MEM': '$mem'});
+      final p = await Process.start(exe, ['pdf-text', input, output, if (hashOnly) 'hash'], environment: {
+        'CACHE_PDF_TEXT_MEM': '$mem', 'CACHE_PDF_SCRATCH_LEASE': '${dir.path}/.lease.cache-write-lock',
+      });
       unawaited(p.stdout.drain<void>());
       unawaited(p.stderr.drain<void>());
       final limit = Duration(seconds: math.min(3600, 120 + 15 * (bytes.length >> 20)));
@@ -94,7 +98,7 @@ class PdfTextProcess {
       return PdfTextResult.failed('$e');
     } finally {
       try {
-        dir.deleteSync(recursive: true);
+        await scratch.close();
       } catch (_) {}
     }
   }

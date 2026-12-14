@@ -28,6 +28,33 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
     p
 }
 
+#[test]
+fn export_recovers_old_pid_copy_without_touching_another_destination() {
+    let d = TempDir::new().unwrap();
+    let store = open(d.path());
+    let added = store.add_bytes(b"whole content").unwrap();
+    let stranded = write(d.path(), ".out.bin.cache-store-2147483647-9", b"partial content");
+    let other = write(d.path(), ".other.bin.cache-store-2147483647-9", b"other content");
+    let target = d.path().join("out.bin");
+    store.export(&added.hash, &target, ExportMode::Copy).unwrap();
+    #[cfg(unix)]
+    assert!(!stranded.exists());
+    assert!(other.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"whole content");
+}
+
+#[test]
+fn exported_content_leaves_no_bookkeeping_that_prevents_removing_its_folder() {
+    let d = TempDir::new().unwrap();
+    let store = open(d.path());
+    let added = store.add_bytes(b"whole content").unwrap();
+    let target = d.path().join("published/shard/segment.bin");
+    store.export(&added.hash, &target, ExportMode::Copy).unwrap();
+    fs::remove_file(&target).unwrap();
+    fs::remove_dir(target.parent().unwrap()).unwrap();
+    fs::remove_dir(d.path().join("published")).unwrap();
+}
+
 fn data_files(dir: &Path) -> Vec<String> {
     let mut v = Vec::new();
     for shard in fs::read_dir(dir.join("store/data")).unwrap() {

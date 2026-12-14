@@ -387,7 +387,10 @@ impl Library {
                 j.state = State::Queued;
             }
         }
-        if let Ok(rd) = std::fs::read_dir(data.join("tmp")) {
+        let tmp = data.join("tmp");
+        let _ = cache_temp::recover(&tmp);
+        let _ = cache_temp::recover_legacy(&tmp, "drop-", ".part", false);
+        if let Ok(rd) = std::fs::read_dir(&tmp) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
                 if n.starts_with("up-") && n.ends_with(".part") {
@@ -1239,7 +1242,9 @@ impl Library {
             let dest = if kind == "zim" { root.join(format!("{name}.icon.png")) } else { target.join("icon.png") };
             // Never create a parent directory. create_new prevents following an
             // existing temporary-file symlink; rename replaces a final symlink itself.
-            let tmp = dest.with_file_name(format!(".icon-{}.tmp", random_hex()));
+            let writer = cache_temp::Writer::existing(&dest).map_err(|e| api_err(500, "server_error", e.to_string()))?;
+            writer.legacy(".icon-", ".tmp", false).map_err(|e| api_err(500, "server_error", e.to_string()))?;
+            let tmp = writer.path().to_path_buf();
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -1619,6 +1624,42 @@ mod tests {
             assert_eq!(lib.set_item_icon_file(&item_id("zim", "maps.zim"), "zim", "maps.zim", b"icon").unwrap_err().status, 400);
             assert!(!outside.0.join("app/docs/zims/maps.zim.icon.png").exists());
         }
+    }
+
+    #[test]
+    fn item_icon_write_reclaims_aged_interrupted_output() {
+        let dir = IconDir::new();
+        let lib = Library::new(dir.0.clone(), None);
+        for (kind, name) in [("zim", "maps.zim"), ("library", "guide")] {
+            let (_, icon) = dir.install(kind, name);
+            let stranded = icon.parent().unwrap().join(".icon-abandoned.tmp");
+            std::fs::write(&stranded, b"interrupted icon").unwrap();
+            std::fs::File::options().write(true).open(&stranded).unwrap().set_times(
+                std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            ).unwrap();
+            lib.set_item_icon_file(&item_id(kind, name), kind, name, b"complete icon").unwrap();
+            assert!(!stranded.exists());
+            assert_eq!(std::fs::read(icon).unwrap(), b"complete icon");
+        }
+    }
+
+    #[test]
+    fn starting_library_recovers_interrupted_drop_install_without_discarding_resumable_downloads() {
+        let dir = IconDir::new();
+        let tmp = dir.0.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old = tmp.join("drop-abandoned.part");
+        std::fs::write(&old, b"interrupted archive copy").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_times(
+            std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        ).unwrap();
+        let pending = tmp.join(".drop-install.cache-pending");
+        std::fs::write(&pending, b"new-format interrupted copy").unwrap();
+        let resumable = tmp.join("dl-abc.part");
+        std::fs::write(&resumable, b"verified resumable data").unwrap();
+        let _lib = Library::new(dir.0.clone(), None);
+        assert!(!old.exists() && !pending.exists());
+        assert_eq!(std::fs::read(resumable).unwrap(), b"verified resumable data");
     }
 
     #[test]

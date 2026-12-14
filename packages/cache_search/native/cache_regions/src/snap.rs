@@ -191,8 +191,9 @@ impl IndexStore {
         seq: u64,
     ) -> Result<(), String> {
         let sd = self.source_dir(build).ok_or("no indexes_dir")?;
-        let work = snapshot::build_dir(&sd).join(format!("fetch-{}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
+        let writer = cache_temp::Writer::new(&sd.join("fetch")).map_err(|e| e.to_string())?;
+        writer.legacy_in(&snapshot::build_dir(&sd), "fetch-", "", true).map_err(|e| e.to_string())?;
+        let work = writer.work();
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let target = work.join(FILE);
         let mut moved: Option<&Path> = None;

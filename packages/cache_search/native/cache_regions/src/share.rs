@@ -245,6 +245,7 @@ impl Inner {
     /// Writes this device's snapshot of its places database when it changed since the last one and has been quiet for `quiet`
     /// (`places-share/<build>/<device>.sqlite`). Snapshots of the device's other builds are removed. Returns whether one was written.
     pub(crate) fn share_places(&self, quiet: Duration) -> Result<bool> {
+        recover_share(&self.dir)?;
         let Some(p) = &self.places else { return Ok(false) };
         let Some(build) = self.st().p.build.clone() else { return Ok(false) };
         let live = p.db_file(&build);
@@ -271,6 +272,8 @@ impl Inner {
         let now = format!("{}|{}", stamp_of(&live), stamp_of(&wal));
         let dir = root.join(&build);
         let to = dir.join(format!("{id}.sqlite"));
+        let Some(writer) = cache_temp::Writer::try_new(&to)? else { return Ok(false) };
+        writer.legacy(&format!(".{id}.sqlite.tmp"), "", true)?;
         if to.is_file() {
             let had: Option<String> = Connection::open_with_flags(&to, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .ok()
@@ -280,8 +283,7 @@ impl Inner {
             }
         }
         std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!(".{id}.sqlite.tmp{}", std::process::id()));
-        remove_db_files(&tmp);
+        let tmp = writer.path().to_path_buf();
         let made = (|| -> Result<()> {
             let src = Connection::open_with_flags(&live, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             src.busy_timeout(Duration::from_secs(30))?;
@@ -299,4 +301,21 @@ impl Inner {
         std::fs::rename(&tmp, &to)?;
         Ok(true)
     }
+}
+
+pub(crate) fn recover_share(dir: &Path) -> Result<()> {
+    let root = dir.join(PLACES_SHARE_DIR);
+    for build in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !build.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        cache_temp::recover(&build.path())?;
+        for entry in std::fs::read_dir(build.path())?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((id, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".sqlite.tmp")) else { continue };
+            if !safe_device(id) { continue; }
+            if let Some(writer) = cache_temp::Writer::try_new(&build.path().join(format!("{id}.sqlite")))? {
+                writer.legacy(&format!(".{id}.sqlite.tmp"), "", true)?;
+            }
+        }
+    }
+    Ok(())
 }

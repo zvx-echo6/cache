@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:pdfium_dart/pdfium_dart.dart' as pdfium_bindings;
 import 'package:pdfrx/pdfrx.dart';
+import 'package:cache_search/temporary_file.dart';
 
 pdfium_bindings.PDFium? _pdfium;
 
@@ -16,11 +17,12 @@ var _tmpCount = 0;
 /// the worker waits for ever, and every PDF after it too. A file is read by PDFium itself. Returns the document and what removes
 /// the file (after the document is disposed).
 Future<(PdfDocument, Future<void> Function())> openPdfForIndexing(Uint8List bytes, String name, {void Function(String step)? onStep}) async {
-  final dir = await Directory.systemTemp.createTemp('pdfindex');
+  final scratch = await TemporaryDirectory.create(Directory.systemTemp, 'pdfindex');
+  final dir = scratch.directory;
   final f = File('${dir.path}/${_tmpCount++}.pdf');
   Future<void> remove() async {
     try {
-      await dir.delete(recursive: true);
+      await scratch.close();
     } catch (_) {}
   }
 

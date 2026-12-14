@@ -426,9 +426,11 @@ pub fn write_segments_manifest(shard_dir: &Path) -> Result<usize> {
     for n in &names {
         m.insert(n.clone(), Value::String("active".into()));
     }
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = shard_dir.join(format!("{MANIFEST_FILE}.{}.{seq}.tmp", std::process::id()));
+    // A shard's files are checksummed into exported libraries. Keep mutable
+    // lock bookkeeping outside that immutable data tree.
+    let writer = cache_temp::Writer::external(&shard_dir.join(MANIFEST_FILE)).map_err(|e| op_io("locking manifest", e))?;
+    writer.legacy(&format!("{MANIFEST_FILE}."), ".tmp", true).map_err(|e| op_io("recovering manifest", e))?;
+    let tmp = writer.path().to_path_buf();
     std::fs::write(&tmp, serde_json::to_vec(&Value::Object(m)).expect("json")).map_err(|e| op_io("writing manifest", e))?;
     std::fs::rename(&tmp, shard_dir.join(MANIFEST_FILE)).map_err(|e| op_io("writing manifest", e))?;
     Ok(names.len())

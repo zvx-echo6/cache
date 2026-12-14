@@ -62,11 +62,9 @@ impl IdentityVault for FileVault {
     ) -> Result<(), Self::Error> {
         self.ensure_dir()?;
         let final_path = self.path_for(label);
-        let staging_path = self.dir.join(format!(
-            ".{}.{}.staging",
-            label.as_str(),
-            std::process::id()
-        ));
+        let writer = cache_temp::Writer::new(&final_path)?;
+        writer.legacy(&format!(".{}.", label.as_str()), ".staging", true)?;
+        let staging_path = writer.path().to_path_buf();
 
         let staged = stage_bytes(&staging_path, secret)
             .and_then(|()| fs::rename(&staging_path, &final_path).map_err(FileVaultError::from));
@@ -116,11 +114,9 @@ impl IdentityVault for FileVault {
     fn store_blob(&mut self, label: &IdentityLabel, blob: &[u8]) -> Result<(), Self::Error> {
         self.ensure_dir()?;
         let final_path = self.path_for(label);
-        let staging_path = self.dir.join(format!(
-            ".{}.{}.staging",
-            label.as_str(),
-            std::process::id()
-        ));
+        let writer = cache_temp::Writer::new(&final_path)?;
+        writer.legacy(&format!(".{}.", label.as_str()), ".staging", true)?;
+        let staging_path = writer.path().to_path_buf();
 
         let staged = stage_bytes(&staging_path, blob)
             .and_then(|()| fs::rename(&staging_path, &final_path).map_err(FileVaultError::from));
@@ -254,6 +250,24 @@ mod tests {
         vault.store(&label, &written).unwrap();
         let read = vault.load(&label).unwrap().unwrap();
         assert_eq!(*read, written);
+    }
+
+    #[test]
+    fn secret_and_blob_writes_recover_dead_process_staging() {
+        let temp = TempDir::new();
+        fs::create_dir_all(&temp.path).unwrap();
+        let mut vault = FileVault::new(&temp.path);
+        for name in ["primary", "blob"] {
+            let old = temp.path.join(format!(".{name}.2147483647.staging"));
+            fs::write(&old, b"interrupted fake secret").unwrap();
+            if name == "primary" { vault.store(&label(name), &secret(0x22)).unwrap(); }
+            else { vault.store_blob(&label(name), b"complete blob").unwrap(); }
+            #[cfg(unix)]
+            assert!(!old.exists());
+        }
+        assert_eq!(*vault.load(&label("primary")).unwrap().unwrap(), secret(0x22));
+        let mut buffer = [0; 64];
+        assert_eq!(vault.load_blob(&label("blob"), &mut buffer).unwrap().unwrap(), b"complete blob");
     }
 
     #[test]
