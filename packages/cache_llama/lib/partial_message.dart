@@ -48,6 +48,7 @@ class PartialMessage {
     this.promptTokens = 0,
     this.generatedTokens = 0,
     this.reusedTokens,
+    this.prefillUs,
     this.startMs,
     this.firstTokenMs,
     this.totalMs,
@@ -76,6 +77,7 @@ class PartialMessage {
       promptTokens: promptTokens,
       generatedTokens: generatedTokens,
       reusedTokens: reusedTokens,
+      prefillUs: j['cache_prefill_us'] as int?,
       startMs: startMs,
       firstTokenMs: firstTokenMs,
       totalMs: totalMs,
@@ -94,6 +96,10 @@ class PartialMessage {
 
   /// Prompt tokens already in the native KV cache; null for an older or remote backend.
   final int? reusedTokens;
+
+  /// Profiled prompt decode time after template rendering and cache alignment.
+  /// Includes waiting for the backend to finish and any in-decode prefix save.
+  final int? prefillUs;
 
   /// Native preparation, tokenization and prompt evaluation together.
   final int? startMs;

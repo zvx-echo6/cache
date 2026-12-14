@@ -72,6 +72,7 @@ struct Handle {
     // everything generated and decoded since). The next cl_start reuses the common prefix.
     std::vector<llama_token>  cached;
     int                       n_reused = 0;  // prompt tokens of the last cl_start taken from the cache
+    long long                 prefill_us = -1;  // measured only for a profiling request
     int                       first_token = -1;  // first token of the last cl_start's prompt
     long long                 prompt_decoded = 0;  // prompt tokens decoded since the load (cl_start and cl_warm), for tests
 
@@ -1235,6 +1236,7 @@ int cl_start_q(void * hp, const char * request_json, unsigned long long epoch, u
         h->fed = 0;
         h->n_generated = 0;
         h->n_reused = 0;
+        h->prefill_us = -1;
         h->stop = false;
         h->context_cut = false;
         h->stop_tokens.clear();
@@ -1316,7 +1318,14 @@ int cl_start_q(void * hp, const char * request_json, unsigned long long epoch, u
         const std::string prefix_file = save ? prefix_path(h, tokens.data(), prefix) : std::string();
 
         size_t reached = keep;
+        const bool profile = req.contains("cache_profile_prefill") && req.at("cache_profile_prefill").is_boolean()
+                             && req.at("cache_profile_prefill").get<bool>();
+        const auto before_prefill = profile ? sclock::now() : sclock::time_point{};
         const int rc = decode_tokens(h, tokens, keep, tokens.size(), save, prefix, prefix_file, reached);
+        if (profile) {
+            llama_synchronize(h->ctx);
+            h->prefill_us = std::chrono::duration_cast<std::chrono::microseconds>(sclock::now() - before_prefill).count();
+        }
         if (rc == 1) {  // stopped between batches: what was decoded is in the cache
             h->finished = true;  // as after a stop while generating: cl_next returns -1, cl_finish gives an empty answer
             return 0;
@@ -1506,6 +1515,7 @@ int cl_finish(void * hp, char * out_json, int len) {
     auto * h = (Handle *) hp;
     auto j = common_json::object();
     j["role"] = std::string("assistant");
+    if (h->prefill_us >= 0) j["cache_prefill_us"] = (int64_t) h->prefill_us;
     try {
         const common_chat_msg & msg = h->session->finish(common_chat_input(h->generated.substr(h->fed)));
         h->fed = h->generated.size();

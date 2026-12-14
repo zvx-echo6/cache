@@ -14,22 +14,28 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'corpus.dart';
 import 'profile.dart';
+import 'round_profile.dart';
 
 String requiredEnv(String key) =>
     Platform.environment[key] ?? (throw ArgumentError('Missing $key'));
 
 /// Observe dispatched steps, not streamed partial names (which can repeat).
 /// A read of a web or place citation is not an offline-library visit.
-Future<Row> measure(ToolLoop loop, String question) async {
+Future<Row> measure(ToolLoop loop, String question, {bool recordAnswer = false}) async {
   final elapsed = Stopwatch()..start();
   final calls = <String>[];
   final callMs = <int>[];
   final liveSources = <String?>[];
+  final backend = loop.backend;
+  final profile = backend is RoundProfile ? backend : null;
+  final executions = <Row>[];
+  var toolStartUs = 0;
   var library = false;
   TurnUpdate? done;
   await for (final update in loop.ask(question)) {
     final step = update.step;
     if (step != null) {
+      if (profile != null) toolStartUs = elapsed.elapsedMicroseconds;
       calls.add(step.tool);
       callMs.add(elapsed.elapsedMilliseconds);
       if (step.tool == 'live_data') {
@@ -46,6 +52,13 @@ Future<Row> measure(ToolLoop loop, String question) async {
           'zimepub',
         }.contains(kind);
       }
+    }
+    if (profile != null && update.finishedStep != null) {
+      executions.add({
+        'request': profile.rounds.length,
+        'tool': update.finishedStep!.tool,
+        'elapsed_us': elapsed.elapsedMicroseconds - toolStartUs,
+      });
     }
     if (update.phase == TurnPhase.done) done = update;
   }
@@ -68,6 +81,12 @@ Future<Row> measure(ToolLoop loop, String question) async {
     'generated_tokens': done?.generatedTokens,
     'cut_short': done?.cutShort,
     'has_answer': done?.text.isNotEmpty,
+    if (recordAnswer) 'answer_for_review': done?.text,
+    if (profile != null) ...{
+      'rounds': profile.rounds,
+      'tool_execution': executions,
+      'tool_rounds': executions.map((e) => e['request']).toSet().length,
+    },
   };
 }
 
@@ -118,6 +137,7 @@ void main() {
     final probeIds = (Platform.environment['ASK_PROBE_IDS'] ?? '')
         .split(',')
         .toSet();
+    final reviewTextIds = (Platform.environment['ASK_REVIEW_TEXT_IDS'] ?? '').split(',').toSet();
     final out = File(requiredEnv('ASK_OUT'));
     if (out.existsSync()) {
       throw StateError('Output already exists: ${out.path}');
@@ -152,10 +172,12 @@ void main() {
     stdout.writeln('Core tools: ${names.join(', ')}. Loading the local model.');
     final session = LlamaSession();
     addTearDown(session.dispose);
+    final loadClock = Stopwatch()..start();
     final info = await session.load(
       model.path,
       nCtx: ref.settings.nCtx ?? 8192,
     );
+    loadClock.stop();
     expect(info.supportsTools, isTrue);
     final backend = LocalLlamaBackend(
       session,
@@ -187,6 +209,7 @@ void main() {
         'started': DateTime.now().toUtc().toIso8601String(),
         'model': ref.file,
         'sha256': digest,
+        'model_load_ms': loadClock.elapsedMilliseconds,
         'n_ctx': info.nCtx,
         'chat_format': info.chatFormat,
         'corpus_sha256': (await sha256.bind(corpus.openRead()).first)
@@ -214,12 +237,16 @@ void main() {
     );
     await out.create(exclusive: true);
     final sink = out.openWrite();
+    final profilePhases = Platform.environment['ASK_PROFILE_PHASES'] == '1';
+    Row? schemaRequest;
     try {
       for (final row in questions) {
         final numbering = CoreNumbering(core.newConversation);
         final now = DateTime.now();
         final loop = ToolLoop(
-          backend: backend,
+          backend: profilePhases && !probeIds.contains(row['id'])
+              ? RoundProfile(backend)
+              : backend,
           tools: const [],
           numbering: numbering,
           host: CoreToolHost(
@@ -238,7 +265,7 @@ void main() {
           final question = row['question_verbatim'] as String;
           final result = probeIds.contains(row['id'])
               ? await firstSignal(loop, question)
-              : await measure(loop, question);
+              : await measure(loop, question, recordAnswer: reviewTextIds.contains(row['id']));
           sink.writeln(
             jsonEncode({
               for (final key in [
@@ -265,9 +292,16 @@ void main() {
           if (result['status'] == 'error') {
             throw StateError('${row['id']}: ${result['error']}');
           }
+          if (profilePhases) schemaRequest ??= await loop.warmRequest();
         } finally {
           await loop.dispose();
         }
+      }
+      if (schemaRequest != null) {
+        final cost = await renderedSchemaCost(backend, schemaRequest);
+        final costFile = File('${out.path}.schema.json');
+        await costFile.create(exclusive: true);
+        await costFile.writeAsString(jsonEncode(cost));
       }
     } finally {
       await sink.close();

@@ -1,8 +1,10 @@
 import 'package:cache/chat/tool_loop.dart';
+import 'package:cache_llama/cache_llama.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../test/chat_fakes.dart';
 import 'corpus.dart';
+import 'round_profile.dart';
 import 'run_test.dart' show measure;
 
 void main() {
@@ -35,6 +37,63 @@ void main() {
       );
     },
   );
+
+  test('groups two tool calls from one model request', () async {
+    final model = ScriptedBackend([
+      (_) => const PartialMessage(
+        isFinal: true,
+        promptTokens: 120,
+        reusedTokens: 100,
+        generatedTokens: 13,
+        startMs: 65,
+        prefillUs: 60000,
+        totalMs: 83,
+        toolCalls: [
+          ToolCall(id: '1', name: 'search', arguments: '{"query":"alpha"}'),
+          ToolCall(id: '2', name: 'search', arguments: '{"query":"beta"}'),
+        ],
+      ),
+      (_) => say('Done'),
+    ]);
+    final loop = ToolLoop(
+      backend: RoundProfile(model),
+      tools: [BatchSearch([[], []])],
+    );
+    final row = await measure(loop, 'Question');
+    expect(row['status'], 'completed');
+    expect(row['tool_rounds'], 1);
+    expect(row['rounds'], hasLength(2));
+    final rounds = row['rounds'] as List<Row>;
+    expect(rounds.first['evaluated_tokens'], 20);
+    expect(rounds.first['prefill_us'], 60000);
+    expect(rounds.first['generation_ms'], 18);
+    expect(rounds.last['generation_ms'], isNull);
+    expect(rounds.last['requested_tool_calls'], 0);
+    final executions = row['tool_execution'] as List<Row>;
+    expect(executions.map((e) => e['request']), [1, 1]);
+    expect(executions.map((e) => e['elapsed_us']), everyElement(greaterThanOrEqualTo(0)));
+    await loop.dispose();
+  });
+
+  test('schema token delta uses otherwise identical template inputs', () async {
+    final model = ScriptedBackend([
+      (request) => PartialMessage(
+        isFinal: true,
+        promptTokens: request.containsKey('tools') ? 600 : 100,
+      ),
+    ]);
+    final warm = {
+      'messages': [{'role': 'system', 'content': 'Use evidence.'}],
+      'tools': [{'type': 'function'}],
+      'max_tokens': 2048,
+    };
+    final cost = await renderedSchemaCost(model, warm);
+    expect(cost['schema_tokens'], 500);
+    expect(model.requests[1], {...model.requests[0]}..remove('tools'));
+    expect(model.requests[0]['max_tokens'], 1);
+    expect(warm['max_tokens'], 2048);
+    expect(warm['messages'], hasLength(1));
+  });
 
   test('a partly answerable mixed question can require both sources', () {
     final row = {'offline_answerable': 'partly', 'time_sensitive': 'yes'};
