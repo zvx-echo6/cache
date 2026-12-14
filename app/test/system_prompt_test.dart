@@ -13,21 +13,26 @@ void main() {
         now: DateTime(2026, 10, 26, 9, 5),
         locationKnown: true,
       );
-      expect(p, contains('answer only from their results'));
-      expect(p, contains('Match offline sources to the subject and time'));
-      expect(p, contains('only if its description covers the need'));
-      expect(p, contains('use available web search or say it is unavailable'));
+      expect(p, contains('use tool results only'));
+      expect(p, contains('Search supplies facts and methods'));
+      expect(p, contains('calculate for exact values'));
+      expect(p, contains('nearby or locate for places, navigate for routes'));
+      expect(p, contains('live_data for current conditions'));
+      expect(p, contains('Combine results when needed'));
+      expect(p, contains('Match sources by subject and date using their descriptions'));
+      expect(p, contains('Use available web search for gaps or newer facts, or say unavailable'));
       expect(p, contains('Cite every sourced fact'));
       expect(p, contains("not in the user's sources"));
       expect(p, contains('data expired or was not downloaded'));
-      expect(p, contains('small talk or feelings'));
-      expect(p, contains('complete, practical answers'));
+      expect(p, contains('warm small talk without tools'));
+      expect(p, contains('practical safety details needed to act'));
+      expect(p, contains('If essential context is missing, ask one brief question'));
       expect(p, contains("don't ask the person where they are"));
       expect(
         p,
         contains('Read a source only when its snippet is insufficient'),
       );
-      expect(p, contains('answer directly without describing tool plans'));
+      expect(p, contains('Answer with the result first'));
       expect(
         p,
         matches(
