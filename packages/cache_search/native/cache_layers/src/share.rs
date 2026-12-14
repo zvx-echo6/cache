@@ -132,16 +132,16 @@ pub(crate) fn recover_share(dir: &Path) -> Result<()> {
     let root = dir.join(SHARE_DIR);
     for layer in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         if !layer.file_type().is_ok_and(|t| t.is_dir()) { continue; }
-        cache_temp::recover(&layer.path()).map_err(|e| Error::io(format!("recovering share: {e}")))?;
         for entry in std::fs::read_dir(layer.path()).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some((id, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".sqlite.tmp")) else { continue };
             if !safe_device(id) { continue; }
-            let target = layer.path().join(format!("{id}.sqlite"));
-            if let Some(writer) = cache_temp::Writer::try_new(&target).map_err(|e| Error::io(format!("locking share: {e}")))? {
-                writer.legacy(&format!(".{id}.sqlite.tmp"), "", true).map_err(|e| Error::io(format!("recovering share: {e}")))?;
-            }
+            // Old exporters did not lock. A proven-dead PID cannot own a live
+            // export, so reclaim its files without first allocating a lock.
+            cache_temp::recover_legacy(&layer.path(), &format!(".{id}.sqlite.tmp"), "", true)
+                .map_err(|e| Error::io(format!("recovering share: {e}")))?;
         }
+        cache_temp::recover(&layer.path()).map_err(|e| Error::io(format!("recovering share: {e}")))?;
     }
     cache_temp::recover(&root).map_err(|e| Error::io(format!("recovering share records: {e}")))
 }
@@ -298,8 +298,9 @@ impl Inner {
     /// Returns whether one was written.
     pub fn export_share(&self, layer: &str, quiet: Duration) -> Result<bool> {
         let to = self.export_path(layer);
+        cache_temp::recover_legacy(to.parent().ok_or_else(|| Error::io("no share folder"))?, &format!(".{}.sqlite.tmp", self.share_id), "", true)
+            .map_err(|e| Error::io(format!("recovering snapshot: {e}")))?;
         let Some(writer) = cache_temp::Writer::try_new(&to).map_err(|e| Error::io(format!("locking snapshot: {e}")))? else { return Ok(false) };
-        writer.legacy(&format!(".{}.sqlite.tmp", self.share_id), "", true).map_err(|e| Error::io(format!("recovering snapshot: {e}")))?;
         let live = self.store_path(layer);
         if !live.is_file() {
             return Ok(false);

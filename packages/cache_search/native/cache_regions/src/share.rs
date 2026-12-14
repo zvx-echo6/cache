@@ -307,15 +307,13 @@ pub(crate) fn recover_share(dir: &Path) -> Result<()> {
     let root = dir.join(PLACES_SHARE_DIR);
     for build in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if !build.file_type().is_ok_and(|t| t.is_dir()) { continue; }
-        cache_temp::recover(&build.path())?;
         for entry in std::fs::read_dir(build.path())?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some((id, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".sqlite.tmp")) else { continue };
             if !safe_device(id) { continue; }
-            if let Some(writer) = cache_temp::Writer::try_new(&build.path().join(format!("{id}.sqlite")))? {
-                writer.legacy(&format!(".{id}.sqlite.tmp"), "", true)?;
-            }
+            cache_temp::recover_legacy(&build.path(), &format!(".{id}.sqlite.tmp"), "", true)?;
         }
+        cache_temp::recover(&build.path())?;
     }
     Ok(())
 }

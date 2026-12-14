@@ -134,10 +134,12 @@ impl Inner {
     pub fn open(cfg: LayersCfg) -> Result<Inner> {
         let dir = PathBuf::from(&cfg.dir);
         std::fs::create_dir_all(&dir).map_err(|e| io_at("creating", &dir, e))?;
+        // Free stranded snapshots before SQLite or new lock bookkeeping needs
+        // space: a full device must be able to reclaim its existing leftovers.
+        crate::share::recover_share(&dir)?;
         let cache = TileCache::open(&dir.join("tiles.sqlite"), cfg.cache_max_bytes)?;
         let online = AtomicBool::new(cfg.online);
         let share_id = crate::share::share_id(&dir);
-        crate::share::recover_share(&dir)?;
         let i = Inner {
             share_id,
             peers: Default::default(),

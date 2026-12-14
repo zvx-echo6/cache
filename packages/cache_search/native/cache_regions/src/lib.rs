@@ -1771,9 +1771,9 @@ impl Regions {
         std::fs::create_dir_all(cfg.dir.join("tiles"))?;
         std::fs::create_dir_all(cfg.dir.join("index"))?;
         // This device's share name, and what an older build's sync conflicts left (share.rs), before anything is opened.
+        share::recover_share(&cfg.dir)?;
         let _ = cache_places::share::share_id(&cfg.dir);
         share::rescue_conflicts(&cfg.dir);
-        share::recover_share(&cfg.dir)?;
         let mut db = Connection::open(cfg.dir.join("regions.sqlite"))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;

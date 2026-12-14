@@ -70,6 +70,24 @@ fn stranded_other_pid_snapshots_and_orphan_logs_are_recovered_on_open() {
     #[cfg(unix)]
     assert!(std::fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tmp")));
     assert_eq!(std::fs::read(root.join("peer.sqlite")).unwrap(), b"published snapshot");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 1, "legacy recovery allocates no new lock files");
+}
+
+#[test]
+fn stranded_snapshots_are_reclaimed_before_opening_the_live_sqlite_cache() {
+    let sc = Scratch::new("recovery-before-cache");
+    let dir = sc.path("a");
+    let share = dir.join("store-share/basemap");
+    std::fs::create_dir_all(&share).unwrap();
+    let old = share.join(".peer.sqlite.tmp2147483647");
+    std::fs::write(&old, b"interrupted snapshot").unwrap();
+    std::fs::create_dir_all(dir.join("tiles.sqlite")).unwrap();
+    std::fs::write(dir.join("tiles.sqlite/occupied"), b"blocked cache path").unwrap();
+    let cfg = LayersCfg { dir: dir.to_string_lossy().into_owned(), defs_dirs: vec![], catalogue_urls: vec![], cache_max_bytes: 1 << 20, online: false };
+    assert!(Inner::open(cfg).is_err());
+    #[cfg(unix)]
+    assert!(!old.exists(), "cleanup must precede any SQLite initialization error");
 }
 
 #[test]
