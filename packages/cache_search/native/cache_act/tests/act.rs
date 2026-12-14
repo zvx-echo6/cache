@@ -408,7 +408,7 @@ fn a_place_that_does_not_resolve_is_place_not_found_with_field_and_query() {
     let e = with_ctx(false, false, |ctx| a.call(ctx, &args, &mut ConvState::default())).err().unwrap();
     assert_eq!(e.code, "place_not_found");
     // out of range coordinates are not coordinates
-    assert_eq!(place_summary("91,0", false, false).contains("place_not_found"), true);
+    assert!(place_summary("91,0", false, false).contains("place_not_found"));
     // a too long place is too_long, not a lookup
     assert!(act(&a, json!({"action":"places.open","fields":{"to":"x".repeat(301)}})).contains(r#""reason":"too_long""#));
 }
@@ -522,9 +522,11 @@ fn a_reply_is_a_result_or_an_error_and_nothing_else() {
 
 #[test]
 fn a_run_can_be_finished_once() {
-    let mut st = ConvState::default();
-    st.runs = 3;
-    st.pending.push(("r2".into(), "a.b".into()));
+    let mut st = ConvState {
+        runs: 3,
+        pending: vec![("r2".into(), "a.b".into())],
+        ..ConvState::default()
+    };
     assert_eq!(reply::take_pending(&mut st, "r2").unwrap(), "a.b");
     assert_eq!(reply::take_pending(&mut st, "r2").unwrap_err().1, "run r2 is already finished");
     assert_eq!(reply::take_pending(&mut st, "r1").unwrap_err().1, "run r1 is already finished");
