@@ -23,7 +23,7 @@ void main() {
       ]);
       final backend = NetworkModelBackend(
         model: const NetworkModel(
-          address: 'http://host/v1/',
+          address: 'https://host/v1/',
           id: 'm',
           supportsTools: true,
         ),

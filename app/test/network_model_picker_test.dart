@@ -25,6 +25,49 @@ class _PickerClient extends NetworkClient {
 
 void main() {
   testWidgets(
+    'public HTTP shows an HTTPS instruction without sending the key',
+    (tester) async {
+      var clients = 0;
+      final network = NetworkModels(
+        tokens: MemoryTokenStore(),
+        client: () {
+          clients++;
+          return _PickerClient();
+        },
+      );
+      final app = AppState(network: network, memory: () async => null);
+      addTearDown(app.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(CacheThemeId.light),
+          home: ModelsScreen(app: app, memory: 8 << 30),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('add-network-model')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('network-address')),
+        'http://api.openai.com',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('network-key')),
+        'dummy-key',
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('connect-network-model')),
+      );
+      await tester.tap(find.byKey(const ValueKey('connect-network-model')));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Use HTTPS for public model servers'),
+        findsOneWidget,
+      );
+      expect(clients, 0);
+      expect(network.models, isEmpty);
+    },
+  );
+
+  testWidgets(
     'a loaded local model can be chosen from a network model without reloading it',
     (tester) async {
       final network = NetworkModels(

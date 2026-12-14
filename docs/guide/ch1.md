@@ -26,7 +26,7 @@ When the first model reaches the device, Cache says "Ask is on." Tap "Open" to g
 
 An on-device model is about 3 to 5 GB.
 
-To use a network model, open "Models" and tap "Add a network model". Enter the server address (including its port when needed) and an optional API key, then tap "Connect". A bare address uses /v1; include /api for Open WebUI, or another API base path your provider supplies. Cache lists the server's models in this same picker. Tap a model to use it and return to Ask. From Ask, that takes five taps without a key or six with a key, counting field focus, plus typing. No extra screen or confirmation is needed.
+To use a network model, open "Models" and tap "Add a network model". Enter the server address (including its port when needed) and an optional API key, then tap "Connect". A bare address uses HTTPS for public servers and HTTP for local addresses. Public servers require HTTPS. The API path defaults to /v1; include /api for Open WebUI, or another API base path your provider supplies. Cache lists the server's models in this same picker. Tap a model to use it and return to Ask. From Ask, that takes five taps without a key or six with a key, counting field focus, plus typing. No extra screen or confirmation is needed.
 
 Your questions and matching source snippets go to the selected server. Cache runs its own tools, searches and citation checks on your device; it does not use server knowledge bases or server tools. Each server model gets one test request to call a test tool. Models that fail are marked as unsupported and cannot be selected. API keys stay in secure storage and are excluded from sync and exports. Automatic local discovery is not included.
 

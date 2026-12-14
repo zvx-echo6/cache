@@ -29,7 +29,7 @@ class NetworkOps implements OpHandler {
   void _generate(_Generation run, Map model, Map<String, dynamic> request) {
     run.subscription = run.client
         .generate(
-          Uri.parse(model['address'] as String),
+          networkBase(model['address'] as String),
           keys.get(_secretName(model['address'] as String)),
           model['id'] as String,
           request,
@@ -250,6 +250,8 @@ class NetworkOps implements OpHandler {
               'Choose a model that passed the tool check.',
             );
           }
+          // Revalidate saved settings before starting a job or reading its key.
+          networkBase(model['address'] as String);
           if (a['request'] is! Map) {
             throw const CacheSearchException(
               'bad_args',
@@ -280,7 +282,7 @@ class NetworkOps implements OpHandler {
           try {
             final r = await client()
                 .generate(
-                  Uri.parse(model['address'] as String),
+                  networkBase(model['address'] as String),
                   keys.get(_secretName(model['address'] as String)),
                   model['id'] as String,
                   (a['request'] as Map).cast<String, dynamic>(),

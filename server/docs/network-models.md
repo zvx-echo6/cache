@@ -2,6 +2,8 @@
 
 Cache uses OpenAI-compatible `/models` and `/chat/completions` endpoints. A bare server address uses `/v1/`; an explicit base path is preserved, including Open WebUI's `/api/`. HTTP is supported for user-selected local servers. Redirects are refused so an API key cannot follow a redirect to another host. mDNS discovery is deferred.
 
+Public addresses default to HTTPS and explicit public HTTP is refused before a request or API key can be sent. Local addresses default to HTTP; explicit HTTPS is always available. Local means localhost/loopback, RFC 1918, 100.64.0.0/10, IPv4 link-local, IPv6 ULA fc00::/7, IPv6 link-local fe80::/10, and `.local` names. Public DNS names require HTTPS even if they resolve to a private address. Existing saved addresses are revalidated before generation.
+
 The device's existing Ask tool loop owns tools, searches and citation checks. Only the selected model's compute runs upstream. Requests contain messages, Cache's tool schemas and tool choice. The server's generation defaults apply; implementation-specific token-limit and sampling options are omitted so they cannot reject an otherwise tool-capable model. No provider-side files, knowledge bases or tools are requested. Questions and matching source snippets leave the device for the selected server; the connection form states this before connecting.
 
 Every listed model receives exactly one non-streaming test request with `cache_tool_check(value: "cache")`. A valid function call needs a nonempty call ID, the expected function name and JSON arguments matching that schema. Text answers, invalid arguments and tool request rejections leave the model ineligible. There is no substitution for an unsupported model.

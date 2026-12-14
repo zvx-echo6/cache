@@ -115,6 +115,147 @@ class _Bridge implements CoreTransport {
 }
 
 void main() {
+  group('address transport policy', () {
+    for (final host in [
+      'localhost',
+      'LOCALHOST.',
+      '127.0.0.1',
+      '127.255.255.255',
+      '10.0.0.0',
+      '10.255.255.255',
+      '172.16.0.0',
+      '172.31.255.255',
+      '192.168.0.0',
+      '192.168.255.255',
+      '100.64.0.0',
+      '100.127.255.255',
+      '169.254.0.0',
+      '169.254.255.255',
+      '[::1]',
+      '[0:0:0:0:0:0:0:1]',
+      '[fc00::]',
+      '[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]',
+      '[fe80::]',
+      '[febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff]',
+      '[fe80::1%25eth0]',
+      '[::ffff:192.168.1.2]',
+      '[::ffff:127.0.0.1]',
+      'ollama.local',
+      'LLM.LOCAL.',
+    ]) {
+      test('$host permits local HTTP and defaults to it', () {
+        expect(networkBase('$host:1234/api').scheme, 'http');
+        expect(networkBase('http://$host:1234/api').scheme, 'http');
+        expect(networkBase('https://$host:1234/api').scheme, 'https');
+        expect(networkBase('$host:1234/api').port, 1234);
+        expect(networkBase('$host:1234/api').path, '/api/');
+      });
+    }
+    for (final host in [
+      'api.openai.com',
+      'api.openrouter.ai',
+      'host',
+      '8.8.8.8',
+      '126.255.255.255',
+      '128.0.0.0',
+      '9.255.255.255',
+      '11.0.0.0',
+      '172.15.255.255',
+      '172.32.0.0',
+      '192.167.255.255',
+      '192.169.0.0',
+      '100.63.255.255',
+      '100.128.0.0',
+      '169.253.255.255',
+      '169.255.0.0',
+      '0.0.0.0',
+      '255.255.255.255',
+      '[::]',
+      '[2001:4860:4860::8888]',
+      '[2001:4860:4860::8888%25eth0]',
+      '[fbff:ffff::]',
+      '[fe00::]',
+      '[fe7f:ffff::]',
+      '[fec0::]',
+      '[::ffff:8.8.8.8]',
+      'local',
+      'notlocal',
+      'llm.local.example.com',
+      'localhost.example.com',
+      '127.0.0.1.example.com',
+      '2130706433',
+      '0177.0.0.1',
+    ]) {
+      test('$host defaults to HTTPS and refuses explicit public HTTP', () {
+        expect(networkBase('$host:1234/api').scheme, 'https');
+        expect(networkBase('https://$host:1234/api').scheme, 'https');
+        expect(
+          () => networkBase('http://$host:1234/api'),
+          throwsA(
+            isA<NetworkModelException>().having(
+              (e) => e.message,
+              'clear instruction',
+              contains('Use HTTPS'),
+            ),
+          ),
+        );
+      });
+    }
+  });
+
+  test(
+    'public HTTP cannot send a key through any client request entry point',
+    () async {
+      var clients = 0;
+      final client = NetworkClient(
+        client: () {
+          clients++;
+          return MockClient((_) async => throw StateError('must not send'));
+        },
+      );
+      final unsafe = Uri.parse('http://api.openai.com/v1/');
+      await expectLater(
+        client.models(unsafe, 'never-send-key'),
+        throwsA(isA<NetworkModelException>()),
+      );
+      await expectLater(
+        client.checkTools(unsafe, 'never-send-key', 'model'),
+        throwsA(isA<NetworkModelException>()),
+      );
+      for (final streaming in [true, false]) {
+        await expectLater(
+          client.generate(unsafe, 'never-send-key', 'model', {
+            'messages': [],
+          }, stream: streaming).toList(),
+          throwsA(isA<NetworkModelException>()),
+        );
+      }
+      final tokens = MemoryTokenStore();
+      final network = NetworkModels(tokens: tokens, client: () => client);
+      await expectLater(
+        network.connect(unsafe.toString(), 'never-send-key'),
+        throwsA(isA<NetworkModelException>()),
+      );
+      expect(clients, 0, reason: 'reject before constructing an HTTP client');
+      expect(tokens.values, isEmpty);
+    },
+  );
+
+  test('a bare public host sends credentials only over HTTPS', () async {
+    var sent = 0;
+    final client = NetworkClient(
+      client: () => MockClient((r) async {
+        sent++;
+        expect(r.url.scheme, 'https');
+        expect(r.url.host, 'api.openai.com');
+        expect(r.headers['Authorization'], 'Bearer test-key');
+        return http.Response('{"data":[]}', 200);
+      }),
+    );
+    await client.models(networkBase('api.openai.com'), 'test-key');
+    expect(sent, 1);
+  });
+
   test(
     'installed-model fallback skips an unsupported local file and loads an eligible one',
     () async {
@@ -136,7 +277,7 @@ void main() {
       final good = ModelEntry(path: '/models/good.gguf', size: 1);
       app.models = [bad, good];
       const remote = NetworkModel(
-        address: 'http://host/v1/',
+        address: 'https://host/v1/',
         id: 'remote',
         supportsTools: true,
       );
@@ -165,7 +306,7 @@ void main() {
         ),
       );
       const model = NetworkModel(
-        address: 'http://host/v1/',
+        address: 'https://host/v1/',
         id: 'm',
         supportsTools: true,
       );
@@ -440,7 +581,7 @@ void main() {
         isNot(contains('test-secret')),
       );
       expect(
-        tokens.values[NetworkModels.secretKey('http://host:1234/v1/')],
+        tokens.values[NetworkModels.secretKey('https://host:1234/v1/')],
         'test-secret',
       );
       await network.choose(network.models.firstWhere((m) => !m.supportsTools));
@@ -449,7 +590,7 @@ void main() {
       final restored = NetworkModels(tokens: tokens);
       await restored.load();
       expect(restored.selected?.id, 'good');
-      await network.remove('http://host:1234/v1/');
+      await network.remove('https://host:1234/v1/');
       expect(tokens.values.values, isNot(contains('test-secret')));
     },
   );
@@ -462,7 +603,7 @@ void main() {
       for (final status in [0, 401, 500]) {
         final backend = NetworkModelBackend(
           model: const NetworkModel(
-            address: 'http://host/v1/',
+            address: 'https://host/v1/',
             id: 'm',
             supportsTools: true,
           ),

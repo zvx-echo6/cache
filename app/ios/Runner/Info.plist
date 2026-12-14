@@ -16,8 +16,8 @@
 	<string>6.0</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- The map uses loopback HTTP; network models use the HTTP or HTTPS address chosen by the user. -->
-		<key>NSAllowsArbitraryLoads</key>
+		<!-- The map reads tiles from the app's own tile server on 127.0.0.1. -->
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
