@@ -184,9 +184,13 @@ void main() {
     w.done(w.filed);
     await tester.pumpWidget(app(panes()));
     await settle(tester);
-    for (final k in ['library-bookshelves', 'shelf-500', 'shelf-530', 'book-water']) {
+    for (final k in ['library-bookshelves', 'shelf-500', 'shelf-530']) {
       await tapKey(tester, k);
     }
+    final details = find.byTooltip('Book details for ${w.shelves.book('water')!.title}');
+    await tester.ensureVisible(details);
+    await tester.tap(details);
+    await settle(tester);
     expect(find.text('Filed in 530 Water treatment'), findsOneWidget);
     expect(w.state.byId('filed')!.noteSeen, isTrue);
   });
