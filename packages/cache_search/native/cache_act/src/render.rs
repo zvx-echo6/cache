@@ -1,5 +1,5 @@
-//! What the model sees: the `act` tool's description and schema (docs/ACTIONS.md, "What the model sees"). The model is trained
-//! on this exact text; do not change it without new captures.
+//! The model-visible `act` schema. Its installed action IDs, signatures and
+//! confirmation markers follow the format in docs/ACTIONS.md.
 
 use crate::def::{ActionDef, Effect, Kind};
 use serde_json::{json, Value};
@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 /// At most this many actions are listed.
 pub const MAX_LISTED: usize = 40;
 
-pub const HEADER: &str = "Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:";
+pub const HEADER: &str = "Run a listed app action when the person needs that operation. Use the evidence tools for outside facts. (confirm) requires a tap. * = required. Actions:";
 
 /// `places.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)`
 pub fn line(d: &ActionDef) -> String {

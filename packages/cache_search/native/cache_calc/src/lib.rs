@@ -145,7 +145,7 @@ impl Tool for CalculateTool {
     fn schema(&self) -> Option<Value> {
         Some(json!({"type": "function", "function": {
             "name": "calculate",
-            "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.",
+            "description": "Compute an exact result from known numbers, units or dates. Get missing reference facts from the library first. Give an expression such as 12 gallons * 18 mpg, 98.6 degF to degC, or today + 30 days. Quote the result.",
             "parameters": {"type": "object", "properties": {
                 "expression": {"type": "string", "minLength": 1, "maxLength": 300,
                                "description": "Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(CalculateTool.name(), "calculate");
         assert_eq!(
             serde_json::to_string(&CalculateTool.schema().unwrap()).unwrap(),
-            r#"{"type":"function","function":{"name":"calculate","description":"Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.","parameters":{"type":"object","properties":{"expression":{"type":"string","minLength":1,"maxLength":300,"description":"Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},"required":["expression"],"additionalProperties":false}}}"#
+            r#"{"type":"function","function":{"name":"calculate","description":"Compute an exact result from known numbers, units or dates. Get missing reference facts from the library first. Give an expression such as 12 gallons * 18 mpg, 98.6 degF to degC, or today + 30 days. Quote the result.","parameters":{"type":"object","properties":{"expression":{"type":"string","minLength":1,"maxLength":300,"description":"Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},"required":["expression"],"additionalProperties":false}}}"#
         );
     }
 

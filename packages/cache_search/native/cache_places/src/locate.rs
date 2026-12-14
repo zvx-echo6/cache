@@ -40,7 +40,7 @@ impl Tool for LocateTool {
     fn schema(&self) -> Option<Value> {
         Some(json!({"type": "function", "function": {
             "name": "locate",
-            "description": "Where a place is (or where the phone is now): coordinates and the nearest town. Use for \"where am I\" or \"what are the coordinates of X\". A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+            "description": "Find coordinates and the nearest town for a named place or the device. Use nearby for a list or navigate for a trip. Read a numbered place for its linked article.",
             "parameters": {"type": "object", "properties": {
                 "place": {"type": "string", "minLength": 1, "maxLength": 300,
                           "description": "Place name. Omit for the phone's current location."},

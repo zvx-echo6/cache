@@ -32,7 +32,7 @@ const READ_MAX_CHARS: i32 = 6000;
 /// The schema of `search`, verbatim from docs/TOOLS.md.
 const SEARCH_SCHEMA: &str = r#"{"type": "function", "function": {
   "name": "search",
-  "description": "Search the offline library and reference articles (encyclopedias, manuals, medical and how-to guides) on this phone. Returns up to 5 numbered results. Use it before answering any question about facts or how to do something.",
+  "description": "Search offline articles and manuals for facts, methods and reference values. Returns up to 5 numbered results. Use other tools for calculations, locations or current conditions.",
   "parameters": {"type": "object", "properties": {
     "query": {"type": "string", "minLength": 1,
               "description": "What to search for, in plain words."}},
@@ -41,7 +41,7 @@ const SEARCH_SCHEMA: &str = r#"{"type": "function", "function": {
 /// The schema of `read`, verbatim from docs/TOOLS.md.
 const READ_SCHEMA: &str = r#"{"type": "function", "function": {
   "name": "read",
-  "description": "Open the full text of one numbered result when its snippet is not enough.",
+  "description": "Read a numbered source when its snippet leaves a question unanswered. Skip if the snippet already supplies the evidence.",
   "parameters": {"type": "object", "properties": {
     "n": {"type": "integer", "minimum": 1,
           "description": "The number of a result shown earlier in this conversation, e.g. 2 for [2]."}},

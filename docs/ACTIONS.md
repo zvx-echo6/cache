@@ -51,7 +51,7 @@ installed, with the reason, and the module's other actions still load.
 One tool, `act`, whose description lists every installed action, one line each, in module order and then the module's own order:
 
 ```
-Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:
+Run a listed app action when the person needs that operation. Use the evidence tools for outside facts. (confirm) requires a tap. * = required. Actions:
 places.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)
 places.list() - The user's saved places.
 home.source_switch(source:wildfires|alerts|weather*, on:boolean*) - Turn a Home data source on or off. (confirm)

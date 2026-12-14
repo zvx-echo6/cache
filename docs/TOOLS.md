@@ -59,7 +59,7 @@ known, into the system prompt. When the location is known, tools that take a pla
 ```json
 {"type": "function", "function": {
   "name": "search",
-  "description": "Search the offline library and reference articles (encyclopedias, manuals, medical and how-to guides) on this phone. Returns up to 5 numbered results. Use it before answering any question about facts or how to do something.",
+  "description": "Search offline articles and manuals for facts, methods and reference values. Returns up to 5 numbered results. Use other tools for calculations, locations or current conditions.",
   "parameters": {"type": "object", "properties": {
     "query": {"type": "string", "minLength": 1,
               "description": "What to search for, in plain words."}},
@@ -86,7 +86,7 @@ finds and the assistant does not (decided for 1.1). Captions inside a ZIM are se
 ```json
 {"type": "function", "function": {
   "name": "read",
-  "description": "Open the full text of one numbered result when its snippet is not enough.",
+  "description": "Read a numbered source when its snippet leaves a question unanswered. Skip if the snippet already supplies the evidence.",
   "parameters": {"type": "object", "properties": {
     "n": {"type": "integer", "minimum": 1,
           "description": "The number of a result shown earlier in this conversation, e.g. 2 for [2]."}},
@@ -140,7 +140,7 @@ followed, and the first ZIM that has it is used. The conversation keeps each num
 ```json
 {"type": "function", "function": {
   "name": "navigate",
-  "description": "Plan a route to a named place (to) or the nearest place of a type (to_type), using the offline maps on this phone. Omit from to start at the phone's current location. Returns matched places with their coordinates, distance, travel time, the direction from the start, traffic (null when there is no traffic data) and warnings for a brief summary. The app provides Open navigation for this exact route; Maps handles the map and turn-by-turn directions. Do not invent turns or navigation links. to_matched may include about and wikipedia; read the result's number to open the destination's article.",
+  "description": "Plan a trip on offline maps. Use nearby to list places or locate for coordinates alone. Report the returned route and warnings. Maps shows turns; never invent turns or links. Read a numbered destination for its linked article.",
   "strict": true,
   "parameters": {"type": "object", "properties": {
     "from": {"type": "string", "maxLength": 300,
@@ -401,7 +401,7 @@ model it can omit `from`.
 ```json
 {"type": "function", "function": {
   "name": "nearby",
-  "description": "List the nearest places of one kind, without directions. Use navigate instead when the person wants to go there. A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+  "description": "List the closest places in an installed category. For a trip use navigate. Read a numbered place for its linked article.",
   "parameters": {"type": "object", "properties": {
     "category": {"type": "string",
                  "enum": ["emergency_room", "hospital", "urgent_care", "pharmacy", "fuel", "police", "fire_station", "campground", "trailhead", "water", "shelter"]},
@@ -572,7 +572,7 @@ same files. Private layers are shown like the rest.
 ```json
 {"type": "function", "function": {
   "name": "locate",
-  "description": "Where a place is (or where the phone is now): coordinates and the nearest town. Use for \"where am I\" or \"what are the coordinates of X\". A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+  "description": "Find coordinates and the nearest town for a named place or the device. Use nearby for a list or navigate for a trip. Read a numbered place for its linked article.",
   "parameters": {"type": "object", "properties": {
     "place": {"type": "string", "minLength": 1, "maxLength": 300,
               "description": "Place name. Omit for the phone's current location."},
@@ -615,7 +615,7 @@ Schema as the app builds it (example with three installed sources):
 ```json
 {"type": "function", "function": {
   "name": "live_data",
-  "description": "Downloaded live data for a place. Data is downloaded while online and expires. Sources on this phone: weather = weather forecast, current conditions, hourly and daily; alerts = active emergency alerts and evacuation levels; fuel_prices = fuel prices by area and station. Set when to read one period: today, tonight, tomorrow, a weekday name, a date YYYY-MM-DD, or next_days (with days).",
+  "description": "Read dated observations or forecasts for a place when a listed source covers the requested subject. Downloads expire. Use search for general guidance. Installed sources: weather = weather forecast, current conditions, hourly and daily; alerts = active emergency alerts and evacuation levels; fuel_prices = fuel prices by area and station. Set when to read one period: today, tonight, tomorrow, a weekday name, a date YYYY-MM-DD, or next_days (with days).",
   "parameters": {"type": "object", "properties": {
     "source": {"type": "string", "enum": ["weather", "alerts", "fuel_prices"],
                "description": "Which source to read."},
@@ -787,7 +787,7 @@ behaviour generalises to sources added later.
 ```json
 {"type": "function", "function": {
   "name": "calculate",
-  "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.",
+  "description": "Compute an exact result from known numbers, units or dates. Get missing reference facts from the library first. Give an expression such as 12 gallons * 18 mpg, 98.6 degF to degC, or today + 30 days. Quote the result.",
   "parameters": {"type": "object", "properties": {
     "expression": {"type": "string", "minLength": 1, "maxLength": 300,
                    "description": "Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},
@@ -857,7 +857,7 @@ tool definition or retraining. The contract with the app (definitions, the confi
 ```json
 {"type": "function", "function": {
   "name": "act",
-  "description": "Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\nplaces.list() - The user's saved places.",
+  "description": "Run a listed app action when the person needs that operation. Use the evidence tools for outside facts. (confirm) requires a tap. * = required. Actions:\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\nplaces.list() - The user's saved places.",
   "parameters": {"type": "object", "properties": {
     "action": {"type": "string"},
     "fields": {"type": "object"}},
@@ -921,7 +921,7 @@ calls.
 ```json
 {"type": "function", "function": {
   "name": "web_search",
-  "description": "Search the web. Only for what the offline library cannot answer or for current information (news, prices, recent events). Search the offline library first.",
+  "description": "Search the web. Use it for current facts outside the installed feeds or gaps in offline evidence. Skip it when local sources answer the question.",
   "parameters": {"type": "object", "properties": {
     "query": {"type": "string", "minLength": 1,
               "description": "What to search for, in plain words."}},

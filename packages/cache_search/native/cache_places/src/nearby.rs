@@ -145,7 +145,7 @@ impl Tool for NearbyTool {
         let list: Vec<String> = cats.iter().map(|(id, _, d)| format!("{id} = {}", d.trim().trim_end_matches('.'))).collect();
         Some(json!({"type": "function", "function": {
             "name": "nearby",
-            "description": "List the nearest places of one kind, without directions. Use navigate instead when the person wants to go there. A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+            "description": "List the closest places in an installed category. For a trip use navigate. Read a numbered place for its linked article.",
             "parameters": {"type": "object", "properties": {
                 "category": {"type": "string", "enum": ids, "description": format!("Kind of place. {}.", list.join("; "))},
                 "near": {"type": "string", "minLength": 1, "maxLength": 200,

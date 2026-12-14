@@ -445,7 +445,8 @@ fn schema_is_built_from_the_installed_definitions() {
     assert_eq!(f["name"], "live_data");
     assert_eq!(f["parameters"]["properties"]["source"]["enum"], json!(["alerts", "weather"]));
     let d = f["description"].as_str().unwrap();
-    assert!(d.starts_with("Downloaded live data for a place. Data is downloaded while online and expires. Sources on this phone: alerts = active emergency alerts"), "{d}");
+    assert!(d.starts_with("Read dated observations or forecasts for a place"), "{d}");
+    assert!(d.contains("Installed sources: alerts = active emergency alerts"), "{d}");
     assert!(d.contains("; weather = weather forecast"), "{d}");
     assert!(d.ends_with(". Set when to read one period: today, tonight, tomorrow, a weekday name, a date YYYY-MM-DD, or next_days (with days)."), "{d}");
     let p = &f["parameters"]["properties"];
