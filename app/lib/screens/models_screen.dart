@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
+import 'network_model_form.dart';
 import '../models/model_downloads.dart';
 import '../models/recommendations.dart';
 import '../theme.dart';
@@ -21,14 +22,16 @@ String _size(int bytes) {
 /// Opens the model chooser (from the Ask top bar and the Home model card).
 void openModels(BuildContext context, AppState app) {
   app.refreshModels();
-  Navigator.of(context).push(MaterialPageRoute(builder: (_) => ModelsScreen(app: app)));
+  Navigator.of(context).push(MaterialPageRoute(builder: (_) => ModelsScreen(app: app, closeAfterNetworkSelection: true)));
 }
 
 /// The model chooser. It leads with the recommended models (each with its size and whether it fits this phone; a tap
 /// downloads it), then "Search Hugging Face" and "Choose a file…", then the models already on this phone. No model is ever
 /// chosen for the user.
 class ModelsScreen extends StatefulWidget {
-  const ModelsScreen({super.key, required this.app, this.recommended, this.memory});
+  const ModelsScreen({super.key, required this.app, this.recommended, this.memory, this.closeAfterNetworkSelection = false});
+
+  final bool closeAfterNetworkSelection;
 
   final AppState app;
 
@@ -91,6 +94,20 @@ class _ModelsScreenState extends State<ModelsScreen> {
                 child: ListView(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                   children: [
+                    NetworkModelForm(models: app.network),
+                    for (final m in app.network.models)
+                      ListTile(
+                        key: ValueKey('network-${m.key}'),
+                        enabled: m.supportsTools,
+                        title: Text(m.id),
+                        subtitle: Text('${m.address}\n${!m.supportsTools ? "Not supported: Cache needs a model that can use tools" : app.network.selected?.key == m.key ? "Active" : "Tap to use"}'),
+                        isThreeLine: true,
+                        onTap: m.supportsTools ? () async {
+                          await app.network.choose(m);
+                          if (context.mounted && widget.closeAfterNetworkSelection) Navigator.of(context).pop();
+                        } : null,
+                        trailing: IconButton(tooltip: 'Remove server', icon: const Icon(Icons.delete_outline), onPressed: () => app.network.remove(m.address)),
+                      ),
                     if (downloads != null && _recommended.models.isNotEmpty) ...[
                       const GroupLabel('Recommended'),
                       Padding(
@@ -251,7 +268,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
 
   Widget _tile(BuildContext context, ModelEntry m) {
     final k = context.t;
-    final isActive = app.active?.path == m.path;
+    final isActive = app.network.selected == null && app.active?.path == m.path;
     final isLoading = app.loading?.path == m.path;
     final unsupported = app.isUnsupported(m);
     String status;

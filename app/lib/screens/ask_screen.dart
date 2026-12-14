@@ -219,7 +219,7 @@ class _AskScreenState extends State<AskScreen> {
   /// when a load failed, it stays off.
   bool get _sendable {
     final app = widget.app;
-    return app.active != null || (app.failed == null && (app.resting != null || app.loading != null));
+    return app.network.selected != null || app.active != null || (app.failed == null && (app.resting != null || app.loading != null));
   }
 
   /// In the browser, with the location on but blocked there, shows the same "Allow location in your browser" dialog the map shows. The
@@ -325,6 +325,7 @@ class _AskScreenState extends State<AskScreen> {
   /// The model name's menu: the model and the memory it takes, Switch model, Unload (frees the memory), Manage models.
   Future<void> _modelMenu() async {
     final app = widget.app;
+    if (app.network.selected != null) { _openModels(); return; }
     final choice = await showFittedSheet<String>(
       context: context,
       showDragHandle: true,
@@ -345,12 +346,12 @@ class _AskScreenState extends State<AskScreen> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: Text(
-                  a == null ? 'No model loaded' : '${app.headerName(a)} · loaded · about ${formatBytes(a.size)} of memory',
+                  app.network.selected?.id ?? (a == null ? 'No model loaded' : '${app.headerName(a)} · loaded · about ${formatBytes(a.size)} of memory'),
                   key: const ValueKey('model-menu-head'),
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: k.text),
                 ),
               ),
-              if (app.models.length > 1 || (a == null && app.models.isNotEmpty)) item('switch', 'Switch model…', key: 'model-menu-switch'),
+              if (app.network.models.isNotEmpty || app.models.length > 1 || (a == null && app.models.isNotEmpty)) item('switch', 'Switch model…', key: 'model-menu-switch'),
               if (a != null) item('unload', 'Unload: free the memory', color: k.emergency, key: 'model-menu-unload'),
               item('manage', 'Manage models', key: 'model-menu-manage'),
               const SizedBox(height: 8),
@@ -362,6 +363,7 @@ class _AskScreenState extends State<AskScreen> {
     if (!mounted) return;
     switch (choice) {
       case 'switch':
+        if (app.network.models.isNotEmpty) { _openModels(); return; }
         final m = await showFittedSheet<ModelEntry>(
           context: context,
           showDragHandle: true,
@@ -436,16 +438,17 @@ class _AskScreenState extends State<AskScreen> {
           listenable: widget.app,
           builder: (context, _) {
             final app = widget.app;
-            final name = app.loading != null
+            final name = app.network.selected?.id ?? (app.loading != null
                 ? 'Loading…'
                 : app.active != null
                 ? app.headerName(app.active!)
                 : app.resting != null && app.failed == null
                 ? app.headerName(app.resting!)
-                : 'No model';
+                : 'No model');
             return InkWell(
               key: const ValueKey('model-name'),
-              onTap: _modelMenu,
+              onTap: _openModels,
+              onLongPress: _modelMenu,
               borderRadius: BorderRadius.circular(12),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
@@ -459,7 +462,7 @@ class _AskScreenState extends State<AskScreen> {
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w600,
-                          color: app.active == null && app.loading == null && !(app.resting != null && app.failed == null)
+                          color: app.network.selected == null && app.active == null && app.loading == null && !(app.resting != null && app.failed == null)
                               ? k.warning
                               : k.text,
                         ),
@@ -605,6 +608,8 @@ class _AskScreenState extends State<AskScreen> {
   Widget? _fixLine(BuildContext context) {
     final app = widget.app;
     final k = context.t;
+    if (app.network.notice != null) return Padding(padding: const EdgeInsets.all(12), child: Text(app.network.notice!, key: const ValueKey('network-model-notice')));
+    if (app.network.selected != null) return null;
     if (!widget.readOnly && app.started && app.active == null && app.failed == null) {
       final loading = app.loading;
       if (loading != null) return _loadBar(k, 'Loading ${app.plainName(loading)}…', null, null, key: const ValueKey('ask-loading'));

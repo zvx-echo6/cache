@@ -35,7 +35,7 @@ void main() {
     });
     await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: AskScreen(app: app, chat: chat)));
     await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('model-name')));
+    await tester.longPress(find.byKey(const ValueKey('model-name')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('model-menu-unload')));
     await tester.pumpAndSettle();
