@@ -1,9 +1,17 @@
 use super::*;
 use cache_store::keys::SecretKey;
+#[path = "roster_page_tests.rs"]
+mod roster_page_tests;
 use std::path::Path;
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
+
+#[path = "join_suffix_tests.rs"]
+mod join_suffix_tests;
+
+#[path = "rotation_suffix_tests.rs"]
+mod rotation_suffix_tests;
 
 fn engine(dir: &Path) -> SyncEngine {
     let cfg = serde_json::from_value(json!({
@@ -51,7 +59,7 @@ fn rename_many(host: &SyncEngine, id: GroupId, count: usize, approver: Option<&S
 fn admit(host: &SyncEngine, id: GroupId, member: &SecretKey, rid: [u8; 64], approver: Option<&SecretKey>) -> Vec<u8> {
     let p = head(host, id);
     let approval = approver.map(|by| Approval::sign(by, id, ApprovalKind::Add, Some(member.public()), "", 0, p.version, "admission"));
-    host.inner.admit(id, member.public(), rid, member.sign(&rid).to_bytes(), "", None, approval.as_ref(), None).unwrap().0
+    host.inner.admit(id, member.public(), rid, member.sign(&rid).to_bytes(), "", None, approval.as_ref(), None, JoinRange::default()).unwrap().0
 }
 
 fn reply(host: &SyncEngine, asker: &PublicKey, body: Value) -> Vec<u8> {
@@ -60,6 +68,33 @@ fn reply(host: &SyncEngine, asker: &PublicKey, body: Value) -> Vec<u8> {
 
 fn cursor(id: GroupId, at: &Roster) -> Value {
     json!({"group": hex(&id), "have": {"version": at.version, "hash": hex(&at.hash())}})
+}
+
+/// Collect the actual wire pages, checking their byte budgets and the continuity between them.
+fn read_pages(host: &SyncEngine, asker: &PublicKey, id: GroupId, mut query: Value) -> (Vec<Roster>, Proofs, Vec<usize>) {
+    let mut rows: Vec<Roster> = Vec::new();
+    let mut proofs = Proofs::default();
+    let mut sizes = Vec::new();
+    loop {
+        query["page"] = json!(true);
+        let bytes = reply(host, asker, query);
+        assert!(bytes.len() <= 64 * 1024);
+        sizes.push(bytes.len());
+        let page: Rosters = serde_json::from_slice(&bytes).unwrap();
+        if let (Some(last), Some(first)) = (rows.last(), page.rosters.first()) {
+            assert_eq!(first.parent, last.hash());
+        }
+        proofs.append(page.proofs);
+        let more = page.more;
+        if more {
+            query = cursor(id, page.rosters.last().expect("a continuation must advance"));
+        } else {
+            rows.extend(page.rosters);
+            break;
+        }
+        rows.extend(page.rosters);
+    }
+    (rows, proofs, sizes)
 }
 
 fn join(host: &SyncEngine, receiver: &SyncEngine, id: GroupId, link: bool) {
@@ -115,7 +150,13 @@ fn join_after_removal_and_a_thousand_changes_installs_only_the_new_epoch() {
     let new = current_key(&host, id);
     assert_eq!(new.epoch, old.epoch + 1);
     assert_ne!(new.key, old.key);
-    assert_eq!(receiver.inner.groups.saved.lock().unwrap().get(&id).unwrap().keys.keys(), &[new]);
+    {
+        let saved = receiver.inner.groups.saved.lock().unwrap();
+        let group = saved.get(&id).unwrap();
+        let [received] = group.keys.keys() else { panic!("expected only the new epoch") };
+        assert_eq!((received.epoch, received.key), (new.epoch, new.key));
+        assert!(received.bound_in(&group.chain));
+    }
     let old_request = serde_json::to_vec(&json!({"group": hex(&id), "epoch": old.epoch})).unwrap();
     assert!(host.inner.key_serve(receiver.inner.device.public(), &old_request).is_err());
     receiver.close();
@@ -251,6 +292,7 @@ fn startup_catches_up_a_thousand_changes_and_pulls_the_current_key() {
     let (host, stale) = (engine(&hd), engine(&sd));
     let (id, other, departing) = stale_fixture(&host, &stale);
     let base = head(&stale, id);
+    let held = stale.inner.groups.saved.lock().unwrap().get(&id).unwrap().chain.rosters().len();
     stale.close();
     depart(&host, id, &departing);
     rename_many(&host, id, 999, Some(&other));
@@ -264,16 +306,17 @@ fn startup_catches_up_a_thousand_changes_and_pulls_the_current_key() {
     common::wait("automatic catch-up and key recovery", 180, || {
         let saved = stale.inner.groups.saved.lock().unwrap();
         let g = saved.get(&id).unwrap();
-        g.chain.head() == &target && g.keys.get(key.epoch) == Some(&key)
+        g.chain.head() == &target && g.keys.get(key.epoch).is_some_and(|k| k.key == key.key && k.bound_in(&g.chain))
     });
     assert_eq!(target.version, base.version + 1000);
     let disk = Saved::load(&sd.join("groups.json")).unwrap();
     let g = disk.get(&id).unwrap();
-    assert_eq!(g.chain.rosters().len() as u64, target.version);
-    assert!(g.chain.rosters()[base.version as usize].member(&departing.public()).is_none());
+    assert_eq!(g.chain.rosters().len(), held + 1000);
+    assert!(g.chain.at_version(base.version + 1).unwrap().member(&departing.public()).is_none());
     // This device can in turn serve every missed approval and the actual leave proof.
-    let got: Rosters = serde_json::from_slice(&reply(&stale, &host.inner.device.public(), cursor(id, &base))).unwrap();
-    assert_eq!((got.proofs.leaves.len(), got.proofs.approvals.len()), (1, 999));
+    let (rows, proofs, sizes) = read_pages(&stale, &host.inner.device.public(), id, cursor(id, &base));
+    assert_eq!((rows.len(), proofs.leaves.len(), proofs.approvals.len()), (1000, 1, 999));
+    assert!(sizes.len() > 1);
     host.close();
     stale.close();
 }
@@ -291,13 +334,13 @@ fn catch_up_includes_removal_and_rejects_a_roster_signed_by_the_former_admin() {
     let concurrent = base.next(&base.name, base.epoch, base.members.clone(), &departing, base.t + 1);
     depart(&host, id, &departing);
     rename_many(&host, id, 70, Some(&other));
-    let got: Rosters = serde_json::from_slice(&reply(&host, &stale_id, cursor(id, &base))).unwrap();
+    let (rosters, proofs, _) = read_pages(&host, &stale_id, id, cursor(id, &base));
     host.close();
     let stale = engine(&stale_dir);
-    let first = &got.rosters[0];
+    let first = &rosters[0];
     assert_eq!((first.version, first.parent), (base.version + 1, base.hash()));
     assert!(first.member(&departing.public()).is_none());
-    stale.inner.adopt_rosters(id, &got.rosters, &got.proofs).unwrap();
+    stale.inner.adopt_rosters(id, &rosters, &proofs).unwrap();
     let current = head(&stale, id);
     let unauthorized = current.next(&current.name, current.epoch, current.members.clone(), &departing, current.t + 1);
     let error = stale.inner.adopt_rosters(id, &[unauthorized], &Proofs::default()).unwrap_err();
@@ -329,11 +372,15 @@ fn measures_a_thousand_six_member_versions_on_disk_and_in_the_full_reply() {
     let disk: Value = serde_json::from_slice(&raw).unwrap();
     let chain = &disk["groups"][0]["chain"];
     assert_eq!(chain["rosters"].as_array().unwrap().len(), 1000);
-    let wire = reply(&host, &other.public(), json!({"group": hex(&id)}));
-    let got: Rosters = serde_json::from_slice(&wire).unwrap();
-    assert_eq!(got.rosters.len(), 1000);
-    assert!(got.rosters.iter().all(|r| r.members.len() == 6));
-    assert_eq!(got.proofs.approvals.len(), 999);
-    println!("six_member_history versions=1000 chain_bytes={} groups_json_bytes={} full_reply_bytes={}", serde_json::to_vec(chain).unwrap().len(), raw.len(), wire.len());
+    let (rows, proofs, sizes) = read_pages(&host, &other.public(), id, json!({"group": hex(&id)}));
+    assert_eq!(rows.len(), 1000);
+    assert!(rows.iter().all(|r| r.members.len() == 6));
+    assert_eq!(proofs.approvals.len(), 999);
+    let legacy = reply(&host, &other.public(), json!({"group": hex(&id)}));
+    let suffix: Rosters = serde_json::from_slice(&legacy).unwrap();
+    assert!(legacy.len() <= 64 * 1024 && suffix.rosters.len() < rows.len());
+    assert_eq!(suffix.rosters.last(), rows.last());
+    println!("six_member_history versions=1000 chain_bytes={} groups_json_bytes={} catchup_pages={} total_reply_bytes={} largest_page_bytes={} legacy_reply_bytes={} legacy_versions={}",
+        serde_json::to_vec(chain).unwrap().len(), raw.len(), sizes.len(), sizes.iter().sum::<usize>(), sizes.iter().max().unwrap(), legacy.len(), suffix.rosters.len());
     host.close();
 }

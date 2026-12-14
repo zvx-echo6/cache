@@ -841,7 +841,7 @@ fn any_member_leaves_and_an_older_groups_only_admin_makes_the_others_equal_first
     wait("B and C hold the group", 60, || [&b, &c].iter().all(|x| group_of(x, &g).is_some_and(|y| y["version"] == 3)));
     assert_eq!(group_of(&b, &g).unwrap()["admin"], false);
     assert_eq!(keys_of(&a, &g).len(), 1);
-    // A leaves at once: it first makes B and C admins (version 4), then B takes the note and signs the roster without A (version 5).
+    // A promotes B and C at version 4. Whichever admin accepts the leave signs version 5 and rotates the key.
     call(&a, "group_leave", json!({"group": g}));
     assert!(group_of(&a, &g).is_none());
     converged(&[(&b, "B"), (&c, "C")], &g, 5, 2);
@@ -849,7 +849,7 @@ fn any_member_leaves_and_an_older_groups_only_admin_makes_the_others_equal_first
         assert!(head(x, &g)["members"].as_array().unwrap().iter().all(|m| m["admin"] == true && m["dev"] != a_id.as_str()), "{who}: all admins, A gone");
     }
     assert_eq!(head(&b, &g)["epoch"], 1);
-    wait("C holds the epoch 1 key", 120, || key_at(&c, &g, 1).is_some());
+    wait("both remaining admins hold the epoch 1 key", 120, || [&b, &c].iter().all(|x| key_at(x, &g, 1).is_some()));
     assert_eq!(key_at(&b, &g, 1).unwrap(), key_at(&c, &g, 1).unwrap());
     wait("C told A left", 60, || left_event(&c, &g, &a_id));
     assert!(kinds_of(&c, &g).iter().any(|k| k == "left") && !kinds_of(&c, &g).iter().any(|k| k == "removed"), "a leave is not a removal: {:?}", kinds_of(&c, &g));

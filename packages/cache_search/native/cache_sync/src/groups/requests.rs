@@ -177,6 +177,11 @@ pub(super) struct Request {
     /// the removal is made only while it stands: a member that left and came back since is not removed by it. None from an older Cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_since: Option<u64>,
+    /// Roster named by the invite, so a legacy poll after a restart gets its exact proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster: Option<cache_groups::roster::Hash>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pages: bool,
 }
 
 /// What a device keeps of its own side of the groups across a restart (`group-local.json`): the requests it made and waits on, the groups it
@@ -420,6 +425,8 @@ impl Inner {
             consent: None,
             held: None,
             member_since: None,
+            roster: None,
+            pages: false,
         }
     }
 
@@ -489,7 +496,7 @@ impl Inner {
     /// one asked about. Gives the answer the joiner is polled with: `wait`, `rejected`, `expired`, or (approved) the rosters and the key.
     /// A Nearby add that no other member could answer (the inviting member is alone) goes straight in.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn request_for_join(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, kind: ReqKind) -> Result<Vec<u8>> {
+    pub(super) fn request_for_join(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, kind: ReqKind, range: JoinRange) -> Result<Vec<u8>> {
         let me = self.device.public();
         self.expire_requests();
         let head = {
@@ -506,7 +513,7 @@ impl Inner {
             // changes. Looked at again under the lock the answer is made under: a device removed meanwhile is not added back, it asks
             // like any other.
             let by = self.groups.requests.lock().unwrap().iter().rfind(|r| r.host == me.to_string() && r.dev == dev.to_string() && r.group == hex(&gid) && r.state == ReqState::Approved).and_then(|r| r.by_name.clone());
-            if let Some(reply) = self.group_for_member(gid, &dev, by)? {
+            if let Some(reply) = self.group_for_member(gid, &dev, by, range)? {
                 return Ok(reply);
             }
         }
@@ -522,9 +529,11 @@ impl Inner {
         }
         let targets = if kind == ReqKind::Join { self.others(gid, &[me, dev]) } else { self.approvers(gid, me, None) };
         if kind != ReqKind::Join && targets.is_empty() {
-            return self.admit(gid, dev, rid, vouch, name, None, None, None).map(|r| r.0);
+            return self.admit(gid, dev, rid, vouch, name, None, None, None, range).map(|r| r.0);
         }
         let mut r = self.new_request(gid, kind, &dev_s, name, "");
+        r.roster = range.anchor;
+        r.pages = range.paged;
         r.rid = hex(&rid);
         r.vouch = hex(&vouch);
         {
@@ -542,7 +551,7 @@ impl Inner {
     /// or, for an approved request, the group as it is now. The group is given only to the device the request was made for, and only
     /// while the membership the approval made stands (the same `added_at` and identity) and the admission is not spent: a device that was
     /// removed or left after it is told `expired`, and joining again needs a new request and a new approval.
-    pub(super) fn join_poll(self: &Arc<Self>, id: &str, dev: PublicKey, consent: Option<&str>) -> Result<Vec<u8>> {
+    pub(super) fn join_poll(self: &Arc<Self>, id: &str, dev: PublicKey, consent: Option<&str>, anchor: Option<Anchor>, paged: bool) -> Result<Vec<u8>> {
         let me = self.device.public().to_string();
         self.expire_requests();
         let dev_s = dev.to_string();
@@ -582,7 +591,12 @@ impl Inner {
                     return expired();
                 }
                 let key = g.keys.for_chain(head.epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key"))?;
-                Ok(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by: r.by_name.clone(), proofs: g.proofs_for(g.chain.rosters()), names: names_to_give(g, &self.device.public(), &my_name) })?)
+                let roster = if anchor.is_none() && r.roster.is_none() {
+                    Some(legacy_join_anchor(g, &dev))
+                } else {
+                    join_anchor(g, anchor)?.or(r.roster)
+                };
+                join_pages::reply(g, &dev, JoinRange { anchor: roster, paged }, key, r.by_name.clone(), names_to_give(g, &self.device.public(), &my_name), None)
             }
         }
     }
@@ -616,7 +630,7 @@ impl Inner {
         };
         let Some((gid, a, consent, r)) = held else { return };
         let done = match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
-            (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, Some(&a), Some(&consent)).map(|(_, since)| since),
+            (Ok(rid), Ok(vouch)) => self.admit(gid, dev, rid, vouch, &r.name, None, Some(&a), Some(&consent), JoinRange { anchor: r.roster, paged: r.pages }).map(|(_, since)| since),
             _ => Err(anyhow!("the request does not say who the device is")),
         };
         let mut reqs = self.groups.requests.lock().unwrap();
@@ -674,7 +688,7 @@ impl Inner {
     /// The device that asked withdraws its request (signed by it; see `join_serve`). An open request is closed (`{"withdrawn": true}`),
     /// and the members are told so their cards go. A request answered already is answered as a poll would be: a yes gives the device the
     /// group (which it then leaves), a no or a time-out says so.
-    pub(super) fn withdraw_request(self: &Arc<Self>, id: &str, dev: PublicKey) -> Result<Vec<u8>> {
+    pub(super) fn withdraw_request(self: &Arc<Self>, id: &str, dev: PublicKey, paged: bool) -> Result<Vec<u8>> {
         let me = self.device.public();
         self.expire_requests();
         let dev_s = dev.to_string();
@@ -697,7 +711,7 @@ impl Inner {
                 Some(r)
             }
         };
-        let Some(r) = closed else { return self.join_poll(id, dev, None) };
+        let Some(r) = closed else { return self.join_poll(id, dev, None, None, paged) };
         let Ok(gid) = unhex::<16>(&r.group) else { return Ok(br#"{"withdrawn":true}"#.to_vec()) };
         self.record_activity(gid, &format!("{}_withdrawn", r.kind.prefix()), self.request_data(&r));
         let info = json!({"req": r.id, "kind": r.kind.prefix(), "approve": false, "withdrawn": true, "by": "", "dev": r.dev, "name": r.name, "old": r.old, "host": r.host, "group_name": self.groups.saved.lock().unwrap().get(&gid).map(|g| g.chain.head().name.clone())});
@@ -766,7 +780,7 @@ impl Inner {
                 (ReqKind::Join | ReqKind::Add, Some(dev)) => match (unhex::<64>(&r.rid), unhex::<64>(&r.vouch)) {
                     (Ok(rid), Ok(vouch)) => {
                         let consent = r.consent.as_deref().and_then(|c| unhex::<64>(c).ok()).map(|sig| JoinConsent { group: gid, dev, req: r.id.clone(), sig });
-                        self.admit(gid, dev, rid, vouch, &r.name, None, approval.as_ref(), consent.as_ref()).map(|(_, since)| {
+                        self.admit(gid, dev, rid, vouch, &r.name, None, approval.as_ref(), consent.as_ref(), JoinRange { anchor: r.roster, paged: r.pages }).map(|(_, since)| {
                         // The admission is bound to the membership just made: the device is given the group only while it stands.
                         #[cfg(feature = "test-hooks")]
                         if self.dir.join("group-no-admission-mark").exists() {
@@ -866,7 +880,7 @@ impl Inner {
                         let created = v.get("created").and_then(|x| x.as_u64()).unwrap_or_else(|| self.code_now());
                         let expires = v.get("expires").and_then(|x| x.as_u64()).unwrap_or(created + kind.window()).min(self.code_now() + kind.window());
                         let state = if self.code_now() >= expires { ReqState::Expired } else { ReqState::Pending };
-                        let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created, expires, state, by: None, by_name: None, decided: (state == ReqState::Expired).then_some(expires), answered: None, admitted: None, spent: false, consent: None, held: None, member_since: v.get("since").and_then(|x| x.as_u64()).filter(|_| kind == ReqKind::Remove) };
+                        let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created, expires, state, by: None, by_name: None, decided: (state == ReqState::Expired).then_some(expires), answered: None, admitted: None, spent: false, consent: None, held: None, roster: None, pages: false, member_since: v.get("since").and_then(|x| x.as_u64()).filter(|_| kind == ReqKind::Remove) };
                         reqs.push(r.clone());
                         self.save_requests(&reqs);
                         (state == ReqState::Pending).then_some(r)
@@ -916,7 +930,7 @@ impl Inner {
                         None => {
                             // The question never arrived here: the answer still tells who answered.
                             let now = self.code_now();
-                            let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created: now, expires: now, state: if approve { ReqState::Approved } else { ReqState::Rejected }, by: Some(by.clone()), by_name: self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from)), decided: Some(now), answered: None, admitted: None, spent: false, consent: None, held: None, member_since: None };
+                            let r = Request { id: id.clone(), kind, old: text("old"), host_name: text("host_name"), group: hex(&gid), host: asker.to_string(), dev: text("dev"), rid: String::new(), vouch: String::new(), name: text("name"), created: now, expires: now, state: if approve { ReqState::Approved } else { ReqState::Rejected }, by: Some(by.clone()), by_name: self.shown_name(&by).or_else(|| v.get("by_name").and_then(|x| x.as_str()).map(String::from)), decided: Some(now), answered: None, admitted: None, spent: false, consent: None, held: None, roster: None, pages: false, member_since: None };
                             reqs.push(r.clone());
                             Some(r)
                         }
@@ -1081,7 +1095,15 @@ impl Inner {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
                 let withdrawing = following() == Some(true);
-                let Ok(reply) = inner.join_request(&dest, key, None, false, Some(&id), withdrawing).await else { continue };
+                let reply = match inner.join_request(&dest, key, None, false, Some(&id), withdrawing, anchor()).await {
+                    Ok(reply) => reply,
+                    Err(e) if !withdrawing && e.to_string() == STALE_INVITE => {
+                        inner.note(format!("The group could not be taken in: {e:#}"));
+                        set("expired", None, None);
+                        return;
+                    }
+                    Err(_) => continue,
+                };
                 // Cancelled while the poll was out: the next round withdraws it.
                 let Some(withdrawing_now) = following() else { return };
                 if withdrawing_now && !withdrawing {
