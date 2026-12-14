@@ -10,9 +10,6 @@ import 'package:flutter/foundation.dart';
 
 import 'app_fs.dart';
 import 'chat/model_name.dart';
-import 'chat/model_backend.dart';
-import 'chat/local_llama_backend.dart';
-import 'models/network_models.dart';
 import 'files.dart';
 import 'browse/web/local_files.dart' show UploadCancelled, pickLocalFile, setLeaveWarning;
 import 'models/recommendations.dart' show ModelSettings, RecommendedModels;
@@ -84,38 +81,10 @@ class AppState extends ChangeNotifier {
     Future<BenchOptions> Function()? bench,
     LlamaSession? session,
     ServerModels? server,
-    NetworkModels? network,
   })  : memory = memory ?? readMemory,
         session = session ?? LlamaSession(observe: diagnostics == null ? null : modelDiagnosticObservations(diagnostics)),
         _bench = bench ?? readBenchOptions,
-        _server = server ?? (plat.isWeb ? ServerModels() : null),
-        network = network ?? NetworkModels() {
-    this.network.addListener(_networkChanged);
-  }
-
-  final NetworkModels network;
-  String? _networkSelection;
-  ModelBackend? networkBackend;
-
-  void _networkChanged() {
-    final selected = network.selected;
-    if (_networkSelection != selected?.key) {
-      _networkSelection = selected?.key;
-      networkBackend = selected == null ? null : network.backend(selected, fallback: () async {
-        if (active == null) {
-          final preferred = resting;
-          final candidates = [?preferred, ...models.where((m) => m.path != preferred?.path)];
-          for (final local in candidates) {
-            if (!isUnsupported(local)) await activate(local, keepNetwork: true);
-            if (active != null) break;
-          }
-        }
-        return active == null ? null : LocalLlamaBackend(session, extras: () => activeSettings.requestExtras);
-      });
-      modelGeneration++;
-    }
-    notifyListeners();
-  }
+        _server = server ?? (plat.isWeb ? ServerModels() : null);
 
   /// The bench's launch options (test APK only; off everywhere else), read at each model load.
   final Future<BenchOptions> Function() _bench;
@@ -191,7 +160,7 @@ class AppState extends ChangeNotifier {
 
   /// Ask is available: a chat model is on this device (loaded or not). With none, Cache is search only: Ask leaves the bar and is
   /// greyed in Modules. Before the models folder has been read the answer is not known yet and Ask stays as it was.
-  bool get askAvailable => !started || models.isNotEmpty || network.models.any((m) => m.supportsTools);
+  bool get askAvailable => !started || models.isNotEmpty;
 
   /// "Not now" on Set up Cache's model row: the person chose search only. Kept until undone; a model on the device overrides it.
   bool modelDeclined = false;
@@ -249,7 +218,6 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
-    network.removeListener(_networkChanged);
     _followed?.removeListener(_listArrived);
     super.dispose();
   }
@@ -302,12 +270,6 @@ class AppState extends ChangeNotifier {
     await fs.mkdir(AppRoot.support, '');
     _fs = fs;
     await _readSettings();
-    try {
-      await network.load();
-    } catch (_) {
-      // Secure storage may be unavailable. Local models remain usable; an
-      // attempted connection reports the storage failure in its form.
-    }
 
     if (plat.isWeb) {
       // No model files here: the browser runs no model itself. The chat models are the ones on the server (GET /api/llm/models,
@@ -580,12 +542,8 @@ class AppState extends ChangeNotifier {
 
   /// Loads [entry] and makes it the active model. A model that cannot use tools is marked and not
   /// activated; the previous model (if any) stays active.
-  Future<void> activate(ModelEntry entry, {bool keepNetwork = false}) async {
+  Future<void> activate(ModelEntry entry) async {
     if (loading != null || isUnsupported(entry)) return;
-    if (!keepNetwork && network.selected != null) {
-      await network.choose(null);
-      if (active?.path == entry.path) return;
-    }
     final previous = active;
     resting = null;
     _clearHeld();
@@ -785,7 +743,6 @@ class AppState extends ChangeNotifier {
   /// more than the memory free now ([memory]), it stays resting (Ask shows "No model is loaded" with its Load button), and the log
   /// says why. [force] is the person's own tap on that button: it loads whatever the room.
   Future<void> wake({bool force = false}) async {
-    if (network.selected != null) return;
     await syncServerModel();
     final r = resting;
     if (r == null || active != null || loading != null) return;

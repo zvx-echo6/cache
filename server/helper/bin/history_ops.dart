@@ -155,36 +155,6 @@ class HistoryOps implements OpHandler {
   @override
   Object? handle(String op, Map<String, dynamic> a) {
     switch (op) {
-      case 'history.export':
-        // One JSONL row per completed turn captured by this version. Older
-        // turns have no recorded prompt/schemas and cannot be reconstructed
-        // honestly. No conversation metadata or device identity is exported.
-        final out = StringBuffer();
-        var turns = 0;
-        for (final c in _convs.values) {
-          if (c['deleted'] == true || (a['id'] != null && c['id'] != a['id'])) continue;
-          List? requests;
-          for (final raw in c['messages'] as List) {
-            final row = raw as Map;
-            final m = row['message'] as Map;
-            if (row['inTranscript'] == false && m['cache_training'] is List) {
-              requests = m['cache_training'] as List;
-              continue;
-            }
-            if (requests == null || requests.isEmpty || row['inTranscript'] == false || row['error'] != null || m['role'] != 'assistant' || m['tool_calls'] != null) continue;
-            final last = requests.last as Map;
-            final messages = last['messages'] as List;
-            out.writeln(jsonEncode({
-              'system_prompt': messages.whereType<Map>().where((m) => m['role'] == 'system').map((m) => m['content']).join('\n'),
-              'tools': last['tools'] ?? const [],
-              'messages': [...messages, m],
-              'requests': [for (final r in requests.cast<Map>()) {'messages': r['messages'], 'tools': r['tools'] ?? const []}],
-            }));
-            turns++;
-            requests = null;
-          }
-        }
-        return {'format': 'cache-training-v1', 'turns': turns, 'jsonl': out.toString()};
       case 'history.sync':
         final since = a['since'] is num ? (a['since'] as num).toInt() : 0;
         return {
