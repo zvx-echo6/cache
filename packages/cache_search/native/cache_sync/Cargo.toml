@@ -11,6 +11,7 @@ name = "cache-sync"
 path = "src/bin/cache_sync.rs"
 
 [dependencies]
+cache_temp.workspace = true
 arc-swap = { version = "=1.9.3", optional = true, default-features = false }
 tracing = { version = "=0.1.44", optional = true, default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "=0.3.23", optional = true, default-features = false, features = ["registry"] }

@@ -2422,7 +2422,9 @@ impl Inner {
             ins: self.groups.invites_in.lock().unwrap().iter().filter(|i| i.linked).cloned().collect(),
         };
         let bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
-        let tmp = file.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
+        let guard = cache_temp::Writer::new(&file)?;
+        guard.legacy("group-invites.", ".tmp", false)?;
+        let tmp = guard.path().to_path_buf();
         let mut writer = std::fs::File::create_new(&tmp)?;
         let result = writer.write_all(&bytes);
         drop(writer);

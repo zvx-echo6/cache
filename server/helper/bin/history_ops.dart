@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../../packages/cache_search/lib/src/errors.dart';
+import '../../../packages/cache_search/lib/temporary_file.dart';
 import 'line_protocol.dart';
 
 /// The `history.*` ops: the Ask conversations of Cache for Linux, kept on the server so every tab and browser sees the same list.
@@ -102,14 +103,17 @@ class HistoryOps implements OpHandler {
   }
 
   void _write(File f, Object json) {
+    TemporaryFile? writer;
     try {
       dir.createSync(recursive: true);
-      final tmp = File('${f.path}.$pid.tmp');
+      writer = TemporaryFile.acquireSync(f);
+      writer.recoverLegacy('${f.uri.pathSegments.last}.', '.tmp', pidToken: true);
+      final tmp = writer.file;
       tmp.writeAsStringSync(jsonEncode(json), flush: true);
       tmp.renameSync(f.path);
     } catch (e) {
       throw CacheSearchException('io_error', 'History could not be saved: $e');
-    }
+    } finally { writer?.close(); }
   }
 
   void _save(Map<String, dynamic> c) {

@@ -16,6 +16,7 @@ name = "cache-build"
 path = "src/main.rs"
 
 [dependencies]
+cache_temp.workspace = true
 # PDF text extraction (MuPDF, AGPL-3.0-or-later like Cache). 0.8.0 is the newest release at least two weeks old (2026-06-22).
 # No default features: no JavaScript, system-font scan or Brotli; base14-fonts keeps the standard 14 fonts so PDFs that do not embed
 # Helvetica or Times still load. `tesseract` builds the Tesseract and Leptonica sources MuPDF 1.27.2 carries (Apache-2.0 and

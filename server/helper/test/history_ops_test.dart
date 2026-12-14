@@ -24,7 +24,11 @@ void main() {
   void create(int id, [String title = 'T']) => h.handle('history.create', {'conversation': {'id': id, 'title': title, 'created': 10, 'updated': 10}});
 
   test('create, add messages, rename, and a second helper over the same folder sees it all', () {
+    final history = Directory('${tmp.path}/history')..createSync();
+    final stranded = File('${history.path}/c1.json.2147483647.tmp');
+    if (!Platform.isWindows) stranded.writeAsStringSync('interrupted');
     create(1, 'How?');
+    if (!Platform.isWindows) expect(stranded.existsSync(), isFalse);
     create(1, 'ignored: the id exists');
     expect(h.handle('history.addMessage', {'id': 1, 'message': msg(7), 'updated': 20, 'model': 'M'}), isTrue);
     expect(h.handle('history.addMessage', {'id': 1, 'message': msg(7), 'updated': 30}), isFalse, reason: 'repeat is a no-op');

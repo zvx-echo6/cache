@@ -150,11 +150,19 @@ impl ChildExtractor {
 
     /// A new work folder for one job; it is removed when the value is dropped.
     fn work_dir(&self) -> Result<Work> {
+        // Creation and recovery must share a lock until the new folder owns its
+        // lease; otherwise another extractor can see the not-yet-locked lease.
+        let _coordinator = cache_temp::Writer::external(&self.tmp_dir.join("extract-coordinator"))
+            .map_err(|e| Error::ctx("locking PDF scratch creation", e))?;
+        recover_work(&self.tmp_dir);
         static N: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let dir = self.tmp_dir.join(format!("extract-{}-{}-{nanos}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).map_err(|e| Error::ctx("making a work folder for reading the PDF", e))?;
-        Ok(Work(dir))
+        let lease_path = dir.join(".lease.cache-write-lock");
+        std::fs::write(&lease_path, b"").map_err(|e| Error::ctx("creating the PDF scratch lease", e))?;
+        let lease = cache_temp::Lease::shared(&lease_path).map_err(|e| Error::ctx("locking PDF scratch", e))?;
+        Ok(Work(dir, Some(lease)))
     }
 
     /// Run `job` in the child on `pdf`; the bytes it wrote on success.
@@ -169,6 +177,7 @@ impl ChildExtractor {
         let (input, output) = (dir.join("in.pdf"), dir.join("out.bin"));
         let mut cmd = Command::new(&self.exe);
         cmd.args(&self.args).envs(self.env.iter().map(|(k, v)| (k, v))).env(ENV_IN, &input).env(ENV_OUT, &output).env(ENV_MEM, memory.to_string()).env(ENV_JOB, job).env(ENV_ARG, arg);
+        cmd.env("CACHE_EXTRACT_SCRATCH_LEASE", dir.join(".lease.cache-write-lock"));
         match &self.fault {
             Some(f) => cmd.env(ENV_FAULT, f),
             None => cmd.env_remove(ENV_FAULT),
@@ -209,11 +218,42 @@ impl ChildExtractor {
 }
 
 /// A job's work folder, removed (with the PDF, the result and any OCR scratch file in it) when dropped.
-struct Work(PathBuf);
+struct Work(PathBuf, Option<cache_temp::Lease>);
 
 impl Drop for Work {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(self.1.take());
+        remove_unleased_work(&self.0);
+    }
+}
+
+fn remove_unleased_work(dir: &std::path::Path) {
+    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(dir.join(".lease.cache-write-lock")) else { return };
+    if file.try_lock().is_ok() {
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = file.unlock();
+    }
+}
+
+fn recover_work(root: &std::path::Path) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(token) = name.strip_prefix("extract-") else { continue };
+        let parts: Vec<_> = token.split('-').collect();
+        if parts.len() != 3 || !parts.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) { continue; }
+        if entry.path().join(".lease.cache-write-lock").is_file() {
+            remove_unleased_work(&entry.path());
+        } else if entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a >= Duration::from_secs(86400)) {
+            // Older readers have no lease; preserve a full day of recent work.
+            #[cfg(unix)]
+            {
+                let Some(pid) = parts[0].parse::<i32>().ok().filter(|p| *p > 0) else { continue };
+                // SAFETY: signal zero only probes liveness, never signals a process.
+                if unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) { continue; }
+            }
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -225,6 +265,13 @@ pub fn child_main() -> i32 {
         return 64;
     };
     let output = PathBuf::from(output);
+    let _lease = match std::env::var_os("CACHE_EXTRACT_SCRATCH_LEASE") {
+        Some(path) => match cache_temp::Lease::shared(std::path::Path::new(&path)) {
+            Ok(lease) => Some(lease),
+            Err(_) => return 1,
+        },
+        None => None,
+    };
     #[cfg(unix)]
     {
         if let Some(bytes) = std::env::var(ENV_MEM).ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -295,4 +342,29 @@ fn decode_compressed(b: &[u8]) -> Option<(Vec<u8>, CompressionOutcome)> {
     let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
     let outcome: CompressionOutcome = serde_json::from_slice(b.get(4..4 + n)?).ok()?;
     Some((b[4 + n..].to_vec(), outcome))
+}
+
+#[cfg(test)]
+mod scratch_recovery {
+    use super::*;
+
+    #[test]
+    fn a_new_extraction_preserves_active_work_and_reclaims_an_interrupted_lease() {
+        let root = std::env::temp_dir().join(format!("cache-extract-lease-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let extractor = ChildExtractor::current_exe(root.clone());
+        let live = extractor.work_dir().unwrap();
+        let mut interrupted = extractor.work_dir().unwrap();
+        let orphan = interrupted.0.clone();
+        std::fs::write(orphan.join("in.pdf"), b"partial input").unwrap();
+        drop(interrupted.1.take());
+        std::mem::forget(interrupted); // a dead parent cannot run Work::drop
+        let next = extractor.work_dir().unwrap();
+        assert!(live.0.exists());
+        assert!(!orphan.exists());
+        drop(next);
+        drop(live);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

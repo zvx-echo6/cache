@@ -211,7 +211,7 @@ fn hidden_files(dir: &Path) -> Vec<PathBuf> {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             if e.path().is_dir() {
                 todo.push(e.path());
-            } else if e.file_name().to_string_lossy().starts_with('.') {
+            } else if e.file_name().to_string_lossy().starts_with('.') && !e.file_name().to_string_lossy().ends_with(".cache-write-lock") {
                 out.push(e.path());
             }
         }
@@ -390,7 +390,7 @@ fn a_restart_carries_on_and_clears_what_a_stopped_write_left() {
         wait_state(&e, "a", "paused");
     }
     // As if a write had been cut off: a hidden temp file beside where the tile goes.
-    let junk = t.0.join("tiles/b1/2/000/763/.464.gph.1.0.tmp");
+    let junk = t.0.join("tiles/b1/2/000/763/.464.gph.2147483647.0.tmp");
     std::fs::create_dir_all(junk.parent().unwrap()).unwrap();
     std::fs::write(&junk, b"half a ti").unwrap();
     let e = engine(&t.0, &srv, json!({}));

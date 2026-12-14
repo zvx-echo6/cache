@@ -102,7 +102,7 @@ void main() {
     final f = File('${tmp.path}/settings-sync/.local/state.json');
     expect(f.existsSync(), isTrue);
     expect((jsonDecode(f.readAsStringSync()) as Map)['keys'], {'peer': ['live.key.x', 'search.kagi.key']});
-    expect(Directory('${tmp.path}/settings-sync/.local').listSync().length, 1); // no temp file left
+    expect(Directory('${tmp.path}/settings-sync/.local').listSync().where((e) => !e.path.endsWith('.cache-write-lock')).length, 1); // no temp file left
 
     final other = SettingsLog(dir: '${tmp.path}/settings-sync', device: 'me');
     await other.loadState();

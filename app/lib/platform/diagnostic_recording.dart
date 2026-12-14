@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:cache_search/diagnostics.dart';
 import 'package:cache_search/diagnostic_save.dart';
+import 'package:cache_search/temporary_file.dart';
 import 'package:flutter/widgets.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:share_plus/share_plus.dart';
@@ -37,7 +38,8 @@ Future<void> sharePreparedDiagnosticExport(
 }) async {
   if (!context.mounted) return;
   await directory.create(recursive: true);
-  final scratch = await directory.createTemp('diagnostic-export-');
+  final owner = await TemporaryDirectory.create(directory, 'diagnostic-export-');
+  final scratch = owner.directory;
   try {
     final prepared = await prepareDiagnosticExportFiles(scratch, bundle);
     if (!context.mounted) return;
@@ -65,9 +67,7 @@ Future<void> sharePreparedDiagnosticExport(
       ),
     );
   } finally {
-    if (await scratch.exists()) {
-      await scratch.delete(recursive: true);
-    }
+    await owner.close();
   }
 }
 

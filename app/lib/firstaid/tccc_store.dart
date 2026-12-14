@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:async';
 import 'package:cache_search/diagnostics.dart';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
+import 'package:cache_search/temporary_file.dart';
 import '../app_fs.dart';
 import '../platform.dart' as platform;
 import 'tccc_model.dart';
@@ -120,8 +121,10 @@ class TcccStore {
         } else if (platform.isWindows) {
           // The shared Windows retry helper can delete an old target. Patient records fail closed instead.
           final target = File('${await _fs!.rootPath(AppRoot.support)}/$path');
-          final temp = File('${target.parent.path}/.${copy.id}.${tcccId()}.tmp');
+          final writer = await TemporaryFile.acquire(target);
+          final temp = writer.file;
           try {
+            writer.recoverLegacy('.${copy.id}.', '.tmp');
             await temp.writeAsString(text, flush: true);
             await temp.rename(target.path);
             publication?.end(DiagnosticOutcome.succeeded);
@@ -130,7 +133,7 @@ class TcccStore {
             _tcccFailure(publication, e);
             rethrow;
           } finally {
-            if (await temp.exists()) await temp.delete();
+            writer.close();
           }
         } else {
           await _fs!.writeStringAtomic(AppRoot.support, path, text);

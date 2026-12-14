@@ -3503,6 +3503,11 @@ fn a_declined_linked_invite_stays_gone_and_a_concurrent_offer_survives_restart()
     // An old shared temporary name can remain after an interrupted save. A new save uses its own name.
     let stale_tmp = host_dir.join("group-invites.tmp");
     std::fs::write(&stale_tmp, b"older incomplete save").unwrap();
+    let stranded = host_dir.join("group-invites.0123456789abcdef0123456789abcdef.tmp");
+    std::fs::write(&stranded, b"interrupted random-name save").unwrap();
+    std::fs::File::options().write(true).open(&stranded).unwrap().set_times(
+        std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+    ).unwrap();
     let (decline, keep) = std::thread::scope(|s| {
         let a = s.spawn(|| send(first));
         let b = s.spawn(|| send(second));
@@ -3522,6 +3527,7 @@ fn a_declined_linked_invite_stays_gone_and_a_concurrent_offer_survives_restart()
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0]["invite"], keep);
     assert_eq!(std::fs::read(stale_tmp).unwrap(), b"older incomplete save");
+    assert!(!stranded.exists(), "a later save reclaims old random-name temps");
     guest.close();
     host.close();
 }

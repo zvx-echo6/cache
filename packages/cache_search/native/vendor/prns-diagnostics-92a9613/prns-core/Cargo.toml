@@ -44,7 +44,7 @@ interface-discovery = ["alloc", "dep:rmp"]
 interface-discovery-archive = ["interface-discovery", "std", "dep:serde", "dep:serde_json"]
 # Place fixed-capacity bulk in a caller-chosen heap region (PSRAM) via a custom `Allocator`: pulls the `allocator_api2` backport and unlocks the allocator-generic `FixedHeap*` columns + the `Esp32S3` prepackage. Off by default. Ordinary hosts never link the backport; they use the inline or growable residences.
 external-alloc = ["alloc", "dep:allocator-api2"]
-std = ["alloc", "dep:roaring", "dep:crc32fast", "dep:memchr", "memchr/std"]
+std = ["alloc", "dep:roaring", "dep:crc32fast", "dep:memchr", "memchr/std", "dep:cache_temp"]
 std-sync-host = ["std"]
 tokio-host = ["std"]
 embassy-host = []
@@ -67,6 +67,7 @@ _keyring-vault = ["std", "dep:keyring", "keyring/crypto-rust", "keyring/apple-na
 flash = ["dep:embedded-storage", "dep:embedded-storage-async"]
 
 [dependencies]
+cache_temp = { path = "../../../cache_temp", optional = true }
 tracing = { version = "=0.1.44", optional = true, default-features = false }
 prns-macros = { version = "=0.3.8", git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1" }
 cfg-if = "1.0"

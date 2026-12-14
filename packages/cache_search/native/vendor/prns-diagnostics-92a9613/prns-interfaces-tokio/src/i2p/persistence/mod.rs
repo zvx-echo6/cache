@@ -10,7 +10,7 @@ use prns_core::identity::IdentityHash;
 
 use super::sam::{I2pPrivateDestination, SamValueError};
 use super::supervision::I2pInterfaceName;
-use super::{generate_session_id, I2pSessionIdError};
+use super::I2pSessionIdError;
 
 #[cfg(test)]
 mod tests;
@@ -225,7 +225,14 @@ pub fn persist_destination(
         path: parent.to_path_buf(),
         source,
     })?;
-    let staging = staging_path(key_path)?;
+    let file_name = key_path.as_path().file_name().and_then(|name| name.to_str()).unwrap_or("destination");
+    let writer = cache_temp::Writer::new(key_path.as_path()).and_then(|writer| {
+        writer.legacy(&format!(".{file_name}."), ".tmp", false)?;
+        Ok(writer)
+    }).map_err(|source| I2pDestinationStorageError::CreateStaging {
+        path: key_path.as_path().to_path_buf(), source,
+    })?;
+    let staging = writer.path().to_path_buf();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -271,18 +278,6 @@ pub fn persist_destination(
             })
         }
     }
-}
-
-fn staging_path(key_path: &I2pDestinationKeyPath) -> Result<PathBuf, I2pDestinationStorageError> {
-    let session = generate_session_id().map_err(I2pDestinationStorageError::SessionId)?;
-    let file_name = key_path
-        .as_path()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("destination");
-    Ok(key_path
-        .as_path()
-        .with_file_name(format!(".{file_name}.{}.tmp", session.as_str())))
 }
 
 fn write_and_sync(file: &mut File, value: &[u8]) -> io::Result<()> {

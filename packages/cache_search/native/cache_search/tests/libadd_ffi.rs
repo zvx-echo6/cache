@@ -139,8 +139,15 @@ fn cache_library(snapshot: &Path, settings: &Value, out: &Path) {
 /// Generate the template in `t` and return (snapshot path, settings).
 fn template(t: &TempDir) -> (PathBuf, Value) {
     let out = t.path("cache-library-template.tar");
+    let legacy_tmp = t.path(".cache-library-template.tar.2147483647.tmp");
+    let legacy_work = t.path(".cache-library-template.tar.2147483647.work");
+    std::fs::write(&legacy_tmp, b"partial archive").unwrap();
+    std::fs::create_dir_all(&legacy_work).unwrap();
+    std::fs::write(legacy_work.join("large-scratch"), b"unfinished shard").unwrap();
     let p = run("library_template", json!({"out_path": out.to_str().unwrap()}));
     assert_eq!(p["state"], "done", "{p}");
+    #[cfg(unix)]
+    assert!(!legacy_tmp.exists() && !legacy_work.exists());
     assert_eq!((p["done"].as_u64(), p["total"].as_u64()), (Some(3), Some(3)));
     assert!(libadd::is_gzip(&out).unwrap(), "the template is written compressed");
     let files = tar_files(&out);
@@ -165,7 +172,7 @@ fn template(t: &TempDir) -> (PathBuf, Value) {
     assert!(inner.iter().any(|n| n.starts_with("segments/")), "{inner:?}");
     assert!(!inner.iter().any(|n| n == MANIFEST_FILE), "{inner:?}");
     let left: Vec<_> = std::fs::read_dir(&t.0).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-    assert!(left.iter().all(|n| !n.to_string_lossy().starts_with('.')), "{left:?}");
+    assert!(left.iter().all(|n| !n.to_string_lossy().starts_with('.') || n.to_string_lossy().ends_with(".cache-write-lock")), "{left:?}");
     (snap, settings)
 }
 

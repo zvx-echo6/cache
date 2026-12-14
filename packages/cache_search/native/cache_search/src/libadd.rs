@@ -333,6 +333,7 @@ fn add_tree<W: std::io::Write>(tar: &mut tar::Builder<W>, root: &Path, rel: &Pat
     names.sort_by_key(|e| e.file_name());
     for ent in names {
         let name = ent.file_name();
+        if name.to_string_lossy().ends_with(".cache-write-lock") { continue; }
         let r = rel.join(&name);
         if rel.as_os_str().is_empty() && name == MANIFEST_FILE {
             continue;
@@ -384,8 +385,10 @@ pub fn write_template(out: &Path, progress: &dyn Fn(u64, u64)) -> Result<Outcome
         return Err(Error::bad_json(format!("out_path {} is a folder", out.display())));
     }
     progress(0, TEMPLATE_STEPS);
-    let work = parent.join(format!(".{name}.{}.work", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+    let writer = cache_temp::Writer::new(out).map_err(|e| op("locking template", e))?;
+    writer.legacy(&format!(".{name}."), ".work", true).map_err(|e| op("recovering template work", e))?;
+    writer.legacy(&format!(".{name}."), ".tmp", true).map_err(|e| op("recovering template output", e))?;
+    let work = writer.work();
     let _undo = Undo(Some(work.clone()));
     let shard_dir = work.join("shard");
     make_blank_shard(&shard_dir)?;
@@ -393,7 +396,7 @@ pub fn write_template(out: &Path, progress: &dyn Fn(u64, u64)) -> Result<Outcome
     let snap = work.join(TEMPLATE_SNAPSHOT);
     pack_snapshot(&shard_dir, &snap)?;
     progress(2, TEMPLATE_STEPS);
-    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let tmp = writer.path().to_path_buf();
     let r = (|| -> Result<()> {
         // Written gzip-compressed: the blank snapshot's preallocated files are zeros.
         let f = std::fs::File::create(&tmp).map_err(|e| op(&format!("creating {}", tmp.display()), e))?;

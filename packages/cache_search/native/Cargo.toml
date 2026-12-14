@@ -5,6 +5,7 @@ resolver = "2"
 exclude = ["vendor"]
 
 [workspace.dependencies]
+cache_temp = { path = "cache_temp" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: object fields keep insertion order, so every JSON output has a deliberate field order
 # (the order cache_search.h documents and TOOLS.md shows) instead of alphabetical.

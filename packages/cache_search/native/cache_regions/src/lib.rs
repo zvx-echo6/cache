@@ -442,7 +442,10 @@ fn write_whole(path: &Path, bytes: &[u8], seq: u64) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     std::fs::create_dir_all(parent)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let _ = seq;
+    let writer = cache_temp::Writer::external(path)?;
+    writer.legacy(&format!(".{name}."), ".tmp", true)?;
+    let tmp = writer.path().to_path_buf();
     let res = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -469,14 +472,17 @@ fn sha256_hex(b: &[u8]) -> String {
 
 /// Under a build's tile folder: the paths of the tiles there (without ".gph"); hidden files (temps a stopped write left) go.
 fn scan_tiles(root: &Path, dir: &Path, out: &mut HashSet<String>) {
+    let _ = cache_temp::recover_external(dir);
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
         let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
         if name.starts_with('.') {
-            if m.is_file() {
-                let _ = std::fs::remove_file(&p);
+            // Locks are permanent inodes. New temporary writes are recovered
+            // above under that lock; legacy PID writes must exclude live owners.
+            if let Some((tile, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".gph.")) {
+                let _ = cache_temp::recover_legacy(dir, &format!(".{tile}.gph."), ".tmp", true);
             }
             continue;
         }
@@ -1765,6 +1771,7 @@ impl Regions {
         std::fs::create_dir_all(cfg.dir.join("tiles"))?;
         std::fs::create_dir_all(cfg.dir.join("index"))?;
         // This device's share name, and what an older build's sync conflicts left (share.rs), before anything is opened.
+        share::recover_share(&cfg.dir)?;
         let _ = cache_places::share::share_id(&cfg.dir);
         share::rescue_conflicts(&cfg.dir);
         let mut db = Connection::open(cfg.dir.join("regions.sqlite"))?;

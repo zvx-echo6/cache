@@ -765,6 +765,11 @@ fn a_fetched_index_is_stored_as_a_snapshot() {
     srv.publish_places("p1");
     let t = Tmp::new("snap-fetch");
     let ix = t.0.join("ix");
+    for (kind, build) in [("region-index", "r1"), ("places-index", "p1")] {
+        let stale = ix.join(kind).join(build).join(".build/fetch-2147483647-9");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("index.tsv"), b"unfinished index").unwrap();
+    }
     let e = engine(&t.0, &srv, json!({"indexes_dir": ix}));
     call(&e, "add", json!({"id": "a", "geometry": region_a()}));
     wait_state(&e, "a", "ready");

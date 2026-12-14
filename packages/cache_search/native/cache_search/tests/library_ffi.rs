@@ -594,8 +594,12 @@ fn opening_and_searching_leave_the_shard_files_alone() {
     let f = make_fixture("unchanged");
     assert!(!f.dir.join(MANIFEST_FILE).exists());
     let before = listing(&f.dir);
+    let stranded = f.dir.join(format!("{MANIFEST_FILE}.2147483647.1.tmp"));
+    std::fs::write(&stranded, b"partial manifest").unwrap();
     assert!(before.len() > 5);
     let h = open(&f.dir, Some(settings(default_leave_out(), true)));
+    #[cfg(unix)]
+    assert!(!stranded.exists());
     // the core wrote the manifest: every segment directory listed as active
     let m: Value = serde_json::from_slice(&std::fs::read(f.dir.join(MANIFEST_FILE)).unwrap()).unwrap();
     let segs: Vec<String> = std::fs::read_dir(f.dir.join("segments"))

@@ -78,6 +78,8 @@ impl FileStore {
     ) -> Result<(), FileStoreError> {
         self.ensure_dir()?;
         let final_path = self.path_for(region);
+        let writer = cache_temp::Writer::new(&final_path)?;
+        writer.legacy(&format!(".{}.", region_file_name(region)), ".staging", true)?;
         let staging_path = self.dir.join(format!(
             ".{}.{}.staging",
             region_file_name(region),

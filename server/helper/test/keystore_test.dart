@@ -30,7 +30,11 @@ void main() {
   }
 
   test('set, names, delete; values survive a restart; the file is owner only', () {
+    file.parent.createSync(recursive: true);
+    final stranded = File('${file.parent.path}/.keystore.json.2147483647.tmp');
+    if (!Platform.isWindows) stranded.writeAsStringSync('interrupted');
     keys.handle('keys.set', {'name': 'search.kagi.key', 'value': 'KAGI'});
+    if (!Platform.isWindows) expect(stranded.existsSync(), isFalse);
     keys.handle('keys.set', {'name': 'live.key.fire', 'value': 'F'});
     expect(keys.handle('keys.names', {}), ['live.key.fire', 'search.kagi.key']);
     expect(KeyStore(file).get('search.kagi.key'), 'KAGI');

@@ -22,6 +22,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 cc = "1"
 
 [dependencies]
+cache_temp.workspace = true
 zim = "0.5.0"
 # The passage chunker, shared with the library builder (cs_pdf_chunk).
 cache_chunk = { path = "../../../cache_chunk" }

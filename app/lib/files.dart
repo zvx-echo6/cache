@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:cache_files/temporary_file.dart';
 import 'platform.dart' as plat;
 
 // Small helpers for putting a file in place whole. A file is written under a hidden name next to its real one and renamed
@@ -42,8 +43,9 @@ var _temps = 0;
 /// A hidden temp file next to [target] (same folder, so finishing it is a rename). The time and count keep two writes of
 /// one file, from this isolate or another, from sharing a temp.
 File hiddenTempFor(File target) {
+  TemporaryFile.recoverAtomicTemps(target);
   final name = target.path.split(RegExp(r'[\\/]')).last;
-  return File('${target.parent.path}${Platform.pathSeparator}.$name.${DateTime.now().microsecondsSinceEpoch}-${++_temps}.tmp');
+  return File('${target.parent.path}${Platform.pathSeparator}.$name.pid-$pid-${DateTime.now().microsecondsSinceEpoch}-${++_temps}.tmp');
 }
 
 /// Writes [bytes] to [file] whole: into a hidden temp next to it, flushed to the disk, then renamed over it.

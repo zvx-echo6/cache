@@ -310,6 +310,7 @@ class SettingsRig {
     webSearch.dispose();
     weather.dispose();
     sharing.dispose();
+    maps.dispose();
     await tester.runAsync(() async {
       try {
         await dir.delete(recursive: true);

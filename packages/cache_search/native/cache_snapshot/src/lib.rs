@@ -519,7 +519,7 @@ pub fn stage(
             .flatten()
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| !exclude.contains(&n.as_str()) && n != META_LOCK && n != MANIFEST)
+            .filter(|n| !exclude.contains(&n.as_str()) && n != META_LOCK && n != MANIFEST && !n.ends_with(".cache-write-lock"))
             .collect();
         names.sort();
         let total = names.len() as u64;

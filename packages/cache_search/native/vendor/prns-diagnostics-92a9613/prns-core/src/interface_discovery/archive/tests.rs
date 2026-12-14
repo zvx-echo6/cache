@@ -28,6 +28,20 @@ fn test_path(name: &str) -> PathBuf {
 }
 
 #[test]
+fn an_archive_write_recovers_dead_process_staging() {
+    let dir = test_path("staging-recovery");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(DISCOVERED_INTERFACES_FILE);
+    let old = dir.join(format!(".{DISCOVERED_INTERFACES_FILE}.2147483647.staging"));
+    fs::write(&old, b"interrupted archive").unwrap();
+    super::file::replace_archive_file(&path, b"complete archive").unwrap();
+    #[cfg(unix)]
+    assert!(!old.exists());
+    assert_eq!(fs::read(path).unwrap(), b"complete archive");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn removing_a_discovery_is_persisted() {
     let dir = test_path("remove");
     let path = dir.join(DISCOVERED_INTERFACES_FILE);

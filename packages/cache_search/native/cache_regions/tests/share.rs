@@ -159,14 +159,19 @@ fn the_places_database_is_shared_as_a_snapshot_under_this_devices_name() {
     .unwrap();
     let id = std::fs::read_to_string(t.dir().join(".share-id")).unwrap();
     let snap = t.dir().join("places-share").join(FIXTURE_BUILD).join(format!("{}.sqlite", id.trim()));
+    std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+    let stranded = snap.parent().unwrap().join(format!(".{}.sqlite.tmp2147483647", id.trim()));
+    for ext in ["", "-wal", "-shm", "-journal"] { std::fs::write(format!("{}{ext}", stranded.display()), b"interrupted VACUUM").unwrap(); }
     assert!(!r.share_places_now(Duration::from_secs(3600)), "just written to: not quiet yet");
     assert!(r.share_places_now(Duration::ZERO));
+    #[cfg(unix)]
+    for ext in ["", "-wal", "-shm", "-journal"] { assert!(!Path::new(&format!("{}{ext}", stranded.display())).exists()); }
     assert!(snap.is_file());
     assert!(!r.share_places_now(Duration::ZERO), "unchanged: nothing to write again");
     // a whole database of its own: readable as a pack, with the same tiles, and no log beside it
     let p = cache_places::Pack::open(&snap).unwrap();
     assert_eq!(p.tiles().len(), 2);
-    let names: Vec<String> = std::fs::read_dir(snap.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let names: Vec<String> = std::fs::read_dir(snap.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".cache-write-lock")).collect();
     assert_eq!(names.len(), 1, "{names:?}");
     r.close();
 }

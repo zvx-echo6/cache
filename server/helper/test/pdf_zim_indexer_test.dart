@@ -1,10 +1,12 @@
 import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:test/test.dart';
 
 import '../../../app/lib/pdf/index/pdf_chunk.dart';
 import '../../../app/lib/pdf/index/pdf_index_core.dart';
 import '../bin/pdf_zim_indexer.dart';
+import '../../../packages/cache_search/lib/temporary_file.dart';
 
 /// A stand-in for the core's PDF index calls that records what the run asked of it.
 class FakeCore implements PdfIndexCore {
@@ -85,6 +87,18 @@ ZimPdfList _list(List<String> paths, {String name = 'wiki'}) => ZimPdfList(zimUu
 String _words(int n) => List.generate(n, (i) => 'w$i').join(' ');
 
 void main() {
+  test('a later PDF read reclaims interrupted helper scratch even when starting its reader fails', () async {
+    final root = Directory.systemTemp.createTempSync('pdf-text-recovery-test-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final orphan = Directory('${root.path}/pdf-text-orphan')..createSync();
+    File('${orphan.path}/in.pdf').writeAsStringSync('interrupted input');
+    final lease = TemporaryFile.tryAcquire(File('${orphan.path}/lease'), lockFile: File('${orphan.path}/.lease.cache-write-lock'))!;
+    lease.close();
+    final result = await PdfTextProcess('${root.path}/reader-not-present', root.path).read(Uint8List.fromList([1, 2, 3]), hashOnly: true);
+    expect(result.failed, isTrue);
+    expect(orphan.existsSync(), isFalse);
+    expect(root.listSync().whereType<Directory>(), isEmpty);
+  });
   late FakeCore core;
   late Map<int, PdfTextResult> byLength;
 

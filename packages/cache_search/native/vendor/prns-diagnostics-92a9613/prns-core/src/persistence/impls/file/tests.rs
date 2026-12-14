@@ -248,6 +248,20 @@ fn failed_staging_preserves_the_previous_snapshot() {
 }
 
 #[test]
+fn a_new_store_write_recovers_staging_from_a_dead_process() {
+    let temp = TempDir::new();
+    fs::create_dir_all(&temp.path).unwrap();
+    let region = SnapshotRegion::RemoteControlTargetAccesses;
+    let stranded = temp.path.join(format!(".{}.2147483647.staging", region_file_name(region)));
+    fs::write(&stranded, b"interrupted snapshot").unwrap();
+    let mut store = FileStore::new(&temp.path);
+    store.store(region, b"complete snapshot").unwrap();
+    #[cfg(unix)]
+    assert!(!stranded.exists());
+    assert_eq!(fs::read(store.path_for(region)).unwrap(), b"complete snapshot");
+}
+
+#[test]
 fn destination_identity_region_retains_rns_known_destinations_filename() {
     assert_eq!(
         region_file_name(SnapshotRegion::DestinationIdentities),

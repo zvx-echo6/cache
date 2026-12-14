@@ -188,10 +188,10 @@ impl Store {
     }
 
     /// Folds the write-ahead log into the database file (without waiting for readers), so the file alone holds what is committed.
-    pub fn checkpoint(&self) {
-        if let Ok(c) = self.conn.lock() {
-            let _ = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
-        }
+    pub fn checkpoint(&self) -> bool {
+        self.conn.lock().ok().and_then(|c| {
+            c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).ok()
+        }).is_some_and(|(frames, checkpointed)| frames == checkpointed)
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -247,6 +247,14 @@ impl Store {
         )?;
         c.execute("ATTACH DATABASE ?1 AS s", [source.to_string_lossy().as_ref()])?;
         c.execute_batch("BEGIN; INSERT INTO main.tiles SELECT z,x,y,data,ver FROM s.tiles; INSERT INTO main.areas SELECT id,state,meta FROM s.areas;")?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(marker) = std::env::var_os("CACHE_LAYER_EXPORT_PAUSE") {
+            std::fs::write(&marker, b"transaction open")?;
+            let release = std::path::Path::new(&marker).with_extension("continue");
+            while !release.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         c.execute("INSERT INTO main.share(key,value) VALUES('src', ?1)", [stamp])?;
         c.execute_batch("COMMIT; DETACH DATABASE s;")?;
         Ok(())

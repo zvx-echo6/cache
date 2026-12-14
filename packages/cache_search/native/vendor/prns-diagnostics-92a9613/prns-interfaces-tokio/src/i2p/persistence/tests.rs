@@ -58,6 +58,24 @@ fn private_destinations_round_trip_without_format_drift() {
 }
 
 #[test]
+fn a_new_persistence_recovers_aged_session_temps_and_preserves_recent_ones() {
+    let directory = TestDirectory::new("staging-recovery");
+    let path = directory.key_path();
+    let old = directory.0.join(".i2p.key.old-session.tmp");
+    let recent = directory.0.join(".i2p.key.recent-session.tmp");
+    fs::write(&old, b"interrupted fake destination").unwrap();
+    fs::write(&recent, b"recent writer").unwrap();
+    fs::File::options().write(true).open(&old).unwrap().set_times(
+        fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+    ).unwrap();
+    let generated = private_destination(0x18);
+    persist_destination(&path, generated.clone()).unwrap();
+    assert!(!old.exists());
+    assert_eq!(fs::read(recent).unwrap(), b"recent writer");
+    assert_eq!(load_destination(&path).unwrap().unwrap(), generated);
+}
+
+#[test]
 fn an_existing_destination_wins_without_overwrite() {
     let directory = TestDirectory::new("no-clobber");
     let path = directory.key_path();

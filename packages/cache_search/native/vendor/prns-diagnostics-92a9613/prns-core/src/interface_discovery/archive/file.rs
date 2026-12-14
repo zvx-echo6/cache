@@ -21,7 +21,15 @@ pub(super) fn replace_archive_file(path: &Path, bytes: &[u8]) -> Result<(), Disc
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(DISCOVERED_INTERFACES_FILE);
-    let staging = parent.join(format!(".{file_name}.{}.staging", std::process::id()));
+    let writer = cache_temp::Writer::new(path).and_then(|writer| {
+        writer.legacy(&format!(".{file_name}."), ".staging", true)?;
+        Ok(writer)
+    }).map_err(|source| DiscoveryArchiveError::Io {
+        operation: ArchiveFileOperation::Stage,
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let staging = writer.path().to_path_buf();
     if let Err(source) = stage(&staging, bytes) {
         let _ = fs::remove_file(&staging);
         return Err(DiscoveryArchiveError::Io {
