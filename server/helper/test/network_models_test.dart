@@ -33,7 +33,74 @@ class _ControlledClient extends NetworkClient {
   }
 }
 
+class _CatalogClient extends NetworkClient {
+  int checks = 0;
+  @override
+  Future<List<String>> models(Uri base, String? key) async =>
+      List.generate(1500, (i) => 'model-$i');
+  @override
+  Future<bool> checkTools(Uri base, String? key, String model) async {
+    checks++;
+    return true;
+  }
+}
+
 void main() {
+  test(
+    'large catalogs survive restart beyond the secret-value limit and release old metadata chunks',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('network-catalog');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/keys.json');
+      final keys = KeyStore(file);
+      final client = _CatalogClient();
+      final ops = NetworkOps(keys, client: () => client);
+      await ops.handle('network.connect', {
+        'address': 'http://host',
+        'key': 'catalog-test-secret',
+      });
+      expect(client.checks, 1500);
+      expect(jsonDecode(keys.get('network.config')!), contains('chunks'));
+      final restored = NetworkOps(KeyStore(file));
+      final catalog = await restored.handle('network.list', {}) as Map;
+      expect((catalog['models'] as List).length, 1500);
+      expect(jsonEncode(catalog), isNot(contains('catalog-test-secret')));
+      await ops.handle('network.select', {
+        'selected': jsonEncode(['http://host/v1/', 'model-1499']),
+      });
+      final descriptor = jsonDecode(keys.get('network.config')!) as Map;
+      expect(
+        keys
+            .names()
+            .where((n) => n.startsWith('network.config.chunk.'))
+            .toSet(),
+        (descriptor['chunks'] as List).toSet(),
+      );
+      await ops.handle('network.remove', {'address': 'http://host/v1/'});
+      expect(
+        keys.names().where((n) => n.startsWith('network.config.chunk.')),
+        isEmpty,
+      );
+      expect(file.readAsStringSync(), isNot(contains('catalog-test-secret')));
+    },
+  );
+
+  test(
+    'catalog descriptors cannot read a credential as a metadata chunk',
+    () async {
+      final dir = Directory.systemTemp.createTempSync(
+        'network-catalog-boundary',
+      );
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final keys = KeyStore(File('${dir.path}/keys.json'));
+      keys.set('private-key', '{"secret":"never return"}');
+      keys.set('network.config', '{"chunks":["private-key"]}');
+      await expectLater(
+        NetworkOps(keys).handle('network.list', {}),
+        throwsA(anything),
+      );
+    },
+  );
   test(
     'streaming browser jobs release the helper between polls and stop only their own run',
     () async {

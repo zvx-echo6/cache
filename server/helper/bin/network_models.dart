@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' as crypto;
+
 import '../../../app/lib/models/network_protocol.dart';
 import '../../../app/lib/settings/key_names.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
@@ -57,18 +59,68 @@ class NetworkOps implements OpHandler {
   }
 
   static const _config = 'network.config';
+  static const _chunkPrefix = 'network.config.chunk.';
+  static final _chunkName = RegExp(
+    r'^network\.config\.chunk\.[0-9a-f]{64}\.[0-9]+$',
+  );
   static String _key(String address) =>
       'network.key.${base64Url.encode(utf8.encode(address))}';
 
   Map<String, dynamic> _read() {
     final text = keys.get(_config);
-    return text == null
-        ? {'models': <dynamic>[], 'selected': null}
-        : (jsonDecode(text) as Map).cast<String, dynamic>();
+    if (text == null) return {'models': <dynamic>[], 'selected': null};
+    try {
+      final stored = jsonDecode(text) as Map;
+      final chunks = stored['chunks'];
+      if (chunks is! List) return stored.cast<String, dynamic>();
+      final data = StringBuffer();
+      for (final name in chunks) {
+        // A descriptor may only read its own metadata, never another secret.
+        if (name is! String || !_chunkName.hasMatch(name)) {
+          throw const FormatException();
+        }
+        final value = keys.get(name);
+        if (value == null) throw const FormatException();
+        data.write(value);
+      }
+      return (jsonDecode(data.toString()) as Map).cast<String, dynamic>();
+    } catch (_) {
+      throw const CacheSearchException(
+        'io_error',
+        'Network model settings could not be read.',
+      );
+    }
   }
 
-  void _save(Map<String, dynamic> config) =>
-      keys.set(_config, jsonEncode(config));
+  void _save(Map<String, dynamic> config) {
+    final text = jsonEncode(config);
+    final needed = <String>{};
+    const size = 32 * 1024;
+    if (text.length <= size) {
+      keys.set(_config, text);
+    } else {
+      final hash = crypto.sha256.convert(utf8.encode(text));
+      for (
+        var start = 0, index = 0;
+        start < text.length;
+        start += size, index++
+      ) {
+        final name = '$_chunkPrefix$hash.$index';
+        needed.add(name);
+        final end = start + size < text.length ? start + size : text.length;
+        keys.set(name, text.substring(start, end));
+      }
+      // Commit the descriptor last. A failed write leaves the previous catalog
+      // readable; a later successful save also removes unreferenced chunks.
+      keys.set(_config, jsonEncode({'chunks': needed.toList()}));
+    }
+    for (final name in keys.names().where(
+      (name) => name.startsWith(_chunkPrefix) && !needed.contains(name),
+    )) {
+      keys.delete(name);
+    }
+  }
+
   static String _identity(Map m) => jsonEncode([m['address'], m['id']]);
 
   @override
