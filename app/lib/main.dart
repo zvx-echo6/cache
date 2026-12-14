@@ -1766,9 +1766,9 @@ class _CacheAppState extends State<CacheApp> {
     if (_backendGeneration != app.modelGeneration) {
       _backendGeneration = app.modelGeneration;
       chat.setBackend(
-        app.active == null ? null : LocalLlamaBackend(app.session, extras: () => app.activeSettings.requestExtras),
-        modelName: app.active == null ? '' : app.displayName(app.active!),
-        queuePosition: app.active == null ? null : app.session.queuePosition,
+        app.networkBackend ?? (app.active == null ? null : LocalLlamaBackend(app.session, extras: () => app.activeSettings.requestExtras)),
+        modelName: app.network.selected?.id ?? (app.active == null ? '' : app.displayName(app.active!)),
+        queuePosition: app.networkBackend != null || app.active == null ? null : app.session.queuePosition,
       );
     }
   }
