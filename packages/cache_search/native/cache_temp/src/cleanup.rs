@@ -114,11 +114,19 @@ pub fn tree(root: &Path, delete: bool) -> io::Result<u64> {
 }
 
 pub fn tree_with_retired(root: &Path, delete: bool, skip_packs: bool) -> io::Result<u64> {
+    tree_with_options(root, delete, skip_packs, false)
+}
+
+pub fn tree_with_options(root: &Path, delete: bool, skip_packs: bool, scratch_parent: bool) -> io::Result<u64> {
     let excluded = skip_packs.then(|| root.join("packs"));
-    tree_excluding(root, delete, excluded.as_deref())
+    walk(root, delete, excluded.as_deref(), scratch_parent)
 }
 
 pub fn tree_excluding(root: &Path, delete: bool, excluded: Option<&Path>) -> io::Result<u64> {
+    walk(root, delete, excluded, false)
+}
+
+fn walk(root: &Path, delete: bool, excluded: Option<&Path>, scratch_parent: bool) -> io::Result<u64> {
     match fs::symlink_metadata(root) {
         Ok(m) if m.is_dir() => (),
         Ok(_) => return Ok(0),
@@ -146,9 +154,14 @@ pub fn tree_excluding(root: &Path, delete: bool, excluded: Option<&Path>) -> io:
         }
         if entry.file_type()?.is_dir() {
             // Never descend into an output whose live owner was excluded.
-            if name.starts_with("extract-") { extract = true; continue; }
-            if ["pdfindex", "pdf-text-", "own-library", "template", "diagnostic-export-", ".template-"].iter().any(|p| name.starts_with(p)) { continue; }
-            if let Some(token) = name.strip_prefix("fetch-") {
+            if name.strip_prefix("extract-").is_some_and(|t| t.split('-').count() == 3 && t.split('-').all(digits)) { extract = true; continue; }
+            let parent = root.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if path.join(".lease.cache-write-lock").exists() ||
+                (scratch_parent && (name.starts_with("own-library") || name.starts_with("template") || name.starts_with("pdfindex"))) ||
+                (parent == "technical-recording-share" && name.starts_with("diagnostic-export-")) ||
+                (parent == "pdf-text" && name.starts_with("pdf-text-")) ||
+                (parent == "incoming" && name.starts_with(".template-")) { continue; }
+            if let Some(token) = name.strip_prefix("fetch-").filter(|t| t.split('-').count() == 2 && t.split('-').all(digits)) {
                 if legacy_reclaimable(&path, token, true) { bytes += reclaim(&path, delete)?; }
                 continue;
             }
@@ -156,7 +169,7 @@ pub fn tree_excluding(root: &Path, delete: bool, excluded: Option<&Path>) -> io:
                 if legacy_reclaimable(&path, token, true) { bytes += reclaim(&path, delete)?; }
                 continue;
             }
-            bytes += tree_excluding(&path, delete, excluded)?;
+            bytes += walk(&path, delete, excluded, false)?;
             continue;
         }
         // Dynamic destination names are retained in the prefix; eligibility is

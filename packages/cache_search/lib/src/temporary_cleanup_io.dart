@@ -30,7 +30,7 @@ int _recoverTemporaryFiles(
   bool scratch = false,
   bool retiredPacks = false,
 }) {
-  return _nativeCleanup(root, (delete ? 1 : 0) | (retiredPacks ? 2 : 0)) +
+  return _nativeCleanup(root, (delete ? 1 : 0) | (retiredPacks ? 2 : 0) | (scratch ? 8 : 0)) +
       recoverDartTemps(
         root,
         delete: delete,

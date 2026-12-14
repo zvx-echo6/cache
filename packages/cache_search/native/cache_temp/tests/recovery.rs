@@ -126,7 +126,7 @@ fn storage_sweep_measures_and_reclaims_killed_writers_but_keeps_live_owners() {
     assert_eq!(cache_temp::cleanup::tree(&sc.0, true).unwrap(), 0);
     child.0.kill().unwrap(); child.0.wait().unwrap();
     let mut expected = b"partial database".len() + 3 * b"partial log".len() + b"unfinished work".len();
-    let share = sc.0.join("layers/store-share/trails");
+    let share = sc.0.join("layers/store-share/template-trails");
     fs::create_dir_all(&share).unwrap();
     for name in [format!(".phone.sqlite.tmp{dead}"), format!(".phone.sqlite.tmp{dead}-journal"),
         format!(".001.gph.{dead}-1.tmp"), format!("segments_manifest.json.{dead}-1.tmp"),

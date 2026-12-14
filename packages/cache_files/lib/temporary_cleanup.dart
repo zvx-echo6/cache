@@ -12,12 +12,11 @@ int recoverDartTemps(
   if (FileSystemEntity.typeSync(root.path, followLinks: false) !=
       FileSystemEntityType.directory)
     return 0;
-  const scratch = [
-    'pdfindex',
-    'pdf-text-',
-    'own-library',
-    'template',
-    'diagnostic-export-',
+  final parent = root.uri.pathSegments.where((s) => s.isNotEmpty).last;
+  final scratch = [
+    ...scratchPrefixes,
+    if (parent == 'pdf-text') 'pdf-text-',
+    if (parent == 'technical-recording-share') 'diagnostic-export-',
   ];
   var bytes = 0;
   final atomic = <String>{};
@@ -29,8 +28,9 @@ int recoverDartTemps(
     if (name == 'packs' && retiredPacks) continue;
     if (entry is Directory) {
       if (scratch.any(name.startsWith) ||
-          name.startsWith('.template-') ||
-          name.startsWith('extract-') ||
+          (name.startsWith('pdfindex') && root.resolveSymbolicLinksSync() == Directory.systemTemp.resolveSymbolicLinksSync()) ||
+          (parent == 'incoming' && name.startsWith('.template-')) ||
+          RegExp(r'^extract-[0-9]+-[0-9]+-[0-9]+$').hasMatch(name) ||
           name.endsWith('.cache-work') ||
           File('${entry.path}/.lease.cache-write-lock').existsSync())
         continue;

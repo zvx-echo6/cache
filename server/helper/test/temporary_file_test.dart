@@ -29,20 +29,26 @@ void main() {
       File('${abandoned.path}/.lease.cache-write-lock').writeAsStringSync('');
       File('${abandoned.path}/copy').writeAsStringSync('stranded');
       File('${dir.path}/keep.part').writeAsStringSync('resumable');
+      final ordinary = Directory('${dir.path}/support/template-catalogue')
+        ..createSync(recursive: true);
+      final nested = File('${ordinary.path}/.state.json.pid-$dead-1-1.tmp')
+        ..writeAsStringSync('dead');
       expect(
         recoverDartTemps(
           dir,
           delete: false,
           scratchPrefixes: const ['pdfindex', 'template'],
         ),
-        12,
+        16,
       );
       expect(stranded.existsSync() && abandoned.existsSync(), isTrue);
       expect(
         recoverDartTemps(dir, scratchPrefixes: const ['pdfindex', 'template']),
-        12,
+        16,
       );
       expect(stranded.existsSync() || abandoned.existsSync(), isFalse);
+      expect(nested.existsSync(), isFalse);
+      expect(ordinary.existsSync(), isTrue);
       expect(
         live.existsSync() &&
             scratch.directory.existsSync() &&

@@ -53,6 +53,7 @@ typedef struct cs_job cs_job;
 /* App-owned root only. Flags: bit 0 deletes (otherwise measures), bit 1 excludes
  * the retired packs child, which the caller measures/removes as one directory;
  * bit 2 selects only the known Prns socket families (no recursive traversal).
+ * bit 3 identifies the root as the app export scratch parent.
  * Returns bytes or -1 on error (cs_last_error(NULL)); no core handle needed. */
 int64_t cs_temp_cleanup(const char *root, int32_t delete_outputs);
 
