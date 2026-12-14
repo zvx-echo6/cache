@@ -221,8 +221,6 @@ const HINTS_MAX: usize = 64;
 /// What a person is told when no announce matching a code was heard.
 const NO_MATCH: &str = "No device announcing that code was heard. Check the code, that the other device is on, and that you are on the same network or connected through the same relay.";
 
-/// How many rosters a device keeps back from the head.
-const CHAIN_KEEP: usize = 16;
 /// How many LXMF message ids are remembered, to take a retried message once.
 const SEEN_MAX: usize = 512;
 /// A member that is not the one who signed a removal waits this long (and up to as long again, by a hash of the two devices) before it
@@ -580,9 +578,28 @@ struct Rosters {
     names: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Query {
     group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    have: Option<RosterCursor>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RosterCursor {
+    version: u64,
+    hash: String,
+}
+
+impl Query {
+    /// Unknown cursors (including forks) need the full authorized run to find a common ancestor.
+    fn missing<'a>(&self, rosters: &'a [Roster]) -> &'a [Roster] {
+        let Some(i) = self.have.as_ref().and_then(|c| {
+            let i = usize::try_from(c.version.checked_sub(rosters.first()?.version)?).ok()?;
+            (hex(&rosters.get(i)?.hash()) == c.hash).then_some(i)
+        }) else { return rosters };
+        &rosters[i + 1..]
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -787,19 +804,32 @@ fn names_to_give(g: &GroupState, me: &PublicKey, my_name: &str) -> BTreeMap<Stri
 /// What a device that is no longer in a group is told of it (a farewell, or a reply to a device that asks for the rosters after it
 /// was removed): the rosters up to the one that took it out, and only the proofs about the devices and names those show, never what
 /// came after (later members, a later name). None when the rosters held no longer go back to the change (it is told nothing then).
-fn farewell(g: &GroupState, dev: &PublicKey) -> Option<(Vec<Roster>, Proofs)> {
+fn farewell<'a>(g: &'a GroupState, dev: &PublicKey) -> Option<&'a [Roster]> {
     let rs = g.chain.rosters();
     let end = (1..rs.len()).rev().find(|&i| rs[i].member(dev).is_none() && rs[i - 1].member(dev).is_some())?;
-    let given = &rs[..=end];
-    let version = given[end].version;
-    let devs: HashSet<PublicKey> = given.iter().flat_map(|r| r.members.iter().map(|m| m.dev)).collect();
-    let names: HashSet<&str> = given.iter().map(|r| r.name.as_str()).collect();
-    let proofs = Proofs {
-        approvals: g.proofs.approvals.iter().filter(|a| a.base < version && a.dev.map_or_else(|| names.contains(a.name.as_str()), |d| devs.contains(&d))).cloned().collect(),
-        leaves: g.proofs.leaves.iter().filter(|l| l.version < version && devs.contains(&l.dev)).cloned().collect(),
-        consents: g.proofs.consents.iter().filter(|c| devs.contains(&c.dev)).cloned().collect(),
-    };
-    Some((given.to_vec(), proofs))
+    Some(&rs[..=end])
+}
+
+/// An upgraded partial chain can have unassigned proof candidates for its first roster.
+/// Keep the original former-member disclosure filter for those candidates.
+fn farewell_proofs(g: &GroupState, authorized: &[Roster], missing: &[Roster]) -> Proofs {
+    let Some((first, rest)) = missing.split_first() else { return Proofs::default() };
+    if first.version == 1 || first.version != g.chain.rosters()[0].version {
+        return g.proofs_for(missing);
+    }
+    let mut out = g.proofs_for(rest);
+    let prefix = g.proofs_for(std::slice::from_ref(first));
+    let end = authorized.last().expect("farewell includes removal").version;
+    let devs: HashSet<_> = authorized.iter().flat_map(|r| r.members.iter().map(|m| m.dev)).collect();
+    let names: HashSet<_> = authorized.iter().map(|r| r.name.as_str()).collect();
+    out.approvals.extend(prefix.approvals.into_iter().filter(|a| a.base < end && a.dev.map_or_else(|| names.contains(a.name.as_str()), |d| devs.contains(&d))));
+    out.leaves.extend(prefix.leaves.into_iter().filter(|l| l.version < end && devs.contains(&l.dev)));
+    out.consents.extend(prefix.consents.into_iter().filter(|c| out.approvals.iter().any(|a| a.req == c.req && a.dev == Some(c.dev))));
+    out
+}
+
+fn restores_revoked_membership(roster: &Roster, revoked: &HashSet<(PublicKey, u64)>) -> bool {
+    !revoked.is_empty() && roster.members.iter().any(|m| revoked.contains(&(m.dev, m.added_at)))
 }
 
 /// The group calls (the call arms in `SyncEngine::call`).
@@ -912,7 +942,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             let dev: PublicKey = args.get("dev").and_then(|v| v.as_str()).and_then(|d| d.parse().ok()).ok_or_else(|| anyhow!("dev is required"))?;
             let s = inner.groups.saved.lock().unwrap();
             let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
-            Ok(farewell(g, &dev).map_or(Value::Null, |(rosters, proofs)| json!({"rosters": rosters, "proofs": proofs})))
+            Ok(farewell(g, &dev).map_or(Value::Null, |rosters| json!({"rosters": rosters, "proofs": farewell_proofs(g, rosters, rosters)})))
         }
         #[cfg(feature = "test-hooks")]
         "test_group_chain" => {
@@ -1039,9 +1069,8 @@ fn rename_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
             proofs_with(g, approval, None).check_in(g.chain.rosters(), &next).map_err(|_| anyhow!(NOT_FITTING))?;
         }
         g.chain.push(next).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
-        g.chain.trim(CHAIN_KEEP);
         if let Some(a) = approval {
-            g.proofs.extend(&Proofs::of_approval(a));
+            g.record_proofs(Proofs::of_approval(a));
         }
         let version = g.chain.head().version;
         inner.groups.save(&s)?;
@@ -1095,7 +1124,7 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
         }
         let mut chain = g.chain.clone();
         chain.push(applied.roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
-        (chain, g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?)
+        (chain, g.keys.for_chain(head.epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key for its current epoch"))?)
     };
     // The device takes it at once, without being asked; only then is the new roster kept here.
     let body = serde_json::to_vec(&AddBody { rosters: chain.rosters().to_vec(), key, by: None, proofs: Proofs::default(), names: BTreeMap::new() })?;
@@ -1107,7 +1136,6 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
             bail!("the group changed while the device was being added; try again");
         }
         g.chain = chain;
-        g.chain.trim(CHAIN_KEEP);
         let version = g.chain.head().version;
         inner.groups.save(&s)?;
         version
@@ -1239,8 +1267,7 @@ impl Inner {
                         row.1.push(g.id());
                     }
                 }
-                // Empty group lists identify a device for roster recovery only. Once its departure falls
-                // out of retained history there is no farewell to serve and this permission disappears.
+                // Empty group lists authorize a former member for roster recovery only.
                 for roster in g.chain.rosters().iter().rev().skip(1) {
                     for m in &roster.members {
                         if m.dev != me {
@@ -1283,7 +1310,11 @@ impl Inner {
         }
         let _guard = FetchGuard(&self.groups, group);
         let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == from);
-        let body = serde_json::to_vec(&json!({"group": hex(&group)}))?;
+        let have = self.groups.saved.lock().unwrap().get(&group).map(|g| {
+            let r = g.chain.head();
+            RosterCursor { version: r.version, hash: hex(&r.hash()) }
+        });
+        let body = serde_json::to_vec(&Query { group: hex(&group), have })?;
         let reply = self.net.group_request(from, linked, PATH_GROUP_ROSTER, body).await?;
         let got: Rosters = serde_json::from_slice(&reply).map_err(|_| anyhow!("the member list could not be read"))?;
         // What the member says about who removed whom (advisory, for the log): only from a member this device lists.
@@ -1297,7 +1328,7 @@ impl Inner {
                 h.insert(removal_key(&group, d), b.clone());
             }
         }
-        let adopted = self.adopt_rosters(group, &got.rosters, &got.proofs)?;
+        let adopted = !got.rosters.is_empty() && self.adopt_rosters(group, &got.rosters, &got.proofs)?;
         if from_member {
             self.learn_names(group, from.parse::<PublicKey>().ok().as_ref(), &got.names);
         }
@@ -1322,20 +1353,24 @@ impl Inner {
         }
         let done = {
             let mut s = self.groups.saved.lock().unwrap();
-            let g = s.get_mut(&group).ok_or_else(|| anyhow!("no such group"))?;
+            let original = s.get_mut(&group).ok_or_else(|| anyhow!("no such group"))?;
+            let revoked = original.revoked_admins_on_fork(rosters);
+            // A concurrent branch may still list a removed admin. The signer can replay
+            // its proven removal, but the intermediate membership must never become live.
+            let mut staged = (!revoked.is_empty()).then(|| original.clone());
+            let g = staged.as_mut().unwrap_or(original);
             let before: HashMap<PublicKey, [u8; 64]> = g.chain.head().members.iter().map(|m| (m.dev, m.rid)).collect();
             let before_name = g.chain.head().name.clone();
             // Every change that needs another member's yes is adopted only with its proof (what this device holds, and what came
             // with the rosters).
-            let mut known = g.proofs.clone();
-            known.extend(proofs);
-            let lax = self.approvals_lax();
-            let merged = g.chain.merge_checked(rosters, |h, r| if lax { Ok(()) } else { known.check_in(h, r) }).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+            let (merged, mut discarded) = g.merge_rosters(rosters, proofs, !self.approvals_lax(), &revoked).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
             if !merged.adopted {
                 return Ok(false);
             }
-            g.proofs = known;
             if g.chain.head().member(&me).is_none() {
+                if restores_revoked_membership(g.chain.head(), &revoked) {
+                    bail!("the member list would restore a removed admin");
+                }
                 // Removed: the group goes, and what was kept for it.
                 // Who took this device out (the member that signed the roster without it), and from what group: kept for the notification.
                 let (by, name) = (g.chain.head().by.to_string(), g.chain.head().name.clone());
@@ -1364,16 +1399,23 @@ impl Inner {
             let mut reapplied = None;
             if !g.pending.is_empty() && adopted.is_admin(&me) {
                 let ops = std::mem::take(&mut g.pending);
-                reapplied = self.commit_ops(g, &ops, &merged.removed)?;
+                discarded.append(g.proofs.clone());
+                reapplied = self.commit_ops(g, &ops, &merged.removed, Some(&discarded))?;
             } else if !adopted.is_admin(&me) {
                 g.pending.clear();
             }
-            g.chain.trim(CHAIN_KEEP);
-            let joined = adopted.members.iter().map(|m| m.dev).filter(|d| *d != me && !before.contains_key(d)).collect();
-            let left = before.iter().filter(|(d, _)| **d != me && adopted.member(d).is_none()).map(|(d, r)| (*d, *r)).collect();
+            let head = g.chain.head();
+            if restores_revoked_membership(head, &revoked) {
+                bail!("the member list would restore a removed admin");
+            }
+            let joined = head.members.iter().map(|m| m.dev).filter(|d| *d != me && !before.contains_key(d)).collect();
+            let left = before.iter().filter(|(d, _)| **d != me && head.member(d).is_none()).map(|(d, r)| (*d, *r)).collect();
             let need_key = g.chain.head().epoch > 0 && g.keys.get(g.chain.head().epoch).is_none();
             let renamed = (g.chain.head().name != before_name).then(|| (before_name.clone(), g.chain.head().by));
             let done = Done { joined, left, version: g.chain.head().version, reapplied, need_key, renamed };
+            if let Some(verified) = staged {
+                *original = verified;
+            }
             self.groups.save(&s)?;
             done
         };
@@ -1471,7 +1513,7 @@ impl Inner {
             if ops.is_empty() {
                 return Ok(());
             }
-            let done = self.commit_ops(g, &ops, &[])?;
+            let done = self.commit_ops(g, &ops, &[], None)?;
             if done.is_some() {
                 self.groups.save(&s)?;
             }
@@ -1535,8 +1577,9 @@ impl Inner {
                 if g.chain.head().member(&asker).is_none() {
                     // A device that was a member and was removed (or left) while it was away, and whose farewell no longer comes (it is
                     // given up after 7 days): it is told now, with the same farewell, so it drops the group instead of holding it on.
-                    if let Some((rosters, proofs)) = farewell(g, &asker) {
-                        return Ok(serde_json::to_vec(&json!({"rosters": rosters, "removed": {}, "proofs": proofs}))?);
+                    if let Some(authorized) = farewell(g, &asker) {
+                        let missing = q.missing(authorized);
+                        return Ok(serde_json::to_vec(&json!({"rosters": missing, "removed": {}, "proofs": farewell_proofs(g, authorized, missing)}))?);
                     }
                     bail!("not a member of that group");
                 }
@@ -1549,7 +1592,8 @@ impl Inner {
                     (g.chain.head().member(&id).is_none() && g.chain.rosters().iter().any(|r| r.member(&id).is_some()))
                         .then(|| (dev.to_string(), by.clone()))
                 }).collect();
-                Ok(serde_json::to_vec(&json!({"rosters": g.chain.rosters(), "removed": removed, "proofs": g.proofs, "names": names_to_give(g, &self.device.public(), &my_name)}))?)
+                let missing = q.missing(g.chain.rosters());
+                Ok(serde_json::to_vec(&json!({"rosters": missing, "removed": removed, "proofs": g.proofs_for(missing), "names": names_to_give(g, &self.device.public(), &my_name)}))?)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
             PATH_GROUP_GONE => {
@@ -1668,7 +1712,7 @@ impl Inner {
             }
             None => None,
         };
-        if !add.key.bound_in(&chain) {
+        if add.key.epoch != head.epoch || !add.key.bound_in(&chain) {
             bail!("the group key does not belong to that member list");
         }
         let group = head.group;
@@ -1679,13 +1723,15 @@ impl Inner {
             new = s.get(&group).is_none();
             match s.get_mut(&group) {
                 Some(g) => {
-                    let mut known = g.proofs.clone();
-                    known.extend(&add.proofs);
-                    let lax = self.approvals_lax();
-                    g.chain.merge_checked(chain.rosters(), |h, r| if lax { Ok(()) } else { known.check_in(h, r) }).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                    let revoked = g.revoked_admins_on_fork(chain.rosters());
+                    if restores_revoked_membership(head, &revoked) {
+                        bail!("the member list would restore a removed admin");
+                    }
+                    let (merged, _) = g.merge_rosters(chain.rosters(), &add.proofs, !self.approvals_lax(), &revoked).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                    if merged.adopted {
+                        g.keys.drop_unbound(&g.chain);
+                    }
                     g.keys.accept(add.key, &g.chain).map_err(|e| anyhow!("the group key was refused: {e}"))?;
-                    g.chain.trim(CHAIN_KEEP);
-                    g.proofs = known;
                 }
                 None => {
                     // New to the group: the roster that added this device, and every one after it, is checked as every member checks a
@@ -1697,9 +1743,10 @@ impl Inner {
                         }
                     }
                     let keys = cache_groups::KeyRing::from_keys(group, vec![add.key]);
-                    let mut chain = chain;
-                    chain.trim(CHAIN_KEEP);
-                    s.groups.push(GroupState { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Default::default(), activity: Vec::new(), proofs: add.proofs.clone(), names: BTreeMap::new() });
+                    let mut g = GroupState { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Default::default(), activity: Vec::new(), proofs: Proofs::default(), proof_history: BTreeMap::new(), names: BTreeMap::new() };
+                    g.index_proofs(&add.proofs);
+                    g.proofs.extend(&add.proofs);
+                    s.groups.push(g);
                 }
             }
             self.groups.save(&s)?;
@@ -2265,8 +2312,8 @@ impl Inner {
         if g.chain.head().member(dev).is_none() {
             return Ok(None);
         }
-        let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
-        Ok(Some(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs.clone(), names: names_to_give(g, &me, &my_name) })?))
+        let key = g.keys.for_chain(g.chain.head().epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key for its current epoch"))?;
+        Ok(Some(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs_for(g.chain.rosters()), names: names_to_give(g, &me, &my_name) })?))
     }
 
     /// Signs the next roster with `dev` in it (nothing changes when it is a member already) and gives back the rosters and the key, and
@@ -2287,6 +2334,7 @@ impl Inner {
             if !head.is_admin(&me) {
                 bail!("this device cannot add people to this group yet; try again in a minute");
             }
+            let key = g.keys.for_chain(head.epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key for its current epoch"))?;
             let added = head.member(&dev).is_none();
             if added {
                 let op = PendingOp { by: me, t: now, op: Op::Add(member) };
@@ -2296,13 +2344,11 @@ impl Inner {
                     proofs_with(g, approval, consent).check_in(g.chain.rosters(), &applied.roster).map_err(|_| anyhow!(NOT_FITTING))?;
                 }
                 g.chain.push(applied.roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
-                g.chain.trim(CHAIN_KEEP);
-                g.proofs.extend(&new_proofs(approval, consent));
+                g.record_proofs(new_proofs(approval, consent));
             }
-            let key = g.keys.current().cloned().ok_or_else(|| anyhow!("the group has no key"))?;
             let version = g.chain.head().version;
             let since = g.chain.head().member(&dev).map_or(0, |m| m.added_at);
-            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs.clone(), names: names_to_give(g, &me, &my_name) })?;
+            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs_for(g.chain.rosters()), names: names_to_give(g, &me, &my_name) })?;
             if added {
                 self.groups.save(&s)?;
             }
@@ -2470,9 +2516,9 @@ fn remove_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
                 proofs_with(g, approval, None).check_in(g.chain.rosters(), &next.roster).map_err(|_| anyhow!(NOT_FITTING))?;
             }
         }
-        let (gone, rotated) = inner.commit_ops(g, &[op], &[])?.ok_or_else(|| anyhow!("nothing to remove"))?;
+        let (gone, rotated) = inner.commit_ops(g, &[op], &[], None)?.ok_or_else(|| anyhow!("nothing to remove"))?;
         if let Some(a) = approval {
-            g.proofs.extend(&Proofs::of_approval(a));
+            g.record_proofs(Proofs::of_approval(a));
         }
         let (version, epoch) = (g.chain.head().version, g.chain.head().epoch);
         inner.groups.save(&s)?;
@@ -2505,7 +2551,7 @@ fn make_admin(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
             Some(_) => {}
         }
         let op = PendingOp { by: me, t: now_ms(), op: Op::MakeAdmin(dev) };
-        inner.commit_ops(g, &[op], &[])?.ok_or_else(|| anyhow!("nothing changed"))?;
+        inner.commit_ops(g, &[op], &[], None)?.ok_or_else(|| anyhow!("nothing changed"))?;
         let version = g.chain.head().version;
         inner.groups.save(&s)?;
         version
@@ -2518,20 +2564,30 @@ impl Inner {
     /// Signs the next roster on `g`'s head with `ops` (and what the winning branch removed), pushes it, and when someone left makes the
     /// key of the new epoch. Nothing changes on an error. The members that went, and whether the key was rotated; `None` when the
     /// operations change nothing (for instance, the only admin leaving).
-    fn commit_ops(&self, g: &mut GroupState, ops: &[PendingOp], removed: &[PublicKey]) -> Result<Option<(Vec<Member>, bool)>> {
+    fn commit_ops(&self, g: &mut GroupState, ops: &[PendingOp], removed: &[PublicKey], replay_proofs: Option<&Proofs>) -> Result<Option<(Vec<Member>, bool)>> {
         let head = g.chain.head().clone();
         let Some(applied) = apply(&head, ops, removed, &self.device, now_ms()).map_err(|e| anyhow!("could not make the new member list: {e}"))? else {
             return Ok(None);
         };
+        // A replay is a new transition. Its original proof must still authorize it on
+        // the winning branch, and must travel with the new version in future catch-ups.
+        let mut witnesses = Proofs::default();
+        if let Some(proofs) = replay_proofs {
+            match proofs.witnesses_in(g.chain.rosters(), &applied.roster) {
+                Ok(p) => witnesses = p,
+                Err(_) if !self.approvals_lax() => return Ok(None),
+                Err(_) => {}
+            }
+        }
         let gone: Vec<Member> = head.members.iter().filter(|m| applied.roster.member(&m.dev).is_none()).cloned().collect();
         let (mut chain, mut keys) = (g.chain.clone(), g.keys.clone());
         chain.push(applied.roster).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
         if applied.rotate {
             keys.rotate(chain.head()).map_err(|e| anyhow!("could not make the new group key: {e}"))?;
         }
-        chain.trim(CHAIN_KEEP);
         g.chain = chain;
         g.keys = keys;
+        g.record_proofs(witnesses);
         Ok(Some((gone, applied.rotate)))
     }
 
@@ -2702,12 +2758,12 @@ impl Inner {
                 match n.kind {
                     NoticeKind::Roster if listed => serde_json::to_vec(&Notice { group: hex(&n.group), version: head.version, joined: n.joined.clone().map(|(dev, name)| Joined { dev, name }) }).ok().map(|b| (PATH_GROUP_NOTICE, b)),
                     NoticeKind::Key if listed => {
-                        let key = g.keys.current().cloned()?;
-                        serde_json::to_vec(&KeyBody { group: hex(&n.group), rosters: g.chain.rosters().to_vec(), epoch: None, key: Some(key), removed: n.info.as_ref().and_then(|i| i.get("removed")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(), proofs: g.proofs.clone() }).ok().map(|b| (PATH_GROUP_KEY, b))
+                        let key = g.keys.for_chain(head.epoch, &g.chain)?;
+                        serde_json::to_vec(&KeyBody { group: hex(&n.group), rosters: g.chain.rosters().to_vec(), epoch: None, key: Some(key), removed: n.info.as_ref().and_then(|i| i.get("removed")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(), proofs: g.proofs_for(g.chain.rosters()) }).ok().map(|b| (PATH_GROUP_KEY, b))
                     }
                     NoticeKind::Gone if !listed => {
-                        let (rosters, proofs) = farewell(g, &target.dev)?;
-                        serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters, proofs }).ok().map(|b| (PATH_GROUP_GONE, b))
+                        let rosters = farewell(g, &target.dev)?;
+                        serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters: rosters.to_vec(), proofs: farewell_proofs(g, rosters, rosters) }).ok().map(|b| (PATH_GROUP_GONE, b))
                     }
                     _ => None,
                 }
@@ -2777,6 +2833,9 @@ impl Inner {
                 if g.chain.head().member(&asker).is_none() {
                     bail!("not a member of that group");
                 }
+                if !g.member_in_epoch(&self.device.public(), key.epoch) {
+                    bail!("not a member in that epoch");
+                }
                 g.keys.accept(key, &g.chain).map_err(|e| anyhow!("the group key was refused: {e}"))?;
                 self.groups.save(&s)?;
                 Ok(b"ok".to_vec())
@@ -2788,7 +2847,10 @@ impl Inner {
                 if g.chain.head().member(&asker).is_none() {
                     bail!("not a member of that group");
                 }
-                let key = g.keys.get(epoch).ok_or_else(|| anyhow!("no key for that epoch"))?;
+                if !g.member_in_epoch(&asker, epoch) {
+                    bail!("not a member in that epoch");
+                }
+                let key = g.keys.for_chain(epoch, &g.chain).ok_or_else(|| anyhow!("no key for that epoch"))?;
                 Ok(serde_json::to_vec(&json!({"key": key}))?)
             }
         }
@@ -2809,9 +2871,10 @@ impl Inner {
                     if inner.stop.load(Ordering::Relaxed) || g.keys.get(h.epoch).is_some() {
                         return;
                     }
-                    (h.epoch, h.members.iter().filter(|m| m.dev != me).map(|m| m.dev.to_string()).collect::<Vec<_>>())
+                    (h.epoch, h.members.iter().filter(|m| m.dev != me).map(|m| m.dev).collect::<Vec<_>>())
                 };
-                for dev in devs {
+                for peer in devs {
+                    let dev = peer.to_string();
                     let linked = inner.saved.lock().unwrap().peers.iter().any(|p| p.id == dev);
                     let Ok(body) = serde_json::to_vec(&KeyBody { group: hex(&gid), rosters: Vec::new(), epoch: Some(epoch), key: None, removed: Vec::new(), proofs: Proofs::default() }) else { return };
                     let Ok(reply) = inner.net.group_request(&dev, linked, PATH_GROUP_KEY, body).await else { continue };
@@ -2822,7 +2885,9 @@ impl Inner {
                     let Ok(r) = serde_json::from_slice::<Reply>(&reply) else { continue };
                     let mut s = inner.groups.saved.lock().unwrap();
                     if let Some(g) = s.get_mut(&gid) {
-                        if g.keys.accept(r.key, &g.chain).is_ok() {
+                        let current = g.chain.head();
+                        if r.key.epoch == epoch && current.epoch == epoch && current.member(&peer).is_some()
+                            && g.keys.accept(r.key, &g.chain).is_ok() {
                             let _ = inner.groups.save(&s);
                             return;
                         }
@@ -2855,9 +2920,11 @@ impl Inner {
                 // Already out (a retried note).
                 return Ok(b"ok".to_vec());
             }
-            let Some(change) = self.commit_ops(g, &[note.op()], &[])? else { bail!("the only admin of a group cannot leave it") };
+            let Some(change) = self.commit_ops(g, &[note.op()], &[], None)? else { bail!("the only admin of a group cannot leave it") };
             // The device's own note is the proof the other members check that it left.
-            g.proofs.extend(&Proofs { leaves: vec![note.clone()], ..Default::default() });
+            let mut note = note.clone();
+            note.rosters.clear();
+            g.record_proofs(Proofs { leaves: vec![note], ..Default::default() });
             self.groups.save(&s)?;
             change
         };
@@ -2865,6 +2932,9 @@ impl Inner {
         Ok(b"ok".to_vec())
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod key_history_tests;
 
 #[cfg(test)]
 mod tests {

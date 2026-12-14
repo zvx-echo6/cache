@@ -287,6 +287,16 @@ impl Chain {
         self.rosters.iter().find(|r| &r.hash() == h)
     }
 
+    /// The held roster at this version, if it is within the retained contiguous history.
+    pub fn at_version(&self, version: u64) -> Option<&Roster> {
+        let i = usize::try_from(version.checked_sub(self.rosters[0].version)?).ok()?;
+        self.rosters.get(i)
+    }
+
+    pub(crate) fn first_unseen(&self, incoming: &[Roster]) -> usize {
+        incoming.iter().position(|r| !self.at_version(r.version).is_some_and(|held| held.hash() == r.hash())).unwrap_or(incoming.len())
+    }
+
     /// Adds the next version after the head.
     pub fn push(&mut self, r: Roster) -> Result<(), RosterError> {
         r.verify(Some(self.head()))?;
@@ -311,18 +321,18 @@ impl Chain {
     /// [`Chain::merge`], with `check(history, roster)` run on every roster that is new here (`history`: the rosters before it, its parent
     /// last), after its link checks (the proofs of
     /// [`crate::approval::Proofs::check`]): a roster it refuses refuses the whole run.
-    pub fn merge_checked(&mut self, incoming: &[Roster], check: impl Fn(&[Roster], &Roster) -> Result<(), RosterError>) -> Result<Merge, RosterError> {
+    pub fn merge_checked(&mut self, incoming: &[Roster], mut check: impl FnMut(&[Roster], &Roster) -> Result<(), RosterError>) -> Result<Merge, RosterError> {
         let first = incoming.first().ok_or(RosterError::Gap)?;
         if incoming.windows(2).any(|w| w[1].parent != w[0].hash()) {
             return Err(RosterError::Gap);
         }
         // The part of the run already held is the common base; the rest is new.
-        let j = incoming.iter().position(|r| self.by_hash(&r.hash()).is_none()).unwrap_or(incoming.len());
+        let j = self.first_unseen(incoming);
         let base_hash = if j == 0 { first.parent } else { incoming[j - 1].hash() };
         if j == incoming.len() {
             return Ok(Merge::default());
         }
-        let b = self.rosters.iter().position(|r| r.hash() == base_hash).ok_or(RosterError::UnknownBase)?;
+        let b = self.rosters.iter().rposition(|r| r.hash() == base_hash).ok_or(RosterError::UnknownBase)?;
         let new = &incoming[j..];
         // Each is checked with the rosters before it (those held up to the base, then the new ones before it), oldest first.
         let mut history: Vec<Roster> = self.rosters[..=b].to_vec();

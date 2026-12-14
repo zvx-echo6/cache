@@ -18,7 +18,7 @@
 //! has that name. A leave note counts only for the membership the device held when it signed it. These are checked against the rosters
 //! before the one checked ([`Proofs::check_in`]).
 //!
-//! The proofs travel with the rosters ([`Proofs`]) and are kept with the group, at most [`PROOFS_KEEP`] of each.
+//! Proofs travel with their rosters. The group archives the evidence for accepted changes and retains a bounded cache of recent proofs.
 
 use crate::hexs;
 use crate::ops::{diff, LeaveNote, Op};
@@ -32,7 +32,7 @@ const APPROVAL_PREFIX: &[u8] = b"cache group approval v1";
 const CONSENT_PREFIX: &[u8] = b"cache group join consent v1";
 /// An approval made at roster version `v` is good for a roster version within this many of `v`, either way.
 pub const APPROVAL_SPAN: u64 = 16;
-/// How many approvals, and how many leave notes, a group keeps.
+/// The recent proof cache size per kind, independent of archived transition evidence.
 pub const PROOFS_KEEP: usize = 64;
 /// A leave note counts for a membership only if it was signed after that membership began, allowing for clocks this far apart (ms).
 const LEAVE_SKEW_MS: u64 = 10 * 60 * 1000;
@@ -155,7 +155,36 @@ pub struct Proofs {
     pub consents: Vec<JoinConsent>,
 }
 
+/// A long reply can cover many approval windows. Index the signed bases once per batch.
+pub(crate) struct ProofIndex<'a> {
+    proofs: &'a Proofs,
+    approvals: Vec<&'a Approval>,
+}
+
+impl ProofIndex<'_> {
+    pub(crate) fn witnesses_in(&self, history: &[Roster], child: &Roster) -> Result<Proofs, RosterError> {
+        let low = child.version.saturating_sub(APPROVAL_SPAN);
+        let high = child.version.saturating_add(APPROVAL_SPAN);
+        let start = self.approvals.partition_point(|a| a.base < low);
+        let end = self.approvals.partition_point(|a| a.base <= high);
+        self.proofs.witnesses_using(history, child, self.approvals[start..end].iter().copied())
+    }
+}
+
 impl Proofs {
+    pub(crate) fn index(&self) -> ProofIndex<'_> {
+        let mut approvals: Vec<_> = self.approvals.iter().collect();
+        approvals.sort_by_key(|a| a.base);
+        ProofIndex { proofs: self, approvals }
+    }
+
+    /// Combine evidence for validation, without applying the recent-cache retention policy.
+    pub fn append(&mut self, mut other: Proofs) {
+        self.approvals.append(&mut other.approvals);
+        self.consents.append(&mut other.consents);
+        self.leaves.append(&mut other.leaves);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.approvals.is_empty() && self.leaves.is_empty() && self.consents.is_empty()
     }
@@ -167,29 +196,23 @@ impl Proofs {
 
     /// Takes in other proofs (each once; leave notes without the rosters they carried), keeping the newest [`PROOFS_KEEP`] of each.
     pub fn extend(&mut self, other: &Proofs) {
-        for a in &other.approvals {
-            if !self.approvals.contains(a) {
-                self.approvals.push(a.clone());
+        fn remember<T: PartialEq + Clone>(recent: &mut Vec<T>, item: &T) {
+            if !recent.contains(item) {
+                recent.push(item.clone());
             }
+            recent.drain(..recent.len().saturating_sub(PROOFS_KEEP));
+        }
+        for a in &other.approvals {
+            remember(&mut self.approvals, a);
         }
         for l in &other.leaves {
-            let mut l = l.clone();
-            l.rosters.clear();
-            if !self.leaves.contains(&l) {
-                self.leaves.push(l);
-            }
+            let mut note = l.clone();
+            note.rosters.clear();
+            remember(&mut self.leaves, &note);
         }
         for c in &other.consents {
-            if !self.consents.contains(c) {
-                self.consents.push(c.clone());
-            }
+            remember(&mut self.consents, c);
         }
-        let n = self.approvals.len().saturating_sub(PROOFS_KEEP);
-        self.approvals.drain(..n);
-        let n = self.consents.len().saturating_sub(PROOFS_KEEP);
-        self.consents.drain(..n);
-        let n = self.leaves.len().saturating_sub(PROOFS_KEEP);
-        self.leaves.drain(..n);
     }
 
     /// What a device new to a group (it holds none of its rosters) checks of the rosters it is given: the roster that began its own
@@ -200,8 +223,9 @@ impl Proofs {
         let head = rosters.last().ok_or(RosterError::Gap)?;
         let since = head.member(dev).ok_or(RosterError::NotApproved)?.added_at;
         let start = rosters.iter().rposition(|r| !r.member(dev).is_some_and(|m| m.added_at == since)).map_or(0, |i| i + 1);
+        let proofs = self.index();
         for i in start.max(1)..rosters.len() {
-            self.check_in(&rosters[..i], &rosters[i])?;
+            proofs.witnesses_in(&rosters[..i], &rosters[i])?;
         }
         Ok(())
     }
@@ -212,8 +236,9 @@ impl Proofs {
     /// reaches back to it: the invite is too old to check).
     pub fn check_from_anchor(&self, rosters: &[Roster], anchor: &crate::roster::Hash) -> Result<(), RosterError> {
         let start = rosters.iter().position(|r| &r.hash() == anchor).ok_or(RosterError::Gap)?;
+        let proofs = self.index();
         for i in start + 1..rosters.len() {
-            self.check_in(&rosters[..i], &rosters[i])?;
+            proofs.witnesses_in(&rosters[..i], &rosters[i])?;
         }
         Ok(())
     }
@@ -228,39 +253,59 @@ impl Proofs {
     /// they are held) that needs approval has it (see the module notes). `Err(NotApproved)` names nothing more: the roster is simply not
     /// adopted.
     pub fn check_in(&self, history: &[Roster], child: &Roster) -> Result<(), RosterError> {
+        self.witnesses_using(history, child, self.approvals.iter()).map(|_| ())
+    }
+
+    /// The specific signed proofs that justify this transition. Only these need to be archived
+    /// with the accepted roster, regardless of how many unrelated proofs a peer supplied.
+    pub fn witnesses_in(&self, history: &[Roster], child: &Roster) -> Result<Proofs, RosterError> {
+        self.witnesses_using(history, child, self.approvals.iter())
+    }
+
+    fn witnesses_using<'a>(&self, history: &[Roster], child: &Roster, candidates: impl Iterator<Item = &'a Approval> + Clone) -> Result<Proofs, RosterError> {
+        let mut used = Proofs::default();
         let parent = history.last().ok_or(RosterError::Gap)?;
-        // The rosters made after the approver's: an approval whose change is in one of them is spent.
-        let after = |base: u64| history.iter().filter(move |r| r.version > base);
+        let after = |base: u64| &history[history.partition_point(|r| r.version <= base)..];
         let signer = child.by;
         let others = |skip: &[PublicKey]| parent.members.iter().any(|m| m.dev != signer && !skip.contains(&m.dev));
-        let approved = |kind: ApprovalKind, f: &dyn Fn(&Approval) -> bool| self.approvals.iter().any(|a| a.kind == kind && a.good_for(parent, child) && f(a));
+        let approval = |kind: ApprovalKind, f: &dyn Fn(&Approval) -> bool| candidates.clone().find(|a| a.kind == kind && f(a) && a.good_for(parent, child));
         for op in diff(parent, child) {
-            let ok = match op.op {
+            match op.op {
                 Op::Add(m) => {
-                    let fresh = |a: &Approval| after(a.base).all(|r| r.member(&m.dev).is_none());
-                    let consented = |a: &Approval| self.consents.iter().any(|c| c.group == child.group && c.dev == m.dev && c.req == a.req && c.verify());
-                    !others(&[])
-                        || approved(ApprovalKind::Join, &|a| a.dev == Some(m.dev) && fresh(a) && (a.by != signer || consented(a)))
-                        || approved(ApprovalKind::Add, &|a| a.dev == Some(m.dev) && a.by != signer && fresh(a))
+                    if !others(&[]) {
+                        continue;
+                    }
+                    let fresh = |a: &Approval| a.dev == Some(m.dev) && after(a.base).iter().all(|r| r.member(&m.dev).is_none());
+                    let consent = |a: &Approval| self.consents.iter().find(|c| c.group == child.group && c.dev == m.dev && c.req == a.req && c.verify());
+                    let a = approval(ApprovalKind::Join, &|a| fresh(a) && (a.by != signer || consent(a).is_some()))
+                        .or_else(|| approval(ApprovalKind::Add, &|a| a.by != signer && fresh(a)))
+                        .ok_or(RosterError::NotApproved)?;
+                    if a.by == signer {
+                        used.consents.push(consent(a).ok_or(RosterError::NotApproved)?.clone());
+                    }
+                    used.approvals.push(a.clone());
                 }
                 Op::Remove(d) | Op::Leave(d) => {
                     let since = parent.member(&d).map_or(0, |m| m.added_at);
                     // A note signed before this membership began (the device knew only rosters from before it) was for an earlier one.
                     let start = membership_start(history, &d, since);
-                    self.leaves.iter().any(|l| l.group == child.group && l.dev == d && l.t.saturating_add(LEAVE_SKEW_MS) >= since && start.is_none_or(|s| l.version >= s) && l.verify())
-                        || !others(&[d])
-                        || approved(ApprovalKind::Remove, &|a| a.dev == Some(d) && a.by != signer && a.by != d && a.since == since)
+                    if let Some(note) = self.leaves.iter().find(|l| l.group == child.group && l.dev == d && l.t.saturating_add(LEAVE_SKEW_MS) >= since && start.is_none_or(|s| l.version >= s) && l.verify()) {
+                        let mut note = note.clone();
+                        note.rosters.clear();
+                        used.leaves.push(note);
+                    } else if others(&[d]) {
+                        let a = approval(ApprovalKind::Remove, &|a| a.dev == Some(d) && a.by != signer && a.by != d && a.since == since).ok_or(RosterError::NotApproved)?;
+                        used.approvals.push(a.clone());
+                    }
                 }
-                Op::MakeAdmin(_) => true,
-            };
-            if !ok {
-                return Err(RosterError::NotApproved);
+                Op::MakeAdmin(_) => {}
             }
         }
-        if child.name != parent.name && others(&[]) && !approved(ApprovalKind::Rename, &|a| a.name == child.name && a.by != signer && after(a.base).all(|r| r.name != child.name)) {
-            return Err(RosterError::NotApproved);
+        if child.name != parent.name && others(&[]) {
+            let a = approval(ApprovalKind::Rename, &|a| a.name == child.name && a.by != signer && after(a.base).iter().all(|r| r.name != child.name)).ok_or(RosterError::NotApproved)?;
+            used.approvals.push(a.clone());
         }
-        Ok(())
+        Ok(used)
     }
 }
 

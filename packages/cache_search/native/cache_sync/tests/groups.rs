@@ -3747,8 +3747,7 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     assert!(format!("{err:#}").contains("not the group this device was invited to"), "{err:#}");
     assert!(group_of(&e, &work).is_none() && group_of(&e, &club).is_none());
 
-    // A link whose roster the group no longer keeps (more changes since than it keeps): the request ends, nothing is held. F asks,
-    // is closed while the group changes and A says yes, and on its return goes by the anchor it kept.
+    // The original anchor survives later changes. F also remembers it across a restart while A approves.
     let old = create(&a, "Old");
     let (_, old_anchor) = invite(&old);
     for i in 0..18 {
@@ -3762,10 +3761,9 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     f.close();
     call(&a, "group_join_answer", json!({"request": req, "approve": true}));
     let f = at("Fern");
-    wait("F's request ends", 90, || call(&f, "group_join_status", json!({"request": req}))["state"] == "expired");
-    assert!(group_of(&f, &old).is_none());
+    wait("F joins through its retained anchor", 90, || group_of(&f, &old).is_some());
 
-    // A typed code carries the tag of the group and the roster it was made from: past the history kept, its request ends the same way.
+    // A typed code can likewise still resolve its original roster tag.
     let older = create(&a, "Older");
     let (typed, _) = invite(&older);
     for i in 0..18 {
@@ -3775,8 +3773,7 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     std::thread::sleep(std::time::Duration::from_secs(3));
     let req = h.call("group_join_code", &json!({"code": typed})).unwrap()["request"].as_str().unwrap().to_string();
     approve(&req);
-    wait("H's request ends", 90, || call(&h, "group_join_status", json!({"request": req}))["state"] == "expired");
-    assert!(group_of(&h, &older).is_none());
+    wait("H joins through its original tag", 90, || group_of(&h, &older).is_some());
     for x in [a, d, e, f, h] {
         x.close();
     }
