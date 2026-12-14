@@ -113,9 +113,8 @@ class StoredMessage {
   final bool inTranscript;
   final List<NavigationAction> navigationActions;
 
-  /// Whether Ask shows this row: questions, final answers and visible errors,
-  /// without system metadata, tool calls or tool results.
-  bool get shown => role != 'system' && (!inTranscript || role == 'user' || (role == 'assistant' && message['tool_calls'] == null));
+  /// Whether the Ask screen shows this row: questions and final answers, not tool calls or results.
+  bool get shown => !inTranscript || role == 'user' || (role == 'assistant' && message['tool_calls'] == null);
 }
 
 /// A search hit: the conversation and a short piece of the matching text.

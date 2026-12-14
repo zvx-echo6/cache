@@ -247,7 +247,6 @@ class _ShellState extends State<Shell> {
   /// the chat prompt's start is read ahead. The read never loads the model: after a wake that did not load it (no room) there is
   /// none. Not when Ask was left while the model loaded; leaving Ask later, with Cache in front, does not stop a read.
   Future<void> _wakeAsk() async {
-    if (widget.app.network.selected != null) return;
     _openingRead = false; // a new opening of Ask: it may have its read ahead
     await widget.app.wake();
     _readAhead();
@@ -263,7 +262,7 @@ class _ShellState extends State<Shell> {
   void _readAhead() {
     if (_openingRead || !mounted || _module != ModuleId.ask) return;
     final app = widget.app;
-    if (app.network.selected != null || app.active == null || app.loading != null) return;
+    if (app.active == null || app.loading != null) return;
     _openingRead = true;
     unawaited(widget.readAhead?.start());
   }

@@ -124,7 +124,6 @@ class ToolLoop {
     this.numbering,
     this.host,
     this.diagnostics,
-    this.captureRequests = false,
     List<Map<String, dynamic>> history = const [],
     Iterable<NumberedResult> knownResults = const [],
   })
@@ -147,7 +146,6 @@ class ToolLoop {
   static final _callNumber = RegExp(r'^call_(\d+)$');
 
   final ModelBackend backend;
-  final bool captureRequests;
   final DiagnosticRecorderGetter? diagnostics;
 
   /// Builds the system prompt for each turn (local time and location change); null: [kSystemPrompt].
@@ -172,9 +170,6 @@ class ToolLoop {
   /// Synchronous app sideband: the confirm cards an `act` call asked for (change actions).
   void Function(List<ConfirmCard>)? onConfirmations;
   final List<Map<String, dynamic>> _messages = [];
-  /// Exact model-visible requests, retained with a completed turn for server
-  /// training export. No transport configuration or credentials enter these.
-  final List<Map<String, dynamic>> trainingRequests = [];
   final Map<int, NumberedResult> _results = {};
   int _nextId = 1;
 
@@ -279,9 +274,6 @@ class ToolLoop {
   Stream<TurnUpdate> resume() => _turn();
 
   Stream<TurnUpdate> _turn({({String name, String arguments})? seed}) async* {
-    final turnBackend = backend;
-    if (turnBackend is TurnModelBackend) (turnBackend as TurnModelBackend).beginTurn();
-    trainingRequests.clear();
     _stopped = false;
     var rounds = 0;
     var modelRequests = 0;
@@ -313,7 +305,6 @@ class ToolLoop {
         // which the engine would read again from the tool schemas on), with tool calls switched off and the nudge.
         final capped = rounds >= kMaxToolRounds || finalAnswer;
         final request = _request(_messages, _schemas.isNotEmpty, prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
-        if (captureRequests) trainingRequests.add(jsonDecode(jsonEncode(request)) as Map<String, dynamic>);
 
         final roundClock = Stopwatch()..start();
         final requestNumber = ++modelRequests;

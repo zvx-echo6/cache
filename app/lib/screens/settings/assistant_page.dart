@@ -71,9 +71,7 @@ class AssistantPage extends StatelessWidget {
       builder: (context, _) {
         final m = app.active;
         final resting = app.resting;
-        final List<Part> modelStatus = app.network.selected != null
-            ? const [Part('Network model'), Part(' · '), Part('Ready', Tone.ok)]
-            : app.loading != null
+        final List<Part> modelStatus = app.loading != null
             ? const [Part('Loading…')]
             : m == null && modelDownloadLine() != null
             ? [Part(modelDownloadLine()!)]
@@ -99,7 +97,7 @@ class AssistantPage extends StatelessWidget {
               label: 'Model',
               rows: [
                 SettingsRow(
-                  title: app.network.selected?.id ?? (m != null ? app.displayName(m) : resting != null && app.loading == null && modelDownloadLine() == null ? app.displayName(resting) : 'Choose a model'),
+                  title: m != null ? app.displayName(m) : resting != null && app.loading == null && modelDownloadLine() == null ? app.displayName(resting) : 'Choose a model',
                   status: modelStatus,
                   onTap: () => openModels(context, app),
                 ),

@@ -13,7 +13,6 @@ import 'host_load.dart';
 import 'index_driver.dart';
 import 'indexes_sync.dart';
 import 'keystore.dart';
-import 'network_models.dart';
 import 'pdf_zim_indexer.dart';
 import 'starter_layers.dart';
 import 'line_protocol.dart';
@@ -61,7 +60,6 @@ Future<void> main() async {
   // The keystore file is outside both fs.* roots: CACHE_KEYSTORE, else beside them in <support>/../keystore.json.
   final keystorePath = Platform.environment['CACHE_KEYSTORE'];
   final keys = KeyStore(File(keystorePath != null && keystorePath.isNotEmpty ? keystorePath : '${dirs.support.parent.path}/keystore.json'), log: log);
-  final network = NetworkOps(keys);
   final extras = serverCoreExtras(dirs);
   // The starter map layers, put in place before the core opens and reads them (the phone does this at every start).
   final starter = Platform.environment['CACHE_STARTER_LAYERS'];
@@ -241,7 +239,6 @@ Future<void> main() async {
       videoOps,
       HistoryOps(Directory('${dirs.support.path}/history'), log: log),
       keys,
-      network,
       FolderPickOps(),
       folders,
       if (sharing != null) SharingOps(sharing),
@@ -252,7 +249,6 @@ Future<void> main() async {
       folders.changed();
     }, then: keys),
     onEnd: () async {
-      network.close();
       await technicalRecording.close();
       settingsSync?.stop();
       notebookSync?.stop();
