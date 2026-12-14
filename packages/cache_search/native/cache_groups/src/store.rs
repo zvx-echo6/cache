@@ -4,7 +4,8 @@ use crate::hexs;
 use crate::key::KeyRing;
 use crate::approval::Proofs;
 use crate::ops::PendingOp;
-use crate::roster::{Chain, GroupId, Roster, NAME_MAX};
+use crate::roster::{Chain, GroupId, Merge, Roster, RosterError, NAME_MAX};
+use cache_store::keys::PublicKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -104,6 +105,9 @@ pub struct GroupState {
     /// ([`crate::approval`]).
     #[serde(default, skip_serializing_if = "Proofs::is_empty")]
     pub proofs: Proofs,
+    /// Proofs attached to accepted changes, indexed by the child roster's version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proof_history: BTreeMap<u64, Proofs>,
     /// The names members gave when they joined (device id to name), as far as this device heard them: a member it is not linked to
     /// is shown by its name, not as "a device". Advisory (each device names itself); at most [`NAMES_MAX`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -115,7 +119,106 @@ impl GroupState {
     pub fn new(first: Roster) -> io::Result<Self> {
         let keys = KeyRing::new(&first);
         let chain = Chain::new(first).map_err(invalid)?;
-        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default(), names: BTreeMap::new() })
+        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default(), proof_history: BTreeMap::new(), names: BTreeMap::new() })
+    }
+
+    /// Keep the signed evidence for a change made locally, including after the recent cache rolls over.
+    pub fn record_proofs(&mut self, proofs: Proofs) {
+        self.proofs.extend(&proofs);
+        if !proofs.is_empty() {
+            self.proof_history.insert(self.chain.head().version, proofs);
+        }
+    }
+
+    /// Proofs for an inclusive run of versions, using the original flat wire format.
+    pub fn proofs_for(&self, rosters: &[Roster]) -> Proofs {
+        let mut out = Proofs::default();
+        if let (Some(first), Some(last)) = (rosters.first(), rosters.last()) {
+            for (_, p) in self.proof_history.range(first.version..=last.version) {
+                out.approvals.extend_from_slice(&p.approvals);
+                out.leaves.extend_from_slice(&p.leaves);
+                out.consents.extend_from_slice(&p.consents);
+            }
+        }
+        out
+    }
+
+    /// Index the evidence a newly joined device or a legacy store has for the retained history.
+    /// Older changes may predate approval proofs entirely.
+    pub fn index_proofs(&mut self, proofs: &Proofs) {
+        let rs = self.chain.rosters();
+        let first = &rs[0];
+        if first.version > 1 {
+            // A peer can still hold the parent of an upgraded, already truncated store.
+            // It needs the proofs for this first link, whose parent we cannot check here.
+            let mut prefix = Proofs::default();
+            for a in &proofs.approvals {
+                if a.group == first.group && a.base.abs_diff(first.version) <= crate::approval::APPROVAL_SPAN {
+                    prefix.approvals.push(a.clone());
+                }
+            }
+            prefix.consents = proofs.consents.iter().filter(|c| c.group == first.group &&
+                prefix.approvals.iter().any(|a| a.req == c.req && a.dev == Some(c.dev))).cloned().collect();
+            prefix.leaves = proofs.leaves.iter().filter(|l| l.group == first.group && l.version < first.version).map(|note| {
+                let mut note = note.clone();
+                note.rosters.clear();
+                note
+            }).collect();
+            if !prefix.is_empty() {
+                let mut bounded = Proofs::default();
+                bounded.extend(&prefix);
+                self.proof_history.insert(first.version, bounded);
+            }
+        }
+        let indexed = proofs.index();
+        for i in 1..rs.len() {
+            if let Ok(p) = indexed.witnesses_in(&rs[..i], &rs[i]) {
+                if !p.is_empty() {
+                    self.proof_history.insert(rs[i].version, p);
+                }
+            }
+        }
+    }
+
+    /// Validate a peer's suffix before updating either the chain or its archived evidence.
+    /// Return discarded proofs with the lost operations, for an admin reapplying them.
+    pub fn merge_rosters(&mut self, rosters: &[Roster], incoming: &Proofs, require_approval: bool) -> Result<(Merge, Proofs), RosterError> {
+        let mut available = self.proofs.clone();
+        available.approvals.extend_from_slice(&incoming.approvals);
+        available.leaves.extend_from_slice(&incoming.leaves);
+        available.consents.extend_from_slice(&incoming.consents);
+        let indexed = available.index();
+        let mut first = None;
+        let mut archive = BTreeMap::new();
+        let merged = self.chain.merge_checked(rosters, |history, child| {
+            first.get_or_insert(child.version);
+            match indexed.witnesses_in(history, child) {
+                Ok(p) if !p.is_empty() => { archive.insert(child.version, p); }
+                Err(e) if require_approval => return Err(e),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let mut discarded = Proofs::default();
+        if merged.adopted {
+            if let Some(start) = first {
+                for (_, p) in self.proof_history.split_off(&start) {
+                    discarded.append(p);
+                }
+            }
+            self.proof_history.append(&mut archive);
+            self.proofs.extend(incoming);
+        }
+        Ok((merged, discarded))
+    }
+
+    /// Whether the device's current membership entitles it to a key of this epoch.
+    pub fn member_in_epoch(&self, dev: &PublicKey, epoch: u32) -> bool {
+        let head = self.chain.head();
+        let Some(current) = head.member(dev) else { return false };
+        head.epoch == epoch || self.chain.rosters().iter().rev().any(|r| {
+            r.epoch == epoch && r.member(dev).is_some_and(|m| m.added_at == current.added_at)
+        })
     }
 
     pub fn id(&self) -> GroupId {
@@ -227,9 +330,15 @@ impl Saved {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let s: Self = serde_json::from_slice(&bytes).map_err(invalid)?;
-        for g in &s.groups {
+        let mut s: Self = serde_json::from_slice(&bytes).map_err(invalid)?;
+        for g in &mut s.groups {
             g.chain.verify().map_err(invalid)?;
+            // Older stores kept a flat, bounded cache. Preserve whatever evidence is still available.
+            if g.proof_history.is_empty() && !g.proofs.is_empty() {
+                let legacy = std::mem::take(&mut g.proofs);
+                g.index_proofs(&legacy);
+                g.proofs.extend(&legacy);
+            }
         }
         Ok(s)
     }
