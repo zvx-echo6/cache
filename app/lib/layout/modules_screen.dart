@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
+import '../groups/groups_env.dart';
+import '../groups/groups_pages.dart' show JoinGroupPage;
 import '../models/model_downloads.dart';
 import '../screens/ask_off.dart' show askOffDetail;
 import '../theme.dart';
@@ -19,14 +21,25 @@ void addToHome(BuildContext context, LayoutState layout, Shortcut s) {
   _say(context, layout.addShortcut(s) ? 'Added to Home' : 'Already on Home');
 }
 
+Future<void> openGroupJoin(BuildContext context, GroupsEnv env, LayoutState layout) =>
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => JoinGroupPage(env: env, beforeJoin: () async {
+        final sharing = env.groups.sharing;
+        if (layout.optionalOn(OptionalModule.groups) && sharing.running && sharing.groupsOff != true) return;
+        await env.groups.setUpModule();
+        layout.setOptionalOn(OptionalModule.groups, true);
+      }),
+    ));
+
 /// The Modules screen: a grid of app icons, each the module's line icon (the one the bottom bar shows) on a rounded square.
 /// A tap opens the module; tap and hold offers Pin to bar / Unpin from bar and Add to Home. A dot under the name marks the
 /// modules on the bar. Settings > Appearance makes the icons small (64 px, three across) or large (two across, each as wide
 /// as its column, the size the module cards had; the grid scrolls). With no model on this device Ask is greyed, with "Needs a model"
 /// (or how far a model's download has got) under its name; a tap opens Ask's page, which says what it needs.
 class ModulesScreen extends StatelessWidget {
-  const ModulesScreen({super.key, required this.layout, required this.app, required this.onOpen, this.downloads});
+  const ModulesScreen({super.key, required this.layout, required this.app, required this.onOpen, this.downloads, this.groups});
 
+  final GroupsEnv? groups;
   final LayoutState layout;
   final AppState app;
   final void Function(ModuleId) onOpen;
@@ -136,6 +149,13 @@ class ModulesScreen extends StatelessWidget {
     return ListView(
       padding: ContentWidth.padFor(page).copyWith(top: 20, bottom: 24),
       children: [
+        if (groups case final env?)
+          ListTile(
+            key: const ValueKey('modules-join-group'),
+            leading: const Icon(Icons.group_add_outlined),
+            title: const Text('Join a group'),
+            onTap: () => openGroupJoin(context, env, layout),
+          ),
         GridView(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),

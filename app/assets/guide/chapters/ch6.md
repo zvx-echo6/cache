@@ -26,8 +26,8 @@ If one keeps coming back, note the exact words for whoever supports your copy.
 
 ## Home search and shortcut messages
 
-- "Nothing found" under "Ask Cache:": nothing on your device matches. Tap the "Ask Cache:" row to ask instead.
-- "Nothing found on this device." with "For an answer in words, choose a model.": you have no model, so Home searches only. Tap "Choose a model" to get answers in words.
+- "Nothing found" or "Nothing found on this device." means the search has no match. Edit your words to search again. To ask a question, tap the separate "Ask Cache:" row.
+- For your first question, tap "Ask on this device", or "Ask on this server" in the browser. Check the model name and size before downloading. If you close Cache during the download, your words come back in Home search for you to edit or ask again.
 - `Still making [library]'s PDFs searchable (340 of 5,768)`: at the foot of the results. That library's PDFs are not all searchable yet. Tap it for the status, or tap "Hide".
 - "That chat is gone": the chat was deleted. Tap and hold the shortcut, then "Remove from Home".
 - "Wikipedia is not on this device.": tap "Get Wikipedia" on the place card.
@@ -45,7 +45,7 @@ If one keeps coming back, note the exact words for whoever supports your copy.
 - "Not from your sources": the answer isn't from your device or a search. Check it.
 - "Searched your sources, but cites none of them": Cache searched, but the answer doesn't name a source. Check it.
 - "Navigation unavailable: this route snapshot is no longer available.": ask for directions again.
-- "Report saved on this device. Find it in Settings > Assistant.": saved. That page is now "Cache model and web search".
+- "Report saved on this device. Find it in the Ask settings." Open "Reported answers" in the Ask settings to read your report.
 - "Ask needs a model on this device.": you have no model. Tap "Choose a model". See Use Cache with no model in chapter 2.
 - "A model is downloading. Ask turns on when it is ready.": wait, or tap "See download".
 - "Ask is off. Choose a model to carry on.": you opened a saved chat and have no model. It is read-only. Tap "Choose a model".
@@ -59,7 +59,7 @@ If one keeps coming back, note the exact words for whoever supports your copy.
 
 ## Location messages in Ask
 
-Cache uses your location in "Ask" when the device allows it. The "Use my location" switch is in the + menu and in ["Settings" > "Cache model and web search"](cache://settings/assistant). It's the same switch.
+Cache uses your location in "Ask" when the device allows it. The "Use my location" switch is in the + menu and in ["Ask" > "Ask settings"](cache://settings/assistant). It's the same switch.
 
 - "Blocked in the device's settings": tap "Open the device's settings" in the + menu, or "Device settings" in "Settings". Allow location.
 - "The device's location is switched off": the same buttons. Turn location on.
@@ -144,7 +144,7 @@ At the top of "Library" and the foot of "Settings": a bar with `Getting search r
 
 ## Download pop-up messages
 
-Every download asks first. See Downloads, Wi-Fi and mobile data in chapter 1.
+In Discover, a single item can show its source and size beside "Download". Tap once to start it on an allowed connection. When the size is uncertain or your data or storage setting needs a choice, Cache opens the download details. An activity with several items shows what it will add before you start.
 
 - "Not enough space": the download won't fit. The pop-up says "[Name] needs [X]. You have [Y] to use; Cache keeps [Z] free for the device." Tap "Free up space" to open "Storage", or "Cancel".
 - "You're on mobile data, and mobile data downloads are off. It can wait for Wi-Fi.": tap "Wait for Wi-Fi", or "Download now" to go ahead once.
@@ -157,7 +157,7 @@ Delete pop-ups say "Frees" and a size, and "You can download it again later." Ta
 ## Library messages
 
 - "Nothing in your library yet. Add Wikipedia, medical guides, survival manuals or your own library, and read them with no signal.": tap "Add to Library".
-- "Update ready": press and hold the item, then "Check for update".
+- "Update ready" means a new edition is available. A ZIM you chose from the catalogue updates when the connection and storage settings allow. Keep reading the installed edition while its replacement downloads and indexes.
 - "That source is not on this device any more.": download it again.
 - "Indexing", "Waiting to index" or "Building index": see An index still building.
 - `Making PDFs searchable · 340 of 5,768`, "Waiting to make PDFs searchable" or "PDFs: searching ready": see Search indexing messages.
@@ -236,7 +236,7 @@ In "Maps":
 - "[layer] needs a connection here" or "[layer] needs a connection or a download here": connect, or download the region.
 - "Maps need network access": tap "Allow". If it still fails, tap "Open settings".
 
-In the layer definition editor (["Settings" > "Maps" > "Advanced"](cache://settings/maps)):
+In the layer definition editor (["Maps" > "Maps settings" > "Advanced"](cache://settings/maps)):
 - "A layer needs an id of lower-case letters, digits, - and _", "A layer needs a title" or "A layer definition is a JSON object": fix it and tap "Save".
 
 ## Map search messages
@@ -277,7 +277,7 @@ On the "Regions" sheet (["Maps" > "Layers" > "Download a region"](cache://maps/r
 - `No region called "[name]".`: try another spelling, or browse "Countries".
 - "No region here in the catalog. Search for one in Regions.": search by name.
 - "Nothing downloaded yet": pick a region under "Downloads".
-- "Size unknown": the catalog has no size for it.
+- "Size unknown" means Cache has no byte count yet. Check the estimate in the download details when one is available.
 - "Waiting for Wi-Fi": it will download on Wi-Fi.
 - "On this device": already here.
 
@@ -294,6 +294,8 @@ The message has a "Try again" button where it can.
 
 ## Region download messages
 
+In Discover, "Added" means the region is ready. For a stopped transfer, tap "Carry on". If it failed, tap "Try again". If an activity could not start its region, open its progress and tap "Try again" on that item. The other items keep their progress.
+
 On the "Local" tab, a region shows its parts. A part that is ready already works.
 - "Resume": the download stopped, or a part couldn't finish. Tap it.
 - `Map stopped at 80%`: the map download stopped. Tap "Resume".
@@ -307,12 +309,12 @@ Texts you may see on a part:
 - "Couldn't be downloaded. Try again later."
 - "The download server couldn't send it just now. Try again later."
 - "Off-road data couldn't be downloaded. Try again later."
-- "Places not available yet": places are not published for the region. Cache checks again when you check for updates.
+- "Places not available yet" means places have not been published for this area. Cache checks installed regions again when the data policy allows.
 - "Not available yet for this area": the same, on the region's page. Tap the row for the reason.
 
 ## Weather status messages
 
-The top line of ["Settings" > "Weather and alerts"](cache://settings/weather) says how fresh data is, for example "Updated 1 hour ago". It warns when old, for example "Updated 3 days ago". The top card of "Weather" has one line with the age and "Update now".
+The top line of ["Weather" > "Weather settings"](cache://settings/weather) says how fresh data is, for example "Updated 1 hour ago". It warns when old, for example "Updated 3 days ago". The top card of "Weather" has one line with the age and "Update now".
 
 - "Nothing is switched on yet." on "Weather", or "Nothing switched on yet" in settings: turn on a source.
 - "Not updated yet": tap the refresh button, or "Update now".
@@ -346,7 +348,7 @@ After "Update now" or the refresh button, a short message says how it went.
 - "Already updating": wait.
 - "Switch on a source to update it.": turn on a source.
 - "Waiting for your position.": try again soon.
-- "No place is being watched.": turn on "Your location" or a place under "What weather watches" in ["Settings" > "Weather and alerts"](cache://settings/weather).
+- "No place is being watched.": turn on "Your location" or a place under "What weather watches" in ["Weather" > "Weather settings"](cache://settings/weather).
 - "No connection. Update when you are online."
 - "Updated, but [problem]": one source didn't update.
 
@@ -377,7 +379,7 @@ In the "Choose a place" sheet:
 
 ## Data source messages
 
-On a source's page (tap its row in ["Settings" > "Weather and alerts"](cache://settings/weather)):
+On a source's page (tap its row in ["Weather" > "Weather settings"](cache://settings/weather)):
 - "Data" "Out of date": update when online.
 - "Last update" "Nothing downloaded yet": tap "Update now" on "Weather".
 - "This source is no longer offered.": the source list dropped it.
@@ -397,7 +399,7 @@ Shown as a source's "Last problem" or in the status:
 
 ## Web search key messages
 
-In the Kagi key sheet ("Settings" > "API keys" > "Kagi API key" > "Add key" or "Replace"):
+In the Kagi key sheet ("Settings" > "Advanced" > "API keys" > "Kagi API key" > "Add key" or "Replace"):
 - "Paste your key first." (the field is empty) or "Kagi didn't accept this key. Check you copied all of it.": copy the whole key again.
 - "Kagi says this account has no search credit left, or has reached its limit. Check your balance, then try again.": add credit.
 - "Can't reach Kagi. Check your connection.": tap "Save without checking" to keep the key and check it later with "Test key".
@@ -410,7 +412,7 @@ In the Kagi key sheet ("Settings" > "API keys" > "Kagi API key" > "Add key" or "
 
 ## Data source key messages
 
-In the key sheet in "Settings" > "API keys". [Provider] is the company that gives the key.
+In the key sheet in "Settings" > "Advanced" > "API keys". [Provider] is the company that gives the key.
 
 - "Paste your key first.": the field is empty.
 - "[Provider] didn't accept this key. Check you copied all of it.": copy it again.
@@ -427,7 +429,7 @@ In the key sheet in "Settings" > "API keys". [Provider] is the company that give
 
 ## Your own source messages
 
-In ["Settings" > "Weather and alerts" > "More sources" > "Add your own source"](cache://settings/weather):
+In ["Weather" > "Weather settings" > "More sources" > "Add your own source"](cache://settings/weather):
 - "Give the source a name." or "Enter the web address of the service."
 - "Enter an address that starts with https://": paste the full address.
 - "The address has { } in it that Cache doesn't fill in. Use the Latitude and Longitude buttons for the place."
@@ -457,7 +459,7 @@ If alerts don't pop up, check:
 - your device allows notifications for Cache;
 - you're not in quiet hours. Serious alerts still ring.
 
-Location isn't set in Notifications. Use "Use my location" in "Settings" > "Cache model and web search".
+Location isn't set in Notifications. Use "Use my location" in "Ask" > "Ask settings".
 
 ## Video messages
 
@@ -608,7 +610,7 @@ Most downloads continue where they stopped. Fix the cause first: the connection 
 ![A region that stopped](shot:region-row)
 
 - Models: tap "Resume" on its row on the Models screen.
-- Regions: they continue by themselves, or tap the region's update button on the "Local" tab.
+- Regions: in Discover, tap "Carry on" for a stopped region or "Try again" for a failed one. If the region belonged to an activity, you can use "Try again" on its progress row.
 - Library items: tap "Try again" in "Add to Library", or "Resume" on its row.
 - Libraries from a link: add the same link again.
 - Videos: tap "Resume".

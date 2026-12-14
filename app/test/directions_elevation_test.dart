@@ -50,8 +50,18 @@ void main() {
     expect(owned.maxZoom, 12);
     engine.finishAll();
     await part.ensure(_region, previousId: owned.id, refresh: true, anyway: false);
+    expect(engine.updatedAreas, isEmpty, reason: 'the installed directions receipt already matches v1');
+    engine.publishedVersions['elevation'] = 'v2';
+    await part.ensure(_region, previousId: owned.id, refresh: true, anyway: false);
     expect(engine.updatedAreas, [owned.id]);
     expect(other.phase, AreaPhase.done);
+    engine.finishAll();
+    expect(engine.installedVersion(owned), 'v2');
+    expect(engine.installedVersion(other), 'v1');
+    // Older installations can have complete tiles without a version receipt.
+    engine.installedVersions.remove(owned.id);
+    await part.ensure(_region, previousId: owned.id, refresh: true, anyway: false);
+    expect(engine.updatedAreas, [owned.id, owned.id]);
     engine.finishAll();
     await engine.delete(owned.id);
     expect(engine.areasOf('elevation').single.id, other.id);

@@ -238,6 +238,99 @@ void main() {
       expect(sources.zims.single.fileName, 'wikivoyage_en_europe_nopic_2026-09.zim');
     });
 
+    test('installed catalogue editions update without a tap only when allowed, with the old edition readable until indexing', () async {
+      final rule = testPolicy(wifi: false);
+      var free = 1 << 40;
+      final b = make(policy: rule, downloader: ZimDownloader(freeSpace: (_) => free));
+      await b.init();
+      final earlier = entryFor(server.port, release: '2026-02');
+      final next = entryFor(server.port);
+      await b.download(earlier, allowMobile: true);
+      final old = sources.zims.single;
+      sources.ready.add(old.path);
+      b.lastUpdateCheck = DateTime.now();
+      b.updates[old.path] = next;
+      await b.maintainInstalled();
+      expect(sources.zims, [old], reason: 'mobile downloads disabled');
+      (rule.probe as FakeProbe).kind = ConnectionKind.wifi;
+      free = next.size - 1;
+      await b.maintainInstalled();
+      expect(b.transfers, isEmpty, reason: 'a transfer that cannot fit is deferred');
+      expect(sources.zims, [old]);
+      free = 1 << 40;
+      b.transfers[next.id] = ZimTransfer(next, replaces: old)..phase = TransferPhase.paused;
+      await b.maintainInstalled();
+      expect(b.transfers[next.id]!.phase, TransferPhase.paused);
+      b.transfers.clear();
+      await Future.wait([b.maintainInstalled(), b.maintainInstalled()]);
+      expect(sources.zims.map((z) => z.fileName), containsAll([earlier.fileName, next.fileName]));
+      expect(sources.removed, isEmpty);
+      final fresh = sources.zims.firstWhere((z) => z.fileName == next.fileName);
+      sources.ready.add(fresh.path);
+      sources.poke();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(sources.removed, [old.path]);
+      await b.saved;
+      b.dispose();
+    });
+
+    test('a transfer started by installed-edition maintenance waits on cellular and continues on Wi-Fi', () async {
+      final rule = testPolicy();
+      final probe = rule.probe as FakeProbe;
+      final writing = Completer<void>(), release = Completer<void>();
+      var hold = false;
+      final b = make(policy: rule, downloader: ZimDownloader(freeSpace: (_) => 1 << 40, writeChunk: (file, chunk) async {
+        if (hold) {
+          hold = false;
+          writing.complete();
+          await release.future;
+        }
+        await file.writeFrom(chunk);
+      }));
+      await b.init();
+      final older = entryFor(server.port, release: '2026-02'), next = entryFor(server.port);
+      await b.download(older);
+      final old = sources.zims.single;
+      b.lastUpdateCheck = DateTime.now();
+      b.updates[old.path] = next;
+      final waiting = Completer<void>(), finished = Completer<void>();
+      b.addListener(() {
+        if (!waiting.isCompleted && b.transfers[next.id]?.phase == TransferPhase.blockedByMobileData) waiting.complete();
+        if (!finished.isCompleted && sources.zims.any((z) => z.fileName == next.fileName) && b.transfers.isEmpty) finished.complete();
+      });
+      hold = true;
+      final began = b.maintainInstalled();
+      try {
+        await writing.future.timeout(const Duration(seconds: 5));
+        probe.change(ConnectionKind.mobile);
+        await waiting.future.timeout(const Duration(seconds: 5));
+      } finally {
+        release.complete();
+      }
+      await began;
+      expect(sources.zims.single.path, old.path);
+      expect(b.transfers[next.id]!.phase, TransferPhase.blockedByMobileData);
+      probe.change(ConnectionKind.wifi);
+      await finished.future.timeout(const Duration(seconds: 5));
+      await b.saved;
+      expect(sources.zims.map((z) => z.fileName), containsAll([older.fileName, next.fileName]));
+      b.dispose();
+    });
+
+    test('a manually imported filename never authorizes automatic downloads from a new source', () async {
+      final old = entryFor(server.port, release: '2026-02');
+      File('${sources.zimsDir!.path}/${old.fileName}').writeAsBytesSync(bytes);
+      await sources.refresh();
+      final b = make(downloader: ZimDownloader(freeSpace: (_) => 1 << 40));
+      await b.init();
+      b.lastUpdateCheck = DateTime.now();
+      b.updates[sources.zims.single.path] = entryFor(server.port);
+      await b.maintainInstalled();
+      expect(sources.zims.single.fileName, old.fileName);
+      expect(b.transfers, isEmpty);
+      b.dispose();
+    });
+
     test('downloads, verifies, adds to the sources and records where it came from', () async {
       final b = make(downloader: ZimDownloader(freeSpace: (_) => 1 << 40));
       await b.init();

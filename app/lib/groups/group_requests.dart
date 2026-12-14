@@ -318,7 +318,7 @@ class JoinWaitingPage extends StatelessWidget {
         onBack: () => Navigator.of(context).pop(),
         onJoined: (id) async {
           await env.groups.refresh();
-          if (context.mounted) await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => GroupPage(env: env, groupId: id, askToShare: true)));
+          if (context.mounted) await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => GroupPage(env: env, groupId: id, justJoined: true)));
         },
       ),
     ],

@@ -142,6 +142,22 @@ void main() {
         expect(find.text('Pharmacy'), findsNothing, reason: 'the list is gone; the field shows the choice');
       });
 
+      testWidgets('a search result opens its route preview directly; a category has no directions action', (tester) async {
+        backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [
+          hospital, const MapPlace(id: 'category:pharmacy', type: 'category', name: 'Pharmacy', kind: 'Category', lat: 0, lon: 0),
+        ]);
+        await tester.pumpWidget(host(theme, NavSearchBar(nav: nav, fmt: fmt)));
+        await tester.enterText(find.byKey(const ValueKey('map-search-field')), 'hosp');
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.pump();
+        expect(find.byTooltip('Directions to Pharmacy'), findsNothing);
+        await tester.tap(find.byTooltip('Directions to ${hospital.name}'));
+        await tester.pump();
+        expect(nav.phase, NavPhase.previewing);
+        expect(nav.selected?.id, hospital.id);
+        expect(nav.searchOpen, isFalse);
+      });
+
       // After a place was chosen the box shows its name. Tapping the box again left the cursor after the name, so what was
       // typed next was added to it (the name, then "b": a search for "Cassia Regional Hospitalb").
       testWidgets('search: entering the box again selects the chosen place\'s name, so typing replaces it', (tester) async {

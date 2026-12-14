@@ -243,9 +243,9 @@ void main() {
   testWidgets('Join a group offers Enter code, Scan QR code and Find a phone nearby; nearby makes this phone discoverable', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, scanner: FakeLinkScanner('x'), confirmLock: null, ios: false, nearby: () => NearbyController(c.sharing.callQuiet, every: const Duration(days: 1))));
-    await show(tester, g, JoinChoicePage(env: g.env));
-    expect(find.text('Enter code'), findsOneWidget);
-    expect(find.text('Scan QR code'), findsOneWidget);
+    await show(tester, g, JoinGroupPage(env: g.env));
+    expect(find.byKey(const ValueKey('join-code')), findsOneWidget);
+    expect(find.text('Scan a code'), findsOneWidget);
     expect(find.text('Find a phone nearby'), findsOneWidget);
     await tapKey(tester, g, 'join-nearby');
     expect(find.byType(JoinNearbyPage), findsOneWidget);
@@ -360,7 +360,6 @@ void main() {
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: false));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
-    await tapKey(tester, g, 'explainer-while-open');
     await g.settle(tester, ms: 120);
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('on', true));

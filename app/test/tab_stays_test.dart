@@ -5,6 +5,7 @@
 import 'dart:io';
 
 import 'package:cache/car/phone_drive.dart';
+import 'package:cache/discover/discover_state.dart';
 import 'package:cache/layout/adaptive.dart';
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/maps/palette/map_palette.dart';
@@ -12,6 +13,7 @@ import 'package:cache/nav/elevation/route_elevation.dart';
 import 'package:cache/nav/ui/elevation_panel.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/screens/shell.dart';
+import 'package:cache/screens/maps_screen.dart';
 import 'package:cache/theme.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
@@ -23,6 +25,38 @@ import 'support/settings_rig.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('first launch opens Maps once and records the choice without starting an activity', (tester) async {
+    final r = await SettingsRig.create(tester);
+    final layout = LayoutState(settingsDirOverride: r.dir);
+    await tester.runAsync(layout.init);
+    final nav = DriveNav(FakeBackend(), r.location);
+    final file = File('${r.dir.path}/discover.json');
+    Future<void> launch() => r.show(tester, Shell(
+      app: r.app, chat: r.chat, sources: r.sources, location: r.location, maps: r.maps, video: r.video,
+      browse: r.browse, nav: nav, layout: layout, hub: r.hub,
+      railPrefs: RailPrefs(dirOverride: r.dir), startFirstRunOnMaps: true,
+    ));
+    await launch();
+    for (var i = 0; i < 100 && !file.existsSync(); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    expect(tester.widget<MapsScreen>(find.byType(MapsScreen)).offerFirstArea, isTrue);
+    expect(file.readAsStringSync(), contains('"first_run_done":true'));
+    await tester.pumpWidget(const SizedBox());
+    await launch();
+    for (var i = 0; i < 100 && DiscoverState.shared?.started != true; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    expect(find.byType(MapsScreen), findsNothing);
+    expect(find.byKey(const ValueKey('discover-card')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    nav.dispose();
+    layout.dispose();
+    await r.dispose(tester);
+  });
 
   testWidgets('the selected tab stays through progress updates, maneuvers and a car reconnect', (tester) async {
     final r = await SettingsRig.create(tester);

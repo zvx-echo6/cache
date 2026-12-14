@@ -10,6 +10,7 @@ import 'package:cache/library/library_panes.dart';
 import 'package:cache/library/library_prefs.dart';
 import 'package:cache/library/shelf_source.dart';
 import 'package:cache/platform/battery.dart';
+import 'package:cache/pdf/pdf_reader_screen.dart';
 import 'package:cache/search/index_scheduler.dart';
 import 'package:cache/search/index_throttle.dart' show IndexDuty;
 import 'package:cache/settings/space.dart';
@@ -292,7 +293,7 @@ void main() {
 
   group('Unsorted', () {
     testWidgets('a best guess places the book with its new number and Undo; Place all best guesses and its Undo', (tester) async {
-      size(tester, const Size(390, 844));
+      size(tester, const Size(390, 1150));
       await tester.runAsync(setUpAll0);
       await tester.pumpWidget(app(testDeps(browse: browse, shelves: shelves)));
       await tester.pumpAndSettle();
@@ -412,11 +413,32 @@ void main() {
       await tapKey(tester, 'shelf-200');
       await tapKey(tester, 'shelf-210');
       expect(find.text('Not on this device'), findsOneWidget, reason: 'surgery is not here; aid is');
-      await tapKey(tester, 'book-aid');
+      await tester.tap(find.byTooltip('Book details for Wilderness first aid'));
+      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('book-open')), findsOneWidget);
       expect(find.text('On this device · 3 KB'), findsOneWidget);
       expect(find.byKey(const ValueKey('book-download')), findsNothing);
       expect(shelves.book('aid')!.pdfPath, endsWith('bookshelf/${sampleHash('aid')}.pdf'));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Wilderness first aid'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(PdfReaderScreen), findsOneWidget);
+    });
+
+    testWidgets('an unsorted PDF title opens that book from the list', (tester) async {
+      size(tester, const Size(390, 1000));
+      await tester.runAsync(() => setUpAll0(pdfs: {'bees'}));
+      await tester.pumpWidget(app(testDeps(browse: browse, shelves: shelves)));
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'library-bookshelves');
+      await tapKey(tester, 'shelves-unsorted');
+      await tester.tap(find.text('Keeping bees in cold climates'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final reader = tester.widget<PdfReaderScreen>(find.byType(PdfReaderScreen));
+      expect(reader.source.title, 'Keeping bees in cold climates');
     });
 
     testWidgets('the catalogue card shows the author, edition and original title only when the pack has them', (tester) async {
@@ -462,7 +484,8 @@ void main() {
       await tapKey(tester, 'library-bookshelves');
       await tapKey(tester, 'shelf-200');
       await tapKey(tester, 'shelf-210');
-      await tapKey(tester, 'book-aid');
+      await tester.tap(find.byTooltip('Book details for Wilderness first aid'));
+      await tester.pumpAndSettle();
     }
 
     testWidgets('synced: Delete asks "Delete this book?" with the line about synced devices; Cancel keeps the book, Delete deletes it', (tester) async {

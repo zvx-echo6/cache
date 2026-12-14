@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
@@ -28,7 +29,7 @@ String askOffDetail(AppState app, [ModelDownloads? downloads]) {
 /// The small note Ask shows with no model on this device: one line and one button. While a model downloads it says Ask turns on
 /// when it is ready, with "See download". [onClose] adds "Close" (a cache:// link opened it over another screen).
 class AskOffNote extends StatelessWidget {
-  const AskOffNote({super.key, required this.app, required this.onChooseModel, this.downloads, this.onClose});
+  const AskOffNote({super.key, required this.app, required this.onChooseModel, this.downloads, this.onClose, this.heldQuestion});
 
   final AppState app;
   final ModelDownloads? downloads;
@@ -36,15 +37,20 @@ class AskOffNote extends StatelessWidget {
   /// Opens Models ("Choose a model", and "See download", whose row is there).
   final VoidCallback onChooseModel;
   final VoidCallback? onClose;
+  final ValueListenable<String?>? heldQuestion;
 
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final d = downloads ?? ModelDownloads.shared;
     return ListenableBuilder(
-      listenable: Listenable.merge([app, ?d]),
+      listenable: Listenable.merge([app, ?d, ?heldQuestion]),
       builder: (context, _) {
         final coming = modelArriving(app, d) != null;
+        final question = heldQuestion?.value;
+        final status = question == null
+            ? (coming ? 'A model is downloading. Ask turns on when it is ready.' : 'Ask needs a model on this device.')
+            : d?.error ?? (d?.waiting != null ? 'Waiting for Wi-Fi.' : (coming ? askOffDetail(app, d) : 'Waiting for the model.'));
         return Container(
           key: const ValueKey('ask-off-note'),
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
@@ -52,8 +58,12 @@ class AskOffNote extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (question != null) ...[
+                Text(question, key: const ValueKey('ask-download-question'), style: TextStyle(fontSize: 17, color: k.text)),
+                const SizedBox(height: 8),
+              ],
               Text(
-                coming ? 'A model is downloading. Ask turns on when it is ready.' : 'Ask needs a model on this device.',
+                status,
                 style: TextStyle(fontSize: 16, color: k.text),
               ),
               const SizedBox(height: 8),
@@ -66,7 +76,7 @@ class AskOffNote extends StatelessWidget {
                   FilledButton(
                     key: const ValueKey('ask-off-choose'),
                     onPressed: onChooseModel,
-                    child: Text(coming ? 'See download' : 'Choose a model'),
+                    child: Text(coming || question != null ? 'See download' : 'Choose a model'),
                   ),
                   if (onClose != null) TextButton(key: const ValueKey('ask-off-close'), onPressed: onClose, child: const Text('Close')),
                 ],
@@ -81,7 +91,7 @@ class AskOffNote extends StatelessWidget {
 
 /// Ask with no model on this device: the note, then the saved chats, which stay readable (a tap opens one read-only).
 class AskOffPage extends StatefulWidget {
-  const AskOffPage({super.key, required this.app, required this.chat, required this.onChooseModel, this.onOpenChat, this.downloads, this.onClose});
+  const AskOffPage({super.key, required this.app, required this.chat, required this.onChooseModel, this.onOpenChat, this.downloads, this.onClose, this.heldQuestion});
 
   final AppState app;
   final ChatController chat;
@@ -90,6 +100,7 @@ class AskOffPage extends StatefulWidget {
 
   /// Opens a saved chat (read-only); null leaves the list out.
   final void Function(int id)? onOpenChat;
+  final ValueListenable<String?>? heldQuestion;
 
   /// "Close" in the note (a cache:// link opened the page).
   final VoidCallback? onClose;
@@ -113,7 +124,7 @@ class _AskOffPageState extends State<AskOffPage> {
           return LayoutBuilder(builder: (context, cts) => ListView(
             padding: ContentWidth.padFor(cts.maxWidth, min: 16).copyWith(top: 12, bottom: 24),
             children: [
-              AskOffNote(app: widget.app, downloads: widget.downloads, onChooseModel: widget.onChooseModel, onClose: widget.onClose),
+              AskOffNote(app: widget.app, downloads: widget.downloads, onChooseModel: widget.onChooseModel, onClose: widget.onClose, heldQuestion: widget.heldQuestion),
               if (chats.isNotEmpty) ...[
                 const SizedBox(height: 20),
                 const GroupLabel('Saved chats'),
@@ -146,7 +157,7 @@ class _AskOffPageState extends State<AskOffPage> {
 /// conversation on screen stays, read-only (a model deleted under it, a saved chat or a chat shortcut opened); otherwise the
 /// note and the saved chats. A model that arrives makes the open chat live again.
 class AskGate extends StatefulWidget {
-  const AskGate({super.key, required this.app, required this.chat, required this.ask, required this.onChooseModel, required this.onLeave, this.downloads});
+  const AskGate({super.key, required this.app, required this.chat, required this.ask, required this.onChooseModel, required this.onLeave, this.downloads, this.heldQuestion});
 
   final AppState app;
   final ChatController chat;
@@ -154,6 +165,7 @@ class AskGate extends StatefulWidget {
 
   /// Builds the Ask screen; read-only (no model) with [onBack] to leave the chat.
   final Widget Function({required bool readOnly, VoidCallback? onBack}) ask;
+  final ValueListenable<String?>? heldQuestion;
   final VoidCallback onChooseModel;
 
   /// Back from a chat that was not opened from the saved list (it was on screen when the model went, or a Home shortcut opened
@@ -204,6 +216,7 @@ class _AskGateState extends State<AskGate> {
         app: widget.app,
         chat: widget.chat,
         downloads: widget.downloads,
+        heldQuestion: widget.heldQuestion,
         onChooseModel: widget.onChooseModel,
         onOpenChat: (id) {
           _fromList = true;

@@ -135,7 +135,7 @@ void openNotebookEntry(BuildContext context, NotebookDeps deps, Notebook book, N
 
 /// The map's ring menu picked [book] at [at]: that notebook's full entry form at that spot (a place on the place screen, any
 /// other entry, a log's too, in the entry editor).
-void newNotebookEntryAt(BuildContext context, NotebookDeps deps, Notebook book, NbPlace at) {
+void newNotebookEntryAt(BuildContext context, NotebookDeps deps, Notebook book, [NbPlace? at]) {
   Navigator.of(context).push(MaterialPageRoute<void>(
     builder: (_) => book.isPlaces
         ? PlaceForm(deps: deps, book: book, at: at)
@@ -236,9 +236,12 @@ class _NotebookScreenState extends State<NotebookScreen> {
       case 'update':
         await importRepeatersIntoNotebook(ScaffoldMessenger.of(context), nb, notebookId: book.id, now: widget.deps.now);
       case 'home':
+      case 'new-entry':
         final l = widget.deps.layout;
         if (l == null) return;
-        final added = l.addShortcut(Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
+        final added = l.addShortcut(choice == 'new-entry'
+            ? Shortcut.journalEntry(id: book.id, name: book.name)
+            : Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? 'Added to Home' : 'Already on Home')));
       case 'delete':
         final n = book.entryCount;
@@ -254,6 +257,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
         );
         if (yes != true) return;
         widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
+        widget.deps.layout?.removeShortcut(Shortcut.journalEntry(id: book.id, name: book.name));
         await nb.deleteNotebook(book.id);
         if (mounted) Navigator.of(context).pop();
     }
@@ -299,6 +303,8 @@ class _NotebookScreenState extends State<NotebookScreen> {
               if (book.isRepeaters) const PopupMenuItem(key: ValueKey('repeaters-update'), value: 'update', child: Text('Update from a file')),
               if (book.placeCount > 0) PopupMenuItem(value: 'map', child: Text(book.map ? 'Hide on map' : 'Show on map')),
               if (widget.deps.layout != null) const PopupMenuItem(value: 'home', child: Text('Add to Home')),
+              if (widget.deps.layout != null && book.template == 'journal')
+                const PopupMenuItem(value: 'new-entry', child: Text('Add new entry shortcut to Home')),
               const PopupMenuItem(value: 'delete', child: Text('Delete notebook')),
             ],
           ),

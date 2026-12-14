@@ -84,6 +84,24 @@ fn directions_reuse_elevation_tiles_and_only_fetch_changed_heights() {
 }
 
 #[test]
+fn unversioned_map_refresh_replaces_the_installed_tiles() {
+    let scratch = Scratch::new("unversioned-refresh");
+    let current = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(1));
+    let served = current.clone();
+    let host = fake_host(0, move |_, _| (200, vec![served.load(Ordering::SeqCst)]));
+    let inner = engine(&scratch);
+    inner.save_user_def(&raster_def("imagery", host.port, json!({"update":{"version":"","interval_days":30}}))).unwrap();
+    let area = r#"{"layer":"imagery","area":"home","bbox":[-10,-10,10,10],"minzoom":0,"maxzoom":0}"#;
+    assert!(matches!(run(&inner, area, None).0.unwrap(), Done::Finished));
+    let stored = || tile_bytes(inner.tile("imagery", 0, 0, 0).unwrap()).0;
+    assert_eq!(stored(), [1]);
+    current.store(2, Ordering::SeqCst);
+    let refresh = r#"{"layer":"imagery","area":"home","update":true}"#;
+    assert!(matches!(run(&inner, refresh, None).0.unwrap(), Done::Finished));
+    assert_eq!(stored(), [2]);
+}
+
+#[test]
 fn starter_definitions_all_load() {
     let sc = Scratch::new("starter");
     let inner = cache_layers::Inner::open(cache_layers::LayersCfg {

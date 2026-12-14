@@ -667,6 +667,11 @@ class RegionsState extends ChangeNotifier {
 
   /// Off-road packs downloading or stopped, by their path under the off-road folder.
   final Map<String, _PackRun> _packRuns = {};
+  // A replacement has its own immutable build path. The installed copy is
+  // retired only after the new bytes and the updated region file are durable.
+  final _retiredPacks = <String>{};
+  final _stagingPacks = <String>{};
+  Future<void>? _packUpdate;
 
   /// Called when the places on the phone changed (a tile was merged or removed, or a new build switched in: the core's
   /// `places.generation`), so the search core reads them again and an open search runs again.
@@ -757,6 +762,8 @@ class RegionsState extends ChangeNotifier {
           _kept[e.key as String] = _Kept.fromJson(e.key as String, (e.value as Map).cast<String, dynamic>());
         }
         final r = j['routing'];
+        _retiredPacks.addAll((j['retiredOffroad'] as List? ?? const []).whereType<String>()
+            .where((path) => OffroadPack.idFromPath(path) != null));
         if (r is Map) _routingKey = r['key'] as String?;
         held = j['held'] == true;
       }
@@ -851,7 +858,11 @@ class RegionsState extends ChangeNotifier {
     if (generation != _policyGeneration || _disposed) return;
     if (!ok || held || askHolds) {
       voice?.pauseForPolicy();
-      final terrain = _areasOfIds(_kept.values.expand((k) => k.directionsTerrain));
+      for (final path in _stagingPacks) {
+        _packRuns[path]?.cancel.cancel();
+      }
+      if (_refreshingMap != null) _nextMapAttempt.remove(_refreshingMap);
+      final terrain = _areasOfIds([?_refreshingMap, ..._kept.values.expand((k) => k.directionsTerrain)]);
       for (final a in terrain.where((a) => a.phase == AreaPhase.running)) {
         if (generation != _policyGeneration || _disposed) return;
         await maps.engine.pause(a.id);
@@ -936,9 +947,16 @@ class RegionsState extends ChangeNotifier {
     }
     try {
       final next = await c.call('status');
-      if (_disposed || read < _appliedRefresh) return;
+      if (_disposed) return;
+      if (read < _appliedRefresh) {
+        await _saving;
+        return;
+      }
       _appliedRefresh = read;
       status = next;
+      // A concurrent refresh may already see this ready inventory. Register its
+      // routing-file write before yielding to sharing or notifying a map widget.
+      await _routingCheck();
       span?.event(DiagnosticPhase.received);
     } catch (error) {
       span?.end(error is CacheSearchException && diagnosticCoreFailureIsCancellation(error.code) ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed,
@@ -950,7 +968,6 @@ class RegionsState extends ChangeNotifier {
     if (plat.isWeb) await _syncServerPacks(c);
     if (_disposed || read != _appliedRefresh) return;
     _schedulePoll();
-    await _routingCheck();
     _placesCheck();
     _inventoryChanged();
     notifyListeners();
@@ -964,6 +981,8 @@ class RegionsState extends ChangeNotifier {
   Future<void>? _checking;
   Object? _checkFailure;
   int _packageChanges = 0;
+  String? _refreshingMap;
+  final _nextMapAttempt = <String, DateTime>{};
   final _removing = <String>{};
   final _addingPlaces = <String, Future<void>>{};
 
@@ -1014,6 +1033,8 @@ class RegionsState extends ChangeNotifier {
     }
     final key = jsonEncode([
       heights, maps.engine.ready,
+      for (final area in allAreas)
+        [area.id, area.phase.name, maps.engine.latestVersion(area.layerId), area.fetchedAt?.millisecondsSinceEpoch],
       for (final id in ids)
         [id, _routingOf(coreRegions[id])?['state'], _placesOf(coreRegions[id])?['state'],
           _kept[id]?.areas.any(areaIds.contains) == true, _kept[id]?.directionsTerrain.any(areaIds.contains) == true],
@@ -1051,7 +1072,7 @@ class RegionsState extends ChangeNotifier {
   bool get _eligible => !_disposed && _restored && _downloadsInProgress == 0 && _connectionKnown && _networkOk && !held && !askHolds;
 
   Future<void> recheckPublished() {
-    if (!_eligible || _ownIds.isEmpty) return Future.value();
+    if (!_eligible || _ownIds.isEmpty && _retiredPacks.isEmpty) return Future.value();
     _again = true;
     return _checking ??= _drainChecks();
   }
@@ -1073,6 +1094,16 @@ class RegionsState extends ChangeNotifier {
   }
 
   Future<void> _reconcile() async {
+    if (offroadCatalogue != null && (_retiredPacks.isNotEmpty || _kept.values.any((k) => k.offroad.isNotEmpty))) {
+      _packUpdate ??= _refreshOffroadPacks().catchError((Object e) {
+        logError('Could not update installed off-road maps', error: e);
+      }).whenComplete(() { _packUpdate = null; });
+    }
+    try {
+      await _refreshInstalledMaps();
+    } catch (error) {
+      logError('Could not refresh installed map layers', error: error);
+    }
     final core = _core;
     if (core == null) return;
     final ids = _ownIds.where((id) => _kept[id]?.kind != kAreaRegionKind && !_removing.contains(id)).toList();
@@ -1124,6 +1155,105 @@ class RegionsState extends ChangeNotifier {
       }
     }
     if (!_disposed) await refresh();
+  }
+
+  /// Replace only packs already included in an installed region. A changed
+  /// release is fetched beside the usable version and checksum-verified there.
+  Future<void> _refreshOffroadPacks() async {
+    final installed = {for (final k in _kept.values) for (final p in k.offroad) p.path: p};
+    final published = installed.isEmpty ? const <OffroadPack>[] : await offroadCatalogue!.packs();
+    final byId = {for (final pack in published) pack.id: pack};
+    for (final old in installed.values) {
+      final pack = byId[OffroadPack.idFromPath(old.path)];
+      if (pack == null || !_packOnPhone(old.path) || pack.sha256 == old.sha256 || !_packKept(old.path)) continue;
+      final path = pack.relativePath();
+      if (path == old.path || _packRuns[path]?.running == true) continue;
+      if (!_eligible) return;
+      final replacement = _KeptPack(path: path, name: pack.name, url: pack.url, bytes: pack.bytes, sha256: pack.sha256);
+      if (!_packOnPhone(path)) {
+        final space = (spaceOf ?? downloadSpace)((await supportDir()).path);
+        if (space.usable == null || space.shortBy(pack.bytes) > 0) continue;
+        await policy.checkDownload();
+        if (!_eligible || !_packKept(old.path)) return;
+        _stagingPacks.add(path);
+        // Remember an unowned staging path in case its last region is removed
+        // or the app exits before the replacement can be attached.
+        _retiredPacks.add(path);
+        await _save();
+        if (!_eligible || !_packKept(old.path)) return;
+        await _fetchPack(replacement);
+        if (!_packOnPhone(path)) continue;
+      }
+      _stagingPacks.remove(path);
+      for (final k in _kept.values) {
+        for (var i = 0; i < k.offroad.length; i++) {
+          if (k.offroad[i].path == old.path) k.offroad[i] = replacement;
+        }
+      }
+      if (_packKept(path)) {
+        _retiredPacks.remove(path);
+        _retiredPacks.add(old.path);
+      }
+    }
+    if (_retiredPacks.isEmpty || !_eligible) return;
+    await _save();
+    // The region save is best-effort. An I/O failure must leave the old pack
+    // on disk for the inventory that will be read on the next launch.
+    final text = await _readAppFile();
+    if (text == null || !_eligible) return;
+    final saved = jsonDecode(text) as Map;
+    final durable = (saved['retiredOffroad'] as List? ?? const []).toSet();
+    final live = {for (final k in (saved['regions'] as Map).values) for (final p in k['offroad'] as List? ?? const []) p['path']};
+    for (final path in _retiredPacks.toList()) {
+      if (live.contains(path) || !durable.contains(path) || _packKept(path) || _packRuns[path]?.running == true) continue;
+      _stagingPacks.remove(path);
+      await _deletePackFiles(path);
+      _retiredPacks.remove(path);
+    }
+    await _save();
+    notifyListeners();
+  }
+
+  /// Only refresh a complete, locally owned map. Versioned sources tell us when
+  /// something changed. Unversioned tile sources specify an interval instead.
+  Future<void> _refreshInstalledMaps() async {
+    final engine = maps.engine;
+    if (!_eligible || !engine.ready || !_kept.values.any((k) => k.areas.isNotEmpty || k.terrain.isNotEmpty)) return;
+    await engine.refreshCatalogue();
+    if (!_eligible || engine.allAreas.any((a) => a.phase == AreaPhase.running)) return;
+    final now = _clock();
+    for (final k in _kept.values.toList()) {
+      if (_removing.contains(k.id) || !identical(_kept[k.id], k)) continue;
+      for (final area in _areasOfIds([...k.areas, ...k.terrain])) {
+        if (area.phase != AreaPhase.done || area.sharedFrom != null || area.paused) continue;
+        final next = _nextMapAttempt[area.id];
+        if (next != null && now.isBefore(next)) continue;
+        final layer = engine.downloadLayerOf(area.layerId);
+        final latest = engine.latestVersion(layer);
+        final update = engine.layer(layer)?.raw['update'];
+        if (latest != null && latest.isNotEmpty) {
+          if (engine.installedVersion(area) == latest) continue;
+        } else {
+          final days = update is Map ? update['interval_days'] : null;
+          if (days is! int || days < 1) continue;
+          final fetched = area.fetchedAt;
+          if (fetched != null && now.difference(fetched) < Duration(days: days)) continue;
+        }
+        final needed = await engine.updateSpace(area);
+        if (needed == null) continue;
+        final space = (spaceOf ?? downloadSpace)((await supportDir()).path);
+        if (space.usable == null || space.shortBy(needed) > 0) continue;
+        await policy.checkDownload();
+        if (!_eligible || _removing.contains(k.id) || !identical(_kept[k.id], k)) return;
+        _nextMapAttempt[area.id] = now.add(installedCheckInterval);
+        _refreshingMap = area.id;
+        await engine.update(area.id);
+        if (!_eligible) await engine.pause(area.id);
+        // Use the space released by the swap before starting another area.
+        return;
+      }
+    }
+    _refreshingMap = null;
   }
 
   bool _needsElevation(String id) {
@@ -1247,7 +1377,10 @@ class RegionsState extends ChangeNotifier {
     final ready = [for (final r in _routingRegions) if (_routingOf(r)?['state'] == 'ready') r]..sort((a, b) => (a['id'] as String).compareTo(b['id'] as String));
     final dir = status['tile_dir'] as String?;
     final key = '${status['build']}|$dir|${ready.map((r) => r['id']).join(',')}';
-    if (key == _routingKey) return;
+    if (key == _routingKey) {
+      await _saving;
+      return;
+    }
     _routingKey = key;
     await _save();
   }
@@ -1944,7 +2077,7 @@ class RegionsState extends ChangeNotifier {
 
   /// A browser reads from the server which packs are on its disk and how far the ones downloading are.
   Future<void> _syncServerPacks(RegionsCoreLike core) async {
-    final paths = {for (final k in _kept.values) for (final p in k.offroad) p.path}.toList();
+    final paths = {..._stagingPacks, for (final k in _kept.values) for (final p in k.offroad) p.path}.toList();
     if (paths.isEmpty) {
       _webOnDisk.clear();
       return;
@@ -2095,21 +2228,9 @@ class RegionsState extends ChangeNotifier {
     };
     for (final p in packs.values) {
       if (mine.any((o) => o.offroad.any((x) => x.path == p.path))) continue;
-      _packRuns.remove(p.path)?.cancel.cancel();
-      if (plat.isWeb) {
-        // the server deletes the pack and its part
-        _webOnDisk.remove(p.path);
-        try {
-          await _core?.call('offroad_remove', {'path': p.path});
-        } catch (_) {}
-        continue;
-      }
-      final dir = (await offroadDir()).path;
-      for (final f in [File('$dir/${p.path}'), File('${File('$dir/${p.path}').parent.path}/.offroad.sqlite.part')]) {
-        try {
-          if (await f.exists()) await f.delete();
-        } catch (_) {}
-      }
+      try {
+        await _deletePackFiles(p.path);
+      } catch (_) {}
     }
     if (everywhere) {
       try {
@@ -2557,6 +2678,20 @@ class RegionsState extends ChangeNotifier {
     });
   }
 
+  Future<void> _deletePackFiles(String path) async {
+    if (OffroadPack.idFromPath(path) == null) return;
+    _packRuns.remove(path)?.cancel.cancel();
+    if (plat.isWeb) {
+      await _core?.call('offroad_remove', {'path': path});
+      _webOnDisk.remove(path);
+      return;
+    }
+    final pack = File('${(await offroadDir()).path}/$path');
+    for (final file in [pack, File('${pack.parent.path}/.offroad.sqlite.part')]) {
+      if (await file.exists()) await file.delete();
+    }
+  }
+
   bool _backfilling = false;
 
   /// The town, county and state outlines of every kept region that has not had them all kept once (no marker): fetched, only the ones
@@ -2737,6 +2872,7 @@ class RegionsState extends ChangeNotifier {
       final ready = [for (final r in _routingRegions) if (_routingOf(r)?['state'] == 'ready') r['name'] as String? ?? r['id'] as String];
       final text = jsonEncode({
         'regions': {for (final k in _kept.values) k.id: k.toJson()},
+        if (_retiredPacks.isNotEmpty) 'retiredOffroad': _retiredPacks.toList(),
         if (held) 'held': true,
         'routing': {
           'key': _routingKey,
@@ -2768,6 +2904,9 @@ class RegionsState extends ChangeNotifier {
     _disposed = true;
     _poll?.cancel();
     _idleCheck?.cancel();
+    for (final path in _stagingPacks) {
+      _packRuns[path]?.cancel.cancel();
+    }
     voice?.removeListener(notifyListeners);
     _askRenew?.cancel();
     _net?.cancel();

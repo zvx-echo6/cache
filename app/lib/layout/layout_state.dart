@@ -69,6 +69,13 @@ class Shortcut {
         data: {'id': id, 'log': log},
       );
 
+  factory Shortcut.journalEntry({required String id, required String name}) => Shortcut(
+        kind: ShortcutKind.notebook,
+        title: 'New entry in $name',
+        subtitle: 'Journal',
+        data: {'id': id, 'newEntry': true},
+      );
+
   final ShortcutKind kind;
   final String title;
   final String subtitle;
@@ -80,7 +87,7 @@ class Shortcut {
         ShortcutKind.place => 'place:${data['id']}',
         ShortcutKind.page => 'page:${data['address']}',
         ShortcutKind.chat => 'chat:${data['id']}',
-        ShortcutKind.notebook => 'notebook:${data['id']}',
+        ShortcutKind.notebook => data['newEntry'] == true ? 'journal-entry:${data['id']}' : 'notebook:${data['id']}',
       };
 
   ModuleId? get module => kind == ShortcutKind.module ? ModuleId.byName(data['module'] as String?) : null;

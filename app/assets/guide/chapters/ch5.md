@@ -32,7 +32,7 @@ Make a new notebook from a template.
 1. Open the notebook.
 2. Tap "Edit notebook" to change its name or turn "Private" on or off.
 3. Tap "Delete notebook" to remove it. A pop-up says how many entries go with it. This can't be undone.
-4. Tap "Add to Home" to put it on "Home".
+4. Tap "Add to Home" to pin the notebook. A Log shortcut opens its quick-add form. A Journal also offers a separate writing shortcut.
 
 - Once entries have places, "Edit notebook" has a "Show on map" switch. The notebook's menu then has "Show on map" or "Hide on map".
 
@@ -50,7 +50,9 @@ A Journal keeps dated entries: what happened, where, and what you did.
 4. Optional: tap "Add photo".
 5. Tap "Done".
 
-Cache saves as you type. Each entry has a time you can change, and a place. The place starts as where you are.
+For one-tap writing, open the Journal's menu and choose "Add new entry shortcut to Home". Tap "New entry in Journal" on Home to open a blank entry with the cursor in the body. If you named your Journal differently, the shortcut uses that name.
+
+Cache saves as you type. Each entry has a time you can change. If the notebook records places and a position is available, Cache fills it in.
 
 Once entries have places, "Show on map" puts them on the map. It is a switch in "Edit notebook", and "Show on map" or "Hide on map" in the notebook's menu.
 
@@ -97,6 +99,10 @@ A Notes notebook is for plans, checklists and lists you keep updating.
 
 To find a note later, use "Search" on the Notebooks screen, or the Home search box.
 
+## Attach a file to an entry
+
+In a Journal entry or a note, tap "Attach file" and choose a file. The file appears under "Documents". In Cache on a Linux computer, drag files from your computer onto the open entry. When it says "Drop to attach to this entry", release them. Dropping a folder attaches the files inside it.
+
 ## The Places notebook
 
 The Places notebook holds your saved places and shows them on the map.
@@ -109,9 +115,9 @@ The Places notebook holds your saved places and shows them on the map.
 
 Each place has its own marker color. Tap a marker to show or hide the place on the map. A hidden place has an outlined marker with a slash.
 
-Weather for where the device is is set by "Your location" in ["Settings" > "Weather and alerts"](cache://settings/weather).
+Weather for where the device is is set by "Your location" in ["Weather" > "Weather settings"](cache://settings/weather).
 
-You can also save a place from the map. Press and hold the map and choose "Save", or tap "Save place" on a place's card.
+You can also save straight to your saved places from the map. Press and hold a spot and choose "Save place", or tap "Save place" on its card.
 
 ## Add or edit a place
 
@@ -152,7 +158,8 @@ The wedges are:
 - "To here": directions to the spot.
 - "From here": directions that start at the spot.
 - "Add stop": adds the spot to the route on screen.
-- "Save": keeps the spot in a notebook.
+- "Save place" saves an unsaved spot straight to your saved places.
+- "Notebook" lets you choose which notebook gets the spot.
 - "Measure": measures distance from the spot.
 
 Tap the center to open the spot's coordinate card. It shows latitude and longitude, grid reference, Plus Code and nearest town. A tap on open ground on the map opens the same card.
@@ -187,8 +194,8 @@ A route can have up to 10 stops. Each is listed under the destination with a rem
 
 ## Save a spot to a notebook
 
-1. Press and hold the map and choose "Save". The ring shows your notebooks, most used first.
-2. Tap a notebook. Its entry form opens at that spot. For "Places" it is the Add place screen with the pin there.
+1. Press and hold the map. Choose "Save place" to save the spot immediately. To write an entry at that spot in a particular notebook, choose "Notebook".
+2. Tap the notebook by name. Its entry form opens at that spot. In a Places notebook, the pin is already there and "Name" starts with the map label. Edit it if you like and tap "Save".
 
 ![The notebook ring](shot:map-notebook-ring)
 

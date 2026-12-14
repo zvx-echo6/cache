@@ -106,7 +106,8 @@ void main() {
     expect(find.text('210-003'), findsNothing);
     expect(find.textContaining('1 spare copy'), findsOneWidget);
 
-    await tapKey(tester, 'book-aid');
+    await tester.tap(find.byTooltip('Book details for Wilderness first aid'));
+    await tester.pumpAndSettle();
     expect(find.text('CDS 210-002'), findsOneWidget);
     expect(find.text('SPARE COPIES'), findsOneWidget);
     expect(find.text('Wilderness first aid, 2nd printing'), findsNWidgets(2), reason: 'the spare, and Also known as');
@@ -179,7 +180,8 @@ void main() {
     size(tester, const Size(390, 1400));
     await tester.runAsync(setUpBooks);
     await openDivision(tester);
-    await tapKey(tester, 'book-aid');
+    await tester.tap(find.byTooltip('Book details for Wilderness first aid'));
+    await tester.pumpAndSettle();
     await tapKey(tester, 'book-rename');
     expect(find.byType(BottomSheet), findsOneWidget, reason: 'a sheet on a phone');
     expect(find.text('Rename'), findsWidgets);

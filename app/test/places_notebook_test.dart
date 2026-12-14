@@ -161,6 +161,15 @@ void main() {
       expect(find.text('Finish or end the route first'), findsOneWidget);
     });
 
+    testWidgets('a place added from the map starts with the editable map label and pin', (tester) async {
+      final r = _Rig();
+      final book = await r.saved();
+      const spot = NbPlace(lat: 42.5, lon: -114.5, label: 'Trailhead');
+      await r.pump(tester, PlaceForm(deps: r.deps, book: book, at: spot));
+      expect(tester.widget<TextField>(find.byKey(const ValueKey('place-name'))).controller!.text, spot.label);
+      expect(tester.widget<FilledButton>(find.byKey(const ValueKey('place-save'))).onPressed, isNotNull);
+    });
+
     testWidgets('Add place: no colour of its own, weather on with its gear, a custom alert rule, then Save', (tester) async {
       final r = _Rig();
       final book = await r.saved();

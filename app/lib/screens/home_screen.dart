@@ -14,12 +14,14 @@ import '../layout/edit_home_screen.dart';
 import '../layout/layout_state.dart';
 import '../layout/modules.dart' show ModuleId, OptionalModule;
 import '../models/search_model.dart' show SearchModel;
+import '../platform.dart' as plat;
 import '../search/app_search.dart';
 import 'hold.dart';
 import 'settings/widgets.dart' show GroupLabel;
 import '../theme.dart';
 import '../update/update_ui.dart';
 import '../weather/background.dart' show kBackgroundEvery;
+import '../weather/alert_policy.dart' show AlertFocus;
 import '../weather/weather_state.dart';
 import '../weather/words.dart' show lineStart, unbroken;
 import 'setup_card.dart';
@@ -28,8 +30,7 @@ import '../layout/adaptive.dart' show showFittedSheet, ContentWidth, isShort, kR
 
 /// Home: the blocks the person chose, in the order they chose (Set up Cache while it is not done, the search box, Weather and alerts,
 /// Shortcuts by default), a gear for Settings at the top right, and "Edit Home" at the bottom. The search box searches all of Cache;
-/// its first row always asks Cache exactly what was typed. With no model on this device ([askOn] false) the box is search only:
-/// "Search Cache", results as you type, no Ask row, and a shortcut to the Ask module is not drawn.
+/// Enter searches and only the labelled Ask action sends a question. First use can approve a model here.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
@@ -41,15 +42,18 @@ class HomeScreen extends StatefulWidget {
     this.searchFootnote,
     this.weather,
     this.onOpenWeather,
+    this.onOpenAlert,
     this.turnOn,
     this.setup,
     this.updates,
     this.onOpenWeatherSettings,
     this.askOn = true,
-    this.onChooseModel,
+    this.onSetUpAsk,
     this.discover,
     this.onOpenDiscover,
     this.searchFor,
+    this.restoredQuestion,
+    this.onEditQuestion,
     this.carVoice,
   });
 
@@ -60,6 +64,10 @@ class HomeScreen extends StatefulWidget {
   /// back to null.
   final ValueNotifier<String?>? searchFor;
 
+  /// Restore unsent words without submitting them to search or to Ask.
+  final ValueNotifier<String?>? restoredQuestion;
+  final VoidCallback? onEditQuestion;
+
   /// Discover: once its first run is done, its card takes the Set up card's place (the same Home block); null keeps Set up Cache.
   final DiscoverState? discover;
 
@@ -69,8 +77,8 @@ class HomeScreen extends StatefulWidget {
   /// Ask is available (a chat model is on this device). False: search only.
   final bool askOn;
 
-  /// "Choose a model" under a search that found nothing, with no model on this device; null leaves it out.
-  final VoidCallback? onChooseModel;
+  /// Returns true once the question has reached Ask. Cancelling leaves the search intact.
+  final Future<bool> Function(String text)? onSetUpAsk;
 
   /// "Turn on" on the Weather card when every source is off: Settings > Weather and alerts.
   final VoidCallback? onOpenWeatherSettings;
@@ -87,6 +95,7 @@ class HomeScreen extends StatefulWidget {
   /// Feeds the Weather and alerts card; without it the card says "Not set up yet".
   final WeatherState? weather;
   final VoidCallback? onOpenWeather;
+  final ValueChanged<AlertFocus>? onOpenAlert;
 
   /// Searches every module as the person types; null searches nothing (the Ask row stays).
   final AppSearch? search;
@@ -123,6 +132,8 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     homeSearchRequests.addListener(_focusSearch);
     widget.searchFor?.addListener(_searchForRequested);
+    widget.restoredQuestion?.addListener(_restoreQuestion);
+    if (widget.restoredQuestion?.value != null) WidgetsBinding.instance.addPostFrameCallback((_) => _restoreQuestion());
     if (widget.searchFor?.value != null) WidgetsBinding.instance.addPostFrameCallback((_) => _searchForRequested());
     // The cursor is in the search box: the search model loads ahead of the first search.
     _focus.addListener(() {
@@ -144,9 +155,24 @@ class _HomeScreenState extends State<HomeScreen> {
     _submit(text);
   }
 
+  void _restoreQuestion() {
+    final text = widget.restoredQuestion?.value;
+    if (!mounted || text == null) return;
+    widget.restoredQuestion!.value = null;
+    if (_query.text.isNotEmpty && _query.text != text) return;
+    _debounce?.cancel();
+    setState(() {
+      _generation++;
+      _searching = false;
+      _results = null;
+      _query.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+    });
+  }
+
   @override
   void dispose() {
     widget.searchFor?.removeListener(_searchForRequested);
+    widget.restoredQuestion?.removeListener(_restoreQuestion);
     homeSearchRequests.removeListener(_focusSearch);
     _debounce?.cancel();
     _query.dispose();
@@ -189,7 +215,8 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _clear() {
+  void _clear({bool discardDraft = true}) {
+    if (discardDraft) widget.onEditQuestion?.call();
     _query.clear();
     _focus.unfocus();
     _changed('');
@@ -214,8 +241,23 @@ class _HomeScreenState extends State<HomeScreen> {
   void _ask() {
     final text = _query.text.trim();
     if (text.isEmpty || !widget.askOn) return;
-    _clear();
+    _clear(discardDraft: false);
     widget.onAsk(text);
+  }
+
+  bool _choosingModel = false;
+
+  Future<void> _setUpAsk() async {
+    final text = _query.text.trim();
+    final start = widget.onSetUpAsk;
+    if (_choosingModel || text.isEmpty || start == null) return;
+    setState(() => _choosingModel = true);
+    try {
+      final accepted = await start(text);
+      if (mounted && accepted && _query.text.trim() == text) _clear(discardDraft: false);
+    } finally {
+      if (mounted) setState(() => _choosingModel = false);
+    }
   }
 
   void _open(AppSearchResult r) {
@@ -309,7 +351,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             HomeBlock.weather => Padding(
               padding: const EdgeInsets.only(bottom: 12),
-              child: _WeatherCard(weather: widget.weather, onTap: widget.onOpenWeather, turnOn: setupShown ? null : widget.turnOn, onOpenSettings: widget.onOpenWeatherSettings),
+              child: _WeatherCard(weather: widget.weather, onTap: widget.onOpenWeather, onOpenAlert: widget.onOpenAlert, turnOn: setupShown ? null : widget.turnOn, onOpenSettings: widget.onOpenWeatherSettings),
             ),
             HomeBlock.shortcuts => Padding(padding: const EdgeInsets.only(bottom: 12), child: _shortcuts(context, k)),
           };
@@ -373,7 +415,10 @@ class _HomeScreenState extends State<HomeScreen> {
     key: const ValueKey('home-search'),
     controller: _query,
     focusNode: _focus,
-    onChanged: _changed,
+    onChanged: (text) {
+      widget.onEditQuestion?.call();
+      _changed(text);
+    },
     // Enter searches (owner, 2026-11-13): the results, which show as you type, are found at once and the keyboard closes so all
     // of them can be seen. It never asks Cache: asking is the "Ask Cache" row of the results, or Ask itself.
     onSubmitted: _submit,
@@ -396,7 +441,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _resultList(CacheTokens k) {
     final text = _query.text.trim();
     final results = _results;
-    Widget row({Key? key, required IconData icon, required Widget title, String? second, Widget? trailing, required VoidCallback onTap}) => Material(
+    Widget row({Key? key, required IconData icon, required Widget title, String? second, Widget? trailing, VoidCallback? onTap}) => Material(
       key: key,
       color: k.surface,
       child: InkWell(
@@ -432,31 +477,34 @@ class _HomeScreenState extends State<HomeScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (widget.askOn)
-          row(
-            key: const ValueKey('search-ask'),
-            icon: Icons.subdirectory_arrow_left,
-            title: Text.rich(
-              TextSpan(children: [
-                TextSpan(text: 'Ask Cache:', style: TextStyle(color: k.accent)),
-                TextSpan(text: ' $text', style: TextStyle(color: k.accent, fontStyle: FontStyle.italic)),
-              ]),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 14),
+            row(
+              key: const ValueKey('search-ask'),
+              icon: Icons.subdirectory_arrow_left,
+              title: Text.rich(
+                TextSpan(children: [
+                  TextSpan(text: 'Ask Cache:', style: TextStyle(color: k.accent)),
+                  TextSpan(text: ' $text', style: TextStyle(color: k.accent, fontStyle: FontStyle.italic)),
+                ]),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14),
+              ),
+              onTap: _ask,
             ),
-            // no "Enter" hint: Enter searches; this row is the way to ask (owner, 2026-11-13)
-            onTap: _ask,
-          ),
+          if (!widget.askOn && widget.onSetUpAsk != null)
+            row(
+              key: const ValueKey('search-setup-ask'),
+              icon: Icons.chat_bubble_outline,
+              title: Text(plat.isWeb ? 'Ask on this server' : 'Ask on this device', style: TextStyle(color: k.accent)),
+              onTap: _choosingModel ? null : _setUpAsk,
+            ),
           if (_searching && (results == null || results.isEmpty))
             const SizedBox.shrink()
-          else if (results != null && results.isEmpty && !widget.askOn)
-            _nothingOnDevice(k)
           else if (results != null && results.isEmpty)
             row(
               key: const ValueKey('search-nothing'),
               icon: Icons.search_off,
-              title: Text('Nothing found', style: TextStyle(fontSize: 14, color: k.secondary)),
-              onTap: _ask,
+              title: Text(widget.askOn ? 'Nothing found' : 'Nothing found on this device.', style: TextStyle(fontSize: 14, color: k.secondary)),
             ),
           for (final r in results ?? const <AppSearchResult>[]) ...[
             const SizedBox(height: 1),
@@ -476,44 +524,6 @@ class _HomeScreenState extends State<HomeScreen> {
     if (note == null || results == null) return list;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [list, note]);
   }
-
-  /// Search only, and nothing found: says so, and under it, small, the way to answers in words.
-  Widget _nothingOnDevice(CacheTokens k) => Material(
-    key: const ValueKey('search-nothing'),
-    color: k.surface,
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.search_off, size: 20, color: k.secondary),
-              const SizedBox(width: 12),
-              Expanded(child: Text('Nothing found on this device.', style: TextStyle(fontSize: 14, color: k.secondary))),
-            ],
-          ),
-          if (widget.onChooseModel != null) ...[
-            Padding(
-              padding: const EdgeInsets.only(left: 32, top: 4),
-              child: Text('For an answer in words, choose a model.', style: TextStyle(fontSize: 12, color: k.secondary)),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(left: 20),
-              child: TextButton(
-                key: const ValueKey('search-choose-model'),
-                onPressed: () {
-                  _clear();
-                  widget.onChooseModel!();
-                },
-                child: const Text('Choose a model'),
-              ),
-            ),
-          ],
-        ],
-      ),
-    ),
-  );
 
   Widget _shortcuts(BuildContext context, CacheTokens k) {
     // A shortcut to the Ask module is not drawn while there is no model (a chat's shortcut stays: it opens read-only).
@@ -681,13 +691,14 @@ String homeConditionsLine(HomeWeather h) {
 /// below them each warning (a red triangle) and fire (a flame) near the place, with one line of detail. With nothing active it
 /// says so beside a tick, never in words alone.
 class _WeatherCard extends StatefulWidget {
-  const _WeatherCard({required this.weather, this.onTap, this.turnOn, this.onOpenSettings});
+  const _WeatherCard({required this.weather, this.onTap, this.onOpenAlert, this.turnOn, this.onOpenSettings});
 
   /// "Turn on" when every source is off.
   final VoidCallback? onOpenSettings;
 
   final WeatherState? weather;
   final VoidCallback? onTap;
+  final ValueChanged<AlertFocus>? onOpenAlert;
 
   /// Shown as "Turn on weather" while weather is not set up.
   final WeatherTurnOn? turnOn;
@@ -822,22 +833,25 @@ class _WeatherCardState extends State<_WeatherCard> {
             if (trailing) Row(children: [Expanded(child: top), const SizedBox(width: 16), SizedBox(width: 180, child: action)]) else top,
             if (h.message == null && h.alerts.isNotEmpty)
               for (final a in h.alerts.take(4))
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Row(
-                    children: [
-                      Icon(a.fire ? Icons.local_fire_department : Icons.warning_rounded, size: 22, color: a.fire ? k.warning : k.emergency),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(a.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: a.fire ? k.text : k.emergency)),
-                            if (a.detail.isNotEmpty) Text(a.detail, maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
-                          ],
+                InkWell(
+                  onTap: widget.onOpenAlert == null ? null : () => widget.onOpenAlert!(a.focus),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      children: [
+                        Icon(a.fire ? Icons.local_fire_department : Icons.warning_rounded, size: 22, color: a.fire ? k.warning : k.emergency),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(a.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: a.fire ? k.text : k.emergency)),
+                              if (a.detail.isNotEmpty) Text(a.detail, maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 )
             else if (h.message == null && h.alertsKnown)

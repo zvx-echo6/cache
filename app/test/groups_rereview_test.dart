@@ -285,9 +285,8 @@ void main() {
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: true, askNotifications: () async => asked++));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
-    expect(find.text('Keep sharing when Cache is closed?'), findsOneWidget);
-    expect(asked, 1, reason: 'asked before the explainer showed');
-    await tapKey(tester, g, 'explainer-while-open');
+    expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
+    expect(asked, 1);
     await g.settle(tester, ms: 120);
     loc.dispose();
     await g.dispose(tester);

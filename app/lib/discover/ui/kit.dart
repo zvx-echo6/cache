@@ -406,7 +406,7 @@ class RowStack extends StatelessWidget {
 }
 
 /// A store tile's action: Get (outlined), Update (filled) or Added (a tick in green).
-enum TileAction { get, update, added, adding }
+enum TileAction { get, download, update, added, adding, retry, resume, pause, paused }
 
 class TileButton extends StatelessWidget {
   const TileButton({super.key, required this.action, this.onPressed});
@@ -427,12 +427,12 @@ class TileButton extends StatelessWidget {
             Text('Added', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: k.ok)),
           ]),
         );
-      case TileAction.adding:
+      case TileAction.adding || TileAction.paused:
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Text('Adding…', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: k.secondary)),
+          child: Text(action == TileAction.paused ? 'Paused' : 'Adding…', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: k.secondary)),
         );
-      case TileAction.get || TileAction.update:
+      case TileAction.get || TileAction.update || TileAction.download || TileAction.retry || TileAction.resume || TileAction.pause:
         final fill = action == TileAction.update;
         return SizedBox(
           height: 32,
@@ -447,7 +447,14 @@ class TileButton extends StatelessWidget {
               textStyle: buttonText(context, 13, FontWeight.w700),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
-            child: Text(fill ? 'Update' : 'Get'),
+            child: Text(switch (action) {
+              TileAction.update => 'Update',
+              TileAction.download => 'Download',
+              TileAction.retry => 'Try again',
+              TileAction.resume => 'Carry on',
+              TileAction.pause => 'Pause',
+              _ => 'Get',
+            }),
           ),
         );
     }

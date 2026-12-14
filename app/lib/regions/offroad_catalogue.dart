@@ -54,6 +54,13 @@ class OffroadPack {
   /// Where the pack lives under the off-road folder: `<build>/<id>/offroad.sqlite`, the layout the router reads.
   String relativePath() => '$build/$id/offroad.sqlite';
 
+  /// The catalogue identity from the installed directory layout, including older builds.
+  static String? idFromPath(String path) {
+    final parts = path.split('/');
+    return parts.length == 3 && _safe.hasMatch(parts[0]) && _safe.hasMatch(parts[1]) &&
+        parts[2] == 'offroad.sqlite' ? parts[1] : null;
+  }
+
   static OffroadPack? fromJson(Map<String, dynamic> j) {
     final file = ((j['files'] as Map?)?['offroad.sqlite'] as Map?)?.cast<String, dynamic>();
     final bbox = j['bbox'];

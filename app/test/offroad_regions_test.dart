@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -63,6 +64,7 @@ class _Packs extends ZimDownloader {
   _Packs({this.failure});
   final DownloadException? failure;
   final List<(Uri, String?)> fetched = [];
+  Completer<void>? release;
 
   @override
   Future<DownloadResult> download({
@@ -76,6 +78,7 @@ class _Packs extends ZimDownloader {
     CancelToken? cancel,
   }) async {
     fetched.add((url, expectedSha256));
+    await release?.future;
     if (failure != null) throw failure!;
     await part.writeAsBytes(utf8.encode('pack'));
     return DownloadResult(file: part, bytes: 4, verified: true, checksumKind: 'sha256');
@@ -98,6 +101,59 @@ Future<void> _settleUntil(WidgetTester tester, bool Function() done, {int turns 
 class _LocalFixtureHttp extends HttpOverrides {}
 
 void main() {
+  testWidgets('a published off-road update replaces only the selected pack after its verified copy is ready', (tester) async {
+    final s = await SettingsRig.create(tester);
+    final core = FakeRegions(tileDir: '${s.dir.path}/regions/tiles/test');
+    Directory(core.tileDir).createSync(recursive: true);
+    var now = DateTime.now();
+    final index = FakeWeb()..files['${kOffroadBaseUrl}current.json'] = utf8.encode(_catalogue([_idaho]));
+    final catalogue = RegionCatalogue(dir: () async => Directory('${s.dir.path}/region-catalogue'), fetch: regionWeb().fetch);
+    final downloads = _Packs();
+    final regions = RegionsState(
+      policy: s.policy, supportDir: () async => s.dir, catalogue: catalogue, maps: s.maps, opener: (_) async => core,
+      offroadCatalogue: OffroadCatalogue(dir: () async => Directory('${s.dir.path}/region-catalogue'), fetch: index.fetch, now: () => now),
+      packDownloader: downloads,
+    );
+    try {
+      await tester.runAsync(() async {
+        await s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await regions.init();
+        final county = (await catalogue.shard('us'))[_county]!;
+        await regions.download(county, routing: false, map: false, offroad: true);
+      });
+      final folder = '${s.dir.path}/regions/offroad';
+      final original = File('$folder/offroad-2026-10/idaho/offroad.sqlite');
+      final replacement = File('$folder/offroad-2026-11/idaho/offroad.sqlite');
+      await _settleUntil(tester, original.existsSync);
+      expect(original.existsSync(), isTrue);
+      final revision = {
+        ..._idaho, 'build': 'offroad-2026-11', 'files': {'offroad.sqlite': {
+          'url': '${kOffroadBaseUrl}offroad-2026-11/idaho/offroad.sqlite', 'bytes': 400, 'sha256': 'cd' * 32,
+        }},
+      };
+      index.files['${kOffroadBaseUrl}current.json'] = utf8.encode(_catalogue([revision, _utah]));
+      downloads.release = Completer<void>();
+      now = now.add(const Duration(days: 2));
+      await tester.runAsync(regions.resumeInstalledChecks);
+      await _settleUntil(tester, () => downloads.fetched.any((r) => r.$1.path.contains('2026-11')));
+      expect(downloads.fetched.last.$2, 'cd' * 32);
+      expect(original.existsSync(), isTrue);
+      expect(replacement.existsSync(), isFalse);
+      downloads.release!.complete();
+      await _settleUntil(tester, () => replacement.existsSync() && !original.existsSync());
+      expect(replacement.existsSync(), isTrue);
+      expect(original.existsSync(), isFalse);
+      expect(downloads.fetched.any((r) => r.$1.path.contains('/utah/')), isFalse);
+      final saved = jsonDecode(File('${s.dir.path}/$kRegionsAppFile').readAsStringSync()) as Map;
+      expect(saved['regions'][_county]['offroad'].single['path'], 'offroad-2026-11/idaho/offroad.sqlite');
+    } finally {
+      final release = downloads.release;
+      if (release != null && !release.isCompleted) release.complete();
+      regions.dispose();
+      await s.dispose(tester);
+    }
+  });
+
   testWidgets('region default downloader retains operation recording across a stop/restart', (tester) async {
     final first = componentRecording(), second = componentRecording(generation: 2);
     var current = first;

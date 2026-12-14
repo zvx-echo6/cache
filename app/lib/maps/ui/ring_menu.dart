@@ -7,10 +7,11 @@ import '../../theme.dart';
 
 /// One wedge of a ring menu: a line icon and a short label.
 class RingItem {
-  const RingItem({required this.id, required this.label, required this.icon, this.leading});
+  const RingItem({required this.id, required this.label, required this.icon, this.leading, this.semanticLabel});
 
   final String id;
   final String label;
+  final String? semanticLabel;
   final IconData icon;
 
   /// Drawn in place of [icon] (a notebook's pin in the person's pin style).
@@ -108,7 +109,7 @@ class _RingMenuState extends State<RingMenu> {
                 height: 48,
                 child: Semantics(
                   button: true,
-                  label: widget.items[i].label,
+                  label: widget.items[i].semanticLabel ?? widget.items[i].label,
                   onTap: () => widget.onPick(widget.items[i]),
                   excludeSemantics: true,
                   child: IgnorePointer(

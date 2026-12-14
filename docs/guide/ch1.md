@@ -2,27 +2,13 @@
 
 ## Set up Cache
 
-On a fresh install, "Home" shows a "Set up Cache" card. It gets Cache ready in four steps.
+On a fresh install, Cache opens "Maps". You can get your local offline map here. A device you have already set up opens "Home".
 
-![Home with the Set up Cache card](shot:home-setup-card)
+1. If Cache needs your position, tap "Use my location" and allow location in your device's prompt. To choose an area by name instead, type in "Search places, regions or coordinates" and tap a result marked "Offline region".
+2. Check the region name, download size and available space. Tap "Download". On mobile data, the local offer lets you choose "Wait for Wi-Fi" or "Use mobile data". If it needs more room, free the amount shown and tap "Check again".
+3. For your local offer, the percentage appears on the map. When it finishes, the same spot says "[region] is ready offline". A stopped download offers "Carry on". If it failed, tap "Try again".
 
-1. Tap "Choose a model" to add the AI that answers in "Ask". It is optional. The row says "Optional. Lets you ask in plain words." If you only want to search, tap "Not now" on that row.
-2. Tap "Get your area" for maps, directions and places near you.
-3. Tap "Turn on weather" for forecasts and alerts.
-4. Tap "Add a library" for Wikipedia, medical and survival references.
-
-A tick shows on each row when it is done. When all four are done, the card goes away by itself.
-
-After "Not now", the model row is ticked and reads "Search only on this device. Tap to add one." Cache says "Ask is off. You can add a model any time." Tap "Undo" to take it back. Tap the row any time to choose a model. See Use Cache with no model in chapter 2.
-
-Nothing downloads or switches on until you tap. You can do the steps in any order. Press and hold a row to open its part of this guide.
-
-To hide the card, tap "Hide". Cache says "Set up Cache hidden. Bring it back in Edit Home." Tap "Undo" to bring it back at once, or use "Edit Home" later.
-
-- If "Get your area" shows the region and its parts, the download is running. For example `Idaho · Map stopped at 80% · Places 40% · Off-road waiting. Tap to carry on`.
-- If it says to tap to carry on, tap the row. A pop-up asks "Carry on with [region]?"
-- When a line starts a download, the row shows "Starting…" at once.
-- When the area is done, the row reads `Idaho · Ready`.
+You can leave Maps at any time. On "Home", tap "Discover" for activities, libraries and maps. You can add a model later for "Ask" or turn on weather from its own card. To hide the Discover card, tap "Hide". You can bring it back in "Edit Home".
 
 ## Choose a model
 
@@ -30,7 +16,7 @@ The model is the AI that answers in "Ask". You pick it, and Cache runs it on you
 
 ![The Models screen](shot:models-screen)
 
-1. Tap the model name at the top of "Ask" and choose "Manage models". You can also go to ["Settings" > "Cache model and web search"](cache://settings/assistant) and tap the model row.
+1. Tap the model name at the top of "Ask" and choose "Manage models". You can also go to ["Ask" > "Ask settings"](cache://settings/assistant) and tap the model row.
 2. Look under "Recommended". Each card says how well it fits your device: "Fits device RAM", "May be tight on RAM" or "Too large for device RAM".
 3. Pick one that fits. If you're unsure, take the smallest.
 4. Tap its download button, then "Download" in the pop-up.
@@ -103,7 +89,7 @@ If the model can't use tools, it is marked "Not supported: Cache needs a model t
 
 ## Downloads, Wi-Fi and mobile data
 
-Every big download in Cache asks you first in one pop-up. It covers models, regions and Library items.
+For a single map or library in "Discover", the row shows the source, download size and free space. Tap "Download" to start. Cache asks again if it needs a mobile-data choice, the cost or free space is uncertain, or the download won't fit. Models and bundles let you review their contents before you start.
 
 ![The download pop-up](shot:download-popup-new)
 
@@ -122,11 +108,13 @@ Weather and alerts always update, on any connection.
 
 ## Download a region
 
-A region lets maps, directions and place search work with no connection. One download has directions, map, places and off-road.
+A region lets you use its map, directions and published places offline. Its directions package includes road routing, places for landmark prompts where available, road notes and terrain heights where published. On Android and iPhone it also gets Joe, the offline guidance voice. Cache keeps shared files such as Joe once for the regions that need them.
 
-![The Regions sheet](shot:regions-sheet)
+To get another area, open "Maps", type its name in "Search places, regions or coordinates" and tap the result marked "Offline region". Check its name and cost and tap "Download". In "Discover", a suggested region already shows its source, size and free space beside "Download".
 
-1. Open "Maps", tap "Layers", then ["Download a region"](cache://maps/regions). You can also go to ["Settings" > "Maps"](cache://settings/maps) and tap "Download another region".
+To browse the list of regions:
+
+1. Open "Maps", tap "Layers", then ["Download a region"](cache://maps/regions). You can also go to ["Maps" > "Maps settings"](cache://settings/maps) and tap "Download a region" or "Download another region".
 2. Find your region. Each row shows its kind and size, for example `County · 19 MB`.
 3. Tap its download button.
 4. In the pop-up, check the size and storage, then tap "Download".
@@ -139,22 +127,23 @@ To get several at once:
 If your area isn't listed, tap ["Draw your own area instead"](cache://maps/draw).
 
 - If a row says `off-road shared with Idaho`, that state's off-road data is downloaded once for all its regions.
-- If a size says "Size unknown", the catalog has none for it.
+- "Size unknown" means Cache has no figure yet. The confirmation shows an estimate if one becomes available.
+- On a Linux computer linked to your phone with Maps sharing on, the region list also includes the phone's shared regions. You can read the shared map and preview routes and turns.
 - If the list won't load, connect once. It says "Couldn't read the list of regions. It needs a connection the first time."
 - If you're on mobile data, see Downloads, Wi-Fi and mobile data.
 - If a download stops, see A region's own page.
 
 ## The region download pop-up
 
-One pop-up asks before every region download. Its title says which case it is.
+When you choose a region from search or the regions list, the title tells you what Cache will download.
 
-- New region: "Download [region]?" It lists what you get, "Map, directions, places and off-road.", and the size.
+- For a new region, "Download [region]?" lists its packages, such as "Map, directions and off-road.", and the size. Directions includes published places for that area.
 - Several regions: "Download 3 regions?" with each size.
 - A region partly here: "Carry on with [region]?" It says how much is to go and how much is already here.
 - Off-road missing: "Add off-road to [region]?" It says what is already here and what is to download.
 - Not enough room: "Not enough space". It says "[Name] needs [X]. You have [Y] to use; Cache keeps [Z] free for the device." The buttons are "Cancel" and "Free up space".
 
-Every pop-up also shows "Device storage", with the free space before and after.
+When the size and free space are known, "Device storage" shows the free space before and after.
 
 Tap "Download", "Carry on" or "Free up space" to go ahead, or "Cancel".
 
@@ -163,23 +152,11 @@ Tap "Download", "Carry on" or "Free up space" to go ahead, or "Cancel".
 
 ## Region download progress and off-road data
 
-While a region downloads, its row shows each part and where it stands. A part that is ready already works.
-
-![A region downloading, part by part](shot:region-row)
-
-1. Open the "Regions" sheet and tap the "Local" tab.
-2. Read the row. For example `Map 87% · Places 40% · Off-road waiting`.
-3. Read the bar under it. For example `56% of 2.8 GB in all · now map`.
-
-- The parts are map, directions, places and off-road.
-- A stopped part reads `Map stopped at 80%`.
-- If it stopped, tap "Resume". See A region's own page.
+Open "Regions" and tap "Local". The row shows progress for the whole region. Tap the region for its parts. A part that is ready already works. "Directions" includes the local places and voice needed for guidance. If a download stops, tap "Resume" on its row. See A region's own page.
 
 ## Off-road data in regions
 
 Off-road routing needs a state's off-road data and the terrain heights of your area. Cache shares the state's data between regions.
-
-![A region's own page](shot:region-detail)
 
 - A state's off-road data downloads once, for all that state's regions.
 - Each region adds its own terrain heights.
@@ -191,9 +168,9 @@ It says "Each state's off-road data is downloaded once and kept while a region t
 
 ## A region's own page
 
-Tap a region on the "Local" tab, or in "Settings" > "Maps", to open its page. It shows the region's total size and each part with its state.
+Tap a region on the "Local" tab, or in "Maps" > "Maps settings", to open its page. It shows the region's total size and each part with its state.
 
-1. Open the region. The parts are "Map", "Directions", "Places" and "Off-road".
+1. Open the region. Depending on what you downloaded, you may see "Map", "Directions" and "Off-road", or a separate "Places" entry for standalone places.
 2. Read each state: "Ready", a percentage with `to go`, waiting, or "Stopped".
 3. Fix a part right there. A stopped or failed part has "Resume", or "Free space" if the device is full. Missing off-road says "Not on this device", with "Add".
 
@@ -201,13 +178,12 @@ Below the parts, "Map layers in this region" lists each layer the same way.
 
 To remove the region, tap "Delete [region]" at the bottom. The "Region options" menu is at the top right.
 
-- If a part says "Couldn't finish", tap "Resume". If it keeps failing, remove the region and download it again.
+- In "Discover", a stopped region offers "Carry on", a failed one offers "Try again", and a complete region shows "Added".
 - If you're offline, connect first.
 
 If places are not published for the region yet:
 - The region row says "Places not available yet" after its size. The "Regions" sheet row says the same.
-- On the region's page, the "Places" row says "Not available yet for this area". Tap it for the reason, which ends "Cache will check again when you check for updates."
-- After "Check for updates", Cache says "Places are now available for [region]." when they are.
+- If its page lists "Places" separately, tap "Not available yet for this area" for the reason. Cache checks again automatically.
 
 If a part failed because the device is full:
 - The part's fix button is "Free space".
@@ -219,53 +195,38 @@ If "Resume" fails twice:
 
 ## Press and hold a region
 
-Press and hold a region for its quick menu. It is the same on the "Local" tab, in the Regions sheet and in "Settings" > "Maps".
+Press and hold a region for its quick menu. It is the same on the "Local" tab, in the Regions sheet and in "Maps" > "Maps settings".
 
 1. Press and hold the region.
 2. Choose "Carry on", "Check for update" or "Delete". A region with no off-road also has "Add off-road".
 
 "Open" shows the region's page. Tapping the region does the same.
 
-- "Delete" asks first. The pop-up says its map, directions, places and off-road data are removed. Parts another region uses stay.
+- "Delete" asks first. If Maps sharing is on and a device is linked, the confirmation explains that deleting the region removes it from all synced devices. Files another region still uses stay.
 
 ## Update or remove a region
 
-A region's update means newer map, directions or places data.
-
-1. Press and hold the region on the "Local" tab.
-2. Tap "Check for update".
-3. Cache says it is checking. If something is newer, it updates.
+Cache keeps the directions package, map, terrain and installed off-road data current for the regions you downloaded. Updates follow your data setting, available space and download pauses. You can keep using the installed data while its replacement downloads.
 
 To remove a region, press and hold it and tap "Delete", then confirm. It says "[region] deleted".
 
 ## Check for region updates
 
-The "Updates" tab shows what has newer data. Updates use Wi-Fi unless you allow mobile data.
+Open "Regions" and tap "Updates" to see the status. "Directions" lists the package for each region. Tap a region for its details. A separate "Places" row can appear for places downloaded on their own.
 
-![The Updates tab of the Regions sheet](shot:regions-updates-tab)
-
-1. Open the "Regions" sheet and tap the "Updates" tab.
-2. Tap "Check for updates" to look again.
-3. Tap "Update all" to get everything new.
-
-The tab shows:
-- "Road routing" and "Places": "Up to date", or a new build with its size.
-- "Map": each region map with the date it was downloaded.
-
-- While places update, search keeps using the old places until the new ones are complete.
+Updates run automatically. To check immediately, tap "Check for updates". You can also press and hold a local region and tap "Check for update".
 
 ## Add to your Library
 
 The Library holds offline copies of Wikipedia, medical guides and survival manuals from Kiwix. They are free and work with no signal.
 
-![Add to Library](shot:library-add)
+1. Open "Discover" from "Home", or [open "Library" and tap "Add to Library"](cache://library/add).
+2. Find an edition under "Libraries". Use "See all" to browse the full catalogue, or type in "Search Discover" ("Search resources" inside "Add to Library").
+3. Read the source, size and free space beside the edition. Tap "Download". If the size is unknown or estimated, check the figure in the confirmation. If the device asks about mobile data or space, choose how to proceed.
 
-1. [Open "Library" and tap "Add to Library"](cache://library/add).
-2. Type in "Search the catalog". You can narrow it with the language chip or a category chip such as "Medicine" or "Preparedness".
-3. Under "Ready-made collections · free from Kiwix", tap the download button of the one you want.
-4. In the pop-up, check the size and storage bar, then tap "Download".
+When it finishes, Cache checks the file and adds it to "ZIM Collections". In "Discover", tap the title of an edition marked "Added" to open the reader. You can read while the row says "Indexing". Search inside it works when indexing ends.
 
-When it finishes, Cache checks the file and adds it to "ZIM Collections". Then it indexes it. The row says "Indexing". You can read straight away. Search inside it works when indexing ends.
+A single download offers "Pause" while running, "Carry on" after a pause and "Try again" if it fails. For an activity with several items, tap "Get", review the items and changes together, then confirm. The tile shows progress while you browse. Tap the active tile for individual items and their retry controls.
 
 If the library holds PDFs or EPUBs, or videos with captions, Cache makes those searchable too, in the background. Nothing to switch on. See Search inside PDFs, EPUBs and captions in chapter 2.
 
@@ -278,8 +239,6 @@ Versions without pictures are much smaller.
 ## Add your own library
 
 A library is a set of passages Cache searches and cites. You add one from a file or a link someone gave you.
-
-![Add to Library](shot:library-add)
 
 1. [Open "Library" and tap "Add to Library"](cache://library/add).
 2. Tap "Your own library".
@@ -295,7 +254,9 @@ A .zim file you already have is added the same way.
 
 ## Update a library you already have
 
-Adding a copy of a library that's already here replaces it.
+Cache automatically checks for newer releases of the catalogue editions you chose. It downloads the same source and edition when your data setting allows and there is room. A paused or failed transfer stays under your control. The old edition stays readable until the replacement is indexed. Adding a new source or an optional collection is still your choice.
+
+For your own library from a file or link:
 
 1. Add the new copy as in Add your own library.
 2. When Cache asks, tap "Update".
@@ -345,18 +306,18 @@ Cache watches that place and leaves your sources as they are.
 
 If no place is watched, the "Weather" screen shows "Choose a place instead". It opens the same sheet. Cache watches the place and switches on the same three sources.
 
-To keep a place for good, add it to the Places notebook. Each place has its own "Weather and alerts" switch. The same switch is under "Saved places" in ["Settings" > "Weather and alerts"](cache://settings/weather).
+To keep a place for good, add it to the Places notebook. Each place has its own "Weather and alerts" switch. The same switch is under "Saved places" in ["Weather" > "Weather settings"](cache://settings/weather).
 
 ## Add more weather sources
 
-More sources are in ["Settings" > "Weather and alerts"](cache://settings/weather). Featured ones come first. The rest are under "More sources", which names them and counts them.
+More sources are in ["Weather" > "Weather settings"](cache://settings/weather). Featured ones come first. The rest are under "More sources", which names them and counts them.
 
 ![The Weather and alerts settings](shot:settings-weather)
 
 1. Find the source.
 2. Turn on its switch.
 
-- If it needs a key, its row says "Needs a key", and its key row in "Settings" > "API keys" says "Not set". Turning the source on without a key is fine.
+- If it needs a key, its row says "Needs a key", and its key row in "Settings" > "Advanced" > "API keys" says "Not set". Turning the source on without a key is fine.
 
 You choose which alerts pop up in ["Settings" > "Notifications"](cache://settings/notifications).
 
@@ -367,7 +328,7 @@ Cache uses your location for the map, directions, nearby places, and weather whe
 ![The + menu in Ask](shot:ask-plus-menu)
 
 To turn it off or on:
-1. Go to ["Settings" > "Cache model and web search"](cache://settings/assistant). You can also tap the + button left of the box in "Ask".
+1. Go to ["Ask" > "Ask settings"](cache://settings/assistant). You can also tap the + button left of the box in "Ask".
 2. Use the "Use my location" switch.
 
 Cache doesn't ask for location in "Ask" and has no location button there.
@@ -400,4 +361,4 @@ The map has its own location controls.
 
 "Show my position" in "Maps" > "Layers" turns your dot on or off. When it is off, Cache doesn't read your position and forgets the last one.
 
-"Your location" under "What weather watches" in ["Settings" > "Weather and alerts"](cache://settings/weather) decides whether Cache keeps weather for where you are. See What weather watches in chapter 3.
+"Your location" under "What weather watches" in ["Weather" > "Weather settings"](cache://settings/weather) decides whether Cache keeps weather for where you are. See What weather watches in chapter 3.

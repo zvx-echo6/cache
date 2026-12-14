@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/notebook/notebook_map.dart';
+import 'package:cache/layout/layout_state.dart';
 import 'package:cache/notebook/notebook_model.dart';
 import 'package:cache/notebook/notebook_state.dart';
 import 'package:cache/notebook/places.dart';
@@ -65,6 +66,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Log again'), findsNothing);
     expect(find.text('on map'), findsNothing, reason: 'no entry has a place yet');
+  });
+
+  testWidgets('a journal can pin its new entry action from the existing notebook menu', (tester) async {
+    final r = _Rig();
+    final directory = Directory.systemTemp.createTempSync('journal-pin');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final layout = LayoutState(settingsDirOverride: directory);
+    await tester.runAsync(layout.init);
+    await r.nb.start();
+    final book = r.nb.journal!;
+    await r.pump(tester, NotebookScreen(deps: NotebookDeps(notebook: r.nb, places: _places, layout: layout), notebookId: book.id));
+    await tester.tap(find.byKey(const ValueKey('notebook-menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('Add to Home'), findsOneWidget);
+    await tester.tap(find.text('Add new entry shortcut to Home'));
+    await tester.pumpAndSettle();
+    expect(layout.hasShortcut(Shortcut.journalEntry(id: book.id, name: book.name)), isTrue);
+    expect(layout.hasShortcut(Shortcut.notebook(id: book.id, name: book.name)), isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    layout.dispose();
   });
 
   testWidgets('New notebook offers the templates and the starter logs; a starter is made at once and opens its quick add', (tester) async {

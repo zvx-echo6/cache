@@ -34,13 +34,13 @@ void main() {
   late Directory dir;
   late LayoutState layout;
 
-  Future<void> show(WidgetTester tester, AppSearch search) async {
+  Future<void> show(WidgetTester tester, AppSearch search, {ValueChanged<String>? onAsk}) async {
     dir = Directory.systemTemp.createTempSync('home-arrive');
     layout = LayoutState(settingsDirOverride: dir);
     await tester.runAsync(layout.init);
     await tester.pumpWidget(MaterialApp(
       theme: buildTheme(CacheThemeId.dark),
-      home: HomeScreen(layout: layout, onAsk: (_) {}, onOpenSettings: () {}, onOpenShortcut: (_) {}, search: search, askOn: true),
+      home: HomeScreen(layout: layout, onAsk: onAsk ?? (_) {}, onOpenSettings: () {}, onOpenShortcut: (_) {}, search: search, askOn: true),
     ));
     await tester.pump();
   }
@@ -54,6 +54,21 @@ void main() {
   final field = find.byKey(const ValueKey('home-search'));
   final nothing = find.byKey(const ValueKey('search-nothing'));
   final searching = find.byKey(const ValueKey('search-searching'));
+
+  testWidgets('an empty result leaves the query alone; only the labelled Ask action sends it', (tester) async {
+    final asked = <String>[];
+    await show(tester, AppSearch([]), onAsk: asked.add);
+    await tester.enterText(field, 'unmatched book');
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.tap(nothing);
+    await tester.pump();
+    expect(asked, isEmpty);
+    expect(tester.widget<TextField>(field).controller!.text, 'unmatched book');
+    await tester.tap(find.byKey(const ValueKey('search-ask')));
+    expect(asked, ['unmatched book']);
+    await done(tester);
+  });
 
   testWidgets('a slow module does not hide what a fast one found', (tester) async {
     final slowLibrary = _Module('Library', ['A slow passage'], after: const Duration(seconds: 3));

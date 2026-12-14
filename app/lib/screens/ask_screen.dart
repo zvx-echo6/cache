@@ -54,6 +54,7 @@ class AskScreen extends StatefulWidget {
     this.onBack,
     this.held,
     this.returned,
+    this.onEditQuestion,
     this.onHold,
   });
 
@@ -68,6 +69,7 @@ class AskScreen extends StatefulWidget {
 
   /// A held question that was dropped, to put back in the field (not over text already there); the screen clears it once taken.
   final ValueNotifier<String?>? returned;
+  final VoidCallback? onEditQuestion;
 
   /// Holds a typed question and wakes the model ([Shell]); null: Send does nothing while no model is loaded.
   final void Function(String text)? onHold;
@@ -195,6 +197,7 @@ class _AskScreenState extends State<AskScreen> {
       // A model is chosen but not loaded: the question shows in the chat at once and waits ([Shell] holds it and wakes the model).
       final hold = widget.onHold;
       if (hold == null || widget.chat.busy || !_sendable) return;
+      widget.onEditQuestion?.call();
       _input.clear();
       hold(text.trim());
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -202,6 +205,7 @@ class _AskScreenState extends State<AskScreen> {
       });
       return;
     }
+    widget.onEditQuestion?.call();
     _input.clear();
     widget.chat.send(text);
     _explainWebBlock();
@@ -495,7 +499,10 @@ class _AskScreenState extends State<AskScreen> {
               tooltip: 'New chat',
               iconSize: 26,
               constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              onPressed: widget.chat.newChat,
+              onPressed: () {
+                widget.onEditQuestion?.call();
+                widget.chat.newChat();
+              },
               icon: const Icon(Icons.add_comment_outlined),
             ),
         ],
@@ -770,7 +777,9 @@ class _AskScreenState extends State<AskScreen> {
                   onKeyEvent: isLinuxDesktop(context) ? _enterSends : null,
                   child: TextField(
                     controller: _input,
-                    enabled: ready,
+                    onChanged: (_) => widget.onEditQuestion?.call(),
+                    // A failed load returns the unsent question here so it can still be edited.
+                    enabled: ready || widget.app.models.isNotEmpty,
                     minLines: 1,
                     maxLines: 5,
                     textInputAction: TextInputAction.newline,

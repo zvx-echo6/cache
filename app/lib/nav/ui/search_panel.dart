@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:cache_search/cache_search.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../../maps/ui/map_widgets.dart';
 import '../../models/search_model.dart' show SearchModel;
+import '../../regions/region_catalogue.dart';
 import '../../regions/regions_state.dart';
 import '../../regions/ui/region_actions.dart';
 import '../../regions/ui/regions_screen.dart';
@@ -15,13 +17,14 @@ import '../units.dart';
 /// The Maps tab's one search bar. It takes a place name, a kind of place, coordinates in any format, or a few words about what
 /// is needed, and lists answers as you type. When the phone has no places for the search, it says so and offers the region.
 class NavSearchBar extends StatefulWidget {
-  const NavSearchBar({super.key, required this.nav, required this.fmt, this.regions});
+  const NavSearchBar({super.key, required this.nav, required this.fmt, this.regions, this.localArea});
 
   final NavState nav;
   final Fmt fmt;
 
   /// Regions and downloads, for "Get a region"; null hides the buttons (tests that do not need them).
   final RegionsState? regions;
+  final Widget? localArea;
 
   @override
   State<NavSearchBar> createState() => _NavSearchBarState();
@@ -30,6 +33,9 @@ class NavSearchBar extends StatefulWidget {
 class _NavSearchBarState extends State<NavSearchBar> {
   final TextEditingController _text = TextEditingController();
   final FocusNode _focus = FocusNode();
+  String? _regionQuery;
+  Future<List<RegionHit>>? _regionHits;
+  Timer? _regionDebounce;
 
   NavState get nav => widget.nav;
 
@@ -40,7 +46,10 @@ class _NavSearchBarState extends State<NavSearchBar> {
     _text.text = nav.query;
     nav.addListener(_sync);
     _focus.addListener(() {
-      if (_focus.hasFocus) nav.openSearch();
+      if (_focus.hasFocus) {
+        _regionQuery = null;
+        nav.openSearch();
+      }
       // The cursor is in the map's search box: the search model loads ahead of the first search.
       if (_focus.hasFocus) SearchModel.aboutToSearch();
       if (_focus.hasFocus) _selectChosenName();
@@ -58,6 +67,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
 
   @override
   void dispose() {
+    _regionDebounce?.cancel();
     nav.removeListener(_sync);
     _text.dispose();
     _focus.dispose();
@@ -104,7 +114,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
                   style: TextStyle(fontSize: 18, color: k.text),
                   cursorColor: k.accent,
                   decoration: InputDecoration(
-                    hintText: 'Search places or coordinates',
+                    hintText: widget.regions == null ? 'Search places or coordinates' : 'Search places, regions or coordinates',
                     hintStyle: TextStyle(fontSize: 18, color: k.secondary),
                     border: InputBorder.none,
                     enabledBorder: InputBorder.none,
@@ -128,6 +138,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
             ],
           ),
         ),
+        if (!open && widget.localArea != null) widget.localArea!,
         if (open && nav.query.trim().isNotEmpty) ...[
           const SizedBox(height: 8),
           // The list takes what the screen has left above the keyboard (the Maps screen leaves room for it).
@@ -135,7 +146,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
             child: Container(
               decoration: mapPanel(context, radius: 16),
               clipBehavior: Clip.antiAlias,
-              child: _results(context),
+              child: Material(type: MaterialType.transparency, child: _results(context)),
             ),
           ),
         ],
@@ -165,15 +176,56 @@ class _NavSearchBarState extends State<NavSearchBar> {
     openRegionOffer(context, regions, rec);
   }
 
+  Future<List<RegionHit>> _findRegions(RegionsState regions, String query) {
+    if (_regionQuery == query && _regionHits != null) return _regionHits!;
+    _regionQuery = query;
+    final localeCountry = WidgetsBinding.instance.platformDispatcher.locale.countryCode;
+    final result = Completer<List<RegionHit>>();
+    Future<List<RegionHit>> matches() async {
+      if (!mounted || !nav.searchOpen || nav.query.trim() != query) return [];
+      final rows = await regions.catalogue.searchRowsFor(query,
+          position: regions.position?.call(), localeCountry: localeCountry,
+          countries: [for (final r in regions.local) if (!r.isArea && r.kind != kDrawnRegionKind) r.id.split('-').first]);
+      return searchRegions(query, rows, limit: 5, includeInside: true);
+    }
+    _regionDebounce?.cancel();
+    _regionDebounce = Timer(const Duration(milliseconds: 200), () => result.complete(matches()));
+    return _regionHits = result.future;
+  }
+
   Widget _results(BuildContext context) {
     final k = context.t;
     final rows = nav.results;
     final places = nav.placesState;
     final quiet = !nav.searching && nav.searchError == null;
+    final regions = widget.regions;
+    final query = nav.query.trim();
     final children = <Widget>[
       if (nav.searching) LinearProgressIndicator(minHeight: 2, color: k.accent, backgroundColor: Colors.transparent),
       if (nav.searchError != null)
         Padding(padding: const EdgeInsets.all(16), child: Text(nav.searchError!, style: TextStyle(fontSize: 16, color: k.emergency))),
+      for (final p in rows.take(3)) _ResultRow(place: p, nav: nav, fmt: widget.fmt),
+      if (regions != null)
+        FutureBuilder<List<RegionHit>>(
+          future: _findRegions(regions, query),
+          key: ValueKey(query),
+          builder: (context, snapshot) {
+            if (snapshot.hasError) return const ListTile(title: Text('Region search needs a connection the first time.'));
+            final hits = snapshot.data ?? const <RegionHit>[];
+            return Column(children: [
+              for (final hit in hits)
+                ListTile(
+                  key: ValueKey('map-region-${hit.id}'),
+                  leading: const Icon(Icons.map_outlined),
+                  title: Text(hit.name),
+                  subtitle: Text(['Offline region', if (hit.inside.isNotEmpty) hit.inside].join(' · ')),
+                  onTap: () => openRegionHit(context, regions, hit),
+                ),
+              if (quiet && rows.isEmpty && hits.isEmpty && snapshot.hasData && places == PlacesState.ok)
+                ListTile(title: Text('Nothing found for "$query"')),
+            ]);
+          },
+        ),
       if (rows.isEmpty && quiet && places == PlacesState.none)
         Padding(
           key: const ValueKey('no-places'),
@@ -192,12 +244,12 @@ class _NavSearchBarState extends State<NavSearchBar> {
             ],
           ),
         )
-      else if (rows.isEmpty && quiet && places != PlacesState.fetching)
+      else if (rows.isEmpty && quiet && places != PlacesState.fetching && regions == null)
         Padding(
           padding: const EdgeInsets.all(16),
           child: Text('Nothing found for "${nav.query.trim()}"', style: TextStyle(fontSize: 16, color: k.secondary)),
         ),
-      for (final p in rows) _ResultRow(place: p, nav: nav, fmt: widget.fmt),
+      for (final p in rows.skip(3)) _ResultRow(place: p, nav: nav, fmt: widget.fmt),
       if (rows.isNotEmpty && places == PlacesState.none)
         _placesLine(context, 'No places on this device.', 'Get a region', _getRegion, const ValueKey('get-region')),
       if (places == PlacesState.notHere)
@@ -325,6 +377,12 @@ class _ResultRow extends StatelessWidget {
                 const SizedBox(width: 10),
                 Text(dist, style: TextStyle(fontSize: 14, color: k.secondary)),
               ],
+              if (nav.available && !place.isCategory)
+                IconButton(
+                  tooltip: 'Directions to ${place.name}',
+                  icon: const Icon(Icons.directions),
+                  onPressed: () => nav.openDirections(place),
+                ),
             ],
           ),
         ),

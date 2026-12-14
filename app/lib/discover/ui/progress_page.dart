@@ -96,12 +96,17 @@ class ProgressPage extends StatelessWidget {
     final d = discover;
     var actions = d.device.actionsOf(context, i);
     // A download that could not start (no connection then) is tried again from its row.
-    if (s.phase == DlPhase.failed && actions.resume == null) actions = DlActions(resume: () => d.retry(a, i), remove: actions.remove);
+    final startFailed = d.ledger.items[i.key]?.handle['failed'] != null;
+    if (s.phase == DlPhase.failed && (startFailed || actions.resume == null)) actions = DlActions(resume: () => d.retry(a, i), remove: actions.remove);
     return DRow(
       key: ValueKey('progress-${i.key}'),
       title: itemTitle(d, i),
       below: Padding(padding: const EdgeInsets.only(top: 2), child: DlStatus(state: s, actions: actions, done: 'Done', keyBase: 'progress-${i.key}')),
-      trailing: s.phase == DlPhase.done ? const _Done() : dlControl(context, s, actions, keyBase: 'progress-${i.key}'),
+      trailing: s.phase == DlPhase.done
+          ? const _Done()
+          : startFailed && s.phase == DlPhase.failed
+              ? TextButton(key: ValueKey('progress-${i.key}-retry'), onPressed: actions.resume, child: const Text('Try again'))
+              : dlControl(context, s, actions, keyBase: 'progress-${i.key}'),
     );
   }
 }

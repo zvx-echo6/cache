@@ -1,8 +1,10 @@
-import 'package:flutter/widgets.dart';
+import 'dart:async';
+
+import 'package:flutter/material.dart';
 
 import '../browse/browse_state.dart';
-import '../browse/free_space.dart';
 import '../browse/opds.dart';
+import '../browse/reader_screen.dart';
 import '../browse/zim_dl.dart' show zimActions, zimDl;
 import '../downloads/download_row.dart';
 import '../layout/layout_state.dart';
@@ -14,6 +16,7 @@ import '../notebook/templates.dart';
 import '../platform/app_log.dart';
 import '../regions/region_catalogue.dart' show RegionRecord;
 import '../regions/regions_state.dart';
+import '../regions/ui/region_actions.dart' show planSizeOf;
 import '../search/index_scheduler.dart';
 import '../search/index_status.dart' show indexRowWords, zimIndexKeys;
 import '../settings/app_settings.dart';
@@ -87,11 +90,14 @@ class AppDiscoverDevice implements DiscoverDevice {
   }
 
   ZimFile? _zimOf(RecipeItem i) {
+    ZimFile? installed;
     for (final z in sources.zims) {
       final o = sources.originOf(z);
-      if (o != null && _libKey(o.name, o.flavour) == i.key) return z;
+      if (o == null || _libKey(o.name, o.flavour) != i.key) continue;
+      if (sources.isReadyPath(z.path)) return z;
+      installed ??= z;
     }
-    return null;
+    return installed;
   }
 
   ZimTransfer? _transferOf(RecipeItem i) {
@@ -101,7 +107,7 @@ class AppDiscoverDevice implements DiscoverDevice {
     // A browser holds no transfer of its own: the server downloads, and its running job is the transfer (so the card is past Get).
     final e = _entries[i.key];
     final j = e == null ? null : browse.device?.jobForUrl(e.downloadUrl.toString());
-    if (e != null && j != null && j.active) return browse.deviceTransfer(e);
+    if (e != null && j != null) return browse.deviceTransfer(e);
     return null;
   }
 
@@ -169,7 +175,14 @@ class AppDiscoverDevice implements DiscoverDevice {
         try {
           final e = await _entryFor(i);
           if (e == null) return {'failed': 'not in the catalogue'};
-          await browse.download(e);
+          // On a phone the future covers the entire file. The activity ledger records the
+          // transfer when it starts so its row can show live progress and pause controls.
+          final transfer = browse.download(e);
+          if (browse.device == null) {
+            unawaited(transfer);
+          } else {
+            await transfer;
+          }
           return {'entry': e.id};
         } catch (e) {
           logInfo('Discover could not start a library download', detail: '${i.name}: $e');
@@ -177,17 +190,21 @@ class AppDiscoverDevice implements DiscoverDevice {
         }
       case ItemKind.mapRegion:
         final r = regions;
-        final rec = await _homeRecord().catchError((_) => null);
-        if (r == null || rec == null) return handle ?? {'failed': 'no place'};
+        final regionId = handle?['region'] as String?;
+        final rec = regionId != null ? await r?.recordOf(regionId).catchError((_) => null) : await _homeRecord().catchError((_) => null);
+        if (r == null || rec == null) return {...?handle, 'failed': 'no place'};
         final o = r.offer(rec);
         try {
           if (o.kind == RegionOfferKind.download) {
             await r.download(rec, routing: i.parts.contains('routing') && o.routing, map: i.parts.contains('map') && o.map, places: i.parts.contains('places') && o.places, offroad: i.parts.contains('offroad') && o.offroad);
+          } else if (o.kind == RegionOfferKind.carryOn || o.kind == RegionOfferKind.tryAgain) {
+            await r.carryOn(rec.id);
           } else if (o.kind == RegionOfferKind.addParts && ((i.parts.contains('offroad') && o.offroad) || (i.parts.contains('places') && o.places))) {
             await r.addParts(rec, offroad: i.parts.contains('offroad') && o.offroad, places: i.parts.contains('places') && o.places);
           }
         } catch (e) {
           logInfo('Discover could not start the map region', detail: '$e');
+          return {'region': rec.id, 'name': rec.name, 'failed': 'Download could not start'};
         }
         return {'region': rec.id, 'name': rec.name};
       case ItemKind.notebook:
@@ -321,19 +338,20 @@ class AppDiscoverDevice implements DiscoverDevice {
   };
 
   @override
-  int? freeBytes() {
+  Space get downloadSpace {
+    if (browse.device case final device?) return device.spaceForDialog;
     final dir = sources.zimsDir;
-    return dir == null ? null : freeBytesOnDisk(dir.path);
+    return dir == null ? const Space(free: null, reserve: 0) : Space.of(dir.path);
   }
 
   @override
-  int? usableBytes() {
-    final dir = sources.zimsDir;
-    return dir == null ? null : Space.of(dir.path).usable;
-  }
+  int? freeBytes() => downloadSpace.free;
 
   @override
-  DlState progressOf(RecipeItem i) {
+  int? usableBytes() => downloadSpace.usable;
+
+  @override
+  DlState progressOf(RecipeItem i, {String? regionId}) {
     switch (i.kind) {
       case ItemKind.library:
         final z = _zimOf(i);
@@ -342,7 +360,8 @@ class AppDiscoverDevice implements DiscoverDevice {
         if (t != null) return zimDl(browse.deviceTransfer(t.entry) ?? t);
         return DlState(DlPhase.failed, reason: DlReason.noConnection, total: sizeOf(i) ?? i.approxBytes);
       case ItemKind.mapRegion:
-        final l = _home == null ? null : regions?.regionOf(_home!.id);
+        final id = regionId ?? _home?.id;
+        final l = id == null ? null : regions?.regionOf(id);
         if (l == null) return const DlState(DlPhase.waiting, waitLine: 'Waits for your place');
         return switch (l.phase) {
           RegionPhase.ready => DlState(DlPhase.done, total: l.bytes),
@@ -360,7 +379,17 @@ class AppDiscoverDevice implements DiscoverDevice {
   @override
   DlActions actionsOf(BuildContext context, RecipeItem i) {
     final t = i.kind == ItemKind.library ? _transferOf(i) : null;
-    return t == null ? const DlActions() : zimActions(context, browse, t.entry);
+    if (t == null) return const DlActions();
+    final host = browse.device;
+    final job = host?.jobForUrl(t.entry.downloadUrl.toString());
+    if (host != null && job != null) {
+      return DlActions(
+        pause: () => host.pauseJob(job),
+        resume: job.failed ? () => host.retry(job) : () => host.resumeJob(job),
+        remove: () => host.cancelJob(job),
+      );
+    }
+    return zimActions(context, browse, t.entry);
   }
 
   @override
@@ -387,9 +416,22 @@ class AppDiscoverDevice implements DiscoverDevice {
   }
 
   @override
-  Future<void> getOwn(RecipeItem i) async {
-    if (i.kind == ItemKind.library) await add(i, null);
+  Future<void> getOwn(RecipeItem i, {bool allowMobile = false}) async {
+    if (i.kind != ItemKind.library || _zimOf(i) != null || _transferOf(i) != null) return;
+    final e = await _entryFor(i);
+    if (e == null) throw StateError('Library unavailable in the catalogue');
+    await browse.download(e, allowMobile: allowMobile);
   }
+
+  @override
+  Future<void> openLibrary(BuildContext context, RecipeItem item) async {
+    final z = _zimOf(item);
+    if (z == null) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ZimReaderScreen(sources: sources, zim: z, layout: layout)));
+  }
+
+  @override
+  Future<bool> mobileBlocked() async => browse.device == null && (await browse.policy?.blocksDownload() ?? false);
 
   @override
   List<MapOffer> get maps {
@@ -399,28 +441,63 @@ class AppDiscoverDevice implements DiscoverDevice {
     final seen = <String>{};
     for (final rec in [?_home, ..._near]) {
       if (!seen.add(rec.id)) continue;
+      final offer = r.offer(rec);
+      final cost = r.costOf(rec);
+      final parts = [if (offer.map) cost.map, if (offer.routing) cost.routing, if (offer.places && !offer.routing) cost.places];
+      final download = parts.isNotEmpty && parts.every((b) => b != null) ? parts.fold<int>(0, (sum, b) => sum + b!) : null;
       out.add(MapOffer(
         id: rec.id,
         title: rec.name,
         subtitle: 'Roads and places',
-        bytes: r.offer(rec).bytes,
-        onDevice: r.regionOf(rec.id) != null,
+        bytes: offer.kind == RegionOfferKind.download ? download : offer.bytes,
+        phase: _mapPhase(r, r.regionOf(rec.id)),
         home: rec.id == _home?.id,
       ));
     }
     for (final l in r.local) {
-      if (seen.add(l.id)) out.add(MapOffer(id: l.id, title: l.name, subtitle: 'Roads and places', bytes: l.bytes, onDevice: true));
+      if (seen.add(l.id)) out.add(MapOffer(id: l.id, title: l.name, subtitle: 'Roads and places', bytes: r.totalBytesOf(l), phase: _mapPhase(r, l)));
     }
     return out;
   }
 
+  RegionPhase? _mapPhase(RegionsState r, LocalRegion? l) => l?.phase == RegionPhase.downloading && r.held ? RegionPhase.paused : l?.phase;
+
   @override
-  Future<void> getMap(MapOffer m) async {
+  Future<({int disk, int transfer})?> mapSize(MapOffer m) async {
+    final r = regions;
+    if (r == null || m.phase != null) return null;
+    final rec = await r.recordOf(m.id);
+    if (rec == null) return null;
+    final o = r.offer(rec);
+    if (o.kind != RegionOfferKind.download) return null;
+    final parts = RegionOffer(o.kind, routing: o.routing, places: o.places, map: o.map);
+    final size = await planSizeOf(r, [(rec, parts)]);
+    return size == null ? null : (disk: size.onDevice, transfer: size.download);
+  }
+
+  @override
+  Future<void> getMap(MapOffer m, {bool allowMobile = false, bool whenWifi = false}) async {
     final r = regions;
     if (r == null) return;
+    final local = r.regionOf(m.id);
+    if (local != null) {
+      if (local.phase == RegionPhase.stopped || local.phase == RegionPhase.failed) {
+        if (whenWifi) {
+          r.carryOnOnWifi(m.id);
+        } else {
+          await r.carryOn(m.id, anyway: allowMobile);
+        }
+      }
+      return;
+    }
     final rec = await r.recordOf(m.id);
-    if (rec == null) return;
+    if (rec == null) throw StateError('Region unavailable in the catalogue');
     final o = r.offer(rec);
-    if (o.kind == RegionOfferKind.download) await r.download(rec, routing: o.routing, map: o.map, places: o.places);
+    if (o.kind != RegionOfferKind.download) return;
+    if (whenWifi) {
+      await r.downloadOnWifi(rec, routing: o.routing, map: o.map, places: o.places);
+    } else {
+      await r.download(rec, routing: o.routing, map: o.map, places: o.places, anyway: allowMobile);
+    }
   }
 }

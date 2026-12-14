@@ -297,7 +297,7 @@ class _EntryEditorState extends State<EntryEditor> {
             TextField(
               key: const ValueKey('editor-text'),
               controller: _text,
-              autofocus: _isNew && fields.isEmpty,
+              autofocus: _isNew && (widget.book.template == 'journal' || fields.isEmpty),
               minLines: 4,
               maxLines: null,
               textCapitalization: TextCapitalization.sentences,
