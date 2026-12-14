@@ -2,22 +2,22 @@
 
 ## Home
 
-"Home" is the first screen. It gives you weather, alerts and shortcuts at a glance.
+On a new installation, Cache opens "Maps" so you can download your area. Tap "Home" for search, weather, alerts and shortcuts.
 
 ![The Home screen](shot:home)
 
-From the top it shows:
+Home starts with these blocks:
 - the search box, "Search Cache or ask anything". With no model on the device it says "Search Cache";
-- the "Set up Cache" card, on a fresh install until it is done;
+- the "Discover" card for activities, regions and libraries;
 - the "Weather and alerts" card;
 - your "Shortcuts".
 
 The gear at the top right opens "Settings".
 
-The "Weather and alerts" card shows the temperature and any active alerts. A red triangle is a warning. A fire icon is a fire, with its distance. Tap the card to open "Weather".
+The "Weather and alerts" card shows the temperature and any active alerts. A red triangle marks a warning. A fire icon marks a fire, with its distance. Tap an alert or fire headline to read that item's details. Tap the temperature or conditions to open the forecast.
 
 - If it says "Not set up yet", tap "Turn on weather".
-- If it says "Weather is off", every source is off. Tap "Turn on". It opens ["Settings" > "Weather and alerts"](cache://settings/weather).
+- If it says your location isn't watched, tap "Watch my location". You can also choose a place in ["Weather" > "Weather settings"](cache://settings/weather).
 - If you're offline, it shows the last data and its age.
 
 ## New version banner and What's new
@@ -35,19 +35,19 @@ To see what changed, open "Library" > "Cache Documentation" and tap "What's new 
 
 The search box finds things on your device, or starts a chat.
 
-![Home search results](shot:home-search)
+![Home search with Ask ready](shot:home-search)
 
-1. Tap "Search Cache or ask anything" and type.
-2. Read the list. It searches your Library, Notebooks, Places and addresses, and Maps layers. Best match is first.
+1. Tap the search box and type. Press Enter or the keyboard's search key to search immediately.
+2. Read the list. It searches Library, Notebooks, places and addresses, Maps layers, and built-in first aid guides. The best matches appear first.
 3. Tap a row to open it. Each row shows where it comes from.
 
 A match inside a PDF shows its page, for example `p. 47`, and opens the PDF at that page.
 
-The first row is "Ask Cache:" and what you typed. Tap it, or press the send key, to start a chat with that text.
+When Ask is ready, tap "Ask Cache:" to start a chat with the words in the box. "Nothing found", or "Nothing found on this device." when Ask is off, is a search result message. You can edit your search or choose Ask.
 
-If nothing matches, "Nothing found" shows under that row. Cache doesn't guess or autocomplete.
+For your first question, tap "Ask on this device" ("Ask on this server" in a browser). If Cache needs a model, review its name, download size and free space, then tap the download button or choose "Wait for Wi-Fi" when offered. "Cancel" leaves your words in the box. After approval, Ask shows the question and sends it when the model loads. If Cache restarts during the wait, the question returns to Home as editable text. Tap Ask when you want to send it. In a browser, reloading the same tab restores the draft. Closing the tab discards it.
 
-With no model on the device, the box says "Search Cache". There is no "Ask Cache:" row. If nothing matches, Cache says "Nothing found on this device." and, small under it, "For an answer in words, choose a model." Tap "Choose a model" to get one.
+If the download pauses, stops or fails, your words return to Home. If the file arrives but the model cannot load, your question stays editable in Ask.
 
 At the foot of the results, a small gray line can say `Still making [library]'s PDFs searchable (340 of 5,768)`. Tap it for that library's status. Tap the close mark ("Hide") to hide it.
 
@@ -72,6 +72,8 @@ A shortcut puts something you use often on "Home". Use "Add to Home" on:
 - a Library page: "More" > "Add to Home" in the reader;
 - a chat: tap and hold it in the chat list.
 
+To write in a journal from Home, open the journal's menu and choose "Add new entry shortcut to Home". Tap "New entry in [journal name]" on Home, type, then tap "Done". Choose "Add to Home" in the journal menu to pin the journal for reading instead. You can keep both shortcuts.
+
 ![A module's options](shot:modules-hold-menu)
 
 ## Move or remove a shortcut
@@ -85,13 +87,11 @@ A shortcut puts something you use often on "Home". Use "Add to Home" on:
 
 ## The bar and Modules
 
-The bar at the bottom starts with "Home" and ends with "Modules". Between them are up to three modules you pin. At first they are "Ask", "Maps" and "Library".
+The bar at the bottom starts with "Home" and ends with "Modules". Between them are up to three pinned modules. "Maps" and "Library" are available on a new installation.
 
-With no model on the device, "Ask" leaves the bar. In "Modules" it is grayed, with the line "Needs a model". While a model downloads, the line reads "Model downloading 40%". Your pin is kept, so "Ask" comes back to the bar when a model arrives.
+If Ask is switched on but has no model, its pin is kept. In "Modules" its line reads "Needs a model", or shows download progress. It can return to the bar when the model arrives.
 
-![The Modules screen](shot:modules)
-
-"Modules" lists every module: "Ask", "Library", "Maps", "Videos", "Weather", "Notebooks", "First aid" and "Settings". A dot under a name means it is on the bar.
+"Modules" lists the modules switched on. A dot under a name means it is on the bar. To use an invitation, tap "Join a group" here, type the invite code or tap "Scan a code", then tap "Join". Enter your name if asked. A member approves the request. Joining leaves location sharing off.
 
 To pin or unpin a module:
 1. In "Modules", tap and hold its icon.
@@ -103,11 +103,11 @@ For bigger icons, go to ["Settings" > "Appearance"](cache://settings/appearance)
 
 ## First aid
 
-"First aid" is in "Modules", after "Notebooks". It holds the "CPR metronome", offline first-aid guides, a first-aid kit guide and "Casualty cards". The metronome keeps the beat for chest compressions. These tools work with no connection.
+"First aid" is in "Modules" or the Linux sidebar. It holds the CPR metronome, offline first-aid guides, a first-aid kit guide and "Casualty cards". On Home, type a symptom in the search box and tap the result labelled "First aid guide". It opens the guide even offline with Ask switched off.
 
 ## Use the CPR metronome
 
-1. Open "First aid", then tap "CPR metronome".
+1. Open "First aid", then tap "Start CPR".
 2. Choose "With breaths (30:2)" or "Hands-only". The chosen one has a check mark. It opens on "Hands-only".
 3. Tap "Start". The beat is 110 per minute, and the rate cannot be changed. A timer counts up from 00:00.
 
@@ -115,7 +115,7 @@ For bigger icons, go to ["Settings" > "Appearance"](cache://settings/appearance)
 - Hands-only: the circle says "Push", with no count, and the screen says "Keep pushing until help arrives".
 - Tap "Stop" to end. The screen goes back to the start. Nothing is saved.
 
-Each beat gives a short tick and a short vibration. Turn either one off with "Sound" and "Vibration" on the start screen. Cache remembers your choice. The tick plays even when the phone is set to silent. The screen stays on while the metronome runs.
+Each beat can give a short tick and, on phones that support it, a short vibration. Change "Sound" and "Vibration" on the start screen. Cache remembers your choice. On a phone the tick plays even in silent mode, and the screen stays on while the metronome runs. On Linux, the browser tab plays the tick when you start the metronome with "Sound" on. Keep the tab in front for a steady beat. The browser does not offer vibration.
 
 The start screen shows a reminder: "Push hard and fast in the center of the chest, 5–6 cm (2–2.4 in) deep. Let the chest come all the way back up." Under it, the line "Source: MedlinePlus, National Library of Medicine" links to [medlineplus.gov/cpr.html](https://medlineplus.gov/cpr.html).
 
@@ -123,14 +123,16 @@ The start screen shows a reminder: "Push hard and fast in the center of the ches
 
 "Call emergency services" is on every screen of the metronome. It opens the phone's dialer with the emergency number for your region filled in: 911 in the US and Canada, 999 in the UK, 000 in Australia, 111 in New Zealand, and 112 elsewhere. You then tap call in the dialer. Cache never places the call itself. The metronome keeps beating while the dialer is open, if Cache stays in front.
 
-- On a computer or in a browser there is no phone dialer, so the "Call emergency services" button is not shown. Everything else works, with the beat on the screen only.
+- On a computer or in a browser, use a phone to make the call.
 
 
 
 
 ## Offline first-aid guides
 
-Below the metronome and Casualty cards, choose Severe bleeding, Stroke, Heart attack, Heat illness, Poisoning, Choking: adults and children, Choking: infants, or First-aid kit. The text is stored in the app. Each guide links to its source; opening that source needs a connection. On a phone, an emergency guide can open the emergency dialer without placing a call.
+Under "What is happening?", choose the guide for the emergency. "First-aid kit" and "Casualty cards" are under "Prepare and record". On Linux, "Search guides" also finds a guide by its signs and actions. The guide text is stored in the app. Its source link needs a connection. On a phone, an emergency guide can open the dialer so you can place the call.
+
+In a wide window, First aid uses two columns. A narrow pane, short window or larger text can bring the choices back into one column.
 
 The choking guides are separate by age. Choose the adult and child guide for someone age 1 year or older, or the infant guide for someone younger than 1 year. Follow the guide and the emergency dispatcher's instructions. The metronome's adult compression-depth reminder is not infant CPR guidance.
 
@@ -182,9 +184,13 @@ From a window 1280 wide, Cache uses its wide layout. That is a computer's window
 4. "Library" opens on "Add to Library" while nothing is chosen, instead of "Choose an item".
 5. On "Videos" from 1400 wide, saved videos sit two across.
 
-Under 1280 wide the layout is the one in Tablets. Settings, Regions, Notebooks, Library and the guide contents still show a list beside the open page, and you can hide the list.
+On Linux, the bottom bar gives way to a rail down the left when the window is at least 1024 wide. At 1280 wide the rail expands to show module names beside their icons. Choose an enabled module or "Settings" there.
 
 On a computer the video player shows its keys, such as `Play (Space)`. See The video player.
+
+To link the Linux server to another Cache device, open "Settings" > "Sharing and sync" on both. On one choose "Show my link code". On the other choose "Enter a link code". Type the code and tap "Link", or choose "Scan a code" and point the camera at the QR code. Scanning in a browser needs a secure connection (HTTPS or localhost) and camera permission. You can type the code without using the camera.
+
+To record technical events on Linux, open "Settings" > "Advanced" and choose "Start recording" under "Technical recording". The host keeps recording if you close the browser. Return from any signed-in tab to choose "Stop recording". "Save recording" downloads a snapshot to the browser.
 
 ## Select several items, and press and hold
 
@@ -207,14 +213,12 @@ Delete always asks first. The pop-up shows what it frees and says "You can downl
 
 ## Ask a question
 
-"Ask" answers questions using your device's sources. It runs on your device.
+"Ask" answers questions from your sources. The model runs on your device, or on your Cache server when you use the browser.
 
 ![The Ask screen](shot:ask)
 
-1. Open "Ask" from the bar. You can also type in the Home search box and tap "Ask Cache:".
-2. If "Ask" says "Ask needs a model on this device.", tap "Choose a model" first. If the title says "No model", tap it and choose a model.
-3. Type in "Ask anything" and tap "Send".
-4. Follow the progress. While Cache works, one line says what it is doing, such as searching your library, reading a source or calculating, and each finished step stays above it with a check. When the answer starts to appear, the steps fold into one line such as "3 steps"; tap it to show or hide them. "Answer delivered" marks completion. Tap "Stop" to stop it.
+1. On Home, type your question and tap the Ask row. If this is your first question, follow the model prompt described in Search Cache from Home. If you're already in "Ask", type in "Ask anything" and tap "Send".
+2. Follow the progress. While Cache works, one line says what it is doing, such as searching your library, reading a source or calculating. Each finished step stays above it with a check. When the answer starts to appear, the steps fold into one line such as "3 steps". Tap it to show or hide them. "Answer delivered" marks completion. Tap "Stop" to stop it.
 
 Cache looks in your Library, libraries, downloaded places and maps, and weather data. If you set it up, it also searches the web when you're online.
 
@@ -266,24 +270,15 @@ The menu also shows how much memory the model uses.
 
 ## Use Cache with no model
 
-A model is optional. With none on the device, Cache is search only. Everything that searches still works: Library, Notebooks, Places, Maps and the guide. What goes is "Ask", the part that answers in words.
+A model is optional. Library, Notebooks, Places, Maps and the guide still work without one. Home search says "Search Cache". Enter searches your device. To ask a question in words, choose the Ask row and review the model download. See Search Cache from Home.
 
-You are in this mode when you never added a model, when you tap "Not now" on the model row of the "Set up Cache" card, or when you delete your last chat model.
-
-What you see:
-1. "Ask" leaves the bar. In "Modules" it is grayed, with the line "Needs a model".
-2. Open "Ask" from "Modules". It says "Ask needs a model on this device." with "Choose a model". Under it, "Saved chats" lists your old chats.
-3. Tap a saved chat to read it. It opens read-only, with the title "Ask" and a back arrow. Where you type it says "Ask is off. Choose a model to carry on." with "Choose a model".
-4. Home search says "Search Cache" and has no "Ask Cache:" row. See Search Cache from Home.
-5. "Ask about this" on a weather item and "Ask Cache instead" under a guide search are not shown.
+If the Ask module is switched on but has no model, its pin leaves the bar. In "Modules", "Ask" says "Needs a model". Open it to see "Choose a model" and your "Saved chats". Tap a saved chat to read it. "Ask is off. Choose a model to carry on." appears where you would type a reply. "Ask about this" on a weather item and "Ask Cache instead" under a guide search are hidden until Ask is ready.
 
 ![Ask with no model](shot:ask-no-model)
 
 If a model is downloading, the note reads "A model is downloading. Ask turns on when it is ready." and its button is "See download". The "Modules" line reads "Model downloading 40%".
 
-To turn "Ask" on again, tap "Choose a model" in any of those places and download or copy in a model. See Choose a model in chapter 1.
-
-When the first model is on the device, Cache says "Ask is on." Tap "Open" to go to "Ask". Nothing opens by itself.
+If you prefer to set up a model before asking anything, use "Choose a model" to download or copy one in. See Choose a model in chapter 1. If "Ask is on." appears, tap "Open" to start a chat.
 
 - If you open a link to "Ask" from the guide, the same note shows, with "Close".
 - To delete your last model, see Unload or delete a model in chapter 1. The pop-up warns "Ask will turn off. Saved chats stay readable."
@@ -330,11 +325,11 @@ Use this when an answer is wrong, made up or harmful.
 
 The report holds the question, the answer and the model. It stays on your device.
 
-Cache says "Report saved on this device. Find it in Settings > Assistant." That page is now "Cache model and web search".
+Cache says "Report saved on this device. Find it in the Ask settings."
 
 ## See or share reports
 
-1. Go to ["Settings" > "Cache model and web search" > "Reported answers"](cache://settings/assistant).
+1. In Ask, tap the gear (["Ask settings"](cache://settings/assistant)), then "Reported answers".
 2. Tap "Share" next to a report, or "Share all reports".
 3. Tap "Remove" to delete one.
 
@@ -366,17 +361,17 @@ After a delete, tap "Undo" on "Chat deleted" to bring it back.
 
 To share the open chat, tap "Share chat" at the top of "Ask".
 
-To delete all chats, go to ["Settings" > "Cache model and web search" > "Delete all conversations"](cache://settings/assistant) and tap "Delete all". This can't be undone.
+To delete all chats, open ["Ask settings"](cache://settings/assistant), choose "Delete all conversations" and tap "Delete all". This can't be undone.
 
 ## Search the map
 
-Search finds a place, town, address or coordinates.
-
-![Map search results](shot:maps-search)
+Search finds places, towns, addresses, coordinates and offline regions.
 
 1. Open "Maps".
-2. Tap "Search places or coordinates" and type.
-3. Tap a result. The map moves there and the place card opens.
+2. Tap "Search places, regions or coordinates" and type.
+3. Tap a place's name for its card. For a route, tap the directions arrow beside its name ("Directions to [place]"). The route preview opens straight away.
+
+To download a different region, type its name in the same box. Tap the result marked "Offline region", check the area and size, then tap "Download". Region search needs a connection the first time.
 
 - If you see "No places on this device.", tap "Get a region".
 - If you see "No places downloaded here.", tap "Get this area".
@@ -392,11 +387,12 @@ Tap a search result or a place to open its card at the bottom of "Maps". Tap ope
 
 ![A place card](shot:place-card)
 
-The card has:
-- "Directions": a route from where you are;
-- "Save place": keeps it in your Places notebook;
-- "Add to Home": adds a shortcut;
-- "Close".
+The card has these actions.
+
+- "Directions" opens a route from where you are.
+- "Save place" keeps it in "Saved places".
+- "Add to Home" adds a shortcut.
+- "Close" returns to the map.
 
 A pin's card shows its coordinates, elevation, who manages the land, and the nearest town. The map slides so the pin shows above the card. Tap open ground again to move the pin and its card there. Tap "Close", or press Back, to close the card.
 
@@ -408,7 +404,9 @@ When the place has a Wikipedia summary, the card shows it with "Read about it".
 - If Wikipedia is not on the device, the card shows "Get Wikipedia" and "Wikipedia is not on this device." Tap "Get Wikipedia" to open "Add to Library" and choose a Wikipedia to download.
 - If you see "That article is not in your Wikipedia. Update Wikipedia in Library.", tap "Open Library".
 
-Press and hold on the map for the ring menu. It has "Add stop" and "Measure". See The map ring menu in chapter 5.
+To save a spot straight from the map, press and hold it and choose "Save place" on the first ring. It goes straight into "Saved places". To put it in a particular notebook instead, choose "Notebook", then its name. A Places notebook starts the entry with the map label or coordinates. You can edit the name before saving.
+
+The same ring has "To here", "From here" and "Measure". "Add stop" appears while a route is in preview. See The map ring menu in chapter 5.
 
 ## Get directions
 
@@ -416,20 +414,19 @@ Directions plan a route from where you are to a place.
 
 ![The directions panel](shot:directions-panel)
 
-1. In "Maps", open a place's card. Or press and hold the map and choose "To here".
-2. Tap "Directions".
-3. Choose "Drive", "Walk", "Bike" or "ATV".
-4. Under it, choose one of its two options:
+1. In "Maps", tap the directions arrow beside a search result, tap "Directions" on a place card, or press and hold a spot and choose "To here". Each opens the route preview. To plan from somewhere else, hold the starting point, choose "From here", then choose your destination.
+2. Choose "Drive", "Walk", "Bike" or "ATV".
+3. Under it, choose the options for that way of travel:
    - "Drive": "Avoid highways" and "Avoid tolls". Turn either, both or neither on. They avoid highways or tolls where there is a reasonable way round; they do not forbid them.
    - "Walk": "Pedestrian" or "Off-road".
    - "Bike": "Bicycle" or "Dirt bike".
    - "ATV": "Quad" or "Side-by-side".
-5. Under "Off-road", "Dirt bike" or "ATV" a third row appears: "Standard" or "Emergency". See Leaving the road.
-6. Check the line above "Start": the time and distance, for example `14 min · 9.9 mi`, and under it the main road, for example `via East 3700 North`. For an off-road route it also shows the off-road distance, for example `3.8 mi off-road · via Forest Road 142`.
-7. The map draws every route. The one you chose is bold, with its time in a filled label. The others are faded, each with its time in a pale label. Tap a faded line to choose that route. The map fits all of them above the panel.
-8. To see the routes as a list, tap that line or the chip at its right: `3 routes` with a ^, or just the ^ when there is one route. "Routes" opens with a card for each route (tap one to choose it), the elevation chart and notes about the route.
-9. Tap "Turns" to read the route's turns one at a time. Back from the first turn returns to the whole route.
-10. Tap "Start".
+4. Under "Off-road", "Dirt bike" or "ATV", choose "Standard" or "Emergency". See Leaving the road.
+5. Read the time and distance, for example `14 min · 9.9 mi`, with the main road underneath. An off-road route also shows the off-road distance.
+6. The map draws every route. The one you chose is bold, with its time in a filled label. Tap a faded line to choose another.
+7. To see the routes as a list, tap the route summary or the arrow at its right. "Routes" opens with a card for each route, the elevation chart and route notes.
+8. Tap "Turns" to read them one at a time. Back from the first turn returns to the whole route.
+9. On a phone, tap "Start" to begin live guidance. On Linux you can plan, compare routes and step through "Turns". Live guidance and its "Start" control are available on the phone.
 
 To go back to the place card, tap empty map, swipe down on the panel, use the Back gesture or button, or tap the back arrow at the top. Back again closes the place card. A tap on a repeater or a notebook pin still opens it.
 
@@ -455,7 +452,7 @@ Road directions work offline if the region is downloaded.
 3. Choose how the route treats land rules:
    - "Standard": the usual land rules;
    - "Emergency": any land.
-4. Tap "Start".
+4. On your phone, tap "Start". On Linux, open "Turns" to inspect the route.
 
 "Emergency" warns "Emergency routing ignores land-access rules. The route may cross private or closed land." Use it only in an emergency.
 
@@ -469,15 +466,25 @@ Changing a choice plans the route again. Cache remembers the way of travel and i
 
 ## Follow a route
 
-After "Start", Cache guides you turn by turn.
+After "Start" on your phone, Cache guides you turn by turn. The region's directions package supplies Joe's offline voice, local landmarks and road notes where available.
 
-![Following a route](shot:guidance)
-
-- The banner shows the next turn.
+- The banner shows the next turn. When the voice uses a landmark such as a shop or church, its words and icon appear with the turn. Listen for "then" at a turn to hear what comes next. For two close turns the voice can say "then immediately", and it can include the lanes you need.
 - "Rerouting" means you left the route.
 - Near the end it says "Arriving", then "You have arrived".
 - Tap "Turn the voice off" or "Turn the voice on" to change spoken directions.
 - Tap "End" to stop.
+
+At arrival, tap the count of landmarks said on this drive to review them. If one was misplaced, tap "Landmark was wrong". Cache hides that place from guidance on this phone until the places data is updated.
+
+To change how much you hear, open "Maps" > "Maps settings" > "Voice guidance". Choose "Driving and biking", "Off-road vehicles" or "Walking and on foot". Cache remembers a separate choice for each. Android Auto and CarPlay follow the phone's choice.
+
+- "Directions only" gives turns and arrival.
+- "Landmarks" adds a nearby landmark to a turn or arrival when one is known.
+- "Landmarks and callouts" adds notices such as winding roads, speed-limit drops and towns. This is the default for driving, biking and walking, and the highest setting for walking.
+- "Co-pilot" adds individual curves, crests and dips. It is available for driving, biking and off-road vehicles, and is the default for off-road vehicles.
+- "Rally" adds numbered pace notes for off-road vehicles. The first time, read the notice and tap "Turn on Rally".
+
+Road notes describe the road as mapped. They can be wrong or missing. Follow the road and signs you can see. Rally notes describe the shape of the road and give no speed advice.
 
 Guidance keeps running with the screen locked. On Android a "Cache navigation" notification shows.
 
@@ -520,6 +527,8 @@ Tap "Add to Library" at the foot to add anything. See Add to your Library in cha
 
 On a tablet the Library's rows stay at the left and each one opens beside them. On a wide screen, the list you are in and the item you chose sit side by side. A line at the top of each page, for example `Library › Bookshelves › CDS 200`, shows where you are. Tap a part of it to go back there. Tap "Hide list" for more room, and "Show list" to bring the list back.
 
+In the Linux browser, a screen reader can move through both the sidebar and Library lists. In "Drawers" and "Spines", it reads each shelf's number, name and book count.
+
 ## ZIM Collections
 
 "ZIM Collections" lists your ZIMs. Each row has an icon, name, description and size.
@@ -528,7 +537,9 @@ On a tablet the Library's rows stay at the left and each one opens beside them. 
 2. Tap a row to open it in the reader.
 3. Press and hold a row, or tap "..." in the opened item, for "Check for update", "Change icon", "Get icon from source", "Add to Home" and "Delete".
 
-A badge shows only when something needs attention, for example "Update ready". Tap it to update.
+If you're already in Discover, tap the title of an installed ZIM to open the reader. For a new library, the row shows its source, size and free space. Tap "Download". Cache asks again when the cost needs checking, space is limited or a mobile-data choice is needed. "Size unknown" means Cache has no size yet. An activity that adds several items still shows what it will download or change together.
+
+Cache checks libraries you downloaded from the catalog for newer editions and downloads them under your data policy when there is room. You can keep reading the installed edition while its replacement downloads. Files you imported are kept as you supplied them. If you paused the download, resume it when you're ready. "Check for update" also lets you check a library yourself.
 
 Under a row, a line can say how its search is going, for example `Making PDFs searchable · 340 of 5,768`. Tap that line to open it in "Catalog", where "Pause all" and "Resume" are.
 
@@ -543,6 +554,7 @@ Under a row, a line can say how its search is going, for example `Making PDFs se
 1. Open "Library" and tap "Bookshelves".
 2. At the top, choose how the shelves look: "List", "Drawers" or "Spines". Cache keeps your choice on this device.
 3. Tap a class to see its categories, then a category to see its books.
+4. Tap a book's title to read the PDF. On Linux, this opens the copy on your Cache server. If the PDF is only on another device, its page shows where to get it. To manage a book, tap the information button ("Book details for [title]").
 
 Every book has a call number, for example `CDS 210-002`: its category, then its place in the order books arrived. A number never changes and is never used again. A moved book gets a new number in its new category. If two of your devices give out the same number at the same moment, the later book shows `.1` after it, for example `CDS 210-002.1`.
 
@@ -557,6 +569,8 @@ While books are being made searchable, a bar says so, for example "Making 3 book
 
 Books Cache was not sure about wait in "Unsorted" at the top of "Bookshelves". It shows only while it holds books.
 
+The Linux package includes the book sorter. It is ready when the server starts. You can read an unsorted book the same way as a shelved one by tapping its title.
+
 1. On "Bookshelves", tap "Unsorted", then "Place them".
 2. Each book shows its best guesses, the best one first. Tap one to place the book there.
 3. Or tap "All categories" and pick any category.
@@ -569,7 +583,7 @@ A book that is not searchable yet can be placed too. Your choice is saved and he
 
 ## A book's page
 
-Tap a book on a shelf to open its page. At the top is its catalog card: its call number, title, and author and edition when known. Under it:
+Tap the information button beside the book's title to open its page. Its catalog card gives the call number, title, and author and edition when known. Under it:
 - "Subject": its category, and "Filed by Cache" or "Placed by you". Tap "Move" to put it in another category;
 - "PDF": its size, and where it is when Cache knows;
 - "Search": "Searchable here", or how far Cache is;
@@ -691,6 +705,7 @@ PDFs open in their own reader. It takes the whole window.
 ![The PDF reader](shot:pdf-reader)
 
 You can open a PDF from:
+- a book title on a shelf or in "Unsorted";
 - a link in a Library page, or a search result;
 - a source in "Ask";
 - a file attached to a notebook entry.
@@ -928,7 +943,7 @@ Without saved videos, tap "Remove".
 
 ## Weather
 
-"Weather" shows the forecast and alerts for the places you watch. Open it from "Modules", or tap the "Weather and alerts" card on "Home".
+"Weather" shows the forecast and alerts for the places you watch. Open it from "Modules", or tap the conditions on the "Weather and alerts" card on "Home". Tapping a headline on that card opens that item's details directly.
 
 ![The Weather screen](shot:weather)
 
@@ -951,6 +966,7 @@ Every alert is listed in "Weather", whatever you chose under "Pop up for" in "No
 An emergency alert shows "Event", "Severity", "Issued by", "Area" and "Expires", then "Instructions" or "Details". Severity is written as for Weather Service alerts.
 
 - If an alert notification opens Cache, it goes straight to that alert.
+- On the Linux computer running Cache, open "Settings" > "Notifications" and turn on "Notify when Cache is closed" to receive alerts on the signed-in desktop even with all Cache tabs closed.
 - If it says "That alert has ended or is no longer in the data.", the alert is over.
 - If you see "Waiting for your position." the device doesn't know where it is yet. Wait for it.
 - If you see "Weather is off." or "No place is being watched.", tap "Turn on weather" or "Choose a place instead".

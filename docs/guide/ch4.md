@@ -4,7 +4,7 @@
 
 Kagi lets the assistant search the web when you're online. Without it, Cache answers from your offline sources and says when it can't search the web.
 
-![Cache model and web search](shot:settings-assistant)
+![Ask settings](shot:settings-assistant)
 
 Kagi is paid. You need your own key. It costs $12 for every 1,000 searches (Kagi's API pricing page, checked 2026-10-29).
 
@@ -14,10 +14,10 @@ To get a key:
 3. Create a key and copy all of it.
 
 To add it to Cache:
-1. Go to ["Settings" > "Cache model and web search"](cache://settings/assistant).
-2. Under "Web search", tap "Kagi API key". It opens "Settings" > "API keys" at Kagi.
+1. Go to ["Ask" > "Ask settings"](cache://settings/assistant).
+2. Under "Web search", tap "Kagi API key". It opens "Settings" > "Advanced" > "API keys" at Kagi.
 3. Tap "Add key", paste the key into "Key" and tap "Check and save".
-4. Back on "Cache model and web search", turn on "Search the web when online".
+4. Back on "Ask settings", turn on "Search the web when online".
 
 Cache checks the key with one real search and says "Key saved". Saving a key turns nothing on: the switch does. The key stays on this device and is never shown again.
 
@@ -28,7 +28,7 @@ Kagi's API terms: https://kagi.com/privacy/api
 
 ## Change or turn off web search
 
-1. Go to ["Settings" > "Cache model and web search"](cache://settings/assistant).
+1. Go to ["Ask" > "Ask settings"](cache://settings/assistant).
 2. To stop searching, turn off "Search the web when online". The switch works with or without a key; with no key, Ask quietly uses your offline sources.
 3. To replace or remove the key, tap "Kagi API key", then "Replace" or "Remove the key". Removing the key turns nothing off.
 
@@ -45,9 +45,9 @@ To get a key:
 One email address gets one key. To resend or change it, log in at the FIRMS download page.
 
 To add it to Cache:
-1. Go to ["Settings" > "Maps"](cache://settings/maps) and tap "NASA FIRMS API key". It opens "Settings" > "API keys" at NASA FIRMS.
+1. Go to ["Maps" > "Maps settings"](cache://settings/maps) and tap "NASA FIRMS API key". It opens "Settings" > "Advanced" > "API keys" at NASA FIRMS.
 2. Tap "Add key", paste the key and tap "Check and save". Saving turns nothing on.
-3. Turn on "Satellite fire detections near the place (NASA FIRMS)" in ["Settings" > "Weather and alerts"](cache://settings/weather).
+3. Turn on "Satellite fire detections near the place (NASA FIRMS)" in ["Weather" > "Weather settings"](cache://settings/weather).
 
 Limits: 5,000 transactions in any 10 minutes (NASA FIRMS, checked 2026-10-29). Cache stays far below that.
 
@@ -70,16 +70,16 @@ To get a key:
 2. Create an API key and copy it.
 
 To add it to Cache:
-1. Go to ["Settings" > "Maps"](cache://settings/maps) and tap "TomTom API key". It opens "Settings" > "API keys" at TomTom.
+1. Go to ["Maps" > "Maps settings"](cache://settings/maps) and tap "TomTom API key". It opens "Settings" > "Advanced" > "API keys" at TomTom.
 2. Tap "Add key", paste the key and tap "Check and save". Saving turns nothing on.
-3. Turn on "Traffic flow at the place (TomTom)" in ["Settings" > "Weather and alerts"](cache://settings/weather).
+3. Turn on "Traffic flow at the place (TomTom)" in ["Weather" > "Weather settings"](cache://settings/weather).
 
 ## Weather forecasts with Open-Meteo
 
 Open-Meteo provides Cache's forecast: current conditions, tonight, and up to 16 days for any place in the world. No account or key is needed.
 
 To switch it on:
-1. Go to ["Settings" > "Weather and alerts"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings"](cache://settings/weather).
 2. Turn on "Weather forecast".
 3. Choose the places to watch under "What weather watches" on that page.
 
@@ -92,7 +92,7 @@ Terms (Open-Meteo terms page, checked 2026-10-29): the free service is for non-c
 The National Weather Service (NWS) gives active watches, warnings and advisories for a place in the United States. That includes civil emergency and evacuation messages it sends. It's free with no key (NWS API documentation, checked 2026-10-29). Cache identifies itself to the service as the NWS asks.
 
 To switch it on:
-1. Go to ["Settings" > "Weather and alerts"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings"](cache://settings/weather).
 2. Turn on "Weather alerts".
 
 An empty list means only that the Weather Service lists none for that place. It doesn't cover local evacuation orders posted elsewhere, fires or road closures.
@@ -105,7 +105,7 @@ Cache shows it as the "Emergency alerts" source. Its provider is FEMA IPAWS.
 
 To switch it on:
 1. Tap "Turn on weather". It switches on "Emergency alerts" with "Weather alerts".
-2. Or go to ["Settings" > "Weather and alerts"](cache://settings/weather) and turn on "Emergency alerts".
+2. Or go to ["Weather" > "Weather settings"](cache://settings/weather) and turn on "Emergency alerts".
 
 If "Weather alerts" was already on, Cache switches it on once when the source list offers it. After that it is your switch.
 
@@ -126,7 +126,7 @@ The "Wildfires" switch turns on both:
 - perimeters, the fire's mapped edge.
 
 To switch it on:
-1. Go to ["Settings" > "Weather and alerts"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings"](cache://settings/weather).
 2. Turn on "Wildfires".
 
 Fire data lags the fire. A perimeter is the last mapped edge, and fast fires can move miles between updates. If officials order you out or you see fire or heavy smoke, leave. Don't wait for the map.
@@ -136,7 +136,7 @@ Fire data lags the fire. A perimeter is the last mapped edge, and fast fires can
 The U.S. Geological Survey's feeds list recent earthquakes worldwide. Cache has two sources: magnitude 2 or more near your place (300 km by default), and a past-day feed of magnitude 2.5 or more. No account or key is needed. The USGS asks automated apps to use its real-time feeds (USGS event service page, checked 2026-10-29).
 
 To switch it on:
-1. Go to ["Settings" > "Weather and alerts" > "More sources"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings" > "More sources"](cache://settings/weather).
 2. Turn on the earthquake source.
 
 These report earthquakes that already happened. They are not warnings. After strong shaking, drop, cover and hold on until it stops. Then check for damage and gas leaks. Near a coast, move to high ground if the shaking was long or strong.
@@ -148,7 +148,7 @@ NOAA's Space Weather Prediction Center publishes alerts, watches and warnings fo
 Cache has four sources for these. They aren't tied to a place. No account or key is needed (SWPC data service: services.swpc.noaa.gov, checked 2026-10-29).
 
 To switch them on:
-1. Go to ["Settings" > "Weather and alerts" > "More sources"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings" > "More sources"](cache://settings/weather).
 2. Turn on each SWPC source.
 
 ## River levels with NOAA NWPS and the USGS
@@ -161,7 +161,7 @@ Cache has three sources:
 - for Idaho only, the latest flow and gage height from USGS stream gages within 60 miles.
 
 To switch them on:
-1. Go to ["Settings" > "Weather and alerts" > "More sources"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings" > "More sources"](cache://settings/weather).
 2. Turn on each river source.
 
 Flow is in cubic feet per second (cfs; kcfs is thousands). Never judge a crossing safe from a gauge. Six inches of moving water can knock a person down and a foot can carry a car away. Turn around.
@@ -183,9 +183,9 @@ What the map draws is what Cache has already downloaded for the places it watche
 
 ### Add a 511 site
 
-1. Go to ["Settings" > "Maps"](cache://settings/maps).
+1. Go to ["Maps" > "Maps settings"](cache://settings/maps).
 2. Under "Road events", tap "Add a 511 site", then tap your state or province. Use the search box, or "Enter another site" for a 511 site that is not listed.
-3. In "Maps", tap the key row named for the site, for example "511 key (511.idaho.gov)", or open "Settings" > "API keys". Tap "Add key".
+3. In "Maps", tap the key row named for the site, for example "511 key (511.idaho.gov)", or open "Settings" > "Advanced" > "API keys". Tap "Add key".
 4. Create an account on the site, or sign in.
 5. Open the site's developer page.
 6. Request a Developer API key.
@@ -195,7 +195,7 @@ Every site needs its own key. Each site allows ten calls every 60 seconds, and C
 
 ### Add road work (WZDx)
 
-1. Under "Road events" in ["Settings" > "Maps"](cache://settings/maps), tap "Add a road work feed".
+1. Under "Road events" in ["Maps" > "Maps settings"](cache://settings/maps), tap "Add a road work feed".
 2. Tap a feed from the list, or tap "Paste a feed URL". Cache removes any key or token from a pasted address; a feed that needs a key gets its own key row in "Maps", for example "WZDx key (Ohio DOT)".
 
 Feeds that are by request or not supported yet are listed but cannot be added. The list in Cache can be longer than the tables here.
@@ -262,8 +262,8 @@ Feeds that are by request or not supported yet are listed but cannot be added. T
 
 Every source comes from Cache's source list, which the app downloads when online. Nothing is on until you choose it.
 
-- Featured sources are first in ["Settings" > "Weather and alerts"](cache://settings/weather). The rest are under "More sources".
-- A source that needs a key says "Needs a key" on its row. Its page has a key row, for example "NASA FIRMS API key", that opens "Settings" > "API keys" at that key. Add the key there.
+- Featured sources are first in ["Weather" > "Weather settings"](cache://settings/weather). The rest are under "More sources".
+- A source that needs a key says "Needs a key" on its row. Its page has a key row, for example "NASA FIRMS API key", that opens "Settings" > "Advanced" > "API keys" at that key. Add the key there.
 - To add a web service of your own, tap "Add your own source" at the bottom of "More sources". See chapter 3, Add your own source.
 - To add a source file or a list someone gives you, tap "Or import a source file" on that page. Cache checks every source and adds nothing until you say so.
 
@@ -275,7 +275,9 @@ Kiwix publishes free offline copies of Wikipedia, medical guides and how-to site
 2. Search the catalog, or use the language and category chips such as "Medicine" or "Preparedness".
 3. Download from "Ready-made collections · free from Kiwix".
 
-Every download asks first, with its size. Large files can be several gigabytes. Wikipedia comes with pictures (maxi) or without (nopic). The versions without pictures are much smaller.
+In Discover, check the source and size on a library's row. Tap "Download" to get that edition. When it is ready, tap its title to read it. Cache keeps catalogue editions up to date under your data settings. An imported ZIM stays as you added it.
+
+Large files can be several gigabytes. Wikipedia comes with pictures (maxi) or without (nopic). The versions without pictures are much smaller.
 
 Each new ZIM is indexed in the background, which can take a while. Its PDFs, EPUBs and video captions are made searchable too, a little at a time.
 

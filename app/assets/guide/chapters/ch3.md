@@ -2,19 +2,12 @@
 
 ## Opening Settings
 
-Settings has seven rows, each with a one-line status.
+Open Settings for choices that apply across Cache. Ask, Maps and Weather have their own settings controls inside each module.
 
 ![The Settings page](shot:settings)
 
-1. Tap the gear at the top right of "Home", or open "Settings" from "Modules".
-2. Pick a row:
-   - "Cache model and web search"
-   - "Maps"
-   - "Weather and alerts"
-   - "Notifications"
-   - "Storage"
-   - "Sharing and sync"
-   - "Appearance"
+1. Tap the gear at the top right of "Home" on a phone, or open "Settings" from "Modules". On a Linux desktop, use "Settings" in the sidebar.
+2. Choose "Appearance", "Notifications", "Storage" or "Sharing and sync". "More modules" has the switches for Ask, Groups and Videos. "Help" opens the guide or runs setup again. "Advanced" has API keys, background indexing speed and logs.
 
 The status lines show the state without opening the row. For example, "Storage" shows how much Cache uses and what is free.
 
@@ -24,16 +17,16 @@ At the foot of the page, a bar shows while Cache makes search ready in the backg
 
 - If a row says "Not available", that part of Cache couldn't start. Restart Cache. See When part of Cache is not available in chapter 6.
 
-## Cache model and web search
+## Ask settings
 
 This page sets your model, web search, location and chats.
 
-![Cache model and web search](shot:settings-assistant)
+![Ask settings](shot:settings-assistant)
 
-1. Go to ["Settings" > "Cache model and web search"](cache://settings/assistant).
+1. Go to ["Ask" > "Ask settings"](cache://settings/assistant).
 2. Use a row:
-   - "Model": tap it to open the Models screen. It shows the loaded model and its size, or "No model chosen".
-   - "Kagi API key": tap it to open "Settings" > "API keys" at Kagi, where you add, replace or remove the key.
+   - Under "Model", tap the model's name or "Choose a model" to open the Models screen.
+   - "Kagi API key": tap it to open "Settings" > "Advanced" > "API keys" at Kagi, where you add, replace or remove the key.
    - "Search the web when online": lets the assistant search the web. It works with or without a key; with no key, Ask uses your offline sources.
    - "Use my location": see below.
 
@@ -43,11 +36,12 @@ To get a Kagi key, see Web search with Kagi in chapter 4.
 
 "Use my location" is the same switch as in the + menu in "Ask". The line under it says "Cache finds things near you".
 
-- If the device blocks location, the row says "Blocked in the device's settings" or "The device's location is switched off". Tap "Device settings".
+- On Linux, Ask uses the browser's location. "How to allow" explains a blocked permission. If the page says "Needs a secure address", tap "Why?".
+- If the phone blocks location, the row says "Blocked in the device's settings" or "The device's location is switched off". Tap "Device settings".
 
 ## Conversations in Settings
 
-On ["Settings" > "Cache model and web search"](cache://settings/assistant), "Conversations" holds your chats.
+On ["Ask" > "Ask settings"](cache://settings/assistant), "Conversations" holds your chats.
 
 - "Saved conversations": opens the list of chats.
 - "Reported answers": your reports, each with "Share" and "Remove", and "Share all reports".
@@ -59,14 +53,13 @@ This page lists your regions and your map layers.
 
 ![Settings, Maps](shot:settings-maps)
 
-1. Go to ["Settings" > "Maps"](cache://settings/maps).
+1. Go to ["Maps" > "Maps settings"](cache://settings/maps).
 2. Under "Regions", each region on the device has one row. A downloading region shows its parts, for example `Map stopped at 80% · Places 40% · Off-road waiting`, with "Resume".
 3. Tap a region to open its page. Press and hold it for "Carry on", "Check for update" and "Delete".
-4. Tap "Download another region" to get more ("Directions, map, places and off-road for an area").
+4. Tap "Download a region" for your first region, or "Download another region" to add one. The package includes the map and directions, with off-road data where available. Installed regions update automatically under your data policy.
 5. Under "Layers", tap "Layers" for the full list. It shows how many layers exist, how many are on, and the space they use.
 6. Tap "Advanced" for layer definitions. Most people never need it.
 
-- If nothing is downloaded, the page says "Nothing downloaded".
 - For the region page and the pop-up, see A region's own page in chapter 1.
 
 ## Layer definitions (Advanced)
@@ -75,7 +68,7 @@ A layer definition says how a map layer is drawn and where it comes from.
 
 ![Layer definitions](shot:settings-maps-advanced)
 
-1. Go to ["Settings" > "Maps"](cache://settings/maps) and tap "Advanced" ("Layer definitions and source addresses").
+1. Go to ["Maps" > "Maps settings"](cache://settings/maps) and tap "Advanced" ("Layer definitions and source addresses").
 2. Use the page:
    - the switch hides or shows a definition;
    - the edit button changes one, for example to use your own map server;
@@ -90,7 +83,7 @@ This page turns weather sources on and off.
 
 ![The Weather and alerts settings](shot:settings-weather)
 
-1. Go to ["Settings" > "Weather and alerts"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings"](cache://settings/weather).
 2. Check the top line, for example "Updated 1 hour ago". Tap the small round button next to it to refresh. It also looks for new sources in the source list. If data is old, the line warns, for example "Updated 3 days ago".
 3. Under it, find a source. Featured ones come first, such as "Weather forecast", "Weather alerts" and "Wildfires". "Emergency alerts" (provider FEMA IPAWS) is a row too. It needs no key and comes on with "Weather alerts".
 4. Turn its switch on or off.
@@ -99,14 +92,14 @@ Each row says what the source gives and who provides it. Tap a row to open the s
 
 The rest are under "More sources". Its row names the other sources and counts them. The count depends on what the source list offers and on what you have turned on, so it changes. Open it for a search box and sources such as earthquakes, river levels, avalanche danger, road conditions, space weather and "Satellite fire detections near the place (NASA FIRMS)". Under them is "Your own", with the sources you added, and at the bottom "Add your own source".
 
-- A source that needs a key says "Needs a key" on its row until you add one. Its own page has a row for the key, for example "NASA FIRMS API key", that opens "Settings" > "API keys" at that key. Turning the source on without a key is fine: it downloads nothing until you add the key. See Keys for data sources.
+- A source that needs a key says "Needs a key" on its row until you add one. Its own page has a row for the key, for example "NASA FIRMS API key", that opens "Settings" > "Advanced" > "API keys" at that key. Turning the source on without a key is fine: it downloads nothing until you add the key. See Keys for data sources.
 - If the list says "No sources downloaded yet. Connect to the internet and they load by themselves.", connect and come back.
 
 Which places the data covers is set under "What weather watches" at the top of this page. See What weather watches.
 
 ## What weather watches
 
-At the top of ["Settings" > "Weather and alerts"](cache://settings/weather), "What weather watches" says which places get weather.
+At the top of ["Weather" > "Weather settings"](cache://settings/weather), "What weather watches" says which places get weather.
 
 1. Find the group "What weather watches".
 2. Turn on "Your location" for "Updates while you move. Needs location."
@@ -121,12 +114,12 @@ A saved place's own page has the same "Weather and alerts" switch.
 
 ## Keys for data sources
 
-Some sources need your own free key from the provider. Every key is added in one place, "Settings" > "API keys".
+Some sources need your own free key from the provider. Every key is added in one place, "Settings" > "Advanced" > "API keys".
 
 ![The key sheet](shot:key-sheet)
 
-1. Go to "Settings" > "API keys". "Your keys" are saved; "Keys Cache can use" are not set yet.
-2. Tap the provider's row to open it, then tap "Add key". (A source's page, "Settings" > "Maps" and "Settings" > "Cache model and web search" have a plain row for the key, for example "NASA FIRMS API key" or "Kagi API key". Tap it to open the same list at that key.)
+1. Go to "Settings" > "Advanced" > "API keys". "Your keys" are saved; "Keys Cache can use" are not set yet.
+2. Tap the provider's row to open it, then tap "Add key". (A source's page, "Maps" > "Maps settings" and "Ask" > "Ask settings" have a plain row for the key, for example "NASA FIRMS API key" or "Kagi API key". Tap it to open the same list at that key.)
 3. Tap "Get a key from [provider]" and follow the numbered steps.
 4. Copy the key, come back, and paste it (or tap "Paste").
 5. Tap "Check and save". Saving turns nothing on.
@@ -141,7 +134,7 @@ Keys stay on this device, in secure storage. They are never shown again. They go
 
 ## Replace or remove a key
 
-1. Go to "Settings" > "API keys". You can also tap the key's row on a source's page, in "Settings" > "Maps" or in "Cache model and web search".
+1. Go to "Settings" > "Advanced" > "API keys". You can also tap the key's row on a source's page, in "Maps" > "Maps settings" or in "Ask settings".
 2. Tap the key's row to open it.
 3. Tap "Replace" for a new key, or "Remove the key". To remove it, tap "Remove" to confirm, or "Keep" to cancel.
 
@@ -154,7 +147,7 @@ Keys stay on this device, in secure storage. They are never shown again. They go
 
 You can plug in any web service that answers with data in JSON, such as a sensor, a gauge or a club's own server. It then works like every other source: on "Weather", in Ask, and with its own switch.
 
-1. Go to ["Settings" > "Weather and alerts" > "More sources"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings" > "More sources"](cache://settings/weather).
 2. At the bottom, tap "Add your own source".
 3. Type a "Name" and the "Web address" of the service.
 4. If the service answers for a location, put the place in the address: tap "Latitude" and "Longitude" where the address needs them. It then works for every place weather watches.
@@ -172,7 +165,7 @@ You can plug in any web service that answers with data in JSON, such as a sensor
 
 Someone may give you a source file: one source, or a list of sources. A link to a list of sources works too.
 
-1. Go to ["Settings" > "Weather and alerts" > "More sources"](cache://settings/weather) and tap "Add your own source".
+1. Go to ["Weather" > "Weather settings" > "More sources"](cache://settings/weather) and tap "Add your own source".
 2. At the bottom, tap "Or import a source file".
 3. Tap "Choose a file", or paste the link and tap "Check this link". Nothing is added yet.
 4. Read the card: how many sources it adds, and any it left out with the reason.
@@ -182,7 +175,7 @@ The sources go under "Your own" and stay off until you switch them on. Only add 
 
 ## Edit or remove your own source
 
-1. Go to ["Settings" > "Weather and alerts" > "More sources"](cache://settings/weather).
+1. Go to ["Weather" > "Weather settings" > "More sources"](cache://settings/weather).
 2. Under "Your own", tap the source.
 3. Tap "Edit" to change it, then "Try it" and "Save source". A source from a file has no "Edit".
 4. Or tap "Remove this source". Its key is removed too.
@@ -193,8 +186,8 @@ Sources added from a link in earlier versions are under "Your own" now, and keep
 
 The sources Cache offers come from its source list, which it downloads when online. You only change its address if someone gives you another one.
 
-1. Go to ["Settings" > "Storage"](cache://settings/storage) and tap "Advanced".
-2. Under "Weather and alerts", tap "Source list address".
+1. Open ["Weather" > "Weather settings"](cache://settings/weather).
+2. Under "Advanced", tap "Source list address".
 3. Paste the address and tap "Save", or tap "Use the default".
 
 ## Notifications
@@ -243,7 +236,7 @@ This page shows what Cache uses and lets you free space.
 3. Open a row to see its items: "Library", "Models", "Regions", "Notebooks" or "Videos and weather". "Videos and weather" opens the list "Saved videos".
 4. Remove an item. A pop-up shows what it frees. Confirm.
 
-The page also has "Clean up", "Mobile data downloads" and "Kept free for the device". Each has its own section below. At the foot, "Advanced" shows the background indexing speed and the log level, for example `Background indexing: Gentle · Log: Standard`. See Background indexing speed, and The log.
+The page also shows "Clean up" and the space kept free. On phones it also has "Mobile data downloads". Each has its own section below. For background indexing speed and the log, open "Settings" > "Advanced".
 
 Your phone's automatic backup keeps Cache's settings only: theme, layout, weather choices and map layers. Your library, notebooks, chats, maps and linked devices are not in it. On an iPhone, API keys come back with an iCloud backup; on Android they must be entered again.
 
@@ -273,9 +266,8 @@ A note explains: "Each state's off-road data is downloaded once and kept while a
 
 Cache makes your PDFs, EPUBs, captions and libraries searchable in the background. You choose how fast.
 
-1. Go to ["Settings" > "Storage"](cache://settings/storage).
-2. At the foot, tap "Advanced". It shows, for example, `Background indexing: Gentle · Log: Standard`.
-3. Under "Background indexing speed", tap one:
+1. Go to ["Settings"](cache://settings) and open "Advanced".
+2. Under "Background indexing speed", tap one:
    - "Gentle": "Keeps the device cool and the battery longer". This is the start setting;
    - "Normal": "Finishes sooner, uses more battery".
 
@@ -283,7 +275,7 @@ Cache makes your PDFs, EPUBs, captions and libraries searchable in the backgroun
 
 Changes apply at once. Either way the work eases off when the device warms up, when the battery is low and when you are using Cache. It stops while the model writes an answer. It runs only while Cache is open.
 
-On a computer, with no battery to read, Cache uses the faster pace.
+On a Linux computer, "Gentle" leaves more time for other work. "Normal" uses more CPU to finish sooner.
 
 The bar at the top of "Library" and at the foot of "Settings" shows the progress, for example `Getting search ready · 3 of 12 done`. Tap it for the queue. Each item there says the step it is on, for example "Reading page 12 of 300 · PDF 3 of 37 · 12 MB", and "Details" shows its last log lines. See Search inside PDFs, EPUBs and captions in chapter 2.
 
@@ -291,7 +283,7 @@ The bar at the top of "Library" and at the foot of "Settings" shows the progress
 
 Cache keeps a log on this device: what it does, and what goes wrong. It helps find a problem. Nothing leaves the device unless you share it.
 
-1. Go to ["Settings" > "Storage"](cache://settings/storage) and tap "Advanced".
+1. Go to ["Settings"](cache://settings) and tap "Advanced".
 2. Under "Log level", tap one:
    - "Minimal": "Only what goes wrong";
    - "Standard (default)": "What Cache does, without names or content";
@@ -300,11 +292,17 @@ Cache keeps a log on this device: what it does, and what goes wrong. It helps fi
 3. To send the log, tap "Share log". Your phone's share sheet opens with the log files and a short note: the app version, the device, its free memory and storage. With "Everything" on, Cache first warns that the log holds what you searched, asked and wrote.
 4. "Clear log" removes it.
 
+On Linux, "Share log" opens sharing for the Cache Server log. A browser without a share sheet offers "Copy" and "Download".
+
 The log takes at most about 10 MB. The oldest lines go first.
+
+## Technical recording
+
+In "Settings" > "Advanced", use "Start recording" under "Technical recording" to capture technical events. Use "Stop recording" to finish, then "Save recording" or "Share recording" to keep a copy. On Linux this records events on the Cache computer. Signed-in tabs share the same recording, which keeps running if you close a tab. Return to "Advanced" to stop it.
 
 ## Mobile data downloads
 
-This switch decides whether big downloads may use mobile data.
+On phones, this switch decides whether large downloads may use mobile data. Linux uses the computer's network connection.
 
 ![The Storage page](shot:settings-storage)
 
@@ -320,12 +318,38 @@ It covers models, Library items, regions, videos, libraries from a link, and sha
 
 Cache never uses the last part of your storage, so the device keeps working. You can't change this.
 
-The row "Kept free for the device" shows "10% of storage, 5 to 20 GB" and the current amount.
+The row "Kept free for the device" shows "10% of storage, 5 to 20 GB" and the current amount. On Linux it is called "Kept free on this computer".
 
 - It keeps 10% of total storage free, never less than 5 GB and never more than 20 GB.
 - On iPhone, Cache also stays within what iOS says is available. The stricter limit wins.
 
 - If a download won't fit, the pop-up is titled "Not enough space". It says "[Name] needs [X]. You have [Y] to use; Cache keeps [Z] free for the device." Tap "Free up space".
+
+## Create a group and invite people
+
+1. Open "Groups" in "Modules". If you want to create a group and the tile is hidden, turn "Groups" on in "Settings" > "More modules".
+2. Tap "Create a group". Fill in "Group name" and "Your name in groups", then tap "Create". Use a name the other members will recognize.
+3. In the group, tap "Invite people". Choose "Show a code or QR" to show it in person, or "Send a link" to send the invitation. The typed code starts with `CACHE-` and has 20 characters in five blocks of four. The link and QR also carry the group name and an anchor that lets Cache check that the invitation leads to that group.
+4. Keep the displayed expiry time in mind. Making a new code on this device ends its previous code. A code lets someone request admission. A member still has to approve it.
+
+To change how you appear, open the group and tap "Change" beside your own row under "Members". In "Your name in groups", enter the name and tap "Save". The name applies to all your groups. Other members may see your previous name until their device receives the change.
+
+## Join a group
+
+Open "Modules" and tap "Join a group". This shortcut works even when the Groups tile is hidden. Opening it leaves Groups off until you go ahead with joining or start looking nearby.
+
+- **Type a code or scan.** Type the member's code in the field, or tap "Scan a code" where a camera is available and point it at the member's QR. Opening a received invite link brings up the join page with the group named. Check the invitation, fill in "Your name in groups" and tap "Join". A member opens the request and chooses "Approve" or "Reject". You can close the waiting page and find the answer in "Groups". If the invitation has expired or Cache can't verify it, use "Ask for a fresh invite" when offered.
+- **Join nearby.** Tap "Find a phone nearby" and keep that page open. In the group, the member chooses "Invite people" > "Invite a phone next to you", then "Invite" beside your device. Compare the three words on both screens. If they match, the member confirms with "Invite" and you tap "Join". Use "No thanks" to decline. If another member's approval is needed, Cache shows the waiting page. If Nearby is unavailable, use the code or QR.
+- **Invite one of your linked devices.** The member chooses "Invite people" > "Your linked devices". Accept on the invited device itself. When other members are in the group, someone else must also approve. If the inviter is the only member, acceptance on the invited device completes the join.
+
+## Share or pause your location in a group
+
+Joining leaves your location off. If Cache asks about notifications, "Allow notifications" lets it tell you about group changes. You can also choose "Not now". On a phone, open the group and turn on "Share approximate location while Cache is open" to share a circle about a mile across. To show your position, choose "Exact". Each group has its own precision and background choice.
+
+- For background sharing, turn on "Keep sharing when Cache is closed" in that group. Choose "Yes, keep sharing" and allow background location in the phone's settings when asked. "Only while Cache is open" keeps sharing in the foreground.
+- On Linux, Groups uses a fixed position for the Cache computer. Open "Set this device's location", choose "Choose on the map" or enter latitude and longitude, then tap "Save". Turn on "Share approximate device location" for the group. Use "Change" when the computer moves. Until a position is set, the group receives no location from it.
+- Under "Pause or stop", choose "1 hour" or "Until 8 AM tomorrow" to pause one group. "Share again now" resumes that group alone. When a pause covers every group, the action is "Resume all groups". It releases the pause for every paused group. "Stop" turns sharing off for the group.
+- To stop location sharing with every group, turn "Groups" off in "Settings" > "More modules" and choose "Turn off". You keep your memberships. While it is off, Cache holds invitations and suppresses request and arrival notifications. Turning Groups back on restores each group's previous sharing choice and shows invitations still within their time limit.
 
 ## Sharing and sync: set up and link devices
 
@@ -336,8 +360,8 @@ Sharing keeps your own Cache devices the same. They talk to each other directly.
 1. On each device, go to ["Settings" > "Sharing and sync"](cache://settings/sharing).
 2. Tap "Set up sharing".
 3. On the first device, tap "Show my link code". It works once, for 15 minutes.
-4. Tap "Copy code" and get the text to the other device.
-5. On the other device, tap "Enter a link code", then "Paste", then "Link".
+4. On the other device, open "Enter a link code" and use "Scan a code" to read the QR. The Linux browser can show the server's pairing QR for a phone to scan. To scan with the browser's own camera, open Cache using HTTPS or localhost and allow camera access. You can also use "Copy code" on the first device and "Paste" on the second.
+5. Tap "Link" on the receiving device. If someone sent you a link using "Share link", open it to fill in the code. On a Linux desktop, choose Cache if the desktop asks for an app. The link opens your configured Cache page in the browser. Sign in if asked, then confirm with "Link".
 6. Each device then asks once, for example "Sync Cache settings with Desk?". It is one question for the pair, and the first answer from either device sets both. Choose:
    - "Match both ways": "Changes on either device go to both.";
    - send mine to the other device, for example "Desk follows my settings.";
@@ -350,6 +374,7 @@ Cache names the other device, for example "Linked with Android device". To renam
 
 Under "Linked devices", each device says how it is connected now:
 - "Same Wi-Fi": on the same network or phone hotspot as this device;
+- "Bluetooth" when the peer connection uses Bluetooth;
 - "Relay through rt.example.net": through an entry point you added (see Sharing and sync: ways to connect);
 - "Connected, slow link: small items only": on a slow connection. Notes, places and other small items go now; bigger files wait (see
   Files that wait for a faster connection).
@@ -454,6 +479,8 @@ also uses ones you add. You can turn any of them off. Every one that's on is use
 5. Tap "Add and connect".
 
 The entry point is added on all your linked devices.
+
+If your device supports Bluetooth, "Ways to connect" has a "Bluetooth" switch. A phone can exchange small changes while Cache is open. On Linux the Cache service uses the computer's Bluetooth adapter, even with the browser closed. "Ready for nearby devices" means it is available. If you see "Bluetooth unavailable on this computer", read the reason below it. Check whether Bluetooth is powered on, the adapter and the BlueZ Bluetooth service are available, and the Cache service has permission to use them. Local network and internet routes can still work.
 
 Each row shows its address, "Private" if it has a passphrase, the port, and how it is doing:
 - "Connected";
