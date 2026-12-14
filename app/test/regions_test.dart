@@ -1597,7 +1597,7 @@ void main() {
     await r.settleUntil(tester, () => _shown(find.text('Twin Falls County')));
     expect(find.text('Regions'), findsOneWidget);
     expect(find.text('Directions come with the region wherever road data is available.'), findsOneWidget);
-    expect(find.textContaining('County · ${formatBytes(r.regions.offer(r.county).bytes!)}'), findsOneWidget, reason: 'sizes at once');
+    expect(find.textContaining('County · About ${formatBytes(r.regions.offer(r.county).bytes!)}'), findsOneWidget, reason: 'sizes at once');
     expect(find.text('Twin Falls County'), findsOneWidget);
     expect(find.byType(Checkbox), findsNothing, reason: 'no tick boxes until Select');
     expect(find.byTooltip('Download Twin Falls County'), findsOneWidget);

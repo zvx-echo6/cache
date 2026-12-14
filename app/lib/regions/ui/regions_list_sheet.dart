@@ -149,7 +149,7 @@ class _RegionsListSheetState extends State<RegionsListSheet> {
                       child: FilledButton(
                         key: const ValueKey('regions-download-picked'),
                         onPressed: picked.isEmpty ? null : () => _downloadPicked(picked),
-                        child: Text(picked.isEmpty ? 'Download' : 'Download ${picked.length} · ${sizeWords(total)}'),
+                        child: Text(picked.isEmpty ? 'Download' : 'Download ${picked.length} · ${total == null ? sizeWords(null) : 'About ${formatBytes(total)}'}'),
                       ),
                     ),
                   ],

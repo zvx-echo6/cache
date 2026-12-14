@@ -2243,10 +2243,10 @@ class RegionsState extends ChangeNotifier {
       offroad = o;
     }
     final installedHeights = !_needsElevation(r.id) && _kept[r.id]?.directionsTerrain.isNotEmpty == true;
-    final elevationStore = maps.engine.profileElevation?.id;
-    final hasHeights = elevationStore != null && maps.engine.allAreas.any((a) => maps.engine.downloadLayerOf(a.layerId) == elevationStore);
+    // The published region figure is a complete upper bound while overlap has not been measured.
+    // The confirmation plan asks the store for only the terrain tiles that are still missing.
     final terrain = _elevation.version == null || installedHeights ? 0 :
-        _elevationEstimates[r.id]?.bytes ?? (hasHeights ? null : sz?.offroadTerrain);
+        _elevationEstimates[r.id]?.bytes ?? sz?.offroadTerrain;
     final roads = _core == null ? null : sz?.routing;
     return RegionCost(
       sharedOffroadTerrainBytes: offroad == null || terrain == null ? 0 : terrain.clamp(0, sz?.offroadTerrain ?? 0),

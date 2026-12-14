@@ -31,7 +31,7 @@ String sizeWords(int? bytes) => bytes == null ? 'Size unknown' : formatBytes(byt
 String regionSizeLine({int? onDevice, int? download}) {
   // WORDING (cache-pm, approved): "Takes" says it is what it will need, not what is already there.
   if (onDevice != null && download != null) return 'Takes ${formatBytes(onDevice)} on this device (${formatBytes(download)} to download)';
-  if (download != null) return '${formatBytes(download)} to download';
+  if (download != null) return 'About ${formatBytes(download)} to download';
   return 'Size unknown';
 }
 
