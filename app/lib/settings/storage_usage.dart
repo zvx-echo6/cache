@@ -14,7 +14,7 @@ import 'space.dart';
 Future<int> directorySize(Directory dir) async {
   var total = 0;
   try {
-    if (!await dir.exists()) return 0;
+    if (FileSystemEntity.typeSync(dir.path, followLinks: false) != FileSystemEntityType.directory) return 0;
     await for (final e in dir.list(recursive: true, followLinks: false)) {
       if (e is File) {
         try {
@@ -37,6 +37,8 @@ class StorageUsage extends ChangeNotifier {
     this.keep = _noKeep,
     this.manifests = _noManifests,
     this.busy = _idle,
+    this.recoverTemps = _noTemps,
+    this.retired = _noDirs,
     this.device,
     this.deviceKinds = readServerStorage,
     this.deviceCleanupBytes = readServerCleanup,
@@ -78,6 +80,10 @@ class StorageUsage extends ChangeNotifier {
 
   /// True while a download runs (its unfinished file is in use, so Clean up waits).
   final bool Function() busy;
+  /// Shared ownership-aware recovery, with a dry run for measurement.
+  final Future<int> Function(bool delete) recoverTemps;
+  /// Obsolete app layouts with no remaining readers (currently Documents/packs).
+  final List<Directory?> Function() retired;
   final FreeSpace _freeSpace;
   final TotalSpace _totalSpace;
   final DamagedFiles _damaged;
@@ -89,6 +95,7 @@ class StorageUsage extends ChangeNotifier {
   static List<FileManifest> _noManifests() => const [];
   static Set<String> _noKeep() => const {};
   static bool _idle() => false;
+  static Future<int> _noTemps(bool delete) async => 0;
 
   final Map<String, int> _bytes = {};
 
@@ -137,7 +144,8 @@ class StorageUsage extends ChangeNotifier {
   /// The leftover folders' bytes, less the files to [keep].
   Future<int> _leftoverBytes() async {
     final kept = keep();
-    var t = await _sum(leftovers());
+    var t = await recoverTemps(false);
+    t += await _sum(leftovers()) + await _sum(retired());
     for (final p in kept) {
       try {
         final f = File(p);
@@ -243,6 +251,11 @@ class StorageUsage extends ChangeNotifier {
           } catch (_) {}
         }
       } catch (_) {}
+    }
+    await recoverTemps(true);
+    for (final d in retired()) {
+      if (d == null || FileSystemEntity.typeSync(d.path, followLinks: false) != FileSystemEntityType.directory) continue;
+      await d.delete(recursive: true);
     }
     await measure();
     return (before - cleanupBytes).clamp(0, before);

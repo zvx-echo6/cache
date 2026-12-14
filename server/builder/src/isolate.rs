@@ -236,25 +236,7 @@ fn remove_unleased_work(dir: &std::path::Path) {
 }
 
 fn recover_work(root: &std::path::Path) {
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(token) = name.strip_prefix("extract-") else { continue };
-        let parts: Vec<_> = token.split('-').collect();
-        if parts.len() != 3 || !parts.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) { continue; }
-        if entry.path().join(".lease.cache-write-lock").is_file() {
-            remove_unleased_work(&entry.path());
-        } else if entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a >= Duration::from_secs(86400)) {
-            // Older readers have no lease; preserve a full day of recent work.
-            #[cfg(unix)]
-            {
-                let Some(pid) = parts[0].parse::<i32>().ok().filter(|p| *p > 0) else { continue };
-                // SAFETY: signal zero only probes liveness, never signals a process.
-                if unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) { continue; }
-            }
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
+    let _ = cache_temp::cleanup::extract_scratch_locked(root, true);
 }
 
 /// The hidden `extract-pdf` command: read the PDF named by the environment, write the extraction beside it, and return the exit code.

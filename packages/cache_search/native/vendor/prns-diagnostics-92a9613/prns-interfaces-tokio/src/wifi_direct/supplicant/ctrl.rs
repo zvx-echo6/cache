@@ -42,17 +42,7 @@ fn client_socket_path(role: &str) -> PathBuf {
 }
 
 fn recover_sockets(root: &Path, role: &str) {
-    use std::os::unix::fs::FileTypeExt;
-    let prefix = format!("prns-wpa-{role}-");
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_socket()) { continue; }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((pid, sequence)) = name.strip_prefix(&prefix).and_then(|token| token.split_once('-')) else { continue };
-        if sequence.is_empty() || !sequence.bytes().all(|b| b.is_ascii_digit()) { continue; }
-        if pid.parse::<u32>().is_ok_and(cache_temp::process_gone) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    let _ = cache_temp::cleanup::sockets(root, role, true);
 }
 
 struct SocketPath(PathBuf, bool);

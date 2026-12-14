@@ -50,6 +50,12 @@ typedef struct cs_handle cs_handle;
 typedef struct cs_conv cs_conv;
 typedef struct cs_job cs_job;
 
+/* App-owned root only. Flags: bit 0 deletes (otherwise measures), bit 1 excludes
+ * the retired packs child, which the caller measures/removes as one directory;
+ * bit 2 selects only the known Prns socket families (no recursive traversal).
+ * Returns bytes or -1 on error (cs_last_error(NULL)); no core handle needed. */
+int64_t cs_temp_cleanup(const char *root, int32_t delete_outputs);
+
 /* {"version":"0.1.0","index_format":3} */
 char *cs_version(void);
 

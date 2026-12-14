@@ -2,11 +2,57 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:test/test.dart';
 import '../../../packages/cache_search/lib/temporary_file.dart';
+import 'package:cache_files/temporary_cleanup.dart';
 
 void main() {
   late Directory dir;
   setUp(() => dir = Directory.systemTemp.createTempSync('cache-temp-test-'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  test(
+    'Storage dry run and cleanup share atomic PID checks and scratch leases',
+    () async {
+      final child = await Process.start('sh', ['-c', 'exit 0']);
+      final dead = child.pid;
+      await child.exitCode;
+      final stranded = File('${dir.path}/.settings.json.pid-$dead-1-1.tmp')
+        ..writeAsStringSync('dead');
+      final live = File('${dir.path}/.settings.json.pid-$pid-1-1.tmp')
+        ..writeAsStringSync('live');
+      live.setLastModifiedSync(
+        DateTime.now().subtract(const Duration(days: 2)),
+      );
+      final scratch = await TemporaryDirectory.create(dir, 'pdfindex');
+      File('${scratch.directory.path}/input').writeAsStringSync('leased');
+      final abandoned = Directory('${dir.path}/template-abandoned')
+        ..createSync();
+      File('${abandoned.path}/.lease.cache-write-lock').writeAsStringSync('');
+      File('${abandoned.path}/copy').writeAsStringSync('stranded');
+      File('${dir.path}/keep.part').writeAsStringSync('resumable');
+      expect(
+        recoverDartTemps(
+          dir,
+          delete: false,
+          scratchPrefixes: const ['pdfindex', 'template'],
+        ),
+        12,
+      );
+      expect(stranded.existsSync() && abandoned.existsSync(), isTrue);
+      expect(
+        recoverDartTemps(dir, scratchPrefixes: const ['pdfindex', 'template']),
+        12,
+      );
+      expect(stranded.existsSync() || abandoned.existsSync(), isFalse);
+      expect(
+        live.existsSync() &&
+            scratch.directory.existsSync() &&
+            File('${dir.path}/keep.part').existsSync(),
+        isTrue,
+      );
+      await scratch.close();
+    },
+    skip: Platform.isWindows,
+  );
 
   test(
     'a live writer in another process is protected and a killed one is recovered',

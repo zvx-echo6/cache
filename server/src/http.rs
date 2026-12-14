@@ -257,18 +257,10 @@ async fn library(app: &App, method: &str, path: &str, query: &str, body: &[u8]) 
             }
         }
         ("GET", "/api/library/cleanup") => {
-            let lib = lib.clone();
-            match tokio::task::spawn_blocking(move || lib.cleanup_bytes()).await {
-                Ok(v) => ok(v),
-                Err(_) => Reply::error(500, "failed", "the leftovers could not be measured"),
-            }
+            library_reply(lib.cleanup_all(false).await)
         }
         ("POST", "/api/library/cleanup") => {
-            let lib = lib.clone();
-            match tokio::task::spawn_blocking(move || lib.cleanup()).await {
-                Ok(r) => library_reply(r),
-                Err(_) => Reply::error(500, "failed", "Clean up could not run"),
-            }
+            library_reply(lib.cleanup_all(true).await)
         }
         ("POST", "/api/library/rescan") => library_reply(lib.rescan_api().await),
         ("GET", "/api/library/items") => ok(Value::Array(lib.items().await)),
