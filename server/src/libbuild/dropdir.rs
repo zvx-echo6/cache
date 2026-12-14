@@ -23,6 +23,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+struct InstallPart(PathBuf);
+impl Drop for InstallPart {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
+
 pub const NOT_USABLE: &str = "Not a file Cache can use";
 const LIST_CAP: usize = 200;
 
@@ -549,11 +554,12 @@ impl BuildService {
     fn drop_install(&self, e: &Entry, ext: &str) -> Result<(), String> {
         let tmp = self.data.join("tmp");
         std::fs::create_dir_all(&tmp).map_err(|x| format!("Could not make a work folder: {x}"))?;
-        let writer = cache_temp::Writer::new(&tmp.join("drop-install"))
-            .map_err(|x| format!("Could not lock drop-folder installation: {x}"))?;
-        writer.legacy("drop-", ".part", false)
+        cache_temp::recover_legacy(&tmp, ".drop-install-", ".part", true)
             .map_err(|x| format!("Could not recover drop-folder work: {x}"))?;
-        let part = writer.path().to_path_buf();
+        cache_temp::recover_legacy(&tmp, "drop-", ".part", false)
+            .map_err(|x| format!("Could not recover old drop-folder work: {x}"))?;
+        let part = tmp.join(format!(".drop-install-{}-{}.part", std::process::id(), random_hex()));
+        let _cleanup = InstallPart(part.clone());
         let result = (|| -> Result<(), String> {
             match ext {
                 "zim" => {

@@ -389,6 +389,7 @@ impl Library {
         }
         let tmp = data.join("tmp");
         let _ = cache_temp::recover(&tmp);
+        let _ = cache_temp::recover_legacy(&tmp, ".drop-install-", ".part", true);
         let _ = cache_temp::recover_legacy(&tmp, "drop-", ".part", false);
         if let Ok(rd) = std::fs::read_dir(&tmp) {
             for e in rd.flatten() {
@@ -1655,10 +1656,20 @@ mod tests {
         ).unwrap();
         let pending = tmp.join(".drop-install.cache-pending");
         std::fs::write(&pending, b"new-format interrupted copy").unwrap();
+        let dead = tmp.join(".drop-install-2147483647-abcd.part");
+        let active = tmp.join(format!(".drop-install-{}-abcd.part", std::process::id()));
+        std::fs::write(&dead, b"dead process copy").unwrap();
+        std::fs::write(&active, b"active process copy").unwrap();
+        std::fs::File::options().write(true).open(&active).unwrap().set_times(
+            std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        ).unwrap();
         let resumable = tmp.join("dl-abc.part");
         std::fs::write(&resumable, b"verified resumable data").unwrap();
         let _lib = Library::new(dir.0.clone(), None);
         assert!(!old.exists() && !pending.exists());
+        #[cfg(unix)]
+        assert!(!dead.exists());
+        assert_eq!(std::fs::read(active).unwrap(), b"active process copy");
         assert_eq!(std::fs::read(resumable).unwrap(), b"verified resumable data");
     }
 
