@@ -25,6 +25,7 @@
 //! - Members that are not linked are reached as group members: the engine gives their identities to the node
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
+mod join_pages;
 mod place_events;
 mod positions;
 mod requests;
@@ -322,6 +323,7 @@ pub(crate) struct Groups {
 /// The invite code being shown.
 struct GroupCode {
     group: GroupId,
+    anchor: Anchor,
     secret: [u8; 3],
     expires_ms: u64,
     strikes: u8,
@@ -333,6 +335,8 @@ struct GroupCode {
 struct InviteOut {
     id: String,
     group: GroupId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<cache_groups::roster::Hash>,
     invitee: PublicKey,
     key: [u8; 32],
     words: [String; 3],
@@ -565,6 +569,39 @@ struct AddBody {
     names: BTreeMap<String, String>,
 }
 
+/// Pending requests and sent invites saved by origin/main did not keep the invite hash.
+/// Its receiver could verify an anchor anywhere in its original 16-roster reply.
+fn legacy_join_anchor(g: &GroupState, dev: &PublicKey) -> cache_groups::roster::Hash {
+    let rs = g.chain.rosters();
+    let adding = usize::from(g.chain.head().member(dev).is_none());
+    rs[rs.len().saturating_sub(16 - adding)].hash()
+}
+
+#[derive(Clone, Copy, Default)]
+struct JoinRange {
+    anchor: Option<cache_groups::roster::Hash>,
+    paged: bool,
+}
+
+fn join_anchor(g: &GroupState, anchor: Option<Anchor>) -> Result<Option<cache_groups::roster::Hash>> {
+    match anchor {
+        Some(a) if a.group().is_some_and(|id| id != g.chain.head().group) => bail!("that is not the group this device was invited to"),
+        Some(Anchor::Group(_)) | None => Ok(None),
+        Some(a) => Ok(Some(a.named_in(&g.chain).ok_or_else(|| anyhow!(STALE_INVITE))?)),
+    }
+}
+
+/// The invitation supplies a trusted starting roster. Without one, include the parent of
+/// the recipient's admission so the receiver can verify the change that added it.
+fn join_start(g: &GroupState, dev: &PublicKey, anchor: Option<cache_groups::roster::Hash>) -> Result<usize> {
+    let rs = g.chain.rosters();
+    if let Some(hash) = anchor {
+        return rs.iter().rposition(|r| r.hash() == hash).ok_or_else(|| anyhow!(STALE_INVITE));
+    }
+    let Some(mine) = g.chain.head().member(dev) else { return Ok(rs.len() - 1) };
+    Ok(rs.iter().rposition(|r| !r.member(dev).is_some_and(|m| m.added_at == mine.added_at)).unwrap_or(0))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Rosters {
     rosters: Vec<Roster>,
@@ -576,6 +613,13 @@ struct Rosters {
     /// The names the members gave ([`names_to_give`]).
     #[serde(default)]
     names: BTreeMap<String, String>,
+    /// Another bounded page follows. Older responders omit both pagination fields.
+    #[serde(default)]
+    more: bool,
+    #[serde(default)]
+    bases: Vec<RosterCursor>,
+    #[serde(default)]
+    through: Option<RosterCursor>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -583,22 +627,166 @@ struct Query {
     group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     have: Option<RosterCursor>,
+    #[serde(default)]
+    page: bool,
+    /// Oldest trusted version on the asker, needed to locate overlapping partial histories on forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oldest: Option<u64>,
+    /// Pin a run to the head advertised on its first page, even while the group changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through: Option<RosterCursor>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct RosterCursor {
     version: u64,
     hash: String,
 }
 
+impl RosterCursor {
+    fn of(r: &Roster) -> Self {
+        Self { version: r.version, hash: hex(&r.hash()) }
+    }
+
+    fn successors<'a>(&self, rosters: &'a [Roster]) -> Option<&'a [Roster]> {
+        let first = rosters.first()?;
+        // The receiver can know the parent even if this responder already lost it before upgrading.
+        if self.version.checked_add(1) == Some(first.version) && self.hash == hex(&first.parent) {
+            return Some(rosters);
+        }
+        let i = usize::try_from(self.version.checked_sub(first.version)?).ok()?;
+        (self.hash == hex(&rosters.get(i)?.hash())).then(|| &rosters[i + 1..])
+    }
+}
+
+// Size of the actual JSON including proofs and advisory metadata. An individual signed
+// roster is indivisible for legacy readers; allow one unusually populous version up to 4 MiB.
+const ROSTER_PAGE_BYTES: usize = 64 * 1024;
+const SINGLE_ROSTER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct RosterPage<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
+    rosters: &'a [Roster],
+    proofs: Proofs,
+    removed: &'a HashMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    names: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<&'a RosterCursor>,
+}
+
 impl Query {
-    /// Unknown cursors (including forks) need the full authorized run to find a common ancestor.
-    fn missing<'a>(&self, rosters: &'a [Roster]) -> &'a [Roster] {
-        let Some(i) = self.have.as_ref().and_then(|c| {
-            let i = usize::try_from(c.version.checked_sub(rosters.first()?.version)?).ok()?;
-            (hex(&rosters.get(i)?.hash()) == c.hash).then_some(i)
-        }) else { return rosters };
-        &rosters[i + 1..]
+    /// A receiver without pagination cannot request the remainder of a truncated reply.
+    fn needs_reverse_delivery(&self, authorized: &[Roster], reply: &[u8]) -> Result<bool> {
+        if self.page { return Ok(false); }
+        #[derive(Deserialize)]
+        struct Count { rosters: Vec<serde::de::IgnoredAny> }
+        let requested = self.have.as_ref().and_then(|c| c.successors(authorized)).unwrap_or(authorized);
+        Ok(serde_json::from_slice::<Count>(reply)?.rosters.len() < requested.len())
+    }
+
+    /// Offer only version/hash pairs on the authorized chain. Exponential steps find a common
+    /// base in one round trip, including the oldest version the two devices might share.
+    fn bases(&self, authorized: &[Roster], have: &RosterCursor) -> Vec<RosterCursor> {
+        let first = &authorized[0];
+        let low = self.oldest.unwrap_or(first.version).max(first.version);
+        let high = have.version.min(authorized.last().expect("nonempty").version);
+        let mut out = Vec::new();
+        if low <= high {
+            let mut version = high;
+            let mut step = 1u64;
+            loop {
+                out.push(RosterCursor::of(&authorized[(version - first.version) as usize]));
+                if version == low { break; }
+                version = high.saturating_sub(step).max(low);
+                step = step.saturating_mul(2);
+            }
+        }
+        if first.version > 1 {
+            out.push(RosterCursor { version: first.version - 1, hash: hex(&first.parent) });
+        }
+        out
+    }
+
+    fn reply(&self, g: &GroupState, authorized: &[Roster], former: bool, removed: &HashMap<String, String>, names: &BTreeMap<String, String>) -> Result<Vec<u8>> {
+        self.reply_with(authorized, former, removed, names, None, |rows| {
+            if former { farewell_proofs(g, authorized, rows) } else { g.proofs_for(rows) }
+        })
+    }
+
+    fn reply_with(&self, authorized: &[Roster], former: bool, removed: &HashMap<String, String>, names: &BTreeMap<String, String>, group: Option<&str>, proofs_for: impl Fn(&[Roster]) -> Proofs) -> Result<Vec<u8>> {
+        let authorized = if let Some(end) = &self.through {
+            let remaining = end.successors(authorized).ok_or_else(|| anyhow!("the requested roster branch has changed"))?;
+            let n = authorized.len() - remaining.len();
+            if n == 0 { bail!("the requested roster head is unavailable"); }
+            &authorized[..n]
+        } else { authorized };
+        let after = self.have.as_ref().and_then(|c| c.successors(authorized));
+        if let Some(have) = self.have.as_ref().filter(|_| self.page && after.is_none()) {
+            let bases = self.bases(authorized, have);
+            if bases.is_empty() { bail!("the devices have no overlapping roster versions"); }
+            return Ok(serde_json::to_vec(&json!({"rosters": [], "bases": bases}))?);
+        }
+        let missing = after.unwrap_or_else(|| if former { removal_suffix(authorized) } else { authorized });
+        // A reader with no cursor cannot continue. Give it the newest suffix in the same
+        // format as its old peer, or the entire retained run when that fits in a single reply.
+        let newest = after.is_none() && !self.page;
+        let end = RosterCursor::of(authorized.last().expect("nonempty"));
+        // Advisory hints cannot crowd out signed changes, and are needed only on the final page.
+        let no_names = BTreeMap::new();
+        let no_removed = HashMap::new();
+        let names = if serde_json::to_vec(names)?.len() <= ROSTER_PAGE_BYTES / 4 { names } else { &no_names };
+        let removed = if serde_json::to_vec(removed)?.len() <= ROSTER_PAGE_BYTES / 4 { removed } else { &no_removed };
+        let encode = |count: usize, buffer: &mut [u8]| -> Result<Option<Vec<u8>>> {
+            let rows = if newest { &missing[missing.len() - count..] } else { &missing[..count] };
+            let proofs = proofs_for(rows);
+            let more = !newest && count < missing.len();
+            let page = RosterPage {
+                group, rosters: rows, proofs, more, through: more.then_some(&end),
+                names: if more { &no_names } else { names },
+                removed: if more { &no_removed } else { removed },
+            };
+            let mut output = std::io::Cursor::new(buffer);
+            match serde_json::to_writer(&mut output, &page) {
+                Ok(()) => {
+                    let n = output.position() as usize;
+                    Ok(Some(output.into_inner()[..n].to_vec()))
+                }
+                Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        };
+        // A failed size trial stops serialization at the byte budget, even if a later
+        // roster on the page is much larger than the first.
+        let mut buffer = vec![0; ROSTER_PAGE_BYTES];
+        if missing.is_empty() { return encode(0, &mut buffer)?.ok_or_else(|| anyhow!("roster metadata exceeds the transfer limit")); }
+        let Some(mut best) = encode(1, &mut buffer)? else {
+            buffer.resize(SINGLE_ROSTER_BYTES, 0);
+            return encode(1, &mut buffer)?.ok_or_else(|| anyhow!("one signed member list exceeds the transfer limit"));
+        };
+        let mut low: usize = 1;
+        let mut high;
+        loop {
+            if low == missing.len() { return Ok(best); }
+            high = low.saturating_mul(2).min(missing.len());
+            let Some(trial) = encode(high, &mut buffer)? else { high -= 1; break; };
+            best = trial;
+            low = high;
+        }
+        while low < high {
+            let n = low + (high - low).div_ceil(2);
+            if let Some(trial) = encode(n, &mut buffer)? {
+                best = trial;
+                low = n;
+            } else {
+                high = n - 1;
+            }
+        }
+        Ok(best)
     }
 }
 
@@ -609,6 +797,53 @@ struct Notice {
     /// A device that just joined, and the name it gave (advisory: the roster is what counts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined: Option<Joined>,
+}
+
+/// Validate multi-page input against a trusted local parent before retaining the next page.
+/// Adopt the complete run only once: an intermediate fork may still list a revoked admin.
+struct RosterPages {
+    history: Vec<Roster>,
+    start: usize,
+    proofs: Proofs,
+    recent: Proofs,
+    revoked: HashSet<(PublicKey, u64)>,
+}
+
+impl RosterPages {
+    fn new(g: &GroupState, first: &Roster) -> Result<Self> {
+        let base = first.version.checked_sub(1).and_then(|v| g.chain.at_version(v))
+            .filter(|base| base.hash() == first.parent).ok_or_else(|| anyhow!("the roster page has no trusted parent"))?;
+        let history = g.chain.rosters();
+        let start = history.partition_point(|r| r.version <= base.version);
+        Ok(Self { history: history[..start].to_vec(), start, proofs: Proofs::default(),
+            recent: g.proofs.clone(), revoked: HashSet::new() })
+    }
+
+    fn take(&mut self, page: &mut Rosters, held_prefix: usize, strict: bool) -> Result<()> {
+        let mut available = self.recent.clone();
+        available.append(std::mem::take(&mut page.proofs));
+        for (i, child) in page.rosters.drain(..).enumerate() {
+            let parent = self.history.last().expect("trusted parent");
+            // Sparse fork negotiation may bring some already trusted links. An admin removed
+            // later was authorized to sign those original rosters, including legacy proofless ones.
+            if i < held_prefix {
+                if child.parent != parent.hash() { bail!("a roster page skipped a trusted link"); }
+                self.history.push(child);
+                continue;
+            }
+            child.verify(Some(parent))?;
+            if parent.member(&child.by).is_some_and(|m| self.revoked.contains(&(m.dev, m.added_at))) {
+                bail!("a removed admin signed the roster page");
+            }
+            match available.witnesses_in(&self.history, &child) {
+                Ok(witnesses) => self.proofs.append(witnesses),
+                Err(e) if strict => return Err(e.into()),
+                _ => {}
+            }
+            self.history.push(child);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -634,7 +869,7 @@ struct JoinReq {
     /// A device that asked and was told to wait asks again with the request id it was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<String>,
-    /// The device key's signature over the host's destination and every field above ([`join_sig_bytes`]), hex: proves that the device
+    /// The device key's signature over the original join fields and host's destination ([`join_sig_bytes`]), hex: proves that the device
     /// named in `dev` is the one asking. A host that takes signed requests refuses an unsigned poll or join (an older Cache); an older
     /// host ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,6 +882,14 @@ struct JoinReq {
     /// ([`JoinConsent`]), hex: what lets the member that holds the request approve it itself. An older host ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consent: Option<String>,
+    /// An optional hint about the suffix to return. The receiver verifies the actual reply
+    /// against its locally held invite. This field grants no authority to join or poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    join_page: Option<join_pages::JoinPage>,
 }
 
 /// What the signature of a withdrawal covers: a fixed prefix, the host's destination, the device and the request id.
@@ -810,6 +1053,62 @@ fn farewell<'a>(g: &'a GroupState, dev: &PublicKey) -> Option<&'a [Roster]> {
     Some(&rs[..=end])
 }
 
+/// The removed device can verify this transition directly against its signed parent.
+/// If its own roster is older, its catch-up request identifies the missing range.
+fn removal_suffix(authorized: &[Roster]) -> &[Roster] {
+    &authorized[authorized.len().saturating_sub(1)..]
+}
+
+const CATCHUP_REQUESTED: &str = "roster catch-up requested";
+const MAX_ROSTER_BASE_HINTS: usize = 66;
+
+/// An ordinary roster notice normally asks its reader to pull. A reader with no
+/// pagination needs the sender to discover its cursor and deliver signed pages.
+fn pushes_rosters(n: &notices::Notice) -> bool {
+    n.kind == NoticeKind::Roster && n.info.as_ref().and_then(|v| v.get("push_rosters")).and_then(Value::as_bool) == Some(true)
+}
+
+/// Build one ordinary signed roster push, pinned to the first offered head. Each
+/// subsequent page starts at the exact roster already delivered to this receiver.
+fn notice_page(q: &mut Query, bases: &[RosterCursor], legacy_tip: Option<&Roster>, history: &[Roster], proofs: impl Fn(&[Roster]) -> Proofs) -> Result<Option<Vec<u8>>> {
+    let competing = legacy_tip.filter(|r| q.have.is_none() && RosterCursor::of(r).successors(history).is_none());
+    if q.have.is_none() {
+        let base = bases.iter().find(|c| c.successors(history).is_some()).ok_or_else(|| anyhow!("no shared roster for this notice"))?;
+        if competing.is_some_and(|r| r.version.saturating_sub(base.version) > MAX_ROSTER_BASE_HINTS as u64) {
+            bail!("inconsistent legacy roster versions");
+        }
+        q.have = Some(base.clone());
+        q.through = history.last().map(RosterCursor::of);
+    }
+    // An old receiver acknowledges a checked but losing prefix without adopting
+    // it. Its first fork page must win on version or the normal equal-version tie.
+    let wins = |candidate: &Roster, other: &Roster| candidate.version > other.version
+        || (candidate.version == other.version && candidate.beats(other));
+    if competing.is_some_and(|other| !history.last().is_some_and(|end| wins(end, other))) {
+        bail!("the authorized roster cannot win against the receiver's signed tip");
+    }
+    if q.have == q.through { return Ok(None); }
+    let page = q.reply_with(history, false, &HashMap::new(), &BTreeMap::new(), Some(&q.group), &proofs)?;
+    let packet: Rosters2 = serde_json::from_slice(&page)?;
+    let head = packet.rosters.last().ok_or_else(|| anyhow!("the roster branch changed before the notice finished"))?;
+    if let Some(other) = competing.filter(|other| !wins(head, other)) {
+        let missing = q.have.as_ref().and_then(|c| c.successors(history)).ok_or_else(|| anyhow!("no shared legacy roster"))?;
+        let n = missing.iter().position(|r| wins(r, other)).ok_or_else(|| anyhow!("no winning roster for this notice"))?;
+        let rows = &missing[..=n];
+        let first = RosterPage { group: Some(&q.group), rosters: rows, proofs: proofs(rows),
+            removed: &HashMap::new(), names: &BTreeMap::new(), more: false, through: None };
+        let mut bytes = vec![0; SINGLE_ROSTER_BYTES];
+        let mut output = std::io::Cursor::new(bytes.as_mut_slice());
+        serde_json::to_writer(&mut output, &first).context("winning legacy roster prefix exceeds the transfer limit")?;
+        let length = output.position() as usize;
+        bytes.truncate(length);
+        q.have = Some(RosterCursor::of(&rows[n]));
+        return Ok(Some(bytes));
+    }
+    q.have = Some(RosterCursor::of(head));
+    Ok(Some(page))
+}
+
 /// An upgraded partial chain can have unassigned proof candidates for its first roster.
 /// Keep the original former-member disclosure filter for those candidates.
 fn farewell_proofs(g: &GroupState, authorized: &[Roster], missing: &[Roster]) -> Proofs {
@@ -874,7 +1173,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             let dest = args.get("dest").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("dest is required"))?.to_string();
             let req = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?.to_string();
             let i2 = inner.clone();
-            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false).await })?;
+            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false, None).await })?;
             Ok(serde_json::from_slice(&reply).unwrap_or_else(|_| json!({"bytes": reply.len()})))
         }
         "group_make_admin" => make_admin(inner, args),
@@ -1127,7 +1426,8 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
         (chain, g.keys.for_chain(head.epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key for its current epoch"))?)
     };
     // The device takes it at once, without being asked; only then is the new roster kept here.
-    let body = serde_json::to_vec(&AddBody { rosters: chain.rosters().to_vec(), key, by: None, proofs: Proofs::default(), names: BTreeMap::new() })?;
+    let rs = chain.rosters();
+    let body = AddBody::linked(&rs[rs.len() - 2..], key)?;
     e.rt.block_on(net.group_request(&peer, true, PATH_GROUP_ADD, body)).map_err(|err| anyhow!("the device did not take the group: {err:#}"))?;
     let version = {
         let mut s = inner.groups.saved.lock().unwrap();
@@ -1198,7 +1498,7 @@ fn invite_linked(e: &SyncEngine, args: &Value) -> Result<Value> {
     {
         // Kept before it is sent, so an answer that comes at once finds it. The words are not used: the link is the check.
         let mut outs = inner.groups.invites_out.lock().unwrap();
-        outs.push(InviteOut { id: id.clone(), group: gid, invitee: peer_key, key, words: Default::default(), expires_ms: expires, confirmed: true, strikes: 0, linked: true });
+        outs.push(InviteOut { id: id.clone(), group: gid, roster: Some(head.hash()), invitee: peer_key, key, words: Default::default(), expires_ms: expires, confirmed: true, strikes: 0, linked: true });
         while outs.len() > INVITES_IN_MAX {
             outs.remove(0);
         }
@@ -1310,13 +1610,7 @@ impl Inner {
         }
         let _guard = FetchGuard(&self.groups, group);
         let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == from);
-        let have = self.groups.saved.lock().unwrap().get(&group).map(|g| {
-            let r = g.chain.head();
-            RosterCursor { version: r.version, hash: hex(&r.hash()) }
-        });
-        let body = serde_json::to_vec(&Query { group: hex(&group), have })?;
-        let reply = self.net.group_request(from, linked, PATH_GROUP_ROSTER, body).await?;
-        let got: Rosters = serde_json::from_slice(&reply).map_err(|_| anyhow!("the member list could not be read"))?;
+        let (got, earlier_adopted) = self.fetch_roster_pages(group, from, linked).await?;
         // What the member says about who removed whom (advisory, for the log): only from a member this device lists.
         let from_member = from.parse::<PublicKey>().ok().is_some_and(|f| self.groups.saved.lock().unwrap().get(&group).is_some_and(|g| g.chain.head().member(&f).is_some()));
         if from_member {
@@ -1332,7 +1626,77 @@ impl Inner {
         if from_member {
             self.learn_names(group, from.parse::<PublicKey>().ok().as_ref(), &got.names);
         }
-        Ok(adopted)
+        Ok(earlier_adopted || adopted)
+    }
+
+    async fn fetch_roster_pages(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(Rosters, bool)> {
+        let mut query = {
+            let saved = self.groups.saved.lock().unwrap();
+            let g = saved.get(&group).ok_or_else(|| anyhow!("no such group"))?;
+            Query { group: hex(&group), have: Some(RosterCursor::of(g.chain.head())), page: true,
+                oldest: Some(g.chain.rosters()[0].version), through: None }
+        };
+        let mut negotiated = false;
+        let mut pages: Option<RosterPages> = None;
+        let mut earlier_adopted = false;
+        loop {
+            if self.stop.load(Ordering::Relaxed) { bail!("group sync stopped"); }
+            let reply = self.net.group_request(from, linked, PATH_GROUP_ROSTER, serde_json::to_vec(&query)?).await?;
+            if reply.len() > SINGLE_ROSTER_BYTES { bail!("the roster reply exceeds the transfer limit"); }
+            let mut got: Rosters = serde_json::from_slice(&reply).context("the member list could not be read")?;
+            if !got.bases.is_empty() {
+                if negotiated || query.through.is_some() || got.more || !got.rosters.is_empty() || got.bases.len() > MAX_ROSTER_BASE_HINTS {
+                    bail!("inconsistent roster base negotiation");
+                }
+                let saved = self.groups.saved.lock().unwrap();
+                let g = saved.get(&group).ok_or_else(|| anyhow!("no such group"))?;
+                let common = got.bases.into_iter().find(|c| g.chain.at_version(c.version).is_some_and(|r| hex(&r.hash()) == c.hash))
+                    .ok_or_else(|| anyhow!("the devices have no shared roster"))?;
+                query.have = Some(common);
+                negotiated = true;
+                continue;
+            }
+            if query.through.is_none() && !got.more { return Ok((got, earlier_adopted)); }
+            let first = got.rosters.first().ok_or_else(|| anyhow!("empty roster page"))?;
+            if !query.have.as_ref().is_some_and(|c| c.version.checked_add(1) == Some(first.version) && c.hash == hex(&first.parent)) {
+                bail!("the roster page did not continue the requested cursor");
+            }
+            let last = RosterCursor::of(got.rosters.last().expect("nonempty"));
+            if got.more {
+                let end = got.through.as_ref().ok_or_else(|| anyhow!("missing roster page endpoint"))?;
+                if last.version >= end.version || query.through.as_ref().is_some_and(|pinned| pinned != end) {
+                    bail!("inconsistent roster page endpoint");
+                }
+                query.through = Some(end.clone());
+            } else if query.through.as_ref() != Some(&last) {
+                bail!("roster pages did not reach the advertised head");
+            }
+            if pages.is_none() {
+                if !got.more { return Ok((got, earlier_adopted)); }
+                // A LoRa link may disappear between pages. Save a verified extension now if
+                // it retains our membership, so the next fetch resumes at that durable head.
+                if self.adopt_roster_run(group, &got.rosters, &got.proofs, true)? {
+                    earlier_adopted = true;
+                    query.have = Some(last);
+                    continue;
+                }
+            }
+            let held_prefix = {
+                let saved = self.groups.saved.lock().unwrap();
+                let g = saved.get(&group).ok_or_else(|| anyhow!("no such group"))?;
+                if pages.is_none() { pages = Some(RosterPages::new(g, first)?); }
+                pages.as_mut().expect("started").revoked.extend(g.revoked_admins_on_fork(&got.rosters));
+                got.rosters.iter().take_while(|r| g.chain.at_version(r.version).is_some_and(|held| held.hash() == r.hash())).count()
+            };
+            let staged = pages.as_mut().expect("started");
+            staged.take(&mut got, held_prefix, !self.approvals_lax())?;
+            if !got.more {
+                got.rosters = staged.history.split_off(staged.start);
+                got.proofs = std::mem::take(&mut staged.proofs);
+                return Ok((got, earlier_adopted));
+            }
+            query.have = Some(last);
+        }
     }
 
     /// Takes in rosters another device gave: a run that follows on from one held here, checked link by link. Whether the head changed.
@@ -1342,6 +1706,10 @@ impl Inner {
     ///   wins, see [`cache_groups::Merge`]), which signs the next version and, if someone is removed, makes a new key.
     /// - Members that are no longer listed get a "left" event; a key held for the head's epoch is asked for when it is missing.
     pub(crate) fn adopt_rosters(self: &Arc<Self>, group: GroupId, rosters: &[Roster], proofs: &Proofs) -> Result<bool> {
+        self.adopt_roster_run(group, rosters, proofs, false)
+    }
+
+    fn adopt_roster_run(self: &Arc<Self>, group: GroupId, rosters: &[Roster], proofs: &Proofs, partial: bool) -> Result<bool> {
         let me = self.device.public();
         struct Done {
             joined: Vec<PublicKey>,
@@ -1354,6 +1722,14 @@ impl Inner {
         let done = {
             let mut s = self.groups.saved.lock().unwrap();
             let original = s.get_mut(&group).ok_or_else(|| anyhow!("no such group"))?;
+            if partial {
+                let head = original.chain.head();
+                let Some(member) = head.member(&me) else { return Ok(false) };
+                if !rosters.first().is_some_and(|r| r.parent == head.hash())
+                    || !rosters.iter().all(|r| r.member(&me).is_some_and(|m| m.added_at == member.added_at)) {
+                    return Ok(false);
+                }
+            }
             let revoked = original.revoked_admins_on_fork(rosters);
             // A concurrent branch may still list a removed admin. The signer can replay
             // its proven removal, but the intermediate membership must never become live.
@@ -1363,7 +1739,10 @@ impl Inner {
             let before_name = g.chain.head().name.clone();
             // Every change that needs another member's yes is adopted only with its proof (what this device holds, and what came
             // with the rosters).
-            let (merged, mut discarded) = g.merge_rosters(rosters, proofs, !self.approvals_lax(), &revoked).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+            let (merged, mut discarded) = g.merge_rosters(rosters, proofs, !self.approvals_lax(), &revoked).map_err(|e| {
+                let message = format!("the member list does not check out: {e}");
+                anyhow!(e).context(message)
+            })?;
             if !merged.adopted {
                 return Ok(false);
             }
@@ -1578,8 +1957,18 @@ impl Inner {
                     // A device that was a member and was removed (or left) while it was away, and whose farewell no longer comes (it is
                     // given up after 7 days): it is told now, with the same farewell, so it drops the group instead of holding it on.
                     if let Some(authorized) = farewell(g, &asker) {
-                        let missing = q.missing(authorized);
-                        return Ok(serde_json::to_vec(&json!({"rosters": missing, "removed": {}, "proofs": farewell_proofs(g, authorized, missing)}))?);
+                        let reply = q.reply(g, authorized, true, &HashMap::new(), &BTreeMap::new())?;
+                        // Old devices cannot ask for another page. If their head may precede
+                        // this bounded reply, restore a single durable outgoing farewell:
+                        // the sender can discover their cursor even after the old queue expired.
+                        if q.needs_reverse_delivery(authorized, &reply)? {
+                            let parent = &authorized[authorized.len() - 2];
+                            let member = parent.member(&asker).expect("farewell follows this membership");
+                            let target = NoticeTarget { dev: asker, rid: member.rid };
+                            drop(s);
+                            self.restore_notice(gid, target, NoticeKind::Gone);
+                        }
+                        return Ok(reply);
                     }
                     bail!("not a member of that group");
                 }
@@ -1592,8 +1981,14 @@ impl Inner {
                     (g.chain.head().member(&id).is_none() && g.chain.rosters().iter().any(|r| r.member(&id).is_some()))
                         .then(|| (dev.to_string(), by.clone()))
                 }).collect();
-                let missing = q.missing(g.chain.rosters());
-                Ok(serde_json::to_vec(&json!({"rosters": missing, "removed": removed, "proofs": g.proofs_for(missing), "names": names_to_give(g, &self.device.public(), &my_name)}))?)
+                let reply = q.reply(g, g.chain.rosters(), false, &removed, &names_to_give(g, &self.device.public(), &my_name))?;
+                if q.needs_reverse_delivery(g.chain.rosters(), &reply)? {
+                    let member = g.chain.head().member(&asker).expect("current member");
+                    let target = NoticeTarget { dev: asker, rid: member.rid };
+                    drop(s);
+                    self.restore_notice(gid, target, NoticeKind::Roster);
+                }
+                Ok(reply)
             }
             PATH_GROUP_KEY => self.key_serve(asker, body),
             PATH_GROUP_GONE => {
@@ -1602,7 +1997,7 @@ impl Inner {
                 let r: Rosters2 = serde_json::from_slice(body).map_err(|_| anyhow!("not a farewell"))?;
                 let gid = unhex::<16>(&r.group).map_err(|_| anyhow!("not a group id"))?;
                 if self.groups.saved.lock().unwrap().get(&gid).is_some() {
-                    self.adopt_rosters(gid, &r.rosters, &r.proofs)?;
+                    self.adopt_notice_rosters(gid, asker, &r.rosters, &r.proofs)?;
                 }
                 Ok(b"ok".to_vec())
             }
@@ -1651,6 +2046,31 @@ impl Inner {
                 let _ = inner.fetch_roster(group, &from).await;
             }
         });
+    }
+
+    /// A rotation or farewell normally needs just one transition. If the parent is unknown,
+    /// pull the missing signed history. Returning the error keeps the grant in the sender's
+    /// durable retry queue until this receiver can verify it.
+    fn adopt_notice_rosters(self: &Arc<Self>, group: GroupId, from: PublicKey, rosters: &[Roster], proofs: &Proofs) -> Result<bool> {
+        let result = self.adopt_rosters(group, rosters, proofs);
+        if let Err(e) = &result {
+            if e.downcast_ref::<cache_groups::RosterError>() == Some(&cache_groups::RosterError::UnknownBase) {
+                let known = self.groups.saved.lock().unwrap().get(&group).map(|g|
+                    g.chain.head().members.iter().map(|m| m.dev).filter(|d| *d != self.device.public() && *d != from).collect::<Vec<_>>()
+                ).unwrap_or_default();
+                let inner = self.clone();
+                self.runtime.spawn(async move {
+                    // The authenticated sender may have joined since our last roster. The
+                    // transport will use it only if linked or reachable as a group member.
+                    for dev in std::iter::once(from).chain(known) {
+                        if inner.stop.load(Ordering::Relaxed) { return; }
+                        if matches!(inner.fetch_roster(group, &dev.to_string()).await, Ok(true)) { return; }
+                    }
+                });
+                return result.map_err(|e| e.context(format!("UnknownBase: {CATCHUP_REQUESTED}")));
+            }
+        }
+        result
     }
 
     /// [`Inner::take_group_new`] for a device that asked to join (a code, a Nearby invite): when the group is new here, its log starts with what
@@ -1816,7 +2236,7 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let secret: [u8; 3] = rand::Rng::random(&mut rand::rng());
     let expires = inner.code_now() + INVITE_WINDOW_MS;
     let gen = inner.groups.code_gen.fetch_add(1, Ordering::Relaxed) + 1;
-    *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, secret, expires_ms: expires, strikes: 0, gen });
+    *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, anchor, secret, expires_ms: expires, strikes: 0, gen });
     let i2 = inner.clone();
     inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
     Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Group(_) => None, Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
@@ -1939,7 +2359,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         inner.groups.bump();
         let (i2, id2) = (inner.clone(), id);
         inner.runtime.spawn(async move {
-            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false).await;
+            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false, None).await;
         });
         return Ok(json!({"ok": true}));
     }
@@ -1950,7 +2370,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     let got = e.rt.block_on(async move {
         let start = std::time::Instant::now();
         loop {
-            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false).await?;
+            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false, anchor).await?;
             if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
                 if let Some(req) = v.get("request").and_then(|x| x.as_str()) {
                     let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
@@ -2117,7 +2537,8 @@ impl Inner {
 
     /// Asks the admin at `dest_hex` (an open path) to take this device in, or to drop an invite.
     /// With `withdraw` (and `request`): withdraws that request instead (a host that does not know withdrawals reads it as a poll).
-    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool) -> Result<Vec<u8>> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool, anchor: Option<Anchor>) -> Result<Vec<u8>> {
         let dest = rns_dest_bytes(dest_hex).ok_or_else(|| anyhow!("bad destination"))?;
         let rid = self.group_rid()?;
         let vouch = self.device.sign(&rid).to_bytes();
@@ -2140,8 +2561,9 @@ impl Inner {
         });
         #[cfg(feature = "test-hooks")]
         let consent = consent.filter(|_| !self.dir.join("group-join-no-consent").exists());
-        let body = serde_json::to_vec(&JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw, consent })?;
-        self.net.group_open_request(dest_hex, PATH_GROUP_JOIN, body).await
+        let req = JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw, consent, anchor: anchor.map(|a| a.text()), pages: true, join_page: None };
+        let bytes = self.net.group_open_request(dest_hex, PATH_GROUP_JOIN, serde_json::to_vec(&req)?).await?;
+        self.complete_join_reply(dest_hex, req, bytes).await
     }
 
     /// Listens for announces that match a code's prefix and asks each (newest first) to take this device in.
@@ -2154,7 +2576,7 @@ impl Inner {
             let heard: Vec<String> = self.net.group_heard(&prefix).into_iter().filter(|d| my_dest.as_deref() != Some(d.as_str())).collect();
             let todo: Vec<&String> = heard.iter().filter(|d| !refused.contains(*d)).collect();
             for dest in todo {
-                match self.join_request(dest, key, None, false, None, false).await {
+                match self.join_request(dest, key, None, false, None, false, anchor).await {
                     Ok(reply) => {
                         // "Wait": the members are asked; this device is polled for an answer in the background.
                         if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
@@ -2219,6 +2641,10 @@ impl Inner {
             }
             None => false,
         };
+        if let Some(page) = &req.join_page {
+            if !signed { bail!(UPDATE_TO_JOIN); }
+            return self.join_page(dev, rid, req.request.as_deref(), page);
+        }
         // A device waiting for an answer asks again with its request id. Asking only reads: an approved request gives the group to the
         // device it was made for, signed by it, while the membership the approval made stands; nothing is added here.
         if let Some(poll) = req.request.as_deref() {
@@ -2229,14 +2655,14 @@ impl Inner {
             if let Some(w) = req.withdraw.as_deref() {
                 let w = unhex::<64>(w).map_err(|_| anyhow!("that request is not signed by the device it names"))?;
                 dev.verify(&withdraw_sig_bytes(&my_dest, &dev, poll), &cache_store::keys::Signature::from_bytes(&w)).map_err(|_| anyhow!("that request is not signed by the device it names"))?;
-                return self.withdraw_request(poll, dev);
+                return self.withdraw_request(poll, dev, req.pages);
             }
-            return self.join_poll(poll, dev, req.consent.as_deref());
+            return self.join_poll(poll, dev, req.consent.as_deref(), req.anchor.as_deref().map(Anchor::parse).transpose()?, req.pages);
         }
         let proof = req.proof.to_ascii_lowercase();
         let right = |key: &[u8; 32]| ct_eq(join_proof(key, &my_dest, &fields).as_bytes(), proof.as_bytes());
         let now = self.code_now();
-        let gid = if let Some(inv) = &req.invite {
+        let (gid, offered) = if let Some(inv) = &req.invite {
             let mut outs = self.groups.invites_out.lock().unwrap();
             outs.retain(|o| now < o.expires_ms);
             let pos = outs.iter().position(|o| &o.id == inv).ok_or_else(|| anyhow!("that invite is not being offered any more"))?;
@@ -2263,7 +2689,8 @@ impl Inner {
             if !outs[pos].confirmed {
                 return Ok(br#"{"wait":true}"#.to_vec());
             }
-            outs[pos].group
+            let out = &outs[pos];
+            (out.group, out.roster.map(|roster| Anchor::Full { group: out.group, roster }))
         } else {
             if req.decline {
                 bail!("not an invite");
@@ -2278,7 +2705,7 @@ impl Inner {
                         }
                         bail!("that code is not right");
                     }
-                    c.group
+                    (c.group, Some(c.anchor))
                 }
                 _ => {
                     *live = None;
@@ -2294,7 +2721,16 @@ impl Inner {
         // A Nearby add is a change like any other: a member other than the one that invited approves it (nobody to ask: it goes in). A
         // code asks every member, the one that made it too.
         let kind = if req.invite.is_some() { requests::ReqKind::Add } else { requests::ReqKind::Join };
-        let reply = self.request_for_join(gid, dev, rid, vouch, req.name.trim(), kind)?;
+        let anchor = req.anchor.as_deref().map(Anchor::parse).transpose()?.or(offered);
+        let start = {
+            let s = self.groups.saved.lock().unwrap();
+            let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
+            Some(match anchor {
+                None => legacy_join_anchor(g, &dev),
+                Some(a) => join_anchor(g, Some(a))?.unwrap_or_else(|| g.chain.head().hash()),
+            })
+        };
+        let reply = self.request_for_join(gid, dev, rid, vouch, req.name.trim(), kind, JoinRange { anchor: start, paged: req.pages })?;
         if let Some(inv) = &req.invite {
             self.groups.invites_out.lock().unwrap().retain(|o| &o.id != inv);
             self.save_invites();
@@ -2304,7 +2740,7 @@ impl Inner {
 
     /// The group as it is now for `dev`, when the head lists it (checked and built under one lock, so a removal made meanwhile is never
     /// undone: nothing is added here). None when it is not a member.
-    pub(super) fn group_for_member(&self, gid: GroupId, dev: &PublicKey, by: Option<String>) -> Result<Option<Vec<u8>>> {
+    fn group_for_member(&self, gid: GroupId, dev: &PublicKey, by: Option<String>, range: JoinRange) -> Result<Option<Vec<u8>>> {
         let me = self.device.public();
         let my_name = self.saved.lock().unwrap().name.clone();
         let s = self.groups.saved.lock().unwrap();
@@ -2313,13 +2749,13 @@ impl Inner {
             return Ok(None);
         }
         let key = g.keys.for_chain(g.chain.head().epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key for its current epoch"))?;
-        Ok(Some(serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs_for(g.chain.rosters()), names: names_to_give(g, &me, &my_name) })?))
+        Ok(Some(join_pages::reply(g, dev, range, key, by, names_to_give(g, &me, &my_name), None)?))
     }
 
     /// Signs the next roster with `dev` in it (nothing changes when it is a member already) and gives back the rosters and the key, and
     /// when the membership the device has in the head began (its `added_at`: what an approved request's admission is bound to).
     #[allow(clippy::too_many_arguments)]
-    fn admit(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, by: Option<String>, approval: Option<&Approval>, consent: Option<&JoinConsent>) -> Result<(Vec<u8>, u64)> {
+    fn admit(self: &Arc<Self>, gid: GroupId, dev: PublicKey, rid: [u8; 64], vouch: [u8; 64], name: &str, by: Option<String>, approval: Option<&Approval>, consent: Option<&JoinConsent>, range: JoinRange) -> Result<(Vec<u8>, u64)> {
         let me = self.device.public();
         let now = now_ms();
         let member = Member { dev, rid, vouch, admin: true, added_at: now, seniority: 0 };
@@ -2336,19 +2772,24 @@ impl Inner {
             }
             let key = g.keys.for_chain(head.epoch, &g.chain).ok_or_else(|| anyhow!("the group has no key for its current epoch"))?;
             let added = head.member(&dev).is_none();
-            if added {
+            let addition = if added {
                 let op = PendingOp { by: me, t: now, op: Op::Add(member) };
                 let applied = apply(&head, &[op], &[], &self.device, now).map_err(|err| anyhow!("could not make the new member list: {err}"))?.ok_or_else(|| anyhow!("nothing to add"))?;
                 // Checked here as every member will check it (see `cache_groups::approval`): an add they would refuse is not made.
                 if approval.is_some() && !self.approvals_lax() {
                     proofs_with(g, approval, consent).check_in(g.chain.rosters(), &applied.roster).map_err(|_| anyhow!(NOT_FITTING))?;
                 }
-                g.chain.push(applied.roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
-                g.record_proofs(new_proofs(approval, consent));
+                Some((applied.roster, new_proofs(approval, consent)))
+            } else { None };
+            // Prepare the bounded wire reply before committing the membership. A legacy
+            // device that cannot receive its proof can retry with a fresh invitation.
+            let reply = join_pages::reply(g, &dev, range, key, by, names_to_give(g, &me, &my_name), addition.as_ref())?;
+            if let Some((roster, proofs)) = addition {
+                g.chain.push(roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
+                g.record_proofs(proofs);
             }
             let version = g.chain.head().version;
             let since = g.chain.head().member(&dev).map_or(0, |m| m.added_at);
-            let reply = serde_json::to_vec(&AddBody { rosters: g.chain.rosters().to_vec(), key, by, proofs: g.proofs_for(g.chain.rosters()), names: names_to_give(g, &me, &my_name) })?;
             if added {
                 self.groups.save(&s)?;
             }
@@ -2373,7 +2814,7 @@ impl Inner {
             let Ok(invitee) = r.peer.parse::<PublicKey>() else { return };
             let mut outs = self.groups.invites_out.lock().unwrap();
             outs.retain(|o| o.id != r.id);
-            outs.push(InviteOut { id: r.id, group, invitee, key: r.key, words: r.words, expires_ms: expires, confirmed: false, strikes: 0, linked: false });
+            outs.push(InviteOut { id: r.id, group, roster: unhex::<32>(&r.roster).ok(), invitee, key: r.key, words: r.words, expires_ms: expires, confirmed: false, strikes: 0, linked: false });
             while outs.len() > INVITES_IN_MAX {
                 outs.remove(0);
             }
@@ -2422,6 +2863,9 @@ struct KeyBody {
     rosters: Vec<Roster>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<u32>,
+    /// On a key pull, the contiguous history the receiver has already verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<KeyRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<GroupKey>,
     /// Devices the sender removed (advisory, for the log).
@@ -2429,6 +2873,12 @@ struct KeyBody {
     removed: Vec<String>,
     #[serde(default, skip_serializing_if = "Proofs::is_empty")]
     proofs: Proofs,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyRange {
+    first: u64,
+    tip: RosterCursor,
 }
 
 /// `group_leave{group}`: this device gives an admin a signed leave note and drops the group here at once (keys, rosters, positions).
@@ -2439,6 +2889,29 @@ fn leave(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     // With `admission` (from the reply that joined), the leave undoes only that join: a newer admission to the group keeps it.
     let admission = args.get("admission").map(|v| v.as_u64().ok_or_else(|| anyhow!("invalid admission"))).transpose()?;
     leave_if(inner, group_arg(args)?, admission)
+}
+
+/// The recipient's signed membership through the roster that made it an admin. This
+/// also reads leave notes queued by older builds, which kept the whole chain locally.
+fn promotion_history<'a>(note: &'a LeaveNote, dev: &PublicKey) -> Option<&'a [Roster]> {
+    let rs = &note.rosters;
+    let membership = rs.last()?.member(dev)?;
+    if !membership.admin { return None; }
+    let same = |r: &Roster| r.member(dev).is_some_and(|m| m.added_at == membership.added_at);
+    let start = rs.iter().rposition(|r| !same(r)).map_or(0, |i| i + 1);
+    let tenure = &rs[start..];
+    let promotion = tenure.iter().rposition(|r| !r.is_admin(dev)).map_or(0, |i| i + 1);
+    // Joined as an admin. A previously trimmed prefix may start at a promotion
+    // whose parent this device lost, so keep that first held roster in that case.
+    if promotion == 0 && (start > 0 || tenure[0].version == 1) { return None; }
+    Some(&tenure[..=promotion])
+}
+
+fn compact_leave(note: &LeaveNote, promotion: Option<&Roster>) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&LeaveNote {
+        group: note.group, dev: note.dev, version: note.version, t: note.t, sig: note.sig,
+        rosters: promotion.into_iter().cloned().collect(),
+    })?)
 }
 
 /// Leaves `gid` only while `admission` (from [`Inner::take_joined_new`]) is still the last time this device was let into it, checked
@@ -2455,9 +2928,12 @@ fn leave_if(inner: &Arc<Inner>, gid: GroupId, admission: Option<u64>) -> Result<
     }
     let me = inner.device.public();
     // Every member is equal: a device that is the only admin of an older group makes the others admins first, then leaves.
-    let legacy = inner.groups.saved.lock().unwrap().get(&gid).is_some_and(|g| g.chain.head().is_admin(&me) && g.chain.head().members.iter().any(|m| !m.admin));
+    let promotion_needed = inner.groups.saved.lock().unwrap().get(&gid).is_some_and(|g| {
+        let h = g.chain.head();
+        h.is_admin(&me) && h.members.iter().any(|m| !m.admin)
+    });
     let _ = inner.equalize(gid);
-    let (note, admins) = {
+    let (note, admins, proof_archive) = {
         let mut s = inner.groups.saved.lock().unwrap();
         if !last() {
             return Ok(json!({"ok": true, "kept": true}));
@@ -2469,12 +2945,16 @@ fn leave_if(inner: &Arc<Inner>, gid: GroupId, admission: Option<u64>) -> Result<
             bail!("this device cannot leave yet: it is still being set up for this group; try again in a minute");
         }
         let mut note = LeaveNote::sign(&inner.device, gid, head.version, now_ms());
-        if legacy {
-            note.rosters = g.chain.rosters().to_vec();
-        }
+        // Legacy promotions may need a catch-up after the leaver has forgotten this
+        // group. The local retry queue retains signed public history, without any keys.
+        // Only the target's promotion or its missing pages are serialized for transport.
+        let proof_archive = if promotion_needed {
+            note.rosters.extend_from_slice(g.chain.rosters());
+            Some(serde_json::to_value(&g.proof_history)?)
+        } else { None };
         s.groups.retain(|x| x.id() != gid);
         inner.groups.save(&s)?;
-        (note, admins)
+        (note, admins, proof_archive)
     };
     inner.forget_group(gid);
     inner.clear_joining(&gid);
@@ -2483,7 +2963,7 @@ fn leave_if(inner: &Arc<Inner>, gid: GroupId, admission: Option<u64>) -> Result<
         // The admins stay reachable for this device's own requests until the note is taken (they may still list this device as a
         // member for a moment, but a device that dropped the group is not one for long).
         let targets = admins.iter().map(|m| NoticeTarget { dev: m.dev, rid: m.rid }).collect();
-        inner.owe_notices(vec![NewNotice { kind: NoticeKind::Leave, group: gid, targets, delay_ms: 0, note: Some(note), joined: None, info: None }]);
+        inner.owe_notices(vec![NewNotice { kind: NoticeKind::Leave, group: gid, targets, delay_ms: 0, note: Some(note), joined: None, info: proof_archive }]);
     }
     inner.note("Left a group");
     Ok(json!({"ok": true}))
@@ -2634,13 +3114,35 @@ impl Inner {
         let now = self.code_now();
         {
             let mut q = self.groups.notices.lock().unwrap();
-            for n in items {
+            for mut n in items {
+                if n.kind == NoticeKind::Roster && q.items().iter().any(|old| {
+                    pushes_rosters(old) && old.group == n.group && old.targets.first() == n.targets.first()
+                }) {
+                    n.info = Some(json!({"push_rosters": true}));
+                }
                 q.add(n, now);
             }
             if let Err(e) = q.save(&self.groups.notices_file) {
                 self.note(format!("Could not save the group notices: {e}"));
             }
         }
+        self.refresh_departing();
+        self.groups.notices_wake.notify_one();
+    }
+
+    /// Repeated cursorless pulls must keep the existing retry schedule and notice ID.
+    fn restore_notice(&self, group: GroupId, target: NoticeTarget, kind: NoticeKind) {
+        let mut q = self.groups.notices.lock().unwrap();
+        let pending = q.items().iter().find(|n| n.group == group && n.kind == kind && n.targets.first() == Some(&target));
+        if pending.is_some_and(|n| kind != NoticeKind::Roster || pushes_rosters(n)) {
+            return;
+        }
+        let joined = pending.and_then(|n| n.joined.clone());
+        let info = (kind == NoticeKind::Roster).then(|| json!({"push_rosters": true}));
+        q.add(NewNotice { kind, group, targets: vec![target], delay_ms: 0,
+            note: None, joined, info }, self.code_now());
+        self.save_notices(&q);
+        drop(q);
         self.refresh_departing();
         self.groups.notices_wake.notify_one();
     }
@@ -2733,56 +3235,132 @@ impl Inner {
         if matches!(n.kind, NoticeKind::JoinAsk | NoticeKind::JoinAnswer | NoticeKind::JoinDecided) {
             return self.send_join_notice(n).await;
         }
-        if n.kind == NoticeKind::Leave {
-            let Some(body) = n.note.as_ref().and_then(|note| serde_json::to_vec(note).ok()) else { return NoticeOutcome::NotNeeded };
-            let mut all_unlisted = !n.targets.is_empty();
-            for t in &n.targets {
-                if self.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let d = t.dev.to_string();
-                let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
-                match self.net.group_request(&d, linked, PATH_GROUP_LEAVE, body.clone()).await {
-                    Ok(_) => return NoticeOutcome::Taken,
-                    Err(e) => all_unlisted &= e.downcast_ref::<cache_rns::Unlisted>().is_some(),
+        let mut all_unlisted = !n.targets.is_empty();
+        for target in &n.targets {
+            if self.stop.load(Ordering::Relaxed) { return NoticeOutcome::Failed; }
+            let peer = target.dev.to_string();
+            let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == peer);
+            match self.send_notice_to(n, target, &peer, linked).await {
+                Ok(true) => return NoticeOutcome::Taken,
+                Ok(false) => return NoticeOutcome::NotNeeded,
+                Err(e) => {
+                    all_unlisted &= e.downcast_ref::<cache_rns::Unlisted>().is_some();
+                    self.groups.notices_err.lock().unwrap().insert(n.id, format!("{e:#}"));
                 }
             }
-            return if all_unlisted { NoticeOutcome::Unlisted } else { NoticeOutcome::Failed };
         }
-        let Some(target) = n.targets.first() else { return NoticeOutcome::NotNeeded };
-        let built: Option<(&'static str, Vec<u8>)> = {
-            let s = self.groups.saved.lock().unwrap();
-            s.get(&n.group).and_then(|g| {
-                let head = g.chain.head();
-                let listed = head.member(&target.dev).is_some();
+        if all_unlisted && matches!(n.kind, NoticeKind::Gone | NoticeKind::Leave) {
+            NoticeOutcome::Unlisted
+        } else {
+            NoticeOutcome::Failed
+        }
+    }
+
+    async fn send_notice_to(&self, n: &notices::Notice, target: &NoticeTarget, peer: &str, linked: bool) -> Result<bool> {
+        let Some((path, body)) = self.notice_body(n, target) else { return Ok(false) };
+        if pushes_rosters(n) {
+            if n.joined.is_some() {
+                // Preserve a coalesced member's name hint before the receiver adopts that admission.
+                self.net.group_request(peer, linked, path, body).await?;
+            }
+            self.push_notice_suffix(n, target, peer, linked).await?;
+            return Ok(true);
+        }
+        if let Err(e) = self.net.group_request(peer, linked, path, body).await {
+            // A new receiver pulls its own missing history. A legacy receiver reports
+            // UnknownBase on a short push, and a promoted member cannot pull from a
+            // leaver that has already discarded its group. Drive those transfers here.
+            let why = e.to_string();
+            if !why.contains("UnknownBase") || why.contains(CATCHUP_REQUESTED)
+                || !matches!(n.kind, NoticeKind::Gone | NoticeKind::Key | NoticeKind::Leave) { return Err(e); }
+            self.push_notice_suffix(n, target, peer, linked).await?;
+            if n.kind != NoticeKind::Gone {
+                let Some((path, body)) = self.notice_body(n, target) else { return Ok(false) };
+                self.net.group_request(peer, linked, path, body).await?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Ask a receiver for its own signed base before sending any history. Old builds
+    /// return their last sixteen rosters. New ones return small version/hash hints.
+    async fn push_notice_suffix(&self, n: &notices::Notice, target: &NoticeTarget, peer: &str, linked: bool) -> Result<()> {
+        let mut q = Query { group: hex(&n.group), have: Some(RosterCursor { version: u64::MAX, hash: String::new() }),
+            page: true, oldest: None, through: None };
+        let reply = self.net.group_request(peer, linked, PATH_GROUP_ROSTER, serde_json::to_vec(&q)?).await?;
+        if reply.len() > SINGLE_ROSTER_BYTES { bail!("the notice cursor reply exceeds the transfer limit"); }
+        let known: Rosters = serde_json::from_slice(&reply)?;
+        if known.more || known.bases.len() > MAX_ROSTER_BASE_HINTS || (!known.bases.is_empty() && !known.rosters.is_empty()) {
+            bail!("inconsistent notice cursor reply");
+        }
+        let bases: Vec<_> = known.rosters.iter().rev().take(MAX_ROSTER_BASE_HINTS).map(RosterCursor::of).chain(known.bases).collect();
+        let legacy_tip = known.rosters.last();
+        if let Some(tip) = legacy_tip {
+            if tip.group != n.group { bail!("legacy cursor names another group"); }
+            tip.verify_alone().context("invalid legacy roster tip")?;
+        }
+        q.have = None;
+        let archived: BTreeMap<u64, Proofs> = if n.kind == NoticeKind::Leave {
+            n.info.as_ref().map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default()
+        } else { BTreeMap::new() };
+        loop {
+            if self.stop.load(Ordering::Relaxed) { bail!("closing"); }
+            let page = if let Some(note) = n.note.as_ref().filter(|_| n.kind == NoticeKind::Leave) {
+                let history = promotion_history(note, &target.dev).ok_or_else(|| anyhow!("no pending promotion for that device"))?;
+                notice_page(&mut q, &bases, legacy_tip, history, |rows| {
+                    let mut out = Proofs::default();
+                    for row in rows {
+                        if let Some(p) = archived.get(&row.version) { out.append(p.clone()); }
+                    }
+                    out
+                })?
+            } else {
+                // Recheck authorization and the pinned branch for every page.
+                let saved = self.groups.saved.lock().unwrap();
+                let g = saved.get(&n.group).ok_or_else(|| anyhow!("no such group"))?;
+                let listed = g.chain.head().member(&target.dev).is_some();
                 match n.kind {
-                    NoticeKind::Roster if listed => serde_json::to_vec(&Notice { group: hex(&n.group), version: head.version, joined: n.joined.clone().map(|(dev, name)| Joined { dev, name }) }).ok().map(|b| (PATH_GROUP_NOTICE, b)),
-                    NoticeKind::Key if listed => {
-                        let key = g.keys.for_chain(head.epoch, &g.chain)?;
-                        serde_json::to_vec(&KeyBody { group: hex(&n.group), rosters: g.chain.rosters().to_vec(), epoch: None, key: Some(key), removed: n.info.as_ref().and_then(|i| i.get("removed")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(), proofs: g.proofs_for(g.chain.rosters()) }).ok().map(|b| (PATH_GROUP_KEY, b))
-                    }
+                    NoticeKind::Key | NoticeKind::Roster if listed => notice_page(&mut q, &bases, legacy_tip, g.chain.rosters(), |rows| g.proofs_for(rows))?,
                     NoticeKind::Gone if !listed => {
-                        let rosters = farewell(g, &target.dev)?;
-                        serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters: rosters.to_vec(), proofs: farewell_proofs(g, rosters, rosters) }).ok().map(|b| (PATH_GROUP_GONE, b))
+                        let run = farewell(g, &target.dev).ok_or_else(|| anyhow!("no such removal"))?;
+                        notice_page(&mut q, &bases, legacy_tip, run, |rows| farewell_proofs(g, run, rows))?
                     }
-                    _ => None,
+                    _ => bail!("the target's membership changed"),
                 }
-            })
-        };
-        let Some((path, body)) = built else { return NoticeOutcome::NotNeeded };
-        let d = target.dev.to_string();
-        let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == d);
-        match self.net.group_request(&d, linked, path, body).await {
-            Ok(_) => NoticeOutcome::Taken,
-            Err(e) => {
-                self.groups.notices_err.lock().unwrap().insert(n.id, format!("{e:#}"));
-                if n.kind == NoticeKind::Gone && e.downcast_ref::<cache_rns::Unlisted>().is_some() {
-                    NoticeOutcome::Unlisted
-                } else {
-                    NoticeOutcome::Failed
-                }
-            }
+            };
+            let Some(page) = page else { return Ok(()) };
+            // Original and new receivers both apply these signed Rosters2 pages
+            // against their trusted parent, dropping a group only upon actual removal.
+            self.net.group_request(peer, linked, PATH_GROUP_GONE, page).await?;
         }
+    }
+
+    fn notice_body(&self, n: &notices::Notice, target: &NoticeTarget) -> Option<(&'static str, Vec<u8>)> {
+        if n.kind == NoticeKind::Leave {
+            let note = n.note.as_ref()?;
+            let promotion = promotion_history(note, &target.dev).and_then(|rs| rs.last());
+            return compact_leave(note, promotion).ok().map(|body| (PATH_GROUP_LEAVE, body));
+        }
+        let s = self.groups.saved.lock().unwrap();
+        s.get(&n.group).and_then(|g| {
+            let head = g.chain.head();
+            let listed = head.member(&target.dev).is_some();
+            match n.kind {
+                NoticeKind::Roster if listed => serde_json::to_vec(&Notice { group: hex(&n.group), version: head.version, joined: n.joined.clone().map(|(dev, name)| Joined { dev, name }) }).ok().map(|b| (PATH_GROUP_NOTICE, b)),
+                NoticeKind::Key if listed => {
+                    let mut key = g.keys.for_chain(head.epoch, &g.chain)?;
+                    key.roster_hash = head.hash();
+                    let rosters = std::slice::from_ref(head);
+                    serde_json::to_vec(&KeyBody { group: hex(&n.group), rosters: rosters.to_vec(), epoch: None, held: None, key: Some(key), removed: n.info.as_ref().and_then(|i| i.get("removed")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(), proofs: g.proofs_for(rosters) }).ok().map(|b| (PATH_GROUP_KEY, b))
+                }
+                NoticeKind::Gone if !listed => {
+                    let authorized = farewell(g, &target.dev)?;
+                    let rosters = removal_suffix(authorized);
+                    serde_json::to_vec(&Rosters2 { group: hex(&n.group), rosters: rosters.to_vec(), proofs: farewell_proofs(g, authorized, rosters) }).ok().map(|b| (PATH_GROUP_GONE, b))
+                }
+                _ => None,
+            }
+        })
     }
 
     /// Deletes what this device kept of a group that is gone from it: its positions folder, what happened to its members, and the
@@ -2826,7 +3404,7 @@ impl Inner {
                 }
                 // The rosters first: the key is bound to the newest, and the sender must be listed there.
                 if !b.rosters.is_empty() && self.groups.saved.lock().unwrap().get(&gid).is_some() {
-                    self.adopt_rosters(gid, &b.rosters, &b.proofs)?;
+                    self.adopt_notice_rosters(gid, asker, &b.rosters, &b.proofs)?;
                 }
                 let mut s = self.groups.saved.lock().unwrap();
                 let g = s.get_mut(&gid).ok_or_else(|| anyhow!("no such group"))?;
@@ -2844,13 +3422,37 @@ impl Inner {
                 let epoch = b.epoch.ok_or_else(|| anyhow!("epoch is required"))?;
                 let s = self.groups.saved.lock().unwrap();
                 let g = s.get(&gid).ok_or_else(|| anyhow!("unknown group"))?;
-                if g.chain.head().member(&asker).is_none() {
-                    bail!("not a member of that group");
-                }
+                let head = g.chain.head();
+                let member = head.member(&asker).ok_or_else(|| anyhow!("not a member of that group"))?;
                 if !g.member_in_epoch(&asker, epoch) {
                     bail!("not a member in that epoch");
                 }
-                let key = g.keys.for_chain(epoch, &g.chain).ok_or_else(|| anyhow!("no key for that epoch"))?;
+                let mut key = g.keys.for_chain(epoch, &g.chain).ok_or_else(|| anyhow!("no key for that epoch"))?;
+                if let Some(held) = b.held {
+                    // A compact admission can begin after this key was made. Rebind only when
+                    // both devices have the exact same roster in the requested epoch.
+                    if let Some(tip) = g.chain.at_version(held.tip.version).filter(|r| {
+                        r.epoch == epoch && held.first <= r.version && hex(&r.hash()) == held.tip.hash
+                    }) {
+                        let shared = held.first..=tip.version;
+                        if !g.chain.by_hash(&key.roster_hash).is_some_and(|r| shared.contains(&r.version)) {
+                            key.roster_hash = tip.hash();
+                        }
+                    }
+                } else if head.epoch == epoch {
+                    // An original receiver keeps at most sixteen rosters and sends no
+                    // cursor. Its verified current head always survives that trim.
+                    key.roster_hash = head.hash();
+                    let rs = g.chain.rosters();
+                    if head.version > 1 && rs.iter().rev().nth(1).is_none_or(|parent| parent.epoch == epoch) {
+                        // A receiver still at an earlier version of this epoch cannot
+                        // use the head binding yet. The compact durable grant can
+                        // negotiate its missing signed suffix after UnknownBase.
+                        let target = NoticeTarget { dev: asker, rid: member.rid };
+                        drop(s);
+                        self.restore_notice(gid, target, NoticeKind::Key);
+                    }
+                }
                 Ok(serde_json::to_vec(&json!({"key": key}))?)
             }
         }
@@ -2864,20 +3466,22 @@ impl Inner {
             let me = inner.device.public();
             for wait in FETCH_RETRY_SECS {
                 tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                let (epoch, devs) = {
+                let (epoch, devs, body) = {
                     let s = inner.groups.saved.lock().unwrap();
                     let Some(g) = s.get(&gid) else { return };
                     let h = g.chain.head();
                     if inner.stop.load(Ordering::Relaxed) || g.keys.get(h.epoch).is_some() {
                         return;
                     }
-                    (h.epoch, h.members.iter().filter(|m| m.dev != me).map(|m| m.dev).collect::<Vec<_>>())
+                    let held = KeyRange { first: g.chain.rosters()[0].version, tip: RosterCursor { version: h.version, hash: hex(&h.hash()) } };
+                    let request = KeyBody { group: hex(&gid), rosters: Vec::new(), epoch: Some(h.epoch), held: Some(held), key: None, removed: Vec::new(), proofs: Proofs::default() };
+                    let Ok(body) = serde_json::to_vec(&request) else { return };
+                    (h.epoch, h.members.iter().filter(|m| m.dev != me).map(|m| m.dev).collect::<Vec<_>>(), body)
                 };
                 for peer in devs {
                     let dev = peer.to_string();
                     let linked = inner.saved.lock().unwrap().peers.iter().any(|p| p.id == dev);
-                    let Ok(body) = serde_json::to_vec(&KeyBody { group: hex(&gid), rosters: Vec::new(), epoch: Some(epoch), key: None, removed: Vec::new(), proofs: Proofs::default() }) else { return };
-                    let Ok(reply) = inner.net.group_request(&dev, linked, PATH_GROUP_KEY, body).await else { continue };
+                    let Ok(reply) = inner.net.group_request(&dev, linked, PATH_GROUP_KEY, body.clone()).await else { continue };
                     #[derive(Deserialize)]
                     struct Reply {
                         key: GroupKey,
