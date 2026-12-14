@@ -578,7 +578,10 @@ class AppState extends ChangeNotifier {
   /// activated; the previous model (if any) stays active.
   Future<void> activate(ModelEntry entry, {bool keepNetwork = false}) async {
     if (loading != null || isUnsupported(entry)) return;
-    if (!keepNetwork && network.selected != null) await network.choose(null);
+    if (!keepNetwork && network.selected != null) {
+      await network.choose(null);
+      if (active?.path == entry.path) return;
+    }
     final previous = active;
     resting = null;
     _clearHeld();

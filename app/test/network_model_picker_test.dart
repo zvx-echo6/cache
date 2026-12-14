@@ -24,6 +24,23 @@ class _PickerClient extends NetworkClient {
 }
 
 void main() {
+  testWidgets('a loaded local model can be chosen from a network model without reloading it', (tester) async {
+    final network = NetworkModels(tokens: MemoryTokenStore(), client: _PickerClient.new);
+    final app = AppState(network: network, memory: () async => null);
+    addTearDown(app.dispose);
+    final local = ModelEntry(path: '/models/local.gguf', size: 1024);
+    app.models = [local];
+    app.active = local;
+    await network.connect('host', '');
+    await network.choose(network.models.first);
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: ModelsScreen(app: app, memory: 8 << 30)));
+    await tester.scrollUntilVisible(find.text('local'), 200);
+    await tester.tap(find.text('local'));
+    await tester.pumpAndSettle();
+    expect(network.selected, null);
+    expect(app.active, same(local));
+    expect(app.loadError, null);
+  });
   testWidgets(
     'Ask opens Models in one tap and selecting a network model returns to Ask',
     (tester) async {

@@ -325,6 +325,7 @@ class _AskScreenState extends State<AskScreen> {
   /// The model name's menu: the model and the memory it takes, Switch model, Unload (frees the memory), Manage models.
   Future<void> _modelMenu() async {
     final app = widget.app;
+    if (app.network.selected != null) { _openModels(); return; }
     final choice = await showFittedSheet<String>(
       context: context,
       showDragHandle: true,

@@ -172,6 +172,8 @@ void main() {
           final j = jsonDecode(r.body) as Map;
           expect(j['tools'], [networkTestTool]);
           expect(j.containsKey('enable_thinking'), false);
+      expect(j.containsKey('max_tokens'), false);
+      expect(j.containsKey('temperature'), false);
           expect(j.containsKey('rag'), false);
           expect(r.body, isNot(contains('secret-test-key')));
           return completion(toolMessage());
@@ -186,6 +188,8 @@ void main() {
           'tools': [networkTestTool],
           'enable_thinking': false,
           'rag': 'forbidden',
+          'max_tokens': 2048,
+          'temperature': 0.7,
         },
         stream: false,
       ).toList();

@@ -2,7 +2,7 @@
 
 Cache uses OpenAI-compatible `/models` and `/chat/completions` endpoints. A bare server address uses `/v1/`; an explicit base path is preserved, including Open WebUI's `/api/`. HTTP is supported for user-selected local servers. Redirects are refused so an API key cannot follow a redirect to another host. mDNS discovery is deferred.
 
-The device's existing Ask tool loop owns tools, searches and citation checks. Only the selected model's compute runs upstream. Requests contain messages, Cache's tool schemas and standard generation options. No provider-side files, knowledge bases or tools are requested. Questions and matching source snippets leave the device for the selected server; the connection form states this before connecting.
+The device's existing Ask tool loop owns tools, searches and citation checks. Only the selected model's compute runs upstream. Requests contain messages, Cache's tool schemas and tool choice. The server's generation defaults apply; implementation-specific token-limit and sampling options are omitted so they cannot reject an otherwise tool-capable model. No provider-side files, knowledge bases or tools are requested. Questions and matching source snippets leave the device for the selected server; the connection form states this before connecting.
 
 Every listed model receives exactly one non-streaming test request with `cache_tool_check(value: "cache")`. A valid function call needs a nonempty call ID, the expected function name and JSON arguments matching that schema. Text answers, invalid arguments and tool request rejections leave the model ineligible. There is no substitution for an unsupported model.
 

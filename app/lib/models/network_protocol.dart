@@ -136,7 +136,6 @@ class NetworkClient {
       ],
       'tools': [networkTestTool],
       'tool_choice': 'required',
-      'max_tokens': 128,
     }, stream: false).toList();
     final calls = replies.last.message['tool_calls'];
     if (calls is! List || calls.length != 1) return false;
@@ -191,8 +190,10 @@ class NetworkClient {
             )
             as Map<String, dynamic>;
     try {
-      // Only protocol fields used by Cache; no provider-side knowledge, RAG,
-      // server tools, or local llama.cpp extensions can leak into this request.
+      // Keep the cross-server request minimal. Token-limit and sampling options
+      // vary between implementations/models; server defaults apply. Eligibility
+      // must depend on a tool call, not an unrelated generation option.
+      // No provider-side knowledge, RAG or local llama.cpp extensions are sent.
       final body = <String, dynamic>{
         'model': model,
         'stream': stream,
@@ -200,9 +201,6 @@ class NetworkClient {
           'messages',
           'tools',
           'tool_choice',
-          'max_tokens',
-          'temperature',
-          'top_p',
         ])
           if (request.containsKey(k)) k: request[k],
       };

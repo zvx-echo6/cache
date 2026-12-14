@@ -268,7 +268,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
 
   Widget _tile(BuildContext context, ModelEntry m) {
     final k = context.t;
-    final isActive = app.active?.path == m.path;
+    final isActive = app.network.selected == null && app.active?.path == m.path;
     final isLoading = app.loading?.path == m.path;
     final unsupported = app.isUnsupported(m);
     String status;
