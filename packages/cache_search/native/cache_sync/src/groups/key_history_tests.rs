@@ -1,5 +1,7 @@
 use super::*;
 use cache_store::keys::SecretKey;
+#[path = "fork_replay_tests.rs"]
+mod fork_replay_tests;
 #[path = "roster_page_tests.rs"]
 mod roster_page_tests;
 use std::path::Path;
@@ -257,12 +259,12 @@ fn former_member_can_fetch_its_removal_proof_a_thousand_changes_later() {
     assert!(serde_json::from_slice::<Value>(&bytes).unwrap().get("key").is_none());
     host.close();
 
-    // A third member learns the removal first. It must wait for the resolved branch
-    // instead of adopting an intermediate roster that gives back the old membership.
+    // A third member follows the longer concurrent branch first. Only the admin who
+    // signed the losing removal replays it. The observer then verifies that successor.
     let observer = engine(&observer_dir);
     observer.inner.adopt_rosters(id, &original.rosters, &original.proofs).unwrap();
-    assert!(observer.inner.adopt_rosters(id, &concurrent, &approvals).is_err());
-    assert_eq!(head(&observer, id), *original.rosters.last().unwrap());
+    assert!(observer.inner.adopt_rosters(id, &concurrent, &approvals).unwrap());
+    assert_eq!(head(&observer, id), *concurrent.last().unwrap());
     observer.inner.adopt_rosters(id, &got.rosters, &got.proofs).unwrap();
     assert_eq!(head(&observer, id), removal);
     observer.close();
@@ -345,7 +347,8 @@ fn catch_up_includes_removal_and_rejects_a_roster_signed_by_the_former_admin() {
     let unauthorized = current.next(&current.name, current.epoch, current.members.clone(), &departing, current.t + 1);
     let error = stale.inner.adopt_rosters(id, &[unauthorized], &Proofs::default()).unwrap_err();
     assert!(error.to_string().contains("NotAdmin"), "{error}");
-    assert!(stale.inner.adopt_rosters(id, &[concurrent], &Proofs::default()).unwrap_err().to_string().contains("NotAdmin"));
+    // The old parent did authorize this signature. Its much shorter fork loses.
+    assert!(!stale.inner.adopt_rosters(id, &[concurrent], &Proofs::default()).unwrap());
     assert_eq!(head(&stale, id), current);
     stale.close();
 }

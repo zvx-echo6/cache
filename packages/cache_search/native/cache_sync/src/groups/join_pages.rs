@@ -229,7 +229,6 @@ impl Inner {
                     let saved = self.groups.saved.lock().unwrap();
                     let g = saved.get(&page.group).ok_or_else(|| anyhow!("the returning membership is no longer held"))?;
                     if held_pages.is_none() { held_pages = Some(RosterPages::new(g, first)?); }
-                    held_pages.as_mut().expect("started").revoked.extend(g.revoked_admins_on_fork(&got.rosters));
                     got.rosters.iter().take_while(|r| g.chain.at_version(r.version).is_some_and(|held| held.hash() == r.hash())).count()
                 };
                 held_pages.as_mut().expect("started").take(&mut got, known, !self.approvals_lax())?;

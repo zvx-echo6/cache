@@ -7,7 +7,7 @@ use crate::ops::PendingOp;
 use crate::roster::{Chain, GroupId, Merge, Roster, RosterError, NAME_MAX};
 use cache_store::keys::PublicKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -180,27 +180,9 @@ impl GroupState {
         }
     }
 
-    /// Previous admin memberships that ended on the local side of this fork.
-    pub fn revoked_admins_on_fork(&self, rosters: &[Roster]) -> HashSet<(PublicKey, u64)> {
-        // A longer fork may reach back before a removal. A membership we already know
-        // ended cannot authorize a replacement branch, even when its old parent lists it.
-        let mut revoked = HashSet::new();
-        let head = self.chain.head();
-        if let Some(child) = rosters.get(self.chain.first_unseen(rosters)).filter(|c| c.version <= head.version) {
-            for r in self.chain.rosters().iter().rev().take_while(|r| r.version >= child.version.saturating_sub(1)) {
-                for m in &r.members {
-                    if m.admin && !head.member(&m.dev).is_some_and(|current| current.added_at == m.added_at && current.admin) {
-                        revoked.insert((m.dev, m.added_at));
-                    }
-                }
-            }
-        }
-        revoked
-    }
-
     /// Validate a peer's suffix before updating either the chain or its archived evidence.
     /// Return discarded proofs with the lost operations, for an admin reapplying them.
-    pub fn merge_rosters(&mut self, rosters: &[Roster], incoming: &Proofs, require_approval: bool, revoked: &HashSet<(PublicKey, u64)>) -> Result<(Merge, Proofs), RosterError> {
+    pub fn merge_rosters(&mut self, rosters: &[Roster], incoming: &Proofs, require_approval: bool) -> Result<(Merge, Proofs), RosterError> {
         let mut available = self.proofs.clone();
         available.approvals.extend_from_slice(&incoming.approvals);
         available.leaves.extend_from_slice(&incoming.leaves);
@@ -209,9 +191,6 @@ impl GroupState {
         let mut first = None;
         let mut archive = BTreeMap::new();
         let merged = self.chain.merge_checked(rosters, |history, child| {
-            if history.last().and_then(|r| r.member(&child.by)).is_some_and(|m| revoked.contains(&(m.dev, m.added_at))) {
-                return Err(RosterError::NotAdmin);
-            }
             first.get_or_insert(child.version);
             match indexed.witnesses_in(history, child) {
                 Ok(p) if !p.is_empty() => { archive.insert(child.version, p); }

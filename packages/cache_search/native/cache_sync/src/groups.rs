@@ -800,13 +800,12 @@ struct Notice {
 }
 
 /// Validate multi-page input against a trusted local parent before retaining the next page.
-/// Adopt the complete run only once: an intermediate fork may still list a revoked admin.
+/// Compare a competing branch against the local head only after receiving its advertised endpoint.
 struct RosterPages {
     history: Vec<Roster>,
     start: usize,
     proofs: Proofs,
     recent: Proofs,
-    revoked: HashSet<(PublicKey, u64)>,
 }
 
 impl RosterPages {
@@ -816,7 +815,7 @@ impl RosterPages {
         let history = g.chain.rosters();
         let start = history.partition_point(|r| r.version <= base.version);
         Ok(Self { history: history[..start].to_vec(), start, proofs: Proofs::default(),
-            recent: g.proofs.clone(), revoked: HashSet::new() })
+            recent: g.proofs.clone() })
     }
 
     fn take(&mut self, page: &mut Rosters, held_prefix: usize, strict: bool) -> Result<()> {
@@ -832,9 +831,6 @@ impl RosterPages {
                 continue;
             }
             child.verify(Some(parent))?;
-            if parent.member(&child.by).is_some_and(|m| self.revoked.contains(&(m.dev, m.added_at))) {
-                bail!("a removed admin signed the roster page");
-            }
             match available.witnesses_in(&self.history, &child) {
                 Ok(witnesses) => self.proofs.append(witnesses),
                 Err(e) if strict => return Err(e.into()),
@@ -1125,10 +1121,6 @@ fn farewell_proofs(g: &GroupState, authorized: &[Roster], missing: &[Roster]) ->
     out.leaves.extend(prefix.leaves.into_iter().filter(|l| l.version < end && devs.contains(&l.dev)));
     out.consents.extend(prefix.consents.into_iter().filter(|c| out.approvals.iter().any(|a| a.req == c.req && a.dev == Some(c.dev))));
     out
-}
-
-fn restores_revoked_membership(roster: &Roster, revoked: &HashSet<(PublicKey, u64)>) -> bool {
-    !revoked.is_empty() && roster.members.iter().any(|m| revoked.contains(&(m.dev, m.added_at)))
 }
 
 /// The group calls (the call arms in `SyncEngine::call`).
@@ -1685,7 +1677,6 @@ impl Inner {
                 let saved = self.groups.saved.lock().unwrap();
                 let g = saved.get(&group).ok_or_else(|| anyhow!("no such group"))?;
                 if pages.is_none() { pages = Some(RosterPages::new(g, first)?); }
-                pages.as_mut().expect("started").revoked.extend(g.revoked_admins_on_fork(&got.rosters));
                 got.rosters.iter().take_while(|r| g.chain.at_version(r.version).is_some_and(|held| held.hash() == r.hash())).count()
             };
             let staged = pages.as_mut().expect("started");
@@ -1721,25 +1712,20 @@ impl Inner {
         }
         let done = {
             let mut s = self.groups.saved.lock().unwrap();
-            let original = s.get_mut(&group).ok_or_else(|| anyhow!("no such group"))?;
+            let g = s.get_mut(&group).ok_or_else(|| anyhow!("no such group"))?;
             if partial {
-                let head = original.chain.head();
+                let head = g.chain.head();
                 let Some(member) = head.member(&me) else { return Ok(false) };
                 if !rosters.first().is_some_and(|r| r.parent == head.hash())
                     || !rosters.iter().all(|r| r.member(&me).is_some_and(|m| m.added_at == member.added_at)) {
                     return Ok(false);
                 }
             }
-            let revoked = original.revoked_admins_on_fork(rosters);
-            // A concurrent branch may still list a removed admin. The signer can replay
-            // its proven removal, but the intermediate membership must never become live.
-            let mut staged = (!revoked.is_empty()).then(|| original.clone());
-            let g = staged.as_mut().unwrap_or(original);
             let before: HashMap<PublicKey, [u8; 64]> = g.chain.head().members.iter().map(|m| (m.dev, m.rid)).collect();
             let before_name = g.chain.head().name.clone();
             // Every change that needs another member's yes is adopted only with its proof (what this device holds, and what came
             // with the rosters).
-            let (merged, mut discarded) = g.merge_rosters(rosters, proofs, !self.approvals_lax(), &revoked).map_err(|e| {
+            let (merged, discarded) = g.merge_rosters(rosters, proofs, !self.approvals_lax()).map_err(|e| {
                 let message = format!("the member list does not check out: {e}");
                 anyhow!(e).context(message)
             })?;
@@ -1747,9 +1733,6 @@ impl Inner {
                 return Ok(false);
             }
             if g.chain.head().member(&me).is_none() {
-                if restores_revoked_membership(g.chain.head(), &revoked) {
-                    bail!("the member list would restore a removed admin");
-                }
                 // Removed: the group goes, and what was kept for it.
                 // Who took this device out (the member that signed the roster without it), and from what group: kept for the notification.
                 let (by, name) = (g.chain.head().by.to_string(), g.chain.head().name.clone());
@@ -1772,29 +1755,13 @@ impl Inner {
                 return Ok(true);
             }
             g.keys.drop_unbound(&g.chain);
-            let adopted = g.chain.head().clone();
-            // What this device had done on the branch that lost is applied on the winner (by an admin; others' ops are theirs to redo).
-            g.pending.extend(merged.lost_ops.into_iter().filter(|o| o.by == me));
-            let mut reapplied = None;
-            if !g.pending.is_empty() && adopted.is_admin(&me) {
-                let ops = std::mem::take(&mut g.pending);
-                discarded.append(g.proofs.clone());
-                reapplied = self.commit_ops(g, &ops, &merged.removed, Some(&discarded))?;
-            } else if !adopted.is_admin(&me) {
-                g.pending.clear();
-            }
+            let reapplied = self.reapply_local_ops(g, merged, discarded)?;
             let head = g.chain.head();
-            if restores_revoked_membership(head, &revoked) {
-                bail!("the member list would restore a removed admin");
-            }
             let joined = head.members.iter().map(|m| m.dev).filter(|d| *d != me && !before.contains_key(d)).collect();
             let left = before.iter().filter(|(d, _)| **d != me && head.member(d).is_none()).map(|(d, r)| (*d, *r)).collect();
             let need_key = g.chain.head().epoch > 0 && g.keys.get(g.chain.head().epoch).is_none();
             let renamed = (g.chain.head().name != before_name).then(|| (before_name.clone(), g.chain.head().by));
             let done = Done { joined, left, version: g.chain.head().version, reapplied, need_key, renamed };
-            if let Some(verified) = staged {
-                *original = verified;
-            }
             self.groups.save(&s)?;
             done
         };
@@ -2138,20 +2105,24 @@ impl Inner {
         let group = head.group;
         let new;
         let took;
+        let mut reapplied = None;
         {
             let mut s = self.groups.saved.lock().unwrap();
             new = s.get(&group).is_none();
             match s.get_mut(&group) {
                 Some(g) => {
-                    let revoked = g.revoked_admins_on_fork(chain.rosters());
-                    if restores_revoked_membership(head, &revoked) {
-                        bail!("the member list would restore a removed admin");
-                    }
-                    let (merged, _) = g.merge_rosters(chain.rosters(), &add.proofs, !self.approvals_lax(), &revoked).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
+                    // Validate the entire admission before updating the held group: a
+                    // key from a losing fork can be valid in that offer alone.
+                    let mut candidate = g.clone();
+                    let (merged, discarded) = candidate.merge_rosters(chain.rosters(), &add.proofs, !self.approvals_lax()).map_err(|e| anyhow!("the member list does not check out: {e}"))?;
                     if merged.adopted {
-                        g.keys.drop_unbound(&g.chain);
+                        candidate.keys.drop_unbound(&candidate.chain);
                     }
-                    g.keys.accept(add.key, &g.chain).map_err(|e| anyhow!("the group key was refused: {e}"))?;
+                    candidate.keys.accept(add.key, &candidate.chain).map_err(|e| anyhow!("the group key was refused: {e}"))?;
+                    if merged.adopted {
+                        reapplied = self.reapply_local_ops(&mut candidate, merged, discarded)?;
+                    }
+                    *g = candidate;
                 }
                 None => {
                     // New to the group: the roster that added this device, and every one after it, is checked as every member checks a
@@ -2180,7 +2151,11 @@ impl Inner {
             took = Took { new, admission: *generation };
         }
         self.learn_names(group, None, &add.names);
-        self.groups_members_changed();
+        if let Some((gone, rotated)) = reapplied {
+            self.finish_change(group, gone, rotated);
+        } else {
+            self.groups_members_changed();
+        }
         self.note("Added to a group");
         Ok((group, took))
     }
@@ -3044,21 +3019,27 @@ impl Inner {
     /// Signs the next roster on `g`'s head with `ops` (and what the winning branch removed), pushes it, and when someone left makes the
     /// key of the new epoch. Nothing changes on an error. The members that went, and whether the key was rotated; `None` when the
     /// operations change nothing (for instance, the only admin leaving).
+    fn reapply_local_ops(&self, g: &mut GroupState, merged: cache_groups::Merge, mut discarded: Proofs) -> Result<Option<(Vec<Member>, bool)>> {
+        let me = self.device.public();
+        if !g.chain.head().is_admin(&me) {
+            g.pending.clear();
+            return Ok(None);
+        }
+        g.pending.extend(merged.lost_ops.into_iter().filter(|o| o.by == me));
+        if g.pending.is_empty() { return Ok(None); }
+        let ops = std::mem::take(&mut g.pending);
+        discarded.append(g.proofs.clone());
+        self.commit_ops(g, &ops, &merged.removed, Some(&discarded))
+    }
+
     fn commit_ops(&self, g: &mut GroupState, ops: &[PendingOp], removed: &[PublicKey], replay_proofs: Option<&Proofs>) -> Result<Option<(Vec<Member>, bool)>> {
         let head = g.chain.head().clone();
         let Some(applied) = apply(&head, ops, removed, &self.device, now_ms()).map_err(|e| anyhow!("could not make the new member list: {e}"))? else {
             return Ok(None);
         };
-        // A replay is a new transition. Its original proof must still authorize it on
-        // the winning branch, and must travel with the new version in future catch-ups.
-        let mut witnesses = Proofs::default();
-        if let Some(proofs) = replay_proofs {
-            match proofs.witnesses_in(g.chain.rosters(), &applied.roster) {
-                Ok(p) => witnesses = p,
-                Err(_) if !self.approvals_lax() => return Ok(None),
-                Err(_) => {}
-            }
-        }
+        // apply() has checked the local operation against the winning parent. Preserve
+        // any evidence that remote readers can use for this new transition.
+        let witnesses = replay_proofs.and_then(|p| p.witnesses_in(g.chain.rosters(), &applied.roster).ok()).unwrap_or_default();
         let gone: Vec<Member> = head.members.iter().filter(|m| applied.roster.member(&m.dev).is_none()).cloned().collect();
         let (mut chain, mut keys) = (g.chain.clone(), g.keys.clone());
         chain.push(applied.roster).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
