@@ -7,6 +7,7 @@ import '../actions/act_core.dart';
 import '../actions/action_registry.dart';
 import '../actions/confirm.dart';
 import '../history/conversation_store.dart';
+import '../history/server_conversation_store.dart';
 import '../history/markdown_export.dart';
 import '../history/titles.dart';
 import '../search/numbering_state.dart';
@@ -352,6 +353,7 @@ class ChatController extends ChangeNotifier {
       numbering = newNumbering?.call();
     }
     final loop = ToolLoop(
+      captureRequests: store is ServerConversationStore,
       diagnostics: diagnostics,      backend: backend,
       tools: tools,
       numbering: numbering,
@@ -742,6 +744,11 @@ class ChatController extends ChangeNotifier {
         durationMs: ms,
       );
       store.atomic(() {
+        if (store is ServerConversationStore && reply.error == null && loop.trainingRequests.isNotEmpty) {
+          store.addMessage(convId, role: 'system', content: '', inTranscript: false,
+            message: {'cache_training': loop.trainingRequests.map((r) => {'messages': r['messages'], 'tools': r['tools'] ?? const []}).toList()});
+          loop.trainingRequests.clear();
+        }
         var answered = false;
         for (var i = 0; i < added.length; i++) {
           final m = added[i];

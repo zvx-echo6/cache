@@ -12,11 +12,11 @@ You can leave Maps at any time. On "Home", tap "Discover" for activities, librar
 
 ## Choose a model
 
-The model is the AI that answers in "Ask". You pick it, and Cache runs it on your device. A model is optional. Without one, Cache is search only. See Use Cache with no model in chapter 2.
+The model is the AI that answers in "Ask". Pick an on-device model for offline use, or connect to an OpenAI-compatible server you can reach. A model is optional. Without one, Cache is search only. See Use Cache with no model in chapter 2.
 
 ![The Models screen](shot:models-screen)
 
-1. Tap the model name at the top of "Ask" and choose "Manage models". You can also go to ["Ask" > "Ask settings"](cache://settings/assistant) and tap the model row.
+1. Tap the model name at the top of "Ask" to open "Models". You can also go to ["Ask" > "Ask settings"](cache://settings/assistant) and tap the model row.
 2. Look under "Recommended". Each card says how well it fits your device: "Fits device RAM", "May be tight on RAM" or "Too large for device RAM".
 3. Pick one that fits. If you're unsure, take the smallest.
 4. Tap its download button, then "Download" in the pop-up.
@@ -24,7 +24,13 @@ The model is the AI that answers in "Ask". You pick it, and Cache runs it on you
 
 When the first model reaches the device, Cache says "Ask is on." Tap "Open" to go to "Ask". Nothing opens by itself.
 
-A model is about 3 to 5 GB.
+An on-device model is about 3 to 5 GB.
+
+To use a network model, open "Models" and tap "Add a network model". Enter the server address (including its port when needed) and an optional API key, then tap "Connect". A bare address uses /v1; include /api for Open WebUI, or another API base path your provider supplies. Cache lists the server's models in this same picker. Tap a model to use it and return to Ask. From Ask, that takes five taps without a key or six with a key, counting field focus, plus typing. No extra screen or confirmation is needed.
+
+Your questions and matching source snippets go to the selected server. Cache runs its own tools, searches and citation checks on your device; it does not use server knowledge bases or server tools. Each server model gets one test request to call a test tool. Models that fail are marked as unsupported and cannot be selected. API keys stay in secure storage and are excluded from sync and exports. Automatic local discovery is not included.
+
+If the server cannot be reached, Ask uses an installed on-device model and shows a notice. If none is installed, it explains that an on-device model is needed for offline answers. A rejected API key or an unsupported model does not trigger a substitute model.
 
 The models under "Recommended" are the default choice. Below them is a section called "Experimental". It says: "Not part of the standard set. Some are uncensored and not recommended." Each uncensored model there is marked "Uncensored".
 
@@ -59,7 +65,7 @@ Unloading frees the memory a model uses. Deleting frees its storage.
 
 If it is your last chat model, the pop-up adds "Ask will turn off. Saved chats stay readable." "Ask" then leaves the bar until you add a model. Your saved chats stay and open to read.
 
-You can also unload from the model name at the top of "Ask".
+You can also hold the model name at the top of "Ask" to open its model menu.
 
 ## Find a model on Hugging Face
 

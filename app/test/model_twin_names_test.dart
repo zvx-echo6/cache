@@ -162,7 +162,7 @@ void main() {
       await show(tester, ask());
       expect(find.descendant(of: find.byKey(const ValueKey('model-name')), matching: find.text('Gemma 4 E2B')), findsOneWidget);
       expect(find.textContaining('tuned for Cache'), findsNothing);
-      await tester.tap(find.byKey(const ValueKey('model-name')));
+      await tester.longPress(find.byKey(const ValueKey('model-name')));
       await tester.pumpAndSettle();
       expect(find.textContaining('Gemma 4 E2B · loaded'), findsOneWidget);
       expect(find.textContaining('tuned for Cache'), findsNothing);
@@ -174,7 +174,7 @@ void main() {
       final trevor = _entry(app.modelsDir!, _trevorFile, _trevorSize);
       app.models = [q6, stock, trevor];
       await show(tester, ask());
-      await tester.tap(find.byKey(const ValueKey('model-name')));
+      await tester.longPress(find.byKey(const ValueKey('model-name')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('model-menu-switch')));
       await tester.pumpAndSettle();
@@ -195,7 +195,7 @@ void main() {
       app.models = [stock, smol];
       app.active = stock;
       await show(tester, ask());
-      await tester.tap(find.byKey(const ValueKey('model-name')));
+      await tester.longPress(find.byKey(const ValueKey('model-name')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('model-menu-switch')));
       await tester.pumpAndSettle();

@@ -281,13 +281,13 @@ void main() {
     expect(find.widgetWithText(FilledButton, 'Load gemma-4-E2B-it-Q4_K_M'), findsOneWidget);
   });
 
-  testWidgets('Ask: the model name has its arrow and opens the model, the memory it takes, Unload and Manage models', (tester) async {
+  testWidgets('Ask: the model name opens Models directly; holding it keeps the memory and unload menu', (tester) async {
     File('${app.modelsDir!.path}/gemma-4-E2B-it-Q4_K_M.gguf').writeAsBytesSync(List.filled(2048, 1));
     await tester.runAsync(app.init);
     app.active = app.models.single;
     await show(tester, AskScreen(app: app, chat: ChatController(actCore: const ActCoreStandIn(), tools: const [])));
     expect(find.byIcon(Icons.keyboard_arrow_down), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('model-name')));
+    await tester.longPress(find.byKey(const ValueKey('model-name')));
     await tester.pumpAndSettle();
     expect(find.textContaining('loaded · about 2 KB of memory'), findsOneWidget);
     expect(find.text('Unload: free the memory'), findsOneWidget);

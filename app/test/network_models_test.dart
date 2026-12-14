@@ -1,0 +1,438 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cache/chat/model_backend.dart';
+import 'package:cache/models/network_models.dart';
+import 'package:cache/models/network_protocol.dart';
+import 'package:cache/video/token_store.dart';
+import 'package:cache_llama/cache_llama.dart';
+import 'package:cache_search/cache_search.dart' show CoreTransport;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+
+Map<String, dynamic> toolMessage({String arguments = '{"value":"cache"}'}) => {
+  'role': 'assistant',
+  'content': null,
+  'tool_calls': [
+    {
+      'id': 'check-1',
+      'type': 'function',
+      'function': {'name': 'cache_tool_check', 'arguments': arguments},
+    },
+  ],
+};
+http.Response completion(Map<String, dynamic> m) => http.Response(
+  jsonEncode({
+    'choices': [
+      {'message': m},
+    ],
+    'usage': {'prompt_tokens': 10, 'completion_tokens': 5},
+  }),
+  200,
+);
+
+class _Local implements ModelBackend {
+  int calls = 0;
+  @override
+  Stream<PartialMessage> generate(Map<String, dynamic> request) async* {
+    calls++;
+    yield const PartialMessage(content: 'local', isFinal: true);
+  }
+
+  @override
+  void stop() {}
+}
+
+class _StreamClient extends http.BaseClient {
+  _StreamClient(this.text);
+  final String text;
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async =>
+      http.StreamedResponse(
+        Stream<List<int>>.fromIterable([
+          for (final b in utf8.encode(text)) [b],
+        ]),
+        200,
+        headers: {'content-type': 'text/event-stream'},
+      );
+}
+
+class _Bridge implements CoreTransport {
+  int polls = 0;
+  final stopped = <String>[];
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    expect(jsonEncode(args), isNot(contains('private-key')));
+    if (op == 'network.start') return {'id': 'run'};
+    if (op == 'network.stop') {
+      stopped.add(args['id'] as String);
+      return null;
+    }
+    return {
+      'done': ++polls == 2,
+      'message': {
+        'role': 'assistant',
+        'content': polls == 1 ? 'Part' : 'Complete',
+      },
+    };
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+void main() {
+  test(
+    'browser streams through the helper and never reads a raw key',
+    () async {
+      final bridge = _Bridge();
+      final backend = NetworkModelBackend(
+        model: const NetworkModel(
+          address: 'https://host/api/',
+          id: 'm',
+          supportsTools: true,
+        ),
+        client: NetworkClient(),
+        readKey: () async => throw StateError('must not read private-key'),
+        fallback: () async => null,
+        say: (_) {},
+        server: bridge,
+      );
+      final messages = await backend.generate({'messages': []}).toList();
+      expect(messages.map((m) => m.content), ['Part', 'Complete']);
+      expect(messages.last.isFinal, true);
+      expect(bridge.stopped, ['run']);
+    },
+  );
+
+  test(
+    'unreachable without local model reports it; unsupported never starts or falls back',
+    () async {
+      var fallbackCalls = 0;
+      final notices = <String>[];
+      for (final supported in [true, false]) {
+        final backend = NetworkModelBackend(
+          model: NetworkModel(
+            address: 'https://host/v1/',
+            id: 'm',
+            supportsTools: supported,
+          ),
+          client: NetworkClient(
+            client: () =>
+                MockClient((_) async => throw const SocketException('offline')),
+          ),
+          readKey: () async => null,
+          fallback: () async {
+            fallbackCalls++;
+            return null;
+          },
+          say: notices.add,
+        );
+        await expectLater(
+          backend.generate({'messages': []}).toList(),
+          throwsA(isA<NetworkModelException>()),
+        );
+      }
+      expect(fallbackCalls, 1);
+      expect(notices.single, contains('Install an on-device model'));
+    },
+  );
+  test('addresses preserve Open WebUI /api and explicit API prefixes', () {
+    expect(
+      networkBase('localhost:11434').toString(),
+      'http://localhost:11434/v1/',
+    );
+    expect(
+      networkBase('https://host/api/').resolve('models').path,
+      '/api/models',
+    );
+    expect(
+      networkBase('https://host/openai/v1').resolve('chat/completions').path,
+      '/openai/v1/chat/completions',
+    );
+    for (final address in [
+      'https://key@host',
+      'https://host?key=secret',
+      'file:///tmp/model',
+    ]) {
+      expect(() => networkBase(address), throwsA(isA<NetworkModelException>()));
+    }
+  });
+
+  test(
+    'non-streaming tools and key go only in the intended HTTP request',
+    () async {
+      final client = NetworkClient(
+        client: () => MockClient((r) async {
+          expect(r.url.toString(), 'https://host/api/chat/completions');
+          expect(r.headers['Authorization'], 'Bearer secret-test-key');
+          expect(r.followRedirects, false);
+          final j = jsonDecode(r.body) as Map;
+          expect(j['tools'], [networkTestTool]);
+          expect(j.containsKey('enable_thinking'), false);
+          expect(j.containsKey('rag'), false);
+          expect(r.body, isNot(contains('secret-test-key')));
+          return completion(toolMessage());
+        }),
+      );
+      final replies = await client.generate(
+        networkBase('https://host/api'),
+        'secret-test-key',
+        'tools',
+        {
+          'messages': [],
+          'tools': [networkTestTool],
+          'enable_thinking': false,
+          'rag': 'forbidden',
+        },
+        stream: false,
+      ).toList();
+      expect(replies.single.done, true);
+      expect(replies.single.message['tool_calls'], toolMessage()['tool_calls']);
+      expect(replies.single.promptTokens, 10);
+    },
+  );
+
+  test(
+    'stream fragments reconstruct parallel tool calls with stable IDs and usage',
+    () async {
+      final chunks = [
+        {
+          'choices': [
+            {
+              'delta': {
+                'tool_calls': [
+                  {
+                    'index': 0,
+                    'id': 'a',
+                    'function': {'name': 'search', 'arguments': '{"q":'},
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          'choices': [
+            {
+              'delta': {
+                'content': 'Looking',
+                'tool_calls': [
+                  {
+                    'index': 1,
+                    'id': 'b',
+                    'function': {'name': 'read', 'arguments': '{}'},
+                  },
+                  {
+                    'index': 0,
+                    'function': {'arguments': '"water"}'},
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          'choices': [
+            {'delta': {}, 'finish_reason': 'tool_calls'},
+          ],
+          'usage': {'prompt_tokens': 42, 'completion_tokens': 9},
+        },
+      ];
+      final text =
+          ': ping\r\n\r\n${chunks.map((j) => 'data: ${jsonEncode(j)}\r\n\r\n').join()}data: [DONE]\r\n\r\n';
+      final client = NetworkClient(client: () => _StreamClient(text));
+      final replies = await client.generate(networkBase('host'), null, 'm', {
+        'messages': [],
+      }).toList();
+      expect(replies.last.done, true);
+      expect(replies.last.promptTokens, 42);
+      final calls = replies.last.message['tool_calls'] as List;
+      expect(calls.map((c) => c['id']), ['a', 'b']);
+      expect(calls[0]['function']['arguments'], '{"q":"water"}');
+      expect(
+        replies.first.message['tool_calls'][0]['function']['arguments'],
+        '{"q":',
+        reason: 'earlier snapshots must not mutate',
+      );
+    },
+  );
+
+  test(
+    'tool check is one request and requires a valid named call with valid arguments',
+    () async {
+      for (final m in [
+        toolMessage(),
+        toolMessage(arguments: 'broken'),
+        toolMessage(arguments: '{}'),
+        {'role': 'assistant', 'content': 'I can use tools'},
+        {
+          ...toolMessage(),
+          'tool_calls': [
+            {
+              'id': '',
+              'type': 'function',
+              'function': {
+                'name': 'cache_tool_check',
+                'arguments': '{"value":"cache"}',
+              },
+            },
+          ],
+        },
+      ]) {
+        var requests = 0;
+        final client = NetworkClient(
+          client: () => MockClient((r) async {
+            requests++;
+            expect(jsonDecode(r.body)['tool_choice'], 'required');
+            return completion(m);
+          }),
+        );
+        expect(
+          await client.checkTools(networkBase('host'), null, 'm'),
+          jsonEncode(m) == jsonEncode(toolMessage()),
+        );
+        expect(requests, 1);
+      }
+    },
+  );
+
+  test(
+    'keys persist only in secret storage and unsupported models cannot be selected',
+    () async {
+      final tokens = MemoryTokenStore();
+      final network = NetworkModels(
+        tokens: tokens,
+        client: () => NetworkClient(
+          client: () => MockClient((r) async {
+            if (r.method == 'GET') {
+              return http.Response(
+                '{"data":[{"id":"good"},{"id":"bad"}]}',
+                200,
+              );
+            }
+            return completion(
+              jsonDecode(r.body)['model'] == 'good'
+                  ? toolMessage()
+                  : {'role': 'assistant', 'content': 'no'},
+            );
+          }),
+        ),
+      );
+      await network.connect('host:1234', 'test-secret');
+      expect(network.models.length, 2);
+      expect(
+        tokens.values[NetworkModels.configKey],
+        isNot(contains('test-secret')),
+      );
+      expect(
+        tokens.values[NetworkModels.secretKey('http://host:1234/v1/')],
+        'test-secret',
+      );
+      await network.choose(network.models.firstWhere((m) => !m.supportsTools));
+      expect(network.selected, null);
+      await network.choose(network.models.firstWhere((m) => m.supportsTools));
+      final restored = NetworkModels(tokens: tokens);
+      await restored.load();
+      expect(restored.selected?.id, 'good');
+      await network.remove('http://host:1234/v1/');
+      expect(tokens.values.values, isNot(contains('test-secret')));
+    },
+  );
+
+  test(
+    'unreachable model falls back; authentication and unsupported tools never do',
+    () async {
+      final local = _Local();
+      final notices = <String>[];
+      for (final status in [0, 401, 500]) {
+        final backend = NetworkModelBackend(
+          model: const NetworkModel(
+            address: 'http://host/v1/',
+            id: 'm',
+            supportsTools: true,
+          ),
+          client: NetworkClient(
+            client: () => MockClient((_) async {
+              if (status == 0) throw const SocketException('secret-test-key');
+              return http.Response('secret-test-key', status);
+            }),
+          ),
+          readKey: () async => 'secret-test-key',
+          fallback: () async => local,
+          say: notices.add,
+        );
+        if (status == 0) {
+          expect(
+            (await backend.generate({'messages': []}).last).content,
+            'local',
+          );
+        } else {
+          await expectLater(
+            backend.generate({'messages': []}).toList(),
+            throwsA(
+              isA<NetworkModelException>().having(
+                (e) => e.toString(),
+                'safe error',
+                isNot(contains('secret-test-key')),
+              ),
+            ),
+          );
+        }
+      }
+      expect(local.calls, 1);
+      expect(notices.single, contains('on-device'));
+    },
+  );
+
+  test(
+    'real local fake OpenAI server lists, checks tools and completes a tools turn',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final seen = <Map<String, dynamic>>[];
+      final serving = server.listen((r) async {
+        r.response.headers.contentType = ContentType.json;
+        expect(r.headers.value('authorization'), null);
+        if (r.uri.path.endsWith('/models')) {
+          r.response.write('{"data":[{"id":"fake"}]}');
+        } else {
+          final request =
+              jsonDecode(await utf8.decoder.bind(r).join())
+                  as Map<String, dynamic>;
+          seen.add(request);
+          final messages = request['messages'] as List;
+          r.response.write(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': messages.any((m) => m['role'] == 'tool')
+                      ? {'role': 'assistant', 'content': 'Stored source [1].'}
+                      : toolMessage(),
+                },
+              ],
+            }),
+          );
+        }
+        await r.response.close();
+      });
+      try {
+        final client = NetworkClient();
+        final base = networkBase('http://127.0.0.1:${server.port}/api');
+        expect(await client.models(base, null), ['fake']);
+        expect(await client.checkTools(base, null, 'fake'), true);
+        final result = await client.generate(base, null, 'fake', {
+          'messages': [
+            {'role': 'tool', 'tool_call_id': 'check-1', 'content': 'source'},
+          ],
+        }, stream: false).last;
+        expect(result.message['content'], 'Stored source [1].');
+        expect(seen.length, 2);
+      } finally {
+        await serving.cancel();
+        await server.close(force: true);
+      }
+    },
+  );
+}
