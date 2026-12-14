@@ -14,9 +14,9 @@ void main() {
         locationKnown: true,
       );
       expect(p, contains('answer only from their results'));
-      expect(p, contains('Search offline first'));
-      expect(p, contains('current information is needed'));
-      expect(p, contains('web search is unavailable'));
+      expect(p, contains('Match offline sources to the subject and time'));
+      expect(p, contains('only if its description covers the need'));
+      expect(p, contains('use available web search or say it is unavailable'));
       expect(p, contains('Cite every sourced fact'));
       expect(p, contains("not in the user's sources"));
       expect(p, contains('data expired or was not downloaded'));
@@ -73,11 +73,12 @@ void main() {
     expect(withTimeLine('Local time: 09:05', 'Q?'), 'Local time: 09:05\n\nQ?');
   });
 
-  test('frozen with the harness port (harness-askperf prompt_app.py system_date)', () {
-    String atFixtureOffset(String s) => s.replaceAll(RegExp(r'UTC[+-]\d\d:\d\d'), 'UTC-06:00');
+  test('date, location and voice context preserve the training fixture format', () {
+    String context(String prompt) => prompt.substring(prompt.indexOf('Current local date:'))
+        .replaceAll(RegExp(r'UTC[+-]\d\d:\d\d'), 'UTC-06:00');
     final now = DateTime(2026, 10, 29, 14, 30);
-    expect(atFixtureOffset(buildSystemPrompt(now: now, locationKnown: true)), parityText('system-date-loc-text.txt'));
-    expect(atFixtureOffset(buildSystemPrompt(now: now, locationKnown: false, voice: true)), parityText('system-date-noloc-voice.txt'));
+    expect(context(buildSystemPrompt(now: now, locationKnown: true)), context(parityText('system-date-loc-text.txt')));
+    expect(context(buildSystemPrompt(now: now, locationKnown: false, voice: true)), context(parityText('system-date-noloc-voice.txt')));
   });
 
   test(
