@@ -1261,6 +1261,13 @@ int cl_start_q(void * hp, const char * request_json, unsigned long long epoch, u
         if (req.contains("temperature") && req.at("temperature").is_number()) {
             sp.temp = req.at("temperature").get<float>();
         }
+        // Published per-model sampling, independent of the chat template and
+        // system wording. Missing keys retain GGUF defaults.
+        if (req.contains("top_k") && req.at("top_k").is_number_integer()) sp.top_k = req.at("top_k").get<int>();
+        if (req.contains("top_p") && req.at("top_p").is_number()) sp.top_p = req.at("top_p").get<float>();
+        if (req.contains("min_p") && req.at("min_p").is_number()) sp.min_p = req.at("min_p").get<float>();
+        if (req.contains("repeat_penalty") && req.at("repeat_penalty").is_number()) sp.penalty_repeat = req.at("repeat_penalty").get<float>();
+        if (req.contains("presence_penalty") && req.at("presence_penalty").is_number()) sp.penalty_present = req.at("presence_penalty").get<float>();
         h->session->apply_sampling(sp);  // tool-call grammar (lazy) and its triggers
         h->smpl.reset(common_sampler_init(h->model, sp));
         if (!h->smpl) {

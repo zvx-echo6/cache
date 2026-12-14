@@ -19,6 +19,13 @@ import 'round_profile.dart';
 String requiredEnv(String key) =>
     Platform.environment[key] ?? (throw ArgumentError('Missing $key'));
 
+int? peakRssKiB() {
+  if (!Platform.isLinux) return null;
+  final status = File('/proc/self/status').readAsStringSync();
+  final match = RegExp(r'VmHWM:\s+(\d+)').firstMatch(status);
+  return match == null ? null : int.parse(match.group(1)!);
+}
+
 /// Observe dispatched steps, not streamed partial names (which can repeat).
 /// A read of a web or place citation is not an offline-library visit.
 Future<Row> measure(ToolLoop loop, String question, {bool recordAnswer = false}) async {
@@ -77,11 +84,16 @@ Future<Row> measure(ToolLoop loop, String question, {bool recordAnswer = false})
     'live_attempted':
         calls.contains('live_data') || calls.contains('web_search'),
     'latency_ms': elapsed.elapsedMilliseconds,
+    'peak_rss_kib': peakRssKiB(),
     'prompt_tokens': done?.promptTokens,
     'generated_tokens': done?.generatedTokens,
     'cut_short': done?.cutShort,
     'has_answer': done?.text.isNotEmpty,
     if (recordAnswer) 'answer_for_review': done?.text,
+    if (recordAnswer) 'tool_results_for_review': [
+      for (final message in loop.messages)
+        if (message['role'] == 'tool') message,
+    ],
     if (profile != null) ...{
       'rounds': profile.rounds,
       'tool_execution': executions,
@@ -144,6 +156,12 @@ void main() {
     }
 
     final model = File(requiredEnv('ASK_MODEL'));
+    final identityPath = Platform.environment['ASK_MODEL_IDENTITY'];
+    final identity = identityPath == null ? null : jsonDecode(File(identityPath).readAsStringSync()) as Map<String, dynamic>;
+    final fetchFirst = Platform.environment['ASK_FETCH_FIRST'] == '1';
+    final sampling = Platform.environment['ASK_SAMPLING'] == null
+        ? <String, dynamic>{}
+        : (jsonDecode(Platform.environment['ASK_SAMPLING']!) as Map).cast<String, dynamic>();
     final recommendations = parseRecommendations(
       File(kRecommendedModelsAsset).readAsStringSync(),
     )!;
@@ -153,9 +171,9 @@ void main() {
           m.section == RecommendationSection.recommended &&
           !m.uncensored,
     );
-    expect(model.lengthSync(), ref.size);
+    expect(model.lengthSync(), identity?['size'] ?? ref.size);
     final digest = (await sha256.bind(model.openRead()).first).toString();
-    expect(digest, ref.sha256);
+    expect(digest, identity?['sha256'] ?? ref.sha256);
     stdout.writeln(
       'Verified the recommended GGUF. Opening the evaluation profile.',
     );
@@ -164,7 +182,7 @@ void main() {
       requiredEnv('ASK_SHIM'),
     );
     addTearDown(core.close);
-    final registry = await installActions(core, ref.name);
+    final registry = await installActions(core, identity?['repo'] as String? ?? ref.name);
     final schemas = await core.toolSchemas();
     final names = [for (final schema in schemas) schema['function']['name']];
     expect(names, containsAll(['search', 'read', 'calculate', 'live_data']));
@@ -181,7 +199,7 @@ void main() {
     expect(info.supportsTools, isTrue);
     final backend = LocalLlamaBackend(
       session,
-      extras: () => ref.settings.requestExtras,
+      extras: () => {...ref.settings.requestExtras, ...sampling},
     );
     final embedPath = Platform.environment['ASK_EMBED_MODEL'];
     final embedder = embedPath == null
@@ -190,7 +208,7 @@ void main() {
     if (embedder != null) addTearDown(embedder.dispose);
     final waitForSources = Stopwatch()..start();
     var sources = await core.status();
-    while (sources.any((s) => s.opening)) {
+    while (sources.any((s) => s.opening || (s.kind == 'library' && !s.indexed))) {
       if (waitForSources.elapsed > const Duration(minutes: 3)) {
         throw StateError('Offline sources did not finish opening');
       }
@@ -207,7 +225,11 @@ void main() {
     await manifest.writeAsString(
       const JsonEncoder.withIndent('  ').convert({
         'started': DateTime.now().toUtc().toIso8601String(),
-        'model': ref.file,
+        'model': identity?['file'] ?? ref.file,
+        'model_identity': identity,
+        'sampling_overrides': sampling,
+        'thinking': false,
+        'fetch_first': fetchFirst,
         'sha256': digest,
         'model_load_ms': loadClock.elapsedMilliseconds,
         'n_ctx': info.nCtx,
@@ -244,6 +266,8 @@ void main() {
         final numbering = CoreNumbering(core.newConversation);
         final now = DateTime.now();
         final loop = ToolLoop(
+          fetchFirst: fetchFirst,
+          enableThinking: false,
           backend: profilePhases && !probeIds.contains(row['id'])
               ? RoundProfile(backend)
               : backend,
@@ -265,7 +289,7 @@ void main() {
           final question = row['question_verbatim'] as String;
           final result = probeIds.contains(row['id'])
               ? await firstSignal(loop, question)
-              : await measure(loop, question, recordAnswer: reviewTextIds.contains(row['id']));
+              : await measure(loop, question, recordAnswer: Platform.environment['ASK_REVIEW_ALL'] == '1' || reviewTextIds.contains(row['id']));
           sink.writeln(
             jsonEncode({
               for (final key in [

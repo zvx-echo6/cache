@@ -52,6 +52,9 @@ pub const RRF_K: f64 = 60.0;
 
 #[derive(Debug, Deserialize)]
 struct Opts {
+    /// Host-requested passage budget, independent of the default search snippets.
+    #[serde(default)]
+    snippet_chars: Option<usize>,
     #[serde(default = "five")]
     k: usize,
     #[serde(default)]
@@ -598,7 +601,7 @@ impl Handle {
             Some(s) => serde_json::from_str(s)?,
         };
         let candidates = self.candidates_per_list.max(1) as usize + opts.offset;
-        let snippet_chars = self.snippet_chars as usize;
+        let snippet_chars = opts.snippet_chars.map(|n| n.min(2000)).unwrap_or(self.snippet_chars as usize);
         let min_cov = self.min_term_coverage;
         let min_rel = self.min_relevance;
         let filter: Option<Vec<String>> =

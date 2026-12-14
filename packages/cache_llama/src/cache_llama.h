@@ -40,7 +40,8 @@ CL_API void * cl_load(const char * model_path, int n_ctx, int n_threads, char * 
 CL_API int cl_info(void * h, char * out_json, int len);
 
 // Start a generation. request_json is OpenAI style: {"messages":[...],"tools":[...]} (tools optional) plus an optional top-level "enable_thinking": true|false (default true)
-// and an optional "temperature" (0 = greedy), and an optional "tool_choice": "auto" (default) | "none" | "required". With
+// and optional published sampling overrides "temperature" (0 = greedy), "top_k", "top_p", "min_p", "repeat_penalty",
+// "presence_penalty", and an optional "tool_choice": "auto" (default) | "none" | "required". With
 // "none" the tools are still rendered (the prompt start stays the same), but there is no tool-call grammar and the generation
 // ends at a tool-call opening token.
 // Builds the prompt with the model's chat template and decodes it. The start of the prompt that is

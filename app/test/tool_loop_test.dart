@@ -57,6 +57,20 @@ class FakeSearch extends Tool {
 
 SourceResult r(String t, String s) => SourceResult(title: t, snippet: s, address: 'local:$t');
 
+class RecordingSearchHost implements ToolHost {
+  final arguments = <Map<String, dynamic>>[];
+  @override
+  Future<List<Map<String, dynamic>>> schemas() async => [FakeSearch([]).toSchema()];
+  @override
+  Future<HostToolResult> call(String name, Map<String, dynamic> args, DateTime now) async {
+    expect(name, 'search');
+    arguments.add(args);
+    return const HostToolResult(content: '[1] Source — Evidence', ids: [NumberedAddress(n: 1, address: 'lib:fixture/1', title: 'Source')]);
+  }
+  @override
+  Future<void> dispose() async {}
+}
+
 /// A search that waits for [release] before it returns, so a test can stop the turn while the tool runs.
 class GatedSearch extends Tool {
   final entered = Completer<void>();
@@ -100,6 +114,78 @@ class StoppableBackend implements ModelBackend {
 }
 
 void main() {
+  group('fetch-first', () {
+    test('native host gets the larger passage budget without leaking it into the template', () async {
+      final host = RecordingSearchHost();
+      final backend = FakeBackend([(_) => toolCall('follow-up'), (_) => answer('Evidence [1].')]);
+      final loop = ToolLoop(backend: backend, tools: const [], host: host, fetchFirst: true);
+      final updates = await loop.ask('question').toList();
+      expect(host.arguments, [{'query': 'question', '_fetch_first': true}, {'query': 'follow-up'}]);
+      final firstMessages = backend.requests.first['messages'] as List;
+      expect(firstMessages[2]['tool_calls'][0]['function']['arguments'], '{"query":"question"}');
+      expect(updates.last.cited.single.id, 1);
+    });
+
+    test('is off by default', () async {
+      final search = FakeSearch([[r('Source', 'Evidence')]]);
+      final loop = ToolLoop(backend: FakeBackend([(_) => answer('Hello')]), tools: [search]);
+      await loop.ask('hello').toList();
+      expect(search.calls, 0);
+    });
+
+    test('supplies ordinary numbered evidence before generation and preserves tools', () async {
+      const question = 'How do I use this source?';
+      final search = FakeSearch([[r('Source', 'Evidence')]]);
+      final backend = FakeBackend([(request) {
+        final messages = request['messages'] as List;
+        expect(messages[1]['content'], question);
+        expect(messages[2]['tool_calls'][0]['function']['arguments'], jsonEncode({'query': question}));
+        expect(messages[3]['role'], 'tool');
+        expect(messages[3]['content'], '[1] Source — Evidence');
+        expect(request['tools'], isNotEmpty);
+        expect(request['enable_thinking'], isFalse);
+        return answer('Evidence [1].');
+      }]);
+      final loop = ToolLoop(backend: backend, tools: [search], fetchFirst: true);
+      final updates = await loop.ask(question).toList();
+      expect(search.calls, 1);
+      expect(updates.last.text, 'Evidence [1].');
+      expect(updates.last.cited.single.id, 1);
+      expect(updates.last.searchedSources, isTrue);
+    });
+
+    test('keeps all three model-selected rounds after the seeded search', () async {
+      final search = FakeSearch([[r('Source', 'Evidence')]]);
+      final backend = FakeBackend([(_) => toolCall('more'), (_) => toolCall('more'), (_) => toolCall('more'), (_) => answer('Done')]);
+      final loop = ToolLoop(backend: backend, tools: [search], fetchFirst: true);
+      await loop.ask('question').toList();
+      expect(search.calls, 4);
+      expect(backend.requests.last['tool_choice'], 'none');
+    });
+
+    test('explicit seeds take precedence and resume does not fetch again', () async {
+      final search = FakeSearch([[r('Source', 'Evidence')]]);
+      final loop = ToolLoop(backend: FakeBackend([(_) => answer('Done')]), tools: [search], fetchFirst: true);
+      await loop.ask('question', seed: (name: 'search', arguments: '{"query":"explicit"}')).toList();
+      expect((loop.messages[1]['tool_calls'] as List).single['function']['arguments'], '{"query":"explicit"}');
+      await loop.resume().toList();
+      expect(search.calls, 1);
+    });
+
+    test('stopping during initial retrieval prevents generation', () async {
+      final search = GatedSearch();
+      final backend = FakeBackend([(_) => answer('Unexpected')]);
+      final loop = ToolLoop(backend: backend, tools: [search], fetchFirst: true);
+      final turn = loop.ask('question').toList();
+      await search.entered.future;
+      loop.stop();
+      search.release.complete();
+      await turn;
+      expect(backend.requests, isEmpty);
+      expect(search.finished, 1);
+    });
+  });
+
   group('citation check', () {
     test('keeps known markers, removes unknown ones', () {
       final c = checkCitations('Cool it [1]. Then see a doctor [2] or [7].', {1, 2});

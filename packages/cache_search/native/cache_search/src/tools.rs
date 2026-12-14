@@ -331,8 +331,13 @@ impl Handle {
             (Some(Builtin::Search), Some(o)) => o.remove("query_vector"),
             _ => None,
         };
+        // Host-only option: never exposed in the model's unchanged tool schema.
+        let fetch_first = match (Builtin::of(name), args.as_object_mut()) {
+            (Some(Builtin::Search), Some(o)) => o.remove("_fetch_first").and_then(|v| v.as_bool()).unwrap_or(false),
+            _ => false,
+        };
         let mut ids: Vec<Value> = Vec::new();
-        let result = self.run_tool(conv, name, &args, now, host_vector);
+        let result = self.run_tool(conv, name, &args, now, host_vector, fetch_first);
         // Where search's library results open (link and time) goes into the conversation beside the numbering, before the
         // numbers are given, so the new ids carry it; the tool message never does.
         let cites = std::mem::take(&mut self.last_cites);
@@ -369,7 +374,7 @@ impl Handle {
     }
 
     /// Steps 1 to 3 of the dispatch: find the tool, validate the arguments, run it (a panic is `internal`).
-    fn run_tool(&mut self, conv: &mut Conversation, name: &str, args: &Value, now: &str, host_vector: Option<Value>) -> std::result::Result<ToolOutput, ToolError> {
+    fn run_tool(&mut self, conv: &mut Conversation, name: &str, args: &Value, now: &str, host_vector: Option<Value>, fetch_first: bool) -> std::result::Result<ToolOutput, ToolError> {
         let builtin = Builtin::of(name);
         let index = self.tools.iter().position(|t| t.name() == name);
         let schema = match (builtin, index) {
@@ -385,7 +390,7 @@ impl Handle {
             validate_args(&schema, args).map_err(bad_arguments)?;
         }
         let run = catch_unwind(AssertUnwindSafe(|| match (builtin, index) {
-            (Some(Builtin::Search), _) => self.run_search(args, host_vector),
+            (Some(Builtin::Search), _) => self.run_search(args, host_vector, fetch_first),
             (Some(Builtin::Read), _) => self.run_read(conv, args),
             (None, i) => {
                 // the installed places pack (if any) is the geocoder tools resolve names through
@@ -417,9 +422,14 @@ impl Handle {
     /// Built-in `search`: the top 5 as `[n] <title> — <snippet>` lines (the `[n]` is a reference piece) (the same title and snippet
     /// rules as `cs_format`; one line each, no ` — ` when the snippet is empty). The query vector is the host's
     /// (`query_vector` sent with the call), else the handle's embedder's; without either the search is keyword-only.
-    fn run_search(&mut self, args: &Value, host_vector: Option<Value>) -> std::result::Result<ToolOutput, ToolError> {
+    fn run_search(&mut self, args: &Value, host_vector: Option<Value>, fetch_first: bool) -> std::result::Result<ToolOutput, ToolError> {
         let query = args["query"].as_str().unwrap_or("");
         let mut opts = json!({"k": SEARCH_K, "kinds": ASK_SEARCH_KINDS});
+        if fetch_first {
+            // Five passages of about 450 English tokens each; shorter source
+            // passages remain shorter. Default searches retain their budget.
+            opts["snippet_chars"] = json!(1800);
+        }
         if let Some(v) = host_vector.filter(|v| !v.is_null()) {
             opts["query_vector"] = v;
         } else if let Some((model, vector)) = self.embedder.as_ref().and_then(|embed| embed(query)) {

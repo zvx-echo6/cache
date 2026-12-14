@@ -121,6 +121,7 @@ class ToolLoop {
     this.systemPrompt,
     this.timeLine,
     this.enableThinking = kEnableThinking,
+    this.fetchFirst = false,
     this.numbering,
     this.host,
     this.diagnostics,
@@ -155,6 +156,9 @@ class ToolLoop {
   /// goes alone.
   final String Function()? timeLine;
   final bool enableThinking;
+  /// Supply evidence through the ordinary native search/numbering path before
+  /// the first generation. It consumes no model-selected tool round.
+  final bool fetchFirst;
   final Map<String, Tool> _tools;
 
   /// Numbers the results in the search core. Null: the loop numbers them itself (tests).
@@ -262,7 +266,10 @@ class ToolLoop {
   /// the seed is not one of the turn's tool rounds.
   Stream<TurnUpdate> ask(String userText, {({String name, String arguments})? seed, Map<String, dynamic>? message}) {
     _messages.add(message ?? userMessage(userText));
-    return _turn(seed: seed);
+    return _turn(
+      seed: seed ?? (fetchFirst ? (name: 'search', arguments: jsonEncode({'query': userText})) : null),
+      fetchFirstSeed: seed == null && fetchFirst,
+    );
   }
 
   ToolCall _numbered(String name, String arguments) => ToolCall(id: 'call_${_nextCall++}', name: name, arguments: arguments);
@@ -273,7 +280,7 @@ class ToolLoop {
   /// Lets the model answer the conversation as it stands (its short follow-up after [addMessage]), as after a question.
   Stream<TurnUpdate> resume() => _turn();
 
-  Stream<TurnUpdate> _turn({({String name, String arguments})? seed}) async* {
+  Stream<TurnUpdate> _turn({({String name, String arguments})? seed, bool fetchFirstSeed = false}) async* {
     _stopped = false;
     var rounds = 0;
     var modelRequests = 0;
@@ -289,7 +296,7 @@ class ToolLoop {
         final step = _stepOf(call);
         yield TurnUpdate(phase: TurnPhase.searching, activeTool: seed.name, step: step);
         _messages.add({'role': 'assistant', 'content': null, 'tool_calls': [call.toJson()]});
-        await _addResult(call);
+        await _addResult(call, fetchFirst: fetchFirstSeed);
         yield TurnUpdate(phase: TurnPhase.thinking, finishedStep: _finished(step));
       }
       while (true) {
@@ -414,8 +421,8 @@ class ToolLoop {
       };
 
   /// Runs [call] and adds its tool message; an `act` call that needs a tap shows its confirm card.
-  Future<void> _addResult(ToolCall call) async {
-    final content = await _runCall(call);
+  Future<void> _addResult(ToolCall call, {bool fetchFirst = false}) async {
+    final content = await _runCall(call, fetchFirst: fetchFirst);
     _messages.add({'role': 'tool', 'tool_call_id': call.id, 'content': content});
     if (call.name == 'act') {
       final card = ConfirmCard.fromResult(call.id, call.argumentsMap, content);
@@ -424,12 +431,12 @@ class ToolLoop {
   }
 
   /// Runs one tool call and returns the tool message content: `[n] title — snippet`, one per line.
-  Future<String> _runCall(ToolCall call) async {
+  Future<String> _runCall(ToolCall call, {bool fetchFirst = false}) async {
     final span = diagnosticBegin(diagnostics, DiagnosticOperation.toolCall, suboperation: diagnosticToolSuboperation(call.name));
     final clock = Stopwatch()..start();
     logInfo('Ask tool ${call.name} starts');
     try {
-      return await runWithDiagnosticContext(span, () => _runCallInner(call, span));
+      return await runWithDiagnosticContext(span, () => _runCallInner(call, span, fetchFirst: fetchFirst));
     } catch (_) {
       span?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
       rethrow;
@@ -438,13 +445,13 @@ class ToolLoop {
     }
   }
 
-  Future<String> _runCallInner(ToolCall call, DiagnosticSpan? span) async {
+  Future<String> _runCallInner(ToolCall call, DiagnosticSpan? span, {bool fetchFirst = false}) async {
     _callResults = const [];
     _callRoutes = const [];
     final host = this.host;
     if (host != null) {
       try {
-        final r = await host.call(call.name, call.argumentsMap, DateTime.now());
+        final r = await host.call(call.name, {...call.argumentsMap, if (fetchFirst) '_fetch_first': true}, DateTime.now());
         // One line per call for logcat (no arguments or text): which tool ran and which [n] it gave.
         logInfo('Ask tool ${call.name}: new ids ${[for (final i in r.ids) i.n]}, ${r.content.length} chars');
         for (final id in r.ids) {

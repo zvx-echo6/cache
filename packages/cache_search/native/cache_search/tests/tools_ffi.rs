@@ -18,6 +18,21 @@ use std::ptr;
 const NOW: &str = "2026-10-25T14:20:05-06:00";
 const MODEL: &str = "test-model.gguf";
 
+#[test]
+fn fetch_first_expands_passages_keeps_numbers_and_does_not_change_normal_search() {
+    let text = format!("sesquipedalian {}", "Evidence passage with relevant source detail. ".repeat(80));
+    let fx = Fx::with_docs("fetch-first", json!({"title":"title","text":"content"}), &[(99, "Long source", &text)]);
+    let normal = fx.tool("search", r#"{"query":"sesquipedalian"}"#);
+    let expanded = fx.tool("search", r#"{"query":"sesquipedalian","_fetch_first":true}"#);
+    let again = fx.tool("search", r#"{"query":"sesquipedalian"}"#);
+    assert!(expanded["content"].as_str().unwrap().len() > normal["content"].as_str().unwrap().len() + 500);
+    assert_eq!(again["content"], normal["content"]);
+    assert_eq!(expanded["ids"], json!([]), "existing source numbers must be reused");
+    assert_eq!(unsafe { &*fx.h }.snippet_chars, 400);
+    let schemas = take(unsafe { cs_tool_schemas(fx.h) }).unwrap();
+    assert!(!schemas.contains("_fetch_first"));
+}
+
 fn take(p: *mut c_char) -> Option<String> {
     if p.is_null() {
         return None;
