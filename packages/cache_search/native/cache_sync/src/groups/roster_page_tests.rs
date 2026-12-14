@@ -1,5 +1,108 @@
 use super::*;
 
+/// The original wire protocol retains sixteen signed rosters, ignores cursor fields,
+/// and acknowledges a key grant only if it names one of those exact rosters.
+struct LegacyAtHead {
+    chain: Chain,
+    traffic: Mutex<(usize, usize, usize)>, // cursor discoveries, signed roster pushes, accepted key grants
+}
+
+impl cache_rns::Handler for LegacyAtHead {
+    fn request(&self, _: cache_rns::Asker, path: &str, bytes: Vec<u8>) -> cache_rns::BoxFut<Result<Vec<u8>>> {
+        let reply = (|| -> Result<Vec<u8>> {
+            match path {
+                PATH_GROUP_ROSTER => {
+                    let q: Value = serde_json::from_slice(&bytes)?;
+                    if q.pointer("/have/version").and_then(Value::as_u64) == Some(u64::MAX) { self.traffic.lock().unwrap().0 += 1; }
+                    Ok(serde_json::to_vec(&json!({"rosters":self.chain.rosters(), "removed":{}}))?)
+                }
+                PATH_GROUP_GONE => {
+                    self.traffic.lock().unwrap().1 += 1;
+                    Ok(b"ok".to_vec())
+                }
+                PATH_GROUP_KEY => {
+                    let grant: KeyBody = serde_json::from_slice(&bytes)?;
+                    let key = grant.key.ok_or_else(|| anyhow!("expected a key grant"))?;
+                    let mut held = self.chain.clone();
+                    held.merge(&grant.rosters)?;
+                    cache_groups::KeyRing::from_keys(held.head().group, vec![]).accept(key, &held)?;
+                    self.traffic.lock().unwrap().2 += 1;
+                    Ok(b"ok".to_vec())
+                }
+                _ => Ok(b"ok".to_vec()),
+            }
+        })();
+        Box::pin(async move { reply })
+    }
+    fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+}
+
+#[test]
+fn repeated_cursorless_roster_and_key_pulls_at_head_send_no_reverse_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hd = tmp.path().join("host");
+    let host = engine(&hd);
+    let id = create(&host);
+    let old = SecretKey::generate();
+    let target = NoticeTarget { dev: old.public(), rid: cache_rns::rid_for(&old) };
+    admit(&host, id, &old, target.rid, None);
+    rename_many(&host, id, 90, Some(&old));
+    let mut chain = host.inner.groups.saved.lock().unwrap().get(&id).unwrap().chain.clone();
+    chain.trim(16);
+    let tip = chain.head().clone();
+    let recorder = Arc::new(LegacyAtHead { chain, traffic: Default::default() });
+    let cfg = cache_rns::Config {
+        device: old.clone(), interfaces: vec![cache_rns::Iface::TcpConnect(common::hub())], peers: vec![],
+        wifi_group: None, paths: [PATH_GROUP_ROSTER, PATH_GROUP_KEY, PATH_GROUP_GONE, PATH_GROUP_NOTICE].map(str::to_owned).to_vec(),
+        open_paths: vec![], max_bytes: 4 * 1024 * 1024, blobs: None, pair_local_tcp: false,
+        members: vec![(host.inner.device.public(), host.inner.group_rid().unwrap(), vec![id])],
+        transport: false, entry_mode_roaming: false, ingress_control: false, route_dir: None, route_bluetooth: false,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let node = runtime.block_on(cache_rns::RnsNode::start(cfg, recorder.clone())).unwrap();
+    runtime.block_on(node.announce()).unwrap();
+    let pending = |host: &SyncEngine| host.inner.groups.notices.lock().unwrap().items().iter()
+        .any(|n| n.group == id && n.targets.contains(&target) && matches!(n.kind, NoticeKind::Roster | NoticeKind::Key));
+    let key_pull = serde_json::to_vec(&json!({"group": hex(&id), "epoch":tip.epoch})).unwrap();
+    let pulls = |host: &SyncEngine| {
+        for _ in 0..3 {
+            let rows: Rosters = serde_json::from_slice(&reply(host, &target.dev, json!({"group":hex(&id)}))).unwrap();
+            let key: Value = serde_json::from_slice(&host.inner.key_serve(target.dev, &key_pull).unwrap()).unwrap();
+            assert_eq!(rows.rosters, [tip.clone()]);
+            assert!(serde_json::from_value::<GroupKey>(key["key"].clone()).unwrap().bound_in(&recorder.chain));
+            assert!(!pending(host), "repeated old-protocol pulls should not schedule another reverse transfer");
+        }
+    };
+    // Cold, a cursorless asker at the head and a long-offline asker look identical.
+    // Count the actual authenticated reverse requests, including any unnecessary key grant.
+    host.inner.key_serve(target.dev, &key_pull).unwrap();
+    common::wait("cold legacy peer answered discovery", 120, || *recorder.traffic.lock().unwrap() != (0, 0, 0) && !pending(&host));
+    assert_eq!(*recorder.traffic.lock().unwrap(), (1, 0, 0));
+    pulls(&host);
+    assert_eq!(*recorder.traffic.lock().unwrap(), (1, 0, 0));
+
+    // An acknowledged key grant is independent evidence of the exact roster held.
+    // Clear the host's volatile observations by reopening it, then send a real grant.
+    let mut queue = notices::Queue::default();
+    queue.add(NewNotice { kind: NoticeKind::Key, group: id, targets: vec![target.clone()],
+        delay_ms: 0, note: None, joined: None, info: None }, now_ms());
+    host.close();
+    let host = engine(&hd);
+    assert!(host.rt.block_on(host.inner.send_notice_to(&queue.items()[0], &target, &target.dev.to_string(), false)).unwrap());
+    assert_eq!(*recorder.traffic.lock().unwrap(), (1, 0, 1));
+    pulls(&host);
+    assert_eq!(*recorder.traffic.lock().unwrap(), (1, 0, 1));
+    node.stop();
+    // The peer could have advanced independently since the grant. It may now
+    // hold any sixteen-row window between the last confirmation and the head.
+    rename_many(&host, id, 17, Some(&old));
+    let run: Rosters = serde_json::from_slice(&reply(&host, &target.dev, json!({"group":hex(&id)}))).unwrap();
+    assert_eq!(run.rosters.len(), 16);
+    assert_eq!(run.rosters.last(), Some(&head(&host, id)));
+    assert!(pending(&host), "sixteen rows cannot bridge seventeen changes from the confirmed base");
+    host.close();
+}
+
 #[test]
 fn cursorless_active_member_recovers_a_thousand_renames_without_a_rotation() {
     let tmp = tempfile::tempdir().unwrap();
@@ -126,8 +229,8 @@ fn fork_pages_keep_a_removed_admin_out_until_the_verified_replay_arrives() {
     assert!(first.rosters.last().unwrap().member(&leaver.public()).is_some());
     host.close();
 
-    // Only the automatic network pull is available. A client that adopts the first page
-    // on its own cannot pass the revocation guard and stalls before the final replay.
+    // Only the automatic network pull is available. The competing pages form one
+    // offered history with an advertised endpoint that includes the replayed departure.
     let _ = std::fs::remove_file(hd.join("group-notices.json"));
     let host = engine(&hd);
     let stale = engine(&sd);

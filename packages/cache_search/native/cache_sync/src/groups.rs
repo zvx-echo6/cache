@@ -270,6 +270,9 @@ pub(crate) struct Groups {
     seen: Mutex<SeenIds>,
     /// The groups a roster is being fetched for now (one fetch each).
     fetching: Mutex<HashSet<GroupId>>,
+    /// Recently confirmed signed roster on a remote device. A cursorless request alone
+    /// says nothing about its progress. These hints only suppress redundant recovery.
+    peer_rosters: Mutex<HashMap<(GroupId, PublicKey), (RosterCursor, std::time::Instant)>>,
     /// The file was damaged and could not be moved aside: nothing is saved over it.
     locked: AtomicBool,
     /// The invite code being shown (one at a time: a new one ends the last).
@@ -468,6 +471,7 @@ impl Groups {
                 saved: Mutex::new(saved),
                 seen: Mutex::new(SeenIds::new(SEEN_MAX)),
                 fetching: Mutex::new(HashSet::new()),
+                peer_rosters: Default::default(),
                 locked: AtomicBool::new(locked),
                 code: Mutex::new(None),
                 code_gen: std::sync::atomic::AtomicU64::new(0),
@@ -497,6 +501,28 @@ impl Groups {
             },
             note,
         )
+    }
+
+    // A legacy device can restore an older store without changing its identity. Let
+    // a later cursorless pull rediscover it, even when our own roster hasn't changed.
+    const PEER_ROSTER_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+    fn peer_roster(&self, group: GroupId, dev: PublicKey) -> Option<RosterCursor> {
+        self.peer_rosters.lock().unwrap().get(&(group, dev))
+            .filter(|(_, when)| when.elapsed() < Self::PEER_ROSTER_TTL).map(|(cursor, _)| cursor.clone())
+    }
+
+    fn confirm_peer_roster(&self, group: GroupId, dev: PublicKey, cursor: RosterCursor) {
+        let mut peers = self.peer_rosters.lock().unwrap();
+        if peers.len() >= notices::MAX_NOTICES && !peers.contains_key(&(group, dev)) {
+            peers.retain(|_, (_, when)| when.elapsed() < Self::PEER_ROSTER_TTL);
+            if peers.len() >= notices::MAX_NOTICES {
+                if let Some(oldest) = peers.iter().min_by_key(|(_, (_, when))| *when).map(|(key, _)| *key) {
+                    peers.remove(&oldest);
+                }
+            }
+        }
+        peers.insert((group, dev), (cursor, std::time::Instant::now()));
     }
 
     /// Counts up whenever the positions a call would give change (shown in `status` as `positions_rev`).
@@ -663,6 +689,7 @@ impl RosterCursor {
 // roster is indivisible for legacy readers; allow one unusually populous version up to 4 MiB.
 const ROSTER_PAGE_BYTES: usize = 64 * 1024;
 const SINGLE_ROSTER_BYTES: usize = 4 * 1024 * 1024;
+const LEGACY_ROSTER_WINDOW: usize = 16;
 
 #[derive(Serialize)]
 struct RosterPage<'a> {
@@ -681,11 +708,11 @@ struct RosterPage<'a> {
 
 impl Query {
     /// A receiver without pagination cannot request the remainder of a truncated reply.
-    fn needs_reverse_delivery(&self, authorized: &[Roster], reply: &[u8]) -> Result<bool> {
+    fn needs_reverse_delivery(&self, authorized: &[Roster], confirmed: Option<&RosterCursor>, reply: &[u8]) -> Result<bool> {
         if self.page { return Ok(false); }
         #[derive(Deserialize)]
         struct Count { rosters: Vec<serde::de::IgnoredAny> }
-        let requested = self.have.as_ref().and_then(|c| c.successors(authorized)).unwrap_or(authorized);
+        let requested = self.have.as_ref().or(confirmed).and_then(|c| c.successors(authorized)).unwrap_or(authorized);
         Ok(serde_json::from_slice::<Count>(reply)?.rosters.len() < requested.len())
     }
 
@@ -785,6 +812,11 @@ impl Query {
             } else {
                 high = n - 1;
             }
+        }
+        // A truncated cursorless reply must start within the sixteen versions
+        // an unmodified receiver at the head kept, or even it rejects the run.
+        if newest && low > LEGACY_ROSTER_WINDOW {
+            return encode(LEGACY_ROSTER_WINDOW, &mut buffer)?.ok_or_else(|| anyhow!("legacy roster suffix exceeds the transfer limit"));
         }
         Ok(best)
     }
@@ -1928,7 +1960,7 @@ impl Inner {
                         // Old devices cannot ask for another page. If their head may precede
                         // this bounded reply, restore a single durable outgoing farewell:
                         // the sender can discover their cursor even after the old queue expired.
-                        if q.needs_reverse_delivery(authorized, &reply)? {
+                        if q.needs_reverse_delivery(authorized, self.groups.peer_roster(gid, asker).as_ref(), &reply)? {
                             let parent = &authorized[authorized.len() - 2];
                             let member = parent.member(&asker).expect("farewell follows this membership");
                             let target = NoticeTarget { dev: asker, rid: member.rid };
@@ -1948,8 +1980,17 @@ impl Inner {
                     (g.chain.head().member(&id).is_none() && g.chain.rosters().iter().any(|r| r.member(&id).is_some()))
                         .then(|| (dev.to_string(), by.clone()))
                 }).collect();
-                let reply = q.reply(g, g.chain.rosters(), false, &removed, &names_to_give(g, &self.device.public(), &my_name))?;
-                if q.needs_reverse_delivery(g.chain.rosters(), &reply)? {
+                let confirmed = self.groups.peer_roster(gid, asker);
+                let rows = g.chain.rosters();
+                let requested = if q.have.is_none() && !q.page && q.through.is_none() {
+                    // The old receiver requires at least one signed row, even at the head.
+                    confirmed.as_ref().and_then(|c| c.successors(rows)).map(|after| {
+                        let count = after.len().clamp(1, LEGACY_ROSTER_WINDOW);
+                        &rows[rows.len() - count..]
+                    }).unwrap_or(rows)
+                } else { rows };
+                let reply = q.reply(g, requested, false, &removed, &names_to_give(g, &self.device.public(), &my_name))?;
+                if q.needs_reverse_delivery(rows, confirmed.as_ref(), &reply)? {
                     let member = g.chain.head().member(&asker).expect("current member");
                     let target = NoticeTarget { dev: asker, rid: member.rid };
                     drop(s);
@@ -3016,9 +3057,7 @@ fn make_admin(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
 }
 
 impl Inner {
-    /// Signs the next roster on `g`'s head with `ops` (and what the winning branch removed), pushes it, and when someone left makes the
-    /// key of the new epoch. Nothing changes on an error. The members that went, and whether the key was rotated; `None` when the
-    /// operations change nothing (for instance, the only admin leaving).
+    /// Reapply this admin's losing operations on the verified winning parent.
     fn reapply_local_ops(&self, g: &mut GroupState, merged: cache_groups::Merge, mut discarded: Proofs) -> Result<Option<(Vec<Member>, bool)>> {
         let me = self.device.public();
         if !g.chain.head().is_admin(&me) {
@@ -3032,6 +3071,9 @@ impl Inner {
         self.commit_ops(g, &ops, &merged.removed, Some(&discarded))
     }
 
+    /// Signs the next roster on `g`'s head with `ops` (and what the winning branch removed), pushes it, and when someone left makes the
+    /// key of the new epoch. Nothing changes on an error. The members that went, and whether the key was rotated; `None` when the
+    /// operations change nothing (for instance, the only admin leaving).
     fn commit_ops(&self, g: &mut GroupState, ops: &[PendingOp], removed: &[PublicKey], replay_proofs: Option<&Proofs>) -> Result<Option<(Vec<Member>, bool)>> {
         let head = g.chain.head().clone();
         let Some(applied) = apply(&head, ops, removed, &self.device, now_ms()).map_err(|e| anyhow!("could not make the new member list: {e}"))? else {
@@ -3240,14 +3282,10 @@ impl Inner {
     async fn send_notice_to(&self, n: &notices::Notice, target: &NoticeTarget, peer: &str, linked: bool) -> Result<bool> {
         let Some((path, body)) = self.notice_body(n, target) else { return Ok(false) };
         if pushes_rosters(n) {
-            if n.joined.is_some() {
-                // Preserve a coalesced member's name hint before the receiver adopts that admission.
-                self.net.group_request(peer, linked, path, body).await?;
-            }
             self.push_notice_suffix(n, target, peer, linked).await?;
             return Ok(true);
         }
-        if let Err(e) = self.net.group_request(peer, linked, path, body).await {
+        if let Err(e) = self.deliver_notice(n.group, target.dev, peer, linked, path, body).await {
             // A new receiver pulls its own missing history. A legacy receiver reports
             // UnknownBase on a short push, and a promoted member cannot pull from a
             // leaver that has already discarded its group. Drive those transfers here.
@@ -3257,10 +3295,26 @@ impl Inner {
             self.push_notice_suffix(n, target, peer, linked).await?;
             if n.kind != NoticeKind::Gone {
                 let Some((path, body)) = self.notice_body(n, target) else { return Ok(false) };
-                self.net.group_request(peer, linked, path, body).await?;
+                self.deliver_notice(n.group, target.dev, peer, linked, path, body).await?;
             }
         }
         Ok(true)
+    }
+
+    async fn deliver_notice(&self, group: GroupId, dev: PublicKey, peer: &str, linked: bool, path: &str, body: Vec<u8>) -> Result<()> {
+        // A successful key grant proves the receiver held the key's exact binding,
+        // including on old builds. Capture the sent binding before the head can change.
+        let bound = if path == PATH_GROUP_KEY {
+            #[derive(Deserialize)]
+            struct Version { version: u64 }
+            #[derive(Deserialize)]
+            struct Grant { rosters: Vec<Version>, key: GroupKey }
+            let grant: Grant = serde_json::from_slice(&body)?;
+            grant.rosters.last().map(|r| RosterCursor { version: r.version, hash: hex(&grant.key.roster_hash) })
+        } else { None };
+        let reply = self.net.group_request(peer, linked, path, body).await?;
+        if let Some(bound) = bound.filter(|_| reply == b"ok") { self.groups.confirm_peer_roster(group, dev, bound); }
+        Ok(())
     }
 
     /// Ask a receiver for its own signed base before sending any history. Old builds
@@ -3284,6 +3338,7 @@ impl Inner {
         let archived: BTreeMap<u64, Proofs> = if n.kind == NoticeKind::Leave {
             n.info.as_ref().map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default()
         } else { BTreeMap::new() };
+        let mut name_hint = pushes_rosters(n) && n.joined.is_some();
         loop {
             if self.stop.load(Ordering::Relaxed) { bail!("closing"); }
             let page = if let Some(note) = n.note.as_ref().filter(|_| n.kind == NoticeKind::Leave) {
@@ -3309,7 +3364,18 @@ impl Inner {
                     _ => bail!("the target's membership changed"),
                 }
             };
-            let Some(page) = page else { return Ok(()) };
+            let Some(page) = page else {
+                // Either the authenticated peer listed the pinned endpoint in its
+                // cursor reply, or it acknowledged every signed page through it.
+                if let Some(end) = q.through.take() { self.groups.confirm_peer_roster(n.group, target.dev, end); }
+                return Ok(());
+            };
+            if name_hint {
+                if let Some((path, hint)) = self.notice_body(n, target) {
+                    self.net.group_request(peer, linked, path, hint).await?;
+                }
+                name_hint = false;
+            }
             // Original and new receivers both apply these signed Rosters2 pages
             // against their trusted parent, dropping a group only upon actual removal.
             self.net.group_request(peer, linked, PATH_GROUP_GONE, page).await?;
@@ -3421,17 +3487,22 @@ impl Inner {
                         }
                     }
                 } else if head.epoch == epoch {
-                    // An original receiver keeps at most sixteen rosters and sends no
-                    // cursor. Its verified current head always survives that trim.
-                    key.roster_hash = head.hash();
+                    // An old receiver omits its cursor and retains sixteen versions. A
+                    // recently confirmed canonical roster in that window binds the key
+                    // whether the peer is still there or has advanced to our current head.
+                    let shared = self.groups.peer_roster(gid, asker).and_then(|c| {
+                        g.chain.at_version(c.version).filter(|r| r.epoch == epoch &&
+                            head.version.saturating_sub(r.version) < LEGACY_ROSTER_WINDOW as u64 && hex(&r.hash()) == c.hash)
+                    });
+                    key.roster_hash = shared.unwrap_or(head).hash();
                     let rs = g.chain.rosters();
-                    if head.version > 1 && rs.iter().rev().nth(1).is_none_or(|parent| parent.epoch == epoch) {
-                        // A receiver still at an earlier version of this epoch cannot
-                        // use the head binding yet. The compact durable grant can
-                        // negotiate its missing signed suffix after UnknownBase.
+                    if shared.is_none() && head.version > 1 && rs.iter().rev().nth(1).is_none_or(|parent| parent.epoch == epoch) {
+                        // An unknown reader may already hold the head. Discover its
+                        // signed base first; send roster pages only when it is behind.
+                        // A reader that needed the key retries its pull after adoption.
                         let target = NoticeTarget { dev: asker, rid: member.rid };
                         drop(s);
-                        self.restore_notice(gid, target, NoticeKind::Key);
+                        self.restore_notice(gid, target, NoticeKind::Roster);
                     }
                 }
                 Ok(serde_json::to_vec(&json!({"key": key}))?)

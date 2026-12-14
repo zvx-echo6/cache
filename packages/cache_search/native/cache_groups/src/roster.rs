@@ -294,7 +294,14 @@ impl Chain {
     }
 
     pub(crate) fn first_unseen(&self, incoming: &[Roster]) -> usize {
-        incoming.iter().position(|r| !self.at_version(r.version).is_some_and(|held| held.hash() == r.hash())).unwrap_or(incoming.len())
+        let oldest = &self.rosters[0];
+        let before = incoming.iter().take_while(|r| r.version < oldest.version).count();
+        // A pre-upgrade store may have discarded the beginning of this run. Ignore those
+        // earlier rows only if the run reaches the exact signed roster retained on disk.
+        if before > 0 && !incoming.get(before).is_some_and(|r| r.version == oldest.version && r.hash() == oldest.hash()) {
+            return 0;
+        }
+        before + incoming[before..].iter().take_while(|r| self.at_version(r.version).is_some_and(|held| held.hash() == r.hash())).count()
     }
 
     /// Adds the next version after the head.
@@ -523,6 +530,35 @@ mod tests {
         let m = ca.merge(&[rb, rb2.clone()]).unwrap();
         assert!(m.adopted);
         assert_eq!(ca.head(), &rb2);
+    }
+
+    #[test]
+    fn trimmed_overlap_checks_the_oldest_hash_and_verifies_the_rest_of_a_fork() {
+        let (admin, first) = one();
+        let oldest = first.next("Oldest", 0, first.members.clone(), &admin, 2000);
+        let local = oldest.next("Local", 0, oldest.members.clone(), &admin, 3000);
+        let mut retained = Chain::load(vec![oldest.clone(), local.clone()]).unwrap();
+        let sibling = first.next("Different", 0, first.members.clone(), &admin, 2001);
+        let next = sibling.next("Next", 0, sibling.members.clone(), &admin, 3001);
+        let tip = next.next("Tip", 0, next.members.clone(), &admin, 4001);
+        assert_eq!(retained.merge(&[first.clone(), sibling, next, tip]), Err(RosterError::UnknownBase));
+        assert_eq!(retained.head(), &local);
+
+        let winning = oldest.next("Winning", 0, oldest.members.clone(), &admin, 3002);
+        let tip = winning.next("Tip", 0, winning.members.clone(), &admin, 4002);
+        let mut invalid = tip.clone();
+        invalid.sig[0] ^= 1;
+        assert_eq!(retained.merge(&[first.clone(), oldest.clone(), winning.clone(), invalid]), Err(RosterError::BadSignature));
+        assert_eq!(retained.head(), &local);
+        let mut checked = Vec::new();
+        let merged = retained.merge_checked(&[first, oldest.clone(), winning, tip.clone()], |_, child| {
+            checked.push(child.version);
+            Ok(())
+        }).unwrap();
+        assert!(merged.adopted);
+        assert_eq!(checked, [3, 4]);
+        assert_eq!(retained.rosters().first(), Some(&oldest));
+        assert_eq!(retained.head(), &tip);
     }
 
     #[test]

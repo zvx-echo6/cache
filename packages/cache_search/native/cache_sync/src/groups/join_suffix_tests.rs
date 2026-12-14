@@ -122,6 +122,62 @@ fn a_typed_rejoin_negotiates_a_common_ancestor_for_a_losing_local_fork() {
 }
 
 #[test]
+fn a_restarted_trimmed_member_rejoins_from_an_invite_before_its_oldest_roster() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("returning");
+    let host = engine(&tmp.path().join("host"));
+    let returning = engine(&dir);
+    let id = create(&host);
+    let other = SecretKey::generate();
+    admit(&host, id, &other, [2; 64], None);
+    let member = returning.inner.device.public();
+    let admission = admit(&host, id, &returning.inner.device, returning.inner.group_rid().unwrap(), Some(&other));
+    returning.inner.take_group_new(&admission, None, false).unwrap();
+    let invited = head(&host, id);
+    let code = host.call("group_invite_code", &json!({"group": hex(&id)})).unwrap()["code"].clone();
+    rename_many(&host, id, 20, Some(&other));
+    let (rows, proofs, _) = read_pages(&host, &member, id, cursor(id, &invited));
+    returning.inner.adopt_rosters(id, &rows, &proofs).unwrap();
+    returning.close();
+
+    // Write the on-disk state an old build left, including its bounded recent proofs.
+    // An actual engine restart must load this file and verify the join against it.
+    let path = dir.join("groups.json");
+    let mut old_file = Saved::load(&path).unwrap();
+    let group = old_file.get_mut(&id).unwrap();
+    group.chain.trim(16);
+    group.proof_history.clear();
+    let oldest = group.chain.rosters()[0].clone();
+    assert!(oldest.version > invited.version);
+    old_file.save(&path).unwrap();
+    let old_json: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(old_json["groups"][0]["chain"]["rosters"].as_array().unwrap().len(), 16);
+    assert!(old_json["groups"][0].get("proof_history").is_none());
+    let returning = engine(&dir);
+
+    // First receive the old anchor inline, then receive it again as a paged admission.
+    // In both cases the sender's verified proof starts before this device's oldest row.
+    for (later, paged) in [(2, false), (65, true)] {
+        rename_many(&host, id, later, Some(&other));
+        let target = head(&host, id);
+        let range = JoinRange { anchor: Some(invited.hash()), paged: true };
+        let wire = host.inner.group_for_member(id, &member, None, range).unwrap().unwrap();
+        let body: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(body.get("join_pages").is_some(), paged);
+        let result = returning.call("group_join_code", &json!({"code": code})).unwrap();
+        assert_eq!(result["already_member"], true);
+        assert_eq!(head(&returning, id), target);
+        assert_eq!(current_key(&returning, id).key, current_key(&host, id).key);
+        let persisted = Saved::load(&path).unwrap();
+        let chain = &persisted.get(&id).unwrap().chain;
+        assert_eq!(chain.rosters().first(), Some(&oldest));
+        assert_eq!(chain.head(), &target);
+    }
+    returning.close();
+    host.close();
+}
+
+#[test]
 fn an_oversize_legacy_admission_leaves_the_roster_untouched() {
     let tmp = tempfile::tempdir().unwrap();
     let host = engine(tmp.path());

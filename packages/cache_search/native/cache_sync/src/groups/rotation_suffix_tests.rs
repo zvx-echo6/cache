@@ -141,7 +141,7 @@ fn legacy_current_epoch_key_pull_survives_a_trimmed_issuing_roster() {
     host.inner.groups.notices.lock().unwrap().expire(host.inner.code_now() + notices::TTL_MS + 1);
     let request = serde_json::to_vec(&json!({"group": hex(&id), "epoch": issuing.epoch})).unwrap();
     let mut receiver = cache_groups::KeyRing::from_keys(id, vec![]);
-    let mut grant_id = None;
+    let mut discovery_id = None;
     for _ in 0..2 {
         let bytes = host.inner.key_serve(member.public(), &request).unwrap();
         let response: Value = serde_json::from_slice(&bytes).unwrap();
@@ -150,10 +150,10 @@ fn legacy_current_epoch_key_pull_survives_a_trimmed_issuing_roster() {
         assert_eq!(key.roster_hash, held.head().hash());
         receiver.accept(key, &held).unwrap(); // unchanged origin/main exact-version rule
         let q = host.inner.groups.notices.lock().unwrap();
-        let ids: Vec<_> = q.items().iter().filter(|n| n.kind == NoticeKind::Key && n.group == id
+        let ids: Vec<_> = q.items().iter().filter(|n| n.kind == NoticeKind::Roster && n.group == id
             && n.targets.first().is_some_and(|t| t.dev == member.public())).map(|n| n.id).collect();
         assert_eq!(ids.len(), 1);
-        assert_eq!(*grant_id.get_or_insert(ids[0]), ids[0]);
+        assert_eq!(*discovery_id.get_or_insert(ids[0]), ids[0]);
     }
     assert_eq!(current_key(&host, id), issuing);
     host.close();
