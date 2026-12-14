@@ -74,7 +74,7 @@ Reload an already-open browser after a headless configuration change. No server 
 
 Native clients consume server-sent events directly. Browser generations use `network.start {selected,request}` → `{id}`, then `network.poll {id}` → `{done,message?,promptTokens?,generatedTokens?,error?,unreachable?}`. `network.stop {id}` closes only that generation. Polling releases the helper queue between requests so Cache tools remain available to other tabs. Unclaimed generations expire after five minutes; the helper holds at most sixteen.
 
-An unreachable model server triggers the existing on-device backend when a supported local model is installed. Ask displays the fallback. Without one, Ask reports the unavailable network model and the need for an offline model. API errors such as an invalid key are surfaced without exposing the server response body. Unsupported models never become eligible through fallback.
+An unreachable model server triggers the existing on-device backend when a supported local model is installed. Ask displays the fallback. Remaining tool rounds and the generated title stay local for that turn. The next Ask turn clears the old notice and retries the selected network model. Without a local model, Ask reports the unavailable network model and the need for an offline model. API errors such as an invalid key are surfaced without exposing the server response body. Unsupported models never become eligible through fallback.
 
 ## Training export
 

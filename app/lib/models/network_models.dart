@@ -170,10 +170,16 @@ class NetworkModels extends ChangeNotifier {
     server: _server,
     fallback: fallback,
     say: say,
+    onBeginTurn: () {
+      if (notice != null) {
+        notice = null;
+        notifyListeners();
+      }
+    },
   );
 }
 
-class NetworkModelBackend implements ModelBackend {
+class NetworkModelBackend implements ModelBackend, TurnModelBackend {
   NetworkModelBackend({
     required this.model,
     required this.client,
@@ -181,6 +187,7 @@ class NetworkModelBackend implements ModelBackend {
     required this.fallback,
     required this.say,
     this.server,
+    this.onBeginTurn,
   });
   final NetworkModel model;
   final NetworkClient client;
@@ -188,9 +195,16 @@ class NetworkModelBackend implements ModelBackend {
   final Future<ModelBackend?> Function() fallback;
   final void Function(String) say;
   final CoreTransport? server;
+  final void Function()? onBeginTurn;
   ModelBackend? _local;
   bool _stopped = false;
   String? _serverRun;
+
+  @override
+  void beginTurn() {
+    _local = null;
+    onBeginTurn?.call();
+  }
 
   Future<void> _stopServer(String id) async {
     try {
@@ -206,6 +220,11 @@ class NetworkModelBackend implements ModelBackend {
       );
     }
     _stopped = false;
+    final chosenLocal = _local;
+    if (chosenLocal != null) {
+      yield* chosenLocal.generate(request);
+      return;
+    }
     try {
       if (server != null) {
         final started =
@@ -273,8 +292,6 @@ class NetworkModelBackend implements ModelBackend {
         'The network model is unreachable. Using the on-device model for this answer.',
       );
       yield* local.generate(request);
-    } finally {
-      _local = null;
     }
   }
 

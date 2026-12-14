@@ -279,6 +279,8 @@ class ToolLoop {
   Stream<TurnUpdate> resume() => _turn();
 
   Stream<TurnUpdate> _turn({({String name, String arguments})? seed}) async* {
+    final turnBackend = backend;
+    if (turnBackend is TurnModelBackend) (turnBackend as TurnModelBackend).beginTurn();
     trainingRequests.clear();
     _stopped = false;
     var rounds = 0;

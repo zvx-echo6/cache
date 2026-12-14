@@ -83,6 +83,12 @@ void main() {
           .messages(id)
           .singleWhere((m) => m.message.containsKey('cache_training'));
       expect(capture.inTranscript, false);
+      expect(
+        capture.shown,
+        false,
+        reason:
+            'training metadata must not create a blank chat bubble or Markdown section',
+      );
       final requests = capture.message['cache_training'] as List;
       expect(requests.length, 2);
       expect(requests.last['messages'].first['role'], 'system');
@@ -90,6 +96,13 @@ void main() {
       expect(
         jsonEncode(server.convs.values.toList()),
         isNot(contains('history-test-secret')),
+      );
+      chat.newChat();
+      chat.openConversation(id);
+      expect(
+        chat.messages.length,
+        2,
+        reason: 'reopened history shows only the question and answer',
       );
       chat.dispose();
       store.close();

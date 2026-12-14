@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/chat/model_backend.dart';
+import 'package:cache/app_state.dart';
+import 'package:cache/platform/bench_options.dart';
 import 'package:cache/models/network_models.dart';
 import 'package:cache/models/network_protocol.dart';
 import 'package:cache/video/token_store.dart';
@@ -45,6 +47,35 @@ class _Local implements ModelBackend {
   void stop() {}
 }
 
+class _FallbackSession implements LlamaSession {
+  final loaded = <String>[];
+  @override
+  Future<ModelInfo> load(
+    String path, {
+    int nCtx = 8192,
+    bool repackWeights = false,
+    String? prefixDir,
+    int prereadMbps = 0,
+    int nUbatch = 0,
+  }) async {
+    loaded.add(path);
+    return ModelInfo(
+      description: 'local',
+      nCtx: nCtx,
+      chatFormat: 'tools',
+      supportsTools: path.endsWith('good.gguf'),
+    );
+  }
+
+  @override
+  Stream<PartialMessage> generate(Map<String, dynamic> request) async* {
+    yield const PartialMessage(content: 'local session', isFinal: true);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
 class _StreamClient extends http.BaseClient {
   _StreamClient(this.text);
   final String text;
@@ -84,6 +115,83 @@ class _Bridge implements CoreTransport {
 }
 
 void main() {
+  test(
+    'installed-model fallback skips an unsupported local file and loads an eligible one',
+    () async {
+      final network = NetworkModels(
+        tokens: MemoryTokenStore(),
+        client: () => NetworkClient(
+          client: () =>
+              MockClient((_) async => throw const SocketException('offline')),
+        ),
+      );
+      final session = _FallbackSession();
+      final app = AppState(
+        network: network,
+        session: session,
+        bench: () async => BenchOptions.off,
+      );
+      addTearDown(app.dispose);
+      final bad = ModelEntry(path: '/models/bad.gguf', size: 1);
+      final good = ModelEntry(path: '/models/good.gguf', size: 1);
+      app.models = [bad, good];
+      const remote = NetworkModel(
+        address: 'http://host/v1/',
+        id: 'remote',
+        supportsTools: true,
+      );
+      network.models = [remote];
+      await network.choose(remote);
+      final result = await app.networkBackend!.generate({'messages': []}).last;
+      expect(result.content, 'local session');
+      expect(session.loaded, [bad.path, good.path]);
+      expect(app.isUnsupported(bad), true);
+      expect(app.active, same(good));
+      expect(network.selected, remote);
+    },
+  );
+  test(
+    'fallback stays local through the turn and title; next turn retries network and clears its notice',
+    () async {
+      var online = false, upstreamCalls = 0;
+      final network = NetworkModels(
+        tokens: MemoryTokenStore(),
+        client: () => NetworkClient(
+          client: () => MockClient((_) async {
+            upstreamCalls++;
+            if (!online) throw const SocketException('offline');
+            return completion({'role': 'assistant', 'content': 'network'});
+          }),
+        ),
+      );
+      const model = NetworkModel(
+        address: 'http://host/v1/',
+        id: 'm',
+        supportsTools: true,
+      );
+      network.models = [model];
+      final local = _Local();
+      final backend = network.backend(model, fallback: () async => local);
+      final lifecycle = backend as TurnModelBackend;
+      lifecycle.beginTurn();
+      expect((await backend.generate({'messages': []}).last).content, 'local');
+      expect(network.notice, contains('on-device'));
+      online = true;
+      expect((await backend.generate({'messages': []}).last).content, 'local');
+      expect(
+        upstreamCalls,
+        1,
+        reason: 'a tool continuation or title does not retry upstream',
+      );
+      lifecycle.beginTurn();
+      expect(network.notice, null);
+      expect(
+        (await backend.generate({'messages': []}).last).content,
+        'network',
+      );
+      expect(upstreamCalls, 2);
+    },
+  );
   test(
     'browser streams through the helper and never reads a raw key',
     () async {
@@ -172,8 +280,8 @@ void main() {
           final j = jsonDecode(r.body) as Map;
           expect(j['tools'], [networkTestTool]);
           expect(j.containsKey('enable_thinking'), false);
-      expect(j.containsKey('max_tokens'), false);
-      expect(j.containsKey('temperature'), false);
+          expect(j.containsKey('max_tokens'), false);
+          expect(j.containsKey('temperature'), false);
           expect(j.containsKey('rag'), false);
           expect(r.body, isNot(contains('secret-test-key')));
           return completion(toolMessage());

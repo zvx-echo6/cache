@@ -103,8 +103,12 @@ class AppState extends ChangeNotifier {
       _networkSelection = selected?.key;
       networkBackend = selected == null ? null : network.backend(selected, fallback: () async {
         if (active == null) {
-          final local = resting ?? models.where((m) => !isUnsupported(m)).firstOrNull;
-          if (local != null) await activate(local, keepNetwork: true);
+          final preferred = resting;
+          final candidates = [?preferred, ...models.where((m) => m.path != preferred?.path)];
+          for (final local in candidates) {
+            if (!isUnsupported(local)) await activate(local, keepNetwork: true);
+            if (active != null) break;
+          }
         }
         return active == null ? null : LocalLlamaBackend(session, extras: () => activeSettings.requestExtras);
       });
