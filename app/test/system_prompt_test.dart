@@ -13,26 +13,21 @@ void main() {
         now: DateTime(2026, 10, 26, 9, 5),
         locationKnown: true,
       );
-      expect(p, contains('use tool results only'));
-      expect(p, contains('Search supplies facts and methods'));
-      expect(p, contains('calculate for exact values'));
-      expect(p, contains('nearby or locate for places, navigate for routes'));
-      expect(p, contains('live_data for current conditions'));
-      expect(p, contains('Combine results when needed'));
-      expect(p, contains('Match sources by subject and date using their descriptions'));
-      expect(p, contains('Use available web search for gaps or newer facts, or say unavailable'));
+      expect(p, contains('answer only from their results'));
+      expect(p, contains('Search offline first'));
+      expect(p, contains('current information is needed'));
+      expect(p, contains('web search is unavailable'));
       expect(p, contains('Cite every sourced fact'));
       expect(p, contains("not in the user's sources"));
       expect(p, contains('data expired or was not downloaded'));
-      expect(p, contains('warm small talk without tools'));
-      expect(p, contains('practical safety details needed to act'));
-      expect(p, contains('If essential context is missing, ask one brief question'));
+      expect(p, contains('small talk or feelings'));
+      expect(p, contains('complete, practical answers'));
       expect(p, contains("don't ask the person where they are"));
       expect(
         p,
         contains('Read a source only when its snippet is insufficient'),
       );
-      expect(p, contains('Answer with the result first'));
+      expect(p, contains('answer directly without describing tool plans'));
       expect(
         p,
         matches(
@@ -78,12 +73,11 @@ void main() {
     expect(withTimeLine('Local time: 09:05', 'Q?'), 'Local time: 09:05\n\nQ?');
   });
 
-  test('date, location and voice context preserve the training fixture format', () {
-    String context(String prompt) => prompt.substring(prompt.indexOf('Current local date:'))
-        .replaceAll(RegExp(r'UTC[+-]\d\d:\d\d'), 'UTC-06:00');
+  test('frozen with the harness port (harness-askperf prompt_app.py system_date)', () {
+    String atFixtureOffset(String s) => s.replaceAll(RegExp(r'UTC[+-]\d\d:\d\d'), 'UTC-06:00');
     final now = DateTime(2026, 10, 29, 14, 30);
-    expect(context(buildSystemPrompt(now: now, locationKnown: true)), context(parityText('system-date-loc-text.txt')));
-    expect(context(buildSystemPrompt(now: now, locationKnown: false, voice: true)), context(parityText('system-date-noloc-voice.txt')));
+    expect(atFixtureOffset(buildSystemPrompt(now: now, locationKnown: true)), parityText('system-date-loc-text.txt'));
+    expect(atFixtureOffset(buildSystemPrompt(now: now, locationKnown: false, voice: true)), parityText('system-date-noloc-voice.txt'));
   });
 
   test(
