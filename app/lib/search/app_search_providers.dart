@@ -10,6 +10,7 @@ import '../nav/nav_backend.dart';
 import '../nav/saved_first.dart';
 import '../sources/sources_state.dart';
 import 'app_search.dart';
+import '../firstaid/first_aid_guides.dart';
 import '../platform/app_log.dart';
 
 /// The time Home's Library search gives the meaning (vector) part of each library's search. A library whose vectors are one big
@@ -24,6 +25,36 @@ double _ranked(int i, String title, String query) {
   final rank = (0.7 - 0.04 * i).clamp(0.2, 0.7);
   final m = textMatch(title, query);
   return m > rank ? m : rank;
+}
+
+/// The guides are bundled with Cache, including on a fresh device without a search index.
+class FirstAidSearchProvider implements AppSearchProvider {
+  FirstAidSearchProvider(this.open);
+
+  final void Function(FirstAidGuide guide) open;
+
+  @override
+  String get module => 'First aid guide';
+
+  @override
+  IconData get icon => Icons.medical_services_outlined;
+
+  @override
+  Future<List<AppSearchResult>> search(String query, {int limit = 8}) async {
+    if (query.trim().isEmpty) return [];
+    final results = [
+      for (final guide in findFirstAidGuides(query))
+        AppSearchResult(
+          title: guide.title,
+          module: module,
+          detail: guide.subtitle,
+          icon: icon,
+          score: textMatch(guide.title, query).clamp(0.65, 1.0).toDouble(),
+          open: () => open(guide),
+        ),
+    ]..sort((a, b) => b.score.compareTo(a.score));
+    return results.take(limit).toList();
+  }
 }
 
 /// A caption hit of the search core: a saved video's captions (`cap:`) or a ZIM's (`zimcap:`).

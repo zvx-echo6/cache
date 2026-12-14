@@ -283,6 +283,7 @@ class CoreLayerEngine extends LayerEngine {
 
   /// Fetches the published catalogue and each layer's latest version (needs a connection); the last copy stays in use
   /// offline.
+  @override
   Future<void> refreshCatalogue() async {
     final core = _core;
     if (core == null || !_online) return;
@@ -1019,6 +1020,7 @@ class CoreLayerEngine extends LayerEngine {
   /// and the areas are listed again, so nothing of it is left to appear later.
   @override
   Future<void> cancel(String areaId) async {
+    await _startingUpdates[areaId];
     final r = _running[areaId];
     if (r == null) return;
     await r.job.cancel();
@@ -1029,6 +1031,7 @@ class CoreLayerEngine extends LayerEngine {
 
   @override
   Future<void> pause(String areaId) async {
+    await _startingUpdates[areaId];
     final r = _running[areaId];
     if (r == null || r.update) return cancel(areaId);
     _pausing.add(areaId);
@@ -1038,6 +1041,7 @@ class CoreLayerEngine extends LayerEngine {
 
   @override
   Future<void> delete(String areaId) async {
+    await _startingUpdates[areaId];
     final r = _running[areaId];
     if (r != null) {
       await r.job.cancel();
@@ -1054,7 +1058,21 @@ class CoreLayerEngine extends LayerEngine {
   }
 
   @override
-  Future<void> update(String areaId, {bool anyway = false}) async {
+  Future<int?> updateSpace(DownloadedArea area) => _onPlanner((core) async {
+    final plan = await core.layers('plan', jsonEncode({'layer': area.layerId, 'area': area.id, 'update': true}));
+    final bytes = plan['estimated_bytes'];
+    if (plan['ok_to_start'] != true || bytes is! int) return null;
+    // The tile planner adds room for the staging database to its transfer estimate.
+    return bytes + bytes ~/ 10 + (8 << 20);
+  });
+
+  final _startingUpdates = <String, Future<void>>{};
+
+  @override
+  Future<void> update(String areaId, {bool anyway = false}) =>
+      _startingUpdates[areaId] ??= _update(areaId, anyway: anyway).whenComplete(() { _startingUpdates.remove(areaId); });
+
+  Future<void> _update(String areaId, {required bool anyway}) async {
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.values.where((x) => x.id == areaId).firstOrNull;
     if (a == null || _running.containsKey(areaId)) return;

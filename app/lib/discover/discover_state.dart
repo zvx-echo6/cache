@@ -8,7 +8,9 @@ import 'package:flutter/widgets.dart';
 import '../app_fs.dart';
 import '../downloads/download_row.dart' show DlActions, DlState, DlPhase;
 import '../platform/app_log.dart';
+import '../regions/regions_state.dart' show RegionPhase;
 import '../search/core_config.dart' show kDataBaseUrl;
+import '../settings/space.dart';
 import 'ledger.dart';
 import 'recipe.dart';
 
@@ -38,13 +40,13 @@ class DiscoverPlace {
 
 /// A map region Discover offers in its Maps row.
 class MapOffer {
-  const MapOffer({required this.id, required this.title, required this.subtitle, this.bytes, this.onDevice = false, this.home = false});
+  const MapOffer({required this.id, required this.title, required this.subtitle, this.bytes, this.phase, this.home = false});
 
   final String id;
   final String title;
   final String subtitle;
   final int? bytes;
-  final bool onDevice;
+  final RegionPhase? phase;
 
   /// The region of the person's place (the one activities add).
   final bool home;
@@ -79,7 +81,7 @@ abstract interface class DiscoverDevice implements DiscoverPorts {
   int? usableBytes();
 
   /// The item's download as the app's download rows show it.
-  DlState progressOf(RecipeItem item);
+  DlState progressOf(RecipeItem item, {String? regionId});
 
   /// What the item's row controls do (pause, resume, remove a download).
   DlActions actionsOf(BuildContext context, RecipeItem item);
@@ -92,11 +94,15 @@ abstract interface class DiscoverDevice implements DiscoverPorts {
   Future<void> update(RecipeItem item);
 
   /// The person's own Get, from a tile (not an activity's): theirs, as if got from the Library.
-  Future<void> getOwn(RecipeItem item);
+  Future<void> getOwn(RecipeItem item, {bool allowMobile = false});
+  Future<void> openLibrary(BuildContext context, RecipeItem item);
+  Future<bool> mobileBlocked();
+  Space get downloadSpace;
 
   /// The map regions for the person's place, and the ones on the device.
   List<MapOffer> get maps;
-  Future<void> getMap(MapOffer m);
+  Future<({int disk, int transfer})?> mapSize(MapOffer m);
+  Future<void> getMap(MapOffer m, {bool allowMobile = false, bool whenWifi = false});
 
   /// The place maps and weather are for; null until one is known.
   DiscoverPlace? get place;
@@ -290,7 +296,7 @@ class DiscoverState extends ChangeNotifier {
   ActivityStatus status(Activity a) {
     final rec = ledger.activities[a.id];
     if (rec == null) return ActivityStatus.notAdded;
-    if (progress(a).any((p) => p.$2.active)) return ActivityStatus.adding;
+    if (progress(a).any((p) => p.$2.phase != DlPhase.done)) return ActivityStatus.adding;
     if (rec.revision < a.revision || a.items.any((i) => rec.items.contains(i.key) && device.hasUpdate(i))) return ActivityStatus.update;
     return ActivityStatus.added;
   }
@@ -337,8 +343,19 @@ class DiscoverState extends ChangeNotifier {
     if (rec == null) return const [];
     return [
       for (final i in a.items)
-        if (rec.items.contains(i.key)) (i, i.kind.downloads ? device.progressOf(i) : const DlState(DlPhase.done)),
+        if (rec.items.contains(i.key)) (i, _itemProgress(i)),
     ];
+  }
+
+  DlState _itemProgress(RecipeItem i) {
+    if (!i.kind.downloads) return const DlState(DlPhase.done);
+    final handle = ledger.items[i.key]?.handle;
+    final regionId = handle?['region'] as String?;
+    final current = device.progressOf(i, regionId: regionId);
+    if ((handle?['failed'] != null || regionId != null) && (current.phase == DlPhase.waiting || current.phase == DlPhase.idle)) {
+      return const DlState(DlPhase.failed, reasonText: 'Download could not start');
+    }
+    return current;
   }
 
   /// How many updates wait: added activities with a newer recipe or a newer release of what they hold, and the person's own
@@ -373,8 +390,8 @@ class DiscoverState extends ChangeNotifier {
   /// Try again on an item whose download could not start (no connection then).
   Future<void> retry(Activity a, RecipeItem i) async {
     final e = ledger.items[i.key];
-    if (e == null || e.preexisting) return;
-    e.handle = await device.add(i, null);
+    if (e == null || (e.preexisting && i.kind != ItemKind.mapRegion)) return;
+    e.handle = await device.add(i, e.handle);
     notifyListeners();
     await _save();
   }
@@ -390,9 +407,9 @@ class DiscoverState extends ChangeNotifier {
   /// The items of the person's own Get on a library tile or a collection that are not on the device yet.
   Future<List<RecipeItem>> missing(Iterable<RecipeItem> items) async => [for (final i in items) if (!await device.isPresent(i)) i];
 
-  Future<void> getOwn(Iterable<RecipeItem> items) async {
+  Future<void> getOwn(Iterable<RecipeItem> items, {bool allowMobile = false}) async {
     for (final i in items) {
-      await device.getOwn(i);
+      await device.getOwn(i, allowMobile: allowMobile);
     }
     notifyListeners();
   }

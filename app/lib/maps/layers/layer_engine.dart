@@ -58,6 +58,9 @@ abstract class LayerEngine extends ChangeNotifier {
   /// Re-checks the connection (cheap, at most every few seconds).
   Future<void> refreshOnline();
 
+  /// Update published layer definitions and their release versions.
+  Future<void> refreshCatalogue() async {}
+
   /// Counts the times the connection came back. It is part of [tilesUrl] and [tileJsonUrl] (and of the map's style key), so
   /// the map loads its sources again: tiles it could not have while offline are asked for again.
   int get sourcesGeneration => 0;
@@ -115,6 +118,9 @@ abstract class LayerEngine extends ChangeNotifier {
 
   /// Fetches the area again and swaps it in when complete (the old copy stays in use until then).
   Future<void> update(String areaId, {bool anyway = false});
+
+  /// Staging space needed to refresh this exact installed area, or null when it cannot be planned.
+  Future<int?> updateSpace(DownloadedArea area) async => area.bytes;
 
   int storageOf(String layerId);
 

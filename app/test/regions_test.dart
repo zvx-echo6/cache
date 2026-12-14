@@ -16,6 +16,7 @@ import 'package:cache_voice/prepare.dart' show EspeakDataInstaller;
 import 'package:cache/regions/problem_words.dart';
 import 'package:cache/regions/region_catalogue.dart';
 import 'package:cache/regions/ui/region_actions.dart';
+import 'package:cache/regions/ui/first_area_offer.dart';
 import 'package:cache/regions/ui/region_download.dart';
 import 'package:cache/regions/ui/region_page.dart';
 import 'package:cache/regions/ui/regions_list_sheet.dart';
@@ -24,6 +25,7 @@ import 'package:cache/regions/regions_share.dart' show AppFsRegionsShare;
 import 'package:cache/regions/regions_state.dart';
 import 'package:cache/regions/ui/regions_screen.dart';
 import 'package:cache/screens/maps_screen.dart';
+import 'package:cache/screens/download_confirm.dart' show downloadSpaceOf;
 import 'package:cache/screens/settings/deps.dart';
 import 'package:cache/screens/settings/maps_page.dart';
 import 'package:cache/search/core_config.dart';
@@ -1193,6 +1195,49 @@ void main() {
     }
   });
 
+  testWidgets('installed map releases update on allowed connections, keep current areas and honour pause and storage', (tester) async {
+    final r = await _Rig.boot(tester);
+    try {
+      await tester.runAsync(() async {
+        await r.regions.download(r.county, routing: false, map: true);
+        r.s.engine.finishAll();
+        await r.regions.refresh();
+        await r.regions.pauseAll();
+        final area = r.regions.regionOf(_county)!.areas.first;
+        final engine = r.s.engine;
+        final layer = engine.downloadLayerOf(area.layerId);
+        engine.installedVersions[area.id] = 'old';
+        engine.publishedVersions[layer] = 'new';
+        await r.regions.recheckPublished();
+        expect(engine.updatedAreas, isEmpty, reason: 'user pause');
+        r.s.probe.change(ConnectionKind.mobile);
+        await r.regions.resumeAll(anyway: true);
+        await r.regions.resumeInstalledChecks();
+        expect(engine.updatedAreas, isEmpty, reason: 'mobile data is blocked');
+        final oldSpace = downloadSpaceOf;
+        try {
+          downloadSpaceOf = (_) => const Space(free: 0, reserve: 0);
+          r.s.probe.change(ConnectionKind.wifi);
+          await r.regions.resumeInstalledChecks();
+          expect(engine.updatedAreas, isEmpty, reason: 'keep the old copy when staging space is short');
+          downloadSpaceOf = (_) => const Space(free: null, reserve: 0);
+          await r.regions.resumeInstalledChecks();
+          expect(engine.updatedAreas, isEmpty, reason: 'unattended replacement needs known staging space');
+        } finally {
+          downloadSpaceOf = oldSpace;
+        }
+        await r.regions.resumeInstalledChecks();
+        expect(engine.updatedAreas, [area.id]);
+        engine.installedVersions[area.id] = 'new';
+        engine.finishAll();
+        await r.regions.resumeInstalledChecks();
+        expect(engine.updatedAreas, [area.id], reason: 'a current revision stays on the phone');
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
   testWidgets('installed directions acquire and retain their elevation tiles without refreshing existing maps', (tester) async {
     final r = await _Rig.boot(tester);
     try {
@@ -1549,6 +1594,54 @@ void main() {
       await r.dispose(tester);
     });
 
+    testWidgets('the first map offers location, then the named area with size and progress in place', (tester) async {
+      final r = await _Rig.boot(tester);
+      final box = r.county.bounds!;
+      var located = false;
+      await r.s.show(tester, Scaffold(body: StatefulBuilder(builder: (context, update) => FirstAreaOffer(
+        regions: r.regions,
+        fix: located ? fixAt((box.south + box.north) / 2, (box.west + box.east) / 2) : null,
+        locate: () => update(() => located = true),
+      ))));
+      await tester.tap(find.text('Use my location'));
+      await r.settleUntil(tester, () => _shown(find.text('Download')));
+      expect(find.text(r.county.name), findsOneWidget);
+      expect(find.textContaining('available'), findsOneWidget);
+      await tester.tap(find.text('Download'));
+      await r.settleUntil(tester, () => r.regions.regionOf(_county) != null);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.textContaining(r.county.name), findsOneWidget);
+      await r.dispose(tester);
+    });
+
+    testWidgets('an improving first-map fix changes the named offer; storage is checked again on tap', (tester) async {
+      final r = await _Rig.boot(tester);
+      final initial = r.us['us-ut']!.bounds!, county = r.county.bounds!;
+      final point = ValueNotifier(fixAt((initial.south + initial.north) / 2, (initial.west + initial.east) / 2));
+      final first = r.catalogue.regionAt(point.value.lat, point.value.lon)!;
+      final readSpace = downloadSpaceOf;
+      try {
+        await r.s.show(tester, Scaffold(body: ValueListenableBuilder(
+          valueListenable: point,
+          builder: (context, fix, _) => FirstAreaOffer(regions: r.regions, fix: fix, locate: () {}),
+        )));
+        await r.settleUntil(tester, () => _shown(find.text(first.name)));
+        expect(first.id, isNot(_county));
+        point.value = fixAt((county.south + county.north) / 2, (county.west + county.east) / 2);
+        await r.settleUntil(tester, () => _shown(find.text(r.county.name)));
+        expect(find.text(first.name), findsNothing);
+        downloadSpaceOf = (_) => const Space(free: 0, reserve: 0);
+        await tester.tap(find.text('Download'));
+        await r.settleUntil(tester, () => _shown(find.text('Check again')));
+        expect(r.core.added, isEmpty, reason: 'the displayed cost must still fit');
+        expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Download')).onPressed, isNull);
+      } finally {
+        downloadSpaceOf = readSpace;
+        await r.dispose(tester);
+        point.dispose();
+      }
+    });
+
     testWidgets('the map search with no places offers a region, and Get a region opens Downloads', (tester) async {
       final r = await _Rig.boot(tester, places: true);
       final backend = FakeBackend()
@@ -1576,6 +1669,16 @@ void main() {
       expect(find.text('No places on this device.'), findsOneWidget);
       expect(find.text('Download a region to search places and addresses.'), findsOneWidget);
       expect(find.text('Nothing found for "pharmacy"'), findsNothing);
+      await tester.enterText(find.byKey(const ValueKey('map-search-field')), 'Twin Falls County');
+      final hit = find.byKey(const ValueKey('map-region-$_county'));
+      await r.settleUntil(tester, () => _shown(hit));
+      await tester.tap(hit);
+      await r.settleUntil(tester, () => _shown(find.text('Download Twin Falls County?')));
+      expect(find.text('Download'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const ValueKey('map-search-field')), 'pharmacy');
+      await r.settleUntil(tester, () => _shown(find.byKey(const ValueKey('get-region'))));
       await tester.tap(find.byKey(const ValueKey('get-region')));
       await tester.pumpAndSettle();
       expect(find.text('Regions'), findsOneWidget);

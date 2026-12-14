@@ -382,6 +382,11 @@ class GroupsController extends ChangeNotifier {
     endModuleChange();
   }
 
+  Future<void> setUpModule() async {
+    if (!sharing.enabled) await sharing.setUp();
+    await moduleOn();
+  }
+
   /// Turns Groups on in the engine for the module switch, before the switch moves (a refusal leaves it off).
   Future<void> moduleOn() async {
     beginModuleChange();

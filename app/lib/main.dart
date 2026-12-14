@@ -1559,11 +1559,11 @@ class _CacheAppState extends State<CacheApp> {
     }
     // Regions are the server's in a browser (its engine downloads with no tab open), so they start on both.
     settingsRead.then((_) => regions.init());
-    sources.init();
+    final librarySourcesRead = sources.init();
     if (!plat.isWeb) unawaited(pdfIndex.init());
     if (device != null) unawaited(device!.start());
     libraries.init();
-    browse.init();
+    unawaited(Future.wait([settingsRead, librarySourcesRead, browse.init()]).then((_) => browse.startInstalledUpdates()));
     video.init();
     location.init();
     _mapsRead = maps.init();
@@ -1965,7 +1965,7 @@ class _CacheAppState extends State<CacheApp> {
           layout: layout,
           hub: hub,
           notebooks: notebookDeps,
-          firstRunWizard: true,
+          startFirstRunOnMaps: true,
           discoverFetch: () => fetchText(Uri.parse(kDiscoverUrl)),
           onAskShown: _askIdleRelease.askShown,
         )),

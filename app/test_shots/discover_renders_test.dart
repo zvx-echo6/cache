@@ -14,6 +14,7 @@ import 'package:cache/screens/home_screen.dart';
 import 'package:cache/theme.dart';
 import 'package:cache/weather/weather_state.dart';
 import 'package:flutter/material.dart';
+import 'package:cache/regions/regions_state.dart' show RegionPhase;
 import 'package:flutter_test/flutter_test.dart';
 
 import '../test/support/discover_fakes.dart';
@@ -66,7 +67,7 @@ Future<(FakeDiscoverDevice, DiscoverState)> _fresh() async {
 Future<(FakeDiscoverDevice, DiscoverState)> _sample({bool backcountry = false, bool adding = false}) async {
   final dev = FakeDiscoverDevice();
   dev.maps = const [
-    MapOffer(id: 'us-id-ada', title: 'Ada County', subtitle: 'Roads and places', bytes: 420 << 20, onDevice: true, home: true),
+    MapOffer(id: 'us-id-ada', title: 'Ada County', subtitle: 'Roads and places', bytes: 420 << 20, phase: RegionPhase.ready, home: true),
     MapOffer(id: 'us-id-southwest', title: 'Southwest Idaho', subtitle: 'Roads and places', bytes: 1100 << 20),
   ];
   dev.sizes['region:here'] = 420 << 20;

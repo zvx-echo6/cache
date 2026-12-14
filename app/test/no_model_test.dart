@@ -6,6 +6,7 @@
 import 'dart:io';
 
 import 'package:cache/app_state.dart';
+import 'package:cache/firstaid/first_aid_guides.dart';
 import 'package:cache/guide/app_links.dart';
 import 'package:cache/guide/guide_reader.dart';
 import 'package:cache/layout/adaptive.dart';
@@ -26,6 +27,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
 import 'support/settings_rig.dart';
+import 'support/weather_screen_kit.dart' show sceneSeriousDay;
 
 const _file = 'gemma-4-E2B-it-Q4_K_M.gguf';
 
@@ -131,7 +133,7 @@ void main() {
       await tearDownRig(tester);
     });
 
-    testWidgets('Home: "Search Cache", no Ask row; nothing found says so and offers Choose a model', (tester) async {
+    testWidgets('Home keeps search available and offers first-use Ask directly beside the results', (tester) async {
       await setUpRig(tester);
       await shell(tester, const Size(430, 932));
       final box = tester.widget<TextField>(find.byKey(const ValueKey('home-search')));
@@ -142,10 +144,42 @@ void main() {
       await settle(tester);
       expect(find.byKey(const ValueKey('search-ask')), findsNothing, reason: 'no answer slot with no model');
       expect(find.text('Nothing found on this device.'), findsOneWidget);
-      expect(find.text('For an answer in words, choose a model.'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('search-choose-model')));
+      expect(find.byKey(const ValueKey('search-setup-ask')), findsOneWidget);
+      await tearDownRig(tester);
+    });
+
+    testWidgets('offline Home search opens the selected first aid guide without Ask', (tester) async {
+      await setUpRig(tester);
+      layout.setOptionalOn(OptionalModule.ask, false);
+      await shell(tester, const Size(430, 932));
+      final search = find.byKey(const ValueKey('home-search'));
+      // A phrase in the actions, absent from both titles.
+      await tester.enterText(search, 'back blows');
+      await tester.pump(const Duration(milliseconds: 300));
       await settle(tester);
-      expect(find.byType(ModelsScreen), findsOneWidget);
+      expect(find.text('Choking: adults and children'), findsOneWidget);
+      final infant = find.text('Choking: infants');
+      expect(infant, findsOneWidget);
+      expect(find.textContaining('First aid guide'), findsAtLeastNWidgets(2));
+      await tester.ensureVisible(infant);
+      await tester.tap(infant);
+      await settle(tester);
+      expect(tester.widget<FirstAidGuideScreen>(find.byType(FirstAidGuideScreen)).guide.title, 'Choking: infants');
+      expect(layout.optionalOn(OptionalModule.ask), isFalse);
+      await tearDownRig(tester);
+    });
+
+    testWidgets('the Home alert headline opens its specific stored detail in one tap', (tester) async {
+      await setUpRig(tester);
+      await sceneSeriousDay(tester, r);
+      await shell(tester, const Size(430, 932));
+      final alert = find.descendant(of: find.byKey(const ValueKey('home-weather')), matching: find.text('Red Flag Warning'));
+      await tester.ensureVisible(alert);
+      await tester.tap(alert);
+      await settle(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('Weather alerts (NWS, by point) · Current location · 12 minutes old'), findsOneWidget);
+      expect(find.text('Expires'), findsOneWidget);
       await tearDownRig(tester);
     });
 

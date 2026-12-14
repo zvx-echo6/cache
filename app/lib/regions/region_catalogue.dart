@@ -409,10 +409,10 @@ class RegionCatalogue implements AreaSource, AreaFetcher {
   /// now, at most [maxLists] (each is opened once and kept): the country at [position]; the country or state of the global list that a
   /// word of the query names ("Hilo Hawaii": Hawaii, in the US list); and, when neither gives one, the country of the device's
   /// [localeCountry] ("US"). A list that cannot be read is left out.
-  Future<List<RegionHit>> searchRowsFor(String query, {({double lat, double lon})? position, String? localeCountry, int maxLists = 3}) async {
+  Future<List<RegionHit>> searchRowsFor(String query, {({double lat, double lon})? position, String? localeCountry, int maxLists = 3, Iterable<String> countries = const []}) async {
     final global = await globalSearch();
     final rows = <RegionHit>[...global];
-    final ids = <String>{for (final s in loadedShards) s.id};
+    final ids = <String>{for (final s in loadedShards) s.id, ...countries};
     final fresh = <String>[];
     if (position != null) {
       try {

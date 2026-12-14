@@ -131,16 +131,6 @@ class _DownloadsTabState extends State<DownloadsTab> with AutomaticKeepAliveClie
     }
   }
 
-  Future<void> _openHit(RegionHit h) async {
-    try {
-      final rec = await r.catalogue.record(h.id, shardId: h.shardId);
-      if (rec == null) throw StateError('missing');
-      if (mounted) await openRegionOffer(context, r, rec);
-    } catch (_) {
-      if (mounted) say(context, 'This region could not be read. Connect and try again.');
-    }
-  }
-
   Future<void> _openCountry(RegionCountry c) async {
     // Coming back here must not give the search field the focus (and the keyboard) again.
     FocusManager.instance.primaryFocus?.unfocus();
@@ -209,7 +199,7 @@ class _DownloadsTabState extends State<DownloadsTab> with AutomaticKeepAliveClie
                     if (h.inside.isNotEmpty) [Part(h.inside)],
                     r.offroadMissingNoPack(h.id) ? [const Part(kNoOffroadLine, Tone.quiet)] : localParts(r, r.regionOf(h.id)),
                   ]),
-                  onTap: r.offroadMissingNoPack(h.id) ? null : () => _openHit(h),
+                  onTap: r.offroadMissingNoPack(h.id) ? null : () => openRegionHit(context, r, h),
                 ),
               ),
           ],

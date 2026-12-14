@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../../downloads/download_row.dart' show DlPhase, dlLine;
 import '../../layout/adaptive.dart' show ContentWidth;
+import '../../regions/regions_state.dart' show RegionPhase;
 import '../../maps/ui/format.dart' show formatBytes;
 import '../../theme.dart';
 import '../discover_state.dart';
@@ -8,6 +10,7 @@ import '../recipe.dart';
 import 'activity_page.dart';
 import 'flows.dart';
 import 'kit.dart';
+import 'progress_page.dart';
 import 'wizard.dart';
 
 /// Which face of Discover a page shows: the whole store, or Resources (libraries, maps and collections, as the Library's Add to
@@ -231,7 +234,8 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
 
   Future<void> _updateAll(BuildContext context) async {
     for (final a in d.catalogue.activities) {
-      if (d.status(a) == ActivityStatus.update) await d.updateActivity(a);
+      if (!context.mounted) return;
+      if (d.status(a) == ActivityStatus.update) await updateActivity(context, d, a);
     }
     for (final i in d.catalogue.libraries) {
       if (d.device.hasUpdate(i)) await d.device.update(i);
@@ -290,12 +294,14 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         compute: () => d.sizeOf(a),
         builder: (context, bytes) {
           final s = d.status(a);
+          final downloads = d.progress(a).where((p) => p.$1.kind.downloads);
+          final current = downloads.where((p) => p.$2.phase != DlPhase.done).firstOrNull;
           return StoreTile(
             width: grid ? null : 158,
             icon: discoverIcon(a.icon),
             title: a.title,
-            line: a.tagline,
-            size: formatBytes(bytes ?? d.totalBytes(a)),
+            line: current == null ? a.tagline : dlLine(current.$2),
+            size: current == null ? formatBytes(bytes ?? d.totalBytes(a)) : '${downloads.where((p) => p.$2.phase == DlPhase.done).length} of ${downloads.length} downloads done',
             action: switch (s) {
               ActivityStatus.notAdded => TileAction.get,
               ActivityStatus.update => TileAction.update,
@@ -303,53 +309,64 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
               ActivityStatus.added => TileAction.added,
             },
             onAction: s == ActivityStatus.update ? () => updateActivity(context, d, a) : () => getActivity(context, d, a),
-            onTap: () => _openActivity(context, a),
+            onTap: s == ActivityStatus.adding
+                ? () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ProgressPage(discover: d, activities: [a])))
+                : () => _openActivity(context, a),
           );
         },
       ),
   ];
 
-  TileAction _libraryAction(RecipeItem i, bool present) {
-    if (d.device.hasUpdate(i)) return TileAction.update;
-    if (present) return d.device.progressOf(i).active ? TileAction.adding : TileAction.added;
-    return TileAction.get;
+  /// Reads storage once for the row's cost preview. The action reads it again before starting.
+  String _cost(int? bytes, {bool estimated = false}) {
+    final free = d.device.freeBytes();
+    final size = bytes == null || bytes <= 0 ? 'Size unknown' : '${estimated ? 'About ' : ''}${formatBytes(bytes)}';
+    return [size, free == null ? 'Free space unknown' : '${formatBytes(free)} free'].join(' · ');
   }
 
-  Widget _libraryTile(BuildContext context, RecipeItem i, {bool grid = false}) => Computed<bool>(
-    key: ValueKey('tile-${i.key}'),
+  Widget _library(BuildContext context, RecipeItem i, {bool row = false, bool grid = false}) => Computed<bool>(
+    key: ValueKey('${row ? 'row' : 'tile'}-${i.key}'),
     listenable: d,
     compute: () => d.device.isPresent(i),
-    builder: (context, present) => StoreTile(
-      width: grid ? null : 158,
-      icon: discoverIcon('book'),
-      title: d.titleOf(i),
-      line: i.subtitle,
-      size: formatBytes(d.bytesOf(i)),
-      action: _libraryAction(i, present ?? false),
-      onAction: d.device.hasUpdate(i) ? () => d.device.update(i) : () => getItems(context, d, title: d.titleOf(i), icon: 'book', items: [i]),
-    ),
+    builder: (context, present) {
+      final progress = present == true ? d.device.progressOf(i) : null;
+      final phase = progress?.phase ?? DlPhase.idle;
+      final installed = phase == DlPhase.done;
+      final updating = installed && d.device.hasUpdate(i);
+      final action = switch (phase) {
+        DlPhase.done => updating ? TileAction.update : TileAction.added,
+        DlPhase.idle => TileAction.download,
+        DlPhase.failed => TileAction.retry,
+        DlPhase.paused => TileAction.resume,
+        DlPhase.running => TileAction.pause,
+        _ => TileAction.adding,
+      };
+      final VoidCallback? onAction = switch (action) {
+        TileAction.update => () => d.device.update(i),
+        TileAction.pause => d.device.actionsOf(context, i).pause,
+        TileAction.retry || TileAction.resume => d.device.actionsOf(context, i).resume,
+        TileAction.download => () => getLibrary(context, d, i),
+        _ => null,
+      };
+      final VoidCallback? open = installed ? () => d.device.openLibrary(context, i) : null;
+      final provider = d.device.providerOf(i) ?? 'Kiwix';
+      final source = [provider, if (progress?.active == true) dlLine(progress!) else if (i.subtitle.isNotEmpty) i.subtitle].join(' · ');
+      final size = _cost(d.bytesOf(i), estimated: d.device.sizeOf(i) == null);
+      if (row) {
+        return DRow(
+          leading: DTile(discoverIcon('book')), title: d.titleOf(i), subtitle: '$provider · $size',
+          trailing: TileButton(action: action, onPressed: onAction), onTap: open,
+        );
+      }
+      return StoreTile(width: grid ? null : 158, icon: discoverIcon('book'), title: d.titleOf(i),
+        line: source, size: size, action: action, onAction: onAction, onTap: open);
+    },
   );
 
-  List<Widget> _libraryTiles(BuildContext context, {bool grid = false}) => [for (final i in d.catalogue.libraries) _libraryTile(context, i, grid: grid)];
+  List<Widget> _libraryTiles(BuildContext context, {bool grid = false}) =>
+      [for (final i in d.catalogue.libraries) _library(context, i, grid: grid)];
 
-  /// Resources lists the libraries as rows.
-  List<Widget> _libraryRows(BuildContext context) => [
-    for (final i in d.catalogue.libraries)
-      Computed<bool>(
-        key: ValueKey('row-${i.key}'),
-        listenable: d,
-        compute: () => d.device.isPresent(i),
-        builder: (context, present) => DRow(
-          leading: DTile(discoverIcon('book')),
-          title: d.titleOf(i),
-          subtitle: [if (i.subtitle.isNotEmpty) i.subtitle, formatBytes(d.bytesOf(i))].join(' · '),
-          trailing: TileButton(
-            action: _libraryAction(i, present ?? false),
-            onPressed: d.device.hasUpdate(i) ? () => d.device.update(i) : () => getItems(context, d, title: d.titleOf(i), icon: 'book', items: [i]),
-          ),
-        ),
-      ),
-  ];
+  List<Widget> _libraryRows(BuildContext context) => [for (final i in d.catalogue.libraries) _library(context, i, row: true)];
 
   List<Widget> _mapTiles(BuildContext context, {bool grid = false}) => [
     for (final m in d.device.maps)
@@ -358,9 +375,16 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         width: grid ? null : 158,
         icon: discoverIcon('map'),
         title: m.title,
-        line: m.subtitle,
-        size: m.bytes == null ? 'Size not known yet' : formatBytes(m.bytes!),
-        action: m.onDevice ? TileAction.added : TileAction.get,
+        line: 'Cache · ${m.subtitle}',
+        size: _cost(m.bytes, estimated: true),
+        action: switch (m.phase) {
+          RegionPhase.ready => TileAction.added,
+          RegionPhase.downloading => TileAction.adding,
+          RegionPhase.paused => TileAction.paused,
+          RegionPhase.stopped => TileAction.resume,
+          RegionPhase.failed => TileAction.retry,
+          null => TileAction.download,
+        },
         onAction: () => getMap(context, d, m),
       ),
   ];
@@ -433,13 +457,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
           subtitle: '${c.items.length} libraries',
           trailing: TileButton(action: TileAction.get, onPressed: () => getItems(context, d, title: c.title, icon: c.icon, items: c.items)),
         ),
-      for (final i in r.libraries)
-        DRow(
-          leading: DTile(discoverIcon('book')),
-          title: d.titleOf(i),
-          subtitle: [if (i.subtitle.isNotEmpty) i.subtitle, formatBytes(d.bytesOf(i))].join(' · '),
-          trailing: TileButton(action: TileAction.get, onPressed: () => getItems(context, d, title: d.titleOf(i), icon: 'book', items: [i])),
-        ),
+      for (final i in r.libraries) _library(context, i, row: true),
       if (links.searchLibraries != null)
         DRow(
           key: const ValueKey('discover-search-all'),

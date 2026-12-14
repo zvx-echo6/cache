@@ -22,6 +22,7 @@ class DesktopShell extends StatefulWidget {
     this.module,
     this.askOn = true,
     this.askDetail,
+    this.onJoinGroup,
     this.hidden = const {},
   });
 
@@ -29,6 +30,7 @@ class DesktopShell extends StatefulWidget {
   final Widget child;
 
   final VoidCallback onHome;
+  final VoidCallback? onJoinGroup;
   final void Function(ModuleId) onModule;
 
   /// Right-click or press and hold on a module: "Pin to bar" / "Unpin from bar" and "Add to Home".
@@ -148,6 +150,9 @@ class _DesktopShellState extends State<DesktopShell> {
                 padding: EdgeInsets.zero,
                 children: [
                   item(key: const ValueKey('desktop-nav-home'), icon: Icons.home_outlined, selectedIcon: Icons.home, label: 'Home', selected: widget.atHome, onTap: widget.onHome),
+                  if (widget.hidden.contains(ModuleId.groups) && widget.onJoinGroup != null)
+                    item(key: const ValueKey('desktop-join-group'), icon: Icons.group_add_outlined, selectedIcon: Icons.group_add,
+                        label: 'Join a group', selected: false, onTap: widget.onJoinGroup!),
                   for (final m in modules)
                     item(
                       key: ValueKey('desktop-nav-${m.name}'),

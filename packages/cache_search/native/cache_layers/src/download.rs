@@ -449,6 +449,9 @@ impl Inner {
         let (mut need, mut already) = (Vec::new(), (0u64, 0u64));
         each_held(store.as_deref(), Table::Tiles, &cover, &version, |t, have| match (have, mode) {
             (None, _) | (Some((_, false)), "update") => need.push(*t),
+            // An unversioned source has no revision to compare. Its refresh interval
+            // authorizes fetching a replacement for the complete offline copy.
+            (Some(_), "update") if version.is_empty() => need.push(*t),
             (Some((_, false)), _) if base.kind == crate::def::Kind::Elevation => {
                 // Another area may own this tile at an older height-data revision. Keep its usable
                 // copy until the requested revision is ready, just as for an explicit area update.
@@ -660,7 +663,11 @@ impl Inner {
         let reader = if !p.need.is_empty() && p.src.kind == "pmtiles" { Some(self.download_pmtiles_at(&p.dl, &p.src.url, &p.version)?) } else { None };
         let table = if updating { Table::Staging } else { Table::Tiles };
         if updating {
-            store.staging_keep_only(&ver)?;
+            if ver.is_empty() {
+                store.staging_clear()?;
+            } else {
+                store.staging_keep_only(&ver)?;
+            }
         }
         // staged tiles of this version from an interrupted update are kept
         let mut todo: Vec<(u64, u8, u32, u32)> = if updating {

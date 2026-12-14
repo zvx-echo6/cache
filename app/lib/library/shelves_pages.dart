@@ -6,6 +6,7 @@ import '../theme.dart';
 import '../video/format.dart' show formatBytes;
 import 'add_pdf/add_pdf_pages.dart' show AddPdfShelvesButton;
 import 'add_pdf/add_pdf_state.dart' show addPdfShared;
+import 'book_pages.dart' show BookDetailsButton, BookPage;
 import 'cds.dart';
 import 'library_pages.dart';
 import 'library_panes.dart';
@@ -709,7 +710,8 @@ class _Books extends StatelessWidget {
             statusLines: 2,
             chevron: false,
             selected: nav.isOpen('book:${b.id}'),
-            onTap: () => nav.open(context, bookSpec(deps, b.id)),
+            trailing: b.pdfPath != null || b.onServer ? BookDetailsButton(deps: deps, book: b) : null,
+            onTap: () => BookPage.openTitle(context, deps, b),
           ),
       ],
     );

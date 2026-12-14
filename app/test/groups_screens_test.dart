@@ -2,6 +2,9 @@ import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/group_requests.dart' show ActivityPage;
 import 'package:cache/groups/groups_pages.dart';
 import 'package:cache/location/location_service.dart';
+import 'package:cache/layout/modules.dart';
+import 'package:cache/layout/layout_state.dart';
+import 'package:cache/layout/modules_screen.dart';
 import 'package:cache/location/position_source.dart' show LocationPermissionState;
 import 'package:cache/platform/device_lock.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
@@ -256,14 +259,15 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('joining with a code: confirm says location stays off, then the group page and the share prompt', (tester) async {
+  testWidgets('Modules offers a focused invite, enables Groups on submit and leaves location off on admission', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
-    await show(tester, g, GroupsScreen(env: g.env));
-    await tapKey(tester, g, 'join-group');
-    expect(find.text('Enter code'), findsOneWidget);
+    final layout = LayoutState(settingsDirOverride: g.r.dir)..seedModules({});
+    await show(tester, g, ModulesScreen(layout: layout, groups: g.env, app: g.r.app, onOpen: (_) {}));
+    await tapKey(tester, g, 'modules-join-group');
+    expect(tester.testTextInput.isVisible, isTrue);
     expect(find.text('Find a phone nearby'), findsOneWidget);
-    await tapKey(tester, g, 'join-enter-code');
+    expect(layout.optionalOn(OptionalModule.groups), isFalse);
     expect(find.byKey(const ValueKey('join-confirm')), findsNothing, reason: 'no code yet');
     await tester.enterText(find.byKey(const ValueKey('join-code')), 'CACHE-AAAA-BBBB-CCCC-DDDD');
     await tester.pump();
@@ -275,44 +279,42 @@ void main() {
     expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing, reason: 'not in yet');
     await letIn(tester, g);
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
-    // The group page, and over it the question.
-    expect(find.byKey(const ValueKey('share-prompt-title')), findsOneWidget);
-    expect(find.text('Share your location with Family?'), findsOneWidget);
-    expect(find.text('Approximate (about 1 mile)'), findsOneWidget);
-    expect(find.byKey(const ValueKey('invite-people')), findsOneWidget, reason: 'every member can invite');
-    await tapKey(tester, g, 'share-approx');
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(g.fake.calls, isNot(contains('group_set_location')));
+    expect(find.byKey(const ValueKey('invite-people')), findsOneWidget);
+    await tapKey(tester, g, 'share-switch');
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('precision', 'approx'));
     expect(g.fake.argsOf['group_set_location']!.last['on'], true);
     await g.dispose(tester);
   });
 
-  testWidgets('Not now on the share prompt leaves the location off', (tester) async {
+  testWidgets('Joining through an invite link leaves location off without a prompt', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
     await show(tester, g, JoinGroupPage(env: g.env, initialCode: 'CACHE-AAAA-BBBB-CCCC-DDDD'));
     await tapKey(tester, g, 'join-go');
     await letIn(tester, g);
-    await tapKey(tester, g, 'share-not-now');
+    expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing);
     expect(g.fake.calls, isNot(contains('group_set_location')));
     expect(find.text('Not sharing location'), findsOneWidget, reason: 'this device: off');
     expect(find.text('No location update received yet'), findsOneWidget, reason: 'the other member: nothing heard yet');
     await g.dispose(tester);
   });
 
-  for (final key in ['share-exact', 'share-approx']) {
-    testWidgets('the share sheet asks for notification permission before sharing starts, whichever precision is chosen ($key)', (tester) async {
-      final g = await GroupsRig.create(tester);
-      var asked = 0;
-      g.fake.add('g1', 'Family', who: family());
-      await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, scanner: null, confirmLock: null, ios: true, askNotifications: () async => asked++));
-      await show(tester, g, GroupPage(env: g.env, groupId: 'g1', askToShare: true));
-      expect(asked, 0, reason: 'nothing is asked before the choice');
-      await tapKey(tester, g, key);
-      expect(asked, 1);
-      expect(g.fake.argsOf['group_set_location']!.last['on'], true);
-      await g.dispose(tester);
-    });
-  }
+  testWidgets('foreground sharing starts approximate even after a previous exact choice', (tester) async {
+    final g = await GroupsRig.create(tester);
+    var asked = 0;
+    g.fake.add('g1', 'Family', who: family(), precision: 'exact');
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, askNotifications: () async => asked++));
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1', justJoined: true));
+    expect(asked, 0);
+    await tapKey(tester, g, 'share-switch');
+    expect(asked, 1);
+    expect(g.fake.argsOf['group_set_location']!.last, containsPair('precision', 'approx'));
+    expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
+    expect(g.fake.argsOf['group_set_location']!.last, containsPair('on', true));
+    await g.dispose(tester);
+  });
 
   testWidgets('the confirm names the group when the invite said, and says "this group" when it did not', (tester) async {
     for (final (name, title) in [(null, 'Join this group?'), ('Family', 'Join Family?')]) {
@@ -461,7 +463,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('the invited phone sees the words and answers: Join opens the group with the share prompt', (tester) async {
+  testWidgets('the invited phone sees the words and answers: Join opens the group with location off', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
     await g.start(tester);
@@ -473,7 +475,7 @@ void main() {
     await tapKey(tester, g, 'words-ok');
     await g.settle(tester);
     expect(g.fake.argsOf['group_answer']!.last, {'invite': 'inv1', 'join': true});
-    expect(find.byKey(const ValueKey('share-prompt-title')), findsOneWidget);
+    expect(find.byKey(const ValueKey('share-switch')), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -575,18 +577,19 @@ void main() {
   });
 
   for (final ios in [false, true]) {
-    testWidgets('the location explainer before turning sharing on: ${ios ? 'iPhone' : 'Android'} wording, battery line, both choices', (tester) async {
+    testWidgets('the location explainer before enabling background sharing: ${ios ? 'iPhone' : 'Android'} wording, battery line, both choices', (tester) async {
       final g = await GroupsRig.create(tester);
       g.fake.add('g1', 'Family', who: family());
       final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
       await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: ios));
       await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
       await tapKey(tester, g, 'share-switch');
+      await tapKey(tester, g, 'background-switch');
       expect(find.text('Keep sharing when Cache is closed?'), findsOneWidget);
       expect(find.textContaining(ios ? 'iPhone first asks "While Using"' : 'Android will open a settings page'), findsOneWidget);
       expect(find.textContaining('uses little battery'), findsOneWidget);
       expect(find.text('You can turn sharing off for each group at any time.'), findsOneWidget);
-      expect(g.fake.calls, isNot(contains('group_set_location')), reason: 'the switch stays off until the phone says yes');
+      expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
       await tapKey(tester, g, 'explainer-while-open');
       await g.settle(tester, ms: 120);
       expect(g.fake.argsOf['group_set_location']!.last['on'], true);
@@ -605,7 +608,6 @@ void main() {
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.denied), ios: false));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
-    await tapKey(tester, g, 'explainer-continue');
     await g.settle(tester, ms: 120);
     expect(g.fake.calls, isNot(contains('group_set_location')));
     expect(find.textContaining('Cache cannot see where you are yet'), findsOneWidget);
@@ -641,10 +643,13 @@ void _always() {
       await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access, ios: false));
       await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
       await tapKey(tester, g, 'share-switch');
-      await tapKey(tester, g, cont ? 'explainer-continue' : 'explainer-while-open');
+      if (cont) {
+        await tapKey(tester, g, 'background-switch');
+        await tapKey(tester, g, 'explainer-continue');
+      }
       await g.settle(tester, ms: 120);
       expect(access.upgrades, cont ? 1 : 0);
-      expect(g.fake.argsOf['group_set_location']!.last['on'], true);
+      expect(g.fake.argsOf['group_set_location']!.last['background'], cont);
       loc.dispose();
       await g.dispose(tester);
     }
@@ -848,7 +853,7 @@ void _always() {
     expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget);
     expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     await letIn(tester, g);
-    expect(find.byKey(const ValueKey('share-prompt-title')), findsOneWidget);
+    expect(find.byKey(const ValueKey('share-switch')), findsOneWidget);
     await g.dispose(tester);
   });
 }

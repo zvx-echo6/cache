@@ -81,13 +81,13 @@ List<String> regionMapNotes(RegionPlan p) {
 /// map layers' estimates, the off-road packs); null when any plan cannot be made (offline, the index out of reach). It is asked in the
 /// background and never waited for by the pop-up: the dialog
 /// then shows the catalogue's download figure alone.
-Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsState regions, List<(RegionRecord, RegionOffer)> list) async {
+Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsState regions, List<(RegionRecord, RegionOffer)> list, {Future<RegionPlan>? singlePlan}) async {
   var onDevice = 0, download = 0;
   var includedSharedDirections = false;
   final notes = <String>[];
   for (final (rec, o) in list) {
     try {
-      final p = await regions.plan(rec);
+      final p = await (list.length == 1 && singlePlan != null ? singlePlan : regions.plan(rec));
       if (o.routing) {
         final r = p.routing;
         if (r == null || p.routingProblem != null || (o.places && p.placesProblem != null)) return null;
@@ -166,6 +166,17 @@ Future<void> openRegionOffer(BuildContext context, RegionsState regions, RegionR
   }
 }
 
+/// Opens a named search hit from Maps or the Regions list.
+Future<void> openRegionHit(BuildContext context, RegionsState regions, RegionHit hit) async {
+  try {
+    final rec = await regions.catalogue.record(hit.id, shardId: hit.shardId);
+    if (rec == null) throw StateError('Missing region ${hit.id}');
+    if (context.mounted) await openRegionOffer(context, regions, rec);
+  } catch (_) {
+    if (context.mounted) tell(ScaffoldMessenger.of(context), 'This region could not be read. Connect and try again.');
+  }
+}
+
 /// The size of an area drawn on the map, worked out on the phone (the only region that is): road routing and off-road from their
 /// indexes, the map from the layers' sources. Says it is working while it does; null when it cannot be worked out.
 Future<int?> drawnSizeOf(BuildContext context, RegionsState regions, RegionRecord rec) async {
@@ -217,13 +228,13 @@ RegionOffer knownOffer(RegionsState regions, RegionRecord rec, RegionOffer o) {
 
 /// [knownOffer] once the checks are in: directions only when the routing plan has data, off-road only when the off-road catalogue has
 /// a pack over the region. An unsized region queued offline requests directions so it can fetch coverage on reconnect.
-Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOffer o) async {
+Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOffer o, {Future<RegionPlan>? plan}) async {
   if (!_checked(rec) || o.kind != RegionOfferKind.download) return o;
   // A region without catalogue sizes can still be queued offline. Keep directions
   // in its request unless the plan establishes that there is no coverage.
   var routing = o.routing || (rec.sizes == null && regions.routingAvailable);
   try {
-    final p = await regions.plan(rec);
+    final p = await (plan ?? regions.plan(rec));
     final r = p.routing;
     if (r != null) {
       // A terrain estimate can fail even when the region's roads are confirmed.

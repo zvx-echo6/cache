@@ -11,6 +11,10 @@ import 'package:cache/chat/chat_controller.dart';
 import 'package:cache/chat/tool.dart';
 import 'package:cache/layout/adaptive.dart';
 import 'package:cache/layout/layout_state.dart';
+import 'package:cache/layout/modules.dart';
+import 'package:cache/models/hf_hub.dart';
+import 'package:cache/models/model_downloads.dart';
+import 'package:cache/models/recommendations.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/platform/memory.dart';
@@ -29,6 +33,22 @@ const _file = 'gemma-4-E2B-it-Q4_K_M.gguf';
 const _gb = 1 << 30;
 const _info = ModelInfo(description: 'Gemma 4 E2B', nCtx: 8192, chatFormat: 'gemma', supportsTools: true);
 const _about = AskAbout(sourceTitle: 'Weather Service alerts', sourceId: 'nws-alerts-point', place: 'Pocatello', label: 'Freeze Warning');
+
+class _RecordingDownloads extends ModelDownloads {
+  _RecordingDownloads({required super.app, required super.policy});
+
+  @override
+  Future<void> start(HfFile f, {bool anyway = false}) async {
+    current = f;
+    notifyListeners();
+  }
+
+  void failTransfer() {
+    failed[current!.fileName] = 'Connection lost during the download.';
+    current = null;
+    notifyListeners();
+  }
+}
 
 /// The native session, by hand: a load waits until the test lets it finish, or fails.
 class _Session implements LlamaSession {
@@ -92,9 +112,17 @@ void main() {
     }
   }
 
+  Future<void> mountShell(WidgetTester tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.light),
+      home: Shell(app: r.app, chat: r.chat, sources: r.sources, location: r.location, maps: r.maps, video: r.video, browse: r.browse, nav: nav, layout: layout, hub: r.hub, railPrefs: RailPrefs(dirOverride: Directory('${r.dir.path}/layout'))),
+    ));
+    await settle(tester);
+  }
+
   /// Home with the chosen model resting (a file is on the device, nothing is loaded). The chat takes the loaded model as the app
   /// does (main.dart): the backend when there is a model, none when there is not. [beforeShell] runs before the shell listens.
-  Future<void> setUpShell(WidgetTester tester, {void Function()? beforeShell}) async {
+  Future<void> setUpShell(WidgetTester tester, {void Function()? beforeShell, bool withModel = true}) async {
     session = _Session();
     host = _Host();
     backend = ScriptedBackend([(_) => say('Answer.')]);
@@ -119,20 +147,20 @@ void main() {
     layout = LayoutState(settingsDirOverride: dir);
     await tester.runAsync(layout.init);
     nav = NavState(backend: FakeBackend(), location: r.location, speaker: FakeSpeaker(), positionSource: FakeNavPosition(), fmt: const Fmt(UnitSystem.imperial));
-    await tester.runAsync(() async {
-      File('${r.modelsDir.path}/$_file').writeAsBytesSync(List.filled(16, 0));
-      await r.app.refreshModels();
-    });
-    r.app.resting = r.app.models.first;
+    if (withModel) {
+      await tester.runAsync(() async {
+        File('${r.modelsDir.path}/$_file').writeAsBytesSync(List.filled(16, 0));
+        await r.app.refreshModels();
+      });
+      r.app.resting = r.app.models.first;
+    } else {
+      layout.seedModules({});
+    }
     tester.view.physicalSize = const Size(430, 932) * 2;
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
     beforeShell?.call();
-    await tester.pumpWidget(MaterialApp(
-      theme: buildTheme(CacheThemeId.light),
-      home: Shell(app: r.app, chat: r.chat, sources: r.sources, location: r.location, maps: r.maps, video: r.video, browse: r.browse, nav: nav, layout: layout, hub: r.hub, railPrefs: RailPrefs(dirOverride: Directory('${r.dir.path}/layout'))),
-    ));
-    await settle(tester);
+    await mountShell(tester);
   }
 
   Future<void> tearDownShell(WidgetTester tester) async {
@@ -150,6 +178,175 @@ void main() {
     final m = (backend.requests.last['messages'] as List).cast<Map>();
     return m.lastWhere((x) => x['role'] == 'user')['content'] as String;
   }
+
+  Future<_RecordingDownloads> setUpFirstQuestion(WidgetTester tester) async {
+    await setUpShell(tester, withModel: false);
+    final downloads = _RecordingDownloads(app: r.app, policy: r.policy);
+    ModelDownloads.shared = downloads;
+    RecommendedModels.shared = RecommendedModels(
+      builtIn: () async => File('assets/models/recommended.json').readAsStringSync(),
+      fetch: () async => throw const SocketException('offline'),
+    );
+    addTearDown(() {
+      ModelDownloads.shared = null;
+      RecommendedModels.shared = RecommendedModels();
+      downloads.dispose();
+    });
+    return downloads;
+  }
+
+  testWidgets('first Home question survives consent, download and load, and is sent exactly once', (tester) async {
+    final downloads = await setUpFirstQuestion(tester);
+    final field = find.byKey(const ValueKey('home-search'));
+    final setup = find.byKey(const ValueKey('search-setup-ask'));
+    const question = 'Which maps did I save?';
+    await tester.enterText(field, question);
+    await tester.pump();
+    await tester.tap(setup);
+    await settle(tester);
+    expect(find.text('Turn on Ask?'), findsOneWidget);
+    expect(find.textContaining('free'), findsWidgets);
+    expect(downloads.current, isNull);
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+    expect(tester.widget<TextField>(field).controller!.text, question);
+    expect(layout.optionalOn(OptionalModule.ask), isFalse);
+    await tester.tap(setup);
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('confirm-download')));
+    await settle(tester);
+    final approved = downloads.current!.fileName;
+    expect(tester.widget<Text>(find.byKey(const ValueKey('ask-download-question'))).data, question);
+    expect(layout.optionalOn(OptionalModule.ask), isTrue);
+    expect(backend.requests, isEmpty);
+    session.loadGate = Completer<void>();
+    await tester.runAsync(() async {
+      File('${r.modelsDir.path}/$approved').writeAsBytesSync(List.filled(16, 0));
+      await r.app.refreshModels();
+    });
+    await until(tester, () => r.app.loading != null);
+    expect(backend.requests, isEmpty);
+    session.loadGate!.complete();
+    await until(tester, () => backend.requests.isNotEmpty);
+    expect(backend.requests, hasLength(1));
+    expect(chat.messages.first.text, question);
+    expect(File('${r.dir.path}/.ask-first-question').existsSync(), isFalse);
+    await tearDownShell(tester);
+  });
+
+  testWidgets('relaunch restores only editable first-question text without searching, loading, or sending', (tester) async {
+    final downloads = await setUpFirstQuestion(tester);
+    final field = find.byKey(const ValueKey('home-search'));
+    const question = 'Which map did I save?';
+    await tester.enterText(field, question);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('search-setup-ask')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('confirm-download')));
+    await settle(tester);
+    final file = downloads.current!.fileName;
+    expect(File('${r.dir.path}/.ask-first-question').readAsStringSync(), question);
+    // Lose the running Shell during the transfer. Its approved model is present
+    // on the next launch; the previous session's permission to send is gone.
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(() async {
+      File('${r.modelsDir.path}/$file').writeAsBytesSync(List.filled(16, 0));
+      await r.app.refreshModels();
+    });
+    final mapCalls = (nav.backend as FakeBackend).calls;
+    mapCalls.clear();
+    await mountShell(tester);
+    expect(tester.widget<TextField>(field).controller!.text, question);
+    expect(mapCalls.where((c) => c.contains('search')), isEmpty);
+    expect(find.byKey(const ValueKey('search-nothing')), findsNothing);
+    expect(r.app.active, isNull);
+    expect(r.app.loading, isNull);
+    expect(chat.messages, isEmpty);
+    expect(backend.requests, isEmpty);
+    await tester.enterText(field, 'Edited my question');
+    expect(File('${r.dir.path}/.ask-first-question').existsSync(), isFalse);
+    await tester.pumpWidget(const SizedBox());
+    await mountShell(tester);
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    expect(backend.requests, isEmpty);
+    await tearDownShell(tester);
+  });
+
+  testWidgets('a failed first model transfer restores an editable Home question and never sends on a later retry', (tester) async {
+    final downloads = await setUpFirstQuestion(tester);
+    final field = find.byKey(const ValueKey('home-search'));
+    const question = 'Where is my saved map?';
+    await tester.enterText(field, question);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('search-setup-ask')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('confirm-download')));
+    await settle(tester);
+    final file = downloads.current!.fileName;
+    downloads.failTransfer();
+    await settle(tester);
+    expect(tester.widget<TextField>(field).controller!.text, question);
+    expect(find.text('Connection lost during the download.'), findsOneWidget);
+    await tester.enterText(field, 'Changed my question');
+    await tester.runAsync(() async {
+      File('${r.modelsDir.path}/$file').writeAsBytesSync(List.filled(16, 0));
+      await r.app.refreshModels();
+      await r.app.activate(r.app.models.single);
+    });
+    await settle(tester);
+    expect(backend.requests, isEmpty);
+    expect(tester.widget<TextField>(field).controller!.text, 'Changed my question');
+    await tearDownShell(tester);
+  });
+
+  testWidgets('unavailable private storage does not prevent an approved question from being answered', (tester) async {
+    final downloads = await setUpFirstQuestion(tester);
+    // The filesystem refuses to replace a directory with the private draft file.
+    Directory('${r.dir.path}/.ask-first-question').createSync();
+    const question = 'Which road leads home?';
+    await tester.enterText(find.byKey(const ValueKey('home-search')), question);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('search-setup-ask')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('confirm-download')));
+    await settle(tester);
+    expect(find.text('Your question can only be kept while Cache is open.'), findsOneWidget);
+    await tester.runAsync(() async {
+      File('${r.modelsDir.path}/${downloads.current!.fileName}').writeAsBytesSync(List.filled(16, 0));
+      await r.app.refreshModels();
+    });
+    await until(tester, () => backend.requests.isNotEmpty);
+    expect(chat.messages.first.text, question);
+    await tearDownShell(tester);
+  });
+
+  testWidgets('a downloaded first model that cannot load leaves the original words editable in Ask', (tester) async {
+    final downloads = await setUpFirstQuestion(tester);
+    const question = 'Which route did I save?';
+    await tester.enterText(find.byKey(const ValueKey('home-search')), question);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('search-setup-ask')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('confirm-download')));
+    await settle(tester);
+    session.loadError = StateError('out of memory');
+    await tester.runAsync(() async {
+      File('${r.modelsDir.path}/${downloads.current!.fileName}').writeAsBytesSync(List.filled(16, 0));
+      await r.app.refreshModels();
+    });
+    await until(tester, () => r.app.loadError != null);
+    final composer = find.byType(TextField);
+    expect(tester.widget<TextField>(composer).controller!.text, question);
+    expect(tester.widget<TextField>(composer).enabled, isTrue);
+    expect(find.byKey(const ValueKey('ask-held-note')), findsNothing);
+    await tester.enterText(composer, 'A different question');
+    session.loadError = null;
+    await tester.runAsync(() => r.app.activate(r.app.models.single));
+    await settle(tester);
+    expect(backend.requests, isEmpty);
+    expect(tester.widget<TextField>(composer).controller!.text, 'A different question');
+    await tearDownShell(tester);
+  });
 
   testWidgets('an alert\'s "Ask about this" with the model not loaded: held, the model loads, then the question is sent with its seed', (tester) async {
     await setUpShell(tester);
@@ -220,6 +417,10 @@ void main() {
     expect(r.app.active, isNull);
     expect(chat.messages, isEmpty);
     expect(backend.requests, isEmpty);
+    final composer = find.byType(TextField);
+    expect(tester.widget<TextField>(composer).controller!.text, _about.question);
+    expect(tester.widget<TextField>(composer).enabled, isTrue);
+    await tester.enterText(composer, 'Edited while the model is unavailable');
     // not stuck: the model loads on a later try (Load), and the stale question is not sent
     session.loadGate = null;
     session.loadError = null;

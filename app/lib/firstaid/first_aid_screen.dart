@@ -51,7 +51,7 @@ class FirstAidScreen extends StatelessWidget {
     builder: (_) => TcccCardsScreen(store: TcccStore(supportOverride: prefs.settingsDirOverride, diagnostics: diagnostics)),
   ));
 
-  void _openGuide(BuildContext context, FirstAidGuide guide) => Navigator.of(context).push(MaterialPageRoute<void>(
+  void openGuide(BuildContext context, FirstAidGuide guide) => Navigator.of(context).push(MaterialPageRoute<void>(
     builder: (_) => FirstAidGuideScreen(guide: guide, canCall: canCall, openDialer: openDialer, onStartCpr: () => _openCpr(context)),
   ));
 
@@ -61,7 +61,7 @@ class FirstAidScreen extends StatelessWidget {
     final guide = await Navigator.of(context).push<FirstAidGuide>(
       MaterialPageRoute(builder: (_) => const _FirstAidGuideSearch()),
     );
-    if (guide != null && context.mounted) _openGuide(context, guide);
+    if (guide != null && context.mounted) openGuide(context, guide);
   }
 
   @override
@@ -147,13 +147,13 @@ class FirstAidScreen extends StatelessWidget {
         heading('What is happening?'),
         FirstAidGrid(minColumnWidth: 320, children: [
           for (final guide in firstAidHomeGuides())
-            tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => _openGuide(context, guide)),
+            tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => openGuide(context, guide)),
         ]),
         heading('Prepare and record'),
         FirstAidGrid(minColumnWidth: 320, children: [
           tile(const ValueKey('tccc-cards'), 'Casualty cards', 'Record casualty details and care given', () => _openCards(context), icon: Icons.assignment_outlined),
           for (final guide in kit)
-            tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => _openGuide(context, guide), icon: Icons.medical_services_outlined),
+            tile(ValueKey('first-aid-guide-${guide.title}'), guide.title, guide.subtitle, () => openGuide(context, guide), icon: Icons.medical_services_outlined),
         ]),
       ],
     );
@@ -172,11 +172,7 @@ class _FirstAidGuideSearchState extends State<_FirstAidGuideSearch> {
 
   @override
   Widget build(BuildContext context) {
-    final words = query.trim().toLowerCase().split(RegExp(r'\s+'));
-    final matches = firstAidGuides.where((guide) {
-      final text = [guide.title, guide.subtitle, guide.emergency, ...guide.signs, ...guide.actions].join(' ').toLowerCase();
-      return words.every(text.contains);
-    });
+    final matches = findFirstAidGuides(query);
     return Scaffold(
       appBar: AppBar(title: TextField(
         autofocus: true,

@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../layout/adaptive.dart' show showFittedSheet;
-import '../sharing/groups_models.dart';
 import '../nav/notification_access.dart' show NotificationPermission;
 import '../theme.dart';
 import 'groups_env.dart';
@@ -39,44 +38,6 @@ class YourGroupNameField extends StatelessWidget {
       border: const OutlineInputBorder(),
     ),
   ),
-  );
-}
-
-/// "Share your location with Family?" over the group page right after joining. Exact, Approximate, or null for Not now.
-Future<GroupPrecision?> showSharePrompt(BuildContext context, String groupName) {
-  return showFittedSheet<GroupPrecision>(
-    context: context,
-    showDragHandle: true,
-    builder: (c) => SafeArea(
-      child: Padding(
-        padding: _sheetPad,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text('Share your location with $groupName?', key: const ValueKey('share-prompt-title'), style: Theme.of(c).textTheme.titleLarge),
-            const SizedBox(height: 8),
-            Text('Only devices in $groupName see it. You can pause or stop at any time.', style: TextStyle(color: c.t.secondary)),
-            const SizedBox(height: 16),
-            FilledButton.tonal(
-              key: const ValueKey('share-exact'),
-              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-              onPressed: () => Navigator.pop(c, GroupPrecision.exact),
-              child: const Text('Exact'),
-            ),
-            const SizedBox(height: 8),
-            FilledButton.tonal(
-              key: const ValueKey('share-approx'),
-              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-              onPressed: () => Navigator.pop(c, GroupPrecision.approx),
-              child: const Text('Approximate (about 1 mile)'),
-            ),
-            const SizedBox(height: 4),
-            TextButton(key: const ValueKey('share-not-now'), onPressed: () => Navigator.pop(c), child: const Text('Not now')),
-          ],
-        ),
-      ),
-    ),
   );
 }
 

@@ -185,7 +185,7 @@ void main() {
     await tearDownRig(tester);
   });
 
-  group('with Ask off, every way into Ask is hidden; search stays', () {
+  group('with Ask off, search offers explicit first-use setup', () {
     late NavState nav;
 
     Future<void> shell(WidgetTester tester) async {
@@ -203,7 +203,7 @@ void main() {
 
     List<String> barLabels(WidgetTester tester) => [for (final d in tester.widget<NavigationBar>(find.byType(NavigationBar)).destinations) (d as NavigationDestination).label];
 
-    testWidgets('a model on the device does not bring Ask back: no bar item, no Ask row under Home\'s box, no Modules tile, no shortcut', (tester) async {
+    testWidgets('an installed model leaves Ask off until explicitly requested from Home', (tester) async {
       await setUpRig(tester);
       await addModel(tester);
       expect(r.app.askAvailable, isTrue, reason: 'a chat model is on the device');
@@ -216,7 +216,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       await settle(tester);
       expect(find.byKey(const ValueKey('search-ask')), findsNothing);
-      expect(find.byKey(const ValueKey('search-choose-model')), findsNothing, reason: 'no word of models or Ask while Ask is off');
+      expect(find.byKey(const ValueKey('search-setup-ask')), findsOneWidget);
       expect(find.text('Nothing found on this device.'), findsOneWidget);
       expect(find.byKey(const ValueKey('shortcut-module:ask')), findsNothing);
       await tester.tap(find.descendant(of: find.byType(NavigationBar), matching: find.text('Modules')));

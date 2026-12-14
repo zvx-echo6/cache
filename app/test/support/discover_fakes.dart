@@ -4,6 +4,7 @@ import 'package:cache/discover/discover_state.dart';
 import 'package:cache/discover/recipe.dart';
 import 'package:cache/downloads/download_row.dart';
 import 'package:flutter/widgets.dart';
+import 'package:cache/settings/space.dart';
 
 /// Discover's device on plain maps: what is on the device, the settings, sizes, downloads and maps, with every call written down.
 class FakeDiscoverDevice extends ChangeNotifier implements DiscoverDevice {
@@ -118,7 +119,10 @@ class FakeDiscoverDevice extends ChangeNotifier implements DiscoverDevice {
   int? usableBytes() => usable ?? free;
 
   @override
-  DlState progressOf(RecipeItem item) => downloads[item.key] ?? (present.contains(item.key) ? DlState(DlPhase.done, total: sizes[item.key] ?? item.approxBytes) : const DlState(DlPhase.idle));
+  Space get downloadSpace => Space(free: free, reserve: (free ?? 0) - (usableBytes() ?? 0));
+
+  @override
+  DlState progressOf(RecipeItem item, {String? regionId}) => downloads[item.key] ?? (present.contains(item.key) ? DlState(DlPhase.done, total: sizes[item.key] ?? item.approxBytes) : const DlState(DlPhase.idle));
 
   @override
   DlActions actionsOf(BuildContext context, RecipeItem item) => DlActions(pause: () {}, resume: () {});
@@ -135,13 +139,28 @@ class FakeDiscoverDevice extends ChangeNotifier implements DiscoverDevice {
   }
 
   @override
-  Future<void> getOwn(RecipeItem item) async {
+  Future<void> getOwn(RecipeItem item, {bool allowMobile = false}) async {
     own.add(item.key);
     present.add(item.key);
   }
 
+  ({int disk, int transfer})? plannedMapSize;
+
   @override
-  Future<void> getMap(MapOffer m) async => own.add('map:${m.id}');
+  Future<({int disk, int transfer})?> mapSize(MapOffer m) async => plannedMapSize;
+
+  @override
+  Future<void> getMap(MapOffer m, {bool allowMobile = false, bool whenWifi = false}) async => own.add('map:${m.id}');
+
+  final List<String> opened = [];
+
+  @override
+  Future<void> openLibrary(BuildContext context, RecipeItem item) async => opened.add(item.key);
+
+  bool blocked = false;
+
+  @override
+  Future<bool> mobileBlocked() async => blocked;
 }
 
 /// The catalogue file the app carries (tests run in app/).

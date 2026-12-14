@@ -34,6 +34,7 @@ import '../maps/stack/stack_images.dart';
 import '../regions/area_lookup.dart' show AreaFetcher, AreaHit, AreaSource, pointInGeometry;
 import '../regions/region_catalogue.dart';
 import '../regions/ui/region_actions.dart';
+import '../regions/ui/first_area_offer.dart';
 import '../maps/ui/layer_sheet.dart';
 import '../maps/web/map_mouse.dart' show listenMapHover, setMapCursor;
 import '../maps/ui/map_assets.dart';
@@ -343,7 +344,7 @@ const Duration kCreditsFoldAfter = Duration(seconds: 5);
 void resetCreditsLaunch() => _creditsShownThisLaunch = false;
 
 class MapsScreen extends StatefulWidget {
-  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings});
+  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.offerFirstArea = false, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings});
 
   /// The screen's pixels per point, for the images drawn for the map (the pins: pinImageRatio); null: this screen's own. The
   /// guide's map pictures stand for another screen than the one their test draws on, and give that screen's.
@@ -406,6 +407,7 @@ class MapsScreen extends StatefulWidget {
 
   /// Regions and downloads, offered from the layer sheet; null in tests that do not need it.
   final RegionsState? regions;
+  final bool offerFirstArea;
 
   /// Where a tap finds the town and county of a point and their kept outlines; null: the region catalogue of [regions] (none: a tap on
   /// empty ground opens nothing).
@@ -2806,7 +2808,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         const RingItem(id: 'from', label: 'From here', icon: Icons.trip_origin),
         // Add stop only while a route is shown.
         if (nav.phase == NavPhase.previewing) const RingItem(id: 'stop', label: 'Add stop', icon: Icons.add_location_alt_outlined),
-        if (widget.notebooks != null && widget.onNewEntryAt != null) const RingItem(id: 'save', label: 'Save', icon: Icons.book_outlined),
+        if (nav.savedFor(_ringPlace(r)) == null)
+          const RingItem(id: 'save-default', label: 'Save place', semanticLabel: 'Save to Saved places', icon: Icons.bookmark_add_outlined),
+        if (widget.notebooks != null && widget.onNewEntryAt != null) const RingItem(id: 'save', label: 'Notebook', icon: Icons.book_outlined),
         const RingItem(id: 'measure', label: 'Measure', icon: Icons.straighten),
       ];
     }
@@ -2846,6 +2850,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           _measure = MeasureLine(r.lat, r.lon);
         });
         _pushMeasure();
+      case 'save-default':
+        setState(() => _ring = null);
+        unawaited(nav.savePlace(_ringPlace(r)));
       case 'save':
         widget.notebooks?.start();
         setState(() {
@@ -2857,7 +2864,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       default:
         final book = widget.notebooks?.notebook(item.id);
         setState(() => _ring = null);
-        if (book != null) widget.onNewEntryAt?.call(book, NbPlace(lat: r.lat, lon: r.lon, label: r.name));
+        if (book != null) widget.onNewEntryAt?.call(book, NbPlace(lat: r.lat, lon: r.lon, label: _ringPlace(r).name));
     }
   }
 
@@ -2964,9 +2971,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     return yes == true;
   }
 
-  Future<void> _locate() async {
+  Future<void> _locate({bool explained = false}) async {
     if (location.fix == null) {
-      final ok = await location.request(explain: _explain);
+      final ok = await location.request(explain: explained ? () async => true : _explain);
       if (!ok) {
         if (mounted) _problemSnack();
         return;
@@ -3509,6 +3516,16 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   }
 
   /// The top: the search bar (or the directions header, or the turn banner), and under it the controls.
+  Widget _searchBar(Fix? fix) {
+    final regions = widget.regions;
+    return NavSearchBar(
+      nav: nav, fmt: nav.fmt, regions: regions,
+      localArea: widget.offerFirstArea && regions != null && nav.selected == null
+          ? FirstAreaOffer(regions: regions, fix: fix, locate: () => _locate(explained: true))
+          : null,
+    );
+  }
+
   Widget _topLayer(BuildContext context, Fix? fix, FollowMode follow) {
     final guiding = nav.guiding;
     final previewing = nav.phase == NavPhase.previewing;
@@ -3517,7 +3534,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           ? GuidanceBanner(nav: nav, fmt: nav.fmt)
           : previewing
               ? DirectionsHeader(nav: nav)
-              : NavSearchBar(nav: nav, fmt: nav.fmt, regions: widget.regions),
+              : _searchBar(fix),
     );
     final searching = nav.searchOpen && nav.phase == NavPhase.browsing && nav.query.trim().isNotEmpty;
     return SafeArea(
@@ -3662,7 +3679,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           ? GuidanceBanner(nav: nav, fmt: nav.fmt)
           : previewing
               ? DirectionsHeader(nav: nav)
-              : NavSearchBar(nav: nav, fmt: nav.fmt, regions: widget.regions),
+              : _searchBar(fix),
     );
     final panel = _panel(searching);
     final desk = _deskMap;

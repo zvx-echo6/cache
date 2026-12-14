@@ -57,6 +57,15 @@ List<FirstAidGuide> firstAidHomeGuides() => [
   for (final title in kFirstAidHomeOrder) firstAidGuides.singleWhere((g) => g.title == title),
 ];
 
+/// Matches the same built-in titles, symptoms and actions in Home and in First aid.
+Iterable<FirstAidGuide> findFirstAidGuides(String query) {
+  final words = query.trim().toLowerCase().split(RegExp(r'\s+'));
+  return firstAidGuides.where((guide) {
+    final text = [guide.title, guide.subtitle, guide.emergency, ...guide.signs, ...guide.actions].join(' ').toLowerCase();
+    return words.every(text.contains);
+  });
+}
+
 const firstAidGuides = <FirstAidGuide>[
   FirstAidGuide(
     'Severe bleeding',

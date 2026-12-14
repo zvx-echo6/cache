@@ -8,6 +8,7 @@ import '../../layout/layout_state.dart';
 import '../../layout/modules.dart';
 import '../../models/model_downloads.dart';
 import '../../models/recommendations.dart';
+import '../../platform.dart' as plat;
 import '../../theme.dart';
 import '../../video/format.dart' show formatBytes;
 import '../download_confirm.dart';
@@ -232,18 +233,48 @@ class AskModule {
   Future<bool> confirmOn(BuildContext context) async {
     final downloads = _downloads;
     final dir = _app.modelsDir;
-    if (_app.models.isNotEmpty || downloads == null || dir == null || _downloading) return true;
+    if (_app.models.isNotEmpty || downloads == null || (dir == null && !plat.isWeb) || _downloading) return true;
     final r = await _pick();
     if (r == null || !context.mounted) return r == null;
+    return _offerDownload(context, r, downloads);
+  }
+
+  /// A Home question waits for this particular model, even if other models arrive first.
+  Future<String?> modelForQuestion(BuildContext context) async {
+    final installed = _app.models.where((e) => !_app.isUnsupported(e));
+    if (installed.isNotEmpty) {
+      return installed.where((e) => e.fileName == _app.chosenModelFile).firstOrNull?.fileName ?? installed.first.fileName;
+    }
+    final downloads = _downloads;
+    if (downloads != null && (_app.modelsDir != null || plat.isWeb)) {
+      final pending = [downloads.current, downloads.waiting, ...downloads.queue].nonNulls.where((f) => !downloads.isSearchModel(f)).firstOrNull;
+      if (pending != null) return pending.fileName;
+      final r = await _pick();
+      if (!context.mounted) return null;
+      if (r != null) {
+        return await _offerDownload(context, r, downloads) ? r.hfFile.fileName : null;
+      }
+    }
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('A chat model is unavailable. Your question is still in search.')));
+    return null;
+  }
+
+  Future<bool> _offerDownload(BuildContext context, ModelRecommendation r, ModelDownloads downloads) async {
+    final search = downloads.searchModel;
+    final withSearch = search != null && !downloads.hasSearchModel && !downloads.searchModelQueued;
+    final bytes = r.size + (withSearch ? search.size : 0);
     final choice = await askToDownload(
       context,
       title: 'Turn on Ask?',
-      lines: [DownloadLine(r.name, r.size)],
-      dir: dir.path,
+      lines: [
+        DownloadLine(r.name, r.size),
+        if (withSearch) DownloadLine('Search model (once, for searching by meaning)', search.size),
+      ],
+      dir: _app.modelsDir?.path ?? '',
       policy: deps.hub.policy,
-      action: 'Download ${formatBytes(r.size)}',
+      action: 'Download ${formatBytes(bytes)}',
       name: r.name,
-      footnote: 'Once the model is on this device, Ask works with no connection.',
+      footnote: plat.isWeb ? 'The model downloads to your Cache server.' : 'Once the model is on this device, Ask works with no connection.',
     );
     if (choice == DownloadChoice.cancel) return false;
     unawaited(downloads.start(r.hfFile, anyway: choice == DownloadChoice.now));
@@ -384,12 +415,9 @@ MoreModulesPage buildSettingsMoreModules(SettingsDeps d, LayoutState layout) {
     layout: layout,
     ask: AskModule(deps: d),
     stopSharing: groups?.moduleOff,
-    setUpSharing: sharing == null
-        ? null
-        : () async {
-            if (!sharing.enabled) await sharing.setUp();
-            await groups?.moduleOn();
-          },
+    setUpSharing: groups?.setUpModule ?? (sharing == null ? null : () async {
+      if (!sharing.enabled) await sharing.setUp();
+    }),
     groupsListen: groups,
     groupsNote: (on) {
       final why = groups?.offError;

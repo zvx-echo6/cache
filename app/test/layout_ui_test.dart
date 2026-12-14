@@ -14,6 +14,9 @@ import 'package:cache/maps/maps_state.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/screens/home_screen.dart';
+import 'package:cache/screens/notebooks/entry_editor.dart';
+import 'package:cache/screens/notebooks/notebook_screen.dart';
+import 'package:cache/notebook/places.dart';
 import 'package:cache/screens/shell.dart';
 import 'package:cache/theme.dart';
 import 'package:cache/video/token_store.dart';
@@ -27,6 +30,7 @@ import 'browse/fakes.dart';
 import 'nav_fakes.dart';
 import 'navigation_camera_test.dart' show NoSurface;
 import 'support/settings_rig.dart';
+import 'support/notebook_fake.dart';
 import 'support/test_layer_engine.dart';
 import 'video_fake.dart';
 import 'support/act_core_stand_in.dart';
@@ -74,7 +78,7 @@ class Rig {
   late NavState nav;
   late SettingsRig settingsRig;
 
-  Future<void> start(WidgetTester tester) async {
+  Future<void> start(WidgetTester tester, {NotebookDeps? notebooks}) async {
     tester.view.physicalSize = const Size(1080, 2400);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -114,6 +118,7 @@ class Rig {
         nav: nav,
         layout: layout,
         hub: settingsRig.hub,
+        notebooks: notebooks,
       ),
     ));
     await tester.pump();
@@ -317,6 +322,28 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(bar().selectedIndex, 2, reason: 'the Maps tab, where the area is drawn');
     await r.stop(tester);
+  });
+
+  testWidgets('a journal entry pin coexists with its reading pin and opens the focused editor', (tester) async {
+    final r = Rig();
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    await notebook.start();
+    final book = notebook.journal!;
+    await r.start(tester, notebooks: NotebookDeps(notebook: notebook, places: PlaceChoices.none));
+    final pin = Shortcut.journalEntry(id: book.id, name: book.name);
+    r.layout.addShortcut(Shortcut.notebook(id: book.id, name: book.name));
+    expect(r.layout.addShortcut(pin), isTrue);
+    expect(Shortcut.fromJson(pin.toJson())!.key, pin.key);
+    await tester.pump();
+    final button = find.byKey(ValueKey('shortcut-${pin.key}'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(EntryEditor), findsOneWidget);
+    expect(tester.testTextInput.isVisible, isTrue);
+    await r.stop(tester);
+    notebook.dispose();
   });
 
   testWidgets('a chat shortcut opens that chat in Ask', (tester) async {

@@ -138,11 +138,12 @@ class HomeAnswer {
 
 /// One warning or fire on the Home card: its name and one line of detail.
 class HomeAlert {
-  const HomeAlert({required this.fire, required this.label, required this.detail});
+  const HomeAlert({required this.fire, required this.label, required this.detail, required this.focus});
 
   final bool fire;
   final String label;
   final String detail;
+  final AlertFocus focus;
 }
 
 /// What one "Update now" did.
@@ -2517,6 +2518,7 @@ class WeatherState extends ChangeNotifier {
     if (ranOut && temperature == null && conditions == null && high == null && low == null) forecastExpired = true;
     final warnings = <HomeAlert>[];
     HomeAlert line(LiveItem i, SourceView v) => HomeAlert(
+      focus: AlertFocus(placeId: p.id, address: i.address),
       fire: v.source.category == 'fire',
       label: i.label,
       detail: [?i.distance, if (i.summary.isNotEmpty) i.summary, if (v.source.provider.isNotEmpty) v.source.provider].join(' · '),

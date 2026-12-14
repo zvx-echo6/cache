@@ -28,6 +28,20 @@ String _shelfWords(LibraryDeps d, String id) {
   return s.number == null ? s.name : '${s.label(short)} · ${s.name}';
 }
 
+class BookDetailsButton extends StatelessWidget {
+  const BookDetailsButton({super.key, required this.deps, required this.book});
+
+  final LibraryDeps deps;
+  final ShelfBook book;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: 'Book details for ${book.title}',
+    icon: const Icon(Icons.info_outline),
+    onPressed: () => LibraryNav.of(context).open(context, bookSpec(deps, book.id)),
+  );
+}
+
 /// A book's colour: its class's when it is shelved, else the quiet secondary.
 Color bookColor(BuildContext context, LibraryDeps d, ShelfBook b) {
   final s = b.shelf == null ? null : d.shelves.shelf(b.shelf!);
@@ -393,17 +407,18 @@ class UnsortedPage extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             InkWell(
-                              onTap: () => nav.open(context, bookSpec(d, b.id)),
+                              onTap: () => BookPage.openTitle(context, d, b),
                               child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.baseline,
-                                textBaseline: TextBaseline.alphabetic,
+                                crossAxisAlignment: CrossAxisAlignment.center,
                                 children: [
                                   Text('CDS —', style: TextStyle(fontFamily: kCdsMono, fontSize: 13, fontWeight: FontWeight.w700, color: k.secondary)),
                                   const SizedBox(width: 10),
                                   Expanded(child: Text(b.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: k.text))),
+                                  if (b.pdfPath != null || b.onServer) BookDetailsButton(deps: d, book: b),
                                 ],
                               ),
                             ),
+                            if (b.pdfPath == null && !b.onServer) const Text('Not on this device'),
                             const SizedBox(height: 8),
                             Wrap(
                               spacing: 6,
@@ -594,6 +609,24 @@ class BookPage extends StatelessWidget {
         );
       },
     );
+  }
+
+  /// Open the readable copy, or show its availability and retrieval options.
+  static void openTitle(BuildContext context, LibraryDeps deps, ShelfBook book) {
+    if (book.onServer) {
+      final fetch = deps.shelves.pdfFetcher(book);
+      if (fetch != null) {
+        _openServerPdf(context, book, fetch);
+        return;
+      }
+    } else {
+      final path = book.pdfPath;
+      if (path != null && _pdfBytes(book) != null) {
+        openPdfReader(context, PdfFileSource(path, title: book.title, from: PdfFrom.library), page: 1);
+        return;
+      }
+    }
+    LibraryNav.of(context).open(context, bookSpec(deps, book.id));
   }
 
   /// Opens a book the server holds in the PDF reader, from its bytes. A PDF the server no longer has (404) is the reader's "gone"

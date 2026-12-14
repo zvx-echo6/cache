@@ -101,6 +101,7 @@ import 'package:cache/settings/space.dart';
 import 'package:cache/settings/data_kinds.dart' show DataKind;
 import 'package:cache/sharing/sharing_state.dart' show SharingState;
 import 'package:cache/weather/weather_state.dart';
+import 'package:cache/weather/alert_policy.dart' show AlertFocus;
 import 'package:cache/screens/settings/about_pages.dart';
 import 'package:cache/screens/settings/appearance_page.dart';
 import 'package:cache/screens/settings/assistant_page.dart';
@@ -1713,8 +1714,8 @@ class _GuideWeather extends WeatherState {
     age: '1 hour old',
     alertsKnown: true,
     alerts: [
-      HomeAlert(fire: false, label: 'Red flag warning', detail: 'Until 9 PM · Grand County · National Weather Service'),
-      HomeAlert(fire: true, label: 'East Fork fire', detail: '31 mi N · 266 acres · 60% contained'),
+      HomeAlert(focus: AlertFocus(placeId: 'here', address: 'live:nws-alerts-point/x/urn:oid:2.49.0.1.840.0.rf1.001.1'), fire: false, label: 'Red flag warning', detail: 'Until 9 PM · Grand County · National Weather Service'),
+      HomeAlert(focus: AlertFocus(placeId: 'here', address: 'live:wfigs-incidents-near/x/f1'), fire: true, label: 'East Fork fire', detail: '31 mi N · 266 acres · 60% contained'),
     ],
   );
 }

@@ -686,7 +686,7 @@ class PlaceForm extends StatefulWidget {
 class _PlaceFormState extends State<PlaceForm> {
   NotebookState get nb => widget.deps.notebook;
   PlaceNotebookDeps? get pd => widget.deps.placesDeps;
-  late final TextEditingController _name = TextEditingController(text: widget.entry?.title ?? '');
+  late final TextEditingController _name = TextEditingController(text: widget.entry?.title ?? widget.at?.label ?? '');
   late final MarkdownController _notes = MarkdownController(text: widget.entry?.body ?? '');
   final TextEditingController _search = TextEditingController();
   late NbPlace? _pin = widget.entry?.place ?? widget.at;

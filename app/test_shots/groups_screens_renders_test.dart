@@ -352,7 +352,7 @@ void main() {
 
   _both('05b share your location', (tester, theme) async {
     final g = await _family(tester, admin: false, sharing: false, me: 'Jake\'s phone');
-    await _show(tester, g, GroupPage(env: g.env, groupId: 'g1', askToShare: true), theme);
+    await _show(tester, g, GroupPage(env: g.env, groupId: 'g1', justJoined: true), theme);
     await g.settle(tester, ms: 120);
     await snap(tester, _out, '05b-share-your-location-${_t(theme)}');
     await g.dispose(tester);

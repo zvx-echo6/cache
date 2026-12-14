@@ -181,6 +181,7 @@ class TestLayerEngine extends LayerEngine {
   void finishAll() {
     for (final a in _areas) {
       if (a.phase != AreaPhase.running) continue;
+      installedVersions[a.id] = latestVersion(downloadLayerOf(a.layerId)) ?? '';
       a
         ..doneTiles = a.totalTiles
         ..bytes = a.totalTiles * 1000
@@ -194,6 +195,7 @@ class TestLayerEngine extends LayerEngine {
     if (!autoFinish) return;
     Timer(const Duration(milliseconds: 20), () {
       if (!_areas.contains(a) || a.phase != AreaPhase.running) return;
+      installedVersions[a.id] = latestVersion(downloadLayerOf(a.layerId)) ?? '';
       a
         ..doneTiles = a.totalTiles
         ..bytes = a.totalTiles * 1000
@@ -233,6 +235,14 @@ class TestLayerEngine extends LayerEngine {
   }
 
   final updatedAreas = <String>[];
+  final installedVersions = <String, String>{};
+  final publishedVersions = <String, String>{};
+
+  @override
+  String? installedVersion(DownloadedArea area) => installedVersions[area.id];
+
+  @override
+  String? latestVersion(String id) => publishedVersions[id] ?? super.latestVersion(id);
 
   @override
   Future<void> update(String areaId, {bool anyway = false}) async {

@@ -33,12 +33,13 @@ enum TransferPhase {
 
 /// One ZIM being downloaded (or waiting to).
 class ZimTransfer {
-  ZimTransfer(this.entry, {this.replaces});
+  ZimTransfer(this.entry, {this.replaces, this.allowMobile = false});
 
   final CatalogEntry entry;
 
   /// The installed ZIM this one will replace once it is downloaded and indexed (an update).
   final ZimFile? replaces;
+  final bool allowMobile;
   TransferPhase phase = TransferPhase.starting;
   int done = 0;
   int total = 0;
@@ -71,8 +72,8 @@ class BrowseState extends ChangeNotifier {
        _phoneLanguage = phoneLanguage {
     sources.addListener(_onSources);
     // Downloads waiting for Wi-Fi start by themselves once the connection (or the switch) allows them.
-    _net = policy?.probe.changes.listen((_) => _startWaiting());
-    policy?.settings.addListener(_startWaiting);
+    _net = policy?.probe.changes.listen((_) => _policyChanged());
+    policy?.settings.addListener(_policyChanged);
     device?.addListener(notifyListeners);
   }
 
@@ -92,12 +93,35 @@ class BrowseState extends ChangeNotifier {
 
   StreamSubscription<ConnectionKind>? _net;
 
-  Future<void> _startWaiting() async {
-    final waiting = [for (final t in transfers.values) if (t.phase == TransferPhase.blockedByMobileData) t];
-    if (waiting.isEmpty || policy == null || await policy!.blocksDownload()) return;
-    for (final t in waiting) {
-      unawaited(download(t.entry, replaces: t.replaces));
+  void _policyChanged() {
+    unawaited(_applyTransferPolicy());
+    if (_updateTimer != null) unawaited(maintainInstalled());
+  }
+
+  int _policyGeneration = 0;
+  Future<void> _applyTransferPolicy() async {
+    final rule = policy;
+    if (rule == null || transfers.isEmpty) return;
+    final generation = ++_policyGeneration;
+    final kind = await rule.probe.current();
+    if (_disposed || generation != _policyGeneration) return;
+    final allowed = kind != ConnectionKind.none && (kind != ConnectionKind.mobile || rule.settings.mobileForDownloads);
+    for (final t in List.of(transfers.values)) {
+      if (allowed && t.phase == TransferPhase.blockedByMobileData) {
+        unawaited(download(t.entry, replaces: t.replaces));
+      } else if (!allowed && t.replaces != null && !t.allowMobile &&
+          (t.phase == TransferPhase.downloading || t.phase == TransferPhase.starting)) {
+        _waitForConnection(t);
+        t.token?.cancel();
+      }
     }
+  }
+
+  void _waitForConnection(ZimTransfer t) {
+    t.phase = TransferPhase.blockedByMobileData;
+    _pending[t.entry.id]?['policy_wait'] = true;
+    unawaited(_save());
+    notifyListeners();
   }
 
   final SourcesState sources;
@@ -167,6 +191,7 @@ class BrowseState extends ChangeNotifier {
         _phoneLanguage ?? ui.PlatformDispatcher.instance.locale.languageCode,
       );
     }
+    _settingsRestored = true;
     _restorePending();
     notifyListeners();
   }
@@ -395,6 +420,88 @@ class BrowseState extends ChangeNotifier {
   Future<void> checkUpdates() => _updateCheck ??= _checkUpdates().whenComplete(() => _updateCheck = null);
 
   Future<void>? _updateCheck;
+  Future<void>? _maintenance;
+  Timer? _updateTimer;
+  bool _disposed = false;
+  static const _checkEvery = Duration(hours: 6);
+
+  /// The app calls this after settings, sources and saved transfers have been restored.
+  void startInstalledUpdates() {
+    if (_disposed || _updateTimer != null) return;
+    _updateTimer = Timer.periodic(_checkEvery, (_) => unawaited(maintainInstalled()));
+    _policyChanged();
+  }
+
+  /// Update only the same catalogue source and edition variant the person installed.
+  /// An imported archive without a saved origin can still be updated explicitly.
+  Future<void> maintainInstalled() => _maintenance ??= _maintainInstalled().whenComplete(() => _maintenance = null);
+
+  Future<bool> _allowedForUpdates() async {
+    if (_disposed) return false;
+    final rule = policy;
+    if (rule == null) return true;
+    final connection = await rule.probe.current();
+    return !_disposed && connection != ConnectionKind.none &&
+        (connection != ConnectionKind.mobile || rule.settings.mobileForDownloads);
+  }
+
+  Future<void> _maintainInstalled() async {
+    try {
+      if (sources.zims.isEmpty || !await _allowedForUpdates()) return;
+      await _adopting;
+      final last = lastUpdateCheck;
+      if (last == null || DateTime.now().difference(last) >= _checkEvery) await checkUpdates();
+      final host = device;
+      if (_disposed || updates.isEmpty) return;
+      if (host != null) {
+        await host.refresh();
+        if (host.problem != null) return;
+      }
+      for (final z in List.of(sources.zims)) {
+        try {
+          await _updateIfChosen(z);
+        } catch (e) {
+          logInfo('Installed library update deferred', detail: '${z.fileName}: $e');
+        }
+      }
+    } catch (e) {
+      logInfo('Installed library update deferred', detail: '$e');
+    }
+  }
+
+  Future<void> _updateIfChosen(ZimFile z) async {
+    final host = device;
+    final entry = updates[z.path];
+    if (entry == null || entry.size <= 0 || !await _allowedForUpdates()) return;
+    // A matching filename alone does not enroll an imported copy in catalogue replacements.
+    final ZimOrigin? origin;
+    if (host == null) {
+      origin = sources.originOf(z);
+    } else {
+      final side = await host.fs.readString(AppRoot.docs, 'zims/${z.fileName}.origin.json');
+      origin = side == null ? null : ZimOrigin.fromJson((jsonDecode(side) as Map).cast<String, dynamic>());
+    }
+    if (origin == null || origin.catalogId.isEmpty || !origin.isOlderThan(entry)) return;
+    if (sources.zims.any((other) => other.fileName == entry.fileName) ||
+        !sources.zims.any((current) => current.path == z.path)) {
+      return;
+    }
+    // A pause or failure for this variant belongs to its owner, including an earlier release.
+    if (transfers.values.any((t) => t.entry.name == entry.name && t.entry.flavour == entry.flavour) ||
+        host?.jobs.any((j) {
+          final from = ZimOrigin.fromFileName(j.name);
+          return (j.active || j.paused || j.failed) &&
+              (j.url == entry.downloadUrl.toString() || (from?.name == entry.name && from?.flavour == entry.flavour));
+        }) == true) {
+      return;
+    }
+    final dir = sources.zimsDir;
+    final usable = host != null ? host.spaceForDialog.usable : dir == null ? null : downloader.freeSpace(dir.path);
+    final reserved = host?.stillToDownload ??
+        transfers.values.fold<int>(0, (sum, t) => sum + (t.total - t.done).clamp(0, t.total));
+    if (usable == null || usable - reserved < entry.size + downloadMargin(entry.size)) return;
+    await download(entry, replaces: z);
+  }
 
   /// The longest one question to the catalogue may take before the check says so.
   static const Duration _updateCheckTimeout = Duration(seconds: 25);
@@ -406,25 +513,33 @@ class BrowseState extends ChangeNotifier {
     try {
       final found = <String, CatalogEntry>{};
       final seen = <String, List<CatalogEntry>>{};
-      for (final z in sources.zims) {
+      for (final z in List.of(sources.zims)) {
+        if (_disposed) return;
         final o = sources.originOf(z);
         if (o == null) continue;
-        final list = seen[o.name] ??= (await catalog
-            .entries(name: o.name, count: 20)
-            .timeout(_updateCheckTimeout, onTimeout: () => throw const CatalogException('The Kiwix library took too long to answer.'))).entries;
-        CatalogEntry? best;
-        for (final e in list) {
-          if (o.isOlderThan(e) &&
-              (best == null || e.release.compareTo(best.release) > 0)) {
-            best = e;
+        if (!seen.containsKey(o.name)) {
+          try {
+            seen[o.name] = (await catalog.entries(name: o.name, count: 20)
+                .timeout(_updateCheckTimeout, onTimeout: () => throw const CatalogException('The Kiwix library took too long to answer.'))).entries;
+          } on CatalogException catch (e) {
+            seen[o.name] = [];
+            updateError = e.message;
+          } catch (e) {
+            seen[o.name] = [];
+            updateError = 'The library could not be read.';
+            logInfo('Could not check for a library update', detail: '${o.name}: $e');
           }
+        }
+        CatalogEntry? best;
+        for (final e in seen[o.name]!) {
+          if (o.isOlderThan(e) && (best == null || e.release.compareTo(best.release) > 0)) best = e;
         }
         if (best != null) found[z.path] = best;
       }
       updates
         ..clear()
         ..addAll(found);
-      lastUpdateCheck = DateTime.now();
+      if (updateError == null) lastUpdateCheck = DateTime.now();
     } on CatalogException catch (e) {
       updateError = e.message;
     } catch (e) {
@@ -433,7 +548,7 @@ class BrowseState extends ChangeNotifier {
       updateError = 'The library could not be read.';
     } finally {
       checkingUpdates = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -451,7 +566,9 @@ class BrowseState extends ChangeNotifier {
   /// The downloads not finished, kept in browse.json (entry, and the ZIM an update replaces), so one stopped by a crash, a
   /// force stop or the system comes back on the next start as a paused download with its partial file: Resume carries on.
   final Map<String, Map<String, dynamic>> _pending = {};
+  bool _settingsRestored = false;
   bool _restored = false;
+  Future<void>? _adopting;
 
   /// The partial files of the downloads that can be carried on: Storage never offers them as leftovers to clean up. With them
   /// the partial files with no record that may still be (see [_adoptOrphans]).
@@ -465,14 +582,16 @@ class BrowseState extends ChangeNotifier {
   /// Brings back the downloads a stopped app left (once the ZIMs folder is known): each whose partial file is still there is a
   /// paused download at its size so far; one whose file is gone is forgotten.
   void _restorePending() {
-    if (_restored || sources.zimsDir == null) return;
+    if (!_settingsRestored || _restored || sources.zimsDir == null) return;
     _restored = true;
     var changed = false;
     for (final e in _pending.entries.toList()) {
       try {
         final entry = CatalogEntry.fromJson((e.value['entry'] as Map).cast<String, dynamic>());
         final part = File('${sources.partialDir.path}/${entry.fileName}.part');
-        if (!part.existsSync()) {
+        final hasPart = part.existsSync();
+        final policyWait = e.value['policy_wait'] == true;
+        if (!hasPart && !policyWait && e.value['paused'] != true) {
           _pending.remove(e.key);
           changed = true;
           continue;
@@ -481,8 +600,8 @@ class BrowseState extends ChangeNotifier {
         final replacesPath = e.value['replaces'] as String?;
         final replaces = replacesPath == null ? null : sources.zims.where((z) => z.path == replacesPath).firstOrNull;
         transfers[entry.id] = ZimTransfer(entry, replaces: replaces)
-          ..phase = TransferPhase.paused
-          ..done = part.lengthSync()
+          ..phase = policyWait && (replacesPath == null || replaces != null) ? TransferPhase.blockedByMobileData : TransferPhase.paused
+          ..done = hasPart ? part.lengthSync() : 0
           ..total = entry.size;
       } catch (_) {
         _pending.remove(e.key);
@@ -491,7 +610,7 @@ class BrowseState extends ChangeNotifier {
     }
     if (changed) unawaited(_save());
     notifyListeners();
-    unawaited(_adoptOrphans());
+    _adopting = _adoptOrphans();
   }
 
   /// Partial ZIM files with no download record (stopped by a crash in a build that did not keep one) are adopted: a file named
@@ -605,28 +724,30 @@ class BrowseState extends ChangeNotifier {
         existing.phase != TransferPhase.blockedByMobileData) {
       return;
     }
-    final t = ZimTransfer(entry, replaces: replaces)..total = entry.size;
+    final t = ZimTransfer(entry, replaces: replaces, allowMobile: allowMobile)..total = entry.size;
     transfers[entry.id] = t;
     _starts[entry.id] = (_starts[entry.id] ?? 0) + 1;
     _remember(entry, replaces);
     notifyListeners();
-    if (!allowMobile && policy != null && await policy!.blocksDownload()) {
-      t.phase = TransferPhase.blockedByMobileData;
-      notifyListeners();
-      return;
-    }
-    final token = t.token = CancelToken();
-    final part = File('${sources.partialDir.path}/${entry.fileName}.part');
-    final from = part.existsSync() ? part.lengthSync() : 0;
     final started = DateTime.now();
-    logInfo('Download ${from > 0 ? 'resumes' : 'starts'}: ${entry.title} (${mbOf(from)} of ${mbOf(entry.size)} MB)', detail: entry.downloadUrl.toString(), job: 'download/${entry.id}');
     final previous = _loops[entry.id];
     final loop = Completer<void>();
     _loops[entry.id] = t.loop = loop.future;
     try {
-      // A cancelled download of this entry may still be closing the file; this one continues the file after that.
+      final blocked = !allowMobile && policy != null && await policy!.blocksDownload();
+      if (transfers[entry.id] != t || t.phase != TransferPhase.starting) return;
+      if (blocked) {
+        _waitForConnection(t);
+        return;
+      }
+      final token = t.token = CancelToken();
+      final part = File('${sources.partialDir.path}/${entry.fileName}.part');
+      // A cancelled download of this entry may still be closing the file.
       if (previous != null) await previous;
+      final from = part.existsSync() ? part.lengthSync() : 0;
+      logInfo('Download ${from > 0 ? 'resumes' : 'starts'}: ${entry.title} (${mbOf(from)} of ${mbOf(entry.size)} MB)', detail: entry.downloadUrl.toString(), job: 'download/${entry.id}');
       await part.parent.create(recursive: true);
+      if (transfers[entry.id] != t || t.phase != TransferPhase.starting) return;
       t.phase = TransferPhase.downloading;
       notifyListeners();
       final r = await downloader.download(
@@ -675,7 +796,7 @@ class BrowseState extends ChangeNotifier {
     } on DownloadException catch (e) {
       if (e.code == 'cancelled') {
         // Only this transfer: a new download of the entry may already be in its place. A paused one stays, to resume.
-        if (transfers[entry.id] == t && t.phase != TransferPhase.paused) transfers.remove(entry.id);
+        if (transfers[entry.id] == t && t.phase != TransferPhase.paused && t.phase != TransferPhase.blockedByMobileData) transfers.remove(entry.id);
       } else {
         t.phase = TransferPhase.failed;
         t.error = e.message;
@@ -705,6 +826,8 @@ class BrowseState extends ChangeNotifier {
     final t = transfers[entry.id];
     if (t == null || (t.phase != TransferPhase.downloading && t.phase != TransferPhase.starting)) return;
     t.phase = TransferPhase.paused;
+    _pending[entry.id]?['paused'] = true;
+    unawaited(_save());
     logInfo('Download paused: ${entry.title} at ${mbOf(t.done)} of ${mbOf(t.total)} MB', job: 'download/${entry.id}');
     // resumed later, the speed is measured afresh (not across the pause)
     DlMeter.reset('zim:${entry.id}');
@@ -775,8 +898,8 @@ class BrowseState extends ChangeNotifier {
     for (final e in _replacements.entries.toList()) {
       final fresh = sources.zims.where((z) => z.fileName == e.key).firstOrNull;
       if (fresh == null) {
-        // The new file is gone (removed by hand): nothing to replace any more.
-        done.add(e.key);
+        // The replacement can still be downloading on the server or waiting for a rescan.
+        if (!sources.zims.any((z) => z.path == e.value) && sources.zims.isNotEmpty) done.add(e.key);
         continue;
       }
       if (sources.isReadyPath(fresh.path)) {
@@ -807,10 +930,12 @@ class BrowseState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _updateTimer?.cancel();
     _rowTicker?.cancel();
     device?.removeListener(notifyListeners);
     _net?.cancel();
-    policy?.settings.removeListener(_startWaiting);
+    policy?.settings.removeListener(_policyChanged);
     sources.removeListener(_onSources);
     for (final t in transfers.values) {
       t.token?.cancel();

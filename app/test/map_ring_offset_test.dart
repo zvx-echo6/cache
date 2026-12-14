@@ -67,14 +67,18 @@ void main() {
       // The stubbed map view takes no hits, so the press goes straight to the map's pointer Listener, at a screen point.
       final listener = tester.widget<Listener>(find.ancestor(of: find.byType(MapLibreMap), matching: find.byType(Listener)).first);
       listener.onPointerDown!(PointerDownEvent(position: press));
-      map.onMapLongClick!(math.Point<double>(press.dx - 341, press.dy), const LatLng(42.5, -113.5));
+      final point = LatLng(42.5, press.dx == 1200 ? -113.5 : -113.6);
+      map.onMapLongClick!(math.Point<double>(press.dx - 341, press.dy), point);
       await tester.pump(const Duration(milliseconds: 50));
       final ring = find.byKey(const ValueKey('ring-menu'));
       expect(ring, findsOneWidget);
       final c = tester.getCenter(ring);
       expect((c - press).distance, lessThan(4), reason: 'ring centre $c, press $press');
-      await tester.tap(find.byKey(const ValueKey('ring-dismiss')), warnIfMissed: false);
+      await tester.tapAt(tester.getCenter(find.byKey(const ValueKey('ring-save-default'))));
       await tester.pump();
+      expect(find.byKey(const ValueKey('ring-menu')), findsNothing);
+      expect(rig.backend.saved.last.$2, 42.5);
+      expect(rig.backend.saved.last.$3, point.longitude);
     }
 
     await tester.pumpWidget(const SizedBox.shrink());

@@ -221,7 +221,7 @@ class _DownloadDialog extends StatelessWidget {
     final known = said == null || bytes != null;
     final total = said == null ? lines.fold<int>(0, (s, l) => s + l.bytes) : (bytes ?? 0);
     final free = space.free;
-    final short = space.shortBy(total);
+    final short = known ? space.shortBy(total) : 0;
     final fits = short == 0;
     final storage = openStorageForSpace;
     final body = TextStyle(fontSize: 15, height: 1.4, color: k.text);

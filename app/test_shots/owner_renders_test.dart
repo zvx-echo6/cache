@@ -22,6 +22,7 @@ import 'package:cache/screens/setup_card.dart';
 import 'package:cache/settings/space.dart';
 import 'package:cache/sources/sources_state.dart';
 import 'package:cache/weather/weather_state.dart';
+import 'package:cache/weather/alert_policy.dart' show AlertFocus;
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -58,7 +59,7 @@ class ShotWeather extends WeatherState {
     low: '42 °F',
     age: '3 hours old',
     alertsKnown: true,
-    alerts: [HomeAlert(fire: true, label: 'East Fork fire', detail: '78 mi N · 266 acres · 60% contained · National Interagency Fire Center')],
+    alerts: [HomeAlert(focus: AlertFocus(placeId: 'here', address: 'live:wfigs-incidents-near/x/f1'), fire: true, label: 'East Fork fire', detail: '78 mi N · 266 acres · 60% contained · National Interagency Fire Center')],
   );
 }
 

@@ -20,6 +20,7 @@ import '../browse/reader_screen.dart';
 import '../browse/zim_urls.dart';
 import '../chat/ask_about.dart';
 import '../chat/chat_controller.dart';
+import '../chat/first_question_draft_io.dart' if (dart.library.js_interop) '../chat/first_question_draft_web.dart';
 import '../chat/chat_location.dart';
 import '../chat/prompt_read_ahead.dart';
 import '../chat/ask_target.dart';
@@ -50,6 +51,7 @@ import '../location/location_service.dart';
 import '../maps/maps_state.dart';
 import '../maps/user_layers.dart' show Repeater;
 import '../models/search_model.dart' show SearchModel;
+import '../models/model_downloads.dart' show ModelDownloads;
 import '../nav/nav_state.dart';
 import '../nav/elevation/route_elevation.dart';
 import '../regions/regions_state.dart';
@@ -85,6 +87,7 @@ import 'settings/about_pages.dart' show AboutPage;
 import 'settings/appearance_page.dart';
 import 'settings/assistant_page.dart';
 import 'settings/maps_page.dart';
+import 'settings/more_modules_page.dart' show AskModule;
 import 'settings/notifications_page.dart';
 import 'settings/own_source_pages.dart' show OwnSourceFormPage;
 import '../sharing/link_inbox.dart';
@@ -146,7 +149,7 @@ class Shell extends StatefulWidget {
     required this.hub,
     this.notebooks,
     this.railPrefs,
-    this.firstRunWizard = false,
+    this.startFirstRunOnMaps = false,
     this.discoverFetch,
     this.onAskShown,
   });
@@ -157,8 +160,8 @@ class Shell extends StatefulWidget {
   /// (AskIdleRelease).
   final void Function(bool shown)? onAskShown;
 
-  /// On a device set up for the first time, Discover's wizard opens by itself once (the app sets it; tests leave it off).
-  final bool firstRunWizard;
+  /// Show the local region on Maps on the first launch of a new installation.
+  final bool startFirstRunOnMaps;
 
   /// Reads the published Discover file (the app's fetch of kDiscoverUrl); null: only the copy in the app.
   final Future<String> Function()? discoverFetch;
@@ -194,7 +197,7 @@ class Shell extends StatefulWidget {
 
 /// A question asked while no model was loaded, waiting for it.
 class _HeldAsk {
-  _HeldAsk(this.text, this.seed, this.epoch, this.sawLoad, [this.baseCount = 0]);
+  _HeldAsk(this.text, this.seed, this.epoch, this.sawLoad, {this.baseCount = 0, this.modelFile});
   final String text;
   final AskAbout? seed;
 
@@ -203,6 +206,10 @@ class _HeldAsk {
 
   /// How many messages the chat had when it was held; any other change means the person sent something else.
   final int baseCount;
+
+  /// First-use questions can only go to the chat model that was selected or approved.
+  final String? modelFile;
+  bool requestedLoad = false;
 
   /// A model load has been seen since it was held.
   bool sawLoad;
@@ -214,6 +221,7 @@ class _ShellState extends State<Shell> {
 
   /// The module on screen; null with [_onModules] false is Home.
   ModuleId? _module;
+  bool _offerFirstArea = false;
   bool _onModules = false;
   final Set<ModuleId> _built = {};
 
@@ -270,6 +278,7 @@ class _ShellState extends State<Shell> {
 
   /// The Ask switch moved (Settings > More modules): the entry points follow it.
   void _onLayoutAsk() {
+    if (!widget.layout.optionalOn(OptionalModule.ask) && _held != null) _dropHeld();
     final on = _askNow;
     if (on != _askOn && mounted) {
       setState(() => _askOn = on);
@@ -282,14 +291,78 @@ class _ShellState extends State<Shell> {
   bool _noModelSeen = false;
 
   _HeldAsk? _heldAsk;
+  ModelDownloads? _questionDownloads;
+  late final _firstQuestionDraft = FirstQuestionDraft(widget.app.settingsDirOverride);
+  late final Future<void> _draftLoaded = _restoreFirstQuestion();
+  final _restoredQuestion = ValueNotifier<String?>(null);
+  String? _savedFirstQuestion;
+  bool _draftRead = false;
+  bool _editedBeforeRestore = false;
+
+  Future<void> _restoreFirstQuestion() async {
+    try {
+      final saved = await _firstQuestionDraft.read();
+      if (!mounted || saved == null || saved.isEmpty) return;
+      _savedFirstQuestion = saved;
+      if (_editedBeforeRestore) {
+        _discardFirstQuestion();
+      } else {
+        _restoredQuestion.value = saved;
+      }
+    } catch (_) {
+      logInfo('Ask: private draft storage is unavailable.');
+    } finally {
+      _draftRead = true;
+    }
+  }
+
+  void _discardFirstQuestion() {
+    if (!_draftRead) _editedBeforeRestore = true;
+    final saved = _savedFirstQuestion;
+    if (saved == null) return;
+    try {
+      _firstQuestionDraft.clear(saved);
+      _savedFirstQuestion = null;
+    } catch (_) {
+      logInfo('Ask: could not clear the private draft.');
+    }
+  }
+
+  void _firstQuestionEdited() {
+    // Typing a replacement withdraws a still-pending first send.
+    if (_held?.modelFile != null) _held = null;
+    _discardFirstQuestion();
+  }
 
   /// The held question's text, for Ask to show in the chat.
   final ValueNotifier<String?> _heldText = ValueNotifier(null);
 
   _HeldAsk? get _held => _heldAsk;
   set _held(_HeldAsk? h) {
+    _questionDownloads?.removeListener(_onQuestionDownload);
+    _questionDownloads = null;
     _heldAsk = h;
     _heldText.value = h?.text;
+  }
+
+  void _onQuestionDownload() {
+    final h = _heldAsk;
+    final file = h?.modelFile;
+    final downloads = _questionDownloads;
+    if (!mounted || h == null || file == null || downloads == null) return;
+    if (widget.app.models.any((m) => m.fileName == file)) {
+      downloads.removeListener(_onQuestionDownload);
+      _questionDownloads = null;
+      return;
+    }
+    final failure = downloads.failed[file];
+    if (failure == null && !downloads.paused.contains(file) && downloads.hasPendingTransfer(file)) return;
+    // A failed, paused or removed transfer cannot answer. Return the original query
+    // to its editable field without sending it if another model arrives later.
+    _held = null;
+    _goHome(keepQuestion: true);
+    _restoredQuestion.value = h.text;
+    _say(failure ?? (downloads.paused.contains(file) ? 'Model download paused.' : 'Model download stopped.'));
   }
 
   /// A held question that is dropped (the load failed, another chat, another module, a newer question, something else sent first) goes
@@ -307,7 +380,7 @@ class _ShellState extends State<Shell> {
   void _holdTyped(String text) {
     final chat = widget.chat;
     _dropHeld();
-    _held = _HeldAsk(text, null, chat.chatEpoch, widget.app.loading != null, chat.messages.length);
+    _held = _HeldAsk(text, null, chat.chatEpoch, widget.app.loading != null, baseCount: chat.messages.length);
     unawaited(widget.app.wake());
   }
 
@@ -334,9 +407,9 @@ class _ShellState extends State<Shell> {
     final held = _held;
     if (held != null) {
       // A load began (the wake, or the person's Load): the question waits for it. One that ended with no model failed: drop it.
-      if (app.loading != null) {
+      if (app.loading != null && (held.modelFile == null || app.loading!.fileName == held.modelFile)) {
         held.sawLoad = true;
-      } else if (held.sawLoad && app.active == null) {
+      } else if (held.sawLoad && app.loading == null && (app.active == null || (held.modelFile != null && app.active!.fileName != held.modelFile))) {
         _dropHeld();
       }
     }
@@ -352,7 +425,11 @@ class _ShellState extends State<Shell> {
       setState(() => _askOn = on);
       askCacheInstead = on ? _askFromGuide : null;
     }
-    if (arrived && mounted && widget.layout.optionalOn(OptionalModule.ask)) _askIsOn();
+    if (_held?.modelFile != null) {
+      unawaited(_loadQuestionModel(_held!));
+    } else if (arrived && mounted && widget.layout.optionalOn(OptionalModule.ask)) {
+      _askIsOn();
+    }
   }
 
   /// The first model has arrived: "Ask is on." with Open. Nothing moves by itself.
@@ -382,6 +459,7 @@ class _ShellState extends State<Shell> {
   void initState() {
     unawaited(_cprPrefs.init());
     super.initState();
+    unawaited(_draftLoaded);
     // The stored road events go to guidance, which matches them to the route and says closures, crashes and work ahead.
     _roadEvents?.addListener(_pushRoadEvents);
     // PDF indexing's messages ("Another device finished this. Using its index.").
@@ -494,6 +572,7 @@ class _ShellState extends State<Shell> {
   /// Discover: what activities added, and whether first run is done. A device with a model, a library or a region on it already
   /// was set up before Discover came: its first run counts as done (no wizard).
   late final DiscoverState _discover = DiscoverState(
+    settingsDirOverride: widget.app.settingsDirOverride,
     device: AppDiscoverDevice(
       browse: widget.browse,
       settings: widget.hub.settings,
@@ -525,10 +604,13 @@ class _ShellState extends State<Shell> {
         (widget.hub.regions?.local.isNotEmpty ?? false) ||
         (libs != null && libs.libraries.any((l) => !libs.isGuide(l)));
     await _discover.init(setUpBefore: setUpBefore);
-    if (widget.firstRunWizard && !_discover.firstRunDone && mounted) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(openDiscover(context, _discover));
-      });
+    if (widget.startFirstRunOnMaps && !_discover.firstRunDone && mounted) {
+      // A deep link or a tab the person has already opened takes precedence.
+      if (_module == null && !_onModules && ModalRoute.of(context)?.isCurrent == true) {
+        _offerFirstArea = true;
+        _goModule(ModuleId.maps);
+      }
+      await _discover.setFirstRunDone();
     }
   }
 
@@ -633,19 +715,24 @@ class _ShellState extends State<Shell> {
     _navEvents?.cancel();
     _alertTaps?.cancel();
     _lifecycle.dispose();
+    _questionDownloads?.removeListener(_onQuestionDownload);
     _homeQuery.dispose();
+    _restoredQuestion.dispose();
     _heldText.dispose();
     _returnedText.dispose();
     super.dispose();
   }
 
   /// Tells the app when Ask stops or starts being the screen shown ([Shell.onAskShown]), around a change of [_module].
-  void _changeModule(void Function() change) {
+  void _changeModule(void Function() change, {bool keepQuestion = false}) {
     final before = _module == ModuleId.ask;
     final from = _module;
     setState(() {
       change();
-      if (_module != from) _dropHeld(); // leaving Ask: coming back must not send a stale question
+      if (_module != from) {
+        if (from == ModuleId.ask && !keepQuestion) _discardFirstQuestion();
+        _dropHeld(); // leaving Ask: coming back must not send a stale question
+      }
       // Leaving Maps any other way (a tab, Home, Modules) forgets where a jump came from.
       if (!_jumping && _module != ModuleId.maps) _jumpBack = null;
     });
@@ -653,13 +740,13 @@ class _ShellState extends State<Shell> {
     if (before != after) widget.onAskShown?.call(after);
   }
 
-  void _goHome() {
+  void _goHome({bool keepQuestion = false}) {
     // Home is shown again: its weather card's update, if due, runs (the kept page does not build the card again).
     unawaited(widget.hub.weather.updateIfDue(kBackgroundEvery));
     _changeModule(() {
       _module = null;
       _onModules = false;
-    });
+    }, keepQuestion: keepQuestion);
     WidgetsBinding.instance.addPostFrameCallback((_) => _whatsNew());
   }
 
@@ -1074,6 +1161,7 @@ class _ShellState extends State<Shell> {
 
   /// Home's search across Cache: one provider per module (Notebooks add theirs here).
   late final AppSearch _search = AppSearch([
+    FirstAidSearchProvider((guide) => _firstAid.openGuide(context, guide)),
     // Places first: a server answers one core call at a time, and a library's meaning search can take seconds, so the place
     // search (milliseconds) goes ahead of it.
     PlacesSearchProvider(
@@ -1139,7 +1227,57 @@ class _ShellState extends State<Shell> {
   @visibleForTesting
   void askFromHome(String text) {
     if (!_askOn) return;
+    if (_savedFirstQuestion == text) {
+      final app = widget.app;
+      final models = app.models.where((m) => !app.isUnsupported(m));
+      final model = models.where((m) => m.fileName == app.chosenModelFile).firstOrNull ?? models.firstOrNull;
+      if (model != null) {
+        _askInNewChat(text, modelFile: model.fileName);
+        return;
+      }
+    }
     _askInNewChat(text);
+  }
+
+  Future<bool> _setUpAskFromHome(String text) async {
+    await _draftLoaded;
+    if (!mounted) return false;
+    final file = await AskModule(deps: _settingsDeps).modelForQuestion(context);
+    if (!mounted || file == null || _module != null || _onModules) return false;
+    try {
+      _firstQuestionDraft.save(text);
+      _savedFirstQuestion = text;
+    } catch (_) {
+      _say('Your question can only be kept while Cache is open.');
+    }
+    widget.layout.setOptionalOn(OptionalModule.ask, true);
+    _askInNewChat(text, modelFile: file);
+    return _module == ModuleId.ask;
+  }
+
+  /// Once the approved file is present, use the usual memory gate before sending.
+  Future<void> _loadQuestionModel(_HeldAsk h) async {
+    final file = h.modelFile;
+    final app = widget.app;
+    if (h.requestedLoad || file == null || app.loading != null || !app.models.any((e) => e.fileName == file)) return;
+    h.requestedLoad = true;
+    try {
+      final selected = await app.useModelFile(file);
+      if (!mounted || !identical(_held, h)) return;
+      if (selected) await app.wake();
+      if (!mounted || !identical(_held, h)) return;
+      if (!selected || (!app.heldForMemory && app.active?.fileName != file && app.loading == null)) {
+        _dropHeld();
+        _say('The selected model could not be loaded. Your question is in Ask.');
+        return;
+      }
+      _sendHeld();
+    } catch (_) {
+      if (mounted && identical(_held, h)) {
+        _dropHeld();
+        _say('The selected model could not be loaded. Your question is in Ask.');
+      }
+    }
   }
 
   void _openSettings() {
@@ -1164,16 +1302,27 @@ class _ShellState extends State<Shell> {
   /// A new chat that asks [text] (with [seed], Ask about this) straight away. With no model loaded the chat cannot take it (a model
   /// file may be on the device while the model rests until Ask opens or Load is pressed), so it is held and sent once the model
   /// is loaded ([_sendHeld]). Opening Ask wakes the model. One request is held at most; a newer one replaces it.
-  void _askInNewChat(String text, {AskAbout? seed}) {
+  void _askInNewChat(String text, {AskAbout? seed, String? modelFile}) {
     final chat = widget.chat;
     _dropHeld();
     chat.newChat();
     _goModule(ModuleId.ask);
-    if (chat.canSend) {
+    if (chat.canSend && (modelFile == null || widget.app.active?.fileName == modelFile)) {
+      if (_savedFirstQuestion == text) _discardFirstQuestion();
       unawaited(chat.send(text, seed: seed));
       return;
     }
-    _held = _HeldAsk(text, seed, chat.chatEpoch, widget.app.loading != null);
+    final h = _HeldAsk(text, seed, chat.chatEpoch, widget.app.loading != null, modelFile: modelFile);
+    _held = h;
+    if (modelFile != null) {
+      if (widget.app.models.any((m) => m.fileName == modelFile)) {
+        unawaited(_loadQuestionModel(h));
+      } else {
+        _questionDownloads = ModelDownloads.shared;
+        _questionDownloads?.addListener(_onQuestionDownload);
+        _onQuestionDownload();
+      }
+    }
   }
 
   /// The chat changed while a question is held: sent when the model is there; dropped when the person sent something else first
@@ -1184,8 +1333,9 @@ class _ShellState extends State<Shell> {
     final chat = widget.chat;
     if (chat.chatEpoch != h.epoch || chat.messages.length != h.baseCount) {
       _dropHeld();
-    } else if (chat.canSend) {
+    } else if (chat.canSend && (h.modelFile == null || widget.app.active?.fileName == h.modelFile)) {
       _held = null;
+      if (_savedFirstQuestion == h.text) _discardFirstQuestion();
       unawaited(chat.send(h.text, seed: h.seed));
     }
   }
@@ -1281,6 +1431,10 @@ class _ShellState extends State<Shell> {
     if (n == null) {
       widget.layout.removeShortcut(s);
       _say('That notebook is gone');
+      return;
+    }
+    if (n.template == 'journal' && s.data['newEntry'] == true) {
+      newNotebookEntryAt(context, deps, n);
       return;
     }
     if (n.isLog && s.data['log'] == true) {
@@ -1393,23 +1547,26 @@ class _ShellState extends State<Shell> {
   /// What the CPR metronome remembers (its tick and buzz switches).
   final CprPrefs _cprPrefs = CprPrefs();
 
+  FirstAidScreen get _firstAid => FirstAidScreen(prefs: _cprPrefs, diagnostics: () => widget.recording?.currentRecorder);
+
   Widget _moduleScreen(ModuleId m) => switch (m) {
         ModuleId.ask => AskGate(
             app: widget.app,
             chat: widget.chat,
+            heldQuestion: _heldText,
             onChooseModel: () => openModels(context, widget.app),
             onLeave: _goHome,
-            ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onHold: _holdTyped, onOpenSettings: _openAskSettings),
+            ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onEditQuestion: _firstQuestionEdited, onHold: _holdTyped, onOpenSettings: _openAskSettings),
           ),
         ModuleId.library => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub),
-        ModuleId.maps => MapsScreen(location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
+        ModuleId.maps => MapsScreen(offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos),
         ModuleId.groups => GroupsScreen(env: widget.hub.groups),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).
         ModuleId.weather => WeatherScreen(weather: widget.hub.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
         ModuleId.discover => DiscoverScreen(discover: _discover),
         ModuleId.notebooks => widget.notebooks == null ? const Scaffold(body: Center(child: Text('Notebooks are not available on this device'))) : NotebooksScreen(deps: _notebookDeps!),
-        ModuleId.firstAid => FirstAidScreen(prefs: _cprPrefs, diagnostics: () => widget.recording?.currentRecorder),
+        ModuleId.firstAid => _firstAid,
         ModuleId.settings => SettingsScreen(deps: _settingsDeps),
       };
 
@@ -1417,10 +1574,13 @@ class _ShellState extends State<Shell> {
     layout: widget.layout,
     weather: widget.hub.weather,
     onOpenWeather: () => _goModule(ModuleId.weather),
+    onOpenAlert: _openAlert,
     turnOn: _weatherTurnOn,
     setup: _setup,
     search: _search,
     searchFor: _homeQuery,
+    restoredQuestion: _restoredQuestion,
+    onEditQuestion: _firstQuestionEdited,
     searchFootnote: pdfIndexShared == null
         ? null
         : PdfSearchNote(
@@ -1429,7 +1589,7 @@ class _ShellState extends State<Shell> {
           ),
     onAsk: askFromHome,
     askOn: _askOn,
-    onChooseModel: widget.layout.optionalOn(OptionalModule.ask) ? () => openModels(context, widget.app) : null,
+    onSetUpAsk: _setUpAskFromHome,
     onOpenSettings: _openSettings,
     onOpenShortcut: _openShortcut,
     updates: _updates,
@@ -1473,7 +1633,7 @@ class _ShellState extends State<Shell> {
           index: show,
           children: [
             _home(),
-            ModulesScreen(layout: layout, app: widget.app, onOpen: _goModule),
+            ModulesScreen(layout: layout, app: widget.app, onOpen: _goModule, groups: widget.hub.groups),
             for (final m in ModuleId.values) _built.contains(m) ? _moduleScreen(m) : const SizedBox.shrink(),
           ],
         );
@@ -1493,6 +1653,7 @@ class _ShellState extends State<Shell> {
               askDetail: _askOn ? null : askOffDetail(widget.app),
               hidden: {for (final m in ModuleId.values) if (!layout.moduleOn(m)) m},
               onHome: _goHome,
+              onJoinGroup: widget.hub.groups == null ? null : () => openGroupJoin(context, widget.hub.groups!, layout),
               onModule: _goModule,
               onModuleOptions: (c, m) => ModulesScreen(layout: layout, app: widget.app, onOpen: _goModule).moduleOptions(c, m),
               child: stack,

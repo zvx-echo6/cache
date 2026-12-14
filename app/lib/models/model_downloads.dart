@@ -157,6 +157,14 @@ class ModelDownloads extends ChangeNotifier {
 
   bool get busy => current != null;
 
+  /// Includes the policy check before the first byte, the queue and the Wi-Fi wait.
+  bool hasPendingTransfer(String fileName) =>
+      _starting.contains(fileName) ||
+      current?.fileName == fileName ||
+      waiting?.fileName == fileName ||
+      queue.any((f) => f.fileName == fileName) ||
+      (_server != null && _asked.contains(fileName));
+
   bool isSearchModel(HfFile f) => searchModel != null && f.fileName == searchModel!.fileName;
 
   /// The search model is downloading now or waiting its turn.

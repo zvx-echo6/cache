@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:cache/discover/discover_state.dart';
+import 'package:cache/downloads/download_row.dart' show DlPhase, DlState;
+import 'package:cache/regions/regions_state.dart' show RegionPhase;
 import 'package:cache/discover/ui/activity_page.dart';
 import 'package:cache/discover/ui/discover_screen.dart';
 import 'package:cache/discover/ui/progress_page.dart';
@@ -138,6 +140,114 @@ void main() {
     expect(dev.added, isNot(contains('library:usda-2015_en')), reason: 'Homestead was there already');
   });
 
+  group('Discover resource rows', () {
+    Future<void> showStore(WidgetTester tester, DiscoverState d) async {
+      tester.view.physicalSize = const Size(1150, 1700);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(_app(DiscoverScreen(discover: d)));
+      await _settle(tester);
+    }
+
+    Finder inTile(String key, String label) => find.descendant(of: find.byKey(ValueKey(key)), matching: find.text(label));
+
+    testWidgets('one tap downloads a sized library and its installed title opens the reader', (tester) async {
+      final d = await makeDiscover(dev);
+      final item = d.catalogue.libraries.firstWhere((i) => i.name == 'wikipedia_en_medicine');
+      final key = 'tile-${item.key}';
+      await showStore(tester, d);
+      expect(find.descendant(of: find.byKey(ValueKey(key)), matching: find.textContaining('Kiwix')), findsOneWidget);
+      expect(inTile(key, '1.4 GB · 38.0 GB free'), findsOneWidget);
+      await tester.tap(inTile(key, 'Download'));
+      await _settle(tester);
+      expect(dev.own, [item.key]);
+      expect(find.byType(AlertDialog), findsNothing);
+      await tester.tap(inTile(key, d.titleOf(item)));
+      await _settle(tester);
+      expect(dev.opened, [item.key]);
+    });
+
+    testWidgets('an approved activity stays in Discover with progress on its tile', (tester) async {
+      final d = await makeDiscover(dev);
+      final a = d.catalogue.activity('backcountry')!;
+      final lib = a.items.first;
+      dev.downloads[lib.key] = const DlState(DlPhase.running, done: 5 << 20, total: 12 << 20);
+      await showStore(tester, d);
+      const key = 'tile-activity-backcountry';
+      await tester.tap(inTile(key, 'Get'));
+      await _settle(tester);
+      expect(find.text('Add Backcountry'), findsOneWidget);
+      await tapKey(tester, 'get-confirm');
+      expect(find.byType(ProgressPage), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey(key)), matching: find.textContaining('downloads done')), findsOneWidget);
+      await tester.tap(inTile(key, a.title));
+      await _settle(tester);
+      expect(find.byType(ProgressPage), findsOneWidget);
+    });
+
+    testWidgets('unknown regional cost stays unknown and mobile data offers Wait for Wi-Fi', (tester) async {
+      dev.blocked = true;
+      dev.maps = const [MapOffer(id: 'valley', title: 'Valley', subtitle: 'Roads and places')];
+      final d = await makeDiscover(dev);
+      await showStore(tester, d);
+      await tester.tap(inTile('tile-map-valley', 'Download'));
+      await _settle(tester);
+      expect(find.text('Size unknown'), findsOneWidget);
+      expect(find.textContaining('0 B'), findsNothing);
+      expect(dev.own, isEmpty);
+      await tapKey(tester, 'wait-for-wifi');
+      expect(dev.own, ['map:valley']);
+    });
+
+    testWidgets('the region plan fills in an unknown cost and enforces the on-device space', (tester) async {
+      dev.maps = const [MapOffer(id: 'county', title: 'County', subtitle: 'Roads and places')];
+      dev.plannedMapSize = (disk: 400 << 20, transfer: 200 << 20);
+      dev.usable = 250 << 20;
+      final d = await makeDiscover(dev);
+      await showStore(tester, d);
+      await tester.tap(inTile('tile-map-county', 'Download'));
+      await _settle(tester);
+      expect(find.text('Not enough space'), findsOneWidget);
+      expect(find.textContaining('County needs 400 MB'), findsOneWidget);
+      expect(dev.own, isEmpty);
+    });
+
+    testWidgets('paused, stopped and failed regions show their real state on the tile', (tester) async {
+      dev.maps = const [
+        MapOffer(id: 'paused', title: 'Paused county', subtitle: 'Roads', bytes: 100, phase: RegionPhase.paused),
+        MapOffer(id: 'stopped', title: 'Stopped county', subtitle: 'Roads', bytes: 200, phase: RegionPhase.stopped),
+        MapOffer(id: 'failed', title: 'Failed county', subtitle: 'Roads', bytes: 300, phase: RegionPhase.failed),
+      ];
+      final d = await makeDiscover(dev);
+      await showStore(tester, d);
+      expect(inTile('tile-map-paused', 'Paused'), findsOneWidget);
+      await tester.tap(inTile('tile-map-stopped', 'Carry on'));
+      await _settle(tester);
+      await tester.tap(inTile('tile-map-failed', 'Try again'));
+      await _settle(tester);
+      expect(dev.own, ['map:stopped', 'map:failed']);
+    });
+
+    testWidgets('activity progress offers retry for a region that failed before it had a local record', (tester) async {
+      final d = await makeDiscover(dev);
+      final a = d.catalogue.activity('backcountry')!;
+      await d.get(a);
+      final item = a.items.firstWhere((i) => i.key == 'region:here');
+      d.ledger.items[item.key]!.handle = {'region': 'valley', 'failed': 'download failed'};
+      dev.downloads[item.key] = const DlState(DlPhase.waiting, waitLine: 'Waits for your place');
+      dev.added.clear();
+      await tester.pumpWidget(_app(ProgressPage(discover: d, activities: [a])));
+      await _settle(tester);
+      final retry = find.byKey(ValueKey('progress-${item.key}-retry')).hitTestable();
+      await tester.dragUntilVisible(retry, find.byType(ListView), const Offset(0, -160));
+      await _settle(tester);
+      await tester.tap(retry);
+      await _settle(tester);
+      expect(dev.added, [item.key]);
+      expect(d.ledger.items[item.key]!.handle.containsKey('failed'), isFalse);
+    });
+  });
+
   group('the Get sheet', () {
     Future<DiscoverState> listing(WidgetTester tester) async {
       tester.view.physicalSize = const Size(390, 844) * 2;
@@ -187,7 +297,8 @@ void main() {
       expect(d.ledger.has('backcountry'), isTrue);
       expect(dev.added, containsAll(['library:irp.fas.org_en_military-medicine', 'library:zimgit-knots_en']));
       expect(dev.added, isNot(contains('library:zimgit-water_en')), reason: 'shared with Ready: downloaded once');
-      expect(find.text('Adding Backcountry'), findsOneWidget);
+      expect(find.byType(ProgressPage), findsNothing);
+      expect(find.byType(ActivityPage), findsOneWidget);
     });
 
     testWidgets('Get is off when it does not fit the free space', (tester) async {
