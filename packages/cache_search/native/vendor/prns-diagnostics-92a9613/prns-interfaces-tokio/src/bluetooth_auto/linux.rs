@@ -443,6 +443,39 @@ impl FunNotifier {
 
 type SharedNotifier = Arc<tokio::sync::Mutex<FunNotifier>>;
 
+// cache patch (linux-ble-peer trial, 2026-12-13): bluefin's Intel AX211 firmware
+// crashed (Hardware error 0x0c) while notification fragments went out back to back
+// to two phones and a disconnect was pending. Trial: leave a gap after every
+// notification, and send none while one of our own disconnects is in progress.
+/// Gap after each notification sent through BlueZ.
+const FUN_NOTIFY_GAP: Duration = Duration::from_millis(15);
+/// Notifications pause this long before, during and after our own disconnect.
+const DISCONNECT_QUIET: Duration = Duration::from_millis(1500);
+/// Time given to notifications already handed to BlueZ before a disconnect.
+const DISCONNECT_DRAIN: Duration = Duration::from_millis(150);
+
+static NOTIFY_QUIET_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn hold_notifications(span: Duration) {
+    let until = Instant::now() + span;
+    let mut quiet = NOTIFY_QUIET_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if quiet.map_or(true, |current| current < until) {
+        *quiet = Some(until);
+    }
+}
+
+async fn wait_for_notify_quiet() {
+    loop {
+        let until = *NOTIFY_QUIET_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+        match until {
+            Some(until) if until > Instant::now() => {
+                tokio::time::sleep(until.saturating_duration_since(Instant::now())).await;
+            }
+            _ => return,
+        }
+    }
+}
+
 /// Sends notifications on one characteristic, like the old `Io` writer.
 struct CharacteristicWriter {
     notifier: SharedNotifier,
@@ -450,7 +483,11 @@ struct CharacteristicWriter {
 
 impl CharacteristicWriter {
     async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        self.notifier.lock().await.notify(buf.to_vec()).await
+        let mut notifier = self.notifier.lock().await;
+        wait_for_notify_quiet().await;
+        notifier.notify(buf.to_vec()).await?;
+        tokio::time::sleep(FUN_NOTIFY_GAP).await;
+        Ok(())
     }
 
     // cache patch (linux-ble-peer, 2026-12-12): BlueZ sends every notification to all
@@ -459,7 +496,9 @@ impl CharacteristicWriter {
     async fn write_fragments(&mut self, fragments: &[Vec<u8>]) -> std::io::Result<()> {
         let mut notifier = self.notifier.lock().await;
         for fragment in fragments {
+            wait_for_notify_quiet().await;
             notifier.notify(fragment.clone()).await?;
+            tokio::time::sleep(FUN_NOTIFY_GAP).await;
         }
         Ok(())
     }
@@ -1894,13 +1933,24 @@ async fn recover_owned_device(adapter: &Adapter, address: Address) -> Result<(),
     tokio::time::timeout(DEVICE_CLEANUP_TIMEOUT, async {
         let device = adapter.device(address)?;
         let before = retention(&device).await;
+        // cache patch (linux-ble-peer trial, 2026-12-13): no notifications while a
+        // connected link is being torn down; see FUN_NOTIFY_GAP.
+        let connected = device.is_connected().await.unwrap_or(false);
+        if connected {
+            hold_notifications(DISCONNECT_QUIET);
+            tokio::time::sleep(DISCONNECT_DRAIN).await;
+        }
         // Re-read at the mutation boundary rather than reusing metadata from a
         // discovery or earlier connection. A newly paired/trusted peer wins.
-        if before.may_remove() && may_remove_device(before, retention(&device).await) {
-            adapter.remove_device(address).await?;
+        let result = if before.may_remove() && may_remove_device(before, retention(&device).await) {
+            adapter.remove_device(address).await
         } else {
-            device.disconnect().await?;
+            device.disconnect().await
+        };
+        if connected {
+            hold_notifications(DISCONNECT_QUIET);
         }
+        result?;
         Ok(())
     }).await.map_err(|_| BluerError::DeviceCleanupTimeout)?
 }
