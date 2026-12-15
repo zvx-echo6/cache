@@ -41,12 +41,14 @@ struct State {
 }
 
 pub struct LinuxHealth {
+    pub peers: usize,
     pub ready: bool,
     pub terminal: bool,
     pub message: Option<String>,
     pub gatt: &'static str,
     pub advertising: &'static str,
     pub discovery: &'static str,
+    pub l2cap: &'static str,
 }
 
 fn linux_health(
@@ -54,21 +56,24 @@ fn linux_health(
     started: Instant,
     now: Instant,
     supervisor_up: bool,
+    peers: usize,
     startup_error: Option<String>,
 ) -> LinuxHealth {
     let deadline = started + START_TIMEOUT;
-    let timed_out = now >= deadline && adapter.first_ready_at.is_none_or(|at| at > deadline);
+    let timed_out = adapter.startup_timed_out(deadline, now, peers);
     let terminal = adapter.terminal_reason.is_some() || timed_out;
     let message = adapter.failure_reason().map(str::to_owned)
         .or(startup_error)
         .or_else(|| timed_out.then(|| START_TIMEOUT_MESSAGE.to_owned()));
     LinuxHealth {
+        peers,
         ready: !terminal && supervisor_up && adapter.ready(),
         terminal,
         message,
         gatt: if terminal { "failed" } else { adapter.gatt() },
         advertising: if terminal { "failed" } else { adapter.advertising() },
         discovery: if terminal { "failed" } else { adapter.discovery() },
+        l2cap: if terminal { "failed" } else { adapter.l2cap() },
     }
 }
 
@@ -161,6 +166,7 @@ impl LinuxSession {
     /// Ready means a usable host adapter, even before a peer arrives. Peer authentication is reported by the sync engine.
     pub fn health(&self) -> LinuxHealth {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let peers = self.peers();
         let adapter = state.adapter.as_ref().map_or_else(BluerHealth::default, BluerStatus::snapshot);
         let supervisor_up = !state.closed && state.status.as_ref().is_some_and(|s| matches!(
             s.connection(), ConnectionState::Connected | ConnectionState::Degraded | ConnectionState::Disconnected
@@ -168,7 +174,7 @@ impl LinuxSession {
         let startup_error = state.error.clone().or_else(|| {
             state.status.as_ref().and_then(InterfaceStatus::failure_reason).map(str::to_owned)
         });
-        linux_health(adapter, self.started, Instant::now(), supervisor_up, startup_error)
+        linux_health(adapter, self.started, Instant::now(), supervisor_up, peers, startup_error)
     }
 
     #[cfg(feature = "internal-acceptance")]
@@ -267,21 +273,26 @@ mod tests {
     }
 
     #[test]
-    fn the_deadline_only_applies_to_the_first_successful_startup() {
+    fn late_readiness_and_live_peers_each_prevent_startup_timeout() {
         let started = Instant::now();
-        let deadline = started + START_TIMEOUT;
-        let late = deadline + Duration::from_secs(1);
+        let late = started + START_TIMEOUT + Duration::from_secs(1);
         let mut adapter = BluerHealth::default();
-        assert!(!linux_health(adapter, started, started, false, None).terminal);
-        assert!(linux_health(adapter, started, deadline, false, None).terminal);
+        assert!(!linux_health(adapter, started, late, true, 2, None).terminal);
         adapter.first_ready_at = Some(late);
-        assert!(linux_health(adapter, started, late, true, None).terminal);
-        adapter.first_ready_at = Some(started);
-        let degraded = linux_health(adapter, started, late, true, None);
-        assert!(!degraded.ready);
-        assert!(!degraded.terminal);
+        assert!(!linux_health(adapter, started, late, true, 2, None).terminal);
+        assert!(!linux_health(adapter, started, late, true, 0, None).terminal);
         adapter.terminal_reason = Some("org.bluez exited");
-        assert!(linux_health(adapter, started, late, true, None).terminal);
+        assert!(linux_health(adapter, started, late, true, 2, None).terminal);
+    }
+
+    #[test]
+    fn startup_timeout_requires_no_readiness_or_live_peers() {
+        let started = Instant::now();
+        let adapter = BluerHealth::default();
+        assert!(!linux_health(adapter, started, started, false, 0, None).terminal);
+        let health = linux_health(adapter, started, started + START_TIMEOUT, false, 0, None);
+        assert!(health.terminal);
+        assert_eq!(health.message.as_deref(), Some(START_TIMEOUT_MESSAGE));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

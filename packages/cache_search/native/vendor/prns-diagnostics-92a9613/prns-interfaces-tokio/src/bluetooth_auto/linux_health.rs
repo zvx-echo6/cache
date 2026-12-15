@@ -3,6 +3,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const PARTS: usize = ControlPlane::L2cap as usize + 1;
+
 #[derive(Clone, Default)]
 pub struct BluerStatus {
     shared: Arc<Mutex<BluerHealth>>,
@@ -10,10 +12,18 @@ pub struct BluerStatus {
 
 #[derive(Clone, Copy, Default)]
 pub struct BluerHealth {
-    available: [bool; 4],
-    errors: [Option<&'static str>; 4],
+    parts: [PartState; PARTS],
+    errors: [Option<&'static str>; PARTS],
     pub first_ready_at: Option<Instant>,
     pub terminal_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum PartState {
+    #[default]
+    Retrying,
+    Ok,
+    Paused,
 }
 
 #[derive(Clone, Copy)]
@@ -22,30 +32,41 @@ pub(super) enum ControlPlane {
     Gatt = 1,
     Advertising = 2,
     Discovery = 3,
+    L2cap = 4,
 }
 
 impl BluerHealth {
     pub fn ready(&self) -> bool {
-        self.terminal_reason.is_none() && self.available.iter().all(|ready| *ready)
+        self.terminal_reason.is_none()
+            && [ControlPlane::Radio, ControlPlane::Gatt, ControlPlane::Advertising]
+                .into_iter()
+                .all(|part| self.parts[part as usize] == PartState::Ok)
     }
 
     pub fn failure_reason(&self) -> Option<&'static str> {
         self.terminal_reason.or_else(|| self.errors.iter().find_map(|error| *error))
     }
 
+    pub fn startup_timed_out(&self, deadline: Instant, now: Instant, live_peers: usize) -> bool {
+        now >= deadline && self.first_ready_at.is_none() && live_peers == 0
+    }
+
     fn part(&self, part: ControlPlane) -> &'static str {
         if self.terminal_reason.is_some() {
             "failed"
-        } else if self.available[part as usize] {
-            "ok"
         } else {
-            "retrying"
+            match self.parts[part as usize] {
+                PartState::Retrying => "retrying",
+                PartState::Ok => "ok",
+                PartState::Paused => "paused",
+            }
         }
     }
 
     pub fn gatt(&self) -> &'static str { self.part(ControlPlane::Gatt) }
     pub fn advertising(&self) -> &'static str { self.part(ControlPlane::Advertising) }
     pub fn discovery(&self) -> &'static str { self.part(ControlPlane::Discovery) }
+    pub fn l2cap(&self) -> &'static str { self.part(ControlPlane::L2cap) }
 }
 
 impl BluerStatus {
@@ -59,17 +80,23 @@ impl BluerStatus {
 
     pub(super) fn note(&self, part: ControlPlane, result: Result<(), &'static str>) {
         let mut state = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.available[part as usize] = result.is_ok();
+        state.parts[part as usize] = if result.is_ok() { PartState::Ok } else { PartState::Retrying };
         state.errors[part as usize] = result.err();
         if state.ready() {
             state.first_ready_at.get_or_insert_with(Instant::now);
         }
     }
 
+    pub(super) fn pause_advertising(&self) {
+        let mut state = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.parts[ControlPlane::Advertising as usize] = PartState::Paused;
+        state.errors[ControlPlane::Advertising as usize] = None;
+    }
+
     pub(super) fn reset(&self, error: Option<&'static str>) {
         let mut state = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.available = [false; 4];
-        state.errors = [None; 4];
+        state.parts = [PartState::Retrying; PARTS];
+        state.errors = [None; PARTS];
         state.errors[ControlPlane::Radio as usize] = error;
     }
 
@@ -85,18 +112,20 @@ mod tests {
 
     fn ready_adapter() -> BluerStatus {
         let status = BluerStatus::default();
-        for part in [ControlPlane::Radio, ControlPlane::Gatt, ControlPlane::Advertising, ControlPlane::Discovery] {
+        for part in [ControlPlane::Radio, ControlPlane::Gatt, ControlPlane::Advertising] {
             status.note(part, Ok(()));
         }
         status
     }
 
     #[test]
-    fn bluez_health_tracks_each_part_and_remembers_startup_without_a_status_read() {
+    fn slow_discovery_past_the_deadline_does_not_make_startup_terminal() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
         let status = ready_adapter();
         status.note(ControlPlane::Discovery, Err("discovery denied"));
         let health = status.snapshot();
-        assert!(!health.ready());
+        assert!(health.ready());
+        assert!(!health.startup_timed_out(deadline, deadline + std::time::Duration::from_secs(1), 0));
         assert_eq!(health.failure_reason(), Some("discovery denied"));
         assert_eq!(health.discovery(), "retrying");
         assert_eq!(health.gatt(), "ok");
@@ -109,8 +138,19 @@ mod tests {
     }
 
     #[test]
+    fn first_readiness_after_the_deadline_still_keeps_a_session_with_peers() {
+        let deadline = Instant::now() - std::time::Duration::from_secs(1);
+        let status = ready_adapter();
+        let health = status.snapshot();
+        assert!(health.first_ready_at.is_some_and(|at| at > deadline));
+        assert!(health.ready());
+        assert!(!health.startup_timed_out(deadline, Instant::now(), 2));
+    }
+
+    #[test]
     fn advertising_failure_does_not_invalidate_gatt_or_discovery() {
         let status = ready_adapter();
+        status.note(ControlPlane::Discovery, Ok(()));
         status.note(ControlPlane::Advertising, Err("advertisement released"));
         let health = status.snapshot();
         assert_eq!(health.advertising(), "retrying");

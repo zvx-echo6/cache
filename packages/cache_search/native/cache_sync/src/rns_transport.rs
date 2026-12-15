@@ -912,7 +912,7 @@ impl Transport for MultiTransport {
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_status(&self) -> Result<crate::transport::BluetoothStatus> {
-        let state = self.bluetooth.lock().map_err(|_| anyhow!("Bluetooth session state could not be read"))?;
+        let state = self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut status = crate::transport::BluetoothStatus {
             supported: true,
             backend: Some(cache_rns::bluetooth::backend_name()),
@@ -920,19 +920,21 @@ impl Transport for MultiTransport {
         };
         if let Some(session) = &state.session {
             status.handle = Some(session.handle());
-            status.peers = session.peers();
             #[cfg(all(target_os = "linux", feature = "linux-bluetooth"))]
             {
                 let health = session.health();
+                status.peers = health.peers;
                 status.ready = Some(health.ready);
                 status.terminal = health.terminal;
                 status.health_message = health.message;
                 status.gatt = Some(health.gatt);
                 status.advertising = Some(health.advertising);
                 status.discovery = Some(health.discovery);
+                status.l2cap = Some(health.l2cap);
             }
             #[cfg(not(all(target_os = "linux", feature = "linux-bluetooth")))]
             {
+                status.peers = session.peers();
                 status.ready = session.ready();
                 status.health_message = session.error();
                 status.terminal = status.health_message.is_some();

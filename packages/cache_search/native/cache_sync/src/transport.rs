@@ -32,6 +32,8 @@ pub struct BluetoothStatus {
     pub advertising: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l2cap: Option<&'static str>,
 }
 
 /// One device of the groups this one is in: its id, its public Reticulum identity and the groups (ids) it is in.

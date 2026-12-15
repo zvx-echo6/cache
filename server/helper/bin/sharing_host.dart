@@ -564,7 +564,7 @@ class SharingHost {
         'enabled': ready,
         'active': wanted && hasSession && !terminal && (ready || livePeers > 0),
         'peers': livePeers,
-        for (final part in ['gatt', 'advertising', 'discovery'])
+        for (final part in ['gatt', 'advertising', 'discovery', 'l2cap'])
           if (native[part] is String) part: native[part],
         if (wanted && !terminal && message is String) 'health_message': message,
         'error': failure,

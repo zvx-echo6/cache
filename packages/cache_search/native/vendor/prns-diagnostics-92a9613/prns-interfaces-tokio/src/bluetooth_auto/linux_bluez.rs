@@ -1,7 +1,7 @@
 //! BlueZ signals for the selected adapter, and the local advertisement's Release callback.
 
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bluer::Uuid;
 use dbus::arg::PropMap;
@@ -54,6 +54,7 @@ pub(super) struct BluezWatch {
     pub owner: String,
     pub adapter_path: String,
     pub events: Option<Pin<Box<dyn Stream<Item = BluezEvent> + Send>>>,
+    pub retry_at: Option<Instant>,
 }
 
 impl BluezWatch {
@@ -94,7 +95,28 @@ impl BluezWatch {
             owner,
             adapter_path,
             events: Some(Box::pin(futures_util::stream::select(losses, removals).take_until(io))),
+            retry_at: None,
         })
+    }
+
+    pub fn interrupted(&mut self, now: Instant) {
+        self.events = None;
+        self.retry_at = Some(now);
+    }
+
+    pub fn restore(&mut self, replacement: Result<Self, Error>, now: Instant) -> Result<(), &'static str> {
+        match replacement {
+            Ok(watch) if watch.owner == self.owner => *self = watch,
+            Ok(_) => return Err("org.bluez changed owner while monitoring was interrupted"),
+            Err(error) if error.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => {
+                return Err("org.bluez left the system bus");
+            }
+            Err(error) => {
+                crate::diagnostic_log::warn!("bluetooth: could not restore BlueZ watch: {error}");
+                self.retry_at = Some(now + super::CONTROL_PLANE_RETRY_INTERVAL);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -125,6 +147,89 @@ mod tests {
             [BluezEvent::AdapterRemoved],
         );
     }
+
+    #[test]
+    fn an_interrupted_watch_retries_and_restores_only_the_same_owner() {
+        fn watch(owner: &str) -> BluezWatch {
+            BluezWatch {
+                owner: owner.into(),
+                adapter_path: "/org/bluez/hci0".into(),
+                events: Some(Box::pin(futures_util::stream::pending())),
+                retry_at: None,
+            }
+        }
+
+        let now = Instant::now();
+        let mut original = watch(":1.4");
+        original.interrupted(now);
+        assert!(original.events.is_none());
+        assert_eq!(original.retry_at, Some(now));
+        original.restore(Err(Error::new_failed("watch disconnected")), now)
+            .expect("a watch failure is recoverable");
+        let retry = now + super::super::CONTROL_PLANE_RETRY_INTERVAL;
+        assert_eq!(original.retry_at, Some(retry));
+        original.restore(Ok(watch(":1.4")), retry).expect("same owner");
+        assert!(original.events.is_some());
+        assert_eq!(original.retry_at, None);
+
+        original.interrupted(retry);
+        assert_eq!(
+            original.restore(Ok(watch(":1.5")), retry),
+            Err("org.bluez changed owner while monitoring was interrupted"),
+        );
+        assert_eq!(
+            original.restore(Err(Error::new_custom("org.freedesktop.DBus.Error.NameHasNoOwner", "gone")), retry),
+            Err("org.bluez left the system bus"),
+        );
+        assert!(original.events.is_none());
+    }
+
+    #[test]
+    fn only_bluez_can_release_the_advertisement() {
+        struct ReplySink;
+        impl dbus::channel::Sender for ReplySink {
+            fn send(&self, _: Message) -> Result<u32, ()> { Ok(1) }
+        }
+
+        let (release, mut released) = oneshot::channel();
+        let mut objects = advertisement_objects(Uuid::nil(), ":1.4".into(), release);
+        let mut call = |sender: Option<&str>| {
+            let mut message = Message::new_method_call(BLUEZ, ADV_PATH, "org.bluez.LEAdvertisement1", "Release")
+                .expect("valid Release message");
+            let sender = sender.map(|sender| dbus::strings::BusName::new(sender).expect("valid sender"));
+            message.set_sender(sender);
+            message.set_serial(1);
+            objects.handle_message(message, &ReplySink).expect("Release dispatch");
+        };
+        call(Some(":1.5"));
+        call(None);
+        assert_eq!(released.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        call(Some(":1.4"));
+        assert_eq!(released.try_recv(), Ok(()));
+    }
+}
+
+fn advertisement_objects(uuid: Uuid, owner: String, release: oneshot::Sender<()>) -> Crossroads {
+    let mut objects = Crossroads::new();
+    let token = objects.register("org.bluez.LEAdvertisement1", |interface| {
+        interface.method("Release", (), (), move |context, release: &mut Option<oneshot::Sender<()>>, ()| {
+            if context.message().sender().is_some_and(|sender| &*sender == owner.as_str()) {
+                if let Some(release) = release.take() {
+                    let _ = release.send(());
+                }
+            }
+            Ok(())
+        });
+        interface.property::<String, _>("Type").get(|_, _| Ok("peripheral".to_owned()));
+        interface.property::<Vec<String>, _>("ServiceUUIDs").get(move |_, _| Ok(vec![uuid.to_string()]));
+        interface.property::<std::collections::HashMap<u16, dbus::arg::Variant<Vec<u8>>>, _>("ManufacturerData")
+            .get(|_, _| Ok([(0xffff, dbus::arg::Variant(vec![0x03, 0x00]))].into_iter().collect()));
+        interface.property::<bool, _>("Discoverable").get(|_, _| Ok(true));
+        interface.property::<u32, _>("MinInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MIN_MS));
+        interface.property::<u32, _>("MaxInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MAX_MS));
+    });
+    objects.insert(ADV_PATH, &[token], Some(release));
+    objects
 }
 
 /// Each registration owns its bus connection. Closing it releases that registration in BlueZ,
@@ -143,26 +248,7 @@ impl AdvertisementHandle {
     ) -> Result<Self, Error> {
         let (io, connection) = dbus_tokio::connection::new_system_sync()?;
         let (release, released) = oneshot::channel();
-        let owner = watch.owner.clone();
-        let mut objects = Crossroads::new();
-        let token = objects.register("org.bluez.LEAdvertisement1", |interface| {
-            interface.method("Release", (), (), move |context, release: &mut Option<oneshot::Sender<()>>, ()| {
-                if context.message().sender().is_some_and(|sender| &*sender == owner.as_str()) {
-                    if let Some(release) = release.take() {
-                        let _ = release.send(());
-                    }
-                }
-                Ok(())
-            });
-            interface.property::<String, _>("Type").get(|_, _| Ok("peripheral".to_owned()));
-            interface.property::<Vec<String>, _>("ServiceUUIDs").get(move |_, _| Ok(vec![uuid.to_string()]));
-            interface.property::<std::collections::HashMap<u16, dbus::arg::Variant<Vec<u8>>>, _>("ManufacturerData")
-                .get(|_, _| Ok([(0xffff, dbus::arg::Variant(vec![0x03, 0x00]))].into_iter().collect()));
-            interface.property::<bool, _>("Discoverable").get(|_, _| Ok(true));
-            interface.property::<u32, _>("MinInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MIN_MS));
-            interface.property::<u32, _>("MaxInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MAX_MS));
-        });
-        objects.insert(ADV_PATH, &[token], Some(release));
+        let mut objects = advertisement_objects(uuid, watch.owner.clone(), release);
         connection.start_receive(
             dbus::message::MatchRule::new_method_call(),
             Box::new(move |message: Message, connection| {

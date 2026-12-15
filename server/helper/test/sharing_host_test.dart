@@ -224,7 +224,7 @@ void main() {
     expect(core.names('bluetooth_stop'), isEmpty, reason: 'native start retires the terminal session itself');
   });
 
-  for (final part in ['discovery', 'advertising']) {
+  for (final part in ['discovery', 'advertising', 'l2cap']) {
     test('a retrying $part keeps the same session with or without peers', () async {
       var now = DateTime.utc(2026, 12, 4);
       final h = host(opener: bluez, poll: const Duration(hours: 1), bluetoothNow: () => now);
@@ -232,15 +232,16 @@ void main() {
       final core = opened.single..bluetoothReadyOnStart = true;
       await h.setBluetooth(true);
       final handle = core.bluetooth['handle'];
+      final ready = part != 'advertising';
       for (final peers in [2, 0]) {
-        core.bluetooth.addAll({'ready': false, 'gatt': 'ok', part: 'retrying',
+        core.bluetooth.addAll({'ready': ready, 'gatt': 'ok', part: 'retrying',
           'health_message': 'BlueZ $part unavailable', 'peers': peers});
         now = now.add(const Duration(seconds: 32));
         await h.call('sync_now', {});
         final status = h.snapshot()['bluetooth'] as Map;
         expect(status['handle'], handle);
         expect(status['peers'], peers);
-        expect(status['active'], peers > 0);
+        expect(status['active'], ready || peers > 0);
         expect(status[part], 'retrying');
         expect(status['gatt'], 'ok');
         expect(status['health_message'], 'BlueZ $part unavailable');

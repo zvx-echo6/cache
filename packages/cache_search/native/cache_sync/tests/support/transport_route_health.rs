@@ -4,6 +4,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
 #[test]
+fn bluetooth_status_recovers_a_poisoned_session_lock() {
+    let client = MultiTransport::new(SecretKey::generate().public().to_string(), []);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = client.bluetooth.lock().unwrap();
+        panic!("poison the Bluetooth lock");
+    }));
+    assert!(panic.is_err());
+    assert!(client.bluetooth.is_poisoned());
+    let status = client.bluetooth_status().unwrap();
+    assert!(status.supported);
+    assert!(status.handle.is_none());
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+#[test]
 fn terminal_adapter_or_daemon_loss_retires_one_session_on_next_start() {
     use std::sync::atomic::AtomicUsize;
 
