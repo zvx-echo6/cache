@@ -226,3 +226,52 @@ fn a_gated_folder_offers_only_its_allowed_files_and_still_receives_everything() 
     a.close();
     b.close();
 }
+
+#[test]
+fn a_linked_receive_needs_its_own_group_selection() {
+    use cache_sync::circles::{Circle, Kind, Origin, Selection};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sync");
+    let root = tmp.path().join("models");
+    std::fs::create_dir_all(dir.join("index")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let bytes = b"model from a linked device";
+    let file = root.join("peer.gguf");
+    std::fs::write(&file, bytes).unwrap();
+    let modified = std::time::SystemTime::now() - Duration::from_secs(10);
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    std::fs::write(dir.join("index/models.json"), serde_json::to_vec(&json!({
+        "files": {"peer.gguf": {"hash": blake3::hash(bytes).to_hex().to_string(), "size": bytes.len(), "ver": {"at": 1, "by": "linked-device"}}}
+    })).unwrap()).unwrap();
+    let cfg: Config = serde_json::from_value(json!({"dir": dir, "reticulum": false})).unwrap();
+    let engine = SyncEngine::open(cfg).unwrap();
+    // The kind was switched off before upgrade, leaving its linked index behind.
+    engine
+        .register_circle_root(cache_sync::circles::Folder::Models, &root)
+        .unwrap();
+    let group = Circle::group([42; 16], Kind::Models);
+    engine
+        .circles()
+        .set_selection(
+            group,
+            Selection {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.rescan_circle_items().unwrap();
+    let items = engine.circles().items(Kind::Models);
+    let (id, item) = items.first_key_value().unwrap();
+    assert_eq!(item.origin, Origin::Linked);
+    assert!(engine.circles().view(group).changes.is_empty());
+    let mut selection = engine.circles().selection(group);
+    selection.items.insert(id.clone(), true);
+    engine.circles().set_selection(group, selection).unwrap();
+    assert_eq!(engine.circles().view(group).changes[0].item, *id);
+    engine.close();
+}

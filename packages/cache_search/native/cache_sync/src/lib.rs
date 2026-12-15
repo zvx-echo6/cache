@@ -15,6 +15,7 @@
 //! ABI (`cs_sync_*` in cache_search) and the `cache-sync` desktop binary use.
 
 pub mod blobs;
+pub mod circles;
 pub mod delta;
 mod diagnostics;
 pub mod entries;
@@ -461,8 +462,12 @@ struct RnsProof {
 
 /// Whether `rel` (a path in a shared folder) is one of `patterns` or inside one (see [`Config::exclude`]).
 pub fn excluded(patterns: &[String], rel: &str) -> bool {
+    matches_exclusion(patterns.iter().map(String::as_str), rel)
+}
+
+fn matches_exclusion<'a>(mut patterns: impl Iterator<Item = &'a str>, rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
-    patterns.iter().any(|pat| {
+    patterns.any(|pat| {
         let segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
         !segs.is_empty() && covers(&segs, &parts)
     })
@@ -967,6 +972,9 @@ struct Inner {
     device: SecretKey,
     /// The groups this device is in ([`groups`]).
     groups: groups::Groups,
+    /// Local group-sync choices and item provenance. Only the legacy linked
+    /// index and mirrors are used by the transport in this round.
+    circles: circles::Catalogue,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -1320,7 +1328,9 @@ fn rel_path_with(root: &Path, p: &Path, hidden: &[String]) -> Option<String> {
     let r = p.strip_prefix(root).ok()?;
     let parts: Vec<String> = r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let rel = parts.join("/");
-    if parts.iter().any(|c| c.starts_with('.')) && !excluded(hidden, &rel) {
+    if parts.iter().any(|c| c == circles::PRIVATE_ITEMS)
+        || (parts.iter().any(|c| c.starts_with('.')) && !excluded(hidden, &rel))
+    {
         return None;
     }
     Some(rel)
@@ -1336,7 +1346,7 @@ fn safe_join_with(root: &Path, rel: &str, hidden: &[String]) -> Option<PathBuf> 
     let mut p = root.to_path_buf();
     let hidden_ok = excluded(hidden, rel);
     for c in rel.split('/') {
-        if c.is_empty() || c == "." || c == ".." || (c.starts_with('.') && !hidden_ok) || c.contains('\\') || c.contains(':') {
+        if c.is_empty() || c == "." || c == ".." || c == circles::PRIVATE_ITEMS || (c.starts_with('.') && !hidden_ok) || c.contains('\\') || c.contains(':') {
             return None;
         }
         p.push(c);
@@ -1690,6 +1700,7 @@ impl Inner {
     /// app's container moves (an iOS update). The name stays; the share is marked so its first scan never records deletes.
     /// The same folder under another id is refused. Returns whether the share was already there.
     fn upsert_share(&self, id: &str, name: String, path: PathBuf) -> Result<bool> {
+        self.circles.protect_root(&path)?;
         let existed;
         let moved;
         let share_name;
@@ -2216,6 +2227,21 @@ impl Inner {
         // Files this device stopped offering because it could not read them come back once they can be read.
         if self.recheck_unreadable().await {
             changed = true;
+        }
+        if complete && !unsettled {
+            if let Some(folder) = circles::Folder::from_share(&share.id) {
+                let observed = {
+                    let saved = self.saved.lock().unwrap();
+                    if saved.shares.iter().any(|sh| sh.id == share.id && sh.path == share.path) {
+                        self.circles.observe_linked(folder, &share.path, &idx, &self.view_inputs(&share.id))
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(e) = observed {
+                    self.note(format!("{}: could not update the item catalogue: {e:#}", share.name));
+                }
+            }
         }
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
         if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
@@ -3291,6 +3317,15 @@ impl Inner {
         self.round_with(&Scope::default()).await
     }
 
+    async fn rescan_circle_items(self: &Arc<Self>) -> Result<()> {
+        let active = self.saved.lock().unwrap().shares.iter()
+            .filter_map(|share| circles::Folder::from_share(&share.id)).collect();
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            inner.circles.rescan(&active, &inner.exclude, |folder| inner.load_index(folder.name()))
+        }).await?
+    }
+
     /// A round over what `scope` covers only (Sync now for one device, one kind or one item); the same steps as [`Inner::round`].
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
     async fn round_with(self: &Arc<Self>, scope: &Scope) {
@@ -3315,6 +3350,11 @@ impl Inner {
         for sh in &shares {
             if let Err(e) = self.rescan(sh).await {
                 self.note(format!("{}: {e}", sh.name));
+            }
+        }
+        if scope.whole() {
+            if let Err(e) = self.rescan_circle_items().await {
+                self.note(format!("Could not rescan circle items: {e:#}"));
             }
         }
         if !self.network.load(Ordering::Relaxed) {
@@ -4625,6 +4665,11 @@ impl SyncEngine {
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
+        let circles = circles::Catalogue::open(&cfg.dir, secret.public().to_string())?;
+        for share in &saved.shares {
+            circles.protect_root(&share.path)?;
+        }
+        circles.retain_linked(&saved.shares.iter().filter_map(|sh| circles::Folder::from_share(&sh.id)).collect())?;
         if saved.name.is_empty() {
             saved.name = cfg.name.clone().unwrap_or_else(|| "Cache device".into());
         }
@@ -4683,6 +4728,7 @@ impl SyncEngine {
             me: net.id(),
             device: secret.clone(),
             groups: groups_state,
+            circles,
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -4904,7 +4950,34 @@ impl SyncEngine {
         self.inner.test_round_trace.set(test_round_trace::Target { trace, endpoint, rounds: AtomicU64::new(run.rounds) }).is_ok()
     }
 
-    /// The whole interface: `method` with JSON `args`, a JSON answer. Errors come back as `{"error": "..."}` from the C ABI.
+    /// The local native catalogue. It has no network dispatch.
+    pub fn circles(&self) -> &circles::Catalogue {
+        &self.inner.circles
+    }
+
+    pub fn register_circle_root(&self, folder: circles::Folder, path: &Path) -> Result<()> {
+        let saved = self.inner.saved.lock().unwrap();
+        let path = std::fs::canonicalize(path)?;
+        if let Some(share) = saved.shares.iter().find(|share| share.id == folder.name()) {
+            if std::fs::canonicalize(&share.path)? != path {
+                bail!("registered inventory and linked share use different paths");
+            }
+        }
+        self.inner.circles.register_root(folder, &path)?;
+        drop(saved);
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
+    /// Reconcile the standalone roots and private imports without a network round.
+    pub fn rescan_circle_items(&self) -> Result<()> {
+        self.rt.block_on(async {
+            let _guard = self.inner.round.lock().await;
+            self.inner.rescan_circle_items().await
+        })
+    }
+
+    /// The JSON interface. Errors come back as `{"error": "..."}` from the C ABI.
     pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
         // Control/drain must not observe itself: especially a stale request must not
         // create spans or counters in the current recording before its source fence.
@@ -4971,6 +5044,17 @@ impl SyncEngine {
                 // What `peer` gets as this device's whole file list (today's request), without counters on its entries.
                 let peer = s("peer").ok_or_else(|| anyhow!("peer is required"))?;
                 Ok(serde_json::to_value(inner.our_index_for(&peer))?)
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_summary" => {
+                let peer = s("peer").ok_or_else(|| anyhow!("peer is required"))?;
+                Ok(serde_json::to_value(inner.index_for(&peer, false))?)
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_diff" => {
+                let peer = s("peer").ok_or_else(|| anyhow!("peer is required"))?;
+                let bytes = serde_json::to_vec(&args["ask"])?;
+                Ok(serde_json::from_slice(&inner.diff_answer(&peer, &bytes))?)
             }
             #[cfg(feature = "test-hooks")]
             "test_mirror" => {
@@ -5185,6 +5269,7 @@ impl SyncEngine {
                 // An offered share: same id, into a folder of this device's choosing.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let path = PathBuf::from(s("path").ok_or_else(|| anyhow!("path is required"))?);
+                inner.circles.protect_root(&path)?;
                 std::fs::create_dir_all(&path)?;
                 let name = s("name")
                     .or_else(|| {
@@ -5256,7 +5341,14 @@ impl SyncEngine {
                 // for good) all of that is deleted.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let keep = args.get("keep_history").and_then(|v| v.as_bool()).unwrap_or(false);
-                inner.saved.lock().unwrap().shares.retain(|x| x.id != id);
+                let detached = {
+                    let mut saved = inner.saved.lock().unwrap();
+                    saved.shares.retain(|x| x.id != id);
+                    circles::Folder::from_share(&id).map(|folder| inner.circles.detach_linked(folder))
+                };
+                if let Some(Err(e)) = detached {
+                    inner.note(format!("Could not turn off the linked catalogue view of {id}: {e:#}"));
+                }
                 inner.save()?;
                 if keep {
                     return Ok(json!({"ok": true}));
