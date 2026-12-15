@@ -25,8 +25,9 @@ class TemporaryFile {
   /// Independent atomic writes may overlap, including synchronous saves on an
   /// isolate with async IO outstanding. Their distinct temps need no shared
   /// writer lock. Recover only dead PID owners, or aged pre-PID names.
-  static void recoverAtomicTemps(File target) {
-    if (!target.parent.existsSync()) return;
+  static int recoverAtomicTemps(File target, {bool delete = true}) {
+    if (!target.parent.existsSync()) return 0;
+    var bytes = 0;
     final prefix = '.${target.uri.pathSegments.last}.';
     for (final entry in target.parent.listSync(followLinks: false)) {
       if (entry is! File) continue;
@@ -51,11 +52,13 @@ class TemporaryFile {
           continue;
       }
       try {
-        entry.deleteSync();
+        bytes += entry.lengthSync();
+        if (delete) entry.deleteSync();
       } on FileSystemException {
         if (entry.existsSync()) rethrow;
       }
     }
+    return bytes;
   }
 
   static TemporaryFile? tryAcquire(
@@ -162,13 +165,34 @@ class TemporaryFile {
   /// Older formats without a PID have a ten-minute grace period. A PID format
   /// is removed only after the kernel confirms its writer is gone. Unknown or
   /// inaccessible owners, recent files and links are left untouched.
-  void recoverLegacy(
+  int recoverLegacy(
     String prefix,
     String suffix, {
     bool pidToken = false,
     DateTime? now,
+    bool delete = true,
+    bool Function(String token)? acceptToken,
+  }) => recoverLegacyIn(
+    target.parent,
+    prefix,
+    suffix,
+    pidToken: pidToken,
+    now: now,
+    delete: delete,
+    acceptToken: acceptToken,
+  );
+
+  static int recoverLegacyIn(
+    Directory parent,
+    String prefix,
+    String suffix, {
+    bool pidToken = false,
+    DateTime? now,
+    bool delete = true,
+    bool Function(String token)? acceptToken,
   }) {
-    for (final entry in target.parent.listSync(followLinks: false)) {
+    var bytes = 0;
+    for (final entry in parent.listSync(followLinks: false)) {
       if (entry is! File) continue;
       final name = entry.uri.pathSegments.last;
       if (!name.startsWith(prefix) ||
@@ -176,6 +200,7 @@ class TemporaryFile {
           name.length <= prefix.length + suffix.length)
         continue;
       final token = name.substring(prefix.length, name.length - suffix.length);
+      if (acceptToken != null && !acceptToken(token)) continue;
       if (pidToken) {
         final pid = int.tryParse(token.split(RegExp(r'[.\-]')).first);
         if (pid == null || Platform.isWindows || !native.processGone(pid))
@@ -185,11 +210,13 @@ class TemporaryFile {
         continue;
       }
       try {
-        entry.deleteSync();
+        bytes += entry.lengthSync();
+        if (delete) entry.deleteSync();
       } on FileSystemException {
         if (entry.existsSync()) rethrow;
       }
     }
+    return bytes;
   }
 
   void close() {
@@ -228,6 +255,74 @@ class TemporaryDirectory {
   final Directory directory;
   final TemporaryFile _lease;
 
+  /// Storage and creation use the same coordinator, grace and reader leases.
+  static int recover(Directory root, String prefix, {bool delete = true}) {
+    if (!root.existsSync()) return 0;
+    if (!root
+        .listSync(followLinks: false)
+        .any(
+          (e) =>
+              e is Directory &&
+              e.uri.pathSegments
+                  .where((s) => s.isNotEmpty)
+                  .last
+                  .startsWith(prefix),
+        ))
+      return 0;
+    final target = File('${root.path}/.$prefix-scratch');
+    final coordinator = TemporaryFile.tryAcquire(
+      target,
+      lockFile: TemporaryFile.externalLockFor(target),
+      manageTemporary: false,
+    );
+    if (coordinator == null) return 0;
+    try {
+      return _recoverLocked(root, prefix, delete: delete);
+    } finally {
+      coordinator.close();
+    }
+  }
+
+  static int _recoverLocked(
+    Directory root,
+    String prefix, {
+    bool delete = true,
+  }) {
+    var bytes = 0;
+    for (final entry in root.listSync(followLinks: false)) {
+      if (entry is! Directory ||
+          !entry.uri.pathSegments
+              .where((s) => s.isNotEmpty)
+              .last
+              .startsWith(prefix))
+        continue;
+      final lock = File('${entry.path}/.lease.cache-write-lock');
+      if (!lock.existsSync() &&
+          DateTime.now().difference(entry.statSync().modified) <
+              const Duration(days: 1))
+        continue;
+      final lease = TemporaryFile.tryAcquire(
+        File('${entry.path}/lease'),
+        lockFile: lock,
+        createParent: false,
+        manageTemporary: false,
+      );
+      if (lease == null) continue;
+      try {
+        for (final child in entry.listSync(
+          recursive: true,
+          followLinks: false,
+        )) {
+          if (child is File) bytes += child.lengthSync();
+        }
+        if (delete) entry.deleteSync(recursive: true);
+      } finally {
+        lease.close();
+      }
+    }
+    return bytes;
+  }
+
   static Future<TemporaryDirectory> create(
     Directory root,
     String prefix,
@@ -241,32 +336,7 @@ class TemporaryDirectory {
       lockFile: TemporaryFile.externalLockFor(coordinatorTarget),
     );
     try {
-      for (final entry in root.listSync(followLinks: false)) {
-        if (entry is! Directory ||
-            !entry.uri.pathSegments
-                .where((s) => s.isNotEmpty)
-                .last
-                .startsWith(prefix))
-          continue;
-        // Legacy createTemp folders had no lease. Give their existing readers a
-        // full day, longer than the helper's maximum one-hour extraction budget.
-        final lock = File('${entry.path}/.lease.cache-write-lock');
-        if (!lock.existsSync() &&
-            DateTime.now().difference(entry.statSync().modified) <
-                const Duration(days: 1))
-          continue;
-        final lease = TemporaryFile.tryAcquire(
-          File('${entry.path}/lease'),
-          lockFile: lock,
-          createParent: false,
-        );
-        if (lease == null) continue;
-        try {
-          entry.deleteSync(recursive: true);
-        } finally {
-          lease.close();
-        }
-      }
+      _recoverLocked(root, prefix);
       final dir = root.createTempSync(prefix);
       final lease = TemporaryFile.tryAcquire(
         File('${dir.path}/lease'),

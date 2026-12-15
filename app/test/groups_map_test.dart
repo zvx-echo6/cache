@@ -29,7 +29,8 @@ Future<void> tapKey(WidgetTester tester, GroupsRig g, String key) async {
 
 Future<GroupsRig> rigWithMembers(WidgetTester tester) async {
   final g = await GroupsRig.create(tester);
-  final now = DateTime.now();
+  // Positions and their rendered ages must share the rig's frozen clock.
+  final now = g.clock;
   g.fake
     ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('iph', 'iPhone'), member('jake', 'Jake\'s phone'), member('kid', 'Kids\' tablet'), member('dad', 'Dad\'s phone'), member('mom', 'Mom\'s phone')])
     ..add('g2', 'Hunting camp', who: [member('me', 'Matt\'s Pixel', admin: true, me: true), member('bob', 'Bob')])

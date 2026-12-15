@@ -74,6 +74,23 @@ fn out_string(s: String) -> Result<*mut c_char> {
         .map_err(|_| Error::internal("string contains NUL"))
 }
 
+/// Inspect or reclaim temporary outputs under an app-owned root. No handle or
+/// SQLite allocation is required. Returns -1 on error; never unwinds over FFI.
+/// # Safety
+/// `root` must be a NUL-terminated UTF-8 path.
+#[no_mangle]
+pub unsafe extern "C" fn cs_temp_cleanup(root: *const c_char, delete: i32) -> i64 {
+    guarded(|| {
+        let root = std::path::Path::new(arg_str(root, "root")?);
+        let bytes = if delete & 4 != 0 {
+            cache_temp::cleanup::system_sockets(root, delete & 1 != 0)
+        } else {
+            cache_temp::cleanup::tree_with_options(root, delete & 1 != 0, delete & 2 != 0, delete & 8 != 0)
+        }.map_err(|e| Error::internal(e.to_string()))?;
+        i64::try_from(bytes).map_err(|_| Error::internal("cleanup size overflow"))
+    }).unwrap_or_else(|e| { set_thread_error(e); -1 })
+}
+
 #[no_mangle]
 pub extern "C" fn cs_version() -> *mut c_char {
     let r = guarded(|| {

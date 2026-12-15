@@ -9,6 +9,8 @@ import 'package:cache/settings/space.dart';
 import 'package:cache/settings/storage_usage.dart';
 import 'package:cache/update/update_ui.dart' show installedBuild;
 import 'package:cache/version.dart';
+import 'package:cache_files/temporary_cleanup.dart';
+import 'package:cache_files/temporary_file.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/material.dart' show Icons;
@@ -21,6 +23,39 @@ void main() {
 
   setUp(() => dir = Directory.systemTemp.createTempSync('settings-model'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  test('Clean up measures stranded temps and retired packs, protects live scratch and waits for downloads', () async {
+    final docs = Directory('${dir.path}/Documents')..createSync();
+    final retired = Directory('${docs.path}/packs')..createSync();
+    File('${retired.path}/obsolete.pack').writeAsBytesSync(List.filled(300, 1));
+    File('${docs.path}/saved.pdf').writeAsBytesSync(List.filled(20, 1));
+    final temp = Directory('${dir.path}/temp')..createSync();
+    final abandoned = Directory('${temp.path}/pdfindex-abandoned')..createSync();
+    File('${abandoned.path}/.lease.cache-write-lock').writeAsStringSync('');
+    File('${abandoned.path}/copy.pdf').writeAsBytesSync(List.filled(200, 1));
+    final live = await TemporaryDirectory.create(temp, 'own-library');
+    File('${live.directory.path}/active.pdf').writeAsBytesSync(List.filled(100, 1));
+    File('${temp.path}/ordinary.tmp').writeAsStringSync('keep');
+    var busy = true;
+    final u = StorageUsage(kinds: [], freeIn: () => dir,
+      retired: () => [retired], busy: () => busy,
+      recoverTemps: (delete) async => recoverDartTemps(temp, delete: delete, scratchPrefixes: const ['pdfindex', 'own-library']),
+      freeSpace: (_) => 10000, totalSpace: (_) => 100000);
+    await u.measure();
+    expect(u.cleanupBytes, 500);
+    expect(abandoned.existsSync(), isTrue, reason: 'measurement never deletes');
+    expect(await u.cleanUp(), 0);
+    expect(retired.existsSync() && abandoned.existsSync(), isTrue);
+    busy = false;
+    expect(await u.cleanUp(), 500);
+    expect(u.cleanupBytes, 0);
+    expect(retired.existsSync() || abandoned.existsSync(), isFalse);
+    expect(File('${live.directory.path}/active.pdf').lengthSync(), 100);
+    expect(File('${docs.path}/saved.pdf').lengthSync(), 20);
+    expect(File('${temp.path}/ordinary.tmp').readAsStringSync(), 'keep');
+    await live.close();
+    u.dispose();
+  });
 
   Future<AppSettings> open() async {
     final s = AppSettings(settingsDirOverride: dir);

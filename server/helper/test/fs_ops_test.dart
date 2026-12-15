@@ -8,6 +8,7 @@ import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../bin/core_open.dart';
 import '../bin/fs_ops.dart';
 import '../bin/line_protocol.dart';
+import '../../../packages/cache_search/lib/temporary_file.dart';
 import 'fake_native.dart';
 
 void main() {
@@ -22,6 +23,24 @@ void main() {
     fs = FsOps(support: support, docs: docs);
   });
   tearDown(() => tmp.deleteSync(recursive: true));
+
+  test('cleanup helper measures the same unleased PDF scratch it removes and preserves active readers', () async {
+    final root = Directory('${support.path}/tmp/pdf-text')..createSync(recursive: true);
+    final active = await TemporaryDirectory.create(root, 'pdf-text-');
+    final orphan = Directory('${root.path}/pdf-text-orphan')..createSync();
+    File('${orphan.path}/.lease.cache-write-lock').writeAsStringSync('');
+    File('${orphan.path}/input.pdf').writeAsStringSync('stranded');
+    File('${active.directory.path}/input.pdf').writeAsStringSync('leased');
+    final ordinary = File('${docs.path}/manual.cache-library')..writeAsStringSync('saved');
+    final packs = Directory('${docs.path}/packs')..createSync();
+    File('${packs.path}/old.pack').writeAsStringSync('counted by the server');
+    expect(fs.handle('fs.cleanupTemps', {'delete': false}), {'bytes': 8});
+    expect(orphan.existsSync(), isTrue);
+    expect(fs.handle('fs.cleanupTemps', {'delete': true}), {'bytes': 8});
+    expect(orphan.existsSync(), isFalse);
+    expect(active.directory.existsSync() && ordinary.existsSync() && packs.existsSync(), isTrue);
+    await active.close();
+  });
 
   String codeOf(void Function() f) {
     try {

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PENDING: &str = ".cache-pending";
+pub mod cleanup;
 
 /// A subprocess that still reads/writes a scratch folder shares its parent's
 /// lease. Recovery needs an exclusive lock, so parent death cannot reap a live
@@ -29,10 +30,29 @@ impl Drop for Lease {
 pub struct Writer {
     _lock: File,
     path: PathBuf,
+    clear_on_drop: bool,
+}
+
+/// Permanent writer inode names, shared by publication and inspection.
+pub fn writer_lock_path(target: &Path, external: bool) -> io::Result<PathBuf> {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = target.file_name().ok_or_else(|| io::Error::other("no destination name"))?.to_string_lossy();
+    if !external {
+        let bucket = name.as_bytes().iter().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x01000193)) & 63;
+        return Ok(parent.join(format!(".cache-lock-{bucket:02x}.cache-write-lock")));
+    }
+    let canonical = fs::canonicalize(parent)?.join(target.file_name().unwrap());
+    let hash = canonical.to_string_lossy().as_bytes().iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
+    #[cfg(unix)]
+    // SAFETY: geteuid has no arguments or side effects.
+    let user = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let user = 0;
+    Ok(std::env::temp_dir().join(format!("cache-write-locks-{user}/{:02x}.lock", hash & 63)))
 }
 
 impl Writer {
-    fn open(target: &Path, wait: bool, external: bool, create_parent: bool) -> io::Result<Option<Self>> {
+    fn open(target: &Path, wait: bool, external: bool, create_parent: bool, clear: bool) -> io::Result<Option<Self>> {
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         if create_parent { fs::create_dir_all(parent)?; }
         let name = target.file_name().ok_or_else(|| io::Error::other("no destination name"))?.to_string_lossy();
@@ -43,23 +63,8 @@ impl Writer {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let lock_path = if external {
-            let canonical = fs::canonicalize(parent)?.join(target.file_name().unwrap());
-            let hash = canonical.to_string_lossy().as_bytes().iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
-            #[cfg(unix)]
-            // SAFETY: geteuid has no arguments or side effects.
-            let user = unsafe { libc::geteuid() };
-            #[cfg(not(unix))]
-            let user = 0;
-            let locks = std::env::temp_dir().join(format!("cache-write-locks-{user}"));
-            fs::create_dir_all(&locks)?;
-            // Bound bookkeeping even after millions of tile destinations.
-            // Collisions serialize independent outputs; their temps stay distinct.
-            locks.join(format!("{:02x}.lock", hash & 63))
-        } else {
-            let bucket = name.as_bytes().iter().fold(0x811c9dc5u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x01000193)) & 63;
-            parent.join(format!(".cache-lock-{bucket:02x}.cache-write-lock"))
-        };
+        let lock_path = writer_lock_path(target, external)?;
+        if external { fs::create_dir_all(lock_path.parent().unwrap())?; }
         let lock = options.open(lock_path)?;
         if wait {
             lock.lock()?;
@@ -70,32 +75,37 @@ impl Writer {
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
         }
-        let writer = Self { _lock: lock, path: parent.join(format!(".{name}{PENDING}")) };
-        writer.clear()?;
+        let writer = Self { _lock: lock, path: parent.join(format!(".{name}{PENDING}")), clear_on_drop: clear };
+        if clear { writer.clear()?; }
         Ok(Some(writer))
     }
 
     pub fn new(target: &Path) -> io::Result<Self> {
-        Self::open(target, true, false, true)?.ok_or_else(|| io::Error::other("writer lock unavailable"))
+        Self::open(target, true, false, true, true)?.ok_or_else(|| io::Error::other("writer lock unavailable"))
     }
 
     /// Publication to an installed item must fail if that item was removed;
     /// acquiring its writer must never recreate the deleted parent directory.
     pub fn existing(target: &Path) -> io::Result<Self> {
-        Self::open(target, true, true, false)?.ok_or_else(|| io::Error::other("writer lock unavailable"))
+        Self::open(target, true, true, false, true)?.ok_or_else(|| io::Error::other("writer lock unavailable"))
     }
 
     /// Recovery/export skips a destination owned by any live writer. Kernel
     /// locks are released on process death, including SIGKILL. A suspended iOS
     /// writer retains its lock and therefore remains protected.
     pub fn try_new(target: &Path) -> io::Result<Option<Self>> {
-        Self::open(target, false, false, true)
+        Self::open(target, false, false, true, true)
     }
 
     /// Tile trees must become empty when their last tile is removed. Keep their
     /// permanent lock in the process user's temporary lock directory instead.
     pub fn external(target: &Path) -> io::Result<Self> {
-        Self::open(target, true, true, true)?.ok_or_else(|| io::Error::other("writer lock unavailable"))
+        Self::open(target, true, true, true, true)?.ok_or_else(|| io::Error::other("writer lock unavailable"))
+    }
+
+    pub fn try_external(target: &Path) -> io::Result<Option<Self>> {
+        // A coordinator probe must never clear payload during a dry run.
+        Self::open(target, false, true, false, false)
     }
 
     pub fn path(&self) -> &Path {
@@ -131,9 +141,15 @@ impl Writer {
 /// PID-named legacy files can be recovered without creating a lock per tile:
 /// a live PID is never touched. New writers use `Writer` instead.
 pub fn recover_legacy(parent: &Path, prefix: &str, suffix: &str, has_pid: bool) -> io::Result<()> {
+    legacy_bytes(parent, prefix, suffix, has_pid, true).map(|_| ())
+}
+
+/// The same eligibility check serves startup recovery and Storage's dry run.
+pub fn legacy_bytes(parent: &Path, prefix: &str, suffix: &str, has_pid: bool, delete: bool) -> io::Result<u64> {
+        let mut bytes = 0;
         let entries = match fs::read_dir(parent) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e),
         };
         for entry in entries {
@@ -143,17 +159,40 @@ pub fn recover_legacy(parent: &Path, prefix: &str, suffix: &str, has_pid: bool) 
             let Some(middle) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(suffix)) else { continue };
             // A family must have a per-run token, never the real destination.
             if middle.is_empty() { continue; }
-            let pid = has_pid.then(|| middle.split(['.', '-']).next().and_then(|s| s.parse::<u32>().ok())).flatten();
-            if has_pid && pid.is_none() { continue; }
-            if legacy_in_use(&entry.path(), pid) { continue; }
-            remove(&entry.path())?;
+            if !legacy_reclaimable(&entry.path(), middle, has_pid) { continue; }
+            bytes += reclaim(&entry.path(), delete)?;
         }
-        Ok(())
+        Ok(bytes)
+}
+
+pub fn legacy_reclaimable(path: &Path, token: &str, has_pid: bool) -> bool {
+    if token.is_empty() { return false; }
+    let pid = has_pid.then(|| token.split(['.', '-']).next().and_then(|s| s.parse::<u32>().ok())).flatten();
+    if has_pid && pid.is_none() { return false; }
+    !legacy_in_use(path, pid)
+}
+
+/// Links contribute no bytes and are never followed, including inside scratch.
+pub fn path_bytes(path: &Path) -> io::Result<u64> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if m.is_file() { return Ok(m.len()); }
+    if !m.is_dir() { return Ok(0); }
+    fs::read_dir(path)?.try_fold(0, |n, e| Ok(n + path_bytes(&e?.path())?))
+}
+
+pub fn reclaim(path: &Path, delete: bool) -> io::Result<u64> {
+    let bytes = path_bytes(path)?;
+    if delete { remove(path)?; }
+    Ok(bytes)
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        let _ = self.clear();
+        if self.clear_on_drop { let _ = self.clear(); }
         let _ = self._lock.unlock();
     }
 }
@@ -208,10 +247,9 @@ fn recover_using(dir: &Path, external: bool) -> io::Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let base = ["-journal", "-wal", "-shm"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(name);
-        let target = base.strip_prefix('.').and_then(|n| n.strip_suffix(PENDING).or_else(|| n.strip_suffix(".cache-work")));
+        let target = cleanup::pending_target(name);
         if let Some(target) = target.filter(|s| !s.is_empty()) {
-            drop(Writer::open(&dir.join(target), false, external, false)?);
+            drop(Writer::open(&dir.join(target), false, external, false, true)?);
         }
     }
     Ok(())

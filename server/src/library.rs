@@ -1123,6 +1123,43 @@ impl Library {
         json!({"bytes": self.leftovers().iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum::<u64>()})
     }
 
+    fn stranded(&self, delete: bool) -> std::io::Result<u64> {
+        let app = self.data.join("app");
+        let retired = app.join("docs/packs");
+        let mut bytes = if std::fs::symlink_metadata(&retired).is_ok_and(|m| m.is_dir()) {
+            cache_temp::reclaim(&retired, delete)?
+        } else { 0 };
+        bytes += cache_temp::cleanup::tree_excluding(&self.data, delete, Some(&retired))?;
+        bytes += cache_temp::cleanup::system_sockets(&std::env::temp_dir(), delete)?;
+        Ok(bytes)
+    }
+
+    /// The HTTP path includes the helper's Dart-owned writer and reader leases.
+    /// Test the download guard before invoking either recovery implementation.
+    pub async fn cleanup_all(self: &Arc<Self>, delete: bool) -> Result<Value, ApiErr> {
+        if delete && self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|j| matches!(j.state, State::Queued | State::Running)) {
+            return Err(api_err(409, "busy", "Wait for the downloads to finish, then clean up."));
+        }
+        let dart = if let Some(helper) = &self.helper {
+            let reply = helper.call("fs.cleanupTemps", json!({"delete": delete})).await.map_err(|e| api_err(502, "cleanup_failed", e.to_string()))?;
+            if reply["ok"] != true { return Err(api_err(502, "cleanup_failed", "The helper could not check temporary files.")); }
+            reply["result"]["bytes"].as_u64().ok_or_else(|| api_err(502, "cleanup_failed", "The helper did not return a cleanup size."))?
+        } else { 0 };
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let native = me.stranded(delete).map_err(|e| api_err(500, "cleanup_failed", e.to_string()))?;
+            if delete {
+                let mut result = me.cleanup()?;
+                result["freed"] = json!(result["freed"].as_u64().unwrap_or(0) + native + dart);
+                Ok(result)
+            } else {
+                let mut result = me.cleanup_bytes();
+                result["bytes"] = json!(result["bytes"].as_u64().unwrap_or(0) + native + dart);
+                Ok(result)
+            }
+        }).await.map_err(|e| api_err(500, "cleanup_failed", e.to_string()))?
+    }
+
     /// `POST /api/library/cleanup`: removes the leftovers and tells the bytes freed. Waits (409) while a download is queued or running,
     /// as the phone's Clean up does.
     pub fn cleanup(&self) -> Result<Value, ApiErr> {

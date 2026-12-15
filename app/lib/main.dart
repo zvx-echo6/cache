@@ -1,4 +1,5 @@
 import 'package:cache_search/diagnostics.dart' show DiagnosticRecorder, DiagnosticPlatform;
+import 'package:cache_search/temporary_cleanup.dart';
 import 'platform/app_recording.dart';
 import 'platform/diagnostic_controller.dart' show DiagnosticNativeEndpoint;
 import 'version.dart' show kAppBuild;
@@ -405,8 +406,10 @@ class _CacheAppState extends State<CacheApp> {
   /// The app's support folder, read at start (the alert memory and the last place live there).
   String? _supportPath;
 
-  /// The phone's temporary folder, read at start (Clean up empties it).
+  /// The phone's temporary folder, read at start (Clean up checks its leases).
   String? _tempPath;
+  String? _documentsPath;
+  String? _filesPath;
 
   Directory? _support(String name) => _supportPath == null ? null : Directory('$_supportPath/$name');
   Directory? _beside(Directory? dir, String name) => dir == null ? null : Directory('${dir.path}${Platform.pathSeparator}$name');
@@ -984,8 +987,20 @@ class _CacheAppState extends State<CacheApp> {
         if (sources.zimsDir != null) sources.partialDir,
         _beside(libraries.dir, '.partial'),
         _beside(app.modelsDir, '.partial'),
-        if (_tempPath != null) Directory(_tempPath!),
       ],
+      recoverTemps: (delete) async {
+        _supportPath ??= await appSupportPath();
+        _documentsPath ??= await appDocumentsPath();
+        _filesPath ??= await appFilesPath();
+        _tempPath ??= await appTempPath();
+        var bytes = 0;
+        for (final path in [_supportPath, _documentsPath, _filesPath, _tempPath].whereType<String>().toSet()) {
+          bytes += await recoverTemporaryFiles(Directory(path), delete: delete, scratch: path == _tempPath, retiredPacks: path == _documentsPath || path == _filesPath);
+        }
+        bytes += await recoverSystemTemporaryFiles(delete: delete);
+        return bytes;
+      },
+      retired: () => [for (final p in {if (_documentsPath != null) '$_documentsPath/packs', if (_filesPath != null) '$_filesPath/packs'}) Directory(p)],
       // A ZIM download a crash or a force stop left is a paused download (Resume carries on), not a leftover.
       keep: () => browse.resumableParts,
       // Damaged downloads: the files whose published size and SHA-256 are kept (the off-road packs).
@@ -1367,6 +1382,8 @@ class _CacheAppState extends State<CacheApp> {
     // path_provider has no browser side: there the folders stay unknown (null), which the code below already treats as "not here".
     final Future<void> supportRead = plat.isWeb ? Future.value() : appSupportPath().then((p) => _supportPath = p);
     if (!plat.isWeb) appTempPath().then((p) => _tempPath = p).catchError((_) => '');
+    if (!plat.isWeb) appDocumentsPath().then((p) => _documentsPath = p).catchError((_) => '');
+    if (!plat.isWeb) appFilesPath().then((p) => _filesPath = p).catchError((_) => '');
     if (!plat.isWeb) {
       addPdfShared = addPdf;
       watchFoldersShared = watchFolders;

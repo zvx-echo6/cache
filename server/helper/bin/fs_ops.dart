@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/temporary_file.dart';
+import 'package:cache_files/temporary_cleanup.dart';
 import 'line_protocol.dart';
 
 /// The `fs.*` ops: the browser's only way to the app's files, which live on the server. Not core ops; the helper answers them
@@ -31,24 +32,7 @@ class FsOps implements OpHandler {
   // not uploaded archives. Keep a full day's grace, checking every descendant's
   // mtime so a large template still being written is preserved.
   void _recoverIncoming() {
-    final root = Directory('${docs.path}/incoming');
-    if (FileSystemEntity.typeSync(root.path, followLinks: false) != FileSystemEntityType.directory) return;
-    for (final entry in root.listSync(followLinks: false)) {
-      final name = entry.uri.pathSegments.where((s) => s.isNotEmpty).last;
-      if (!(entry is File && RegExp(r'^\.settings-[0-9]+\.json$').hasMatch(name)) &&
-          !(entry is Directory && RegExp(r'^\.template-[0-9]+$').hasMatch(name))) continue;
-      try {
-        var latest = entry.statSync().modified;
-        if (entry is Directory) {
-          for (final child in entry.listSync(recursive: true, followLinks: false)) {
-            if (child is Link) continue;
-            final modified = child.statSync().modified;
-            if (modified.isAfter(latest)) latest = modified;
-          }
-        }
-        if (_clock().difference(latest) >= const Duration(days: 1)) entry.deleteSync(recursive: true);
-      } on FileSystemException { /* A concurrent operation may have finished it. */ }
-    }
+    recoverIncoming(Directory('${docs.path}/incoming'), now: _clock());
   }
 
   /// Told the path under `support` (with "/") of a file a successful fs.write or fs.rename put in place (the settings sync).
@@ -62,6 +46,13 @@ class FsOps implements OpHandler {
 
   @override
   Object? handle(String op, Map<String, dynamic> a) {
+    if (op == 'fs.cleanupTemps') {
+      final delete = a['delete'] == true;
+      return {'bytes': recoverDartTemps(support, delete: delete) + recoverDartTemps(docs, delete: delete, retiredPacks: true) +
+        TemporaryDirectory.recover(Directory('${support.path}/tmp/pdf-text'), 'pdf-text-', delete: delete) +
+        TemporaryDirectory.recover(Directory.systemTemp, 'pdfindex', delete: delete) +
+        recoverIncoming(Directory('${docs.path}/incoming'), delete: delete, now: _clock())};
+    }
     if (op == 'fs.roots') return {'support': support.absolute.path, 'docs': docs.absolute.path};
     final root = _root(a['root']);
     if (op == 'fs.rename') return _rename(root, a);
