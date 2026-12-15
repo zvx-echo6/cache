@@ -189,8 +189,10 @@ class SearchCore {
 
   /// The complete route. [to] and [from] are ends (`{"id"?, "lat", "lon", "name"?}`, from a [MapPlace.toEnd]); no [from]
   /// is the core's last GPS fix. [avoidHighways] and [avoidTolls] are for `drive` only (avoided where there is a reasonable way round). A route that cannot be made is a [MapRoute] with `ok` false and its errors.
-  Future<MapRoute> mapRoute({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false}) async =>
-      MapRoute.fromJson(((await _call('mapRoute', {
+  /// [driveChoice] probes installed roads for alternatives to the next stop. Its snapshots need to be sent in full to start progress.
+  Future<MapRoute> mapRoute({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false}) async {
+    try {
+      final raw = await _call('mapRoute', {
         'request': {
           'from': ?from,
           'to': to,
@@ -200,9 +202,21 @@ class SearchCore {
           'alternatives': alternatives,
           if (avoidHighways) 'avoid_highways': true,
           if (avoidTolls) 'avoid_tolls': true,
+          if (driveChoice) 'drive_choice': true,
         },
-      })) as Map)
-          .cast<String, dynamic>());
+      });
+      return MapRoute.fromJson((raw as Map).cast<String, dynamic>());
+    } on CacheSearchException catch (e) {
+      // Older cores reject unknown keys. A retry as a normal route could fetch tiles and overwrite guidance progress.
+      if (driveChoice && e.code == 'bad_json' && e.message == 'drive_choice: not allowed') {
+        return MapRoute.fromJson({
+          'ok': false,
+          'errors': [{'code': 'no_choice', 'message': 'Route choices are unavailable in this core'}],
+        });
+      }
+      rethrow;
+    }
+  }
 
   /// Retrieves a retained exact route; never computes a replacement route.
   Future<MapRoute> mapRouteById(String routeId) async => MapRoute.fromJson(

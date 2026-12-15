@@ -640,7 +640,7 @@ impl crate::handle::Handle {
 
     /// One end of a route: an object `{id?, lat?, lon?, name?}` (an `id` from a search result brings the place's own details),
     /// or text (a result id, coordinates in any format, a saved place, a place name). `None` is the last GPS fix.
-    fn map_end(&self, v: Option<&serde_json::Value>, which: &str) -> Result<cache_navigate::map::MapEnd> {
+    fn map_end(&self, v: Option<&serde_json::Value>, which: &str, prepare: bool) -> Result<cache_navigate::map::MapEnd> {
         use cache_navigate::map::MapEnd;
         let near = self.location.as_ref().map(|l| (l.lat, l.lon));
         let places = self.ext.map_places.as_ref();
@@ -663,7 +663,7 @@ impl crate::handle::Handle {
                 // an id's place may be in a tile that is not on the phone yet (a chip or result in another area): fetch the tiles around
                 // the end first, as a map search does (it fetches only online, and waits at most as long as a search does)
                 if let (Some(c), Some(id), Some(la), Some(lo)) = (places, text("id"), num("lat"), num("lon")) {
-                    if !id.starts_with("kind:") && !id.starts_with("loc:") {
+                    if prepare && !id.starts_with("kind:") && !id.starts_with("loc:") {
                         c.feed.prepare(la, lo, cache_places::feed::SEARCH_PREPARE_WAIT);
                     }
                 }
@@ -708,20 +708,12 @@ impl crate::handle::Handle {
             return Ok(snapshot.to_string());
         }
         for k in o.keys() {
-            if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls"].contains(&k.as_str()) {
+            if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls", "drive_choice"].contains(&k.as_str()) {
                 return Err(Error::bad_json(format!("{k}: not allowed")));
             }
         }
         let nav = self.ext.nav.as_ref().filter(|n| n.routing_installed()).ok_or_else(|| Error::new(ErrorCode::NotConfigured, "routing needs an installed map region (\"routing\": {\"valhalla\": ...} in the cs_open config)"))?;
         let (mode, land_access, alternatives) = cache_navigate::map::parse_opts(&v).map_err(tool_err)?;
-        let to = self.map_end(Some(o.get("to").ok_or_else(|| Error::bad_json("to: required"))?), "to")?;
-        let from = self.map_end(o.get("from"), "from")?;
-        let via = match o.get("via") {
-            None | Some(serde_json::Value::Null) => vec![],
-            Some(v) if via_count_is_supported(v) => v.as_array().expect("validated array").iter().enumerate().map(|(i, e)| self.map_end(Some(e), &format!("via[{i}]"))).collect::<Result<Vec<_>>>()?,
-            Some(_) => return Err(Error::bad_json("via: must be an array of at most 10 places")),
-        };
-        let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
         let flag = |k: &str| -> Result<bool> {
             match o.get(k) {
                 None | Some(serde_json::Value::Null) => Ok(false),
@@ -729,10 +721,21 @@ impl crate::handle::Handle {
                 Some(_) => Err(Error::bad_json(format!("{k}: must be true or false"))),
             }
         };
+        let drive_choice = flag("drive_choice")?;
+        let to = self.map_end(Some(o.get("to").ok_or_else(|| Error::bad_json("to: required"))?), "to", !drive_choice)?;
+        let from = self.map_end(o.get("from"), "from", !drive_choice)?;
+        let via = match o.get("via") {
+            None | Some(serde_json::Value::Null) => vec![],
+            Some(v) if via_count_is_supported(v) => v.as_array().expect("validated array").iter().enumerate().map(|(i, e)| self.map_end(Some(e), &format!("via[{i}]"), !drive_choice)).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(Error::bad_json("via: must be an array of at most 10 places")),
+        };
+        let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
         let (avoid_highways, avoid_tolls) = (flag("avoid_highways")?, flag("avoid_tolls")?);
-        let req = cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, from_heading_deg, avoid_highways, avoid_tolls };
+        let req = cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, from_heading_deg, avoid_highways, avoid_tolls };
         let (out, active) = cache_navigate::map::route(nav, &req).map_err(tool_err)?;
-        self.ext.routes.add(&active);
+        if !active.is_empty() {
+            self.ext.routes.add(&active);
+        }
         Ok(out.to_string())
     }
 
@@ -939,11 +942,15 @@ mod end_prepare_tests {
         assert!(core.lookup(&id).is_none());
         let feed = Arc::new(Installs { asked: Mutex::new(vec![]), dir: installed.clone(), core: Mutex::new(Some(core)) });
         h.ext.map_places.as_ref().unwrap().plug_feed(feed.clone());
-        let end = h.map_end(Some(&serde_json::json!({"id": id, "lat": wanted.lat, "lon": wanted.lon})), "to").unwrap();
+        let request = serde_json::json!({"id": id, "lat": wanted.lat, "lon": wanted.lon});
+        let offline = h.map_end(Some(&request), "to", false).unwrap();
+        assert!(offline.osm_category.is_none());
+        assert!(feed.asked.lock().unwrap().is_empty(), "a choice must not fetch the place");
+        let end = h.map_end(Some(&request), "to", true).unwrap();
         assert_eq!(feed.asked.lock().unwrap().as_slice(), [(wanted.lat, wanted.lon, Duration::from_secs(3))], "the tiles around the end are fetched first");
         assert_eq!(end.osm_category, wanted.osm_category, "the end got the place's own details");
         // a kind or coordinate end needs no tile of its own
-        h.map_end(Some(&serde_json::json!({"id": "loc:42.5,-113.7", "lat": 42.5, "lon": -113.7})), "to").unwrap();
+        h.map_end(Some(&serde_json::json!({"id": "loc:42.5,-113.7", "lat": 42.5, "lon": -113.7})), "to", true).unwrap();
         assert_eq!(feed.asked.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
