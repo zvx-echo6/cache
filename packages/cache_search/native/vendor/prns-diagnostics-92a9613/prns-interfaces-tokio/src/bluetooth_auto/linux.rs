@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bluer::gatt::local::{
@@ -65,6 +66,14 @@ const RESWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const L2CAP_UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_PLANE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const GATT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+const ADVERTISING_CAPACITY_HOLD: Duration = Duration::from_secs(5);
+const POWER_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 const DISCOVERY_DEGRADED_AFTER: Duration = Duration::from_secs(15);
 
 const EATT_BLOCKED_REASON: &str = "BlueZ GATT Channels >1; set Channels=1";
@@ -310,6 +319,7 @@ fn columba_identity_characteristic(identity: BleIdentity) -> Characteristic {
     }
 }
 
+
 struct PendingHalves {
     opened_at: Instant,
     reader: Option<CharacteristicReader>,
@@ -434,7 +444,30 @@ enum ServerData {
 
 type ConnectFuture = Pin<Box<dyn Future<Output = (Address, Result<BluerLink, BluerError>)> + Send>>;
 type DeviceEventStream = Pin<Box<dyn Stream<Item = (Address, DeviceEvent)> + Send>>;
-type GattRegistration = Pin<Box<dyn Future<Output = Result<GattServer, BluerError>> + Send>>;
+type GattRegistration = GattTask<Result<GattServer, GattRegistrationError>>;
+type PowerOn = Pin<Box<dyn Future<Output = Result<(), bluer::Error>> + Send>>;
+
+struct GattTask<T>(tokio::task::JoinHandle<T>);
+
+impl<T: Send + 'static> GattTask<T> {
+    fn spawn(task: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+}
+
+impl<T> Future for GattTask<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for GattTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 struct GattServer {
     _application: ApplicationHandle,
@@ -444,6 +477,36 @@ struct GattServer {
     columba_rx_control: Pin<Box<CharacteristicControl>>,
     columba_tx_control: Pin<Box<CharacteristicControl>>,
 }
+
+#[derive(Debug)]
+enum GattRegistrationError {
+    Failed(BluerError),
+    TimedOut,
+    TaskEnded(tokio::task::JoinError),
+}
+
+impl GattRegistrationError {
+    fn log_recovery_reason(self) -> &'static str {
+        match self {
+            Self::Failed(error) => {
+                crate::diagnostic_log::warn!("bluetooth: GATT registration failed: {error:?}");
+                "BlueZ GATT service unavailable; retrying"
+            }
+            Self::TimedOut => {
+                log_adapter_action(
+                    "GATT registration timed out",
+                    &format!("attempt exceeded the {} s deadline", GATT_REGISTRATION_TIMEOUT.as_secs()),
+                );
+                "BlueZ GATT registration timed out; retrying"
+            }
+            Self::TaskEnded(error) => {
+                crate::diagnostic_log::warn!("bluetooth: GATT registration task ended: {error}");
+                "BlueZ GATT service unavailable; retrying"
+            }
+        }
+    }
+}
+
 
 enum Observed {
     Candidate(Address),
@@ -459,7 +522,7 @@ enum Observed {
     DiscoveryEnded,
     Bluez(Option<BluezEvent>),
     AdvertisementEnded(&'static str),
-    GattRegistered(Result<GattServer, BluerError>),
+    GattRegistered(Result<GattServer, GattRegistrationError>),
     GattServerEnded,
     L2capFailed(BluerError),
     DeviceAdded(Address),
@@ -471,6 +534,8 @@ enum Observed {
     InboundSetupExpired(Address),
     AdapterEventsEnded,
     AdapterPowered(bool),
+    PowerOnFinished(Result<(), bluer::Error>),
+    CapacityDisconnectFinished(Result<Address, tokio::task::JoinError>),
     RegistrationRetry,
     BluezWatchRetry,
     Connected(Address, Result<BluerLink, BluerError>),
@@ -499,6 +564,7 @@ struct RadioState {
     requested: bool,
     powered: bool,
     retry_at: Option<Instant>,
+    retry_step: usize,
 }
 
 impl RadioState {
@@ -513,28 +579,30 @@ impl RadioState {
         self.powered = powered;
         if powered {
             self.retry_at = None;
+            self.retry_step = 0;
             health.note(ControlPlane::Radio, Ok(()));
         } else {
-            self.retry_at.get_or_insert_with(|| Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
-            health.note(ControlPlane::Radio, Err("Bluetooth adapter is powered off"));
+            health.radio_off(self.retry_at.is_some());
         }
     }
 
-    async fn power_on<E>(
+    fn power_on_finished<E: std::fmt::Debug>(
         &mut self,
-        attempt: impl Future<Output = Result<(), E>>,
+        result: &Result<(), E>,
+        now: Instant,
         health: &BluerStatus,
-    ) -> Result<(), E> {
-        let result = attempt.await;
+    ) {
         match result {
             Ok(()) => self.power_changed(true, health),
-            Err(_) => {
-                self.powered = false;
-                self.retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
-                health.note(ControlPlane::Radio, Err("Bluetooth adapter could not be powered; check Bluetooth service access"));
+            Err(error) => {
+                if self.retry_at.is_none() {
+                    log_adapter_action("Cache could not power on the adapter and will retry", &format!("{error:?}"));
+                }
+                self.retry_at = Some(now + POWER_RETRY_DELAYS[self.retry_step]);
+                self.retry_step = (self.retry_step + 1).min(POWER_RETRY_DELAYS.len() - 1);
+                self.power_changed(false, health);
             }
         }
-        result
     }
 }
 
@@ -543,6 +611,8 @@ struct AdapterState<A = AdvertisementHandle, G = GattServer> {
     application: Option<G>,
     connections: PeerConnections<{ BluerBackend::MAX_PEERS }>,
     health: BluerStatus,
+    capacity_paused: bool,
+    advertising_resume_at: Option<Instant>,
 }
 
 impl<A, G> Default for AdapterState<A, G> {
@@ -552,6 +622,8 @@ impl<A, G> Default for AdapterState<A, G> {
             application: None,
             connections: PeerConnections::new(),
             health: BluerStatus::default(),
+            capacity_paused: false,
+            advertising_resume_at: None,
         }
     }
 }
@@ -569,6 +641,11 @@ impl<A, G> AdapterState<A, G> {
         self.health.note(ControlPlane::Discovery, Err("BlueZ discovery stopped; retrying"));
     }
 
+    fn gatt_retry_after(&self, reason: &'static str, now: Instant) -> Instant {
+        self.health.note(ControlPlane::Gatt, Err(reason));
+        now + CONTROL_PLANE_RETRY_INTERVAL
+    }
+
     fn advertisement_lost(&mut self, reason: &'static str) -> Option<A> {
         self.health.note(ControlPlane::Advertising, Err(reason));
         self.advertisement.take()
@@ -579,8 +656,18 @@ impl<A, G> AdapterState<A, G> {
         self.health.note(ControlPlane::Advertising, Ok(()));
     }
 
-    fn advertising_allowed(&self, requested: bool) -> bool {
-        requested && !self.connections.is_full()
+    fn advertising_allowed(&mut self, requested: bool, now: Instant) -> bool {
+        if self.connections.is_full() || !requested {
+            self.capacity_paused = true;
+            self.advertising_resume_at = None;
+        } else if self.capacity_paused {
+            let resume_at = self.advertising_resume_at.get_or_insert(now + ADVERTISING_CAPACITY_HOLD);
+            if now >= *resume_at {
+                self.capacity_paused = false;
+                self.advertising_resume_at = None;
+            }
+        }
+        !self.capacity_paused
     }
 
     fn pause_advertising(&mut self) -> Option<A> {
@@ -607,6 +694,9 @@ pub struct BluerBackend {
     psm: Psm,
     identity: BleIdentity,
     radio: RadioState,
+    power_on: Option<PowerOn>,
+    capacity_disconnects: tokio::task::JoinSet<Address>,
+    rejecting: HashSet<Address>,
     connecting: HashSet<Address>,
     active_links: ActiveLinkGenerations<Address>,
     connects: FuturesUnordered<ConnectFuture>,
@@ -654,7 +744,6 @@ impl BluerBackend {
         let session = Session::new().await?;
         let adapter = session.default_adapter().await?;
         let bluez = BluezWatch::open(adapter.name()).await?;
-        adapter.set_powered(true).await?;
         let address = adapter.address().await?;
         let address_type = adapter.address_type().await?;
         let adapter_events = Box::pin(adapter.events().await?);
@@ -679,6 +768,9 @@ impl BluerBackend {
             psm,
             identity,
             radio: RadioState::default(),
+            power_on: None,
+            capacity_disconnects: tokio::task::JoinSet::new(),
+            rejecting: HashSet::new(),
             connecting: HashSet::new(),
             active_links: ActiveLinkGenerations::new(),
             connects: FuturesUnordered::new(),
@@ -847,7 +939,7 @@ impl BluerBackend {
         if !self.radio.powered {
             return;
         }
-        let advertising_allowed = self.state.advertising_allowed(self.advertising_requested);
+        let advertising_allowed = self.state.advertising_allowed(self.advertising_requested, Instant::now());
         if !advertising_allowed {
             if let Some(advertisement) = self.state.pause_advertising() {
                 // LEAdvertisingManager1 has no per-registration pause/resume operation.
@@ -861,9 +953,9 @@ impl BluerBackend {
         self.registration_retry_at = None;
         if self.state.application.is_none() {
             if self.gatt_registration.is_none() {
-                self.gatt_registration = Some(Box::pin(Self::register_gatt(
+                self.gatt_registration = Some(GattTask::spawn(register_gatt_with_timeout(Self::register_gatt(
                     self.adapter.name().to_owned(), self.identity, self.gatt_reason,
-                )));
+                ))));
             }
             return;
         }
@@ -912,8 +1004,10 @@ impl BluerBackend {
             }],
             ..Default::default()
         };
-        // Keep the registration on a dedicated connection, including while RegisterApplication
-        // is in flight. Dropping this attempt or its handle closes only that connection.
+        // The registration task owns this dedicated session. On cancellation, bluer's
+        // SessionInner drop guard aborts I/O and BlueZ drops the application with its sender.
+        // A failure inside Session::new before that guard exists can leave one I/O task.
+        // That construction failure is outside the RegisterApplication cleanup.
         let session = Session::new().await?;
         let adapter = session.adapter(&adapter_name)?;
         log_adapter_action("register GATT application", reason);
@@ -990,8 +1084,11 @@ impl BluerBackend {
         self.stop_gatt_server(reason);
         self.stop_l2cap_listener();
         self.connecting.clear();
-        self.active_links.clear();
+        self.capacity_disconnects = tokio::task::JoinSet::new();
+        self.rejecting.clear();
         self.state.connections.clear();
+        self.state.capacity_paused = false;
+        self.state.advertising_resume_at = None;
         self.connects = FuturesUnordered::new();
         self.resweep_next = 0;
         self.registration_retry_at = None;
@@ -1001,6 +1098,8 @@ impl BluerBackend {
     fn retire(&mut self, reason: &'static str) {
         self.retired = true;
         self.radio = RadioState::default();
+        self.power_on = None;
+        self.active_links.clear();
         self.stop_radio_resources(reason);
         self.state.health.retire(reason);
     }
@@ -1013,6 +1112,9 @@ impl BluerBackend {
     }
 
     async fn begin_physical_connection(&mut self, address: Address) {
+        if !self.radio.powered || self.rejecting.contains(&address) {
+            return;
+        }
         let evidence = if self.connecting.contains(&address) {
             ServiceEvidence::LocalDial
         } else if self.state.connections.contains(address.0) {
@@ -1023,11 +1125,14 @@ impl BluerBackend {
             ServiceEvidence::None
         };
         if !self.state.peer_arrived(address, evidence) && evidence == ServiceEvidence::Advertisement {
-            self.disconnect_at_capacity(address).await;
+            self.disconnect_at_capacity(address);
         }
     }
 
-    async fn begin_gatt_connection(&mut self, address: Address) -> bool {
+    fn begin_gatt_connection(&mut self, address: Address) -> bool {
+        if self.rejecting.contains(&address) {
+            return false;
+        }
         let evidence = if self.connecting.contains(&address) {
             ServiceEvidence::LocalDial
         } else {
@@ -1036,19 +1141,19 @@ impl BluerBackend {
         if self.state.peer_arrived(address, evidence) {
             return true;
         }
-        self.disconnect_at_capacity(address).await;
+        self.disconnect_at_capacity(address);
         false
     }
 
-    async fn disconnect_at_capacity(&mut self, address: Address) {
+    fn disconnect_at_capacity(&mut self, address: Address) {
         self.end_physical_connection(address);
-        let disconnected = tokio::time::timeout(DEVICE_CLEANUP_TIMEOUT, async {
-            let device = self.adapter.device(address)?;
-            log_adapter_action("disconnect device", "inbound peer rejected at capacity");
-            device.disconnect().await
-        }).await;
-        if !matches!(disconnected, Ok(Ok(()))) {
-            crate::diagnostic_log::warn!("bluetooth: could not disconnect rejected peer {address}: {disconnected:?}");
+        if self.rejecting.insert(address) {
+            let adapter = self.adapter.clone();
+            spawn_capacity_disconnect(&mut self.capacity_disconnects, address, async move {
+                let device = adapter.device(address)?;
+                log_adapter_action("disconnect device", "inbound peer rejected at capacity");
+                device.disconnect().await
+            });
         }
     }
 
@@ -1070,9 +1175,8 @@ impl BluerBackend {
     }
 
     fn recover_gatt_server(&mut self, reason: &'static str) {
-        self.state.health.note(ControlPlane::Gatt, Err(reason));
         self.stop_gatt_server(reason);
-        self.retry_registration();
+        self.registration_retry_at = Some(self.state.gatt_retry_after(reason, Instant::now()));
     }
 
     fn recover_advertisement(&mut self, reason: &'static str) {
@@ -1395,6 +1499,36 @@ async fn poll_registration<T>(registration: Option<&mut (impl Future<Output = T>
     }
 }
 
+async fn register_gatt_with_timeout<T: Send + 'static>(
+    registration: impl Future<Output = Result<T, BluerError>> + Send + 'static,
+) -> Result<T, GattRegistrationError> {
+    let mut task = GattTask::spawn(registration);
+    match tokio::time::timeout(GATT_REGISTRATION_TIMEOUT, &mut task).await {
+        Ok(result) => result.map_err(GattRegistrationError::TaskEnded)?
+            .map_err(GattRegistrationError::Failed),
+        Err(_) => {
+            task.0.abort();
+            // Finish dropping the registration future and session before scheduling a retry.
+            let _ = task.await;
+            Err(GattRegistrationError::TimedOut)
+        }
+    }
+}
+
+fn spawn_capacity_disconnect(
+    tasks: &mut tokio::task::JoinSet<Address>,
+    address: Address,
+    disconnect: impl Future<Output = Result<(), bluer::Error>> + Send + 'static,
+) {
+    tasks.spawn(async move {
+        let result = tokio::time::timeout(DEVICE_CLEANUP_TIMEOUT, disconnect).await;
+        if !matches!(result, Ok(Ok(()))) {
+            crate::diagnostic_log::warn!("bluetooth: could not disconnect rejected peer {address}: {result:?}");
+        }
+        address
+    });
+}
+
 /// Only call this for a connection owned by this service. RemoveDevice clears
 /// bonding and trust along with the discovery cache, so retained or unreadable
 /// devices may only be disconnected. BlueZ disables incoming LE connections
@@ -1523,6 +1657,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
         }
         if !enabled {
             self.radio = RadioState::default();
+            self.power_on = None;
+            self.active_links.clear();
             self.scan_enabled = false;
             self.advertising_requested = false;
             self.stop_radio_resources("Bluetooth radio disabled");
@@ -1531,9 +1667,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             return Ok(());
         }
         self.radio.requested = true;
-        self.radio.power_on(self.adapter.set_powered(true), &self.state.health).await?;
-        self.release_stale_prns_links().await;
-        crate::diagnostic_log::debug!("bluetooth: Linux BLE radio resources up");
+        let adapter = self.adapter.clone();
+        self.power_on = Some(Box::pin(async move { adapter.set_powered(true).await }));
         Ok(())
     }
 
@@ -1566,10 +1701,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 return std::future::pending().await;
             }
             self.prune_half_open_gatt(Instant::now());
-            if self.radio.retry_due(Instant::now()) {
-                if let Err(error) = self.radio.power_on(self.adapter.set_powered(true), &self.state.health).await {
-                    crate::diagnostic_log::warn!("bluetooth: power-on retry failed: {error:?}");
-                }
+            if self.power_on.is_none() && self.radio.retry_due(Instant::now()) {
+                let adapter = self.adapter.clone();
+                self.power_on = Some(Box::pin(async move { adapter.set_powered(true).await }));
             }
             self.reconcile_registrations().await;
             if self.radio.powered && self.l2cap_retry_at.is_some_and(|at| Instant::now() >= at) {
@@ -1607,7 +1741,10 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 let connects = &mut self.connects;
                 let registration_retry_at = self.registration_retry_at.filter(|_| self.radio.powered);
                 let l2cap_retry_at = self.l2cap_retry_at.filter(|_| self.radio.powered);
-                let radio_retry_at = self.radio.retry_at;
+                let radio_retry_at = self.radio.retry_at.filter(|_| self.power_on.is_none());
+                let radio_power_on = self.power_on.as_mut();
+                let advertising_resume_at = self.state.advertising_resume_at.filter(|_| self.radio.powered);
+                let capacity_disconnects = &mut self.capacity_disconnects;
                 let bluez_watch_retry_at = self.bluez.retry_at;
                 let resweep_at = self.resweep_schedule.due_at;
                 tokio::select! {
@@ -1640,7 +1777,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     event = next_or_pending(bluez_events) => Observed::Bluez(event),
                     () = retry_or_pending(bluez_watch_retry_at) => Observed::BluezWatchRetry,
                     reason = next_advertisement_end(advertisement_release) => Observed::AdvertisementEnded(reason),
-                    result = poll_registration(gatt_registration) => Observed::GattRegistered(result),
+                    result = poll_registration(gatt_registration) => {
+                        Observed::GattRegistered(result.map_err(GattRegistrationError::TaskEnded).flatten())
+                    },
                     event = next_or_pending(control) => match event {
                         Some(CharacteristicControlEvent::Write(request)) => {
                             let address = request.device_address();
@@ -1703,9 +1842,12 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     },
                     (target, result) = next_connect(connects) => Observed::Connected(target, result),
                     failure = next_l2cap_failure(l2cap_failure) => Observed::L2capFailed(failure),
+                    result = poll_registration(radio_power_on) => Observed::PowerOnFinished(result),
+                    Some(result) = capacity_disconnects.join_next() => Observed::CapacityDisconnectFinished(result),
                     () = retry_or_pending(registration_retry_at) => Observed::RegistrationRetry,
                     () = retry_or_pending(l2cap_retry_at) => Observed::RegistrationRetry,
                     () = retry_or_pending(radio_retry_at) => Observed::RegistrationRetry,
+                    () = retry_or_pending(advertising_resume_at) => Observed::RegistrationRetry,
                     () = tokio::time::sleep_until(resweep_at.into()), if want_discovery => Observed::Resweep,
                 }
             };
@@ -1731,7 +1873,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     address,
                     half,
                 } => {
-                    if !self.begin_gatt_connection(address).await { continue; }
+                    if !self.begin_gatt_connection(address) { continue; }
                     self.prune_half_open_gatt(Instant::now());
                     match self.admit_greeting(protocol, address, half) {
                         GattAdmission::Ready(link) => {
@@ -1747,12 +1889,12 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                         GattAdmission::ActiveLinkUpdated => {
                             self.state.connections.complete(address.0);
                         }
-                        GattAdmission::AtCapacity => self.disconnect_at_capacity(address).await,
+                        GattAdmission::AtCapacity => self.disconnect_at_capacity(address),
                         GattAdmission::Pending | GattAdmission::ActiveLinkEventIgnored => {}
                     }
                 }
                 Observed::DataHalf { address, half } => {
-                    if !self.begin_gatt_connection(address).await { continue; }
+                    if !self.begin_gatt_connection(address) { continue; }
                     self.prune_half_open_gatt(Instant::now());
                     match self.admit_data_half(address, half) {
                         GattAdmission::Ready(link) => {
@@ -1768,7 +1910,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                         GattAdmission::ActiveLinkUpdated => {
                             self.state.connections.complete(address.0);
                         }
-                        GattAdmission::AtCapacity => self.disconnect_at_capacity(address).await,
+                        GattAdmission::AtCapacity => self.disconnect_at_capacity(address),
                         GattAdmission::Pending | GattAdmission::ActiveLinkEventIgnored => {}
                     }
                 }
@@ -1808,8 +1950,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             }
                         }
                         Err(error) => {
-                            crate::diagnostic_log::warn!("bluetooth: GATT registration failed: {error:?}");
-                            self.recover_gatt_server("BlueZ GATT service unavailable; retrying");
+                            self.recover_gatt_server(error.log_recovery_reason());
                         }
                     }
                 }
@@ -1856,7 +1997,28 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     }
                 }
                 Observed::AdapterPowered(powered) => {
+                    let powered_off = !powered && self.radio.powered;
                     self.radio.power_changed(powered, &self.state.health);
+                    if powered_off {
+                        self.stop_radio_resources("Bluetooth adapter powered off");
+                    }
+                    if powered && self.power_on.take().is_some() {
+                        self.release_stale_prns_links().await;
+                    }
+                }
+                Observed::PowerOnFinished(result) => {
+                    self.power_on = None;
+                    self.radio.power_on_finished(&result, Instant::now(), &self.state.health);
+                    if result.is_ok() {
+                        self.release_stale_prns_links().await;
+                        crate::diagnostic_log::debug!("bluetooth: Linux BLE radio resources up");
+                    }
+                }
+                Observed::CapacityDisconnectFinished(result) => {
+                    match result {
+                        Ok(address) => { self.rejecting.remove(&address); }
+                        Err(error) => crate::diagnostic_log::warn!("bluetooth: capacity disconnect task failed: {error}"),
+                    }
                 }
                 Observed::RegistrationRetry => {}
                 Observed::Connected(target, result) => {
@@ -1908,6 +2070,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             return DialOutcome::RadioOff;
         }
         let target = Address::new(*address.octets());
+        if self.rejecting.contains(&target) {
+            return DialOutcome::Busy;
+        }
         if self.connecting.contains(&target) {
             return DialOutcome::Started;
         }
@@ -1940,7 +2105,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             _ => {}
         }
         self.end_physical_connection(target);
-        let _ = recover_owned_device(&self.adapter, target, "Reticulum link closed").await;
+        if self.radio.powered {
+            let _ = recover_owned_device(&self.adapter, target, "Reticulum link closed").await;
+        }
     }
 }
 
@@ -2593,23 +2760,35 @@ mod tests {
     }
 
     #[test]
-    fn capacity_pauses_only_the_advertisement_until_a_slot_frees() {
+    fn flapping_capacity_requires_a_continuously_free_slot_and_pauses_a_down_advertisement() {
         let mut state = AdapterState { advertisement: Some(1), application: Some(2), ..Default::default() };
+        let now = Instant::now();
         for byte in 0..BluerBackend::MAX_PEERS as u8 {
             assert!(state.peer_arrived(Address::new([byte; 6]), ServiceEvidence::OwnGatt));
         }
         let rejected = Address::new([0xff; 6]);
         assert!(!state.peer_arrived(rejected, ServiceEvidence::OwnGatt));
-        assert!(!state.advertising_allowed(true));
+        assert!(!state.advertising_allowed(true, now));
         assert_eq!(state.pause_advertising(), Some(1));
+        state.health.note(ControlPlane::Advertising, Err("advertisement was already down"));
         assert_eq!(state.pause_advertising(), None);
         assert_eq!(state.health.snapshot().advertising(), "paused");
         assert_eq!(state.health.failure_reason(), None);
         assert_eq!(state.application, Some(2));
 
-        state.peer_left(Address::new([0; 6]));
-        assert!(state.advertising_allowed(true));
-        assert!(!state.advertising_allowed(false));
+        let flapping = Address::new([0; 6]);
+        state.peer_left(flapping);
+        assert!(!state.advertising_allowed(true, now));
+        let before_hold = now + ADVERTISING_CAPACITY_HOLD - Duration::from_millis(1);
+        assert!(!state.advertising_allowed(true, before_hold));
+        assert!(state.peer_arrived(flapping, ServiceEvidence::OwnGatt));
+        assert!(!state.advertising_allowed(true, before_hold));
+
+        state.peer_left(flapping);
+        let slot_freed = now + ADVERTISING_CAPACITY_HOLD;
+        assert!(!state.advertising_allowed(true, slot_freed));
+        assert_eq!(state.advertising_resume_at, Some(slot_freed + ADVERTISING_CAPACITY_HOLD));
+        assert!(state.advertising_allowed(true, slot_freed + ADVERTISING_CAPACITY_HOLD));
         assert!(state.advertisement.is_none());
         state.advertisement_registered(3);
         assert_eq!(state.advertisement, Some(3));
@@ -2617,33 +2796,84 @@ mod tests {
         assert_eq!(state.application, Some(2));
     }
 
-    #[tokio::test]
-    async fn a_failed_power_on_after_first_readiness_is_retried() {
+    #[test]
+    fn failed_own_power_on_backs_off_at_five_fifteen_thirty_and_sixty_seconds() {
         let health = BluerStatus::default();
         let mut radio = RadioState { requested: true, ..Default::default() };
-        radio.power_on(std::future::ready(Ok::<_, &str>(())), &health)
-            .await.expect("initial power-on");
-        health.note(ControlPlane::Gatt, Ok(()));
-        health.note(ControlPlane::Advertising, Ok(()));
-        let first_ready = health.snapshot().first_ready_at;
-        assert!(first_ready.is_some());
-
-        radio.power_changed(false, &health);
-        assert_eq!(
-            radio.power_on(std::future::ready(Err("rfkill")), &health).await,
-            Err("rfkill"),
-        );
-        let retry = radio.retry_at.expect("failed power-on schedules a retry");
-        assert!(!radio.retry_due(retry - Duration::from_millis(1)));
-        assert!(radio.retry_due(retry));
-        assert!(!health.ready());
-
-        radio.power_on(std::future::ready(Ok::<_, &str>(())), &health)
-            .await.expect("power-on retry");
+        let mut now = Instant::now();
+        for delay in [5, 15, 30, 60, 60] {
+            radio.power_on_finished(&Err("rfkill"), now, &health);
+            let retry = now + Duration::from_secs(delay);
+            assert_eq!(radio.retry_at, Some(retry));
+            assert!(!radio.retry_due(retry - Duration::from_millis(1)));
+            assert!(radio.retry_due(retry));
+            assert!(!health.ready());
+            assert_eq!(health.failure_reason(), Some("Cache could not turn on Bluetooth; retrying"));
+            radio.power_changed(false, &health);
+            assert_eq!(radio.retry_at, Some(retry), "a repeated Powered=false keeps the failed attempt's deadline");
+            now = retry;
+        }
+        radio.power_on_finished(&Ok::<_, &str>(()), now, &health);
         assert!(radio.powered);
         assert!(radio.retry_at.is_none());
+        assert_eq!(radio.retry_step, 0);
+    }
+
+    #[test]
+    fn external_power_off_never_retries_and_external_power_on_resumes_startup() {
+        let health = BluerStatus::default();
+        let mut radio = RadioState { requested: true, powered: true, ..Default::default() };
+        let now = Instant::now();
+        let timeout = Duration::from_secs(20);
+        let started = now - Duration::from_secs(60);
+        radio.power_changed(false, &health);
+        assert!(!radio.powered);
+        assert!(radio.retry_at.is_none());
+        assert!(!radio.retry_due(now + Duration::from_secs(600)));
+        assert_eq!(health.failure_reason(), Some("Bluetooth was turned off by the user or system"));
+        assert!(!health.snapshot().startup_timed_out(started, timeout, now, 0));
+        radio.power_changed(true, &health);
+        assert!(radio.powered);
+        assert!(!radio.retry_due(now + Duration::from_secs(600)));
+        assert_eq!(health.failure_reason(), None);
+        assert!(!health.snapshot().startup_timed_out(started, timeout, Instant::now(), 0));
+        health.note(ControlPlane::Gatt, Ok(()));
+        health.note(ControlPlane::Advertising, Ok(()));
         assert!(health.ready());
-        assert_eq!(health.snapshot().first_ready_at, first_ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gatt_registration_timeout_marks_gatt_for_recovery_and_schedules_a_retry() {
+        let state = AdapterState::<(), ()>::default();
+        state.health.note(ControlPlane::Discovery, Ok(()));
+        let started = tokio::time::Instant::now();
+        let mut registration = Box::pin(register_gatt_with_timeout(std::future::pending::<Result<(), _>>()));
+        let error = poll_registration(Some(&mut registration)).await.expect_err("registration times out");
+        assert_eq!(started.elapsed(), GATT_REGISTRATION_TIMEOUT);
+        let now = Instant::now();
+        assert_eq!(state.gatt_retry_after(error.log_recovery_reason(), now), now + CONTROL_PLANE_RETRY_INTERVAL);
+        assert_eq!(state.health.failure_reason(), Some("BlueZ GATT registration timed out; retrying"));
+        assert_eq!(state.health.snapshot().gatt(), "retrying");
+        assert_eq!(state.health.snapshot().discovery(), "ok");
+    }
+
+    #[tokio::test]
+    async fn capacity_disconnect_can_wait_while_the_loop_observes_another_event() {
+        let address = Address::new([7; 6]);
+        let mut tasks = tokio::task::JoinSet::new();
+        let (finish, waiting) = oneshot::channel();
+        spawn_capacity_disconnect(&mut tasks, address, async {
+            waiting.await.expect("disconnect reply");
+            Ok(())
+        });
+        let (event, mut observed) = oneshot::channel();
+        event.send(Observed::AdapterPowered(false)).ok().expect("queued adapter event");
+        tokio::select! {
+            event = &mut observed => assert!(matches!(event, Ok(Observed::AdapterPowered(false)))),
+            _ = tasks.join_next() => unreachable!("disconnect is still waiting for the reply"),
+        }
+        finish.send(()).expect("disconnect pending");
+        assert_eq!(tasks.join_next().await.and_then(Result::ok), Some(address));
     }
 
     #[tokio::test]
@@ -2657,24 +2887,74 @@ mod tests {
 
         let active = Arc::new(AtomicUsize::new(0));
         let started = active.clone();
+        let (running, began) = oneshot::channel();
         let (reply, received) = oneshot::channel();
-        let mut attempt = Box::pin(async move {
+        let mut attempt = GattTask::spawn(register_gatt_with_timeout(async move {
             // BlueZ accepted the registration, but its reply has not reached the event loop.
             assert_eq!(started.fetch_add(1, Ordering::SeqCst), 0);
             let registration = Registration(started);
+            running.send(()).expect("registration started");
             received.await.expect("registration reply");
-            registration
-        });
+            Ok(registration)
+        }));
+        began.await.expect("registration running");
 
         for _ in 0..2 {
             assert!(futures_util::poll!(Box::pin(poll_registration(Some(&mut attempt)))).is_pending());
             assert_eq!(active.load(Ordering::SeqCst), 1);
         }
         reply.send(()).expect("registration waiter");
-        let registration = poll_registration(Some(&mut attempt)).await;
+        let registration = poll_registration(Some(&mut attempt)).await
+            .expect("registration task joined").expect("registration succeeded");
         assert_eq!(active.load(Ordering::SeqCst), 1);
         drop(registration);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_failed_and_timed_out_gatt_attempts_release_their_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeSession(Arc<AtomicUsize>);
+
+        impl Drop for FakeSession {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let sessions = Arc::new(AtomicUsize::new(0));
+        for timeout in [false, true, false, true, false, true] {
+            let active = sessions.clone();
+            let attempt = GattTask::spawn(register_gatt_with_timeout(async move {
+                assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                let _session = FakeSession(active);
+                if timeout {
+                    std::future::pending::<Result<(), _>>().await
+                } else {
+                    Err(BluerError::Dbus(dbus::Error::new_failed("RegisterApplication failed")))
+                }
+            }));
+            let error = attempt.await.expect("registration task joined").expect_err("registration failed");
+            assert_eq!(matches!(error, GattRegistrationError::TimedOut), timeout);
+            assert_eq!(sessions.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_gatt_attempt_aborts_a_pending_registration() {
+        let (running, began) = oneshot::channel();
+        let (session, dropped) = oneshot::channel::<()>();
+        let attempt = GattTask::spawn(register_gatt_with_timeout(async move {
+            let _session = session;
+            running.send(()).expect("registration started");
+            std::future::pending::<Result<(), _>>().await
+        }));
+        began.await.expect("registration running");
+        drop(attempt);
+        let closed = tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await.expect("session dropped before the registration deadline");
+        assert!(closed.is_err());
     }
 
     #[tokio::test]
@@ -2777,7 +3057,7 @@ mod tests {
         assert_eq!(state.health.snapshot().gatt(), "ok");
         assert_eq!(state.health.snapshot().advertising(), "retrying");
         assert!(state.connections.contains(b.0));
-        assert!(state.advertising_allowed(true));
+        assert!(state.advertising_allowed(true, Instant::now()));
         state.advertisement_registered(Registration(advertisement_drops.clone()));
         assert!(state.health.ready());
         assert_eq!(state.health.snapshot().advertising(), "ok");

@@ -59,8 +59,7 @@ fn linux_health(
     peers: usize,
     startup_error: Option<String>,
 ) -> LinuxHealth {
-    let deadline = started + START_TIMEOUT;
-    let timed_out = adapter.startup_timed_out(deadline, now, peers);
+    let timed_out = adapter.startup_timed_out(started, START_TIMEOUT, now, peers);
     let terminal = adapter.terminal_reason.is_some() || timed_out;
     let message = adapter.failure_reason().map(str::to_owned)
         .or(startup_error)
