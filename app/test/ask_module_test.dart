@@ -177,6 +177,25 @@ void main() {
     await tearDownRig(tester);
   });
 
+  testWidgets('Delete Ask data identifies an active model it cannot remove and still deletes the promised chats', (tester) async {
+    await setUpRig(tester);
+    await addModel(tester);
+    final model = r.app.models.single;
+    r.app.active = model; // Ask can be switched off while its model remains loaded.
+    final c = r.store.create(title: 'Treating burns');
+    r.store.addMessage(c.id, role: 'user', content: 'How do I treat a burn?', message: {'role': 'user', 'content': 'How do I treat a burn?'});
+    await showModules(tester);
+    expect(layout.optionalOn(OptionalModule.ask), isFalse);
+    await tester.tap(find.byKey(const ValueKey('delete-ask-data')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('ask-delete-go')));
+    await settle(tester);
+    expect(r.app.models, contains(model));
+    expect(r.store.list(), isEmpty, reason: 'the confirmation promised to delete the chats too');
+    expect(find.textContaining('${model.name} is in use'), findsOneWidget);
+    await tearDownRig(tester);
+  });
+
   testWidgets('the page says turning a module off hides it and keeps what it saved', (tester) async {
     await setUpRig(tester);
     await showModules(tester);

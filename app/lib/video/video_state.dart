@@ -121,10 +121,13 @@ class DownloadTask {
 /// The video connector as the app uses it: instances, logins (tokens in secure storage), browse calls with the
 /// token and one automatic refresh, downloads with progress, the saved videos, and citation links.
 class VideoState extends ChangeNotifier {
-  VideoState({this.dirOverride, this.nativeFactory, TokenStore? tokens, this.policy, VideoPrefs? prefs, this.captionSearch = const CaptionSearchMissing(), this.spaceOf, this.indexesDir, this.webFs, this.diagnostics})
+  VideoState({this.dirOverride, this.nativeFactory, TokenStore? tokens, this.policy, VideoPrefs? prefs, this.captionSearch = const CaptionSearchMissing(), this.spaceOf, this.indexesDir, this.webFs, this.diagnostics, this.deleteReachesOtherDevices})
       : tokens = tokens ?? const SecureTokenStore(),
         // ignore: prefer_initializing_formals
         _prefs = prefs;
+
+  /// Whether deleting a saved video also deletes it from linked devices sharing Videos.
+  final bool Function()? deleteReachesOtherDevices;
 
   /// Where each video was left and the captions choice, on this device only (beside the app's other files, never in the shared
   /// videos folder). Tests give one in memory.

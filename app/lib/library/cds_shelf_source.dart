@@ -1313,6 +1313,7 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         if (f.pdf.existsSync()) f.pdf.deleteSync();
       } catch (e) {
         _log('Delete: a PDF could not be removed: $e');
+        rethrow;
       }
     }
     // the shard and the lists follow the packs (LibrariesState.rescan runs own_library_sync, then reads the folder again)

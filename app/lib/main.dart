@@ -315,6 +315,7 @@ class _CacheAppState extends State<CacheApp> {
   );
   late final PdfIndexState pdfIndex = appPdfIndex(sources: sources, diagnostics: _diagnostics);
   late final MapsState maps = MapsState(
+    deleteReachesOtherDevices: () => sharing.mapsTakenByAnotherDevice,
     engine: CoreLayerEngine(
       openCore: sources.whenCoreReady,
       layersConfig: () => sources.layersSection,
@@ -324,6 +325,7 @@ class _CacheAppState extends State<CacheApp> {
     ),
   );
   late final VideoState video = VideoState(
+    deleteReachesOtherDevices: () => sharing.videosTakenByAnotherDevice,
     diagnostics: _diagnostics,
     tokens: platformTokenStore(),
     policy: policy,

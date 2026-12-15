@@ -399,10 +399,24 @@ class AskModule {
       ),
     );
     if (ok != true) return;
+    final failures = <String>[];
     for (final m in List.of(_app.models)) {
-      await _app.deleteModel(m);
+      if (await _app.deleteModel(m)) {
+        continue;
+      }
+      final reason = _app.loading?.path == m.path
+          ? 'is still loading'
+          : _app.active?.path == m.path
+              ? 'is in use'
+              : _app.loadError ?? 'could not be deleted';
+      failures.add('${_app.displayName(m)} $reason');
     }
     deps.chat.deleteAllConversations();
+    if (failures.isNotEmpty && context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text("Couldn't delete ${failures.join('; ')}.")));
+    }
   }
 }
 
