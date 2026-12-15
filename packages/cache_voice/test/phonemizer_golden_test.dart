@@ -28,6 +28,9 @@ void main() {
       final got = [for (final s in phonemizer.sentences(text, onMissing: missing.add)) s.ids];
       expect(missing, isEmpty, reason: 'phonemes the voice does not know');
       expect(got, want);
+      final emptyOverrides = phonemizer.sentences(text, overrides: const [], onMissing: missing.add);
+      expect(missing, isEmpty);
+      expect([for (final s in emptyOverrides) s.ids], want);
     });
   }
 

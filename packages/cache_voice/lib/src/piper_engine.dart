@@ -22,7 +22,7 @@ import 'speech.dart';
 /// choppy. Noise, noise_w and length are the voice's own defaults ([PreparedVoice]).
 ///
 /// Nothing here logs or keeps the words of a prompt: [log] gets timings, counts and sizes.
-class PiperEngine implements SpeechEngine {
+class PiperEngine implements NamedSpeechEngine {
   PiperEngine({this.threads = 2, this.log, this.requestTimeout = const Duration(seconds: 30), this.sherpaLibraryDir, this.espeakLibraryPath});
 
   /// Threads sherpa-onnx's model runs on.
@@ -118,12 +118,18 @@ class PiperEngine implements SpeechEngine {
   }
 
   @override
-  Future<PcmAudio> synthesize(String text) => _serial(() async {
+  Future<PcmAudio> synthesize(String text) => _synthesize(text, const []);
+
+  @override
+  Future<PcmAudio> synthesizeNamed(String text, List<PhoneOverride> overrides) =>
+      overrides.isEmpty ? synthesize(text) : _synthesize(text, List.of(overrides));
+
+  Future<PcmAudio> _synthesize(String text, List<PhoneOverride> overrides) => _serial(() async {
         if (!_loaded) throw SpeechException('no voice is loaded');
         final sw = Stopwatch()..start();
         final List<Object?> reply;
         try {
-          reply = await _ask(['say', text]);
+          reply = await _ask(['say', text, if (overrides.isNotEmpty) overrides]);
         } on SpeechException {
           // A worker that did not answer in time is stopped: the next prompt is the phone's voice.
           await _unload();
@@ -247,7 +253,11 @@ void _workerMain(SendPort main) {
           if (t == null || p == null) throw StateError('no voice is loaded');
           final sw = Stopwatch()..start();
           var missing = 0;
-          final sentences = p.sentences(msg[2] as String, onMissing: (_) => missing++);
+          final sentences = p.sentences(
+            msg[2] as String,
+            overrides: msg.length > 3 ? msg[3] as List<PhoneOverride> : const [],
+            onMissing: (_) => missing++,
+          );
           final tokens = [for (final s in sentences) if (s.tokens.isNotEmpty) s.tokens];
           final phonemeMs = sw.elapsedMilliseconds;
           if (tokens.isEmpty) {

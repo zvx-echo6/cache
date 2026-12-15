@@ -115,6 +115,23 @@ void main() {
       await engine.unload();
     }, timeout: const Timeout(Duration(minutes: 2)));
 
+    test('named synthesis snapshots ranges, uses them in the worker, and keeps the prompt out of logs', () async {
+      final NamedSpeechEngine named = engine;
+      await named.load(voice);
+      const prompt = 'Drive toward Boise.';
+      final plain = await named.synthesizeNamed(prompt, const []);
+      final overrides = [const PhoneOverride(13, 18, 'bˈɔɪsi bˈɔɪsi bˈɔɪsi bˈɔɪsi')];
+      final pending = named.synthesizeNamed(prompt, overrides);
+      overrides.clear();
+      final spoken = await pending;
+      expect(spoken.sampleRate, 22050);
+      expect(spoken.duration, greaterThan(plain.duration + const Duration(milliseconds: 500)));
+      expect(logged.join('\n').toLowerCase(), isNot(contains('boise')));
+      expect(logged.join('\n'), isNot(contains('ɔɪ')));
+      await named.unload();
+      await expectLater(named.synthesizeNamed(prompt, const [PhoneOverride(13, 18, 'bˈɔɪsi')]), throwsA(isA<SpeechException>()));
+    }, timeout: const Timeout(Duration(minutes: 2)));
+
     test('making speech does not block this isolate: a 10 ms timer keeps ticking while a long prompt is made', () async {
       await engine.load(voice);
       final gaps = <int>[];

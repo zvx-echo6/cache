@@ -68,6 +68,21 @@ abstract interface class SpeechEngine {
   Future<void> unload();
 }
 
+/// A pronunciation for a half-open range of UTF-16 code units in the original prompt.
+final class PhoneOverride {
+  const PhoneOverride(this.start16, this.end16, this.ipa);
+
+  final int start16;
+  final int end16;
+  final String ipa;
+}
+
+/// Optional speech capability for engines that accept name pronunciations.
+abstract interface class NamedSpeechEngine implements SpeechEngine {
+  /// Speaks [text], applying each pronunciation that can be validated and aligned.
+  Future<PcmAudio> synthesizeNamed(String text, List<PhoneOverride> overrides);
+}
+
 /// Plays speech.
 abstract interface class PcmPlayer {
   /// Plays [audio] and completes when it has played to the end (true) or was stopped (false). Takes the audio focus for the prompt

@@ -16,6 +16,7 @@
 //    text goes to espeak-ng as is. Neither is the default phoneme_id_map used: a voice must carry its own.
 import 'espeak_clauses.dart';
 import 'piper_voice_config.dart';
+import 'speech.dart';
 
 /// piper_tts/const.py
 const String piperPad = '_'; // padding (0)
@@ -134,12 +135,101 @@ class PiperSentence {
   final List<String> tokens;
 }
 
+// Letter and combining-mark IPA, the rhoticity mark, and interior spaces. The Joe map also includes punctuation,
+// digits, and reserved symbols, so being present in the map alone does not make a valid replacement.
+final _nonSpeech = RegExp(r'[^\p{L}\p{M}˞ ]', unicode: true);
+final _speechLetter = RegExp(r'[\p{Ll}\p{Lu}\p{Lt}\p{Lo}]', unicode: true);
+const _phoneBreaks = {' ', '.', ',', '!', '?', ':', ';'};
+const _probeWords = ['kumquat', 'pumpkin'];
+
+typedef _Span<T> = ({int start, int end, T value});
+typedef _PhoneWindow = ({int sentence, int start, int end});
+
+bool _splitsSurrogate(String text, int index) =>
+    index > 0 &&
+    index < text.length &&
+    text.codeUnitAt(index - 1) >= 0xD800 &&
+    text.codeUnitAt(index - 1) <= 0xDBFF &&
+    text.codeUnitAt(index) >= 0xDC00 &&
+    text.codeUnitAt(index) <= 0xDFFF;
+
+/// Discard every member of an overlapping group, including duplicates and nested ranges.
+List<_Span<T>> _disjoint<T>(List<_Span<T>> spans) {
+  spans.sort((a, b) => a.start.compareTo(b.start));
+  final result = <_Span<T>>[];
+  var i = 0;
+  while (i < spans.length) {
+    final first = i++;
+    var end = spans[first].end;
+    while (i < spans.length && spans[i].start < end) {
+      if (spans[i].end > end) end = spans[i].end;
+      i++;
+    }
+    if (i == first + 1) result.add(spans[first]);
+  }
+  return result;
+}
+
+bool _matchesAt(List<String> phones, int start, List<String> expected) {
+  if (start < 0 || start + expected.length > phones.length) return false;
+  for (var i = 0; i < expected.length; i++) {
+    if (phones[start + i] != expected[i]) return false;
+  }
+  return true;
+}
+
+bool _bounded(List<String> phones, int start, int end) =>
+    (start == 0 || _phoneBreaks.contains(phones[start - 1])) &&
+    (end == phones.length || _phoneBreaks.contains(phones[end]));
+
+_PhoneWindow? _findProbe(List<List<String>> sentences, List<String> probe) {
+  if (probe.isEmpty) return null;
+  _PhoneWindow? found;
+  for (var s = 0; s < sentences.length; s++) {
+    final phones = sentences[s];
+    for (var start = 0; start + probe.length <= phones.length; start++) {
+      final end = start + probe.length;
+      if (_bounded(phones, start, end) && _matchesAt(phones, start, probe)) {
+        if (found != null) return null;
+        found = (sentence: s, start: start, end: end);
+      }
+    }
+  }
+  return found;
+}
+
+/// Locate a probe once, then require everything outside it to match the original prompt.
+_PhoneWindow? _originalWindow(List<List<String>> original, List<List<String>> probed, List<String> probe) {
+  if (original.length != probed.length) return null;
+  final hit = _findProbe(probed, probe);
+  if (hit == null) return null;
+  for (var s = 0; s < original.length; s++) {
+    if (s == hit.sentence) continue;
+    if (original[s].length != probed[s].length || !_matchesAt(original[s], 0, probed[s])) return null;
+  }
+
+  final phones = original[hit.sentence];
+  final probeSentence = probed[hit.sentence];
+  final suffix = probeSentence.sublist(hit.end);
+  final end = phones.length - suffix.length;
+  if (end <= hit.start ||
+      !_matchesAt(phones, 0, probeSentence.sublist(0, hit.start)) ||
+      !_matchesAt(phones, end, suffix) ||
+      !_bounded(phones, hit.start, end)) {
+    return null;
+  }
+  final name = phones.sublist(hit.start, end).join();
+  if (_nonSpeech.hasMatch(name) || !_speechLetter.hasMatch(name)) return null;
+  return (sentence: hit.sentence, start: hit.start, end: end);
+}
+
 /// Text to Piper phoneme ids and sherpa-onnx tokens for one voice.
 class PiperPhonemizer {
   PiperPhonemizer(this.config, this.espeak);
 
   final PiperVoiceConfig config;
   final EspeakClauseSource espeak;
+  late final _probePhones = [for (final word in _probeWords) phonemize(word).singleOrNull ?? const <String>[]];
 
   /// voice.py: PiperVoice.phonemize (the espeak branch). Text to phonemes grouped by sentence.
   List<List<String>> phonemize(String text) {
@@ -153,14 +243,88 @@ class PiperPhonemizer {
     return phonemes;
   }
 
+  List<String>? _overridePhones(String ipa) {
+    if (ipa.isEmpty ||
+        ipa.length > 256 ||
+        ipa.startsWith(' ') ||
+        ipa.endsWith(' ') ||
+        _nonSpeech.hasMatch(ipa) ||
+        !_speechLetter.hasMatch(ipa)) {
+      return null;
+    }
+    final points = _codePoints(ipa);
+    final clusters = config.vowelClusters;
+    final phones = clusters == null ? points : mergeKnownVowelClusters(points, clusters);
+    return phones.every(config.phonemeIdMap.containsKey) ? phones : null;
+  }
+
+  List<List<String>> _phonemizeNamed(String text, List<PhoneOverride> overrides) {
+    final ranges = _disjoint([
+      for (final hit in overrides)
+        if (hit.start16 >= 0 &&
+            hit.end16 <= text.length &&
+            hit.start16 < hit.end16 &&
+            !_splitsSurrogate(text, hit.start16) &&
+            !_splitsSurrogate(text, hit.end16))
+          (start: hit.start16, end: hit.end16, value: hit.ipa),
+    ]);
+    final replacements = <_Span<List<String>>>[];
+    for (final range in ranges) {
+      final phones = _overridePhones(range.value);
+      if (phones != null) replacements.add((start: range.start, end: range.end, value: phones));
+    }
+
+    final original = phonemize(text);
+    if (replacements.isEmpty) return original;
+    final List<List<String>> probes;
+    try {
+      probes = _probePhones;
+    } on EspeakException {
+      return original;
+    }
+    if (probes.any((phones) => phones.isEmpty) ||
+        (probes[0].length == probes[1].length && _matchesAt(probes[0], 0, probes[1]))) {
+      return original;
+    }
+
+    final aligned = <int, List<_Span<List<String>>>>{};
+    for (final range in replacements) {
+      final before = text.substring(0, range.start);
+      final after = text.substring(range.end);
+      // Each probe sees the whole original context. A changed word boundary, stress, or punctuation outside the name
+      // is enough to discard that alignment. Nothing from the probe copies goes to the synthesizer.
+      try {
+        final first = _originalWindow(original, phonemize('$before${_probeWords[0]}$after'), probes[0]);
+        if (first == null) continue;
+        final second = _originalWindow(original, phonemize('$before${_probeWords[1]}$after'), probes[1]);
+        if (first == second) {
+          (aligned[first.sentence] ??= []).add((start: first.start, end: first.end, value: range.value));
+        }
+      } on EspeakException {
+        // A probe failure can still use the already phonemized original.
+      }
+    }
+    for (final entry in aligned.entries) {
+      for (final range in _disjoint(entry.value).reversed) {
+        original[entry.key].replaceRange(range.start, range.end, range.value);
+      }
+    }
+    return original;
+  }
+
   /// voice.py: PiperVoice.phonemes_to_ids.
   List<int> phonemesToIdsOf(List<String> phonemes, {void Function(String phoneme)? onMissing}) =>
       phonemesToIds(phonemes, config.phonemeIdMap, onMissing: onMissing);
 
   /// Everything for [text], per sentence.
-  List<PiperSentence> sentences(String text, {void Function(String phoneme)? onMissing}) {
+  List<PiperSentence> sentences(
+    String text, {
+    List<PhoneOverride> overrides = const [],
+    void Function(String phoneme)? onMissing,
+  }) {
     final out = <PiperSentence>[];
-    for (final phonemes in phonemize(text)) {
+    final sentences = overrides.isEmpty ? phonemize(text) : _phonemizeNamed(text, overrides);
+    for (final phonemes in sentences) {
       out.add(PiperSentence(
         phonemes,
         phonemesToIdsOf(phonemes, onMissing: onMissing),
