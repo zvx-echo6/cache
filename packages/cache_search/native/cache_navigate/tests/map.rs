@@ -5,9 +5,9 @@ use cache_navigate::map::{parse_opts, route, ActiveRoute, MapEnd, MapRouteReq, P
 use cache_navigate::{NavCore, NavigateCfg, PlaceSlot};
 use cache_offroad::directions::TravelMode;
 use cache_offroad::router::Boundary;
-use cache_offroad::valhalla::{encode_polyline6, Lane, LocateSnap, Maneuver, StreetName, Trace, Trip, Valhalla, ValhallaError};
+use cache_offroad::valhalla::{decode_polyline6, encode_polyline6, CostingOpts, Lane, LocateSnap, Maneuver, RouteEnd, StreetName, Trace, Trip, Valhalla, ValhallaError};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A router that drives straight from A to B in `legs` equal maneuvers, 20 m/s, with `alts` alternatives that bow to the side.
 struct Straight {
@@ -85,7 +85,7 @@ fn end(name: &str, lat: f64, lon: f64) -> MapEnd {
 }
 
 fn req(via: Vec<MapEnd>, alternatives: usize) -> MapRouteReq {
-    MapRouteReq { from: end("A", 42.5, -113.8), via, to: end("B", 42.5, -113.5), mode: TravelMode::Drive, land_access: Boundary::Pragmatic, alternatives, from_heading_deg: None, avoid_highways: false, avoid_tolls: false }
+    MapRouteReq { from: end("A", 42.5, -113.8), via, to: end("B", 42.5, -113.5), mode: TravelMode::Drive, land_access: Boundary::Pragmatic, alternatives, drive_choice: false, from_heading_deg: None, avoid_highways: false, avoid_tolls: false }
 }
 
 #[test]
@@ -138,6 +138,8 @@ fn via_points_are_stops_on_the_one_route() {
     assert_eq!(out["alternatives"], json!([]));
     assert_eq!(active.len(), 1);
     assert!(out["route_id"].as_str().unwrap().contains('+'));
+    let single = MapRouteReq { alternatives: 0, ..r };
+    assert_eq!(route(&core(4, 2), &single).unwrap().0.to_string(), out.to_string());
 }
 
 #[test]
@@ -156,6 +158,142 @@ fn alternatives_are_other_routes_not_the_best_again() {
     assert_eq!(active.len(), 3);
     // asking for none gives none
     assert_eq!(route(&core(6, 2), &req(vec![], 0)).unwrap().0["alternatives"], json!([]));
+}
+
+struct RoadCall {
+    from: RouteEnd,
+    to: RouteEnd,
+    opts: CostingOpts,
+    alternatives: Option<usize>,
+}
+
+#[derive(Default)]
+struct ChoiceRoads {
+    calls: Mutex<Vec<RoadCall>>,
+    disconnected_stop: bool,
+}
+
+impl Valhalla for ChoiceRoads {
+    fn locate(&self, _: f64, _: f64, _: &str) -> Option<LocateSnap> {
+        None
+    }
+
+    fn route(&self, _: (f64, f64), _: (f64, f64), _: &str) -> Result<Trip, ValhallaError> {
+        panic!("expected routing with end and costing options")
+    }
+
+    fn route_with(&self, from: &RouteEnd, to: &RouteEnd, costing: &str, opts: &CostingOpts) -> Result<Trip, ValhallaError> {
+        assert_eq!(costing, "auto");
+        self.calls.lock().unwrap().push(RoadCall { from: from.clone(), to: to.clone(), opts: opts.clone(), alternatives: None });
+        let mut start = from.point();
+        if self.disconnected_stop && from.opts.heading_deg.is_none() {
+            start.0 += 0.001;
+        }
+        Ok(Straight { maneuvers: 2, alts: 0, lanes: false, named: false }.trip(start, to.point(), 0.0))
+    }
+
+    fn alternatives_with(&self, from: &RouteEnd, to: &RouteEnd, costing: &str, count: usize, opts: &CostingOpts) -> Vec<Trip> {
+        assert_eq!(costing, "auto");
+        self.calls.lock().unwrap().push(RoadCall { from: from.clone(), to: to.clone(), opts: opts.clone(), alternatives: Some(count) });
+        let router = Straight { maneuvers: 3, alts: 0, lanes: false, named: false };
+        let good = router.trip(from.point(), to.point(), 0.01);
+        let wrong_snap = (to.lat + 0.001, to.lon);
+        vec![router.trip(from.point(), wrong_snap, 0.01), good.clone(), good]
+    }
+
+    fn trace_attributes(&self, _: &str) -> Result<Trace, ValhallaError> {
+        Err(ValhallaError::msg("not used"))
+    }
+}
+
+#[test]
+fn driving_choice_reuses_the_tail_and_preserves_the_heading_and_avoid_flags() {
+    let via = vec![end("Cafe", 42.5, -113.7), end("Shop", 42.6, -113.6)];
+    let mut r = req(via, 3);
+    r.drive_choice = true;
+    r.avoid_highways = true;
+    r.avoid_tolls = true;
+    r.from_heading_deg = Some(97.0);
+    // Both routing legs and choices must use a place's installed arrival point.
+    r.via[0].arrival = Some((42.5005, -113.7));
+    let router = Arc::new(ChoiceRoads::default());
+    let c = NavCore::with_valhalla(NavigateCfg::default(), PlaceSlot::default(), router.clone());
+    let stream = Arc::new(Record(Default::default()));
+    c.set_stream(Some(stream.clone()));
+    let (out, active) = route(&c, &r).unwrap();
+    assert_eq!(out["ok"], true);
+    assert!(active.is_empty());
+    assert!(stream.0.lock().unwrap().is_empty());
+    let calls = router.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4, "three primary legs and one alternatives request");
+    assert_eq!(calls.iter().map(|c| c.alternatives).collect::<Vec<_>>(), [None, None, None, Some(3)]);
+    assert_eq!(calls.iter().map(|c| c.from.opts.heading_deg).collect::<Vec<_>>(), [Some(97.0), None, None, Some(97.0)]);
+    assert!(calls.iter().all(|c| c.opts.use_highways == Some(0.0) && c.opts.use_tolls == Some(0.0)));
+    assert_eq!(calls[0].to, calls[3].to);
+    assert_eq!(calls[0].from, calls[3].from);
+    assert_eq!(calls[0].to.point(), r.via[0].arrival.unwrap());
+    assert_eq!(calls[1].from.point(), r.via[0].arrival.unwrap());
+
+    let alternatives = out["alternatives"].as_array().unwrap();
+    assert_eq!(alternatives.len(), 1, "reject the changed snap and the duplicate geometry");
+    let alt = &alternatives[0];
+    for key in ["from", "via", "to", "warnings"] {
+        assert_eq!(alt[key], out[key]);
+    }
+    assert_ne!(alt["route_id"], out["route_id"]);
+    assert_ne!(alt["geometry"], out["geometry"]);
+    let points = |v: &Value| decode_polyline6(v["geometry"].as_str().unwrap());
+    assert_eq!(points(&out)[20..], points(alt)[30..]);
+    assert_eq!(points(alt)[30], r.via[0].arrival.unwrap());
+    let tail = |v: &Value| v["maneuvers"].as_array().unwrap().iter().filter(|m| m["type"] == "via").map(|m| m["instruction"].clone()).collect::<Vec<_>>();
+    assert_eq!(tail(alt), ["Stop 1 reached: Cafe", "Stop 2 reached: Shop"]);
+    for i in 0..6 {
+        let primary = &out["maneuvers"][3 + i];
+        let alternative = &alt["maneuvers"][4 + i];
+        assert_eq!(alternative["index"], 4 + i);
+        for key in ["begin_index", "end_index"] {
+            assert_eq!(alternative[key], primary[key].as_u64().unwrap() + 10);
+        }
+        for key in ["type", "instruction", "lat", "lon", "distance_m", "duration_s"] {
+            assert_eq!(alternative[key], primary[key], "tail maneuver {i}, {key}");
+        }
+    }
+    assert_eq!(alt["segments"][0]["start_index"], 0);
+    assert_eq!(alt["segments"][0]["end_index"], points(alt).len() - 1);
+    assert_eq!(alt["totals"]["duration_s"], alt["duration_s"]);
+    assert_eq!(alt["totals"]["distance_m"], alt["distance_m"]);
+    assert!(alt["duration_s"].as_i64().unwrap() > out["duration_s"].as_i64().unwrap());
+    ActiveRoute::from_json(alt).unwrap();
+}
+
+#[test]
+fn driving_choice_rejects_a_disconnected_primary_and_other_modes() {
+    let router = Arc::new(ChoiceRoads { disconnected_stop: true, ..Default::default() });
+    let c = NavCore::with_valhalla(NavigateCfg::default(), PlaceSlot::default(), router.clone());
+    let mut r = req(vec![end("Cafe", 42.5, -113.7)], 2);
+    r.drive_choice = true;
+    r.from_heading_deg = Some(97.0);
+    let (out, active) = route(&c, &r).unwrap();
+    assert_eq!(out["ok"], false);
+    assert_eq!(out["errors"][0]["code"], "no_choice");
+    assert!(active.is_empty());
+    assert_eq!(router.calls.lock().unwrap().len(), 2);
+    r.mode = TravelMode::Walk;
+    assert_eq!(route(&c, &r).unwrap().0["errors"][0]["code"], "no_choice");
+    assert_eq!(router.calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn driving_choice_without_stops_can_vary_the_route_to_the_destination() {
+    let c = core(4, 2);
+    let mut r = req(vec![], 3);
+    r.drive_choice = true;
+    let (out, active) = route(&c, &r).unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["via"], json!([]));
+    assert_eq!(out["alternatives"].as_array().unwrap().len(), 2, "drop the primary when the router returns it again");
+    assert!(active.is_empty());
+    assert_ne!(route(&c, &r).unwrap().0["route_id"], out["route_id"]);
 }
 
 #[test]

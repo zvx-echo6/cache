@@ -84,6 +84,25 @@ CsNative _workerFake() => MapFake()
   ..mapReplies['save'] = '{"key":"walgreens","name":"Walgreens","lat":42.539,"lon":-113.787,"label":null}'
   ..mapReplies['places'] = '{"places":[{"key":"home","name":"Home","lat":42.5,"lon":-113.8,"label":"cabin"}]}';
 
+class _OlderMapFake extends MapFake {
+  @override
+  String? mapRoute(int handle, String requestJson) {
+    final request = jsonDecode(requestJson) as Map;
+    if ((request['to'] as Map)['name'] == 'invalid') {
+      error = '{"code":"bad_json","message":"to: not found"}';
+      return null;
+    }
+    if (request.containsKey('drive_choice')) {
+      if (request['drive_choice'] != true) throw StateError('Expected the flag only when enabled');
+      error = '{"code":"bad_json","message":"drive_choice: not allowed"}';
+      return null;
+    }
+    return fixture('route-drive-challis.json');
+  }
+}
+
+CsNative _olderWorkerFake() => _OlderMapFake();
+
 void main() {
   group('reading the answers of the core', () {
     test('polyline6 round trips Valhalla\'s encoding', () {
@@ -322,6 +341,19 @@ void main() {
       expect(saved.key, 'walgreens');
       expect((await core.savedPlaces()).single.name, 'Home');
       await core.close();
+    });
+
+    test('an older core rejecting drive_choice gives no choice without retrying as a normal route', () async {
+      final core = await SearchCore.open(const [], native: _olderWorkerFake);
+      addTearDown(core.close);
+      const to = {'lat': 44.2, 'lon': -114.9};
+      final choice = await core.mapRoute(to: to, driveChoice: true);
+      expect(choice.ok, isFalse);
+      expect(choice.errors.single.code, 'no_choice');
+      expect(choice.alternatives, isEmpty);
+      expect((await core.mapRoute(to: to)).ok, isTrue);
+      await expectLater(core.mapRoute(to: {'name': 'invalid'}, driveChoice: true),
+          throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', 'to: not found')));
     });
 
     test('the screen\'s avoid toggles and notes: sent only when on, read when present', () async {

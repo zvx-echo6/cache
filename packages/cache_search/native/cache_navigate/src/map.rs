@@ -18,10 +18,12 @@ use cache_offroad::router::Boundary;
 use cache_offroad::valhalla::{decode_polyline6, encode_polyline6, StreetName};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// How many routes the handle keeps for `cs_map_progress` (the active one, its alternatives, the one before).
 const KEEP_ROUTES: usize = 8;
+static NEXT_DRIVE_CHOICE: AtomicU64 = AtomicU64::new(0);
 /// Defaults of `cs_map_progress`.
 pub const OFF_ROUTE_M: f64 = 50.0;
 pub const OFF_ROUTE_FIXES: usize = 3;
@@ -82,6 +84,8 @@ pub struct MapRouteReq {
     pub land_access: Boundary,
     /// How many alternatives to ask for (0 for none).
     pub alternatives: usize,
+    /// Probe on installed roads and vary only the first leg. The snapshots are not stored for progress.
+    pub drive_choice: bool,
     /// The vehicle's heading at `from` when it is moving (a re-route), degrees clockwise from north.
     pub from_heading_deg: Option<f64>,
     /// Drive only: avoid highways / tolls.
@@ -377,47 +381,104 @@ fn failure(d: &Directions, req: &MapRouteReq, prep: &crate::TilePrep, leg: (usiz
     })
 }
 
+fn leg_request(req: &MapRouteReq, from: &MapEnd, to: &MapEnd, first: bool) -> NavigateRequest {
+    let mut leg = NavigateRequest::new(from.waypoint(), to.waypoint(), req.mode, req.land_access);
+    leg.avoid_highways = req.avoid_highways;
+    leg.avoid_tolls = req.avoid_tolls;
+    if first {
+        leg.from_heading_deg = req.from_heading_deg;
+    }
+    leg
+}
+
+fn road_leg_ends(leg: &Directions) -> Option<[(f64, f64); 2]> {
+    if leg.routing != "road" {
+        return None;
+    }
+    match decode_polyline6(&leg.shape).as_slice() {
+        [start, .., end] => Some([*start, *end]),
+        _ => None,
+    }
+}
+
+fn no_drive_choice(req: &MapRouteReq, message: &str) -> (Value, Vec<Arc<ActiveRoute>>) {
+    (json!({
+        "ok": false,
+        "mode": req.mode.name(),
+        "from": req.from.json(None),
+        "to": req.to.json(None),
+        "errors": [{"code": "no_choice", "message": message}],
+    }), vec![])
+}
+
 /// The complete route: `{"ok": true, ...route object..., "alternatives": [route objects]}`, or `{"ok": false, "errors": [...]}`.
-/// Also returns the routes (best first, then alternatives) in the form `cs_map_progress` follows.
+/// Also returns the routes (best first, then alternatives) in the form `cs_map_progress` follows. A drive-choice probe
+/// returns only snapshots. An accepted snapshot can later be loaded with a fresh ID using `cs_map_progress`.
 pub fn route(core: &NavCore, req: &MapRouteReq) -> Result<(Value, Vec<Arc<ActiveRoute>>), ToolError> {
+    if req.drive_choice && req.mode != TravelMode::Drive {
+        return Ok(no_drive_choice(req, "Route choices are available for driving on roads"));
+    }
     let mut stops: Vec<&MapEnd> = vec![&req.from];
     stops.extend(req.via.iter());
     stops.push(&req.to);
-    let prep = core.prepare_tiles(&stops.iter().map(|e| (e.lat, e.lon)).collect::<Vec<_>>());
+    let prep = if req.drive_choice {
+        crate::TilePrep { state: crate::FetchState::Offline, ..Default::default() }
+    } else {
+        core.prepare_tiles(&stops.iter().map(|e| (e.lat, e.lon)).collect::<Vec<_>>())
+    };
     let mut legs: Vec<Directions> = Vec::new();
     let mut have_offroad = false;
     for (i, pair) in stops.windows(2).enumerate() {
-        let mut nr = NavigateRequest::new(pair[0].waypoint(), pair[1].waypoint(), req.mode, req.land_access);
-        nr.avoid_highways = req.avoid_highways;
-        nr.avoid_tolls = req.avoid_tolls;
-        if i == 0 {
-            nr.from_heading_deg = req.from_heading_deg;
-        }
-        let (d, h) = core.navigate(nr)?;
+        let (d, h) = core.navigate(leg_request(req, pair[0], pair[1], i == 0))?;
         have_offroad = h;
         if !d.ok {
             return Ok((failure(&d, req, &prep, (i, i + 1), stops.len() - 1), vec![]));
         }
         legs.push(d);
     }
+    let first_ends = if req.drive_choice {
+        let Some(ends) = legs.iter().map(road_leg_ends).collect::<Option<Vec<_>>>() else {
+            return Ok(no_drive_choice(req, "Route choices require a complete road route"));
+        };
+        // route_object shares one geometry point at each join. A different snap would skip a point of the unchanged leg.
+        if ends.windows(2).any(|pair| pair[0][1] != pair[1][0]) {
+            return Ok(no_drive_choice(req, "A stop snaps to different points on its incoming and outgoing roads"));
+        }
+        Some(ends[0])
+    } else {
+        None
+    };
     let mut main = route_object(&legs, &stops, req.mode, req.land_access, have_offroad);
     let mut alternatives: Vec<Value> = Vec::new();
-    // alternatives exist for a plain road route (one leg, nothing off-road)
-    if req.alternatives > 0 && legs.len() == 1 && main["routing"] == "road" {
-        let mut nr = NavigateRequest::new(req.from.waypoint(), req.to.waypoint(), req.mode, req.land_access);
-        nr.avoid_highways = req.avoid_highways;
-        nr.avoid_tolls = req.avoid_tolls;
-        nr.from_heading_deg = req.from_heading_deg;
-        for d in core.alternatives(&nr, req.alternatives)? {
-            let o = route_object(std::slice::from_ref(&d), &stops, req.mode, req.land_access, have_offroad);
+    if req.alternatives > 0 && (req.drive_choice || legs.len() == 1) && main["routing"] == "road" {
+        let nr = leg_request(req, stops[0], stops[1], true);
+        for mut d in core.alternatives(&nr, req.alternatives)? {
+            if let Some(ends) = first_ends {
+                if road_leg_ends(&d) != Some(ends) {
+                    continue;
+                }
+                // The road-only alternatives call does not compute last-mile warnings for these same snaps.
+                d.warnings.clone_from(&legs[0].warnings);
+            }
+            // Keep the remaining legs intact, including their maneuvers and warnings, for every choice.
+            std::mem::swap(&mut legs[0], &mut d);
+            let o = route_object(&legs, &stops, req.mode, req.land_access, have_offroad);
+            std::mem::swap(&mut legs[0], &mut d);
             if o["geometry"] != main["geometry"] && !alternatives.iter().any(|a| a["geometry"] == o["geometry"]) {
                 alternatives.push(o);
             }
         }
     }
-    let mut active = vec![Arc::new(ActiveRoute::from_json(&main).map_err(|e| ToolError::new(ToolError::INTERNAL, e))?)];
-    for a in &alternatives {
-        active.push(Arc::new(ActiveRoute::from_json(a).map_err(|e| ToolError::new(ToolError::INTERNAL, e))?));
+    let mut active = Vec::new();
+    if req.drive_choice {
+        let check = NEXT_DRIVE_CHOICE.fetch_add(1, Ordering::Relaxed);
+        for (i, snapshot) in std::iter::once(&mut main).chain(&mut alternatives).enumerate() {
+            snapshot["route_id"] = json!(format!("choice:{check}:{i}"));
+        }
+    } else {
+        for snapshot in std::iter::once(&main).chain(&alternatives) {
+            active.push(Arc::new(ActiveRoute::from_json(snapshot).map_err(|e| ToolError::new(ToolError::INTERNAL, e))?));
+        }
     }
     let m = main.as_object_mut().expect("object");
     m.insert("alternatives".into(), Value::Array(alternatives));
