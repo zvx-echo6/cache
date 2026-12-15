@@ -184,14 +184,18 @@ impl BuildService {
 
     /// Makes `<library>/copies.jsonl` again from the library's live packs (their headers), as `cache-build library` writes it.
     pub(crate) fn write_copies(&self, lib: &str) -> Result<(), String> {
+        self.write_copies_from_packs(lib)?;
+        self.write_catalogue(lib)
+    }
+
+    fn write_copies_from_packs(&self, lib: &str) -> Result<(), String> {
         let packs = self.packs_dir(lib);
         // read through the packs only, never through the copies file being replaced
         let r = LibraryRef { library_id: lib.to_string(), dir: packs.clone(), packs_dir: Some(packs) };
         let input = load_library(&r, &header_line).map_err(|e| e.to_string())?;
         let live = self.live_dir(lib);
         std::fs::create_dir_all(&live).map_err(|e| format!("making {}: {e}", live.display()))?;
-        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&input.copies).as_bytes()).map_err(|e| format!("writing {COPIES_FILE}: {e}"))?;
-        self.write_catalogue(lib)
+        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&input.copies).as_bytes()).map_err(|e| format!("writing {COPIES_FILE}: {e}"))
     }
 
     /// The library's catalogue and local view, made from its packs the way the one-shot builder makes them: `documents.tsv` (what a
@@ -206,7 +210,7 @@ impl BuildService {
             tsv.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", h.doc_id, h.doc_version, title, h.source.blake3, h.pieces, h.page_count));
         }
         write_bytes_atomic(&live.join(cache_builder::library::DOCUMENTS_FILE), tsv.as_bytes()).map_err(|e| format!("writing documents.tsv: {e}"))?;
-        if !headers.is_empty() {
+        if packs.is_dir() {
             cache_builder::view::rebuild_view(&live, &packs).map_err(|e| format!("writing .local/docs.json: {e}"))?;
         }
         Ok(())
@@ -241,9 +245,12 @@ impl BuildService {
     /// At start-up: each built library's `copies.jsonl` made again from its packs, then this device's own events imported once from
     /// every library's old `log/<device_id>.jsonl` (`cache_shelves::import`, recorded in `.local/migrated.json`), and the view.
     pub(crate) fn import_library_logs(&self) {
-        let ids: Vec<String> = lock(&self.st).libs.iter().map(|l| l.id.clone()).collect();
-        for id in ids {
-            if let Err(e) = self.write_copies(&id) {
+        let libs: Vec<_> = lock(&self.st).libs.iter().map(|l| (l.id.clone(), l.dirty)).collect();
+        for (id, dirty) in libs {
+            // A rollback keeps the published catalogue alongside the previous
+            // shard while the Bookshelves view can see unpublished packs.
+            let written = if dirty { self.write_copies_from_packs(&id) } else { self.write_copies(&id) };
+            if let Err(e) = written {
                 eprintln!("cache: making the copies file of {id}: {e}");
             }
         }
@@ -434,24 +441,22 @@ impl BuildService {
     /// Makes `<data>/bookshelves/.local/view.json` again from the log and the libraries. A failure is reported and goes no further:
     /// the view is made from files that are there, so the next change makes it again.
     pub(crate) fn rebuild_view_quietly(&self) {
-        let made = self.shelves().and_then(|s| write_view(&self.shelves_dir(), &view_value(&s.resolved, &s.libs, &s.files)).map_err(|e| e.to_string()));
-        if let Err(e) = made {
+        if let Err(e) = self.rebuild_view() {
             eprintln!("cache: writing the Bookshelves view: {e}");
         }
     }
 
+    fn rebuild_view(&self) -> Result<(), String> {
+        let s = self.shelves()?;
+        write_view(&self.shelves_dir(), &view_value(&s.resolved, &s.libs, &s.files)).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// What publishing does for the log: the copies file made again, books it has never seen shelved, the call numbers refreshed,
     /// the view made again.
-    pub(crate) fn catch_up(&self, lib: &str) {
-        if let Err(e) = self.write_copies(lib) {
-            eprintln!("cache: making the copies file of {lib}: {e}");
-        }
-        if let Err(e) = self.shelve_missing(lib) {
-            eprintln!("cache: shelving the books of {lib}: {e}");
-        }
-        if let Err(e) = self.refresh_calls(lib) {
-            eprintln!("cache: call numbers of {lib}: {e}");
-        }
-        self.rebuild_view_quietly();
+    pub(crate) fn catch_up(&self, lib: &str) -> Result<(), String> {
+        self.write_copies(lib)?;
+        self.shelve_missing(lib)?;
+        self.refresh_calls(lib)?;
+        self.rebuild_view()
     }
 }

@@ -1254,7 +1254,7 @@ mod tests {
     /// An app with the fake embedder in the build service (nothing is downloaded and the build thread is not started).
     fn test_app(dir: &TempDir, auth: Arc<Auth>, web: PathBuf) -> App {
         let library = Library::new(dir.0.clone(), None);
-        let build = BuildService::new(dir.0.clone(), library.clone(), crate::libbuild::tests::FakeEmbed::new(true), crate::libbuild::BuildConfig::default());
+        let build = BuildService::new(dir.0.clone(), library.clone(), crate::libbuild::tests::FakeEmbed::new(true), crate::libbuild::BuildConfig::default()).unwrap();
         let embed = test_embed(dir);
         let llm = LlmService::new(dir.0.clone(), dir.0.join("none.so"), embed.model_id().to_string());
         App { auth, helper: None, web, library, embed, llm, build }

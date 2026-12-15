@@ -1,0 +1,502 @@
+//! The pending record bridges the shard swap and the managed library metadata.
+
+use super::{lock, write_bytes_atomic, write_json, BuildService, LibMeta};
+use crate::library::{dir_bytes, now_rfc3339};
+use cache_builder::{incremental, library::SETTINGS_FILE};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const RECORD: &str = ".publish.pending.json";
+const READY: &str = ".shard.new";
+const COPYING: &str = ".shard.new.tmp";
+const PREVIOUS: &str = ".shard.old";
+const PREVIOUS_INDEX: &str = ".index.old";
+
+#[derive(Deserialize, Serialize)]
+struct Pending {
+    seq: u32,
+    had_shard: bool,
+    old_settings: Option<String>,
+    new_settings: Option<String>,
+    published_at: String,
+}
+
+pub(super) struct Swap {
+    live: PathBuf,
+}
+
+fn if_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+impl Swap {
+    pub(super) fn new(live: PathBuf) -> Self {
+        Self { live }
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.live.join(RECORD).try_exists().unwrap_or(true)
+    }
+
+    fn pending(&self) -> io::Result<Option<Pending>> {
+        if_missing(fs::read(self.live.join(RECORD)))?.map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other)).transpose()
+    }
+
+    fn settings(&self) -> io::Result<Option<String>> {
+        if_missing(fs::read_to_string(self.live.join(SETTINGS_FILE)))
+    }
+
+    fn set_settings(&self, settings: Option<&str>) -> io::Result<()> {
+        if self.settings()?.as_deref() == settings {
+            return Ok(());
+        }
+        let path = self.live.join(SETTINGS_FILE);
+        match settings {
+            Some(json) => write_bytes_atomic(&path, json.as_bytes())?,
+            None => { if_missing(fs::remove_file(path))?; }
+        }
+        sync_dir(&self.live)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.live.join(from), self.live.join(to)).map_err(|e| io::Error::new(e.kind(), format!("{from} to {to}: {e}")))
+    }
+
+    fn install_record(&self, pending: &Pending) -> io::Result<()> {
+        write_json(&self.live.join(RECORD), pending)?;
+        sync_dir(&self.live)
+    }
+
+    fn clear_record(&self) -> io::Result<()> {
+        if_missing(fs::remove_file(self.live.join(RECORD)))?;
+        sync_dir(&self.live)
+    }
+
+    fn clean_staging(&self) -> io::Result<()> {
+        for name in [COPYING, READY, PREVIOUS, PREVIOUS_INDEX] {
+            if_missing(fs::remove_dir_all(self.live.join(name)))?;
+        }
+        Ok(())
+    }
+
+    /// Settings are durable before the promotion rename. A missing ready copy
+    /// alone proves nothing: preparation also starts without a ready copy.
+    fn installed(&self, pending: &Pending) -> io::Result<bool> {
+        let shard = if_missing(fs::metadata(self.live.join("shard")))?;
+        if shard.as_ref().is_some_and(|m| !m.is_dir()) {
+            return Err(io::Error::other("the live shard is not a directory"));
+        }
+        Ok(!self.live.join(READY).try_exists()?
+            && shard.is_some() == pending.new_settings.is_some()
+            && self.settings()? == pending.new_settings)
+    }
+
+    fn take_old_out(&self, pending: &Pending) -> io::Result<()> {
+        if pending.had_shard {
+            self.rename("shard", PREVIOUS)?;
+            if self.live.join("index").try_exists()? {
+                self.rename("index", PREVIOUS_INDEX)?;
+            }
+            sync_dir(&self.live)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, pending: &Pending) -> io::Result<()> {
+        let old = self.live.join(PREVIOUS).is_dir();
+        let live = self.live.join("shard").is_dir();
+        if pending.had_shard != (old || live) || (old && live) {
+            return Err(io::Error::other("cannot identify the previous shard"));
+        }
+        // Restore its settings before making the previous shard visible again.
+        self.set_settings(pending.old_settings.as_deref())?;
+        if self.live.join(PREVIOUS_INDEX).is_dir() {
+            self.rename(PREVIOUS_INDEX, "index")?;
+        }
+        if old {
+            self.rename(PREVIOUS, "shard")?;
+        }
+        self.clean_staging()?;
+        self.clear_record()
+    }
+
+    fn recover(&self) -> io::Result<()> {
+        if let Some(pending) = self.pending()? {
+            if !self.installed(&pending)? {
+                self.restore(&pending)?;
+            }
+            // An installed pair still needs its catalogue and metadata. Keep
+            // the record until those have been saved.
+            return Ok(());
+        }
+        // Versions before the pending record left only directory names.
+        if !self.live.join("shard").is_dir() {
+            if self.live.join(READY).is_dir() {
+                self.rename(READY, "shard")?;
+            } else if self.live.join(PREVIOUS).is_dir() {
+                self.rename(PREVIOUS, "shard")?;
+                if self.live.join(PREVIOUS_INDEX).is_dir() {
+                    self.rename(PREVIOUS_INDEX, "index")?;
+                }
+            }
+        }
+        self.clean_staging()
+    }
+}
+
+impl BuildService {
+    /// Run before the helper opens the search directories. On an I/O failure,
+    /// keep the record and fail startup rather than let search open a mixed pair.
+    pub fn recover_shards(data: &Path) -> Result<(), String> {
+        let Some(entries) = if_missing(fs::read_dir(data.join("build/libs"))).map_err(|e| format!("reading library metadata: {e}"))? else {
+            return Ok(());
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| format!("reading library metadata: {e}"))?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                let id = path.file_stem().expect("metadata file has a stem");
+                let swap = Swap::new(data.join("app/docs/libraries").join(id));
+                if swap.has_pending() {
+                    let meta: LibMeta = fs::read(&path).and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))
+                        .map_err(|e| format!("reading metadata for pending publication of {}: {e}", id.to_string_lossy()))?;
+                    if meta.id.as_str() != id.to_string_lossy().as_ref() {
+                        return Err(format!("invalid metadata id for pending publication of {}", id.to_string_lossy()));
+                    }
+                }
+                swap.recover().map_err(|e| format!("recovering library {}: {e}", id.to_string_lossy()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_recovered_publications(&self) -> Result<(), String> {
+        let ids: Vec<_> = lock(&self.st).libs.iter().map(|l| l.id.clone()).collect();
+        for id in ids {
+            let swap = Swap::new(self.live_dir(&id));
+            if let Some(pending) = swap.pending().map_err(|e| format!("reading pending publication of {id}: {e}"))? {
+                self.finish_publication(&id, &swap, &pending)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_no_pending_publication(&self, id: &str) -> Result<(), String> {
+        if lock(&self.st).libs.iter().any(|l| l.id == id) && Swap::new(self.live_dir(id)).has_pending() {
+            return Err("The library is still recovering a publication.".into());
+        }
+        Ok(())
+    }
+
+    /// Make the core's copy of a library match the work shard, under the writer lock.
+    pub fn publish(&self, id: &str) -> Result<(), String> {
+        let _ops = lock(&self.ops);
+        let started = Instant::now();
+        let swap = Swap::new(self.live_dir(id));
+        let io = |e: io::Error| format!("publication files for {id}: {e}");
+        if let Some(pending) = swap.pending().map_err(io)? {
+            if swap.installed(&pending).map_err(io)? {
+                self.rescan_checked()?;
+                return self.finish_publication(id, &swap, &pending);
+            }
+            swap.restore(&pending).map_err(io)?;
+            self.rescan_checked()?;
+        }
+        self.apply_pending_deletes(id)?;
+        let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
+        fs::create_dir_all(&swap.live).map_err(io)?;
+        swap.clean_staging().map_err(io)?;
+        let pending = self.prepare_publication(&meta, &swap)?;
+        swap.install_record(&pending).map_err(io)?;
+        let install = (|| -> Result<(), String> {
+            if pending.new_settings.is_some() {
+                swap.rename(COPYING, READY).map_err(io)?;
+            }
+            swap.take_old_out(&pending).map_err(io)?;
+            if pending.had_shard {
+                self.rescan_checked()?;
+            }
+            swap.set_settings(pending.new_settings.as_deref()).map_err(io)?;
+            if pending.new_settings.is_some() {
+                swap.rename(READY, "shard").map_err(io)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = install {
+            return match swap.restore(&pending).map_err(io).and_then(|()| self.rescan_checked()) {
+                Ok(()) => Err(e),
+                Err(restore) => Err(format!("{e}; restoring the previous generation: {restore}")),
+            };
+        }
+        sync_dir(&swap.live).map_err(io)?;
+        let scan = Instant::now();
+        // The first rescan already removed the library when publishing an empty generation.
+        if pending.new_settings.is_some() {
+            self.rescan_checked()?;
+        }
+        eprintln!("cache: published vector generation {id} {} at {:.3} s (opening rescan {:.3} s)", pending.seq, started.elapsed().as_secs_f64(), scan.elapsed().as_secs_f64());
+        self.finish_publication(id, &swap, &pending)?;
+        eprintln!("cache: finished publication {id} {} in {:.3} s", pending.seq, started.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    fn prepare_publication(&self, meta: &LibMeta, swap: &Swap) -> Result<Pending, String> {
+        let id = &meta.id;
+        let old_settings = swap.settings().map_err(|e| format!("reading settings of {id}: {e}"))?;
+        // Legacy recovery may have left metadata behind the visible version.
+        let old_seq = old_settings.as_ref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|s| s["version"].as_str().and_then(|s| s.parse::<u32>().ok())).unwrap_or(0);
+        let seq = meta.publish_seq.max(old_seq).checked_add(1).ok_or("library publication sequence exhausted")?;
+        let new_settings = if meta.books.is_empty() {
+            None
+        } else {
+            {
+                let w = self.open_work(id)?;
+                w.optimize().map_err(|e| e.to_string())?;
+                w.flush().map_err(|e| e.to_string())?;
+            }
+            let copy = Instant::now();
+            let dst = swap.live.join(COPYING);
+            let points = incremental::publish_copy(&self.work_dir(id), &dst).map_err(|e| e.to_string())?;
+            eprintln!("cache: checked publication copy {id}: {points} points, {} bytes in {:.3} s", dir_bytes(&dst), copy.elapsed().as_secs_f64());
+            Some(incremental::library_settings_json(id, &meta.title, &seq.to_string()))
+        };
+        Ok(Pending { seq, had_shard: swap.live.join("shard").is_dir(), old_settings, new_settings, published_at: now_rfc3339() })
+    }
+
+    fn finish_publication(&self, id: &str, swap: &Swap, pending: &Pending) -> Result<(), String> {
+        let started = Instant::now();
+        self.catch_up(id).map_err(|e| format!("refreshing the catalogue of {id}: {e}"))?;
+        swap.clean_staging().map_err(|e| format!("cleaning up the previous generation of {id}: {e}"))?;
+        let mut st = lock(&self.st);
+        let m = st.libs.iter_mut().find(|l| l.id == id).ok_or("no such library")?;
+        let mut updated = m.clone();
+        updated.dirty = false;
+        updated.first_unpublished_addition = None;
+        updated.published_at = Some(pending.published_at.clone());
+        updated.publish_seq = pending.seq;
+        updated.publish_error = None;
+        self.save_meta(&updated).and_then(|()| sync_dir(&self.data.join("build/libs"))).map_err(|e| format!("saving publication metadata of {id}: {e}"))?;
+        *m = updated;
+        swap.clear_record().map_err(|e| format!("clearing the pending publication of {id}: {e}"))?;
+        st.last_publish.insert(id.to_string(), Instant::now());
+        st.retry_after.remove(id);
+        eprintln!("cache: refreshed publication catalogue {id} in {:.3} s", started.elapsed().as_secs_f64());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testpdf::book;
+    use super::super::tests::{add, live_docs, new_lib, rig_with, FakeEmbed};
+    use super::super::{BuildConfig, Run};
+    use super::*;
+    use crate::{library::Library, TempDir};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    fn open(data: PathBuf) -> Arc<BuildService> {
+        let lib = Library::new(data.clone(), None);
+        BuildService::new(data, lib, FakeEmbed::new(true), BuildConfig::default()).unwrap()
+    }
+
+    fn generations(svc: &Arc<BuildService>) -> (String, usize, usize) {
+        let id = new_lib(svc, "Generations");
+        add(svc, &id, "old.pdf", &book("old compass bearings", 3, None));
+        assert!(matches!(svc.run_one(), Run::Ran));
+        let old = live_docs(svc, &id);
+        add(svc, &id, "new.pdf", &book("new mountain weather", 4, None));
+        add(svc, &id, "waiting.pdf", &book("waiting", 2, None));
+        assert!(matches!(svc.run_one(), Run::Ran));
+        let new = lock(&svc.st).libs[0].books.iter().map(|b| b.pieces as usize).sum();
+        assert!(old < new);
+        assert_eq!(live_docs(svc, &id), old);
+        (id, old, new)
+    }
+
+    // Run in a child so exiting at a cut does not run any Rust destructors.
+    #[test]
+    fn publication_crash_child() {
+        let Some(data) = std::env::var_os("CACHE_PUBLISH_TEST_DATA") else { return };
+        let svc = open(data.into());
+        let meta = lock(&svc.st).libs[0].clone();
+        let swap = Swap::new(svc.live_dir(&meta.id));
+        let cut = std::env::var("CACHE_PUBLISH_TEST_CUT").unwrap();
+        match cut.as_str() {
+            "work-open" => {
+                let _work = svc.open_work(&meta.id).unwrap();
+                std::process::exit(91);
+            }
+            "partial-copy" => {
+                fs::create_dir(swap.live.join(COPYING)).unwrap();
+                fs::write(swap.live.join(COPYING).join("incomplete"), b"partial copy").unwrap();
+                std::process::exit(91);
+            }
+            _ => {}
+        }
+        let pending = svc.prepare_publication(&meta, &swap).unwrap();
+        if cut == "checked-copy" {
+            std::process::exit(91);
+        }
+        swap.install_record(&pending).unwrap();
+        swap.rename(COPYING, READY).unwrap();
+        if cut == "ready" {
+            std::process::exit(91);
+        }
+        if cut == "old-rename" {
+            swap.rename("shard", PREVIOUS).unwrap();
+            std::process::exit(91);
+        }
+        swap.take_old_out(&pending).unwrap();
+        swap.set_settings(pending.new_settings.as_deref()).unwrap();
+        if cut == "settings" {
+            std::process::exit(91);
+        }
+        assert_eq!(cut, "promotion");
+        swap.rename(READY, "shard").unwrap();
+        std::process::exit(91);
+    }
+
+    #[test]
+    fn distinct_generations_recover_to_a_matching_pair_on_two_starts() {
+        for cut in ["work-open", "partial-copy", "checked-copy", "ready", "old-rename", "settings", "promotion"] {
+            let d = TempDir::new(cut);
+            let (svc, _) = rig_with(&d, BuildConfig::default());
+            let (id, old, new) = generations(&svc);
+            let live = svc.live_dir(&id);
+            let index = live.join("index");
+            fs::create_dir(&index).unwrap();
+            fs::write(index.join("generation-1"), b"old index").unwrap();
+            let old_catalogue = fs::read(live.join("documents.tsv")).unwrap();
+            drop(svc);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "libbuild::publication::tests::publication_crash_child", "--nocapture"])
+                .env("CACHE_PUBLISH_TEST_DATA", &d.0)
+                .env("CACHE_PUBLISH_TEST_CUT", cut)
+                .status().unwrap();
+            assert_eq!(status.code(), Some(91), "{cut}: {status}");
+
+            let installed = cut == "promotion";
+            for _ in 0..2 {
+                let svc = open(d.0.clone());
+                let swap = Swap::new(live.clone());
+                let settings: serde_json::Value = serde_json::from_str(&swap.settings().unwrap().unwrap()).unwrap();
+                assert_eq!(settings["version"], if installed { "2" } else { "1" }, "{cut}");
+                assert_eq!(live_docs(&svc, &id), if installed { new } else { old }, "{cut}");
+                let m = &lock(&svc.st).libs[0];
+                assert_eq!(m.publish_seq, if installed { 2 } else { 1 }, "{cut}");
+                assert_eq!(m.dirty, !installed, "{cut}");
+                assert_eq!(m.first_unpublished_addition.is_some(), !installed, "{cut}");
+                assert_eq!(index.join("generation-1").exists(), !installed, "{cut}");
+                let catalogue = fs::read(live.join("documents.tsv")).unwrap();
+                if installed {
+                    assert_eq!(catalogue.split(|b| *b == b'\n').filter(|row| !row.is_empty()).count(), 3, "{cut}");
+                } else {
+                    assert_eq!(catalogue, old_catalogue, "{cut}");
+                }
+                assert!(!swap.has_pending(), "{cut}");
+                for name in [COPYING, READY, PREVIOUS, PREVIOUS_INDEX] {
+                    assert!(!live.join(name).exists(), "{cut}: {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_promotion_restores_the_byte_identical_settings_and_index() {
+        let d = TempDir::new("failed-promotion");
+        let ready_copy: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::default();
+        let remove_ready = ready_copy.clone();
+        let hook = Arc::new(move || {
+            if let Some(path) = lock(&remove_ready).take() {
+                fs::remove_dir_all(path).unwrap();
+            }
+        });
+        let (svc, _) = rig_with(&d, BuildConfig { on_rescan: Some(hook), ..BuildConfig::default() });
+        let (id, old, _) = generations(&svc);
+        let swap = Swap::new(svc.live_dir(&id));
+        let settings = swap.settings().unwrap();
+        let index = swap.live.join("index");
+        fs::create_dir(&index).unwrap();
+        fs::write(index.join("previous"), b"keyword snapshot").unwrap();
+        *lock(&ready_copy) = Some(swap.live.join(READY));
+        let error = svc.publish(&id).unwrap_err();
+        assert!(error.contains(".shard.new to shard"), "{error}");
+        assert_eq!(live_docs(&svc, &id), old);
+        assert_eq!(swap.settings().unwrap(), settings);
+        assert!(index.join("previous").is_file());
+        assert!(!swap.has_pending());
+        assert!(lock(&svc.st).libs[0].dirty);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_full_saving_clean_metadata_keeps_the_pending_generation_and_dirty_state() {
+        let d = TempDir::new("publication-disk-full");
+        let (svc, _) = rig_with(&d, BuildConfig::default());
+        let (id, _, new) = generations(&svc);
+        let swap = Swap::new(svc.live_dir(&id));
+        let tmp = svc.meta_path(&id).with_extension("tmp");
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        let error = svc.publish(&id).unwrap_err();
+        assert!(error.contains("No space left"), "{error}");
+        assert!(swap.has_pending());
+        assert!(lock(&svc.st).libs[0].dirty);
+        assert_eq!(live_docs(&svc, &id), new);
+        fs::remove_file(tmp).unwrap();
+        drop(svc);
+        for _ in 0..2 {
+            let svc = open(d.0.clone());
+            let m = &lock(&svc.st).libs[0];
+            assert_eq!(m.publish_seq, 2);
+            assert!(!m.dirty && !swap.has_pending());
+            assert_eq!(live_docs(&svc, &id), new);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_pending_delete_save_blocks_the_swap_until_a_retry() {
+        let d = TempDir::new("pending-delete-disk-full");
+        // Use a real ENOSPC below, after recording the pending deletion.
+        let (svc, _) = rig_with(&d, BuildConfig::default());
+        let (id, old, _) = generations(&svc);
+        let deleted = {
+            let mut st = lock(&svc.st);
+            let m = &mut st.libs[0];
+            let book = m.books.remove(0);
+            m.first_unpublished_addition = None;
+            m.pending_deletes.push(super::super::PendingDelete { doc_id: book.doc_id, doc_version: book.doc_version, pieces: book.pieces });
+            svc.save_meta(m).unwrap();
+            m.pending_deletes[0].doc_id.clone()
+        };
+        fs::remove_file(svc.packs_dir(&id).join(format!("{deleted}@1.cdoc"))).unwrap();
+        let tmp = svc.meta_path(&id).with_extension("tmp");
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        let error = svc.publish(&id).unwrap_err();
+        assert!(error.contains("saving completed deletes") && error.contains("No space left"), "{error}");
+        assert_eq!(live_docs(&svc, &id), old);
+        assert_eq!(lock(&svc.st).libs[0].pending_deletes.len(), 1);
+        assert!(!Swap::new(svc.live_dir(&id)).has_pending());
+        fs::remove_file(tmp).unwrap();
+        svc.publish(&id).unwrap();
+        let m = &lock(&svc.st).libs[0];
+        assert!(m.pending_deletes.is_empty() && !m.dirty);
+        assert_eq!(live_docs(&svc, &id), m.books[0].pieces as usize);
+    }
+}

@@ -48,7 +48,7 @@ impl Embed for FakeEmbed {
 pub(crate) fn rig_with(dir: &TempDir, cfg: BuildConfig) -> (Arc<BuildService>, Arc<FakeEmbed>) {
     let fake = FakeEmbed::new(true);
     let lib = Library::new(dir.0.clone(), None);
-    (BuildService::new(dir.0.clone(), lib, fake.clone(), cfg), fake)
+    (BuildService::new(dir.0.clone(), lib, fake.clone(), cfg).unwrap(), fake)
 }
 
 fn cfg() -> BuildConfig {
@@ -59,13 +59,13 @@ fn rig(dir: &TempDir) -> (Arc<BuildService>, Arc<FakeEmbed>) {
     rig_with(dir, cfg())
 }
 
-fn new_lib(svc: &BuildService, title: &str) -> String {
+pub(super) fn new_lib(svc: &BuildService, title: &str) -> String {
     let v = svc.create_library(json!({"title": title}).to_string().as_bytes()).unwrap();
     v["id"].as_str().unwrap().to_string()
 }
 
 /// Put a PDF in the staging folder and queue it, as an upload does.
-fn add(svc: &BuildService, lib: &str, name: &str, pdf: &[u8]) -> String {
+pub(super) fn add(svc: &BuildService, lib: &str, name: &str, pdf: &[u8]) -> String {
     let id = random_hex();
     let path = svc.data.join("build/pending").join(format!("{id}.pdf"));
     std::fs::write(&path, pdf).unwrap();
@@ -81,7 +81,7 @@ fn item(svc: &BuildService, id: &str) -> Item {
     lock(&svc.st).items.iter().find(|i| i.id == id).cloned().unwrap()
 }
 
-fn live_docs(svc: &BuildService, lib: &str) -> usize {
+pub(super) fn live_docs(svc: &BuildService, lib: &str) -> usize {
     check_library_dir(&svc.live_dir(lib)).unwrap()["docs"].as_u64().unwrap() as usize
 }
 
@@ -628,6 +628,150 @@ fn books_are_published_when_the_queue_for_the_library_is_empty_or_after_the_inte
     svc3.pause();
     assert!(matches!(svc3.run_one(), Run::Idle));
     assert!(svc3.live_dir(&lib3).join("shard").is_dir());
+}
+
+fn schedule(svc: &BuildService, id: &str, now: Instant, wall: u64) -> Option<&'static str> {
+    let st = lock(&svc.st);
+    svc.publish_reason(&st, st.libs.iter().find(|m| m.id == id).unwrap(), now, wall)
+}
+
+#[test]
+fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart() {
+    let d = TempDir::new("large-timer");
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let id = new_lib(&svc, "Large");
+    let other = new_lib(&svc, "Small");
+    for i in 0..6 {
+        add(&svc, &id, &format!("{i}.pdf"), &book(&format!("large topic {i}"), 2, None));
+    }
+    add(&svc, &other, "small.pdf", &book("small", 2, None));
+    add(&svc, &other, "small-next.pdf", &book("small next", 2, None));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let first = {
+        let mut st = lock(&svc.st);
+        let m = st.libs.iter_mut().find(|m| m.id == id).unwrap();
+        m.books[0].pieces = LARGE_LIBRARY_PASSAGES as u32;
+        // Write a controlled first-add timestamp to the same metadata file as a normal store.
+        m.first_unpublished_addition = Some(1_000_000);
+        let first = m.first_unpublished_addition.unwrap();
+        svc.save_meta(m).unwrap();
+        st.last_publish.insert(id.clone(), Instant::now() - Duration::from_secs(8 * 3600));
+        first
+    };
+    let now = Instant::now();
+    assert_eq!(schedule(&svc, &id, now, first), None, "an old idle interval does not count toward the checkpoint");
+    assert_eq!(schedule(&svc, &id, now, first - 1), Some("interval"), "clock rollback uses the ordinary timer");
+    assert_eq!(schedule(&svc, &id, now, first + 14_399), None);
+    assert_eq!(schedule(&svc, &id, now, first + 14_400), Some("checkpoint"));
+    // A restart resets the ordinary clock, not the saved first-add age.
+    drop(svc);
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let now = Instant::now();
+    assert_eq!(schedule(&svc, &id, now, first + 14_399), None);
+    assert_eq!(schedule(&svc, &id, now, first + 14_400), Some("checkpoint"));
+    assert_eq!(schedule(&svc, &id, now, first - 1), None);
+    assert_eq!(schedule(&svc, &id, now + Duration::from_secs(300), first - 1), Some("interval"));
+
+    // Restore a real fresh timestamp and run through book four with the short
+    // timer already elapsed. Another library can still be due independently.
+    let first = epoch();
+    {
+        let mut st = lock(&svc.st);
+        st.libs[0].first_unpublished_addition = Some(first);
+        for clock in st.last_publish.values_mut() {
+            *clock = now - Duration::from_secs(600);
+        }
+    }
+    for _ in 0..3 {
+        assert!(matches!(svc.run_one(), Run::Ran));
+    }
+    let meta = lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().clone();
+    assert_eq!(meta.books.len(), 4);
+    assert_eq!(meta.first_unpublished_addition, Some(first), "arrivals do not slide the checkpoint");
+    assert!(meta.dirty && meta.publish_seq == 0);
+    assert!(!svc.live_dir(&id).join("shard").exists(), "book five can start without a timer copy");
+    svc.pause();
+    svc.run_one();
+    assert_eq!(lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().publish_seq, 1);
+    svc.resume();
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let meta = lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().clone();
+    assert_eq!(meta.publish_seq, 2, "the last book drains this library even with work for another one");
+    assert!(!meta.dirty && meta.first_unpublished_addition.is_none());
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert!(svc.live_dir(&other).join("shard").is_dir(), "the busy small library uses its short timer");
+}
+
+#[test]
+fn edits_deletes_and_model_blocked_builds_use_the_short_schedule() {
+    let d = TempDir::new("publish-edits");
+    let (svc, fake) = rig_with(&d, BuildConfig::default());
+    let id = new_lib(&svc, "Large");
+    let first = add(&svc, &id, "old.pdf", &book("old topic", 2, None));
+    drain(&svc);
+    let old = item(&svc, &first).doc_id.unwrap();
+    let next = add(&svc, &id, "next.pdf", &book("addition", 2, None));
+    add(&svc, &id, "queued.pdf", &book("yet another topic", 2, None));
+    lock(&svc.st).libs[0].books[0].pieces = LARGE_LIBRARY_PASSAGES as u32;
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let now = Instant::now();
+    let wall = epoch();
+    let due = now + Duration::from_secs(300);
+    assert_eq!(schedule(&svc, &id, due, wall), None);
+    fake.ready.store(false, Ordering::Relaxed);
+    assert!(matches!(svc.run_one(), Run::Blocked));
+    assert_eq!(schedule(&svc, &id, due, wall), Some("interval"));
+    lock(&svc.st).blocked = None;
+    svc.rename_book(&id, &old, br#"{"title":"New title"}"#).unwrap();
+    assert_eq!(schedule(&svc, &id, due, wall), Some("interval"));
+    assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
+    // Start a new addition-only interval, then remove a book. The work shard
+    // deletes immediately, but their cleared list must not re-enable batching.
+    svc.publish(&id).unwrap();
+    lock(&svc.st).libs[0].first_unpublished_addition = Some(wall);
+    svc.delete_book(&id, &item(&svc, &next).doc_id.unwrap()).unwrap();
+    assert!(lock(&svc.st).libs[0].pending_deletes.is_empty());
+    assert_eq!(schedule(&svc, &id, Instant::now() + Duration::from_secs(301), wall), Some("interval"));
+    assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
+}
+
+#[test]
+fn missing_or_malformed_addition_time_and_retry_backoff_are_independent() {
+    let d = TempDir::new("publish-retry");
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let id = new_lib(&svc, "Large");
+    add(&svc, &id, "a.pdf", &book("a", 2, None));
+    add(&svc, &id, "b.pdf", &book("b", 2, None));
+    svc.run_one();
+    let path = svc.meta_path(&id);
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["first_unpublished_addition"] = json!("bad time");
+    raw["books"][0]["pieces"] = json!(LARGE_LIBRARY_PASSAGES);
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    drop(svc);
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let now = Instant::now();
+    let wall = epoch();
+    assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
+    assert_eq!(schedule(&svc, &id, now + Duration::from_secs(299), wall), None);
+    assert_eq!(schedule(&svc, &id, now + Duration::from_secs(300), wall), Some("interval"));
+    let obstruction = svc.live_dir(&id).join(".shard.new.tmp");
+    std::fs::write(&obstruction, b"blocks the staging directory").unwrap();
+    svc.pause();
+    svc.run_one();
+    let deadline = {
+        let st = lock(&svc.st);
+        assert!(st.libs[0].publish_error.is_some() && st.libs[0].dirty);
+        st.retry_after[&id]
+    };
+    std::fs::remove_file(obstruction).unwrap();
+    assert_eq!(schedule(&svc, &id, deadline - Duration::from_secs(1), wall), None);
+    assert_eq!(schedule(&svc, &id, deadline, wall), Some("pause"));
+    svc.publish_due_at(deadline, wall);
+    let st = lock(&svc.st);
+    assert_eq!(st.libs[0].publish_seq, 1);
+    assert!(st.libs[0].publish_error.is_none() && !st.libs[0].dirty && !st.retry_after.contains_key(&id));
 }
 
 #[test]

@@ -16,10 +16,14 @@ is kept in `<data>/app/docs/sources/<library_id>/<class number and name>/<divisi
 `sources/<library_id>/<doc_id>.pdf`; at start-up those files move into the tree (to `Unsorted/`) and are classified when the queue is idle.
 
 Books are built one at a time. A new library's books become searchable when the library is *published* (its search data is swapped
-into the folder the core reads and the core is told). That happens when the library has no more books waiting, when the queue is
-paused, or at most every 5 minutes while books keep coming. `dirty` in the library list means "built books not yet searchable".
-The keyword index is rebuilt by the helper after each publish; until it ends, search works by meaning only (the core's source
-status says it is being indexed).
+into the folder the core reads and the core is told). A library publishes when its queue drains or is paused. While work continues,
+a library with at least 250,000 passages and only additions waiting to publish checks for publication between books at four hours
+after the first unpublished addition. That time is saved across restarts. Small libraries, replacements, title changes, removals,
+and work blocked on the search model follow the usual five-minute interval. A failed publication is retried after five minutes.
+
+The previous generation remains searchable while the new one is prepared. `dirty` stays true until the swap and its metadata
+have been saved. New books become searchable by meaning after the swap. The helper then rebuilds the keyword index, and the
+core's source status shows when keyword search is ready.
 
 Each PDF is read (MuPDF) in a child process: the server runs itself as the hidden `cache extract-pdf`, with a time limit
 (2 minutes plus 15 seconds per MB, at most an hour) and, on Linux, an address-space limit (2 GiB plus 64 times the file size, at

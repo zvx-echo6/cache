@@ -212,6 +212,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async move {
+        cache_server::libbuild::BuildService::recover_shards(&data)?;
         let helper = Helper::start(helper_cfg).await;
         let library = Library::new(data.clone(), Some(helper.clone()));
         // The text embedder (bge-m3): the model is fetched on first need; a loaded model is let go when idle.
@@ -231,7 +232,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
             }
         });
         // The library builder: books from PDFs, one at a time, and the drop folder. Its threads keep going with no browser open.
-        let build = cache_server::libbuild::BuildService::new(data.clone(), library.clone(), Arc::new(embed.clone()), Default::default());
+        let build = cache_server::libbuild::BuildService::new(data.clone(), library.clone(), Arc::new(embed.clone()), Default::default())?;
         // OCR for scanned pages when the trained data is in this install (lib/tessdata) or CACHE_TESSDATA_DIR names it.
         match cache_builder::ocr::OcrSettings::discover() {
             Some(o) => {

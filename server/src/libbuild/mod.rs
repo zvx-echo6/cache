@@ -27,10 +27,9 @@
 //!  4. the core is told to rescan (it opens the new shard and the helper starts its keyword index job);
 //!  5. `.shard.old` and `.index.old` are deleted.
 //!
-//! The name `shard/` therefore only ever holds a complete old shard or a complete new one. A crash between the steps is repaired at
-//! the next start ([`BuildService::recover`]): no `shard/` and a `.shard.new` means step 3 goes on; no `shard/` and a `.shard.old`
-//! means the old one is put back; leftovers are deleted. The keyword index is rebuilt by the helper after every swap (there is no
-//! incremental keyword index yet), so a library is searchable by meaning at once and by keyword when that job ends.
+//! An atomic pending record pairs each checked copy with its settings and sequence. Startup restores the old pair if
+//! promotion was interrupted, or finishes the metadata of an installed pair. The keyword index is rebuilt by the helper
+//! after every swap, so a library is searchable by meaning at once and by keyword when that job ends.
 //!
 //! **The queue** is `queue.json`, written atomically at every change of state. One book at a time. A book that was being built when
 //! the server stopped starts again from scratch. Pause holds the book being built where it is (mid-book, between two batches of vectors) and Resume goes on from the same piece; Stop drops the books still
@@ -43,7 +42,7 @@ use filing::decision_view;
 use removed::RemovedEntry;
 use same::{Match, Quality};
 use crate::library::{dir_bytes, free_bytes, now_rfc3339, random_hex, sanitize_name, ApiErr, Library};
-use cache_builder::incremental::{publish_copy, rebuild_from_packs, WorkShard};
+use cache_builder::incremental::{rebuild_from_packs, WorkShard};
 use cache_builder::compress::{Compression, CompressionOutcome, Level};
 use cache_builder::isolate::ChildExtractor;
 use cache_builder::ocr::OcrSettings;
@@ -77,6 +76,7 @@ pub mod removed;
 pub mod same;
 pub mod shelves_api;
 mod own_books;
+mod publication;
 #[cfg(test)]
 pub(crate) mod testpdf;
 #[cfg(test)]
@@ -87,6 +87,8 @@ const UPLOAD_HEADROOM: u64 = 256 << 20;
 /// Finished items kept in the queue list.
 const KEEP_FINISHED: usize = 1000;
 const WAITING_FOR_MODEL: &str = "waiting for the search model";
+const LARGE_LIBRARY_PASSAGES: u64 = 250_000;
+const ADDITION_CHECKPOINT: Duration = Duration::from_secs(4 * 60 * 60);
 
 fn err(status: u16, code: &'static str, message: impl Into<String>) -> ApiErr {
     ApiErr { status, code, message: message.into() }
@@ -171,7 +173,7 @@ pub struct BuildConfig {
     pub settle: Duration,
     /// How often the drop folder is looked at (2 minutes: there is no file-watching crate in the lockfile).
     pub poll: Duration,
-    /// While books keep arriving, a library is published at most this often (otherwise when its queue is empty or paused).
+    /// Publication interval for small libraries, mixed changes and builds blocked on the model. Also the retry backoff.
     pub publish_every: Duration,
     /// Test hook: called at every request to the core to rescan.
     pub on_rescan: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -470,12 +472,19 @@ pub struct LibMeta {
     /// The work shard has changes the core's copy does not.
     #[serde(default)]
     pub dirty: bool,
+    /// Start of a dirty interval containing only ordinary additions, in Unix seconds.
+    #[serde(default, deserialize_with = "addition_epoch", skip_serializing_if = "Option::is_none")]
+    first_unpublished_addition: Option<u64>,
     #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
     pub publish_seq: u32,
     #[serde(default)]
     pub publish_error: Option<String>,
+}
+
+fn addition_epoch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?.and_then(|v| v.as_u64()).filter(|&t| t != 0))
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -666,7 +675,8 @@ fn is_disk_full(e: &std::io::Error) -> bool {
 impl BuildService {
     /// Open the service on `data`: read the queue and the libraries, put interrupted books back in the queue, and finish any
     /// library swap a crash cut short. No thread is started (see [`BuildService::start`]).
-    pub fn new(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig) -> Arc<BuildService> {
+    pub fn new(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig) -> Result<Arc<BuildService>, String> {
+        Self::recover_shards(&data)?;
         for d in ["build/libs", "build/pending", "build/work", "build/removed/files", "app/docs/libraries", "app/docs/sources"] {
             let _ = std::fs::create_dir_all(data.join(d));
         }
@@ -744,8 +754,8 @@ impl BuildService {
             classify_retry: Mutex::new(None),
             device,
         });
-        svc.recover();
         svc.import_library_logs();
+        svc.finish_recovered_publications()?;
         svc.save_queue();
         svc.classes();
         svc.purge_removed(epoch());
@@ -753,7 +763,7 @@ impl BuildService {
         for id in gave_up {
             svc.settle_drop_item(&id);
         }
-        svc
+        Ok(svc)
     }
 
     /// How PDFs are read (tests point it at a stand-in reader).
@@ -822,6 +832,7 @@ impl BuildService {
             if !lock(&self.st).paused {
                 return true;
             }
+            self.publish_due();
             // woken by resume() or shutdown() through `poke`; the timeout is only a safety net
             self.sleep(Duration::from_secs(1));
         }
@@ -921,46 +932,20 @@ impl BuildService {
 
     /// Tell the core to read the library folders again.
     fn rescan(&self) {
+        if let Err(e) = self.rescan_checked() {
+            eprintln!("cache: {e}");
+        }
+    }
+
+    fn rescan_checked(&self) -> Result<(), String> {
         if let Some(f) = &self.cfg.on_rescan {
             f();
         }
         if !self.lib.has_helper() {
-            return;
+            return Ok(());
         }
-        let h = lock(&self.rt).clone();
-        if let Some(h) = h {
-            if let Err(e) = h.block_on(self.lib.rescan()) {
-                eprintln!("cache: rescan after a library change failed: {e}");
-            }
-        }
-    }
-
-    // ---- recovery
-
-    /// Repair what a crash left: library swaps cut short, and work done on a shard that was not yet published.
-    fn recover(&self) {
-        let ids: Vec<String> = lock(&self.st).libs.iter().map(|l| l.id.clone()).collect();
-        for id in ids {
-            let live = self.live_dir(&id);
-            let (shard, new, old) = (live.join("shard"), live.join(".shard.new"), live.join(".shard.old"));
-            if !shard.exists() {
-                if new.is_dir() {
-                    let _ = std::fs::rename(&new, &shard);
-                } else if old.is_dir() {
-                    let _ = std::fs::rename(&old, &shard);
-                    if live.join(".index.old").is_dir() {
-                        let _ = std::fs::rename(live.join(".index.old"), live.join("index"));
-                    }
-                }
-            }
-            if shard.exists() {
-                for left in [".shard.old", ".index.old", ".shard.new", ".shard.new.tmp"] {
-                    let _ = std::fs::remove_dir_all(live.join(left));
-                }
-            } else {
-                let _ = std::fs::remove_dir_all(live.join(".shard.new.tmp"));
-            }
-        }
+        let h = lock(&self.rt).clone().ok_or("no runtime for the library rescan")?;
+        h.block_on(self.lib.rescan()).map(|_| ()).map_err(|e| format!("rescan after a library change failed: {e}"))
     }
 
     // ---- the worker
@@ -984,13 +969,19 @@ impl BuildService {
             if st.paused || self.is_stopping() {
                 None
             } else {
-                st.items.iter().position(|i| i.state == S::Queued)
+                st.items.iter().find(|i| i.state == S::Queued).map(|i| i.library_id.clone())
             }
         };
-        let Some(_) = picked else {
+        let Some(id) = picked else {
             self.publish_due();
             return Run::Idle;
         };
+        if publication::Swap::new(self.live_dir(&id)).has_pending() {
+            self.publish_due();
+            if publication::Swap::new(self.live_dir(&id)).has_pending() {
+                return Run::Blocked;
+            }
+        }
         if let Err(why) = self.embed.ready() {
             lock(&self.st).blocked = Some(why);
             self.publish_due();
@@ -1111,6 +1102,7 @@ impl BuildService {
         let id = item.id.clone();
         let extractor = lock(&self.extractor).clone();
         let ocr = lock(&self.ocr).clone();
+        let build_started = Instant::now();
         let result = build_pack_with_extractor(&bytes, &opts, &adapter, &mut |p| match p {
             Progress::Extracted { pages, pieces, ocr_pages } => {
                 seen_text = Some((pieces, ocr_pages));
@@ -1125,15 +1117,20 @@ impl BuildService {
         }, &|pdf| {
             // Reading the PDF, then (when this installation has the OCR data) the pages with no text layer, a few at a time. The
             // phase shows as "Reading scanned pages (OCR)": state `reading` with `ocr_pages` and `ocr_done` set.
-            extractor.extract_with_ocr(pdf, ocr.as_ref(), &mut |done, total| {
+            let started = Instant::now();
+            let result = extractor.extract_with_ocr(pdf, ocr.as_ref(), &mut |done, total| {
                 self.update_item(&id, |it| {
                     it.ocr_pages = total as u32;
                     it.ocr_done = done as u32;
                 })
-            })
+            });
+            eprintln!("cache: book {id} extraction and OCR: {} bytes in {:.3} s", pdf.len(), started.elapsed().as_secs_f64());
+            result
         });
+        eprintln!("cache: book {id} pack preparation (including extraction and embedding) in {:.3} s", build_started.elapsed().as_secs_f64());
         match result {
             Ok((mut pack, report)) => {
+                let classify_started = Instant::now();
                 let mut replacing = replacing;
                 let mut replaced_because: Option<String> = None;
                 let mut edition = false;
@@ -1162,6 +1159,7 @@ impl BuildService {
                 if let (Some(s), Some(b)) = (self.suggested_of(&place), pack.header.book.as_mut()) {
                     b.suggested = Some(s);
                 }
+                eprintln!("cache: book {id} comparison and placement in {:.3} s", classify_started.elapsed().as_secs_f64());
                 match self.store_book(item, &bytes, &pack, &hash, replacing.as_ref(), &report, place, replaced_because.as_deref(), compression.as_ref(), original_hash.as_deref()) {
                     Ok(()) => match replaced_because {
                         Some(r) => Outcome::Replaced(Box::new(pack), format!("Replaced: {r}")),
@@ -1263,6 +1261,8 @@ impl BuildService {
     #[allow(clippy::too_many_arguments)]
     fn store_book(&self, item: &Item, pdf: &[u8], pack: &Pack, hash: &str, replacing: Option<&Book>, rep: &Report, place: Placement, why: Option<&str>, compression: Option<&CompressionOutcome>, original_hash: Option<&str>) -> Result<(), String> {
         let _g = lock(&self.ops);
+        self.require_no_pending_publication(&item.library_id)?;
+        let files_started = Instant::now();
         let io = |what: &str, e: std::io::Error| {
             if is_disk_full(&e) {
                 "Not enough space on this device.".to_string()
@@ -1386,11 +1386,14 @@ impl BuildService {
             write_bytes_atomic(&dir.join(&name), pdf).map_err(|e| io("keeping the PDF", e))?;
             book.source_rel = Some(format!("{}/{}", folder.to_string_lossy().replace('\\', "/"), name));
         }
+        eprintln!("cache: book {} pack, filing and copies in {:.3} s", item.id, files_started.elapsed().as_secs_f64());
+        let shard_started = Instant::now();
         {
             let w = self.open_work(&item.library_id)?;
             w.upsert_pack(pack).map_err(|e| e.to_string())?;
             w.flush().map_err(|e| e.to_string())?;
         }
+        eprintln!("cache: book {} work shard write: {} points in {:.3} s", item.id, h.pieces, shard_started.elapsed().as_secs_f64());
         let old_pack = replacing.map(|o| self.packs_dir(&item.library_id).join(cache_builder::pack::pack_file_name(&o.doc_id, o.doc_version)));
         {
             let mut st = lock(&self.st);
@@ -1398,6 +1401,10 @@ impl BuildService {
             if let Some(o) = replacing {
                 m.books.retain(|b| b.doc_id != o.doc_id);
                 m.pending_deletes.push(PendingDelete { doc_id: o.doc_id.clone(), doc_version: o.doc_version, pieces: o.pieces });
+                m.first_unpublished_addition = None;
+            } else if !m.dirty && m.pending_deletes.is_empty() {
+                let started = epoch();
+                m.first_unpublished_addition = (started != 0).then_some(started);
             }
             m.books.retain(|b| b.doc_id != book.doc_id);
             m.books.push(book);
@@ -1408,7 +1415,9 @@ impl BuildService {
         if let Some(p) = old_pack {
             let _ = std::fs::remove_file(p);
         }
-        self.apply_pending_deletes(&item.library_id);
+        if let Err(e) = self.apply_pending_deletes(&item.library_id) {
+            eprintln!("cache: deleting old points of {}: {e}", item.library_id);
+        }
         Ok(())
     }
 
@@ -1489,29 +1498,26 @@ impl BuildService {
     }
 
     /// Delete the points listed in the library's `pending_deletes` from the work shard. Holds `ops` (the caller does).
-    fn apply_pending_deletes(&self, lib: &str) {
+    fn apply_pending_deletes(&self, lib: &str) -> Result<(), String> {
         let pending = lock(&self.st).libs.iter().find(|l| l.id == lib).map(|l| l.pending_deletes.clone()).unwrap_or_default();
         if pending.is_empty() {
-            return;
+            return Ok(());
         }
-        let done = (|| -> Result<(), String> {
+        {
             let w = self.open_work(lib)?;
             for p in &pending {
                 w.delete_doc(&p.doc_id, p.doc_version, p.pieces as usize).map_err(|e| e.to_string())?;
             }
-            w.flush().map_err(|e| e.to_string())
-        })();
-        match done {
-            Ok(()) => {
-                let mut st = lock(&self.st);
-                if let Some(m) = st.libs.iter_mut().find(|l| l.id == lib) {
-                    m.pending_deletes.retain(|p| !pending.iter().any(|q| q.doc_id == p.doc_id && q.doc_version == p.doc_version));
-                    let m = m.clone();
-                    let _ = self.save_meta(&m);
-                }
-            }
-            Err(e) => eprintln!("cache: deleting old points of {lib}: {e}"),
+            w.flush().map_err(|e| e.to_string())?;
         }
+        let mut st = lock(&self.st);
+        if let Some(m) = st.libs.iter_mut().find(|l| l.id == lib) {
+            let mut updated = m.clone();
+            updated.pending_deletes.clear();
+            self.save_meta(&updated).map_err(|e| format!("saving completed deletes: {e}"))?;
+            *m = updated;
+        }
+        Ok(())
     }
 
     fn finish(&self, item: &Item, outcome: Outcome, started: Instant) {
@@ -1644,21 +1650,45 @@ impl BuildService {
 
     /// Publish every library whose changes are due.
     fn publish_due(&self) {
-        let due: Vec<String> = {
+        self.publish_due_at(Instant::now(), epoch());
+    }
+
+    fn publish_reason(&self, st: &State, l: &LibMeta, now: Instant, wall: u64) -> Option<&'static str> {
+        if st.retry_after.get(&l.id).is_some_and(|t| now < *t) {
+            return None;
+        }
+        if l.publish_error.is_some() && publication::Swap::new(self.live_dir(&l.id)).has_pending() {
+            return Some("recovery");
+        }
+        if !l.dirty && l.pending_deletes.is_empty() {
+            return None;
+        }
+        if st.paused {
+            return Some("pause");
+        }
+        if !st.items.iter().any(|i| i.library_id == l.id && i.state.live()) {
+            return Some("drain");
+        }
+        if st.blocked.is_none() && l.pending_deletes.is_empty() {
+            if let Some(age) = l.first_unpublished_addition.and_then(|first| wall.checked_sub(first)) {
+                if l.books.iter().map(|b| u64::from(b.pieces)).sum::<u64>() >= LARGE_LIBRARY_PASSAGES {
+                    return (age >= ADDITION_CHECKPOINT.as_secs()).then_some("checkpoint");
+                }
+            }
+        }
+        st.last_publish.get(&l.id).is_none_or(|t| now.saturating_duration_since(*t) >= self.cfg.publish_every).then_some("interval")
+    }
+
+    fn publish_due_at(&self, now: Instant, wall: u64) {
+        let due: Vec<_> = {
             let st = lock(&self.st);
-            let now = Instant::now();
             st.libs
                 .iter()
-                .filter(|l| l.dirty || !l.pending_deletes.is_empty())
-                .filter(|l| st.retry_after.get(&l.id).is_none_or(|t| now >= *t))
-                .filter(|l| {
-                    let busy = !st.paused && st.items.iter().any(|i| i.library_id == l.id && i.state.live());
-                    !busy || st.last_publish.get(&l.id).is_none_or(|t| t.elapsed() >= self.cfg.publish_every)
-                })
-                .map(|l| l.id.clone())
+                .filter_map(|l| self.publish_reason(&st, l, now, wall).map(|reason| (l.id.clone(), reason)))
                 .collect()
         };
-        for id in due {
+        for (id, reason) in due {
+            eprintln!("cache: publishing library {id} ({reason})");
             if let Err(e) = self.publish(&id) {
                 eprintln!("cache: publishing library {id}: {e}");
                 let mut st = lock(&self.st);
@@ -1670,83 +1700,6 @@ impl BuildService {
                 }
             }
         }
-    }
-
-    /// Make the core's copy of a library match the work shard. See the module notes for the swap.
-    pub fn publish(&self, id: &str) -> Result<(), String> {
-        let _g = lock(&self.ops);
-        let Some(meta) = lock(&self.st).libs.iter().find(|l| l.id == id).cloned() else { return Err("no such library".into()) };
-        self.apply_pending_deletes(id);
-        let live = self.live_dir(id);
-        std::fs::create_dir_all(&live).map_err(|e| format!("making {}: {e}", live.display()))?;
-        let (shard, index) = (live.join("shard"), live.join("index"));
-        let (new, newtmp, old, oldindex) = (live.join(".shard.new"), live.join(".shard.new.tmp"), live.join(".shard.old"), live.join(".index.old"));
-        let settings_path = live.join(cache_builder::library::SETTINGS_FILE);
-        let seq = meta.publish_seq + 1;
-        let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
-        if meta.books.is_empty() {
-            // Nothing to search: the library leaves the core until a book is added.
-            if shard.exists() {
-                std::fs::rename(&shard, &old).map_err(|e| io("taking the shard away", e))?;
-                if index.exists() {
-                    let _ = std::fs::rename(&index, &oldindex);
-                }
-                let _ = std::fs::remove_file(&settings_path);
-                self.rescan();
-                let _ = std::fs::remove_dir_all(&old);
-                let _ = std::fs::remove_dir_all(&oldindex);
-            }
-        } else {
-            for d in [&new, &newtmp, &old, &oldindex] {
-                let _ = std::fs::remove_dir_all(d);
-            }
-            // Index the work shard's vectors (HNSW), then close it (it is not held open between operations) and copy it.
-            {
-                let w = self.open_work(id)?;
-                w.optimize().map_err(|e| e.to_string())?;
-                w.flush().map_err(|e| e.to_string())?;
-            }
-            publish_copy(&self.work_dir(id), &newtmp).map_err(|e| e.to_string())?;
-            std::fs::rename(&newtmp, &new).map_err(|e| io("finishing the copy", e))?;
-            let had_old = shard.exists();
-            if had_old {
-                std::fs::rename(&shard, &old).map_err(|e| io("moving the old shard away", e))?;
-                if index.exists() {
-                    let _ = std::fs::rename(&index, &oldindex);
-                }
-                self.rescan();
-            }
-            let settings = cache_builder::incremental::library_settings_json(id, &meta.title, &seq.to_string());
-            write_bytes_atomic(&settings_path, settings.as_bytes()).map_err(|e| io("writing cache-library.json", e))?;
-            if let Err(e) = std::fs::rename(&new, &shard) {
-                // Put the old one back so the library is never left without a shard.
-                if had_old {
-                    let _ = std::fs::rename(&old, &shard);
-                    if oldindex.exists() {
-                        let _ = std::fs::rename(&oldindex, &index);
-                    }
-                    self.rescan();
-                }
-                return Err(io("putting the new shard in place", e));
-            }
-            self.rescan();
-            let _ = std::fs::remove_dir_all(&old);
-            let _ = std::fs::remove_dir_all(&oldindex);
-        }
-        // Books the log has never seen are shelved, call numbers follow the logs, and the local view is made again.
-        self.catch_up(id);
-        let mut st = lock(&self.st);
-        st.last_publish.insert(id.to_string(), Instant::now());
-        st.retry_after.remove(id);
-        if let Some(m) = st.libs.iter_mut().find(|l| l.id == id) {
-            m.dirty = false;
-            m.published_at = Some(now_rfc3339());
-            m.publish_seq = seq;
-            m.publish_error = None;
-            let m = m.clone();
-            self.save_meta(&m).map_err(|e| io("saving the library", e))?;
-        }
-        Ok(())
     }
 
     // ---- views
@@ -2015,7 +1968,7 @@ impl BuildService {
         while st.libs.iter().any(|l| l.id == id) || self.live_dir(&id).exists() {
             id = make_library_id(&title);
         }
-        let m = LibMeta { id, title, created_at: now_rfc3339(), books: vec![], pending_deletes: vec![], dirty: false, published_at: None, publish_seq: 0, publish_error: None };
+        let m = LibMeta { id, title, created_at: now_rfc3339(), books: vec![], pending_deletes: vec![], dirty: false, first_unpublished_addition: None, published_at: None, publish_seq: 0, publish_error: None };
         self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
         let _ = std::fs::create_dir_all(self.packs_dir(&m.id));
         let v = self.lib_view(&st, &m);
@@ -2028,6 +1981,7 @@ impl BuildService {
     pub fn rename_library(&self, id: &str, body: &[u8]) -> Result<Value, ApiErr> {
         let title = BuildService::body_title(body)?;
         let _g = lock(&self.ops);
+        self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
         let view = {
             let mut st = lock(&self.st);
             if st.libs.iter().any(|l| l.id != id && l.title.to_lowercase() == title.to_lowercase()) {
@@ -2035,6 +1989,7 @@ impl BuildService {
             }
             let m = st.libs.iter_mut().find(|l| l.id == id).ok_or_else(|| err(404, "not_found", "no such library"))?;
             m.title = title.clone();
+            m.first_unpublished_addition = None;
             let m = m.clone();
             self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
             self.lib_view(&st, &m)
@@ -2042,9 +1997,12 @@ impl BuildService {
         // The published settings name the library too: rewrite them (a title only) and have the core read them again.
         let settings_path = self.live_dir(id).join(cache_builder::library::SETTINGS_FILE);
         if settings_path.is_file() && self.live_dir(id).join("shard").is_dir() {
-            let seq = lock(&self.st).libs.iter().find(|l| l.id == id).map_or(1, |l| l.publish_seq);
-            let settings = cache_builder::incremental::library_settings_json(id, &title, &seq.to_string());
-            write_bytes_atomic(&settings_path, settings.as_bytes()).map_err(|e| err(500, "server_error", format!("could not write the library settings: {e}")))?;
+            let settings = (|| -> std::io::Result<Vec<u8>> {
+                let mut settings: Value = serde_json::from_slice(&std::fs::read(&settings_path)?).map_err(std::io::Error::other)?;
+                settings.as_object_mut().ok_or_else(|| std::io::Error::other("invalid library settings"))?.insert("title".into(), json!(title));
+                serde_json::to_vec_pretty(&settings).map_err(std::io::Error::other)
+            })().map_err(|e| err(500, "server_error", format!("could not read the library settings: {e}")))?;
+            write_bytes_atomic(&settings_path, &settings).map_err(|e| err(500, "server_error", format!("could not write the library settings: {e}")))?;
             self.rescan();
         }
         Ok(view)
@@ -2053,6 +2011,7 @@ impl BuildService {
     /// `DELETE /api/build/libraries/{id}`: the books, the packs, the PDF copies and the search data.
     pub fn delete_library(&self, id: &str) -> Result<Value, ApiErr> {
         let _g = lock(&self.ops);
+        self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
         let removed = {
             let mut st = lock(&self.st);
             if !st.libs.iter().any(|l| l.id == id) {
@@ -2072,6 +2031,7 @@ impl BuildService {
             });
             st.libs.retain(|l| l.id != id);
             st.last_publish.remove(id);
+            st.retry_after.remove(id);
             self.save_queue_locked(&st);
             gone
         };
@@ -2102,6 +2062,7 @@ impl BuildService {
     pub fn rename_book(&self, id: &str, doc: &str, body: &[u8]) -> Result<Value, ApiErr> {
         let title = BuildService::body_title(body)?;
         let _g = lock(&self.ops);
+        self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
         let book = lock(&self.st)
             .libs
             .iter()
@@ -2150,6 +2111,7 @@ impl BuildService {
                     }
                 }
                 m.dirty = true;
+                m.first_unpublished_addition = None;
                 let m = m.clone();
                 self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
             }
@@ -2162,6 +2124,7 @@ impl BuildService {
     /// `DELETE /api/build/libraries/{id}/books/{doc}`: the book's points, pack and PDF copy. The PDF the person gave is untouched.
     pub fn delete_book(&self, id: &str, doc: &str) -> Result<Value, ApiErr> {
         let _g = lock(&self.ops);
+        self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
         let mut deleted_hashes: Vec<String> = vec![];
         {
             let mut st = lock(&self.st);
@@ -2175,6 +2138,7 @@ impl BuildService {
             m.books.retain(|x| x.doc_id != doc);
             m.pending_deletes.push(PendingDelete { doc_id: b.doc_id.clone(), doc_version: b.doc_version, pieces: b.pieces });
             m.dirty = true;
+            m.first_unpublished_addition = None;
             let m = m.clone();
             self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
             let _ = std::fs::remove_file(self.packs_dir(id).join(cache_builder::pack::pack_file_name(&b.doc_id, b.doc_version)));
@@ -2186,7 +2150,9 @@ impl BuildService {
             self.save_queue_locked(&st);
         }
         self.remember_deleted(id, &deleted_hashes);
-        self.apply_pending_deletes(id);
+        if let Err(e) = self.apply_pending_deletes(id) {
+            eprintln!("cache: deleting old points of {id}: {e}");
+        }
         if let Err(e) = self.update_copies(id, doc, None) {
             eprintln!("cache: writing the copies file: {e}");
         }

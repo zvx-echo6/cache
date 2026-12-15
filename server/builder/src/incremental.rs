@@ -86,10 +86,21 @@ impl WorkShard {
 /// `segments_manifest.json` is written. Returns the number of points in it. On any error `dst` is removed again.
 pub fn publish_copy(src: &Path, dst: &Path) -> Result<usize> {
     let r = (|| {
+        let copying = std::time::Instant::now();
         copy_dir_synced(src, dst)?;
+        let checking = std::time::Instant::now();
         cache_search::library::write_segments_manifest(dst).map_err(|e| Error::ctx("writing the segments manifest", e.message))?;
+        std::fs::File::open(dst.join(cache_search::library::MANIFEST_FILE)).and_then(|f| f.sync_all())
+            .map_err(|e| Error::ctx("syncing the segments manifest", e))?;
+        sync_dir(dst).map_err(|e| Error::ctx("syncing the publication directory", e))?;
         let c = cache_search::libadd::check_library(dst, None).map_err(|e| Error::ctx("checking the copy", e.message))?;
         cache_search::libadd::require_vectors_indexed(dst).map_err(|e| Error::ctx("checking the copy", e.message))?;
+        eprintln!(
+            "work shard: copied and synced in {:.3} s, checked in {:.3} s, {} unindexed KiB",
+            checking.duration_since(copying).as_secs_f64(),
+            checking.elapsed().as_secs_f64(),
+            c["unindexed_vectors_kb"],
+        );
         Ok(c["docs"].as_u64().unwrap_or(0) as usize)
     })();
     if r.is_err() {
@@ -113,6 +124,15 @@ pub fn copy_dir_synced(src: &Path, dst: &Path) -> Result<()> {
             std::fs::File::open(&to).and_then(|f| f.sync_all()).map_err(|e| io("syncing", &to, e))?;
         }
     }
+    sync_dir(dst).map_err(|e| io("syncing", dst, e))?;
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
