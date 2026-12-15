@@ -16,6 +16,24 @@ use n0_future::Stream;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
+
+#[derive(Default, serde::Serialize)]
+pub struct BluetoothStatus {
+    pub supported: bool,
+    pub backend: Option<&'static str>,
+    pub handle: Option<u64>,
+    pub peers: usize,
+    pub ready: Option<bool>,
+    pub terminal: bool,
+    pub health_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gatt: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advertising: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<&'static str>,
+}
+
 /// One device of the groups this one is in: its id, its public Reticulum identity and the groups (ids) it is in.
 pub type GroupMemberRow = (String, [u8; 64], Vec<[u8; 16]>);
 
@@ -276,21 +294,17 @@ pub trait Transport: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
     /// Whether this transport includes an actual or portable BLE backend. Availability is reported separately.
-    fn bluetooth_supported(&self) -> bool { false }
-    fn bluetooth_backend(&self) -> Option<&'static str> { None }
+    fn bluetooth_status(&self) -> Result<BluetoothStatus> { Ok(BluetoothStatus::default()) }
     /// Creates a BLE session. Android starts its GATT adapter separately; iOS/Linux own their backends in Rust.
     fn bluetooth_start(&self) -> Result<u64> {
         Err(anyhow!("Bluetooth peering is not available on this device"))
     }
     /// Revokes native callbacks and detaches the BLE fleet. Idempotent.
     fn bluetooth_stop(&self) {}
-    /// The current session, so a platform adapter can notice a Reticulum restart and replace its old callback handle.
+    /// The current session handle. It changes when a Reticulum restart replaces the adapter.
     fn bluetooth_handle(&self) -> Option<u64> {
-        None
+        self.bluetooth_status().ok()?.handle
     }
-    fn bluetooth_peers(&self) -> usize { 0 }
-    fn bluetooth_ready(&self) -> Option<bool> { None }
-    fn bluetooth_error(&self) -> Option<String> { None }
     /// This device's public Reticulum identity (64 bytes), when Reticulum runs: what a group roster holds for it.
     fn group_rid(&self) -> Option<[u8; 64]> {
         None

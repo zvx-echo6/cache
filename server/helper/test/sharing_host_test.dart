@@ -31,7 +31,7 @@ class FakeCore implements SyncCoreLike {
   List<Map<String, dynamic>> peers = [];
   List<Map<String, dynamic>> entries = [];
   final Map<String, Object> failures = {};
-  Map<String, dynamic> bluetooth = {'supported': false, 'handle': null, 'ready': null, 'peers': 0, 'error': null};
+  Map<String, dynamic> bluetooth = {'supported': false, 'handle': null, 'ready': null, 'peers': 0};
   int _bluetoothHandle = 0;
   String? bluetoothOpenError;
   bool bluetoothReadyOnStart = false;
@@ -73,10 +73,12 @@ class FakeCore implements SyncCoreLike {
         await bluetoothStatusGate?.future;
         return result;
       case 'bluetooth_start':
-        bluetooth = {...bluetooth, 'handle': ++_bluetoothHandle, 'ready': bluetoothReadyOnStart, 'error': bluetoothOpenError};
+        if (bluetooth['handle'] != null && bluetooth['terminal'] != true) return {'ok': true, 'handle': bluetooth['handle']};
+        bluetooth = {...bluetooth, 'handle': ++_bluetoothHandle, 'ready': bluetoothReadyOnStart, 'peers': 0,
+          'terminal': bluetoothOpenError != null, 'health_message': bluetoothOpenError};
         return {'ok': true, 'handle': _bluetoothHandle};
       case 'bluetooth_stop':
-        bluetooth = {...bluetooth, 'handle': null, 'ready': null, 'peers': 0, 'error': null};
+        bluetooth = {...bluetooth, 'handle': null, 'ready': null, 'peers': 0, 'terminal': false, 'health_message': null};
         return {'ok': true};
       case 'take_secrets':
         return {
@@ -219,13 +221,35 @@ void main() {
     expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
     expect(core.argsOf('set_policy'), [{'network': true}], reason: 'Bluetooth availability never revokes IP');
     expect(core.closed, isFalse);
-    // Discovery may degrade while an established peer still transfers. Do not tear that peer down to retry discovery.
-    core.bluetooth.addAll({'error': 'Discovery unavailable', 'peers': 1});
-    now = now.add(const Duration(seconds: 31));
-    await h.call('sync_now', {});
-    expect(core.names('bluetooth_start'), hasLength(2));
-    expect(core.names('bluetooth_stop'), hasLength(1));
+    expect(core.names('bluetooth_stop'), isEmpty, reason: 'native start retires the terminal session itself');
   });
+
+  for (final part in ['discovery', 'advertising']) {
+    test('a retrying $part keeps the same session with or without peers', () async {
+      var now = DateTime.utc(2026, 12, 4);
+      final h = host(opener: bluez, poll: const Duration(hours: 1), bluetoothNow: () => now);
+      await h.setUp();
+      final core = opened.single..bluetoothReadyOnStart = true;
+      await h.setBluetooth(true);
+      final handle = core.bluetooth['handle'];
+      for (final peers in [2, 0]) {
+        core.bluetooth.addAll({'ready': false, 'gatt': 'ok', part: 'retrying',
+          'health_message': 'BlueZ $part unavailable', 'peers': peers});
+        now = now.add(const Duration(seconds: 32));
+        await h.call('sync_now', {});
+        final status = h.snapshot()['bluetooth'] as Map;
+        expect(status['handle'], handle);
+        expect(status['peers'], peers);
+        expect(status['active'], peers > 0);
+        expect(status[part], 'retrying');
+        expect(status['gatt'], 'ok');
+        expect(status['health_message'], 'BlueZ $part unavailable');
+        expect(status['error'], isNull);
+        expect(core.names('bluetooth_start'), hasLength(1));
+        expect(core.names('bluetooth_stop'), isEmpty);
+      }
+    });
+  }
 
   test('a native start error remains visible during backoff and does not abort sharing', () async {
     var now = DateTime.utc(2026, 12, 4);
@@ -247,43 +271,44 @@ void main() {
     expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
   });
 
-  for (final broken in ['bluetooth_status', 'bluetooth_stop']) {
-    test('a failing $broken does not stop the next start, and the reason is logged once per interval and shown', () async {
-      var now = DateTime.utc(2026, 12, 8);
-      final lines = <String>[];
-      final h = host(opener: bluez, poll: const Duration(hours: 1), bluetoothNow: () => now, log: lines.add);
-      await h.setUp();
-      final core = opened.single;
-      core.bluetoothReadyOnStart = true;
-      await h.setBluetooth(true);
-      expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
-      // BlueZ restarted: the old session failed and the native call itself now throws.
-      core.bluetooth = {...core.bluetooth, 'ready': false, 'error': 'Bluetooth adapter or BlueZ service disconnected'};
-      core.failures[broken] = const CacheSearchException('sync', 'lock poisoned');
-      now = now.add(const Duration(seconds: 31));
-      await h.call('sync_now', {});
-      expect(core.names('bluetooth_start'), hasLength(2), reason: '$broken failing must not prevent the start attempt');
-      if (broken == 'bluetooth_stop') {
-        // The stop is not needed to recover: the start replaces the failed session and the radio comes back at once.
-        expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
-        expect(lines.where((l) => l.contains('bluetooth_stop failed') && l.contains('lock poisoned')), hasLength(1));
-        return;
-      }
-      final err = (h.snapshot()['bluetooth'] as Map)['error'] as String;
-      expect(err, contains('Cache will retry'));
-      expect(err, contains(broken));
-      expect(err, contains('lock poisoned'));
-      expect(lines.where((l) => l.contains('$broken failed') && l.contains('lock poisoned')), hasLength(1));
-      now = now.add(const Duration(seconds: 5));
-      await h.call('sync_now', {});
-      expect(lines.where((l) => l.contains('$broken failed')), hasLength(1), reason: 'logged once per interval');
-      core.failures.clear();
-      now = now.add(const Duration(seconds: 31));
-      await h.call('sync_now', {});
-      expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
-      expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
-    });
-  }
+  test('a failing status keeps the last handle and peers, and logs the reason once per interval', () async {
+    var now = DateTime.utc(2026, 12, 8);
+    final lines = <String>[];
+    final h = host(opener: bluez, poll: const Duration(hours: 1), bluetoothNow: () => now, log: lines.add);
+    await h.setUp();
+    final core = opened.single;
+    core.bluetoothReadyOnStart = true;
+    await h.setBluetooth(true);
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
+    final handle = core.bluetooth['handle'];
+    core.bluetooth['peers'] = 2;
+    await h.call('sync_now', {});
+    core.failures['bluetooth_status'] = const CacheSearchException('sync', 'lock poisoned');
+    now = now.add(const Duration(seconds: 31));
+    await h.call('sync_now', {});
+    expect(core.names('bluetooth_start'), hasLength(1));
+    expect(core.names('bluetooth_stop'), isEmpty);
+    final status = h.snapshot()['bluetooth'] as Map;
+    expect(status['handle'], handle);
+    expect(status['peers'], 2);
+    final err = status['error'] as String;
+    expect(err, contains('Cache will retry'));
+    expect(err, contains('bluetooth_status'));
+    expect(err, contains('lock poisoned'));
+    expect(lines.where((l) => l.contains('bluetooth_status failed') && l.contains('lock poisoned')), hasLength(1));
+    now = now.add(const Duration(seconds: 5));
+    await h.call('sync_now', {});
+    expect(lines.where((l) => l.contains('bluetooth_status failed')), hasLength(1), reason: 'logged once per interval');
+    core.failures.clear();
+    core.bluetooth.addAll({'ready': false, 'terminal': true, 'health_message': 'org.bluez left the system bus'});
+    now = now.add(const Duration(seconds: 31));
+    await h.call('sync_now', {});
+    expect(core.names('bluetooth_start'), hasLength(2));
+    expect(core.names('bluetooth_stop'), isEmpty);
+    expect((h.snapshot()['bluetooth'] as Map)['handle'], isNot(handle));
+    expect((h.snapshot()['bluetooth'] as Map)['active'], isTrue);
+    expect((h.snapshot()['bluetooth'] as Map)['error'], isNull);
+  });
 
   test('a malformed status answer is logged once per interval with the exception text', () async {
     var now = DateTime.utc(2026, 12, 8);

@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bluer::adv::{Advertisement, AdvertisementHandle};
 use bluer::gatt::local::{
     characteristic_control, service_control, Application, ApplicationHandle, Characteristic,
     CharacteristicControl, CharacteristicControlEvent, CharacteristicControlHandle,
@@ -40,8 +39,11 @@ use prns_core::interfaces::bluetooth_auto::{
 
 #[path = "linux_health.rs"]
 mod health;
-pub use health::BluerStatus;
+pub use health::{BluerHealth, BluerStatus};
 use health::ControlPlane;
+#[path = "linux_bluez.rs"]
+mod bluez;
+use bluez::{AdvertisementHandle, BluezEvent, BluezWatch};
 #[path = "linux_peer_lifecycle.rs"]
 mod peer_lifecycle;
 use peer_lifecycle::{
@@ -55,7 +57,6 @@ const GATT_FRAGMENT_PAYLOAD: usize = 180;
 const GATT_REASSEMBLY_CAP: usize = 600;
 const GATT_HALF_OPEN_TIMEOUT: Duration = super::runtime::HANDSHAKE_TIMEOUT;
 const DEVICE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
-const ADVERTISEMENT_CONSUMER_TTL: Duration = Duration::from_secs(60);
 
 const SCAN_STOP_POLL: Duration = Duration::from_millis(20);
 const SCAN_STOP_ATTEMPTS: usize = 25;
@@ -65,11 +66,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const L2CAP_UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_PLANE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const DISCOVERY_DEGRADED_AFTER: Duration = Duration::from_secs(15);
-const ADVERTISING_INTERVAL_MIN: Duration = Duration::from_millis(100);
-const ADVERTISING_INTERVAL_MAX: Duration = Duration::from_millis(150);
 
 const EATT_BLOCKED_REASON: &str = "BlueZ GATT Channels >1; set Channels=1";
 const PRNS_DEVICE_NAME: &str = "Prns";
+
+fn log_adapter_action(action: &str, reason: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "cache-log: bluetooth: {action} reason={reason}");
+}
 
 struct ResweepSchedule {
     due_at: Instant,
@@ -170,6 +174,7 @@ fn eatt_is_risky() -> bool {
 #[derive(Debug)]
 pub enum BluerError {
     Bluez(bluer::Error),
+    Dbus(dbus::Error),
     Io(std::io::Error),
     NoControlCharacteristic,
     NoColumbaIdentity,
@@ -191,6 +196,12 @@ pub enum BluerError {
 impl From<bluer::Error> for BluerError {
     fn from(error: bluer::Error) -> Self {
         BluerError::Bluez(error)
+    }
+}
+
+impl From<dbus::Error> for BluerError {
+    fn from(error: dbus::Error) -> Self {
+        Self::Dbus(error)
     }
 }
 
@@ -436,6 +447,8 @@ enum Observed {
         half: Half,
     },
     DiscoveryEnded,
+    Bluez(Option<BluezEvent>),
+    AdvertisementEnded(&'static str),
     GattServerEnded,
     L2capFailed(BluerError),
     DeviceAdded(Address),
@@ -446,8 +459,9 @@ enum Observed {
     },
     InboundSetupExpired(Address),
     AdapterEventsEnded,
-    AdapterChanged,
-    GattRetry,
+    AdapterPowered(bool),
+    RegistrationRetry,
+    BluezWatchRetry,
     Connected(Address, Result<BluerLink, BluerError>),
     Resweep,
     Idle,
@@ -489,99 +503,63 @@ impl RadioPower {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum AdvertisementRegistration<H = AdvertisementHandle> {
-    Unwanted,
-    Wanted,
-    Registered(H),
+struct AdapterState<A = AdvertisementHandle, G = ApplicationHandle> {
+    advertisement: Option<A>,
+    application: Option<G>,
+    connections: PeerConnections<{ BluerBackend::MAX_PEERS }>,
+    health: BluerStatus,
 }
 
-impl<H> AdvertisementRegistration<H> {
-    const fn new() -> Self {
-        Self::Unwanted
-    }
-
-    fn wants_airtime(&self) -> bool {
-        matches!(self, Self::Wanted | Self::Registered(_))
-    }
-
-    fn is_registered(&self) -> bool {
-        matches!(self, Self::Registered(_))
-    }
-
-    fn want(&mut self) {
-        if matches!(self, Self::Unwanted) {
-            *self = Self::Wanted;
-        }
-    }
-
-    fn register(&mut self, handle: H) {
-        if matches!(self, Self::Wanted | Self::Registered(_)) {
-            *self = Self::Registered(handle);
-        }
-    }
-
-    fn republish(&mut self) {
-        if matches!(self, Self::Registered(_)) {
-            *self = Self::Wanted;
-        }
-    }
-
-    fn stop(&mut self) {
-        *self = Self::Unwanted;
-    }
-}
-
-struct AdvertisementConsumers {
-    opened_at: HashMap<Address, Instant>,
-}
-
-impl AdvertisementConsumers {
-    fn new() -> Self {
+impl<A, G> Default for AdapterState<A, G> {
+    fn default() -> Self {
         Self {
-            opened_at: HashMap::new(),
+            advertisement: None,
+            application: None,
+            connections: PeerConnections::new(),
+            health: BluerStatus::default(),
         }
     }
+}
 
-    fn begin(&mut self, address: Address, now: Instant) -> bool {
-        if self.opened_at.contains_key(&address) || !can_admit_address(&self.opened_at, address) {
-            return false;
-        }
-        self.opened_at.insert(address, now);
-        true
+impl<A, G> AdapterState<A, G> {
+    fn peer_arrived(&mut self, address: Address, evidence: ServiceEvidence) -> bool {
+        self.connections.observe(address.0, evidence, Instant::now())
     }
 
-    fn prune(&mut self, now: Instant) {
-        self.opened_at
-            .retain(|_, opened_at| now.duration_since(*opened_at) < ADVERTISEMENT_CONSUMER_TTL);
+    fn peer_left(&mut self, address: Address) {
+        self.connections.retire(address.0);
     }
 
-    fn close(&mut self, address: Address) -> bool {
-        self.opened_at.remove(&address).is_some()
+    fn discovery_interrupted(&self) {
+        self.health.note(ControlPlane::Discovery, Err("BlueZ discovery stopped; retrying"));
     }
 
-    fn clear(&mut self) {
-        self.opened_at.clear();
+    fn advertisement_lost(&mut self, reason: &'static str) -> Option<A> {
+        self.health.note(ControlPlane::Advertising, Err(reason));
+        self.advertisement.take()
     }
 }
 
 pub struct BluerBackend {
-    health: BluerStatus,
+    state: AdapterState,
     adapter: Adapter,
     address: Address,
     address_type: AddressType,
     psm: Psm,
     identity: BleIdentity,
+    radio_requested: bool,
     radio_power: RadioPower,
     connecting: HashSet<Address>,
     active_links: ActiveLinkGenerations<Address>,
-    connections: PeerConnections<{ BluerBackend::MAX_PEERS }>,
     connects: FuturesUnordered<ConnectFuture>,
     pending: HashMap<Address, PendingHalves>,
     scan_enabled: bool,
     resweep_next: usize,
     resweep_schedule: ResweepSchedule,
-    adapter_events: Option<Pin<Box<dyn Stream<Item = AdapterEvent> + Send>>>,
+    adapter_events: Pin<Box<dyn Stream<Item = AdapterEvent> + Send>>,
+    bluez: BluezWatch,
+    bluez_watch_retry_at: Option<Instant>,
+    retired: bool,
     device_events: SelectAll<DeviceEventStream>,
     observed_devices: HashSet<Address>,
     discovery: Option<Pin<Box<dyn Stream<Item = AdapterEvent> + Send>>>,
@@ -598,30 +576,30 @@ pub struct BluerBackend {
     l2cap_acceptor: Option<tokio::task::JoinHandle<()>>,
     l2cap_failure: Option<oneshot::Receiver<BluerError>>,
     l2cap_router: Arc<std::sync::Mutex<AcceptRouter<SeqPacket>>>,
-    advertisement: AdvertisementRegistration,
-    advertisement_consumers: AdvertisementConsumers,
-    gatt_retry_at: Option<Instant>,
-    _application: Option<ApplicationHandle>,
+    advertising_requested: bool,
+    advertisement_reason: &'static str,
+    gatt_reason: &'static str,
+    registration_retry_at: Option<Instant>,
+    l2cap_retry_at: Option<Instant>,
     blocked: Option<&'static str>,
 }
 
 impl Drop for BluerBackend {
     fn drop(&mut self) {
-        self.health.reset(None);
-        if let Some(acceptor) = self.l2cap_acceptor.take() {
-            acceptor.abort();
-        }
+        self.state.health.retire("Bluetooth adapter session ended");
+        self.stop_radio_resources("Bluetooth session ended");
     }
 }
 
 impl BluerBackend {
     pub const MAX_PEERS: usize = 8;
 
-    pub fn status(&self) -> BluerStatus { self.health.clone() }
+    pub fn status(&self) -> BluerStatus { self.state.health.clone() }
 
     pub async fn open(psm: Psm, identity: BleIdentity) -> Result<Self, BluerError> {
         let session = Session::new().await?;
         let adapter = session.default_adapter().await?;
+        let bluez = BluezWatch::open(adapter.name()).await?;
         adapter.set_powered(true).await?;
         let address = adapter.address().await?;
         let address_type = adapter.address_type().await?;
@@ -640,22 +618,25 @@ impl BluerBackend {
             None
         };
         let mut backend = Self {
-            health: BluerStatus::default(),
+            state: AdapterState::default(),
             adapter,
             address,
             address_type,
             psm,
             identity,
+            radio_requested: false,
             radio_power: RadioPower::Off,
             connecting: HashSet::new(),
             active_links: ActiveLinkGenerations::new(),
-            connections: PeerConnections::new(),
             connects: FuturesUnordered::new(),
             pending: HashMap::new(),
             scan_enabled: false,
             resweep_next: 0,
             resweep_schedule: ResweepSchedule::new(Instant::now()),
-            adapter_events: Some(adapter_events),
+            adapter_events,
+            bluez,
+            bluez_watch_retry_at: None,
+            retired: false,
             device_events: SelectAll::new(),
             observed_devices: HashSet::new(),
             discovery: None,
@@ -672,10 +653,11 @@ impl BluerBackend {
             l2cap_acceptor: None,
             l2cap_failure: None,
             l2cap_router: Arc::new(std::sync::Mutex::new(AcceptRouter::new())),
-            advertisement: AdvertisementRegistration::new(),
-            advertisement_consumers: AdvertisementConsumers::new(),
-            gatt_retry_at: None,
-            _application: None,
+            advertising_requested: false,
+            advertisement_reason: "Bluetooth startup",
+            gatt_reason: "Bluetooth startup",
+            registration_retry_at: None,
+            l2cap_retry_at: None,
             blocked,
         };
         for address in backend.adapter.device_addresses().await? {
@@ -738,10 +720,8 @@ impl BluerBackend {
             {
                 continue;
             }
-            match recover_owned_device(&self.adapter, address).await {
-                Ok(()) => crate::diagnostic_log::debug!(
-                    "bluetooth: released stale Prns link {address} from the previous process generation"
-                ),
+            match recover_owned_device(&self.adapter, address, "stale link from previous session").await {
+                Ok(()) => {}
                 Err(error) => crate::diagnostic_log::warn!(
                     "bluetooth: stale Prns link {address} could not be released: {error:?}"
                 ),
@@ -796,18 +776,6 @@ impl BluerBackend {
         Some(rssi.clamp(i8::MIN as i16, i8::MAX as i16) as i8)
     }
 
-    fn advertisement() -> Advertisement {
-        Advertisement {
-            advertisement_type: bluer::adv::Type::Peripheral,
-            service_uuids: [uuid_of(BLE_SERVICE_UUID)].into_iter().collect(),
-            manufacturer_data: [(0xffff, vec![0x03, 0x00])].into_iter().collect(),
-            discoverable: Some(true),
-            min_interval: Some(ADVERTISING_INTERVAL_MIN),
-            max_interval: Some(ADVERTISING_INTERVAL_MAX),
-            ..Default::default()
-        }
-    }
-
     fn l2cap_security() -> Security {
         Security {
             level: SecurityLevel::Low,
@@ -826,49 +794,46 @@ impl BluerBackend {
         Ok(socket.listen(1)?)
     }
 
-    async fn reconcile_advertisement(&mut self) -> Result<(), BluerError> {
-        let result = self.try_reconcile_advertisement().await;
-        if result.is_err() {
-            self.health.note(ControlPlane::Advertising, Err("BlueZ advertising or GATT service unavailable; check Bluetooth service access"));
-        } else if self.advertisement.is_registered() {
-            self.health.note(ControlPlane::Advertising, Ok(()));
+    async fn reconcile_registrations(&mut self) {
+        if !self.radio_power.is_on() || !self.advertising_requested
+            || self.registration_retry_at.is_some_and(|at| Instant::now() < at)
+        {
+            return;
         }
-        result
-    }
-
-    async fn try_reconcile_advertisement(&mut self) -> Result<(), BluerError> {
-        if !self.radio_power.is_on() || !self.advertisement.wants_airtime() {
-            return Ok(());
-        }
-        if self.advertisement.is_registered() {
-            return Ok(());
-        }
-        if let Some(retry_at) = self.gatt_retry_at {
-            if Instant::now() < retry_at {
-                return Ok(());
+        self.registration_retry_at = None;
+        if self.state.application.is_none() {
+            match self.register_gatt().await {
+                Ok(()) => self.state.health.note(ControlPlane::Gatt, Ok(())),
+                Err(error) => {
+                    self.state.health.note(ControlPlane::Gatt, Err("BlueZ GATT service unavailable; retrying"));
+                    crate::diagnostic_log::warn!("bluetooth: GATT registration failed: {error:?}");
+                    self.gatt_reason = "retry after GATT registration failure";
+                    self.retry_registration();
+                    return;
+                }
             }
-            self.gatt_retry_at = None;
         }
-        self.ensure_gatt_server().await?;
-        let advertisement = self.adapter.advertise(Self::advertisement()).await?;
-        self.advertisement.register(advertisement);
-        self.gatt_retry_at = None;
-        crate::diagnostic_log::debug!(
-            "bluetooth: advertising Reticulum BLE, control PSM {:#x}, listener {}",
-            self.psm.get(),
-            if self.listener.is_some() {
-                "bound"
-            } else {
-                "unavailable"
-            },
-        );
-        Ok(())
+        if self.state.advertisement.is_none() {
+            match AdvertisementHandle::register(&self.bluez, uuid_of(BLE_SERVICE_UUID), self.advertisement_reason).await {
+                Ok(advertisement) => {
+                    self.state.advertisement = Some(advertisement);
+                    self.state.health.note(ControlPlane::Advertising, Ok(()));
+                }
+                Err(error) => {
+                    self.state.health.note(ControlPlane::Advertising, Err("BlueZ advertising unavailable; retrying"));
+                    crate::diagnostic_log::warn!("bluetooth: advertisement registration failed: {error:?}");
+                    self.advertisement_reason = "retry after advertisement registration failure";
+                    self.retry_registration();
+                }
+            }
+        }
     }
 
-    async fn ensure_gatt_server(&mut self) -> Result<(), BluerError> {
-        if self.control.is_some() {
-            return Ok(());
-        }
+    fn retry_registration(&mut self) {
+        self.registration_retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
+    }
+
+    async fn register_gatt(&mut self) -> Result<(), BluerError> {
         let (control, control_handle) = characteristic_control();
         let (data, data_handle) = characteristic_control();
         let (columba_rx, columba_rx_handle) = characteristic_control();
@@ -890,36 +855,42 @@ impl BluerBackend {
             }],
             ..Default::default()
         };
-        let application = self.adapter.serve_gatt_application(application).await?;
-
-        let (listener, l2cap_acceptor, l2cap_failure) = match self.bind_l2cap_listener() {
-            Ok(listener) => {
-                let listener = Arc::new(listener);
-                let (acceptor, failure) =
-                    spawn_l2cap_acceptor(Arc::clone(&listener), Arc::clone(&self.l2cap_router));
-                (Some(listener), Some(acceptor), Some(failure))
-            }
-            Err(error) => {
-                crate::diagnostic_log::warn!(
-                    "bluetooth: L2CAP listener unavailable: {error:?}; GATT floor only"
-                );
-                (None, None, None)
-            }
-        };
-
+        let reason = self.gatt_reason;
+        log_adapter_action("register GATT application", reason);
+        self.state.application = Some(self.adapter.serve_gatt_application(application).await?);
         self.control = Some(Box::pin(control));
         self.data_control = Some(Box::pin(data));
         self.columba_rx_control = Some(Box::pin(columba_rx));
         self.columba_tx_control = Some(Box::pin(columba_tx));
-        self.listener = listener;
-        self.l2cap_acceptor = l2cap_acceptor;
-        self.l2cap_failure = l2cap_failure;
-        self._application = Some(application);
+        if self.listener.is_none() {
+            self.start_l2cap_listener();
+        }
         Ok(())
     }
 
-    fn stop_gatt_server(&mut self) {
-        self._application = None;
+    fn start_l2cap_listener(&mut self) {
+        self.l2cap_retry_at = None;
+        match self.bind_l2cap_listener() {
+            Ok(listener) => {
+                let listener = Arc::new(listener);
+                let (acceptor, failure) =
+                    spawn_l2cap_acceptor(Arc::clone(&listener), Arc::clone(&self.l2cap_router));
+                self.listener = Some(listener);
+                self.l2cap_acceptor = Some(acceptor);
+                self.l2cap_failure = Some(failure);
+            }
+            Err(error) => crate::diagnostic_log::warn!(
+                "bluetooth: L2CAP listener unavailable: {error:?}; GATT floor only"
+            ),
+        }
+    }
+
+    fn stop_gatt_server(&mut self, reason: &'static str) {
+        if let Some(application) = self.state.application.take() {
+            log_adapter_action("unregister GATT application", reason);
+            drop(application);
+        }
+        self.gatt_reason = reason;
         self.control = None;
         self.data_control = None;
         self.columba_rx_control = None;
@@ -929,8 +900,10 @@ impl BluerBackend {
         self.pending_data.clear();
         self.awaiting_data_reader.clear();
         self.awaiting_data_writer.clear();
-        self.advertisement_consumers.clear();
-        self.connections.clear_pending();
+        self.state.connections.clear_pending();
+    }
+
+    fn stop_l2cap_listener(&mut self) {
         if let Some(acceptor) = self.l2cap_acceptor.take() {
             acceptor.abort();
         }
@@ -941,19 +914,33 @@ impl BluerBackend {
         self.listener = None;
     }
 
-    fn stop_radio_resources(&mut self) {
-        self.health.reset(None);
-        self.scan_enabled = false;
+    fn stop_advertisement(&mut self, reason: &'static str) {
+        if let Some(advertisement) = self.state.advertisement.take() {
+            advertisement.end(reason);
+        }
+        self.advertisement_reason = reason;
+    }
+
+    fn stop_radio_resources(&mut self, reason: &'static str) {
         self.discovery = None;
         self.discovery_health = DiscoveryHealth::default();
-        self.advertisement.stop();
-        self.stop_gatt_server();
+        self.stop_advertisement(reason);
+        self.stop_gatt_server(reason);
+        self.stop_l2cap_listener();
         self.connecting.clear();
         self.active_links.clear();
-        self.connections.clear();
+        self.state.connections.clear();
         self.connects = FuturesUnordered::new();
         self.resweep_next = 0;
-        self.gatt_retry_at = None;
+        self.registration_retry_at = None;
+        self.l2cap_retry_at = None;
+    }
+
+    fn retire(&mut self, reason: &'static str) {
+        self.retired = true;
+        self.radio_power = RadioPower::Off;
+        self.stop_radio_resources(reason);
+        self.state.health.retire(reason);
     }
 
     fn prune_half_open_gatt(&mut self, now: Instant) {
@@ -961,20 +948,19 @@ impl BluerBackend {
         self.pending_columba
             .retain(|_, pending| !pending.expired(now));
         self.pending_data.retain(|_, pending| !pending.expired(now));
-        self.advertisement_consumers.prune(now);
     }
 
-    async fn begin_physical_connection(&mut self, address: Address) -> bool {
+    async fn begin_physical_connection(&mut self, address: Address) {
         let evidence = if self.connecting.contains(&address) {
             ServiceEvidence::LocalDial
-        } else if self.connections.contains(address.0) {
+        } else if self.state.connections.contains(address.0) {
             ServiceEvidence::None // A previously admitted service connection.
         } else if self.advertises_our_service(address).await {
             ServiceEvidence::Advertisement
         } else {
             ServiceEvidence::None
         };
-        self.connections.observe(address.0, evidence, Instant::now())
+        self.state.peer_arrived(address, evidence);
     }
 
     fn begin_gatt_connection(&mut self, address: Address) -> bool {
@@ -983,51 +969,54 @@ impl BluerBackend {
         } else {
             ServiceEvidence::OwnGatt
         };
-        self.connections.observe(address.0, evidence, Instant::now())
+        self.state.peer_arrived(address, evidence)
     }
 
-    fn end_physical_connection(&mut self, address: Address) -> bool {
-        self.connections.retire(address.0);
-        self.clear_inbound_state(address)
+    fn end_physical_connection(&mut self, address: Address) {
+        self.state.peer_left(address);
+        self.clear_inbound_state(address);
     }
 
-    fn clear_inbound_state(&mut self, address: Address) -> bool {
+    fn clear_inbound_state(&mut self, address: Address) {
         self.pending.remove(&address);
         self.pending_columba.remove(&address);
         self.pending_data.remove(&address);
         self.awaiting_data_reader.remove(&address);
         self.awaiting_data_writer.remove(&address);
-        self.connections.complete(address.0);
+        self.state.connections.complete(address.0);
         if let Ok(mut router) = self.l2cap_router.lock() {
             router.cancel(&address);
         }
-        self.advertisement_consumers.close(address)
     }
 
-    fn recover_gatt_server(&mut self) {
-        self.health.note(ControlPlane::Advertising, Err("BlueZ GATT service stopped; reconnecting"));
-        let resume_advertising = self.advertisement.wants_airtime();
-        self.advertisement.stop();
-        self.stop_gatt_server();
-        if resume_advertising {
-            self.advertisement.want();
+    fn recover_gatt_server(&mut self, reason: &'static str) {
+        self.state.health.note(ControlPlane::Gatt, Err(reason));
+        self.stop_gatt_server(reason);
+        self.retry_registration();
+    }
+
+    fn recover_advertisement(&mut self, reason: &'static str) {
+        if let Some(advertisement) = self.state.advertisement_lost(reason) {
+            advertisement.end(reason);
         }
+        self.advertisement_reason = reason;
+        self.retry_registration();
     }
 
-    async fn republish_advertisement(&mut self) {
-        self.advertisement.republish();
-        if let Err(error) = self.reconcile_advertisement().await {
-            self.gatt_retry_at
-                .get_or_insert(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
-            crate::diagnostic_log::warn!(
-                "bluetooth: advertising restart after inbound connection failed: {error:?}"
-            );
-        }
-    }
-
-    async fn consume_advertisement(&mut self, address: Address) {
-        if self.advertisement_consumers.begin(address, Instant::now()) {
-            self.republish_advertisement().await;
+    async fn restore_bluez_watch(&mut self) {
+        match BluezWatch::open(self.adapter.name()).await {
+            Ok(watch) if watch.owner == self.bluez.owner => {
+                self.bluez = watch;
+                self.bluez_watch_retry_at = None;
+            }
+            Ok(_) => self.retire("org.bluez changed owner while monitoring was interrupted"),
+            Err(error) if error.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => {
+                self.retire("org.bluez left the system bus");
+            }
+            Err(error) => {
+                crate::diagnostic_log::warn!("bluetooth: could not restore BlueZ watch: {error}");
+                self.bluez_watch_retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
+            }
         }
     }
 
@@ -1055,10 +1044,10 @@ impl BluerBackend {
                     crate::diagnostic_log::debug!("bluetooth: scanning resumed");
                 }
                 self.discovery_health = DiscoveryHealth::default();
-                self.health.note(ControlPlane::Discovery, Ok(()));
+                self.state.health.note(ControlPlane::Discovery, Ok(()));
             }
             Err(error) => {
-                self.health.note(ControlPlane::Discovery, Err("BlueZ discovery unavailable; check Bluetooth service access"));
+                self.state.health.note(ControlPlane::Discovery, Err("BlueZ discovery unavailable; check Bluetooth service access"));
                 self.discovery_health.retry_at = Some(now + CONTROL_PLANE_RETRY_INTERVAL);
                 let failing_since = *self.discovery_health.failing_since.get_or_insert(now);
                 if !self.discovery_health.warned
@@ -1083,7 +1072,7 @@ impl BluerBackend {
         address: Address,
         half: Half,
     ) -> GattAdmission {
-        if self.active_links.contains(address) && !self.connections.pending(address.0) {
+        if self.active_links.contains(address) && !self.state.connections.pending(address.0) {
             return GattAdmission::ActiveLinkEventIgnored;
         }
         let pending = match protocol {
@@ -1196,7 +1185,7 @@ impl BluerBackend {
     }
 
     fn admit_data_half(&mut self, address: Address, half: Half) -> GattAdmission {
-        if self.active_links.contains(address) && !self.connections.pending(address.0) {
+        if self.active_links.contains(address) && !self.state.connections.pending(address.0) {
             return match half {
                 Half::Writer(writer) => match self.awaiting_data_writer.remove(&address) {
                     Some(pending) => match pending.sender.send(writer) {
@@ -1326,6 +1315,16 @@ async fn next_l2cap_failure(failure: Option<&mut oneshot::Receiver<BluerError>>)
     }
 }
 
+async fn next_advertisement_end(advertisement: Option<&mut AdvertisementHandle>) -> &'static str {
+    match advertisement {
+        Some(advertisement) => match (&mut advertisement.released).await {
+            Ok(()) => "BlueZ released the advertisement",
+            Err(_) => "advertisement D-Bus connection closed",
+        },
+        None => std::future::pending().await,
+    }
+}
+
 /// Only call this for a connection owned by this service. RemoveDevice clears
 /// bonding and trust along with the discovery cache, so retained or unreadable
 /// devices may only be disconnected. BlueZ disables incoming LE connections
@@ -1333,7 +1332,7 @@ async fn next_l2cap_failure(failure: Option<&mut oneshot::Receiver<BluerError>>)
 /// the existing cache-refresh recovery for confirmed unpaired/untrusted peers.
 /// https://github.com/bluez/bluez/blob/master/doc/org.bluez.Adapter.rst
 /// https://github.com/bluez/bluez/blob/master/doc/org.bluez.Device.rst
-async fn recover_owned_device(adapter: &Adapter, address: Address) -> Result<(), BluerError> {
+async fn recover_owned_device(adapter: &Adapter, address: Address, reason: &'static str) -> Result<(), BluerError> {
     async fn retention(device: &Device) -> DeviceRetention {
         DeviceRetention {
             paired: device.is_paired().await.ok(),
@@ -1346,8 +1345,10 @@ async fn recover_owned_device(adapter: &Adapter, address: Address) -> Result<(),
         // Re-read at the mutation boundary rather than reusing metadata from a
         // discovery or earlier connection. A newly paired/trusted peer wins.
         if before.may_remove() && may_remove_device(before, retention(&device).await) {
+            log_adapter_action("remove device", reason);
             adapter.remove_device(address).await?;
         } else {
+            log_adapter_action("disconnect device", reason);
             device.disconnect().await?;
         }
         Ok(())
@@ -1358,7 +1359,7 @@ async fn connect_link(adapter: Adapter, target: Address) -> Result<BluerLink, Bl
     let discovered = adapter.device(target)?;
     let peer_address_type = discovered.address_type().await?;
     crate::diagnostic_log::debug!("bluetooth: dialing {target} over LE ({peer_address_type:?})");
-    let _ = recover_owned_device(&adapter, target).await;
+    let _ = recover_owned_device(&adapter, target, "prepare outbound dial").await;
     await_scan_stopped(&adapter).await;
     let device = match adapter.connect_device(target, peer_address_type).await {
         Ok(device) => device,
@@ -1447,40 +1448,37 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
 
     async fn set_radio_mode(&mut self, mode: RadioMode) -> Result<(), BluerError> {
         let enabled = mode.is_on();
-        let power = RadioPower::from_enabled(enabled);
-        if self.radio_power == power {
-            return if enabled {
-                self.reconcile_advertisement().await
-            } else {
-                Ok(())
-            };
+        if self.retired || self.radio_requested == enabled {
+            return Ok(());
         }
+        self.radio_requested = enabled;
         if !enabled {
             self.radio_power = RadioPower::Off;
-            self.stop_radio_resources();
+            self.scan_enabled = false;
+            self.advertising_requested = false;
+            self.stop_radio_resources("Bluetooth radio disabled");
+            self.state.health.reset(None);
             crate::diagnostic_log::debug!("bluetooth: Linux BLE radio resources down");
             return Ok(());
         }
         if let Err(error) = self.adapter.set_powered(true).await {
-            self.health.reset(Some("Bluetooth adapter could not be powered; check Bluetooth service access"));
+            self.state.health.reset(Some("Bluetooth adapter could not be powered; check Bluetooth service access"));
             return Err(error.into());
         }
         self.release_stale_prns_links().await;
         self.radio_power = RadioPower::On;
-        self.health.note(ControlPlane::Radio, Ok(()));
+        self.state.health.note(ControlPlane::Radio, Ok(()));
         crate::diagnostic_log::debug!("bluetooth: Linux BLE radio resources up");
-        self.reconcile_advertisement().await
+        Ok(())
     }
 
     async fn set_advertising(&mut self, mode: AdvertisingMode) -> Result<(), BluerError> {
-        let enabled = mode.is_on();
-        if !enabled {
-            self.advertisement.stop();
-            crate::diagnostic_log::debug!("bluetooth: advertising off");
-            return Ok(());
+        // The portable policy requests Off at peer capacity and during discovery-group changes.
+        // Linux keeps the registration for the powered radio; peer admission still enforces capacity.
+        if mode.is_on() {
+            self.advertising_requested = true;
         }
-        self.advertisement.want();
-        self.reconcile_advertisement().await
+        Ok(())
     }
 
     async fn set_scanning(&mut self, mode: ScanningMode) -> Result<(), BluerError> {
@@ -1502,11 +1500,13 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
 
     async fn next_event(&mut self) -> BleEvent<BluerLink> {
         loop {
+            if self.retired {
+                return std::future::pending().await;
+            }
             self.prune_half_open_gatt(Instant::now());
-            if let Err(error) = self.reconcile_advertisement().await {
-                self.gatt_retry_at
-                    .get_or_insert(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
-                crate::diagnostic_log::warn!("bluetooth: advertising unavailable: {error:?}");
+            self.reconcile_registrations().await;
+            if self.radio_power.is_on() && self.l2cap_retry_at.is_some_and(|at| Instant::now() >= at) {
+                self.start_l2cap_listener();
             }
             let want_discovery =
                 self.radio_power.is_on() && self.scan_enabled && self.connecting.is_empty();
@@ -1518,22 +1518,29 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             }
             let observed = {
                 let discovery = self.discovery.as_mut();
-                let adapter_events = self.adapter_events.as_mut();
+                let adapter_events = &mut self.adapter_events;
+                let bluez_events = self.bluez.events.as_mut();
+                let advertisement = self.state.advertisement.as_mut();
                 let device_events = &mut self.device_events;
-                let connections = &self.connections;
+                let connections = &self.state.connections;
                 let control = self.control.as_mut();
                 let data_control = self.data_control.as_mut();
                 let columba_rx_control = self.columba_rx_control.as_mut();
                 let columba_tx_control = self.columba_tx_control.as_mut();
                 let l2cap_failure = self.l2cap_failure.as_mut();
                 let connects = &mut self.connects;
-                let gatt_retry_at = self.gatt_retry_at;
+                let registration_retry_at = self.registration_retry_at.filter(|_| self.radio_power.is_on());
+                let l2cap_retry_at = self.l2cap_retry_at.filter(|_| self.radio_power.is_on());
+                let bluez_watch_retry_at = self.bluez_watch_retry_at;
                 let resweep_at = self.resweep_schedule.due_at;
                 tokio::select! {
-                    event = next_or_pending(adapter_events) => match event {
+                    event = adapter_events.next() => match event {
                         Some(AdapterEvent::DeviceAdded(address)) => Observed::DeviceAdded(address),
                         Some(AdapterEvent::DeviceRemoved(address)) => Observed::DeviceRemoved(address),
-                        Some(AdapterEvent::PropertyChanged(_)) => Observed::AdapterChanged,
+                        Some(AdapterEvent::PropertyChanged(bluer::AdapterProperty::Powered(powered))) => {
+                            Observed::AdapterPowered(powered)
+                        }
+                        Some(AdapterEvent::PropertyChanged(_)) => Observed::Idle,
                         None => Observed::AdapterEventsEnded,
                     },
                     (address, event) = next_device_event(device_events) => match event {
@@ -1553,6 +1560,9 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                         Some(_) => Observed::Idle,
                         None => Observed::DiscoveryEnded,
                     },
+                    event = next_or_pending(bluez_events) => Observed::Bluez(event),
+                    () = retry_or_pending(bluez_watch_retry_at) => Observed::BluezWatchRetry,
+                    reason = next_advertisement_end(advertisement) => Observed::AdvertisementEnded(reason),
                     event = next_or_pending(control) => match event {
                         Some(CharacteristicControlEvent::Write(request)) => {
                             let address = request.device_address();
@@ -1615,7 +1625,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     },
                     (target, result) = next_connect(connects) => Observed::Connected(target, result),
                     failure = next_l2cap_failure(l2cap_failure) => Observed::L2capFailed(failure),
-                    () = retry_or_pending(gatt_retry_at) => Observed::GattRetry,
+                    () = retry_or_pending(registration_retry_at) => Observed::RegistrationRetry,
+                    () = retry_or_pending(l2cap_retry_at) => Observed::RegistrationRetry,
                     () = tokio::time::sleep_until(resweep_at.into()), if want_discovery => Observed::Resweep,
                 }
             };
@@ -1642,11 +1653,10 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     half,
                 } => {
                     if !self.begin_gatt_connection(address) { continue; }
-                    self.consume_advertisement(address).await;
                     self.prune_half_open_gatt(Instant::now());
                     match self.admit_greeting(protocol, address, half) {
                         GattAdmission::Ready(link) => {
-                            self.connections.complete(address.0);
+                            self.state.connections.complete(address.0);
                             let peer_rssi = self.peer_rssi(address).await;
                             crate::diagnostic_log::debug!("bluetooth: inbound link from {address}");
                             return BleEvent::LinkReady {
@@ -1656,7 +1666,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             };
                         }
                         GattAdmission::ActiveLinkUpdated => {
-                            self.connections.complete(address.0);
+                            self.state.connections.complete(address.0);
                         }
                         GattAdmission::Pending
                         | GattAdmission::ActiveLinkEventIgnored
@@ -1665,11 +1675,10 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 }
                 Observed::DataHalf { address, half } => {
                     if !self.begin_gatt_connection(address) { continue; }
-                    self.consume_advertisement(address).await;
                     self.prune_half_open_gatt(Instant::now());
                     match self.admit_data_half(address, half) {
                         GattAdmission::Ready(link) => {
-                            self.connections.complete(address.0);
+                            self.state.connections.complete(address.0);
                             let peer_rssi = self.peer_rssi(address).await;
                             crate::diagnostic_log::debug!("bluetooth: inbound link from {address}");
                             return BleEvent::LinkReady {
@@ -1679,7 +1688,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             };
                         }
                         GattAdmission::ActiveLinkUpdated => {
-                            self.connections.complete(address.0);
+                            self.state.connections.complete(address.0);
                         }
                         GattAdmission::Pending
                         | GattAdmission::ActiveLinkEventIgnored
@@ -1687,26 +1696,37 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     }
                 }
                 Observed::DiscoveryEnded => {
-                    self.health.note(ControlPlane::Discovery, Err("BlueZ discovery stopped; reconnecting"));
+                    self.state.discovery_interrupted();
                     let now = Instant::now();
                     self.discovery = None;
                     self.discovery_health.retry_at = Some(now + CONTROL_PLANE_RETRY_INTERVAL);
                     self.discovery_health.failing_since.get_or_insert(now);
                 }
-                Observed::GattServerEnded => {
-                    self.recover_gatt_server();
-                    self.gatt_retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
+                Observed::Bluez(Some(BluezEvent::OwnerLost)) => self.retire("org.bluez left the system bus"),
+                Observed::Bluez(None) => {
+                    self.bluez.events = None;
+                    self.bluez_watch_retry_at = Some(Instant::now());
                 }
+                Observed::BluezWatchRetry => self.restore_bluez_watch().await,
+                Observed::Bluez(Some(BluezEvent::AdapterRemoved)) | Observed::AdapterEventsEnded => {
+                    self.retire("Bluetooth adapter removed");
+                }
+                Observed::Bluez(Some(BluezEvent::AdvertisingManagerRemoved)) => {
+                    self.recover_advertisement("BlueZ advertising manager removed");
+                }
+                Observed::Bluez(Some(BluezEvent::GattManagerRemoved)) => {
+                    self.recover_gatt_server("BlueZ GATT manager removed");
+                }
+                Observed::AdvertisementEnded(reason) => self.recover_advertisement(reason),
+                Observed::GattServerEnded => self.recover_gatt_server("BlueZ GATT service stopped"),
                 Observed::L2capFailed(error) => {
                     crate::diagnostic_log::debug!("bluetooth: L2CAP accept loop ended: {error:?}");
-                    self.recover_gatt_server();
-                    self.gatt_retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
+                    self.stop_l2cap_listener();
+                    self.l2cap_retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
                 }
                 Observed::DeviceAdded(address) => match self.observe_device(address).await {
                     Ok(DeviceConnectionState::Connected) => {
-                        if self.begin_physical_connection(address).await {
-                            self.consume_advertisement(address).await;
-                        }
+                        self.begin_physical_connection(address).await;
                     }
                     Ok(DeviceConnectionState::Disconnected) => {}
                     Err(error) => crate::diagnostic_log::warn!(
@@ -1721,9 +1741,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     address,
                     state: DeviceConnectionState::Connected,
                 } => {
-                    if self.begin_physical_connection(address).await {
-                        self.consume_advertisement(address).await;
-                    }
+                    self.begin_physical_connection(address).await;
                 }
                 Observed::DeviceConnection {
                     address,
@@ -1732,32 +1750,24 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     self.end_physical_connection(address);
                 }
                 Observed::InboundSetupExpired(address) => {
-                    if self.connections.pending(address.0) {
+                    if self.state.connections.pending(address.0) {
                         self.end_physical_connection(address);
-                        match recover_owned_device(&self.adapter, address).await {
-                            Ok(()) => crate::diagnostic_log::warn!(
-                                "bluetooth: inbound GATT setup from {address} expired; stale physical link released"
-                            ),
+                        match recover_owned_device(&self.adapter, address, "inbound GATT setup expired").await {
+                            Ok(()) => {}
                             Err(error) => crate::diagnostic_log::warn!(
                                 "bluetooth: inbound GATT setup from {address} expired and could not be released: {error:?}"
                             ),
                         }
-                        self.republish_advertisement().await;
                     }
                 }
-                Observed::AdapterEventsEnded => {
-                    self.adapter_events = None;
-                    self.health.reset(Some("Bluetooth adapter or BlueZ service disconnected"));
-                }
-                Observed::AdapterChanged => {
-                    match self.adapter.is_powered().await {
-                        Ok(true) if self.radio_power.is_on() => self.health.note(ControlPlane::Radio, Ok(())),
-                        Ok(true) => {},
-                        Ok(false) => self.health.reset(Some("Bluetooth adapter is powered off")),
-                        Err(_) => self.health.reset(Some("Bluetooth adapter or BlueZ service unavailable")),
+                Observed::AdapterPowered(powered) => {
+                    if self.radio_requested {
+                        self.radio_power = RadioPower::from_enabled(powered);
+                        self.state.health.note(ControlPlane::Radio,
+                            if powered { Ok(()) } else { Err("Bluetooth adapter is powered off") });
                     }
                 }
-                Observed::GattRetry => self.gatt_retry_at = None,
+                Observed::RegistrationRetry => {}
                 Observed::Connected(target, result) => {
                     self.connecting.remove(&target);
                     match result {
@@ -1778,11 +1788,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             // this outbound attempt was waiting. Its ownership
                             // wins over the failed attempt's cleanup.
                             if self.active_links.may_clean_up_failed_dial(target) {
-                                let consumed_advertisement = self.end_physical_connection(target);
-                                let _ = recover_owned_device(&self.adapter, target).await;
-                                if consumed_advertisement {
-                                    self.republish_advertisement().await;
-                                }
+                                self.end_physical_connection(target);
+                                let _ = recover_owned_device(&self.adapter, target, "outbound dial failed").await;
                             }
                             return BleEvent::DialFailed {
                                 address: BleAddress::new(target.0),
@@ -1838,17 +1845,11 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 );
                 return;
             }
-            LinkClosure::Untracked if !was_connecting && !self.connections.contains(target.0) => return,
+            LinkClosure::Untracked if !was_connecting && !self.state.connections.contains(target.0) => return,
             _ => {}
         }
-        let consumed_advertisement = self.end_physical_connection(target);
-        let _ = recover_owned_device(&self.adapter, target).await;
-        if consumed_advertisement {
-            self.republish_advertisement().await;
-        }
-        crate::diagnostic_log::debug!(
-            "bluetooth: {target} link released; will re-sight if it returns"
-        );
+        self.end_physical_connection(target);
+        let _ = recover_owned_device(&self.adapter, target, "Reticulum link closed").await;
     }
 }
 
@@ -2530,40 +2531,55 @@ mod tests {
     }
 
     #[test]
-    fn an_inbound_connection_republishes_without_losing_advertising_demand() {
-        let mut state = AdvertisementRegistration::<u8>::new();
-        state.want();
-        state.register(7);
-        state.republish();
+    fn peer_arrival_departure_and_discovery_retry_keep_both_registrations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        assert_eq!(state, AdvertisementRegistration::Wanted);
-    }
+        struct Registration(Arc<AtomicUsize>);
+        impl Drop for Registration {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+        }
 
-    #[test]
-    fn advertisement_republishing_is_coalesced_by_inbound_address() {
-        let now = Instant::now();
-        let address = Address::new([0xAA; 6]);
-        let mut consumers = AdvertisementConsumers::new();
+        let advertisement_drops = Arc::new(AtomicUsize::new(0));
+        let gatt_drops = Arc::new(AtomicUsize::new(0));
+        let mut state = AdapterState {
+            advertisement: Some(Registration(advertisement_drops.clone())),
+            application: Some(Registration(gatt_drops.clone())),
+            ..Default::default()
+        };
+        let a = Address::new([1; 6]);
+        let b = Address::new([2; 6]);
+        for address in [a, b] {
+            assert!(state.peer_arrived(address, ServiceEvidence::OwnGatt));
+            state.connections.complete(address.0);
+        }
+        for part in [ControlPlane::Radio, ControlPlane::Gatt, ControlPlane::Advertising, ControlPlane::Discovery] {
+            state.health.note(part, Ok(()));
+        }
+        state.discovery_interrupted();
+        for _ in 0..10 {
+            let status = state.health.snapshot();
+            assert_eq!(status.discovery(), "retrying");
+            assert_eq!(status.gatt(), "ok");
+            assert_eq!(status.advertising(), "ok");
+            assert!(state.connections.contains(a.0));
+            assert!(state.connections.contains(b.0));
+        }
+        state.peer_left(a);
+        assert!(!state.connections.contains(a.0));
+        assert!(state.connections.contains(b.0));
+        let expiring = Address::new([3; 6]);
+        assert!(state.peer_arrived(expiring, ServiceEvidence::OwnGatt));
+        assert!(state.connections.pending(expiring.0));
+        state.peer_left(expiring);
+        assert_eq!(advertisement_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(gatt_drops.load(Ordering::SeqCst), 0);
 
-        let first = consumers.begin(address, now);
-        let duplicate = consumers.begin(address, now);
-        let closed = consumers.close(address);
-        let after_close = consumers.begin(address, now);
-        let duplicate_after_close = consumers.begin(address, now);
-        consumers.prune(now + ADVERTISEMENT_CONSUMER_TTL);
-        let after_timeout = consumers.begin(address, now + ADVERTISEMENT_CONSUMER_TTL);
-
-        assert_eq!(
-            [
-                first,
-                duplicate,
-                closed,
-                after_close,
-                duplicate_after_close,
-                after_timeout,
-            ],
-            [true, false, true, true, false, true],
-        );
+        drop(state.advertisement_lost("BlueZ released the advertisement"));
+        assert_eq!(advertisement_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(gatt_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(state.health.snapshot().gatt(), "ok");
+        assert_eq!(state.health.snapshot().advertising(), "retrying");
+        assert!(state.connections.contains(b.0));
     }
 
     #[test]
@@ -2584,19 +2600,6 @@ mod tests {
         ));
         assert!(!links.contains(address));
         assert!(matches!(links.close(address), LinkClosure::Untracked));
-    }
-
-    #[test]
-    fn advertising_interval_meets_the_recovery_boundary() {
-        let advertisement = BluerBackend::advertisement();
-
-        assert_eq!(
-            (advertisement.min_interval, advertisement.max_interval),
-            (
-                Some(ADVERTISING_INTERVAL_MIN),
-                Some(ADVERTISING_INTERVAL_MAX)
-            )
-        );
     }
 
     #[test]

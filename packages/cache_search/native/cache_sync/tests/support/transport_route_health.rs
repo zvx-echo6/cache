@@ -2,6 +2,41 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
+#[test]
+fn terminal_adapter_or_daemon_loss_retires_one_session_on_next_start() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Session {
+        handle: u64,
+        terminal_reason: Option<&'static str>,
+        retirements: Arc<AtomicUsize>,
+    }
+    impl Drop for Session {
+        fn drop(&mut self) { self.retirements.fetch_add(1, Ordering::SeqCst); }
+    }
+
+    for reason in ["Bluetooth adapter removed", "org.bluez left the system bus"] {
+        let retirements = Arc::new(AtomicUsize::new(0));
+        let mut slot = Some(Session {
+            handle: 1,
+            terminal_reason: None,
+            retirements: retirements.clone(),
+        });
+        let start = |slot: &mut Option<Session>| reuse_or_open_session(
+            slot,
+            |s| s.terminal_reason.is_some(),
+            |s| s.handle,
+            || Ok(Session { handle: 2, terminal_reason: None, retirements: retirements.clone() }),
+        ).unwrap();
+        assert_eq!(start(&mut slot), 1);
+        slot.as_mut().unwrap().terminal_reason = Some(reason);
+        assert_eq!(start(&mut slot), 2);
+        assert_eq!(start(&mut slot), 2);
+        assert_eq!(retirements.load(Ordering::SeqCst), 1);
+    }
+}
+
 struct Answer;
 impl Serve for Answer {
     fn pair_short(self: Arc<Self>, _: Vec<u8>) -> BoxFut<'static, Vec<u8>> { panic!("unexpected pairing") }

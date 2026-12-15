@@ -9,13 +9,17 @@ use cache_store::keys::SecretKey;
 use personal_rns::interfaces::bluetooth_auto::{BleIdentity, BlueZHost, Endpoint, LinkCapabilities, Psm, BLE_HW_MTU};
 use personal_rns::interfaces::{ConnectionState, InterfaceId, InterfaceKind, InterfaceStatus};
 use personal_rns::prelude::PrnsNodeHandle;
-use prns_interfaces_tokio::bluetooth_auto::{BluerBackend, BluerStatus, BluetoothAuto, BluetoothAutoStatus};
+use prns_interfaces_tokio::bluetooth_auto::{
+    BluerBackend, BluerHealth, BluerStatus, BluetoothAuto, BluetoothAutoStatus,
+};
 #[cfg(feature = "diagnostics")]
 use tracing::Instrument;
 
 const CONTROL_PSM: u16 = 0x0083; // Same control PSM as PRNS's Linux AutoBle host.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(12);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+const START_TIMEOUT_MESSAGE: &str =
+    "Bluetooth adapter did not become ready; check the BlueZ service and adapter access";
 
 pub struct LinuxSession {
     handle: u64,
@@ -34,6 +38,38 @@ struct State {
     adapter: Option<BluerStatus>,
     error: Option<String>,
     closed: bool,
+}
+
+pub struct LinuxHealth {
+    pub ready: bool,
+    pub terminal: bool,
+    pub message: Option<String>,
+    pub gatt: &'static str,
+    pub advertising: &'static str,
+    pub discovery: &'static str,
+}
+
+fn linux_health(
+    adapter: BluerHealth,
+    started: Instant,
+    now: Instant,
+    supervisor_up: bool,
+    startup_error: Option<String>,
+) -> LinuxHealth {
+    let deadline = started + START_TIMEOUT;
+    let timed_out = now >= deadline && adapter.first_ready_at.is_none_or(|at| at > deadline);
+    let terminal = adapter.terminal_reason.is_some() || timed_out;
+    let message = adapter.failure_reason().map(str::to_owned)
+        .or(startup_error)
+        .or_else(|| timed_out.then(|| START_TIMEOUT_MESSAGE.to_owned()));
+    LinuxHealth {
+        ready: !terminal && supervisor_up && adapter.ready(),
+        terminal,
+        message,
+        gatt: if terminal { "failed" } else { adapter.gatt() },
+        advertising: if terminal { "failed" } else { adapter.advertising() },
+        discovery: if terminal { "failed" } else { adapter.discovery() },
+    }
 }
 
 impl LinuxSession {
@@ -123,20 +159,16 @@ impl LinuxSession {
     }
 
     /// Ready means a usable host adapter, even before a peer arrives. Peer authentication is reported by the sync engine.
-    pub fn ready(&self) -> Option<bool> {
+    pub fn health(&self) -> LinuxHealth {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(!state.closed && state.adapter.as_ref().is_some_and(BluerStatus::ready)
-            && state.status.as_ref().is_some_and(|s| matches!(s.connection(),
-                ConnectionState::Connected | ConnectionState::Degraded | ConnectionState::Disconnected)))
-    }
-
-    pub fn error(&self) -> Option<String> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.error.clone()
-            .or_else(|| state.status.as_ref().and_then(InterfaceStatus::failure_reason).map(str::to_owned))
-            .or_else(|| state.adapter.as_ref().and_then(BluerStatus::failure_reason).map(str::to_owned))
-            .or_else(|| (self.started.elapsed() >= START_TIMEOUT && !state.adapter.as_ref().is_some_and(BluerStatus::ready))
-                .then(|| "Bluetooth adapter did not become ready; check the BlueZ service and adapter access".to_owned()))
+        let adapter = state.adapter.as_ref().map_or_else(BluerHealth::default, BluerStatus::snapshot);
+        let supervisor_up = !state.closed && state.status.as_ref().is_some_and(|s| matches!(
+            s.connection(), ConnectionState::Connected | ConnectionState::Degraded | ConnectionState::Disconnected
+        ));
+        let startup_error = state.error.clone().or_else(|| {
+            state.status.as_ref().and_then(InterfaceStatus::failure_reason).map(str::to_owned)
+        });
+        linux_health(adapter, self.started, Instant::now(), supervisor_up, startup_error)
     }
 
     #[cfg(feature = "internal-acceptance")]
@@ -182,10 +214,10 @@ mod tests {
         let before = node.handle.interfaces().len();
         let session = LinuxSession::attach_with(&node, &key, |_, _| async { Err("D-Bus access denied".to_owned()) }).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while session.error().is_none() { tokio::task::yield_now().await; }
+            while session.health().message.is_none() { tokio::task::yield_now().await; }
         }).await.unwrap();
-        assert_eq!(session.ready(), Some(false));
-        assert_eq!(session.error().as_deref(), Some("D-Bus access denied"));
+        assert!(!session.health().ready);
+        assert_eq!(session.health().message.as_deref(), Some("D-Bus access denied"));
         assert!(super::super::android_bridge(session.handle()).is_none());
         assert_eq!(node.handle.interfaces().len(), before, "a failed adapter leaves the rest of the node alone");
         assert_eq!(session.peers(), 0);
@@ -196,13 +228,13 @@ mod tests {
         let key = SecretKey::generate();
         let node = node(&key).await;
         let pending = LinuxSession::attach_with(&node, &key, |_, _| std::future::pending()).unwrap();
-        assert_eq!(pending.error(), None);
-        assert_ne!(pending.ready(), Some(true));
+        assert_eq!(pending.health().message, None);
+        assert!(!pending.health().ready);
         let failed = LinuxSession::attach_with(&node, &key, |_, _| async { Err("no adapter".to_owned()) }).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while failed.error().is_none() { tokio::task::yield_now().await; }
+            while failed.health().message.is_none() { tokio::task::yield_now().await; }
         }).await.unwrap();
-        assert_ne!(failed.ready(), Some(true));
+        assert!(!failed.health().ready);
         assert_ne!(failed.handle(), pending.handle());
     }
 
@@ -231,6 +263,103 @@ mod tests {
         }).await.unwrap();
         let replacement = LinuxSession::attach_with(&node, &key, |_, _| async { Err("no adapter".to_owned()) }).unwrap();
         assert_ne!(first_handle, replacement.handle());
-        assert_eq!(replacement.ready(), Some(false));
+        assert!(!replacement.health().ready);
+    }
+
+    #[test]
+    fn the_deadline_only_applies_to_the_first_successful_startup() {
+        let started = Instant::now();
+        let deadline = started + START_TIMEOUT;
+        let late = deadline + Duration::from_secs(1);
+        let mut adapter = BluerHealth::default();
+        assert!(!linux_health(adapter, started, started, false, None).terminal);
+        assert!(linux_health(adapter, started, deadline, false, None).terminal);
+        adapter.first_ready_at = Some(late);
+        assert!(linux_health(adapter, started, late, true, None).terminal);
+        adapter.first_ready_at = Some(started);
+        let degraded = linux_health(adapter, started, late, true, None);
+        assert!(!degraded.ready);
+        assert!(!degraded.terminal);
+        adapter.terminal_reason = Some("org.bluez exited");
+        assert!(linux_health(adapter, started, late, true, None).terminal);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_linux_session_reads_keep_two_connected_peer_interfaces() {
+        use personal_rns::interfaces::bluetooth_auto::{
+            AdvertisingMode, AndroidHost, BleAddress, BleBackend, BleEvent, BleLink, BleSink,
+            BleSource, Control, DialOutcome, L2capPlan, PeerDiscoveryGroups, PeerProtocol,
+        };
+
+        struct IdleLink;
+        impl BleSource for IdleLink {
+            type Error = std::io::Error;
+            async fn recv_frame(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+        impl BleSink for IdleLink {
+            type Error = std::io::Error;
+            async fn send_frame(&mut self, _: &[u8]) -> std::io::Result<()> { Ok(()) }
+        }
+
+        struct InboundPeer(u8);
+        impl BleLink for InboundPeer {
+            type Error = std::io::Error;
+            type Source = IdleLink;
+            type Sink = IdleLink;
+
+            fn peer_protocol(&self) -> PeerProtocol { PeerProtocol::Native }
+            fn address(&self) -> BleAddress { BleAddress::new([self.0; 6]) }
+            async fn control_send(&mut self, _: &Control) -> std::io::Result<()> { Ok(()) }
+            async fn control_recv(&mut self) -> std::io::Result<Control> {
+                Ok(Control::Hello {
+                    identity: BleIdentity::new([self.0; 16]),
+                    endpoint: Endpoint::Android(AndroidHost::Android),
+                    capabilities: LinkCapabilities { l2cap: None, link_mtu: 512 },
+                    peer_rssi: None,
+                    discovery_groups: PeerDiscoveryGroups::LegacyReticulum,
+                })
+            }
+            async fn upgrade(&mut self, _: &L2capPlan) -> std::io::Result<()> {
+                unreachable!("the fixture uses the GATT data path")
+            }
+            fn into_data(self) -> (IdleLink, IdleLink) { (IdleLink, IdleLink) }
+        }
+
+        struct InboundPeers(std::array::IntoIter<u8, 2>);
+        impl BleBackend<8> for InboundPeers {
+            type Error = std::io::Error;
+            type Link = InboundPeer;
+
+            async fn set_advertising(&mut self, _: AdvertisingMode) -> std::io::Result<()> { Ok(()) }
+            async fn next_event(&mut self) -> BleEvent<InboundPeer> {
+                match self.0.next() {
+                    Some(id) => BleEvent::Inbound(InboundPeer(id)),
+                    None => std::future::pending().await,
+                }
+            }
+            async fn dial(&mut self, _: BleAddress) -> DialOutcome { DialOutcome::UnknownPeer }
+        }
+
+        let key = SecretKey::generate();
+        let node = node(&key).await;
+        let session = LinuxSession::attach_with(&node, &key, |_, _| std::future::pending()).unwrap();
+        let _supervisor = node.handle.supervise(BluetoothAuto::<_, 8>::new(
+            InboundPeers([1, 2].into_iter()),
+            BleIdentity::new([3; 16]),
+            Endpoint::BlueZ(BlueZHost::Linux),
+            LinkCapabilities { l2cap: None, link_mtu: 512 },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.peers() != 2 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let handle = session.handle();
+        for _ in 0..10 {
+            assert_eq!(session.health().discovery, "retrying");
+            assert!(!session.health().terminal);
+            assert_eq!(session.handle(), handle);
+            assert_eq!(session.peers(), 2);
+        }
     }
 }

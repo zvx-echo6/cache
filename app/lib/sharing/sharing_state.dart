@@ -1655,6 +1655,7 @@ class _WebDriver implements SharingDriver {
       supported: hostBluetooth,
       enabled: hostBluetooth && bluetooth['enabled'] == true,
       active: hostBluetooth && bluetooth['active'] == true,
+      healthMessage: bluetooth['health_message'] is String ? bluetooth['health_message'] as String : null,
       error: bluetooth['error'] is String ? bluetooth['error'] as String : null,
     ) : const BluetoothStatus();
     s._drainNow();

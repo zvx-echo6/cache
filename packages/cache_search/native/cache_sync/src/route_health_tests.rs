@@ -2,6 +2,30 @@
 use super::*;
 use crate::transport::{Ask,BoxFut,BoxStream,FetchEvent};
 use std::cell::RefCell;
+
+#[test]
+fn bluetooth_status_reports_degraded_parts_with_the_same_handle_and_two_peers() {
+    use crate::runtime_tests::{engine_with_adapter, TestAdapter};
+
+    for part in ["discovery", "advertising"] {
+        let (_dir, engine) = engine_with_adapter(TestAdapter { degraded: Some(part) });
+        let handle = engine.call("bluetooth_start", &json!({})).unwrap()["handle"].clone();
+        for _ in 0..10 {
+            let status = engine.call("bluetooth_status", &json!({})).unwrap();
+            assert_eq!(status["handle"], handle);
+            assert_eq!(status["peers"], 2);
+            assert_eq!(status["ready"], false);
+            assert_eq!(status["terminal"], false);
+            assert_eq!(status["gatt"], "ok");
+            assert_eq!(status[part], "retrying");
+            assert!(status["health_message"].is_string());
+            assert!(status.get("error").is_none());
+        }
+        assert_eq!(engine.call("bluetooth_start", &json!({})).unwrap()["handle"], handle);
+        engine.close();
+    }
+}
+
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
 struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
