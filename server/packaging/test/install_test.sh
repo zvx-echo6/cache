@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for install.sh, with no root and nothing of the real system touched: every path install.sh uses is under a fresh
 # temporary root (through its CACHE_INSTALL_* variables), and the commands that would change the system (systemctl, useradd,
-# groupadd, runuser, chown, install, getent, id) are stubs placed first on PATH. The stubs log their calls, and they stop the
+# groupadd, runuser, chown, install, mv, getent, id) are stubs placed first on PATH. The stubs log their calls, and they stop the
 # test if they are handed a path outside the temporary root.
 #
 #   sh server/packaging/test/install_test.sh            (or dash, bash)
@@ -76,17 +76,36 @@ EOF
     }
     stub id 'if [ "$1" = -u ]; then echo 0; else exec /usr/bin/id "$@"; fi'
     stub systemctl '
+inside "$CACHE_INSTALL_UNIT" "$CACHE_INSTALL_DATA" "$CACHE_INSTALL_BLUETOOTH_DROPIN" "$CACHE_INSTALL_BLUETOOTH_ROOT"
 d=absent; [ -f "$CACHE_INSTALL_UNIT.d/person.conf" ] && d=$(grep "^User=" "$CACHE_INSTALL_UNIT.d/person.conf")
 log "systemctl $* [dropin $d]"
 case "$1" in
+    show)
+        case "$*" in
+            "show -p ExecStart --value bluetooth.service")
+                [ -f "$R/fake/bluetooth-exec-start" ] || exit 1
+                cat "$R/fake/bluetooth-exec-start" ;;
+            "show -p FragmentPath --value bluetooth.service")
+                fragment=$(cat "$R/fake/bluetooth-fragment-path" 2>/dev/null) || exit 1
+                inside "$fragment"
+                printf "%s\n" "$fragment" ;;
+            *) exit 2 ;;
+        esac ;;
     start | restart)
-        if [ -n "${STUB_FLIP_IDENTITY:-}" ] && [ -f "$CACHE_INSTALL_DATA/sync/identity.key" ]; then
+        if [ "$2" = cache ] && [ -n "${STUB_FLIP_IDENTITY:-}" ] && [ -f "$CACHE_INSTALL_DATA/sync/identity.key" ]; then
             printf "a new key" >"$CACHE_INSTALL_DATA/sync/identity.key"
         fi ;;
     is-active) [ -z "${STUB_INACTIVE:-}" ] || exit 3 ;;
 esac
 exit 0'
     stub chown 'inside "$@"; log "chown $*"'
+    stub mv '
+inside "$@"
+if [ "${3:-}" = "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]; then
+    log "mv Bluetooth drop-in"
+    [ -z "${STUB_BLUETOOTH_WRITE_FAIL:-}" ] || exit 1
+fi
+exec /usr/bin/mv "$@"'
     stub update-desktop-database 'inside "$@"; log "update-desktop-database $*"'
     stub runuser 'inside "$@"; log "runuser $*"; while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
     stub groupadd 'log "groupadd $*"; for n; do :; done; echo "$n:x:'"$ME_GID"':" >>"$R/fake/group"'
@@ -138,8 +157,13 @@ EOF
     CACHE_INSTALL_ETC=$R/etc/cache-app
     CACHE_INSTALL_LOGIN_DEFS=$R/fake/login.defs
     CACHE_INSTALL_APPLICATIONS=$R/usr/local/share/applications
+    CACHE_INSTALL_BLUETOOTH_DROPIN=$R/etc/systemd/system/bluetooth.service.d/50-cache-no-battery.conf
+    CACHE_INSTALL_BLUETOOTH_ROOT=$R/fake
     export CACHE_INSTALL_OPT CACHE_INSTALL_DATA CACHE_INSTALL_UNIT CACHE_INSTALL_ETC CACHE_INSTALL_LOGIN_DEFS CACHE_INSTALL_APPLICATIONS
-    for p in "$CACHE_INSTALL_OPT" "$CACHE_INSTALL_DATA" "$CACHE_INSTALL_UNIT" "$CACHE_INSTALL_ETC" "$CACHE_INSTALL_LOGIN_DEFS" "$CACHE_INSTALL_APPLICATIONS"; do
+    export CACHE_INSTALL_BLUETOOTH_DROPIN CACHE_INSTALL_BLUETOOTH_ROOT
+    for p in "$CACHE_INSTALL_OPT" "$CACHE_INSTALL_DATA" "$CACHE_INSTALL_UNIT" "$CACHE_INSTALL_ETC" \
+             "$CACHE_INSTALL_LOGIN_DEFS" "$CACHE_INSTALL_APPLICATIONS" "$CACHE_INSTALL_BLUETOOTH_DROPIN" \
+             "$CACHE_INSTALL_BLUETOOTH_ROOT"; do
         case $(realpath -m -- "$p") in "$R"/*) ;; *) echo "install_test.sh: $p is outside the test root" >&2; exit 2 ;; esac
     done
     mkdir -p "$(dirname "$CACHE_INSTALL_UNIT")" "$R/usr"
@@ -245,7 +269,9 @@ with_sudo() { # with_sudo <account> <command...>: as if run through sudo by <acc
 }
 # An install.sh that does not take its paths from CACHE_INSTALL_* would work on the real /opt, /var/lib and /etc: never run it.
 takes_test_paths() {
-    for v in OPT DATA UNIT ETC LOGIN_DEFS APPLICATIONS; do grep -q "\${CACHE_INSTALL_$v:-" "$INSTALL_SH" || return 1; done
+    for v in OPT DATA UNIT ETC LOGIN_DEFS APPLICATIONS BLUETOOTH_DROPIN BLUETOOTH_ROOT; do
+        grep -q "\${CACHE_INSTALL_$v:-" "$INSTALL_SH" || return 1
+    done
 }
 refuse_unsafe() {
     takes_test_paths && return 1
@@ -323,7 +349,7 @@ start_case() {
     CASE=$1
     echo "case $1: $2"
     new_root "case$1"
-    unset SUDO_USER DOAS_USER PKEXEC_UID STUB_FLIP_IDENTITY STUB_INACTIVE 2>/dev/null || true
+    unset SUDO_USER DOAS_USER PKEXEC_UID STUB_FLIP_IDENTITY STUB_INACTIVE STUB_BLUETOOTH_WRITE_FAIL 2>/dev/null || true
 }
 end_case() {
     check "no stub was handed a path outside the test root" no_guard_hit
@@ -817,6 +843,257 @@ check "the entry problem is identified" has 'desktop entry is not a Cache entry'
 check "the installation is unchanged" [ "$(installed_state)" = "$INSTALLED_BEFORE" ]
 check "no service command runs" not_logged '^systemctl'
 end_case "$f0"
+
+bluetooth_live() { # bluetooth_live <path> [arguments as displayed by systemctl]
+    printf '{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' \
+        "$1" "$*" >"$R/fake/bluetooth-exec-start"
+}
+make_bluetooth_daemon() {
+    daemon_file=$CACHE_INSTALL_BLUETOOTH_ROOT$1
+    mkdir -p "$(dirname "$daemon_file")"
+    : >"$daemon_file"
+    chmod 755 "$daemon_file"
+}
+make_bluetooth_fragment_path() {
+    bluetooth_fragment=$R/usr/lib/systemd/system/bluetooth.service
+    mkdir -p "$(dirname "$bluetooth_fragment")"
+    printf '%s\n' "$bluetooth_fragment" >"$R/fake/bluetooth-fragment-path"
+}
+bluetooth_exec_is() {
+    grep -Fqx "ExecStart=$*" "$CACHE_INSTALL_BLUETOOTH_DROPIN"
+}
+bluetooth_restart='^systemctl restart bluetooth\.service \['
+bluetooth_show_exec='^systemctl show -p ExecStart --value bluetooth\.service \['
+bluetooth_show_fragment='^systemctl show -p FragmentPath --value bluetooth\.service \['
+bluetooth_notice='Restarting Bluetooth; connected Bluetooth devices will reconnect.'
+reload_count() {
+    [ "$(grep -c '^systemctl daemon-reload \[' "$R/calls.log")" -eq "$1" ]
+}
+bluetooth_notice_count() {
+    [ "$(tr -d '\r' <"$R/out" | grep -Fxc "$bluetooth_notice")" -eq "$1" ]
+}
+check_bluetooth_restart() {
+    check "Bluetooth is restarted once" [ "$(grep -c "$bluetooth_restart" "$R/calls.log")" -eq 1 ]
+    check "systemd is reloaded immediately before the Bluetooth restart" \
+        [ "$(tail -n 2 "$R/calls.log" | head -n 1 | cut -d ' ' -f 1-2)" = 'systemctl daemon-reload' ]
+    check "the reconnect notice is printed once" bluetooth_notice_count 1
+}
+check_bluetooth_unchanged() {
+    check "only the expected systemd reloads occur" reload_count "$1"
+    check "Bluetooth is not restarted" not_logged "$bluetooth_restart"
+    check "there is no reconnect notice" bluetooth_notice_count 0
+}
+check_bluetooth_warning() {
+    check "one warning describes the Bluetooth problem" [ "$(grep -Fc "Cache Bluetooth: warning: $1" "$R/out")" -eq 1 ]
+    check "there are no other Bluetooth warnings" [ "$(grep -c '^Cache Bluetooth: warning:' "$R/out")" -eq 1 ]
+}
+
+f0=$FAIL
+start_case 31 "a first install uses Fedora's live Bluetooth command and keeps its arguments"
+fedora_bluetooth=/usr/libexec/bluetooth/bluetoothd
+make_bluetooth_daemon "$fedora_bluetooth"
+bluetooth_live "$fedora_bluetooth" --experimental '--configfile="/etc/bluetooth/desktop config.conf"'
+make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+with_sudo alice run_tty "$R/new.tgz"
+check "the install succeeds" rc_ok
+check "the live command was queried" logged "$bluetooth_show_exec"
+check "the Fedora path and arguments are kept" bluetooth_exec_is "$fedora_bluetooth" --experimental \
+    '--configfile="/etc/bluetooth/desktop config.conf"' --noplugin=battery
+check "the drop-in clears ExecStart first" [ "$(grep '^ExecStart=' "$CACHE_INSTALL_BLUETOOTH_DROPIN" | head -n 1)" = 'ExecStart=' ]
+check "the drop-in targets the service section" grep -Fqx '[Service]' "$CACHE_INSTALL_BLUETOOTH_DROPIN"
+check "the Cache comment lists the manual undo steps" grep -q \
+    '^# Written by Cache .*delete this file, run sudo systemctl daemon-reload, then run sudo systemctl restart bluetooth\.$' \
+    "$CACHE_INSTALL_BLUETOOTH_DROPIN"
+check "one extra systemd reload applies the drop-in" reload_count 2
+check_bluetooth_restart
+end_case "$f0"
+
+f0=$FAIL
+start_case 32 "an unchanged active drop-in survives reinstall without an extra reload or restart"
+debian_bluetooth=/usr/lib/bluetooth/bluetoothd
+make_bluetooth_daemon "$debian_bluetooth"
+old_layout
+make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+bluetooth_live "$debian_bluetooth" --debug
+with_sudo alice run "$R/new.tgz"
+check "the Debian install succeeds" rc_ok
+check "the Debian path and argument are kept" bluetooth_exec_is "$debian_bluetooth" --debug --noplugin=battery
+check_bluetooth_restart
+cp "$CACHE_INSTALL_BLUETOOTH_DROPIN" "$R/bluetooth.before"
+bluetooth_inode=$(stat -c %i "$CACHE_INSTALL_BLUETOOTH_DROPIN")
+: >"$R/calls.log"
+bluetooth_live "$debian_bluetooth" --debug --noplugin=battery
+run "$R/new.tgz"
+check "reinstall succeeds" rc_ok
+check "the drop-in is unchanged" cmp -s "$R/bluetooth.before" "$CACHE_INSTALL_BLUETOOTH_DROPIN"
+check "the drop-in was not replaced" [ "$(stat -c %i "$CACHE_INSTALL_BLUETOOTH_DROPIN")" = "$bluetooth_inode" ]
+check_bluetooth_unchanged 1
+
+: >"$R/calls.log"
+bluetooth_live "$debian_bluetooth" --experimental --noplugin=battery
+run --repair
+check "repair succeeds with changed live arguments" rc_ok
+check "repair rewrites the command once without duplicating battery" bluetooth_exec_is "$debian_bluetooth" --experimental --noplugin=battery
+check "one extra systemd reload applies the change" reload_count 2
+check_bluetooth_restart
+end_case "$f0"
+
+for bluetooth_option in --noplugin=a2dp '-P a2dp'; do
+    f0=$FAIL
+    start_case "33-${bluetooth_option%%[ =]*}" "an existing $bluetooth_option exclusion is merged in place"
+    old_layout
+    make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+    make_bluetooth_daemon "$debian_bluetooth"
+    bluetooth_live "$debian_bluetooth" --debug "$bluetooth_option" --experimental
+    with_sudo alice run "$R/new.tgz"
+    check "the install succeeds" rc_ok
+    check "the command has one merged exclusion option" bluetooth_exec_is "$debian_bluetooth" --debug --noplugin=a2dp,battery --experimental
+    check_bluetooth_restart
+    end_case "$f0"
+done
+
+f0=$FAIL
+start_case 34 "the system already excludes the battery plugin"
+old_layout
+make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+make_bluetooth_daemon "$debian_bluetooth"
+bluetooth_live "$debian_bluetooth" --noplugin=a2dp,battery,input
+with_sudo alice run "$R/new.tgz"
+check "the install succeeds" rc_ok
+check "no override is created" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+check_bluetooth_unchanged 1
+end_case "$f0"
+
+for bluetooth_unavailable in missing failed; do
+    f0=$FAIL
+    start_case "35-$bluetooth_unavailable" "the Bluetooth unit's ExecStart is $bluetooth_unavailable"
+    old_layout
+    make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+    [ "$bluetooth_unavailable" != missing ] || : >"$R/fake/bluetooth-exec-start"
+    with_sudo alice run "$R/new.tgz"
+    check "the install succeeds" rc_ok
+    check "no override is created" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+    check "the skipped setting is reported once" [ "$(grep -c '^Cache Bluetooth: .*Skipping the battery setting\.$' "$R/out")" -eq 1 ]
+    check_bluetooth_unchanged 1
+    end_case "$f0"
+done
+
+f0=$FAIL
+start_case 36 "a failed Bluetooth drop-in write leaves Cache installed"
+old_layout
+make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+make_bluetooth_daemon "$debian_bluetooth"
+bluetooth_live "$debian_bluetooth"
+export STUB_BLUETOOTH_WRITE_FAIL=1
+with_sudo alice run "$R/new.tgz"
+check "the install succeeds" rc_ok
+check "the drop-in rename was attempted" logged '^mv Bluetooth drop-in$'
+check "the drop-in was not written" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+check "the temporary file was removed" \
+    [ -z "$(find "$(dirname "$CACHE_INSTALL_BLUETOOTH_DROPIN")" -name '.cache-no-battery.*' -print)" ]
+check_bluetooth_warning 'the Cache Bluetooth drop-in could not be installed.'
+check_bluetooth_unchanged 1
+end_case "$f0"
+
+for daemon_status in missing non-executable; do
+    f0=$FAIL
+    start_case "37-$daemon_status" "the configured daemon is $daemon_status"
+    old_layout
+    make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+    bluetooth_live "$debian_bluetooth"
+    if [ "$daemon_status" = non-executable ]; then
+        make_bluetooth_daemon "$debian_bluetooth"
+        chmod 644 "$CACHE_INSTALL_BLUETOOTH_ROOT$debian_bluetooth"
+    fi
+    with_sudo alice run "$R/new.tgz"
+    check "the install succeeds" rc_ok
+    check "the drop-in was not written" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+    check_bluetooth_warning "$debian_bluetooth is missing or not executable."
+    check_bluetooth_unchanged 1
+    end_case "$f0"
+done
+
+install_with_bluetooth_dropin() {
+    old_layout
+    make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+    make_bluetooth_daemon "$debian_bluetooth"
+    bluetooth_live "$debian_bluetooth" --debug
+    with_sudo alice run "$R/new.tgz"
+    check "the install succeeds" rc_ok
+    check "Cache owns a drop-in for the old path" bluetooth_exec_is "$debian_bluetooth" --debug --noplugin=battery
+    : >"$R/calls.log"
+    bluetooth_live "$debian_bluetooth" --debug --noplugin=battery
+    make_bluetooth_fragment_path
+}
+
+f0=$FAIL
+start_case 38 "the vendor fragment changes the daemon path under an owned drop-in"
+install_with_bluetooth_dropin
+make_bluetooth_daemon "$fedora_bluetooth"
+cat >"$bluetooth_fragment" <<EOF
+[Service]
+ExecStart=$debian_bluetooth --debug
+ExecStart=
+ExecStart=$debian_bluetooth --compat
+ExecStart=$fedora_bluetooth -P a2dp \\
+    --experimental
+[Install]
+ExecStart=$debian_bluetooth
+EOF
+run --repair
+check "repair succeeds" rc_ok
+check "the fragment path is queried" logged "$bluetooth_show_fragment"
+check "the active override is not queried for ExecStart" not_logged "$bluetooth_show_exec"
+check "the last vendor service command and its merged flags are used" \
+    bluetooth_exec_is "$fedora_bluetooth" --noplugin=a2dp,battery --experimental
+check "one extra systemd reload applies the new path" reload_count 2
+check_bluetooth_restart
+
+: >"$R/calls.log"
+rm "$CACHE_INSTALL_BLUETOOTH_ROOT$fedora_bluetooth"
+bluetooth_live "$fedora_bluetooth" --noplugin=a2dp,battery --experimental
+printf '[Service]\nExecStart=%s --compat\n' "$debian_bluetooth" >"$bluetooth_fragment"
+run --repair
+check "repair succeeds when the previous daemon no longer exists" rc_ok
+check "the valid vendor path replaces the stale one" bluetooth_exec_is "$debian_bluetooth" --compat --noplugin=battery
+check "one extra systemd reload applies the replacement" reload_count 2
+check_bluetooth_restart
+end_case "$f0"
+
+f0=$FAIL
+start_case 39 "an unreadable vendor fragment leaves a valid owned drop-in unchanged"
+install_with_bluetooth_dropin
+printf '[Service]\nExecStart=%s --compat\n' "$debian_bluetooth" >"$bluetooth_fragment"
+chmod 000 "$bluetooth_fragment"
+bluetooth_inode=$(stat -c %i "$CACHE_INSTALL_BLUETOOTH_DROPIN")
+run --repair
+check "repair succeeds" rc_ok
+check "the fragment path is queried" logged "$bluetooth_show_fragment"
+check "repair falls back to the live command" logged "$bluetooth_show_exec"
+check "the drop-in command is unchanged" bluetooth_exec_is "$debian_bluetooth" --debug --noplugin=battery
+check "the drop-in was not replaced" [ "$(stat -c %i "$CACHE_INSTALL_BLUETOOTH_DROPIN")" = "$bluetooth_inode" ]
+check_bluetooth_unchanged 1
+end_case "$f0"
+
+for vendor_status in reset missing-daemon unreadable; do
+    f0=$FAIL
+    start_case "40-$vendor_status" "a stale owned drop-in is removed when the vendor command is $vendor_status"
+    install_with_bluetooth_dropin
+    rm "$CACHE_INSTALL_BLUETOOTH_ROOT$debian_bluetooth"
+    case "$vendor_status" in
+        reset) printf '[Service]\nExecStart=%s\nExecStart=\n' "$debian_bluetooth" >"$bluetooth_fragment" ;;
+        missing-daemon) printf '[Service]\nExecStart=%s\n' "$fedora_bluetooth" >"$bluetooth_fragment" ;;
+    esac
+    printf '[Service]\n' >"$(dirname "$CACHE_INSTALL_BLUETOOTH_DROPIN")/60-local.conf"
+    run --repair
+    check "repair succeeds" rc_ok
+    check "the stale drop-in was removed" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+    check "the neighboring drop-in remains" [ -f "$(dirname "$CACHE_INSTALL_BLUETOOTH_DROPIN")/60-local.conf" ]
+    check "one extra systemd reload applies the removal" reload_count 2
+    check_bluetooth_warning 'removed the stale Cache drop-in because its daemon is unavailable.'
+    check_bluetooth_restart
+    end_case "$f0"
+done
 
 echo
 echo "install_test.sh: $PASS passed, $FAIL failed (install.sh run with $SH)"
