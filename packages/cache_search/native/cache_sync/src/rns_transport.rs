@@ -80,16 +80,15 @@ struct MobileBluetooth {
     session: Option<cache_rns::bluetooth::MobileSession>,
 }
 
-/// Start is idempotent for a healthy or still-starting session. A session that has failed is dropped first (retiring its
-/// adapter work) and a fresh one is opened; if that open fails, no stale session is left behind.
+/// Start reuses any live session, including while a control-plane operation is retrying.
 #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
 fn reuse_or_open_session<S>(
     slot: &mut Option<S>,
-    failed: impl Fn(&S) -> bool,
+    terminal: impl Fn(&S) -> bool,
     handle: impl Fn(&S) -> u64,
     open: impl FnOnce() -> Result<S>,
 ) -> Result<u64> {
-    if slot.as_ref().is_some_and(&failed) {
+    if slot.as_ref().is_some_and(terminal) {
         slot.take();
     }
     if let Some(session) = slot.as_ref() {
@@ -357,8 +356,10 @@ impl MultiTransport {
     fn ensure_bluetooth(&self, state: &mut MobileBluetooth) -> Result<u64> {
         reuse_or_open_session(
             &mut state.session,
-            // Only the Linux adapter session can fail on its own (BlueZ restarted or refused the open) and never reopens.
-            |s| cfg!(all(target_os = "linux", feature = "linux-bluetooth")) && s.ready() != Some(true) && s.error().is_some(),
+            #[cfg(all(target_os = "linux", feature = "linux-bluetooth"))]
+            |s| s.health().terminal,
+            #[cfg(not(all(target_os = "linux", feature = "linux-bluetooth")))]
+            |_| false,
             |s| s.handle(),
             || {
                 let node = self.node().ok_or_else(|| anyhow!("Reticulum is not running"))?;
@@ -910,10 +911,37 @@ impl Transport for MultiTransport {
     }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-    fn bluetooth_supported(&self) -> bool { true }
-
-    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-    fn bluetooth_backend(&self) -> Option<&'static str> { Some(cache_rns::bluetooth::backend_name()) }
+    fn bluetooth_status(&self) -> Result<crate::transport::BluetoothStatus> {
+        let state = self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut status = crate::transport::BluetoothStatus {
+            supported: true,
+            backend: Some(cache_rns::bluetooth::backend_name()),
+            ..Default::default()
+        };
+        if let Some(session) = &state.session {
+            status.handle = Some(session.handle());
+            #[cfg(all(target_os = "linux", feature = "linux-bluetooth"))]
+            {
+                let health = session.health();
+                status.peers = health.peers;
+                status.ready = Some(health.ready);
+                status.terminal = health.terminal;
+                status.health_message = health.message;
+                status.gatt = Some(health.gatt);
+                status.advertising = Some(health.advertising);
+                status.discovery = Some(health.discovery);
+                status.l2cap = Some(health.l2cap);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "linux-bluetooth")))]
+            {
+                status.peers = session.peers();
+                status.ready = session.ready();
+                status.health_message = session.error();
+                status.terminal = status.health_message.is_some();
+            }
+        }
+        Ok(status)
+    }
 
     #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
     fn bluetooth_start(&self) -> Result<u64> {
@@ -927,26 +955,6 @@ impl Transport for MultiTransport {
         let mut state = self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.wanted = false;
         state.session.take();
-    }
-
-    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-    fn bluetooth_handle(&self) -> Option<u64> {
-        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().map(|s| s.handle())
-    }
-
-    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-    fn bluetooth_peers(&self) -> usize {
-        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().map_or(0, |s| s.peers())
-    }
-
-    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-    fn bluetooth_ready(&self) -> Option<bool> {
-        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().and_then(|s| s.ready())
-    }
-
-    #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
-    fn bluetooth_error(&self) -> Option<String> {
-        self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.as_ref().and_then(|s| s.error())
     }
 
     fn allow(&self, peer: &str) {
@@ -1454,7 +1462,7 @@ mod tests {
         client.start_rns(key, &store, Arc::new(Unreached), vec![], false).await.unwrap();
         let first = client.bluetooth_start().unwrap();
         client.restart().await.unwrap();
-        let second = client.bluetooth_handle().expect("requested Bluetooth is restored after the node restarts");
+        let second = client.bluetooth_status().unwrap().handle.expect("requested Bluetooth is restored after the node restarts");
         assert_ne!(first, second);
         assert!(cache_rns::bluetooth::android_bridge(first).is_none());
 
@@ -1466,7 +1474,7 @@ mod tests {
         assert!(cache_rns::bluetooth::android_bridge(second).is_none(), "old callbacks revoked before restart's delay");
         client.bluetooth_stop();
         restarting.await.unwrap();
-        assert!(client.bluetooth_handle().is_none(), "an explicit stop during restart must not be undone");
+        assert!(client.bluetooth_status().unwrap().handle.is_none(), "an explicit stop during restart must not be undone");
         client.shutdown().await;
     }
 

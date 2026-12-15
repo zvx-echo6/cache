@@ -1,7 +1,7 @@
 import 'package:flutter/services.dart';
 
 class BluetoothStatus {
-  const BluetoothStatus({this.supported = false, this.enabled = false, this.permissions = const [], this.handle, this.active = false, this.error});
+  const BluetoothStatus({this.supported = false, this.enabled = false, this.permissions = const [], this.handle, this.active = false, this.error, this.healthMessage});
 
   factory BluetoothStatus.fromMap(Map<Object?, Object?> m) => BluetoothStatus(
     supported: m['supported'] == true,
@@ -17,9 +17,13 @@ class BluetoothStatus {
   final int? handle;
   final bool active;
   final Object? error;
+  final String? healthMessage;
 
   BluetoothStatus failed(Object error) => BluetoothStatus(supported: supported, enabled: enabled, permissions: permissions, error: error);
-  BluetoothStatus withActive(bool value) => BluetoothStatus(supported: supported, enabled: enabled, permissions: permissions, handle: handle, active: value, error: error);
+  BluetoothStatus withHealth(bool active, String? message) => BluetoothStatus(
+    supported: supported, enabled: enabled, permissions: permissions, handle: handle,
+    active: active, error: error, healthMessage: message,
+  );
 }
 
 /// The mobile permission/adapter channel. Hosts without a registered backend report unsupported.

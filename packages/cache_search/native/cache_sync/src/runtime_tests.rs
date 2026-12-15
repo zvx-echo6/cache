@@ -5,13 +5,18 @@ use std::cell::Cell;
 
 thread_local! {
     // Only the thread opening this test's engine substitutes its adapter; other parallel tests keep the real transport.
-    static ASYNC_BLUETOOTH: Cell<bool> = const { Cell::new(false) };
+    static ASYNC_BLUETOOTH: Cell<Option<TestAdapter>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TestAdapter {
+    pub degraded: Option<&'static str>,
 }
 
 pub(super) fn inject(net: Arc<dyn Transport>) -> Arc<dyn Transport> {
     if let Some(test)=super::route_health_tests::inject(net.clone()){return test;}
-    if ASYNC_BLUETOOTH.get() {
-        Arc::new(AsyncBluetooth { net, session: Mutex::new(None), next: AtomicU64::new(1) })
+    if let Some(adapter) = ASYNC_BLUETOOTH.get() {
+        Arc::new(AsyncBluetooth { adapter, net, session: Mutex::new(None), next: AtomicU64::new(1) })
     } else {
         net
     }
@@ -28,6 +33,7 @@ impl Drop for Preparation {
 }
 
 struct AsyncBluetooth {
+    adapter: TestAdapter,
     net: Arc<dyn Transport>,
     session: Mutex<Option<Preparation>>,
     next: AtomicU64,
@@ -67,18 +73,39 @@ impl Transport for AsyncBluetooth {
         Ok(handle)
     }
     fn bluetooth_stop(&self) { self.session.lock().unwrap().take(); }
-    fn bluetooth_handle(&self) -> Option<u64> { self.session.lock().unwrap().as_ref().map(|p| p.handle) }
-    fn bluetooth_ready(&self) -> Option<bool> { self.session.lock().unwrap().as_ref().map(|p| p.ready.load(Ordering::SeqCst)) }
+    fn bluetooth_status(&self) -> Result<crate::transport::BluetoothStatus> {
+        let session = self.session.lock().unwrap();
+        let mut status = crate::transport::BluetoothStatus {
+            supported: true,
+            handle: session.as_ref().map(|p| p.handle),
+            ready: session.as_ref().map(|p| p.ready.load(Ordering::SeqCst)),
+            ..Default::default()
+        };
+        if let Some(part) = self.adapter.degraded.filter(|_| status.handle.is_some()) {
+            status.backend = Some("bluez");
+            status.ready = Some(false);
+            status.peers = 2;
+            status.health_message = Some(format!("BlueZ {part} unavailable; retrying"));
+            status.gatt = Some("ok");
+            status.discovery = Some(if part == "discovery" { "retrying" } else { "ok" });
+            status.advertising = Some(if part == "advertising" { "retrying" } else { "ok" });
+        }
+        Ok(status)
+    }
 }
 
 fn engine() -> (tempfile::TempDir, SyncEngine) {
+    engine_with_adapter(TestAdapter { degraded: None })
+}
+
+pub(super) fn engine_with_adapter(adapter: TestAdapter) -> (tempfile::TempDir, SyncEngine) {
     let dir = tempfile::tempdir().unwrap();
-    ASYNC_BLUETOOTH.set(true);
+    ASYNC_BLUETOOTH.set(Some(adapter));
     let opened = SyncEngine::open(serde_json::from_value(json!({
         "dir": dir.path(), "relay": false, "dht": false, "mdns": false, "lookup": false,
         "interval_secs": 600, "reticulum": false,
     })).unwrap());
-    ASYNC_BLUETOOTH.set(false);
+    ASYNC_BLUETOOTH.set(None);
     (dir, opened.unwrap())
 }
 
