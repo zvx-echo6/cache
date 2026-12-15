@@ -82,6 +82,12 @@ log "systemctl $* [dropin $d]"
 case "$1" in
     show)
         case "$*" in
+            "show -p LoadState --value bluetooth.service")
+                if [ -f "$R/fake/bluetooth-load-state" ]; then
+                    cat "$R/fake/bluetooth-load-state"
+                else
+                    printf '%s\n' loaded
+                fi ;;
             "show -p ExecStart --value bluetooth.service")
                 [ -f "$R/fake/bluetooth-exec-start" ] || exit 1
                 cat "$R/fake/bluetooth-exec-start" ;;
@@ -887,6 +893,9 @@ check_bluetooth_warning() {
     check "one warning describes the Bluetooth problem" [ "$(grep -Fc "Cache Bluetooth: warning: $1" "$R/out")" -eq 1 ]
     check "there are no other Bluetooth warnings" [ "$(grep -c '^Cache Bluetooth: warning:' "$R/out")" -eq 1 ]
 }
+no_bluetooth_output() {
+    ! grep -Eiq 'Cache Bluetooth|Restarting Bluetooth' "$R/out"
+}
 
 f0=$FAIL
 start_case 31 "a first install uses Fedora's live Bluetooth command and keeps its arguments"
@@ -977,6 +986,28 @@ for bluetooth_unavailable in missing failed; do
     check_bluetooth_unchanged 1
     end_case "$f0"
 done
+
+f0=$FAIL
+start_case 41 "a missing Bluetooth unit is silently skipped during install and repair"
+old_layout
+make_tarball "$R/new.tgz" 0.1.0+new "$NEW_UNIT"
+printf '%s\n' not-found >"$R/fake/bluetooth-load-state"
+with_sudo alice run "$R/new.tgz"
+check "the install succeeds" rc_ok
+check "the LoadState query is made" logged '^systemctl show -p LoadState --value bluetooth.service \['
+check "install prints no Bluetooth message" no_bluetooth_output
+check "install writes no Bluetooth drop-in" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+check "install performs only Cache's systemd reload" reload_count 1
+check "install does not restart Bluetooth" not_logged "$bluetooth_restart"
+
+: >"$R/calls.log"
+run --repair
+check "repair succeeds" rc_ok
+check "repair prints no Bluetooth message" no_bluetooth_output
+check "repair writes no Bluetooth drop-in" [ ! -e "$CACHE_INSTALL_BLUETOOTH_DROPIN" ]
+check "repair performs only Cache's systemd reload" reload_count 1
+check "repair does not restart Bluetooth" not_logged "$bluetooth_restart"
+end_case "$f0"
 
 f0=$FAIL
 start_case 36 "a failed Bluetooth drop-in write leaves Cache installed"

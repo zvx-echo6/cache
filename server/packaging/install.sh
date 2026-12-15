@@ -247,6 +247,9 @@ remove_stale_bluetooth_dropin() {
 }
 
 sync_bluetooth_dropin() {
+    bluetooth_load_state=$(systemctl show -p LoadState --value bluetooth.service 2>/dev/null) || bluetooth_load_state=
+    [ "$bluetooth_load_state" = not-found ] && return 0
+
     bluetooth_owned=0
     bluetooth_source=live
     if cache_bluetooth_dropin; then
