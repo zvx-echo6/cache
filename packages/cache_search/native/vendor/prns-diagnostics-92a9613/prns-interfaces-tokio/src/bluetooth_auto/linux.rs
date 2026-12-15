@@ -535,7 +535,7 @@ enum Observed {
     AdapterEventsEnded,
     AdapterPowered(bool),
     PowerOnFinished(Result<(), bluer::Error>),
-    CapacityDisconnectFinished(Result<Address, tokio::task::JoinError>),
+    CapacityDisconnectFinished(Result<(Address, Result<(), String>), tokio::task::JoinError>),
     RegistrationRetry,
     BluezWatchRetry,
     Connected(Address, Result<BluerLink, BluerError>),
@@ -582,7 +582,9 @@ impl RadioState {
             self.retry_step = 0;
             health.note(ControlPlane::Radio, Ok(()));
         } else {
-            health.radio_off(self.retry_at.is_some());
+            self.retry_at = None;
+            self.retry_step = 0;
+            health.radio_off(false);
         }
     }
 
@@ -598,9 +600,11 @@ impl RadioState {
                 if self.retry_at.is_none() {
                     log_adapter_action("Cache could not power on the adapter and will retry", &format!("{error:?}"));
                 }
-                self.retry_at = Some(now + POWER_RETRY_DELAYS[self.retry_step]);
-                self.retry_step = (self.retry_step + 1).min(POWER_RETRY_DELAYS.len() - 1);
+                let retry_step = self.retry_step;
                 self.power_changed(false, health);
+                self.retry_at = Some(now + POWER_RETRY_DELAYS[retry_step]);
+                self.retry_step = (retry_step + 1).min(POWER_RETRY_DELAYS.len() - 1);
+                health.radio_off(true);
             }
         }
     }
@@ -695,7 +699,7 @@ pub struct BluerBackend {
     identity: BleIdentity,
     radio: RadioState,
     power_on: Option<PowerOn>,
-    capacity_disconnects: tokio::task::JoinSet<Address>,
+    capacity_disconnects: tokio::task::JoinSet<(Address, Result<(), String>)>,
     rejecting: HashSet<Address>,
     connecting: HashSet<Address>,
     active_links: ActiveLinkGenerations<Address>,
@@ -1516,17 +1520,35 @@ async fn register_gatt_with_timeout<T: Send + 'static>(
 }
 
 fn spawn_capacity_disconnect(
-    tasks: &mut tokio::task::JoinSet<Address>,
+    tasks: &mut tokio::task::JoinSet<(Address, Result<(), String>)>,
     address: Address,
     disconnect: impl Future<Output = Result<(), bluer::Error>> + Send + 'static,
 ) {
     tasks.spawn(async move {
-        let result = tokio::time::timeout(DEVICE_CLEANUP_TIMEOUT, disconnect).await;
-        if !matches!(result, Ok(Ok(()))) {
-            crate::diagnostic_log::warn!("bluetooth: could not disconnect rejected peer {address}: {result:?}");
-        }
-        address
+        let task = tokio::spawn(async move {
+            tokio::time::timeout(DEVICE_CLEANUP_TIMEOUT, disconnect).await
+        });
+        let result = match task.await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(result) => Err(format!("{result:?}")),
+            Err(error) => Err(format!("disconnect task failed: {error}")),
+        };
+        (address, result)
     });
+}
+
+fn capacity_disconnect_finished(
+    rejecting: &mut HashSet<Address>,
+    result: Result<(Address, Result<(), String>), tokio::task::JoinError>,
+) {
+    match result {
+        Ok((address, Ok(()))) => { rejecting.remove(&address); }
+        Ok((address, Err(error))) => {
+            rejecting.remove(&address);
+            crate::diagnostic_log::warn!("bluetooth: capacity disconnect task failed for {address}: {error}");
+        }
+        Err(error) => crate::diagnostic_log::warn!("bluetooth: capacity disconnect task failed: {error}"),
+    }
 }
 
 /// Only call this for a connection owned by this service. RemoveDevice clears
@@ -2015,10 +2037,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     }
                 }
                 Observed::CapacityDisconnectFinished(result) => {
-                    match result {
-                        Ok(address) => { self.rejecting.remove(&address); }
-                        Err(error) => crate::diagnostic_log::warn!("bluetooth: capacity disconnect task failed: {error}"),
-                    }
+                    capacity_disconnect_finished(&mut self.rejecting, result);
                 }
                 Observed::RegistrationRetry => {}
                 Observed::Connected(target, result) => {
@@ -2809,8 +2828,6 @@ mod tests {
             assert!(radio.retry_due(retry));
             assert!(!health.ready());
             assert_eq!(health.failure_reason(), Some("Cache could not turn on Bluetooth; retrying"));
-            radio.power_changed(false, &health);
-            assert_eq!(radio.retry_at, Some(retry), "a repeated Powered=false keeps the failed attempt's deadline");
             now = retry;
         }
         radio.power_on_finished(&Ok::<_, &str>(()), now, &health);
@@ -2840,6 +2857,21 @@ mod tests {
         health.note(ControlPlane::Gatt, Ok(()));
         health.note(ControlPlane::Advertising, Ok(()));
         assert!(health.ready());
+    }
+
+    #[test]
+    fn external_power_off_clears_a_pending_own_power_on_retry() {
+        let health = BluerStatus::default();
+        let mut radio = RadioState { requested: true, ..Default::default() };
+        let now = Instant::now();
+        radio.power_on_finished(&Err("rfkill"), now, &health);
+        assert_eq!(radio.retry_at, Some(now + POWER_RETRY_DELAYS[0]));
+
+        radio.power_changed(false, &health);
+        let later = now + Duration::from_secs(POWER_RETRY_DELAYS[0].as_secs() + 1);
+        assert!(radio.retry_at.is_none());
+        assert_eq!(radio.retry_step, 0);
+        assert!(!radio.retry_due(later), "an external power-off must cancel the scheduled attempt");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2873,7 +2905,23 @@ mod tests {
             _ = tasks.join_next() => unreachable!("disconnect is still waiting for the reply"),
         }
         finish.send(()).expect("disconnect pending");
-        assert_eq!(tasks.join_next().await.and_then(Result::ok), Some(address));
+        assert_eq!(tasks.join_next().await.and_then(Result::ok), Some((address, Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn panicked_capacity_disconnect_clears_the_rejecting_address() {
+        let address = Address::new([8; 6]);
+        let mut rejecting = HashSet::from([address]);
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_capacity_disconnect(&mut tasks, address, async {
+            panic!("simulated disconnect panic");
+            #[allow(unreachable_code)]
+            Ok(())
+        });
+
+        let result = tasks.join_next().await.expect("disconnect task result");
+        capacity_disconnect_finished(&mut rejecting, result);
+        assert!(!rejecting.contains(&address));
     }
 
     #[tokio::test]
