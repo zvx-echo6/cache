@@ -344,6 +344,31 @@ void main() {
       expect(v.nextExtra([extra('scenery', rank: 6), extra('hazard', rank: 2, n: 3), extra('town', rank: 5)], now: t0, alongM: 10), words(3));
     });
 
+    test('a route offer fits its deadline and turn window, spends budget and is said once', () {
+      final v = VoiceScheduler(spokenDuration: (_) => const Duration(seconds: 4));
+      final candidate = VoiceExtra(id: 'offer', rank: 3, text: 'US 20 could save five minutes.',
+        startM: 0, latestM: 500, expiresAt: t0.add(const Duration(seconds: 10)));
+      expect(v.nextExtra([candidate], now: t0, alongM: 0, secondsToTurnPrompt: 11), isNull);
+      expect(v.nextExtra([candidate], now: t0.add(const Duration(seconds: 7)), alongM: 0), isNull);
+      expect(v.nextExtra([candidate], now: t0, alongM: 0, secondsToTurnPrompt: 12), candidate.text);
+      expect(v.spentIn(t0), const Duration(seconds: 4));
+      expect(v.nextExtra([candidate], now: t0.add(const Duration(seconds: 7)), alongM: 0), isNull);
+    });
+
+    test('changing routes clears the card and playback clock and retains speech history', () {
+      final v = VoiceScheduler();
+      const first = VoiceExtra(id: 'old', rank: 5, text: 'Main Road.', startM: 0, latestM: 100,
+        card: VoiceCard(kind: 'town', text: 'Main Road.'));
+      expect(v.nextExtra([first], now: t0, alongM: 0), first.text);
+      expect(v.cardAt(t0), isNotNull);
+      final spent = v.spentIn(t0);
+      v.replaceRoute();
+      expect(v.cardAt(t0), isNull);
+      expect(v.spentIn(t0), spent);
+      expect(v.nextExtra([first], now: t0, alongM: 0), isNull);
+      expect(v.nextExtra([extra('new')], now: t0, alongM: 0), isNotNull);
+    });
+
     test('the budget refuses the line that would pass 30 seconds in 5 minutes, takes it when the window has moved on; hazards are outside it', () {
       final v = VoiceScheduler(level: VoiceLevel.callouts);
       var now = t0;

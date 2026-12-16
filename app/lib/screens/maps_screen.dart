@@ -73,6 +73,7 @@ import '../notebook/notebook_model.dart';
 import '../notebook/notebook_state.dart';
 import '../notebook/notebook_text.dart';
 import '../nav/nav_state.dart';
+import '../nav/route_choices.dart' show RouteChoiceSurface;
 import '../nav/ui/guidance_panels.dart';
 import '../browse/place_about.dart';
 import '../layout/adaptive.dart' show kMapSideWidth, kSideCardWidth, showFittedSheet;
@@ -497,6 +498,10 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   OverviewPicture? _fullPicture;
   String? _insetFor;
   String? _fullFor;
+  (int, String?, String?)? _pictureRoute;
+  (int, String?, String?) get _overviewRoute => (nav.routePlanRevision, nav.route?.routeId, nav.routeChoice?.token);
+  OverviewPicture? get _currentInset => _pictureRoute == _overviewRoute ? _insetPicture : null;
+  OverviewPicture? get _currentFull => _pictureRoute == _overviewRoute ? _fullPicture ?? _insetPicture : null;
 
   /// The position for the dot on the picture; it follows every fix, and the picture draws it by the distance rule.
   final ValueNotifier<({double lat, double lon, double? heading})?> _overviewPosition = ValueNotifier(null);
@@ -575,9 +580,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// Back on the map shown from the drive screen, or the Maps tab left: the drive screen again, following as it was.
   void _endPeek() {
     if (!_peek) return;
+    nav.closeRouteChoiceOverview(RouteChoiceSurface.phone);
     setState(() {
       _peek = false;
       _spot = null;
+      _swapped = false;
     });
     _pushNav();
     final was = _followBeforePeek;
@@ -606,6 +613,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       return;
     }
     _startPeek();
+    if (s.route && _insetOn) _swapped = true;
     maps.setFollow(FollowMode.free);
     // The view is now the one asked for: a route preview is not fitted again over it.
     _fitTouched = true;
@@ -622,7 +630,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       if (s.area != null) {
         _fitArea(c, s.area!);
       } else if (s.route) {
-        if (r != null) _fitWhole(c, r);
+        if (r != null && !_swapped) _fitWhole(c, r);
       } else if (s.at != null) {
         _showSpot(s.at!.lat, s.at!.lon);
       }
@@ -691,9 +699,12 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// unlocked, the Maps tab is selected and this page is the one on top. Every way it stops showing comes through here the
   /// moment it happens, not at the next frame.
   void _reportDrive() {
+    final visible = _inFront && widget.active && _routeCurrent;
+    nav.setRouteChoiceEnvironment(visible: visible && nav.guiding && (_styleJson != null || _driveBuilt));
+    if (!visible) nav.closeRouteChoiceOverview(RouteChoiceSurface.phone);
     final d = widget.drive;
     if (d == null) return;
-    final on = _driveShown && _driveBuilt && _inFront && widget.active && _routeCurrent;
+    final on = _driveShown && _driveBuilt && visible;
     if (d.signal.value != on) d.signal.value = on;
   }
 
@@ -785,6 +796,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     _stopHover?.call();
     setMapCursor(false);
     _lifecycle.dispose();
+    _inFront = false;
     _driveBuilt = false;
     _reportDrive();
     widget.drive?.carConnected.removeListener(_onCarLink);
@@ -1603,15 +1615,22 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final c = _controller;
     if (c == null || !_styleReady) return;
     final mark = _stepPoint() ?? _spot;
-    final sig = '${nav.routes.map((r) => r.routeId).join('+')}|${nav.routeIndex}|${nav.selected?.id}|${nav.phase == NavPhase.previewing}|${_area?.place.id}|${nav.searchOpen ? nav.results.map((r) => r.id).join(',') : ''}|${mark?.lat},${mark?.lon}|$_notebookSig';
+    final choice = nav.routeChoice;
+    final sig = '${nav.routes.map((r) => r.routeId).join('+')}|${nav.routeIndex}|${nav.selected?.id}|${nav.phase == NavPhase.previewing}|${_area?.place.id}|${nav.searchOpen ? nav.results.map((r) => r.id).join(',') : ''}|${mark?.lat},${mark?.lon}|$_notebookSig|${choice?.token}';
     if (sig == _navSig) return;
     _navSig = sig;
     try {
       await _ensureRouteTimeImages();
-      await c.setGeoJsonSource(kRouteSource, routeGeoJson(nav.routes, nav.routeIndex, fmt: nav.phase == NavPhase.previewing ? nav.fmt : null));
+      if (!mounted || c != _controller || sig != _navSig || choice?.token != nav.routeChoice?.token) return;
+      await c.setGeoJsonSource(kRouteSource, routeGeoJson(
+        choice == null ? nav.routes : [nav.route!, ...nav.routeComparisonCandidates], nav.routeIndex,
+        fmt: nav.phase == NavPhase.previewing ? nav.fmt : null,
+      ));
       // An area's card draws its outline only: no dot.
+      final pinImages = await _placePinImages();
+      if (!mounted || c != _controller || sig != _navSig) return;
       final areaOn = _area != null && nav.selected?.id == _area!.place.id;
-      await c.setGeoJsonSource(kPinSource, pinGeoJson(areaOn ? null : nav.selected, nav.searchOpen ? nav.results : const [], mark: mark, pinImages: await _placePinImages()));
+      await c.setGeoJsonSource(kPinSource, pinGeoJson(areaOn ? null : nav.selected, nav.searchOpen ? nav.results : const [], mark: mark, pinImages: pinImages));
     } catch (e) {
       appLog.add(LogLevel.standard, 'ERROR', 'map pins and routes not drawn: $e');
     }
@@ -3102,6 +3121,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// Tap on the inset: the whole-route picture and the live close-up change places.
   void _toggleSwap() {
     setState(() => _swapped = !_swapped);
+    if (_swapped) {
+      unawaited(nav.requestRouteChoice(surface: RouteChoiceSurface.phone));
+    } else {
+      nav.closeRouteChoiceOverview(RouteChoiceSurface.phone);
+    }
     // The live map changed size: put the position where it belongs on it.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final f = location.fix;
@@ -3158,31 +3182,42 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     if (!_insetOn || r == null || style == null || r.points.length < 2) return;
     final ratio = MediaQuery.devicePixelRatioOf(context);
     final side = _insetSide - 4; // inside the 2-point border
-    final b = r.bounds;
-    final insetFor = '${r.routeId}|$_key|$side|$ratio';
-    if (_insetFor != insetFor) {
+    final routeKey = _overviewRoute;
+    if (_pictureRoute != routeKey) {
+      _insetPicture?.image.dispose();
+      _fullPicture?.image.dispose();
+      _insetPicture = _fullPicture = null;
+      _insetFor = _fullFor = null;
+      _pictureRoute = routeKey;
+    }
+    final insetFor = '$_key|$side|$ratio';
+    final fullFor = '$_key|${stack.width.round()}x${stack.height.round()}|$ratio';
+    final needInset = _insetFor != insetFor;
+    final needFull = _swapped && !stack.isEmpty && _fullFor != fullFor;
+    if (!needInset && !needFull) return;
+    final candidates = nav.routeComparisonCandidates;
+    final b = routeComparisonBounds(r, candidates);
+    final imageStyle = overviewStyleJson(style, r, candidates: candidates);
+    if (needInset) {
       _insetFor = insetFor;
       final cam = OverviewCamera.fit(south: b[0], west: b[1], north: b[2], east: b[3], size: insetPictureSize(side), padding: insetPicturePadding);
-      unawaited(_render(style, r, cam, ratio, full: false, sig: insetFor));
+      unawaited(_render(imageStyle, cam, ratio, full: false, sig: insetFor, routeKey: routeKey));
     }
-    if (_swapped && !stack.isEmpty) {
-      final fullFor = '${r.routeId}|$_key|${stack.width.round()}x${stack.height.round()}|$ratio';
-      if (_fullFor != fullFor) {
-        _fullFor = fullFor;
-        final cam = OverviewCamera.fit(south: b[0], west: b[1], north: b[2], east: b[3], size: stack, padding: _fullPadding(stack));
-        unawaited(_render(style, r, cam, ratio, full: true, sig: fullFor));
-      }
+    if (needFull) {
+      _fullFor = fullFor;
+      final cam = OverviewCamera.fit(south: b[0], west: b[1], north: b[2], east: b[3], size: stack, padding: _fullPadding(stack));
+      unawaited(_render(imageStyle, cam, ratio, full: true, sig: fullFor, routeKey: routeKey));
     }
   }
 
-  Future<void> _render(String style, MapRoute r, OverviewCamera cam, double ratio, {required bool full, required String sig}) async {
+  Future<void> _render(String style, OverviewCamera cam, double ratio, {required bool full, required String sig, required (int, String?, String?) routeKey}) async {
     OverviewPicture? pic;
     try {
-      pic = await _snapshotter.render(styleJson: overviewStyleJson(style, r), camera: cam, pixelRatio: ratio);
+      pic = await _snapshotter.render(styleJson: style, camera: cam, pixelRatio: ratio);
     } catch (_) {
       pic = null;
     }
-    if (!mounted || (full ? _fullFor : _insetFor) != sig) {
+    if (!mounted || _overviewRoute != routeKey || (full ? _fullFor : _insetFor) != sig) {
       pic?.image.dispose();
       return;
     }
@@ -3220,7 +3255,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final side = _insetSide;
     return Semantics(
       button: true,
-      label: _swapped ? 'Swap to the close-up' : 'Swap to the whole route',
+      label: _swapped ? 'Swap to the close-up' : nav.supportsLiveNavigation ? 'Routes, swap to the whole route' : 'Swap to the whole route',
       child: GestureDetector(
         key: const ValueKey('route-inset'),
         behavior: HitTestBehavior.opaque,
@@ -3244,7 +3279,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
                     // The picture is taller than the corner by the strip the snapshotter draws its credit in; that strip is cut off.
                     CreditStripCrop(
                       key: const ValueKey('route-overview-crop'),
-                      child: RouteOverview(key: const ValueKey('route-overview-inset'), picture: _insetPicture, palette: _palette, position: _overviewPosition, route: nav.route?.points ?? const []),
+                      child: RouteOverview(key: const ValueKey('route-overview-inset'), picture: _currentInset, palette: _palette, position: _overviewPosition, route: nav.route?.points ?? const []),
                     ),
                   Positioned(
                     left: 5,
@@ -3256,6 +3291,17 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
                       child: Icon(Icons.open_in_full, size: 14, color: k.text),
                     ),
                   ),
+                  if (!_swapped && nav.supportsLiveNavigation && nav.mode == 'drive')
+                    Positioned(
+                      left: 5, bottom: 5,
+                      child: ExcludeSemantics(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(6)),
+                          child: const Padding(padding: EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                              child: Text('Routes', style: TextStyle(fontSize: 11))),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -3267,7 +3313,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   /// The scale bar's latitude and zoom: the picture's while it fills the screen, else the live map's.
   (double, double) get _scaleView {
-    final full = _swapped && _insetOn ? _fullPicture ?? _insetPicture : null;
+    final full = _swapped && _insetOn ? _currentFull : null;
     if (full == null) return (_lat, _zoom);
     final size = _stackSize;
     final cam = full.camera;
@@ -3328,10 +3374,13 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       ),
     );
     final drive = widget.drive;
-    if (drive == null) return map;
+    _routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if (drive == null) {
+      _reportDrive();
+      return map;
+    }
     // While a car screen is connected and guiding the drive screen is what shows; the map is kept (not drawn) so it is there at
     // once when the car goes or guidance ends. With no car it is exactly the map screen.
-    _routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     final on = _driveShown;
     if (on) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3419,7 +3468,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         if (swapped)
           Positioned.fill(
             key: const ValueKey('route-overview-full'),
-            child: RouteOverview(picture: _fullPicture ?? _insetPicture, palette: _palette, position: _overviewPosition, route: nav.route?.points ?? const [], dotScale: 1.6),
+            child: RouteOverview(picture: _currentFull, palette: _palette, position: _overviewPosition, route: nav.route?.points ?? const [], dotScale: 1.6),
           ),
         Positioned(
           key: const ValueKey('live-map'),
@@ -3632,7 +3681,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   Widget? _panelBody(bool searching, {double? maxHeight}) {
     final sel = nav.selected;
-    if (nav.guiding) return GuidanceDock(nav: nav, elevation: _elevation, palette: _palette);
+    if (nav.guiding) return GuidanceDock(nav: nav, elevation: _elevation, palette: _palette, onRouteChoiceApplied: _endPeek);
     if (nav.phase == NavPhase.previewing) {
       final step = _step;
       final rows = step == null ? const <DriveRow>[] : previewStepRows(nav);

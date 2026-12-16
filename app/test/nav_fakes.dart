@@ -356,6 +356,7 @@ MapProgress choiceProgress(
   bool offRoute = false,
   bool arrived = false,
   double? alongM,
+  DateTime? eta,
 }) {
   final points = route.points;
   var along = 0.0, offset = double.infinity;
@@ -390,7 +391,8 @@ MapProgress choiceProgress(
     'arrived': arrived,
     'matched': {'lat': fix.lat, 'lon': fix.lon, 'distance_along_m': along, 'offset_m': offset, 'route_bearing_deg': 90},
     'total': {'distance_m': meters.last, 'duration_s': route.durationS},
-    'remaining': {'distance_m': meters.last - along, 'duration_s': remainingS ?? (current.durationS * frac + tailS).round()},
+    'remaining': {'distance_m': meters.last - along, 'duration_s': remainingS ?? (current.durationS * frac + tailS).round(),
+      'eta': ?eta?.toIso8601String()},
     'current': raw[math.max(0, i)],
     if (i + 1 < raw.length)
       'next': {...raw[i + 1], 'distance_m': meters[maneuvers[i + 1].beginIndex] - along},

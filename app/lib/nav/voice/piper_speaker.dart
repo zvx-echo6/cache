@@ -18,7 +18,7 @@ import '../speaker.dart';
 /// preview closed without a start. It holds hundreds of MB while loaded.
 ///
 /// The first prompt of a guidance waits up to [openingWait] for a voice that is still loading; after that the phone's voice says it.
-class PiperSpeaker implements Speaker, IdleSpeaker {
+class PiperSpeaker implements GuardedSpeaker, IdleSpeaker {
   PiperSpeaker({
     required this.fallback,
     required this.engine,
@@ -56,7 +56,7 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   @override
   void Function()? onIdle;
 
-  final Queue<String> _queue = Queue<String>();
+  final _queue = Queue<(String, bool Function()?)>();
   Future<void>? _working;
 
   /// Bumped by [stop]: what was under way for an older number is dropped.
@@ -75,9 +75,14 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   Future<void> get settled => _working ?? Future.value();
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(String text) => _enqueue(text);
+
+  @override
+  Future<void> speakWhile(String text, bool Function() isCurrent) => _enqueue(text, isCurrent: isCurrent);
+
+  Future<void> _enqueue(String text, {bool Function()? isCurrent}) async {
     if (text.trim().isEmpty) return;
-    _queue.add(text);
+    _queue.add((text, isCurrent));
     _working ??= _work();
   }
 
@@ -175,9 +180,9 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     while (true) {
       while (_queue.isNotEmpty) {
         final epoch = _epoch;
-        final text = _queue.removeFirst();
+        final (text, isCurrent) = _queue.removeFirst();
         said = true;
-        await _say(text, epoch);
+        await _say(text, epoch, isCurrent);
       }
       if (!said) break;
       try {
@@ -189,15 +194,16 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     if (said) onIdle?.call();
   }
 
-  Future<void> _say(String text, int epoch) async {
-    if (epoch != _epoch) return;
+  Future<void> _say(String text, int epoch, bool Function()? isCurrent) async {
+    bool live() => epoch == _epoch && isCurrent?.call() != false;
+    if (!live()) return;
     if (_openingPending) {
       // The opening prompt of a guidance: a voice that is still loading is waited for a moment, so the first words are Joe's.
       _openingPending = false;
       final loading = _loading;
       if (loading != null && voice() != null) {
         await loading.timeout(openingWait, onTimeout: () {});
-        if (epoch != _epoch) return;
+        if (!live()) return;
       }
     }
     final String reason;
@@ -209,18 +215,18 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     } else {
       try {
         final audio = await engine.synthesize(text);
-        if (epoch != _epoch) return;
+        if (!live()) return;
         if (audio.isEmpty) return; // nothing to say (no words in it)
         await player.play(audio);
         return;
       } catch (e) {
-        if (epoch != _epoch) return;
+        if (!live()) return;
         reason = 'the voice failed on a prompt (${_why(e)})';
         if (_guiding) _maybeReload();
       }
     }
     log?.call("Voice: the phone's voice says this prompt: $reason");
-    await _viaFallback(text, epoch);
+    await _viaFallback(text, live);
   }
 
   /// A reload after a failure, at most once per [reloadEvery].
@@ -231,12 +237,12 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   }
 
   /// The phone's voice says [text] and the queue goes on when it has finished (or after as long as a prompt that long can take).
-  Future<void> _viaFallback(String text, int epoch) async {
+  Future<void> _viaFallback(String text, bool Function() isCurrent) async {
     final f = fallback;
     final wait = _fallbackWait = Completer<void>();
     try {
-      await f.speak(text);
-      if (f is IdleSpeaker && epoch == _epoch && !wait.isCompleted) {
+      await (f is GuardedSpeaker ? f.speakWhile(text, isCurrent) : f.speak(text));
+      if (f is IdleSpeaker && isCurrent() && !wait.isCompleted) {
         final ms = (3000 + 120 * text.length).clamp(3000, 30000);
         await wait.future.timeout(Duration(milliseconds: ms), onTimeout: () {});
       }

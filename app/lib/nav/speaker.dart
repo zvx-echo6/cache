@@ -13,6 +13,11 @@ abstract class Speaker {
   Future<void> stop();
 }
 
+/// Checks whether a time-sensitive prompt can still play after acquiring audio focus.
+abstract class GuardedSpeaker implements Speaker {
+  Future<void> speakWhile(String text, bool Function() isCurrent);
+}
+
 /// A [Speaker] that says when it has said every prompt it was given ([onIdle]): the car side then lets the audio session or
 /// the navigation focus go at once, so the other apps' sound comes back as the prompt ends.
 abstract class IdleSpeaker implements Speaker {
@@ -27,7 +32,7 @@ abstract class IdleSpeaker implements Speaker {
 /// prompt: on iOS, speak() on a paused synthesizer only tries to resume the old one, and every new prompt waits behind the
 /// one held. So when the voice was paused, or prompts are waiting and nothing has started or finished for [stuckAfter], the
 /// voice is stopped (which empties it) and the new prompt is said on a clean voice.
-class FlutterTtsSpeaker implements Speaker, IdleSpeaker {
+class FlutterTtsSpeaker implements GuardedSpeaker, IdleSpeaker {
   FlutterTtsSpeaker({FlutterTts? tts, bool? isIOS, DateTime Function()? clock, this.stuckAfter = const Duration(seconds: 30)})
       : _tts = tts ?? FlutterTts(),
         _isIOS = isIOS ?? plat.isIOS,
@@ -41,6 +46,7 @@ class FlutterTtsSpeaker implements Speaker, IdleSpeaker {
   /// has stopped moving.
   final Duration stuckAfter;
   Future<void>? _ready;
+  int _speechEpoch = 0;
 
   @override
   void Function()? onIdle;
@@ -108,12 +114,22 @@ class FlutterTtsSpeaker implements Speaker, IdleSpeaker {
   }
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(String text) => _speak(text);
+
+  @override
+  Future<void> speakWhile(String text, bool Function() isCurrent) => _speak(text, isCurrent: isCurrent);
+
+  Future<void> _speak(String text, {bool Function()? isCurrent}) async {
     if (text.trim().isEmpty) return;
+    var epoch = _speechEpoch;
     await _init();
+    if (epoch != _speechEpoch || isCurrent?.call() == false) return;
     if (_stuck) {
       logInfo('Guidance: the voice had stopped moving (${_paused ? 'paused' : '$_waiting prompts waiting, none started or finished for ${stuckAfter.inSeconds}s'}); it is cleared before this prompt');
-      await stop();
+      final stopped = stop();
+      epoch = _speechEpoch;
+      await stopped;
+      if (epoch != _speechEpoch || isCurrent?.call() == false) return;
     }
     _waiting++;
     // A voice that was idle starts its count of time now.
@@ -127,6 +143,7 @@ class FlutterTtsSpeaker implements Speaker, IdleSpeaker {
 
   @override
   Future<void> stop() async {
+    _speechEpoch++;
     _waiting = 0;
     _paused = false;
     _moved = _clock();

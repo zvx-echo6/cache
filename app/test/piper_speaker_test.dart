@@ -115,6 +115,22 @@ void main() {
     expect(idles, 1);
   });
 
+  test('a timed offer that expires during synthesis is dropped before playback', () async {
+    final s = make();
+    await s.beginGuidance();
+    final synthesis = Completer<void>();
+    engine.synthGate = synthesis;
+    var current = true;
+    await s.speakWhile('Take US 20', () => current);
+    await pump();
+    current = false;
+    synthesis.complete();
+    await s.settled;
+    expect(engine.spoken, ['Take US 20']);
+    expect(player.played, 0);
+    expect(phone.said, isEmpty);
+  });
+
   test('without a downloaded voice the phone says the prompts, in order, and idle comes after them', () async {
     ready = null;
     final s = make();

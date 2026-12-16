@@ -79,6 +79,7 @@ class GuidanceEngine {
   final List<AheadStep> _steps;
 
   final Map<int, int> _stage = {};
+  final Map<int, int> _spokenStage = {};
   double? _lastAlongM;
   double _fixTravelM = 0;
   int? _lastCurrent;
@@ -142,13 +143,23 @@ class GuidanceEngine {
   /// The road note or callout to say now (a section, a speed-limit drop, a town, scenery; at Co-pilot and Rally the curve calls and
   /// pace notes), or null. At most one line, spaced by the scheduler ([VoiceScheduler.nextExtra]); every line is fitted to finish
   /// before its point at [speedMps]. Nothing without a speed.
-  String? calloutLine(MapProgress p, {DateTime? now, double? speedMps}) {
+  String? calloutLine(MapProgress p, {DateTime? now, double? speedMps, VoiceExtra? routeChoice}) {
     final v = voice;
     if (v == null || !p.onRoute || p.arrived || speedMps == null || speedMps < 0.5) return null;
     final alongM = p.distanceAlongM;
-    final candidates = v.calloutsFor(fmt: fmt, alongM: alongM, speedMps: speedMps);
+    final candidates = [
+      ...v.calloutsFor(fmt: fmt, alongM: alongM, speedMps: speedMps),
+      ?routeChoice,
+    ];
     if (candidates.isEmpty) return null;
     return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: alongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
+  }
+
+  /// The controller has verified that these two maneuver indexes refer to the same turn.
+  void carrySpokenStage(GuidanceEngine old, {required int from, required int to}) {
+    final stage = old._spokenStage[from];
+    if (stage == null) return;
+    _stage[to] = _spokenStage[to] = stage;
   }
 
   /// The arrival's words as a clause a landmark can end. Valhalla's "Your destination is on the right." says the side, and is used
@@ -264,7 +275,10 @@ class GuidanceEngine {
     }
     final v = voice;
     if (v == null || next.isOffroad) {
-      if (!_isRepeat(next.index, plain, atIt)) out.add(plain);
+      if (!_isRepeat(next.index, plain, atIt)) {
+        out.add(plain);
+        _spokenStage[next.index] = due;
+      }
       return out;
     }
     // Voice off is silence: the stage is still counted as passed, nothing is said, shown or recorded.
@@ -302,10 +316,12 @@ class GuidanceEngine {
     );
     if (_isRepeat(next.index, line, atIt)) return out;
     out.add(line);
+    _spokenStage[next.index] = due;
     if (atIt && tail != null && tail.immediate && !next.isArrival) {
       // The next maneuver is within about 150 m: this line said both ("Keep left, then immediately, keep left again, using the four
       // left lanes"), so it has no prompts of its own, and nothing else is said inside the spacing after the line.
       _stage[tail.nextIndex] = st.length - 1;
+      _spokenStage[tail.nextIndex] = st.length - 1;
       _quietUntil = clock.add(v.spokenLength(line)).add(VoiceScheduler.protectBefore);
     }
     return out;

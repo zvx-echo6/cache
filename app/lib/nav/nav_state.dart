@@ -24,7 +24,7 @@ import 'route_choices.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
 import 'ui/lane_strip.dart' show lanesToShow;
-import 'voice_guidance/voice_callouts.dart' show hazardNotesFrom;
+import 'voice_guidance/voice_callouts.dart' show hazardNotesFrom, rankRoadNote;
 import 'voice_guidance/voice_crests.dart';
 import 'voice_guidance/voice_hidden_places.dart';
 import 'voice_guidance/voice_level.dart';
@@ -128,7 +128,8 @@ class NavState extends ChangeNotifier {
     this.voiceLevel,
     this.hiddenPlaces,
     this.placesBuild,
-    this.automaticRouteChoices = false,
+    this.automaticRouteChoices = true,
+    this.routeChoicePowerLimited,
     RouteChoicePolicy routeChoicePolicy = const RouteChoicePolicy(),
     this.routeChoiceData,
     this.routeChoiceDataChanges,
@@ -154,26 +155,44 @@ class NavState extends ChangeNotifier {
   final String? Function()? placesBuild;
 
   final bool automaticRouteChoices;
+  final bool Function()? routeChoicePowerLimited;
   final Object? Function()? routeChoiceData;
   final Listenable? routeChoiceDataChanges;
   final void Function(MapRoute)? onChoiceElevation;
   late final RouteChoices _choices;
   final _choice = _NavChoiceSession();
 
-  RouteChoiceState get routeChoiceState => _choice.state == RouteChoiceState.ready && routeOffers.isEmpty
+  RouteChoiceState get routeChoiceState => _choice.state == RouteChoiceState.ready && routeChoice == null
       ? RouteChoiceState.idle : _choice.state;
-  List<RouteChoiceOffer> get routeOffers => List.unmodifiable(_choice.offers.where((o) => o.expiresAt.isAfter(_clock())));
-  RouteChoiceOffer? get routeChoice => routeOffers.firstOrNull;
+  List<RouteChoiceOffer> get routeOffers => List.unmodifiable([?routeChoice]);
+  RouteChoiceOffer? get routeChoice {
+    final offer = _choice.offer;
+    return offer != null && offer.expiresAt.isAfter(_clock()) ? offer : null;
+  }
+  List<MapRoute> get routeComparisonCandidates => routeChoice == null ? const [] : _choice.comparison;
+  int get routePlanRevision => _choice.planRevision;
 
-  Future<List<RouteChoiceOffer>> requestRouteChoice() => _requestChoice();
+  Future<List<RouteChoiceOffer>> requestRouteChoice({RouteChoiceSurface? surface}) => _requestChoice(surface);
 
-  Future<RouteChoiceAcceptance> acceptRouteChoice(String token) => _acceptChoice(token);
+  void closeRouteChoiceOverview(RouteChoiceSurface surface) => _choice.overview.remove(surface);
+
+  Future<RouteChoiceAcceptance> acceptRouteChoice(String token, {int? revision}) =>
+      revision == null || revision == routePlanRevision ? _acceptChoice(token) : Future.value(RouteChoiceAcceptance.stale);
 
   /// Guidance surfaces and the platform's power signals can update the
   /// scheduler without adding a position listener.
   void setRouteChoiceEnvironment({required bool visible, bool powerLimited = false}) {
+    if (_choice.visible == visible && _choice.powerLimited == powerLimited) return;
     _choice.visible = visible;
     _choice.powerLimited = powerLimited;
+    // A guidance widget can report visibility while Flutter is laying it out.
+    scheduleMicrotask(_maybeCheckChoices);
+  }
+
+  /// The car can report a guidance surface that can act on an automatic offer.
+  void setCarRouteChoiceVisible(bool visible) {
+    if (_choice.carVisible == visible) return;
+    _choice.carVisible = visible;
     _maybeCheckChoices();
   }
 
@@ -850,6 +869,7 @@ class NavState extends ChangeNotifier {
     _mapShow = const MapShow(route: true);
     notifyListeners();
     requestMap();
+    if (guiding) unawaited(requestRouteChoice(surface: RouteChoiceSurface.phone));
   }
 
   /// A place from elsewhere in the app (a saved place's page) on the Maps tab: its card while looking at the map; while a route
@@ -1397,8 +1417,7 @@ class NavState extends ChangeNotifier {
         _say(line);
       }
       // Road notes and callouts: at most one line of its own, after the turn prompts (which hold it back by their spacing).
-      final extra = _engine!.calloutLine(p, now: _clock(), speedMps: _speedMps);
-      if (extra != null) _say(extra);
+      _sayCallout(p);
       if (p.arrived) {
         // Arrival is final for this trip: no later fix goes to guidance, so nothing reroutes or speaks again. The position
         // service keeps running until End: its fixes still move the phone map's marker and camera and the car's marker
@@ -1669,14 +1688,48 @@ class NavState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _say(String text) {
-    if (voiceOn) unawaited(speaker.speak(text));
+  Future<void>? _stoppingSpeech;
+  int _speechSequence = 0;
+
+  Future<void> _stopSpeech() {
+    _speechSequence++;
+    final pending = _stoppingSpeech;
+    if (pending != null) return pending;
+    late final Future<void> stop;
+    stop = Future<void>.sync(speaker.stop).whenComplete(() {
+      if (identical(_stoppingSpeech, stop)) _stoppingSpeech = null;
+    });
+    return _stoppingSpeech = stop;
+  }
+
+  void _say(String text, {bool Function()? isCurrent}) {
+    if (!voiceOn) return;
+    final sequence = ++_speechSequence;
+    final out = speaker;
+    bool stillCurrent() => voiceOn && sequence == _speechSequence && isCurrent?.call() == true;
+    Future<void> speak() async {
+      if (isCurrent == null) {
+        await out.speak(text);
+      } else if (stillCurrent()) {
+        await (out is GuardedSpeaker ? out.speakWhile(text, stillCurrent) : out.speak(text));
+      }
+    }
+
+    final pending = _stoppingSpeech;
+    if (pending == null) {
+      unawaited(speak());
+      return;
+    }
+    final revision = routePlanRevision;
+    unawaited(pending.then((_) {
+      if (!_disposed && !_ending && voiceOn && revision == routePlanRevision) return speak();
+    }, onError: (Object _) {}));
   }
 
   void toggleVoice() {
     voiceOn = !voiceOn;
     voice.voiceOn = voiceOn;
-    if (!voiceOn) unawaited(speaker.stop());
+    if (!voiceOn) unawaited(_stopSpeech());
     notifyListeners();
   }
 
@@ -1760,7 +1813,7 @@ class NavState extends ChangeNotifier {
         location.forgetPublished();
         unawaited(location.request(explain: () async => false, diagnostics: () => recorder));
       }
-      await speaker.stop();
+      await _stopSpeech();
       phase = NavPhase.browsing;
       routes = const [];
       fromPlace = null;

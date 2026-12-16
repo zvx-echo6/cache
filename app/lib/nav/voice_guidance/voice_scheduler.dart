@@ -160,6 +160,8 @@ class VoiceExtra {
     this.card,
     this.covers = const [],
     this.exempt = false,
+    this.expiresAt,
+    this.hazardId,
   });
 
   final String id;
@@ -192,6 +194,10 @@ class VoiceExtra {
 
   /// Not charged against the pace budget, nor held by it (Rally: hairpins, 1s and 2s are never dropped for budget).
   final bool exempt;
+
+  /// A timed line must finish by this absolute deadline, even at a standstill.
+  final DateTime? expiresAt;
+  final String? hazardId;
 }
 
 class VoiceScheduler {
@@ -261,6 +267,9 @@ class VoiceScheduler {
 
   /// The landmarks spoken this drive, in order (the drive summary lists them, "landmark was wrong").
   final List<VoiceNote> spoken = [];
+  final Set<String> _announcedHazards = {};
+
+  bool hazardWasAnnounced(String id) => _announcedHazards.contains(id);
 
   List<VoiceNote> get notes => _notes;
 
@@ -283,7 +292,10 @@ class VoiceScheduler {
       if (n.id.endsWith(':far') || _said.contains('extra:${n.id}') || !hazardLevelAllows(n, level)) continue;
       final at = n.atM!;
       if (at >= m - 50 && at <= m + 300) {
-        if (record) _said.add('extra:${n.id}');
+        if (record) {
+          _said.add('extra:${n.id}');
+          if (n.detail case final id?) _announcedHazards.add(id);
+        }
         return '${hazardKindWords(n.subtype).toLowerCase()} reported just past the turn';
       }
     }
@@ -340,10 +352,19 @@ class VoiceScheduler {
     _tailLanes.clear();
   }
 
+  /// The old route's queued speech was stopped. Keep the drive-wide history and budget.
+  void replaceRoute() {
+    setNotes(const []);
+    _card = null;
+    _cardUntil = null;
+    _busyUntil = null;
+  }
+
   /// A new drive: everything forgotten.
   void reset() {
     _notes = const [];
     _said.clear();
+    _announcedHazards.clear();
     _chosen.clear();
     _display.clear();
     _tails.clear();
@@ -516,8 +537,16 @@ class VoiceScheduler {
         if (last != null && now.difference(last) < _cooldown(key)) continue;
       }
       final d = _duration(c.text);
+      if (c.expiresAt case final deadline?) {
+        final length = spokenLength(c.text);
+        if (now.add(length).isAfter(deadline) ||
+            (secondsToTurnPrompt != null && secondsToTurnPrompt < length.inMilliseconds / 1000 + protectBefore.inSeconds)) {
+          continue;
+        }
+      }
       if (c.rank > 2 && !c.exempt && d > left) continue;
       _said.add('extra:${c.id}');
+      if (c.hazardId case final id?) _announcedHazards.add(id);
       for (final o in c.covers) {
         _said.add('extra:$o');
       }

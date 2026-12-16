@@ -10,11 +10,12 @@ import 'guidance_panels.dart';
 /// The guidance card at the foot: the elevation panel (when pulled up), the handle that pulls it up, and the guidance bar. The
 /// handle stays when the route has no elevation data; the panel then says so in one line.
 class GuidanceDock extends StatelessWidget {
-  const GuidanceDock({super.key, required this.nav, required this.elevation, required this.palette});
+  const GuidanceDock({super.key, required this.nav, required this.elevation, required this.palette, this.onRouteChoiceApplied});
 
   final NavState nav;
   final RouteElevation elevation;
   final MapPalette palette;
+  final VoidCallback? onRouteChoiceApplied;
 
   @override
   Widget build(BuildContext context) {
@@ -38,6 +39,7 @@ class GuidanceDock extends StatelessWidget {
                 onSpot: nav.showAlongRoute,
               ),
             ElevationHandle(elevation: elevation),
+            RouteChoiceRow(nav: nav, onApplied: onRouteChoiceApplied),
             GuidanceBar(nav: nav, fmt: nav.fmt, bare: true),
           ],
         ),

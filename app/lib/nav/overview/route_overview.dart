@@ -106,11 +106,11 @@ class ChannelRouteSnapshotter implements RouteSnapshotter {
 
 /// The map style for the picture: the live map's style with the route and the destination written into it (the live map adds
 /// them at run time, which a snapshot does not see), and no position (the dot is drawn over the picture).
-String overviewStyleJson(String styleJson, MapRoute route) {
+String overviewStyleJson(String styleJson, MapRoute route, {List<MapRoute> candidates = const []}) {
   final style = jsonDecode(styleJson) as Map<String, dynamic>;
   final sources = (style['sources'] as Map).cast<String, dynamic>();
   final end = route.destination;
-  sources[kRouteSource] = {'type': 'geojson', 'data': routeGeoJson([route], 0)};
+  sources[kRouteSource] = {'type': 'geojson', 'data': routeGeoJson([route, ...candidates], 0)};
   sources[kPinSource] = {
     'type': 'geojson',
     'data': {

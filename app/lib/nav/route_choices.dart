@@ -12,6 +12,8 @@ enum RouteChoiceState { idle, checking, ready, applying }
 
 enum RouteChoiceOrigin { automatic, overview }
 
+enum RouteChoiceSurface { phone, car }
+
 enum RouteChoiceReason { fullClosure, closure, crash, faster, other }
 
 enum RouteChoiceAcceptance { applied, stale, unavailable, busy }
@@ -52,7 +54,7 @@ class RouteChoicePosition {
 }
 
 class RouteChoiceOffer {
-  const RouteChoiceOffer._(
+  RouteChoiceOffer._(
     this._branch,
     this._position, {
     required this.token,
@@ -63,6 +65,7 @@ class RouteChoiceOffer {
     required this.eventId,
     required this.affectedRoad,
     required this.deltaS,
+    required this.displayDeltaS,
     required this.remainingS,
     required this.remainingM,
     required this.expiresAt,
@@ -76,6 +79,7 @@ class RouteChoiceOffer {
   final String? eventId;
   final String? affectedRoad;
   final int deltaS;
+  final int displayDeltaS;
   final int remainingS;
   final double remainingM;
   final DateTime expiresAt;
@@ -83,11 +87,39 @@ class RouteChoiceOffer {
   final RouteChoicePosition _position;
 
   double get forkM => _branch.activeForkM;
-  int get displayDeltaMinutes => deltaS < 0 ? -(deltaS.abs() ~/ 60) : (deltaS / 60).ceil();
+  int get displayDeltaMinutes => displayDeltaS < 0 ? -(displayDeltaS.abs() ~/ 60) : (displayDeltaS / 60).ceil();
+  bool get avoidsClosure => reason == RouteChoiceReason.fullClosure || reason == RouteChoiceReason.closure;
+  String get actionLabel => 'Take $road';
+  String get incident => avoidsClosure ? 'the reported closure' : 'the reported crash';
+  String get deltaLabel => switch (displayDeltaS) {
+    < -59 => '${displayDeltaMinutes.abs()} min faster',
+    < 0 => 'Less than 1 min faster',
+    > 0 => '$displayDeltaMinutes min longer',
+    _ => 'Same travel time',
+  };
+  String get subtitle => eventId == null ? deltaLabel : '$road avoids $incident · $deltaLabel';
 
   /// The retained JSON is frozen. A reader may manipulate its own route model
   /// without changing the geometry or maneuver list used at acceptance.
   MapRoute get snapshot => MapRoute.fromJson(_branch.candidate.route.raw);
+
+  late final List<GeoPoint> comparisonPoints = List.unmodifiable(_branch.candidate.route.points);
+
+  /// Maneuvers may be renumbered by the switch. Use both lines to identify an
+  /// upcoming turn on the shared approach, since road progress has no turn bearing.
+  bool sharesUpcomingTurn(MapProgress before, MapProgress after) {
+    final a = before.next, b = after.next;
+    if (a == null || b == null || a.type != b.type) return false;
+    final road = a.shownRoadName?.trim().toLowerCase();
+    if (road == null || road.isEmpty || road != b.shownRoadName?.trim().toLowerCase()) return false;
+    final aM = before.distanceAlongM + a.distanceM;
+    final bM = after.distanceAlongM + b.distanceM;
+    if (aM + 8 >= _branch.activeForkM || bM + 8 >= _branch.candidateForkM ||
+        _distance(GeoPoint(a.lat, a.lon), GeoPoint(b.lat, b.lon)) > 15) {
+      return false;
+    }
+    return _lonDelta(_branch.active.bearingAt(aM) - _branch.candidate.bearingAt(bM)).abs() <= 30;
+  }
 }
 
 const routeChoiceJobLimit = Duration(seconds: 5);
@@ -383,6 +415,7 @@ class RouteChoices {
     required RouteChoiceOrigin origin,
     required String requestKey,
     RouteChoiceTrigger? trigger,
+    int? comparisonLimit,
   }) {
     final now = clock();
     if (!reply.ok ||
@@ -416,11 +449,9 @@ class RouteChoices {
       final hazard = _bypassed(branch, p, at.$2, trigger?.incidents);
       if (hazard == null && _hazardsPreventChoice(branch, p, at.$2)) continue;
       final reason = hazard == null ? null : _reason(hazard.event);
+      if (!_timeAllowed(hazard?.event, delta: delta, saving: saving)) continue;
       if (origin == RouteChoiceOrigin.automatic) {
-        if (reason != null) {
-          final cap = _detourLimit(hazard!.event);
-          if (cap != null && delta > cap.inSeconds) continue;
-        } else {
+        if (reason == null) {
           if (trigger?.periodic != true ||
               p.remainingS < 300 ||
               !savesEnough ||
@@ -449,10 +480,11 @@ class RouteChoices {
           origin: origin,
           baseRouteId: active.routeId,
           road: branch.road,
-          reason: reason ?? (savesEnough ? RouteChoiceReason.faster : RouteChoiceReason.other),
+          reason: reason ?? (delta < 0 ? RouteChoiceReason.faster : RouteChoiceReason.other),
           eventId: hazard?.event.id,
           affectedRoad: hazard?.event.road,
-          deltaS: origin == RouteChoiceOrigin.automatic && reason == null ? -saving : delta,
+          deltaS: delta,
+          displayDeltaS: origin == RouteChoiceOrigin.automatic && reason == null ? -saving : delta,
           remainingS: remainingS,
           remainingM: candidate.total - at.$2,
           expiresAt: expires,
@@ -473,7 +505,7 @@ class RouteChoices {
         continue;
       }
       ranked.add(offer);
-      if (ranked.length == policy.maxOffered) break;
+      if (ranked.length == (comparisonLimit ?? policy.maxOffered)) break;
     }
     return List.unmodifiable(ranked);
   }
@@ -518,22 +550,28 @@ class RouteChoices {
     final advancedS = (branch.active.remainingS(p.distanceAlongM) - branch.active.remainingS(at.$1)).round();
     final activeS = p.remainingS - advancedS;
     final candidateS = branch.candidate.remainingS(at.$2).round();
+    final saving = math.min(activeS, latest.leftS - advancedS) - candidateS;
     final automatic = offer.origin == RouteChoiceOrigin.automatic;
     final eventId = offer.eventId;
     if (eventId != null) {
       final bypass = _bypassed(branch, p, at.$2, {eventId}, activeAlongM: at.$1);
       if (bypass == null) return false;
-      final cap = _detourLimit(bypass.event);
-      return !automatic || cap == null || candidateS - activeS <= cap.inSeconds;
+      return _timeAllowed(bypass.event, delta: candidateS - activeS, saving: saving);
     }
-    if (automatic && !_savesEnough(math.min(activeS, latest.leftS - advancedS) - candidateS, activeS)) {
+    if (!_timeAllowed(null, delta: candidateS - activeS, saving: saving) ||
+        (automatic && !_savesEnough(saving, activeS))) {
       return false;
     }
     return !_hazardsPreventChoice(branch, p, at.$2, activeAlongM: at.$1);
   }
 
-  Duration? _detourLimit(RoadEvent event) =>
-      event.kind == RoadEventKind.closure ? policy.closureExtraLimit : policy.otherDetourExtraLimit;
+  bool _timeAllowed(RoadEvent? event, {required int delta, required int saving}) {
+    if (event?.fullClosure == true) {
+      final cap = policy.closureExtraLimit;
+      return cap == null || delta <= cap.inSeconds;
+    }
+    return saving >= 0 && delta <= policy.otherDetourExtraLimit.inSeconds;
+  }
 
   static bool _savesEnough(int saving, int planned) => saving >= 180 && saving * 10 >= planned;
 
@@ -580,10 +618,10 @@ class RouteChoices {
         other.any((o) => !active.any((a) => a.event.id == o.event.id));
   }
 
-  static RouteChoiceReason _reason(RoadEvent event) => event.kind == RoadEventKind.crash
-      ? RouteChoiceReason.crash
-      : event.fullClosure
+  static RouteChoiceReason _reason(RoadEvent event) => event.fullClosure
       ? RouteChoiceReason.fullClosure
+      : event.kind == RoadEventKind.crash
+      ? RouteChoiceReason.crash
       : RouteChoiceReason.closure;
 }
 

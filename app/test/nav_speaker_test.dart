@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cache/nav/speaker.dart';
@@ -7,6 +8,11 @@ import 'package:flutter_tts/flutter_tts.dart';
 
 class RecordingTts extends FlutterTts {
   final events = <String>[];
+  Future<void>? initGate;
+  @override
+  Future<dynamic> setLanguage(String language) async {
+    await initGate;
+  }
   @override
   Future<dynamic> setSharedInstance(bool value) async => events.add('shared:$value');
   @override
@@ -54,6 +60,18 @@ void main() {
     final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
     await speaker.speak('Turn left');
     expect(tts.events, ['androidAudio', 'speak:Turn left']);
+  });
+
+  test('stopping during the system voice setup discards old speech', () async {
+    final ready = Completer<void>();
+    final tts = RecordingTts()..initGate = ready.future;
+    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
+    final old = speaker.speak('Old turn');
+    await speaker.stop();
+    ready.complete();
+    await old;
+    await speaker.speak('New turn');
+    expect(tts.events.where((e) => e.startsWith('speak:') || e == 'stop'), ['stop', 'speak:New turn']);
   });
 
   group('another app took the audio: the voice is cleared before the next prompt, only when it has stopped moving', () {

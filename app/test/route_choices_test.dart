@@ -133,7 +133,9 @@ void main() {
     expect(evaluate(bypass(time: 820)).single.deltaS, -180);
     expect(evaluate(bypass(time: 821)), isEmpty);
     expect(evaluate(bypass(time: 820), latest: position(eta: 999)), isEmpty);
-    expect(evaluate(bypass(time: 700), latest: position(eta: 905)).single.deltaS, -205);
+    final conservative = evaluate(bypass(time: 700), latest: position(eta: 905)).single;
+    expect(conservative.deltaS, -300);
+    expect(conservative.displayDeltaS, -205);
     expect(evaluate(bypass(time: 1800), latest: position(plan: 2000)), hasLength(1));
     expect(evaluate(bypass(time: 1801), latest: position(plan: 2000)), isEmpty);
   });
@@ -147,7 +149,7 @@ void main() {
     expect(manual.deltaS, closeTo(-130, 1));
     expect(manual.displayDeltaMinutes, -2);
     expect(manual.expiresAt.difference(now).inMilliseconds, closeTo(25000, 10));
-    expect(evaluate(bypass(time: 1001), trigger: null).single.displayDeltaMinutes, 1);
+    expect(evaluate(bypass(time: 1001), trigger: null), isEmpty);
   });
 
   test('evaluate the newly computed primary and return the configured number of roads', () {
@@ -348,10 +350,14 @@ void main() {
     choices.replaceEvents([crash, partial, closure]);
     expect(evaluate(bypass(time: 1500), trigger: trigger).single.reason, RouteChoiceReason.fullClosure);
     choices.replaceEvents([crash, partial]);
-    expect(evaluate(bypass(time: 1500), trigger: trigger).single.reason, RouteChoiceReason.closure);
+    expect(evaluate(bypass(time: 1500), trigger: trigger), isEmpty);
+    expect(evaluate(bypass(time: 1000), trigger: trigger).single.reason, RouteChoiceReason.closure);
     choices.replaceEvents([crash]);
-    expect(evaluate(bypass(time: 1300), trigger: trigger).single.reason, RouteChoiceReason.crash);
-    expect(evaluate(bypass(time: 1301), trigger: trigger), isEmpty);
+    expect(evaluate(bypass(time: 999), trigger: trigger).single.reason, RouteChoiceReason.crash);
+    expect(evaluate(bypass(time: 1001), trigger: trigger), isEmpty);
+    expect(evaluate(bypass(time: 1001), trigger: null), isEmpty);
+    choices.replaceEvents([event('crash', 1800, kind: RoadEventKind.crash, full: true)]);
+    expect(evaluate(bypass(time: 1500), trigger: trigger).single.reason, RouteChoiceReason.fullClosure);
     choices = RouteChoices(
       clock: () => now,
       policy: const RouteChoicePolicy(closureExtraLimit: Duration(minutes: 2)),

@@ -70,6 +70,20 @@ void main() {
     );
   }
 
+  test('a due hazard wins over a choice and its spoken event survives a route change', () {
+    final voice = VoiceScheduler();
+    const warning = VoiceExtra(id: 'hz:closure:near', rank: rankHazard, text: 'Road closure reported.',
+      startM: 0, latestM: 100, hazardId: 'closure');
+    final choice = VoiceExtra(id: 'offer', rank: 3, text: 'US 20 avoids the reported closure.',
+      startM: 0, latestM: 100, expiresAt: now.add(const Duration(seconds: 10)));
+    expect(voice.nextExtra([choice, warning], now: now, alongM: 0), warning.text);
+    expect(voice.nextExtra([choice], now: now.add(const Duration(seconds: 1)), alongM: 0), isNull);
+    voice.replaceRoute();
+    expect(voice.hazardWasAnnounced('closure'), isTrue);
+    voice.reset();
+    expect(voice.hazardWasAnnounced('closure'), isFalse);
+  });
+
   group('which stored events are on the route', () {
     List<RouteHazard> match(List<RoadEvent> e) => hazardsOnRoute(route, e, now);
 

@@ -7,6 +7,7 @@ import 'package:cache/maps/maps_state.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/route_choices.dart';
 import 'package:cache/nav/units.dart';
+import 'package:cache/nav/voice_guidance/voice_level.dart';
 import 'package:cache/roads/road_event.dart';
 import 'package:cache/roads/road_geo.dart';
 import 'package:cache_search/cache_search.dart';
@@ -66,6 +67,7 @@ class _Trip {
       onFollow: follows.add,
       simulatedDrive: () => simulated,
       automaticRouteChoices: automatic,
+      voiceLevel: (_) => voiceDetail,
       rerouteTimeout: rerouteTimeout,
       routeChoiceData: () => dataBuild,
       routeChoiceDataChanges: dataChanges,
@@ -83,6 +85,7 @@ class _Trip {
   final backend = FakeBackend();
   final gps = FakeNavPosition();
   final speaker = FakeSpeaker();
+  VoiceLevel voiceDetail = VoiceLevel.landmarks;
   final follows = <FollowMode>[];
   final dataChanges = ChangeNotifier();
   String? dataBuild = 'build 1';
@@ -644,7 +647,7 @@ void main() {
     expect(t.nav.phase, NavPhase.previewing);
   });
 
-  test('automatic incident checks are off by default and suppressed in simulation', () async {
+  test('automatic incident checks are suppressed when disabled or in simulation', () async {
     for (final t in [await trip(), await trip(automatic: true, simulated: true)]) {
       await t.start();
       t.nav.setRouteChoiceEnvironment(visible: true);
@@ -682,5 +685,98 @@ void main() {
     gate.complete(t.reply);
     expect((await checking).single.origin, RouteChoiceOrigin.overview);
     expect(t.backend.driveChoices, [false, true]);
+  });
+
+  test('closing one overview leaves the other surface joined to the same probe', () async {
+    final t = await trip();
+    await t.start();
+    final gate = Completer<MapRoute>();
+    t.probe = () => gate.future;
+    final car = t.nav.requestRouteChoice(surface: RouteChoiceSurface.car);
+    final phone = t.nav.requestRouteChoice(surface: RouteChoiceSurface.phone);
+    t.nav.closeRouteChoiceOverview(RouteChoiceSurface.car);
+    gate.complete(t.reply);
+    expect((await car).single.token, (await phone).single.token);
+    expect(t.backend.driveChoices, [false, true]);
+  });
+
+  test('the best candidate is the only action, with other viable lines in the comparison', () async {
+    final t = await trip();
+    final south = choiceRoute(id: 'south', road: 'South Road', durationS: 720, detour: true,
+      shape: [choicePoint(0), choicePoint(600), choicePoint(600, -120), choicePoint(2200, -120), choicePoint(2200), choicePoint(4000)]);
+    t.reply = MapRoute.fromJson({...t.reply.raw, 'alternatives': [south.raw]});
+    await t.start();
+    expect((await t.offer()).road, 'Bypass Road');
+    expect(t.nav.routeOffers, hasLength(1));
+    expect(t.nav.routeComparisonCandidates, hasLength(2));
+    expect(await t.nav.acceptRouteChoice(t.nav.routeChoice!.token), RouteChoiceAcceptance.applied);
+    expect(t.nav.routeComparisonCandidates, isEmpty);
+  });
+
+  test('a due instruction wins on acceptance and the opening is never repeated', () async {
+    final t = await trip();
+    await t.start();
+    final offer = await t.offer();
+    t.speaker.said.clear();
+    expect(await t.nav.acceptRouteChoice(offer.token), RouteChoiceAcceptance.applied);
+    await _flush();
+    expect(t.speaker.stops, 1);
+    expect(t.speaker.said, [contains('follow Bypass Road')]);
+  });
+
+  test('acceptance confirms a quiet stretch with voice on and stays silent when muted', () async {
+    for (final muted in [false, true]) {
+      final t = await trip();
+      t.active = choiceRoute(shape: [choicePoint(0), choicePoint(1600), choicePoint(3200), choicePoint(4000)]);
+      t.reply = choiceRoute(id: 'probe', road: 'Bypass Road', durationS: 650, detour: true,
+        shape: [choicePoint(0), choicePoint(1600), choicePoint(1600, 100), choicePoint(3200, 100), choicePoint(3200), choicePoint(4000)]);
+      await t.start();
+      if (muted) t.nav.toggleVoice();
+      final offer = await t.offer();
+      t.speaker.said.clear();
+      expect(await t.nav.acceptRouteChoice(offer.token), RouteChoiceAcceptance.applied);
+      await _flush();
+      expect(t.speaker.said, muted ? isEmpty : ['Now via Bypass Road.']);
+    }
+  });
+
+  test('the shared upcoming turn keeps its spoken stage using the route geometry', () async {
+    final t = await trip();
+    final shared = [choicePoint(0), choicePoint(500), choicePoint(1600)];
+    t.active = choiceRoute(shape: [...shared, choicePoint(3200), choicePoint(4000)]);
+    final alternate = choiceRoute(id: 'probe', road: 'Bypass Road', durationS: 650, detour: true,
+      shape: [...shared, choicePoint(1600, 100), choicePoint(3200, 100), choicePoint(3200), choicePoint(4000)]);
+    final steps = List<Map<String, dynamic>>.from(alternate.raw['maneuvers'] as List);
+    steps[1] = {...steps[1],
+      'street_names': ['Main Road'], 'type': 'continue', 'instruction': 'Follow Main Road'};
+    steps[2] = {...steps[2], 'type': 'left'};
+    t.reply = MapRoute.fromJson({...alternate.raw, 'maneuvers': steps});
+    await t.start();
+    final offer = await t.offer();
+    expect(t.speaker.said, contains(contains('follow Main Road')));
+    t.speaker.said.clear();
+    expect(await t.nav.acceptRouteChoice(offer.token), RouteChoiceAcceptance.applied);
+    await _flush();
+    expect(t.speaker.said, ['Now via Bypass Road.']);
+  });
+
+  test('a visible automatic offer speaks once at Landmarks and remains visual at Directions only or muted', () async {
+    for (final (level, muted) in [(VoiceLevel.landmarks, false), (VoiceLevel.directionsOnly, false), (VoiceLevel.landmarks, true)]) {
+      final t = await trip(automatic: true);
+      t.voiceDetail = level;
+      await t.start();
+      if (muted) t.nav.toggleVoice();
+      await t.send(40, step: const Duration(seconds: 14));
+      t.speaker.said.clear();
+      t.nav.setRouteChoiceEnvironment(visible: true);
+      t.nav.setRoadEvents([t.closure()]);
+      await _flush();
+      expect(t.nav.routeChoice?.origin, RouteChoiceOrigin.automatic);
+      await t.send(45);
+      await t.send(50, step: const Duration(seconds: 20));
+      expect(t.nav.routeChoice, isNull);
+      final offersSaid = t.speaker.said.where((line) => line.contains('Bypass Road'));
+      expect(offersSaid, !muted && level == VoiceLevel.landmarks ? [contains('avoids the reported closure')] : isEmpty);
+    }
   });
 }

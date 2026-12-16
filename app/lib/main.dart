@@ -1207,6 +1207,7 @@ class _CacheAppState extends State<CacheApp> {
       return (routing, regions.placesGeneration, core);
     },
     routeChoiceDataChanges: Listenable.merge([regions, sources]),
+    routeChoicePowerLimited: () => indexThrottle.thermalWarm || (indexThrottle.reading?.low ?? false),
     onChoiceElevation: (route) => routeElevation.request(route, following: true),
   );
   // Guidance's position: the phone's GPS, or the car's test drive along the route (Android Auto's onAutoDriveEnabled).

@@ -91,6 +91,18 @@ check(previewing.routeIndex == 0, "previewing: which route is chosen")
 check(previewing.step == nil && previewing.remainingM == nil && previewing.etaMs == nil, "previewing: no guidance fields")
 
 let guiding = CarTrip.from(map("trip_guiding.json"))
+var tripWithChoice = map("trip_guiding.json")
+let choiceBlock = map("../../../app/android/app/src/test/resources/car/route_choice.json")
+tripWithChoice["routeChoice"] = choiceBlock
+check(CarTrip.from(tripWithChoice).routeChoice == CarRouteChoice(
+  token: "example-offer", revision: 7, road: "Bypass Road", reason: "closure", deltaS: 240, kind: "closure",
+  expiresAt: 1_797_440_415_000, alertTitle: "Route via Bypass Road",
+  alertSubtitle: "Bypass Road avoids the reported closure · 4 min longer", acceptLabel: "Take Bypass Road"
+), "the shared route-choice block decodes in guidance")
+var incompleteChoice = choiceBlock
+incompleteChoice.removeValue(forKey: "acceptLabel")
+tripWithChoice["routeChoice"] = incompleteChoice
+check(CarTrip.from(tripWithChoice).routeChoice == nil && guiding.routeChoice == nil, "incomplete and absent route choices are ignored")
 check(guiding.guiding, "guiding: the phase")
 check(guiding.step == CarStep(turn: "left", type: "left", cue: "Turn left onto Road 1.", road: "Road 1", distanceM: 320.4), "guiding: the next maneuver")
 let after = guiding.then
