@@ -20,6 +20,7 @@ import 'eta_blend.dart';
 import 'guidance.dart';
 import 'nav_backend.dart';
 import 'nav_position.dart';
+import 'route_choices.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
 import 'ui/lane_strip.dart' show lanesToShow;
@@ -31,6 +32,8 @@ import 'voice_guidance/voice_note.dart';
 import 'voice_guidance/voice_scheduler.dart';
 import 'travel_prefs.dart';
 import 'units.dart';
+
+part 'nav_state_choices.dart';
 
 /// What the Maps tab is doing about getting somewhere.
 enum NavPhase {
@@ -125,7 +128,14 @@ class NavState extends ChangeNotifier {
     this.voiceLevel,
     this.hiddenPlaces,
     this.placesBuild,
+    this.automaticRouteChoices = false,
+    RouteChoicePolicy routeChoicePolicy = const RouteChoicePolicy(),
+    this.routeChoiceData,
+    this.routeChoiceDataChanges,
+    this.onChoiceElevation,
   }) : _clock = clock ?? DateTime.now {
+    _choices = RouteChoices(clock: _clock, policy: routeChoicePolicy);
+    routeChoiceDataChanges?.addListener(_onRouteChoiceData);
     location.addListener(_onLocation);
     restored = _restore();
   }
@@ -142,6 +152,32 @@ class NavState extends ChangeNotifier {
 
   /// The name of the places build on the phone, so a hidden place is forgotten when the places are updated; null: not known.
   final String? Function()? placesBuild;
+
+  final bool automaticRouteChoices;
+  final Object? Function()? routeChoiceData;
+  final Listenable? routeChoiceDataChanges;
+  final void Function(MapRoute)? onChoiceElevation;
+  late final RouteChoices _choices;
+  final _choice = _NavChoiceSession();
+
+  RouteChoiceState get routeChoiceState => _choice.state == RouteChoiceState.ready && routeOffers.isEmpty
+      ? RouteChoiceState.idle : _choice.state;
+  List<RouteChoiceOffer> get routeOffers => List.unmodifiable(_choice.offers.where((o) => o.expiresAt.isAfter(_clock())));
+  RouteChoiceOffer? get routeChoice => routeOffers.firstOrNull;
+
+  Future<List<RouteChoiceOffer>> requestRouteChoice() => _requestChoice();
+
+  Future<RouteChoiceAcceptance> acceptRouteChoice(String token) => _acceptChoice(token);
+
+  /// Guidance surfaces and the platform's power signals can update the
+  /// scheduler without adding a position listener.
+  void setRouteChoiceEnvironment({required bool visible, bool powerLimited = false}) {
+    _choice.visible = visible;
+    _choice.powerLimited = powerLimited;
+    _maybeCheckChoices();
+  }
+
+  void _notifyChoice() => notifyListeners();
 
   /// The voice layer: landmarks folded into the turn prompts. It lives for the drive, and a re-route keeps what it has said.
   final VoiceScheduler voice = VoiceScheduler();
@@ -295,6 +331,8 @@ class NavState extends ChangeNotifier {
   /// The most stops a route has.
   static const int maxStops = 10;
   final Set<int> _passedStops = {};
+  final Set<int> _proximityPassedStops = {};
+  bool _addingStop = false;
 
   /// The stops the route being followed goes through, in its order, as places in [stops]: the route's first stop is
   /// `_routeStops[0]`, and so on. The core counts the stops the fixes have reached along the route ([MapProgress.stopsReached]);
@@ -303,6 +341,7 @@ class NavState extends ChangeNotifier {
 
   /// From here: directions will start at [p]. The search opens to choose where to go (or hold the map for To here).
   void setFrom(MapPlace p) {
+    _invalidateChoice();
     fromPlace = p;
     stops = const [];
     if (phase == NavPhase.previewing && selected != null) {
@@ -384,7 +423,7 @@ class NavState extends ChangeNotifier {
     final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceAddStop);
     final f = lastFix;
     final to = selected;
-    if (!guiding || arrived || rerouting || f == null || to == null || route == null) {
+    if (!guiding || _ending || arrived || rerouting || f == null || to == null || route == null) {
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return false;
     }
@@ -395,17 +434,23 @@ class NavState extends ChangeNotifier {
     }
     final before = stops;
     final beforePassed = {..._passedStops};
+    final beforeProximity = {..._proximityPassedStops};
     final passed = [
       for (final (i, s) in stops.indexed)
         if (_passedStops.contains(i)) s,
     ];
     // The stops already passed keep their places at the front, so each stop keeps its number.
     final beforeRoute = _routeStops;
+    _invalidateChoice();
     stops = [...passed, p, ...stopsAhead];
     _passedStops
       ..clear()
       ..addAll([for (var i = 0; i < passed.length; i++) i]);
-    _rerouteGen++;
+    _proximityPassedStops
+      ..clear()
+      ..addAll(_passedStops);
+    final gen = ++_rerouteGen;
+    _addingStop = true;
     rerouting = true;
     _reroutingSince = _clock();
     _lastReroute = _clock();
@@ -415,11 +460,14 @@ class NavState extends ChangeNotifier {
       final r = await backend.route(
           from: {'lat': f.lat, 'lon': f.lon, 'name': 'Your location'}, to: to.toEnd(), via: _via(skipPassed: true), mode: mode, landAccess: offroad ? landAccess : null, alternatives: 0,
           avoidHighways: _sendAvoidHighways, avoidTolls: _sendAvoidTolls);
-      if (!guiding) {
+      if (!guiding || _ending || arrived || gen != _rerouteGen || !identical(selected, to)) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return false;
       }
       if (r.ok) {
+        _choice.planRevision++;
+        _choice.position = null;
+        _choices.nextLeg();
         routes = [r];
         routeIndex = 0;
         _routeFrom = GeoPoint(f.lat, f.lon);
@@ -436,25 +484,36 @@ class NavState extends ChangeNotifier {
         _events.add(NavNotice(routeErrorText(r)));
       }
     } catch (e) {
-      _navFailure(span, e);
-      _events.add(const NavNotice('Could not work out a new route'));
-    } finally {
-      if (!added && guiding) {
-        stops = before;
-        _routeStops = beforeRoute;
-        _passedStops
-          ..clear()
-          ..addAll(beforePassed);
+      if (gen == _rerouteGen && guiding && !_ending && !arrived) {
+        _navFailure(span, e);
+        _events.add(const NavNotice('Could not work out a new route'));
+      } else {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
       }
-      rerouting = false;
-      _reroutingSince = null;
-      notifyListeners();
+    } finally {
+      if (gen == _rerouteGen && guiding && !_ending) {
+        if (!added) {
+          stops = before;
+          _routeStops = beforeRoute;
+          _passedStops
+            ..clear()
+            ..addAll(beforePassed);
+          _proximityPassedStops
+            ..clear()
+            ..addAll(beforeProximity);
+        }
+        _addingStop = false;
+        rerouting = false;
+        _reroutingSince = null;
+        notifyListeners();
+      }
     }
     return added;
   }
 
   Future<void> removeStop(int i) async {
     if (i < 0 || i >= stops.length) return;
+    _invalidateChoice();
     stops = [...stops]..removeAt(i);
     notifyListeners();
     if (phase == NavPhase.previewing) await _fetchRoutes();
@@ -659,6 +718,7 @@ class NavState extends ChangeNotifier {
       onQueryChanged(p.name);
       return;
     }
+    if (!identical(selected, p)) _invalidateChoice();
     selected = p;
     searchOpen = false;
     query = p.name;
@@ -669,6 +729,7 @@ class NavState extends ChangeNotifier {
   /// A long press on the map: a pin with its coordinates now, and the rest (grid and Plus Code, the nearest town) as soon as
   /// the core has them.
   Future<void> dropPin(double lat, double lon) async {
+    _invalidateChoice();
     final base = MapPlace.pin(lat, lon, name: pinName(lat, lon), formats: {'decimal': formatDecimal(lat, lon), 'dms': formatDms(lat, lon)});
     selected = base;
     searchOpen = false;
@@ -837,7 +898,7 @@ class NavState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     // Emergency routing lasts for one trip: a destination that is not the one being previewed starts a trip on Standard.
     final sameTrip = phase == NavPhase.previewing && selected?.id == to.id;
-    if (guiding) await end(diagnostics: () => recorder);
+    if (guiding || _ending) await end(diagnostics: () => recorder);
     if (!sameTrip && landAccess != 'pragmatic') {
       landAccess = 'pragmatic';
     }
@@ -852,6 +913,7 @@ class NavState extends ChangeNotifier {
   /// set. Routes again while previewing. Remembered across restarts.
   Future<void> setMode(String m) async {
     if (m == mode) return;
+    _invalidateChoice();
     mode = m;
     switch (m) {
       case 'walk' || 'offroad_foot':
@@ -875,6 +937,7 @@ class NavState extends ChangeNotifier {
   /// what is remembered).
   Future<void> setLandAccess(String l) async {
     if (l == landAccess) return;
+    _invalidateChoice();
     landAccess = l;
     _remember();
     notifyListeners();
@@ -885,6 +948,7 @@ class NavState extends ChangeNotifier {
   Future<void> setAvoid({bool? highways, bool? tolls}) async {
     final h = highways ?? avoidHighways, t = tolls ?? avoidTolls;
     if (h == avoidHighways && t == avoidTolls) return;
+    _invalidateChoice();
     avoidHighways = h;
     avoidTolls = t;
     _remember();
@@ -1037,6 +1101,7 @@ class NavState extends ChangeNotifier {
 
   /// Back from the preview to looking at the map (the place stays selected).
   void cancelDirections() {
+    _invalidateChoice();
     _routeSeq++;
     _waitingForPosition = false;
     phase = NavPhase.browsing;
@@ -1058,16 +1123,24 @@ class NavState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceStart);
     final r = route;
-    if (!supportsLiveNavigation || r == null || phase != NavPhase.previewing) {
+    if (!supportsLiveNavigation || _ending || r == null || phase != NavPhase.previewing) {
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return;
     }
     try {
       _cancelArrivalEnd();
+      _choice.driveEpoch++;
+      _choice.planRevision++;
+      _choice.position = null;
+      _invalidateChoice();
+      _choices.resetDrive();
+      routes = [r];
+      routeIndex = 0;
       phase = NavPhase.guiding;
       arrived = false;
       _rerouteGen++;
       rerouting = false;
+      _addingStop = false;
       _reroutingSince = null;
       progress = null;
       _sendRoute = true;
@@ -1075,6 +1148,7 @@ class NavState extends ChangeNotifier {
       _quietOpening = quietOpening;
       _lastReroute = null;
       _passedStops.clear();
+      _proximityPassedStops.clear();
       _routeStops = _aheadIndexes();
       voice.reset();
       _voiceElevKey = null;
@@ -1126,6 +1200,9 @@ class NavState extends ChangeNotifier {
 
   /// The position stream reported an error. Before, nothing listened for it; it is counted and logged, and the stream goes on.
   void _onFixError(Object e) {
+    _choice.position = null;
+    _choices.resetTravel();
+    if (_invalidateChoice()) notifyListeners();
     _diag.streamErrors++;
     if (_diag.streamErrors == 1) {
       final span = _navSpan(_guidanceRecorder?.target, DiagnosticSuboperation.navPositionStreamFailure);
@@ -1228,7 +1305,7 @@ class NavState extends ChangeNotifier {
   /// After arrival a fix is only the vehicle's position: it is kept as [lastFix] and told (the phone map, the car's marker),
   /// and nothing else is done with it (no progress, prompt or re-route).
   Future<void> _handleFix(Fix f) async {
-    if (!guiding) return;
+    if (!guiding || _ending) return;
     lastFix = f;
     if (arrived) {
       notifyListeners();
@@ -1236,10 +1313,19 @@ class NavState extends ChangeNotifier {
     }
     // The next stop, once the phone came within 100 m of it, is passed: a new route after going off the route leaves it out.
     // Only the next one: stops are visited in order, and being near a later stop does not pass it or the ones before it.
-    final nextStop = _aheadIndexes().firstOrNull;
-    if (nextStop != null && _haversineM(f.lat, f.lon, stops[nextStop].lat, stops[nextStop].lon) < 100 && _passedStops.add(nextStop)) {
-      logInfo('Guidance: stop ${nextStop + 1} of ${stops.length} is passed (a fix within 100 m of it)');
+    if (!_addingStop) {
+      final nextStop = _aheadIndexes().firstOrNull;
+      if (nextStop != null && _haversineM(f.lat, f.lon, stops[nextStop].lat, stops[nextStop].lon) < 100 && _passedStops.add(nextStop)) {
+        _choices.nextLeg();
+        if (_invalidateChoice()) notifyListeners();
+        logInfo('Guidance: stop ${nextStop + 1} of ${stops.length} is passed (a fix within 100 m of it)');
+      }
+      final nearStop = _routeStops.where((i) => i < stops.length && !_proximityPassedStops.contains(i)).firstOrNull;
+      if (nearStop != null && _haversineM(f.lat, f.lon, stops[nearStop].lat, stops[nearStop].lon) < 100) {
+        _proximityPassedStops.add(nearStop);
+      }
     }
+    _checkChoiceOnFix(f);
     if (_busyProgress) {
       _pendingFix = f;
       return;
@@ -1247,7 +1333,7 @@ class NavState extends ChangeNotifier {
     _busyProgress = true;
     try {
       Fix? cur = f;
-      while (cur != null && guiding && !arrived) {
+      while (cur != null && guiding && !_ending && !arrived) {
         _pendingFix = null;
         await _progressFor(cur);
         cur = _pendingFix;
@@ -1263,15 +1349,18 @@ class NavState extends ChangeNotifier {
     final recorder = _guidanceRecorder?.target;
     final diagnosticWindow = _guidanceDiagnosticWindow;
     final r = route;
-    if (r == null || !guiding) return;
+    final revision = _choice.planRevision;
+    bool current() => !_disposed && guiding && !_ending && !arrived &&
+        revision == _choice.planRevision && identical(route, r);
+    if (r == null || !current()) return;
     _diag.progressCalls++;
     try {
       final p = await backend.progress(r, lat: f.lat, lon: f.lon, accuracyM: f.accuracyM, now: _clock(), sendRoute: _sendRoute);
+      if (!current()) return;
       _sendRoute = false;
       _diag.lastProgress = p;
       _diag.lastProgressAt = _clock();
       if (p.offRoute) _diag.offRouteAnswers++;
-      if (!guiding || arrived || route?.routeId != r.routeId) return;
       // A new plan (the first answer after Start, a re-route, an added stop: each clears the progress first) starts the
       // measured pace again.
       if (progress == null || progress!.routeId != p.routeId) _blend.reset();
@@ -1280,8 +1369,10 @@ class NavState extends ChangeNotifier {
       progress = p;
       // The stops the core has seen reached along this route are passed, so the list of stops ahead (the route panel, the
       // car's overview) and the route being followed are one list.
-      for (var k = 0; k < p.stopsReached && k < _routeStops.length; k++) {
+      for (var k = 0; !_addingStop && k < p.stopsReached && k < _routeStops.length; k++) {
         if (_passedStops.add(_routeStops[k])) {
+          _choices.nextLeg();
+          _invalidateChoice();
           logInfo('Guidance: stop ${_routeStops[k] + 1} of ${stops.length} is passed (reached along the route)');
         }
       }
@@ -1296,6 +1387,8 @@ class NavState extends ChangeNotifier {
         }
       }
       _trackSpeed(p);
+      _onChoiceProgress(f, p);
+      if (!current()) return;
       voice.voiceOn = voiceOn;
       voice.level = voiceLevel?.call(r.mode) ?? VoiceLevel.landmarks;
       for (final line in _engine!.update(p, now: _clock(), speedMps: _speedMps)) {
@@ -1310,6 +1403,7 @@ class NavState extends ChangeNotifier {
         // ([_handleFix]); before, it was let go here and every map froze on the arrival point until End. The phase stays
         // guiding, so the arrived banner (and the car's) shows until it is dismissed.
         arrived = true;
+        _invalidateChoice();
         _blend.reset();
         _pendingFix = null;
         _stopGuidanceLog();
@@ -1321,8 +1415,15 @@ class NavState extends ChangeNotifier {
         return;
       }
       if (p.offRoute) await _reroute(f, diagnostics: () => recorder);
-      notifyListeners();
+      if (!_disposed && guiding && !_ending) {
+        notifyListeners();
+        if (!p.offRoute) _maybeCheckChoices();
+      }
     } catch (e) {
+      if (!current()) return;
+      _choice.position = null;
+      _choices.resetTravel();
+      if (_invalidateChoice()) notifyListeners();
       // A bad update is skipped; the next fix tries again. A core that lost the route is sent it again.
       if (e is CacheSearchException && e.code == 'not_found') _sendRoute = true;
       // It is counted for the guidance line and logged (the first, then at most once a minute): before, a drive whose every
@@ -1370,6 +1471,8 @@ class NavState extends ChangeNotifier {
       return;
     }
     span = _navSpan(recorder, DiagnosticSuboperation.navReroute);
+    _invalidateChoice();
+    final ahead = _aheadIndexes();
     final gen = ++_rerouteGen;
     rerouting = true;
     _reroutingSince = now;
@@ -1394,6 +1497,9 @@ class NavState extends ChangeNotifier {
         return;
       }
       if (r.ok) {
+        _choice.planRevision++;
+        _choice.position = null;
+        _choices.resetTravel();
         routes = [r];
         routeIndex = 0;
         _routeFrom = GeoPoint(f.lat, f.lon);
@@ -1401,7 +1507,7 @@ class NavState extends ChangeNotifier {
         _routeStarted = true;
         _engine = _makeEngine(r);
         progress = null;
-        _routeStops = _aheadIndexes();
+        _routeStops = ahead;
         logInfo('Guidance: off the route, the new route goes through ${stopsAhead.length} of ${stops.length} stops');
         _navEnd(span, DiagnosticOutcome.succeeded);
       } else {
@@ -1451,9 +1557,12 @@ class NavState extends ChangeNotifier {
   /// The core's voice notes for the route (the first one, a re-route, an added stop). Until they come, and when none do, the
   /// prompts are the plain ones.
   Future<void> _loadVoiceNotes(MapRoute r) async {
+    final revision = _choice.planRevision;
+    bool current() => !_disposed && guiding && !_ending && revision == _choice.planRevision && identical(route, r);
     try {
       final build = placesBuild?.call();
       final hidden = await hiddenPlaces?.idsFor(build) ?? <String>{};
+      if (!current()) return;
       if (hiddenPlaces != null) _wrongIds..clear()..addAll(hidden);
       final notes = await backend.voiceNotes(
         r,
@@ -1461,7 +1570,7 @@ class NavState extends ChangeNotifier {
         travel: _voiceTravel(r.mode),
         hiddenPlaceIds: hidden.toList()..sort(),
       );
-      if (route?.routeId == r.routeId) voice.setNotes(notes);
+      if (current()) voice.setNotes(notes);
     } catch (_) {
       // No notes is a plain route: the prompts are as they were.
     }
@@ -1529,6 +1638,10 @@ class NavState extends ChangeNotifier {
     _storedRoadEvents = events;
     final r = route;
     if (r != null && guiding) _matchHazards(r);
+    if (_choices.replaceEvents(events)) {
+      if (_invalidateChoice()) notifyListeners();
+      _maybeCheckChoices();
+    }
   }
 
   void _matchHazards(MapRoute r) {
@@ -1597,6 +1710,8 @@ class NavState extends ChangeNotifier {
   }
 
   Timer? _arrivalEndTimer;
+  Future<void>? _endInFlight;
+  bool get _ending => _endInFlight != null;
 
   void _cancelArrivalEnd() {
     _arrivalEndTimer?.cancel();
@@ -1604,20 +1719,36 @@ class NavState extends ChangeNotifier {
   }
 
   /// End guidance: stop the position service and the voice, back to the map with the place still selected.
-  Future<void> end({DiagnosticRecorderGetter? diagnostics}) async {
+  Future<void> end({DiagnosticRecorderGetter? diagnostics}) {
+    final pending = _endInFlight;
+    if (pending != null) return pending;
+    final done = Completer<void>();
+    _endInFlight = done.future;
+    unawaited(_endGuidance(diagnostics).then(done.complete, onError: done.completeError));
+    return done.future;
+  }
+
+  Future<void> _endGuidance(DiagnosticRecorderGetter? diagnostics) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceStop);
     _cancelArrivalEnd();
     if (!guiding) {
+      _endInFlight = null;
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
       return;
     }
+    _choice.driveEpoch++;
+    _choice.planRevision++;
+    _choice.position = null;
+    _rerouteGen++;
+    if (_invalidateChoice()) notifyListeners();
     try {
       await _stopTracking(recorder: recorder);
       logInfo('Guidance: ended, the position service is let go');
       // What was passed belongs to the drive that is over: the next route's stops are all ahead (a stale mark hid the stop
       // added to the next route from the car's route screen).
       _passedStops.clear();
+      _proximityPassedStops.clear();
       _routeStops = const [];
       if (_simulated) {
         // A simulated drive's fixes went to the location service as guidance fixes do ([_onFix]), so its last point was left
@@ -1634,8 +1765,8 @@ class NavState extends ChangeNotifier {
       stops = const [];
       progress = null;
       arrived = false;
-      _rerouteGen++;
       rerouting = false;
+      _addingStop = false;
       _reroutingSince = null;
       lastFix = null;
       onFollow?.call(FollowMode.follow);
@@ -1644,6 +1775,8 @@ class NavState extends ChangeNotifier {
     } catch (e) {
       _navFailure(span, e);
       rethrow;
+    } finally {
+      _endInFlight = null;
     }
   }
 
@@ -1665,6 +1798,9 @@ class NavState extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _rerouteGen++;
+    _invalidateChoice();
+    routeChoiceDataChanges?.removeListener(_onRouteChoiceData);
     location.removeListener(_onLocation);
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
