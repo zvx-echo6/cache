@@ -195,6 +195,7 @@ impl Notebook {
             "recovery_purge" | "recovery_purge_all" | "recovery_purge_expired" => store::recovery::purge(c, &media, op, &args)?,
             "recovery_effects" => store::recovery::effects(c)?,
             "recovery_ack_effect" => store::recovery::ack_effect(c, &args)?,
+            "recovery_capture_effect" => store::recovery::capture_effect(c, &args)?,
             "search" => store::search(c, &args)?,
             "pins" => store::pins(c, &args)?,
             "saved_places" => store::saved_places(c, &args)?,

@@ -1099,6 +1099,10 @@ class _CacheAppState extends State<CacheApp> {
     mediaDir: () async => Directory('${await appSupportPath()}/notebook'),
     retention: plat.isWeb ? null : () => settings.deletedItemRetention,
     captureRecoveryEffects: plat.isWeb ? null : _captureNotebookRecoveryEffects,
+    capturePendingRecoveryEffect: plat.isWeb ? null : (id) async {
+      await _layoutRead;
+      return layout.capturePendingRecoveryShortcuts(id);
+    },
     applyRecoveryEffect: plat.isWeb ? null : _applyNotebookRecoveryEffect,
     reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
   );

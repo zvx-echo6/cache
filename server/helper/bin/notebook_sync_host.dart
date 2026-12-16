@@ -257,6 +257,8 @@ class NotebookSyncHost {
       if (r.removedHere > 0) 'notebook sync: ${entries(r.removedHere)} removed by your other devices',
       if (r.merged.isNotEmpty) 'notebook sync: ${entries(r.merged.length)} combined with changes from your other devices',
       if (r.keptAsTwo.isNotEmpty) 'notebook sync: ${entries(r.keptAsTwo.length)} changed in the same words on both devices; the other version is kept as a new entry',
+      if (r.keptDeletedEdits.isNotEmpty) 'notebook sync: saved ${entries(r.keptDeletedEdits.length)} with edits to deleted entries as drafts',
+      if (r.failed > 0) 'notebook sync: ${entries(r.failed)} could not sync',
     ]) {
       log?.call(line);
     }
@@ -266,7 +268,7 @@ class NotebookSyncHost {
 /// The notebook ops that do not change the live items exported to sharing.
 const Set<String> kNotebookReadOps = {
   'notebooks', 'notebook', 'entries', 'entry', 'search', 'pins', 'source_rows',
-  'recovery_list', 'recovery_place_keys', 'recovery_effects', 'recovery_ack_effect',
+  'recovery_list', 'recovery_place_keys', 'recovery_effects', 'recovery_ack_effect', 'recovery_capture_effect',
   'recovery_sync_ids', 'recovery_sync_entry',
   'recovery_purge', 'recovery_purge_expired', 'recovery_purge_all',
 };
@@ -321,7 +323,7 @@ class NotebookRecoveryHost implements OpHandler {
     Map<String, dynamic>? effects;
     if (op == 'notebook_delete') {
       final layout = _readForCapture('layout.json');
-      if (layout != null) effects = captureNotebookShortcuts(layout, id);
+      effects = layout == null ? {'notebook_id': id, 'capture_shortcuts': true} : captureNotebookShortcuts(layout, id);
     } else {
       String? key = op == 'place_delete' ? id : null;
       if (op == 'entry_delete') {
@@ -356,13 +358,18 @@ class NotebookRecoveryHost implements OpHandler {
     final failed = <(Object?, Object?)>{};
     for (final effect in result['effects'] as List) {
       final row = effect as Map;
-      final payload = row['payload'] as Map;
+      var payload = row['payload'] as Map;
       final restore = row['action'] == 'restore';
       final target = (payload['place_key'], payload['notebook_id']);
       if (failed.contains(target)) continue;
       try {
         if (payload['notebook_id'] is String) {
           final layout = _read('layout.json');
+          if (!restore && payload['capture_shortcuts'] == true) {
+            final id = payload['notebook_id'] as String;
+            payload = captureNotebookShortcuts(layout, id) ?? {'notebook_id': id, 'shortcuts': []};
+            dispatch('recovery_capture_effect', {'id': row['id'], 'payload': payload});
+          }
           if (applyNotebookShortcuts(layout, payload, restore)) _write('layout.json', layout);
         }
         if (payload['place_key'] is String) {

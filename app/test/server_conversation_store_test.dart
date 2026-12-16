@@ -15,6 +15,7 @@ class FakeServer implements CoreTransport {
   bool down = false;
   bool blockSync = false;
   Completer<void>? syncGate;
+  DateTime Function() now = DateTime.now;
   static const _stale = CacheSearchException('history_stale', 'stale chat');
 
   /// An error to throw for an op (by name) instead of doing it, and the `since` of the last sync.
@@ -83,13 +84,13 @@ class FakeServer implements CoreTransport {
         return true;
       case 'history.delete':
         final c = live();
-        const now = 1000;
+        final deletedAt = now().millisecondsSinceEpoch;
         final summary = {
           'id': c['id'],
           'title': c['title'],
           'operationId': a['operationId'],
-          'deletedAt': now,
-          'expiresAt': now + Duration.millisecondsPerDay * 7,
+          'deletedAt': deletedAt,
+          'expiresAt': deletedAt + Duration.millisecondsPerDay * 7,
           'bytes': 128,
         };
         save(c..addAll({'deleted': true, 'summary': summary}));
@@ -97,6 +98,7 @@ class FakeServer implements CoreTransport {
       case 'history.restore':
         final c = convs[a['id']];
         if (c == null || c['deleted'] != true || (c['summary'] as Map)['operationId'] != a['operationId']) return null;
+        if ((c['summary'] as Map)['expiresAt'] <= now().millisecondsSinceEpoch) return null;
         return Map.of(save(c..addAll({'deleted': false, 'generation': a['operationId']})..remove('summary')));
       case 'history.purge':
         final c = convs[a['id']];
@@ -123,8 +125,8 @@ class FakeServer implements CoreTransport {
   }
 }
 
-Future<ServerConversationStore> tab(FakeServer s, {void Function()? onChanged, void Function(int)? onInvalidated, List<String>? log}) =>
-    ServerConversationStore.open(s, poll: null, onChanged: onChanged, onInvalidated: onInvalidated,
+Future<ServerConversationStore> tab(FakeServer s, {void Function()? onChanged, void Function(int)? onInvalidated, List<String>? log, DateTime Function()? now}) =>
+    ServerConversationStore.open(s, poll: null, now: now, onChanged: onChanged, onInvalidated: onInvalidated,
         log: log?.add ?? (_) {}, retryDelay: const Duration(milliseconds: 5));
 
 Future<void> say(ServerConversationStore st, int id, String q) async {
@@ -132,6 +134,20 @@ Future<void> say(ServerConversationStore st, int id, String q) async {
 }
 
 void main() {
+  test('a held chat is hidden at its deadline and an expired restore drops the summary', () async {
+    var clock = DateTime.utc(2026, 12, 16);
+    final server = FakeServer()..now = () => clock;
+    final a = await tab(server, now: () => clock);
+    addTearDown(a.close);
+    final c = a.create(title: 'Held');
+    final held = (await a.delete(c.id))!;
+    expect(a.listDeletedConversations().single.id, c.id);
+    clock = held.expiresAt;
+    expect(a.listDeletedConversations(), isEmpty);
+    expect(await a.restoreDeletedConversation(c.id, held.operationId), isFalse);
+    expect(a.conversationCountForWipe, 0);
+  });
+
   test('a conversation is kept on the server and a second tab lists and reopens it', () async {
     final server = FakeServer();
     final a = await tab(server);

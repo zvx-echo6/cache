@@ -29,6 +29,16 @@ class _LateAnswer extends ScriptedBackend {
   }
 }
 
+class _DelayedWipeStore extends MemoryConversationStore {
+  final finishWipe = Completer<void>();
+
+  @override
+  Future<void> deleteAll() async {
+    super.deleteAll();
+    await finishWipe.future;
+  }
+}
+
 void main() {
   late ConversationStore store;
   var clock = DateTime(2026, 10, 26, 12);
@@ -457,6 +467,21 @@ void main() {
       expect(chat.exportMarkdown(id), contains('hello there'));
       await chat.deleteAllConversations();
       expect(s.list(), isEmpty);
+    });
+
+    test('a question cannot create a new chat while Delete all is pending', () async {
+      final s = _DelayedWipeStore();
+      addTearDown(s.close);
+      s.create(title: 'Old chat');
+      final chat = make(s, ScriptedBackend([(_) => say('Hi.')]), BatchSearch([[]]));
+      final wipe = chat.deleteAllConversations();
+      expect(chat.canSend, isFalse);
+      await chat.send('Sent during the wipe');
+      s.finishWipe.complete();
+      await wipe;
+      expect(s.list(), isEmpty);
+      expect(chat.messages, isEmpty);
+      expect(chat.canSend, isTrue);
     });
 
     test('a turn from before deletion cannot write into the restored chat', () async {

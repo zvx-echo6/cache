@@ -87,6 +87,15 @@ void main() {
     expect(chat.readAsStringSync(), 'held transcript');
   });
 
+  test('a normal settings save writes the supplied model exactly', () {
+    final file = File('${support.path}/preferences.json');
+    const base = '{"newSetting":false}';
+    const next = '{ "newSetting": true }';
+    file.writeAsStringSync(base);
+    fs.handle('fs.write', {'root': 'support', 'path': 'preferences.json', 'string': next, 'settingsBase': base});
+    expect(file.readAsStringSync(), next);
+  });
+
   test('a stale tab saves its changes without undoing recovery in any settings file', () {
     Map<String, dynamic> save(String file, Map before, Map host, Map tab) {
       File('${support.path}/$file').writeAsStringSync(jsonEncode(host));

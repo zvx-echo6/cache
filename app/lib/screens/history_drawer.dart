@@ -147,8 +147,8 @@ class _HistoryDrawerState extends State<HistoryDrawer> {
           return;
         }
         final held = deleted;
-        if (held == null || !mounted) return;
-        if (!widget.docked) Navigator.of(context).pop();
+        if (held == null || !messenger.mounted) return;
+        if (mounted && !widget.docked) Navigator.of(context).pop();
         messenger.hideCurrentSnackBar();
         messenger.showSnackBar(SnackBar(
           content: const Text('Chat deleted'),

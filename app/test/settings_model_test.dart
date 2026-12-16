@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache/app_fs_base.dart';
+import 'package:cache/app_fs_io.dart' show IoAppFs;
+import 'package:cache/app_fs_web.dart' show WebAppFs;
+import 'package:cache/notebook/recovery_preferences.dart';
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/damaged_files.dart';
 import 'package:cache/settings/data_kinds.dart';
@@ -12,6 +16,7 @@ import 'package:cache/update/update_ui.dart' show installedBuild;
 import 'package:cache/version.dart';
 import 'package:cache_files/temporary_cleanup.dart';
 import 'package:cache_files/temporary_file.dart';
+import 'package:cache_search/cache_search.dart' show CoreTransport;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/material.dart' show Icons;
@@ -19,11 +24,70 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart';
 
+class _SettingsHost implements CoreTransport {
+  _SettingsHost(this.text);
+
+  String text;
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    switch (op) {
+      case 'fs.readString':
+        return text;
+      case 'fs.read':
+        return utf8.encode(text);
+      case 'fs.write':
+        final next = args['string'] as String;
+        text = args.containsKey('settingsBase')
+            ? mergeSettingsSave(args['path'] as String, args['settingsBase'] as String?, next, text)
+            : next;
+        return null;
+    }
+    throw StateError('Unexpected file operation $op');
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
 void main() {
   late Directory dir;
 
   setUp(() => dir = Directory.systemTemp.createTempSync('settings-model'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  for (final web in [false, true]) {
+    test('${web ? 'web' : 'device'} saves exactly the model and raw reads cannot replace its baseline', () async {
+      const file = 'preferences.json';
+      const root = AppRoot.support;
+      const original = '{"webSearchOn":false,"watchedPlaces":["here","place:cabin"]}';
+      const normal = '{ "webSearchOn": true, "watchedPlaces": ["here", "place:cabin"] }';
+      const afterRecovery = '{"webSearchOn":true,"watchedPlaces":["here"]}';
+      final disk = File('${dir.path}/$file');
+      final host = _SettingsHost(original);
+      final AppFs fs = web ? WebAppFs(transport: host) : IoAppFs(supportOverride: dir);
+      void outside(String text) {
+        if (web) {
+          host.text = text;
+        } else {
+          disk.writeAsStringSync(text);
+        }
+      }
+
+      outside(original);
+      expect(await readSettingsString(fs, file), original);
+      await fs.writeStringAtomic(root, file, normal);
+      expect(await fs.readString(root, file), normal, reason: 'an ordinary save writes exactly the model JSON');
+
+      outside(afterRecovery);
+      expect(await fs.readString(root, file), afterRecovery);
+      expect(utf8.decode((await fs.readBytes(root, file))!), afterRecovery);
+      await fs.writeStringAtomic(root, file, '{"webSearchOn":false,"watchedPlaces":["here","place:cabin"]}');
+      final result = jsonDecode((await fs.readString(root, file))!) as Map;
+      expect(result['webSearchOn'], isFalse);
+      expect(result['watchedPlaces'], ['here'], reason: 'the stale model must not bring back the removed watch');
+    });
+  }
 
   test('Clean up measures stranded temps and retired packs, protects live scratch and waits for downloads', () async {
     final docs = Directory('${dir.path}/Documents')..createSync();

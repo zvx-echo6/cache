@@ -96,10 +96,8 @@ class FsOps implements OpHandler {
           final tmp = writer.file;
           try {
             final saved = mergeSettings
-                ? utf8.encode(jsonEncode(mergeRecoveryPreferences(rel.single,
-                    decodeRecoveryPreferences(a['settingsBase'] as String?),
-                    decodeRecoveryPreferences(utf8.decode(bytes)),
-                    decodeRecoveryPreferences(dest.existsSync() ? dest.readAsStringSync() : null))))
+                ? utf8.encode(mergeSettingsSave(rel.single, a['settingsBase'] as String?,
+                    utf8.decode(bytes), dest.existsSync() ? dest.readAsStringSync() : null))
                 : bytes;
             writer.recoverLegacy('.${dest.uri.pathSegments.last}.', '.tmp', pidToken: true);
             final h = tmp.openSync(mode: FileMode.write);

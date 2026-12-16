@@ -211,11 +211,11 @@ class FolderConnections implements OpHandler {
         if (r.imported.isNotEmpty) log?.call('notebook folders: ${r.imported.length} notes added from ${t.kind == SyncKind.obsidian ? 'Obsidian' : 'Logseq'}');
         if (r.merged.isNotEmpty) log?.call('notebook folders: ${r.merged.length} combined with changes in ${t.kind == SyncKind.obsidian ? 'Obsidian' : 'Logseq'}');
         if (r.keptAsTwo.isNotEmpty) log?.call('notebook folders: ${r.keptAsTwo.length} changed in the same words in both places; the other version is kept as a new entry');
-        if (r.read > 0 || r.removedHere > 0 || r.imported.isNotEmpty || r.merged.isNotEmpty || r.keptAsTwo.isNotEmpty || r.deleted > 0) changedNotebooks?.call();
-        final n = e.conflicts.length;
+        if (r.read > 0 || r.removedHere > 0 || r.imported.isNotEmpty || r.merged.isNotEmpty || r.keptAsTwo.isNotEmpty ||
+            r.keptDeletedEdits.isNotEmpty || r.deleted > 0) changedNotebooks?.call();
         final at = _now();
         _syncedAt[t.id] = at.millisecondsSinceEpoch;
-        _status[t.id] = n > 0 ? (n == 1 ? '1 change needs a decision' : '$n changes need a decision') : 'Synced ${_clock(at)}';
+        _status[t.id] = r.status('Synced ${_clock(at)}');
       } on FileSystemException catch (x) {
         _status[t.id] = (x.osError?.errorCode == 28) ? "Can't write: storage is full." : "Can't reach the folder.";
       } catch (x) {

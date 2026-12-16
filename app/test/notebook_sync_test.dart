@@ -97,6 +97,8 @@ class _Rig {
 
 class _HeldBackend extends FakeNotebookBackend {
   final held = <String, Map<String, dynamic>>{};
+  final links = <Map<String, dynamic>>[];
+  String? failingId;
 
   @override
   Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
@@ -105,13 +107,17 @@ class _HeldBackend extends FakeNotebookBackend {
       case 'entry_delete':
         final entry = await super.call('entry', args);
         final book = await super.call('notebook', {'id': entry['notebook_id']});
-        held[id as String] = {'entry': entry, 'notebook': book};
+        held[id as String] = {'entry': entry, 'notebook': book, 'batch_id': 'batch-$id'};
       case 'recovery_sync_ids':
         return {'entries': held.keys.toList(), 'notebooks': [], 'attachments': []};
       case 'recovery_sync_entry':
         return held[id] ?? {};
       case 'entry_save':
+        if (args['held_sync_edit'] case final Map<String, dynamic> link) {
+          links.add({...link, 'draft_id': id, 'sync_extra': args['sync_extra']});
+        }
         if (held.containsKey(id)) throw const CacheSearchException('conflict', 'This entry ID is held for recovery');
+        if (id != null && id == failingId) throw const CacheSearchException('io', 'An entry could not be saved');
     }
     return super.call(op, args);
   }
@@ -136,23 +142,78 @@ void main() {
       await r.engine.run();
       expect(await r.nb.entries(book.id), isEmpty, reason: 'the unchanged file is an echo of the held entry');
 
-      final edited = original.replaceFirst('Before edit', 'Outside edit');
+      var edited = original.replaceFirst('Before edit', 'Outside edit');
+      if (kind == SyncKind.share) edited = edited.replaceFirst('---\n', '---\ncustom: edited value\n');
       r.folder.text[path] = edited;
       await r.nb.saveEntry(notebookId: book.id, occurredAt: when, title: 'Other', body: 'Other body');
-      await r.engine.run();
+      final report = await r.engine.run();
       await r.engine.run();
 
       final current = await r.nb.entries(book.id);
       final draft = current.singleWhere((e) => e.draft);
-      expect(draft.body, contains('Outside edit'));
+      expect(draft.body?.trim(), 'Outside edit');
+      expect(draft.title, 'Edit to a deleted entry: Original');
+      expect(report.keptDeletedEdits, [draft.title]);
+      expect(backend.links.single['draft_id'], draft.id);
       expect(draft.private, isTrue);
       expect(draft.id, isNot(entry.id));
       expect(backend.held[entry.id]?['entry']['body'], 'Before edit');
-      expect(r.folder.text[path], contains('Outside edit'));
       expect(r.folder.text.values.any((t) => t.contains('Other body')), isTrue);
-      expect(r.folder.text.values.where((t) => t.contains('Outside edit')), hasLength(1));
+      if (kind == SyncKind.share) {
+        expect(backend.links.single['sync_extra'], {'format': 'share', 'lines': ['custom: edited value']});
+        expect(r.folder.text, isNot(contains(path)));
+        expect(r.folder.text, contains('_deleted/${entry.id}.json'));
+      } else {
+        expect(r.folder.text[path], contains('Outside edit'));
+      }
     });
   }
+
+  for (final formattingOnly in [false, true]) {
+    test('share publishes a pending delete with a ${formattingOnly ? 'formatting-only echo' : 'racing edit'} and consumes it across purge', () async {
+      final backend = _HeldBackend();
+      final r = _Rig(SyncKind.share, backend: backend);
+      addTearDown(() => r.state.parent.deleteSync(recursive: true));
+      final book = await r.journal();
+      final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T16:12:00-06:00', title: 'Before', body: 'Before edit');
+      await r.engine.run();
+      final path = r.folder.text.entries.singleWhere((e) => e.value.contains('Before edit')).key;
+      final original = r.folder.text[path]!;
+      await r.nb.deleteEntry(entry.id);
+      final incoming = formattingOnly ? original.replaceAll('\n', '\r\n') : original.replaceFirst('Before edit', 'Edited outside');
+      r.folder.text[path] = incoming;
+      await r.engine.run();
+      expect(r.folder.text, contains('_deleted/${entry.id}.json'));
+      expect(r.folder.text, isNot(contains(path)));
+      expect(await r.nb.entries(book.id), hasLength(formattingOnly ? 0 : 1));
+
+      backend.held.clear();
+      r.folder.text[path] = incoming;
+      await r.engine.run();
+      expect(r.folder.text, isNot(contains(path)));
+      expect(await r.nb.entry(entry.id), isNull);
+      expect(r.folder.text, contains('_deleted/${entry.id}.json'));
+    });
+  }
+
+  test('a failed item is counted while an unrelated file syncs', () async {
+    final backend = _HeldBackend();
+    final r = _Rig(SyncKind.share, backend: backend);
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    const when = '2026-10-27T16:12:00-06:00';
+    final broken = await r.nb.saveEntry(notebookId: book.id, occurredAt: when, title: 'Before', body: 'Edit me');
+    await r.engine.run();
+    final path = r.folder.text.entries.singleWhere((e) => e.value.contains('Edit me')).key;
+    r.folder.text[path] = r.folder.text[path]!.replaceFirst('Edit me', 'Incoming edit');
+    backend.failingId = broken.id;
+    await r.nb.saveEntry(notebookId: book.id, occurredAt: when, body: 'Independent write');
+    final report = await r.engine.run();
+    expect(report.failed, 1);
+    expect(report.status('Synced'), contains('1 item could not sync'));
+    expect(r.folder.text[path], contains('Incoming edit'));
+    expect(r.folder.text.values.any((t) => t.contains('Independent write')), isTrue);
+  });
 
   test('an effects read or capture failure does not stop a recovery delete', () async {
     final backend = _HeldBackend();

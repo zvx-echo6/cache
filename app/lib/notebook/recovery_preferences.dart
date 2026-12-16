@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'dart:typed_data';
+
+import '../app_fs_base.dart';
 
 // Shared by the device and the Linux helper. Recovery changes only the
 // preferences removed alongside the notebook or place.
@@ -112,6 +115,30 @@ String? _notebookOf(Object? value) {
 const recoveryPreferencesFiles = {
   'layout.json', 'preferences.json', 'place_alerts.json',
 };
+
+/// Only reads that hydrate a settings model replace the baseline of its saves.
+/// Raw file reads can also occur for inspection or copying.
+abstract interface class ModelSettingsReader {
+  Future<Uint8List?> readModelSettings(String file);
+}
+
+Future<Uint8List?> readSettingsBytes(AppFs fs, String file) =>
+    fs is ModelSettingsReader
+        ? (fs as ModelSettingsReader).readModelSettings(file)
+        : fs.readBytes(AppRoot.support, file);
+
+Future<String?> readSettingsString(AppFs fs, String file) async {
+  if (fs is! ModelSettingsReader) return fs.readString(AppRoot.support, file);
+  final bytes = await (fs as ModelSettingsReader).readModelSettings(file);
+  return bytes == null ? null : utf8.decode(bytes);
+}
+
+String mergeSettingsSave(String file, String? base, String next, String? current) {
+  if (base == current) return next;
+  return jsonEncode(mergeRecoveryPreferences(
+    file, decodeRecoveryPreferences(base), decodeRecoveryPreferences(next), decodeRecoveryPreferences(current),
+  ));
+}
 
 /// A device can commit a recovery edit even if its model already has the
 /// requested value and a background writer changed it on disk.

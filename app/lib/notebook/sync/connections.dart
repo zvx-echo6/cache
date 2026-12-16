@@ -413,8 +413,7 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
               if (r.imported.isNotEmpty) _news.add((app: appName(t.kind), target: t.id, titles: [...r.imported], books: {...r.importedBooks}, ids: [...r.importedIds]));
             }
             if (t.kind == SyncKind.share) say(r);
-            final n = e.conflicts.length;
-            _status[t.id] = n > 0 ? (n == 1 ? '1 change needs a decision' : '$n changes need a decision') : 'Synced ${_clock(_now())}';
+            _status[t.id] = r.status('Synced ${_clock(_now())}');
           } on FileSystemException catch (x) {
             _status[t.id] = (x.osError?.errorCode == 28 || x.osError?.errorCode == 112) ? "Can't write: storage is full." : "Can't reach the folder.";
           } catch (x) {
@@ -442,6 +441,8 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
       if (r.removedHere > 0) 'Notebooks: ${entries(r.removedHere)} removed by your other devices',
       if (r.merged.isNotEmpty) 'Notebooks: ${entries(r.merged.length)} combined with changes from your other devices',
       for (final t in r.keptAsTwo) 'Notebooks: $t: both devices changed the same words; the other version is kept as a new entry',
+      if (r.keptDeletedEdits.isNotEmpty) 'Notebooks: saved ${entries(r.keptDeletedEdits.length)} with edits to deleted entries as drafts',
+      if (r.failed > 0) 'Notebooks: ${entries(r.failed)} could not sync',
     ]) {
       logInfo(line);
       onActivity?.call(line);

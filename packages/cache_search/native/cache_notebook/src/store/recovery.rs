@@ -180,7 +180,10 @@ pub(crate) fn delete(
         params![batch, count],
     )?;
     if let Some(effects) = args.get("effects").filter(|v| v.is_object()) {
-        let targets = json!({"notebook_id": effects["notebook_id"], "place_key": effects["place_key"]});
+        let mut targets = json!({"notebook_id": effects["notebook_id"], "place_key": effects["place_key"]});
+        if effects["capture_shortcuts"] == true {
+            targets["capture_shortcuts"] = Value::Bool(true);
+        }
         tx.execute("INSERT INTO recovery_effects VALUES(?1,'delete',?2)", params![batch, targets.to_string()])?;
     }
     let summary = summary(&tx, &batch)?;
@@ -249,11 +252,52 @@ pub(crate) fn sync_entry(c: &Connection, args: &Value) -> Result<Value> {
     let entry = entry_json_for_batch(c, id, Some(&batch))?;
     let def: Value = serde_json::from_str(&notebook.2)?;
     Ok(json!({
-        "entry": entry, "notebook": {
+        "entry": entry, "batch_id": batch, "notebook": {
             "id":notebook.0, "template":notebook.1, "def":def, "private":notebook.3, "map":notebook.4,
             "template_ref":notebook.5, "created":notebook.6, "saved_places":saved_places_id(c)?.as_deref() == Some(notebook.0.as_str()),
         },
     }))
+}
+
+/// Commit the incoming content and its link to recovery together. A retry
+/// returns the existing draft, including any edits the person has made to it.
+pub(crate) fn save_sync_edit(c: &mut Connection, args: &Value) -> Result<Value> {
+    let edit = &args["held_sync_edit"];
+    check_keys(edit, &["id", "batch_id", "title", "full_content", "complete_photos"])?;
+    let id = str_arg(edit, "id")?;
+    let batch = str_arg(edit, "batch_id")?;
+    let draft = str_arg(args, "id")?;
+    if !valid_id(draft) || args["draft"] != true || args["private"] != true {
+        return Err(Error::bad("the incoming sync edit must be a private draft with its own ID"));
+    }
+    let title = opt_text(edit, "title", MAX_TITLE)?;
+    let full = opt_bool(edit, "full_content")?.unwrap_or(false);
+    let photos = opt_bool(edit, "complete_photos")?.unwrap_or(false);
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let held: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_entries WHERE batch_id=?1 AND id=?2)",
+        params![batch, id], |r| r.get(0),
+    )?;
+    if !held {
+        return Err(Error::conflict("the original entry is no longer held for recovery"));
+    }
+    if let Some(existing) = entry_json(&tx, draft)? {
+        let linked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recovery_sync_edits WHERE batch_id=?1 AND entry_id=?2 AND draft_id=?3)",
+            params![batch, id, draft], |r| r.get(0),
+        )?;
+        return if linked { Ok(existing) } else { Err(Error::conflict("the sync draft ID is already in use")) };
+    }
+    let mut entry = args.clone();
+    entry.as_object_mut().expect("checked draft arguments").remove("held_sync_edit");
+    let (saved, _) = entry_save_in(&tx, &entry)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO recovery_sync_edits(batch_id,entry_id,draft_id,title,full_content,complete_photos)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![batch, id, draft, title, full, photos],
+    )?;
+    tx.commit()?;
+    Ok(saved)
 }
 
 pub(crate) fn place_keys(c: &Connection) -> Result<Value> {
@@ -371,6 +415,7 @@ pub(crate) fn restore(
     }
     tx.execute(&format!("INSERT INTO entries({ENTRY}) SELECT {ENTRY} FROM recovery_entries WHERE batch_id=?1"), [id])?;
     tx.execute(&format!("INSERT INTO attachments({ATTACHMENT}) SELECT {ATTACHMENT} FROM recovery_attachments WHERE batch_id=?1"), [id])?;
+    apply_sync_edits(&tx, id, batch["kind"] == "place")?;
     if batch["kind"] == "notebook" {
         tx.execute(
             &format!("INSERT INTO source_rows({SOURCE}) SELECT {SOURCE} FROM recovery_sources WHERE batch_id=?1
@@ -389,20 +434,147 @@ pub(crate) fn restore(
         index_entry(&tx, &entry)?;
     }
     let effects: Option<String> = tx.query_row("SELECT effects FROM recovery_batches WHERE id=?1", [id], |r| r.get(0))?;
-    erase(&tx, id)?;
+    erase(&tx, id, false)?;
     if let Some(effects) = &effects {
         tx.execute("INSERT INTO recovery_effects VALUES(?1,'restore',?2)", params![id, effects])?;
     }
     finish_external()?;
     tx.commit()?;
+    if let Err(error) = unlink(c, media) {
+        eprintln!("notebook recovery: could not retry attachment cleanup: {error:?}");
+    }
     let effects = effects.map(|s| serde_json::from_str::<Value>(&s)).transpose()?;
     Ok(json!({"restored": batch, "effects": effects}))
 }
 
-fn erase(c: &Connection, id: &str) -> Result<()> {
-    for table in ["recovery_notebooks", "recovery_entries", "recovery_attachments", "recovery_sources", "recovery_migrations", "recovery_files", "recovery_effects"] {
+fn apply_sync_edits(c: &Connection, batch: &str, saved_place: bool) -> Result<()> {
+    type Edit = (String, String, Option<String>, bool, bool, bool);
+    let mut stmt = c.prepare(
+        "SELECT r.entry_id,r.draft_id,r.title,r.full_content,r.complete_photos,
+                a.draft=1 AND a.private=1 AND a.rev=1
+           FROM recovery_sync_edits r JOIN entries a ON a.id=r.draft_id
+          WHERE r.batch_id=?1 AND r.rowid=(
+              SELECT MAX(other.rowid) FROM recovery_sync_edits other JOIN entries d ON d.id=other.draft_id
+               WHERE other.batch_id=r.batch_id AND other.entry_id=r.entry_id
+          )",
+    )?;
+    let edits = stmt.query_map([batch], |r| Ok((
+        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+    )))?.collect::<rusqlite::Result<Vec<Edit>>>()?;
+    for (entry, draft, title, full, photos, untouched) in edits {
+        if !untouched {
+            continue;
+        }
+        c.execute(
+            "UPDATE entries SET (title,body,updated,rev,occurred_at,occurred_day,occurred_ts,
+                 lat,lon,place_label,app_props,extra_props) =
+              (SELECT ?3,d.body,?4,entries.rev+1,
+                 CASE WHEN ?5 THEN d.occurred_at ELSE entries.occurred_at END,
+                 CASE WHEN ?5 THEN d.occurred_day ELSE entries.occurred_day END,
+                 CASE WHEN ?5 THEN d.occurred_ts ELSE entries.occurred_ts END,
+                 CASE WHEN ?5 AND NOT ?6 THEN d.lat ELSE entries.lat END,
+                 CASE WHEN ?5 AND NOT ?6 THEN d.lon ELSE entries.lon END,
+                 CASE WHEN ?5 AND NOT ?6 THEN d.place_label ELSE entries.place_label END,
+                 CASE WHEN json_type(d.extra_props,'$.share') IS NOT NULL THEN d.app_props
+                      ELSE COALESCE(d.app_props,entries.app_props) END,
+                 CASE WHEN d.extra_props IS NULL THEN entries.extra_props
+                      ELSE json_patch(COALESCE(entries.extra_props,'{}'),d.extra_props) END
+                 FROM entries d WHERE d.id=?2) WHERE id=?1",
+            params![entry, draft, title, now_ms(), full, saved_place],
+        )?;
+        if full {
+            adopt_sync_fields(c, batch, &entry, &draft, photos)?;
+        }
+        // Other versions stay available. An independently edited file can
+        // contain changes absent from the latest one that arrived.
+        for (id, kind) in attached_of(c, "entry_id=?1", &draft)? {
+            for path in media_paths(&id, &kind) {
+                c.execute("INSERT OR IGNORE INTO recovery_unlink VALUES(?1)", [path])?;
+            }
+        }
+        c.execute("DELETE FROM attachments WHERE entry_id=?1", [&draft])?;
+        c.execute("DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE id=?1)", [&draft])?;
+        c.execute("DELETE FROM entries WHERE id=?1", [&draft])?;
+    }
+    Ok(())
+}
+
+fn adopt_sync_fields(c: &Connection, batch: &str, entry: &str, draft: &str, replace_photos: bool) -> Result<()> {
+    let (held_id, held_def, old_values): (String, String, Option<String>) = c.query_row(
+        "SELECT e.notebook_id,n.def_json,e.values_json FROM recovery_entries e
+           JOIN recovery_notebooks n ON n.batch_id=e.batch_id AND n.id=e.notebook_id WHERE e.batch_id=?1 AND e.id=?2",
+        params![batch, entry], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let (draft_id, draft_def, new_values): (String, String, Option<String>) = c.query_row(
+        "SELECT e.notebook_id,n.def_json,e.values_json FROM entries e JOIN notebooks n ON n.id=e.notebook_id WHERE e.id=?1",
+        [draft], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let held = NotebookDef::from_stored(&held_def)?;
+    let source = NotebookDef::from_stored(&draft_def)?;
+    let mut values: Map<String, Value> = serde_json::from_str(old_values.as_deref().unwrap_or("{}"))?;
+    let incoming: Map<String, Value> = serde_json::from_str(new_values.as_deref().unwrap_or("{}"))?;
+    move_sync_photos(c, entry, draft, None, None, replace_photos)?;
+    for (idx, field) in source.fields.iter().enumerate() {
+        // A draft kept in a separate notebook carries a copy of the original
+        // field definitions in their original order, with locally assigned IDs.
+        let target = if draft_id == held_id {
+            held.field(&field.fid)
+        } else {
+            held.fields.get(idx).filter(|f| f.label == field.label && f.kind == field.kind)
+        };
+        let Some(target) = target else { continue };
+        let value = incoming.get(&field.fid);
+        if target.kind == "photo" {
+            move_sync_photos(c, entry, draft, Some(&target.fid), Some(&field.fid), replace_photos)?;
+            if !replace_photos {
+                if let Some(photos) = value.and_then(Value::as_array) {
+                    let current = values.entry(target.fid.clone()).or_insert_with(|| json!([]));
+                    if let Some(current) = current.as_array_mut() {
+                        current.extend(photos.iter().cloned());
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(value) = value {
+            values.insert(target.fid.clone(), value.clone());
+        } else {
+            values.remove(&target.fid);
+        }
+    }
+    let values = (!values.is_empty()).then(|| Value::Object(values).to_string());
+    c.execute("UPDATE entries SET values_json=?2 WHERE id=?1", params![entry, values])?;
+    Ok(())
+}
+
+fn move_sync_photos(
+    c: &Connection, entry: &str, draft: &str, target_field: Option<&str>, draft_field: Option<&str>, replace: bool,
+) -> Result<()> {
+    if replace {
+        let photos = ids_of(c, "SELECT id FROM attachments WHERE entry_id=?1 AND field_id IS ?2 AND kind='photo'", &[&entry, &target_field])?;
+        for id in photos {
+            for path in media_paths(&id, "photo") {
+                c.execute("INSERT OR IGNORE INTO recovery_unlink VALUES(?1)", [path])?;
+            }
+        }
+        c.execute("DELETE FROM attachments WHERE entry_id=?1 AND field_id IS ?2 AND kind='photo'", params![entry, target_field])?;
+    }
+    let offset: i64 = c.query_row(
+        "SELECT COALESCE(MAX(ord)+1,0) FROM attachments WHERE entry_id=?1 AND field_id IS ?2 AND kind='photo'",
+        params![entry, target_field], |r| r.get(0),
+    )?;
+    c.execute(
+        "UPDATE attachments SET entry_id=?1,field_id=?2,ord=ord+?5 WHERE entry_id=?3 AND field_id IS ?4 AND kind='photo'",
+        params![entry, target_field, draft, draft_field, offset],
+    )?;
+    Ok(())
+}
+
+fn erase(c: &Connection, id: &str, keep_delete_effect: bool) -> Result<()> {
+    for table in ["recovery_notebooks", "recovery_entries", "recovery_attachments", "recovery_sources", "recovery_migrations", "recovery_files", "recovery_sync_edits"] {
         c.execute(&format!("DELETE FROM {table} WHERE batch_id=?1"), [id])?;
     }
+    c.execute("DELETE FROM recovery_effects WHERE batch_id=?1 AND (NOT ?2 OR action<>'delete')", params![id, keep_delete_effect])?;
     c.execute("DELETE FROM recovery_batches WHERE id=?1", [id])?;
     Ok(())
 }
@@ -438,7 +610,7 @@ pub(crate) fn purge(c: &mut Connection, media: &Path, op: &str, args: &Value) ->
                 tx.execute("INSERT OR IGNORE INTO recovery_unlink VALUES(?1)", [path])?;
             }
         }
-        erase(&tx, id)?;
+        erase(&tx, id, true)?;
     }
     tx.commit()?;
     Ok(json!({"purged": batches.len(), "files_pending": unlink(c, media)?}))
@@ -481,4 +653,25 @@ pub(crate) fn ack_effect(c: &Connection, args: &Value) -> Result<Value> {
     check_keys(args, &["id", "action"])?;
     let count = c.execute("DELETE FROM recovery_effects WHERE batch_id=?1 AND action=?2", params![str_arg(args, "id")?, str_arg(args, "action")?])?;
     Ok(json!({"acknowledged": count != 0}))
+}
+
+pub(crate) fn capture_effect(c: &Connection, args: &Value) -> Result<Value> {
+    check_keys(args, &["id", "payload"])?;
+    let id = str_arg(args, "id")?;
+    let payload = &args["payload"];
+    let notebook = str_arg(payload, "notebook_id")?;
+    if !payload["shortcuts"].is_array() {
+        return Err(Error::bad("shortcuts must be a list"));
+    }
+    let tx = c.unchecked_transaction()?;
+    let count = tx.execute(
+        "UPDATE recovery_effects SET payload=?2 WHERE batch_id=?1 AND action='delete'
+         AND json_extract(payload,'$.capture_shortcuts')=1 AND json_extract(payload,'$.notebook_id')=?3",
+        params![id, json!({"notebook_id": notebook}).to_string(), notebook],
+    )?;
+    if count != 0 {
+        tx.execute("UPDATE recovery_batches SET effects=?2 WHERE id=?1", params![id, payload.to_string()])?;
+    }
+    tx.commit()?;
+    Ok(json!({"captured": count != 0}))
 }

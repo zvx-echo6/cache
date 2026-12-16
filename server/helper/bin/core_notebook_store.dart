@@ -141,6 +141,8 @@ class CoreNotebookStore with NotebookRecovery implements NotebookStore, Permanen
     bool draft = false,
     bool private = false,
     Map<String, dynamic> props = const {},
+    HeldSyncEdit? syncEdit,
+    ({String format, List<String> lines})? syncExtra,
   }) =>
       _change(() async => NbEntry.fromJson(await call('entry_save', {
             'id': ?id,
@@ -155,6 +157,8 @@ class CoreNotebookStore with NotebookRecovery implements NotebookStore, Permanen
             'draft': draft,
             'private': private,
             if (props.isNotEmpty) 'props': props,
+            if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
+            if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},
           })));
 
   @override

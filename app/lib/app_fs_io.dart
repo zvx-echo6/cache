@@ -23,7 +23,7 @@ Future<String> appTempPath() async => (await getTemporaryDirectory()).path;
 
 /// The phone (and desktop) side: today's dart:io code. The roots are found the way the app always found them (the application
 /// support folder; the external-storage folder on Android, else the documents folder), and files are written with files.dart.
-class IoAppFs implements AppFs, RecoveryPreferenceWriter {
+class IoAppFs implements AppFs, ModelSettingsReader, RecoveryPreferenceWriter {
   /// [flagger] and [onIOS] are the tests' stand-ins: the iPhone backup flag (see backup_scope.dart) and whether this is an iPhone.
   IoAppFs({this.supportOverride, this.docsOverride, BackupFlagger? flagger, bool? onIOS})
       : _flagger = (onIOS ?? plat.isIOS) ? (flagger ?? const ChannelBackupFlagger()) : null;
@@ -41,11 +41,7 @@ class IoAppFs implements AppFs, RecoveryPreferenceWriter {
   void _writeText(AppRoot root, String path, String full, String text) {
     final file = File(full);
     if (_settingsFile(root, path) && _settingsBase.containsKey(path)) {
-      final before = decodeRecoveryPreferences(_settingsBase[path]);
-      final next = decodeRecoveryPreferences(text);
-      files.updateStringAtomicSync(file, (current) => jsonEncode(mergeRecoveryPreferences(
-        path, before, next, decodeRecoveryPreferences(current),
-      )));
+      files.updateStringAtomicSync(file, (current) => mergeSettingsSave(path, _settingsBase[path], text, current));
       _settingsBase[path] = text;
     } else {
       files.writeStringAtomicSync(file, text);
@@ -99,11 +95,8 @@ class IoAppFs implements AppFs, RecoveryPreferenceWriter {
   Future<String?> readString(AppRoot root, String path) async {
     final f = File(await _path(root, path));
     try {
-      final text = f.readAsStringSync();
-      if (_settingsFile(root, path)) _settingsBase[path] = text;
-      return text;
+      return f.readAsStringSync();
     } on PathNotFoundException {
-      if (_settingsFile(root, path)) _settingsBase[path] = null;
       return null;
     }
   }
@@ -111,9 +104,20 @@ class IoAppFs implements AppFs, RecoveryPreferenceWriter {
   @override
   Future<Uint8List?> readBytes(AppRoot root, String path) async {
     final f = File(await _path(root, path));
-    final data = f.existsSync() ? f.readAsBytesSync() : null;
-    if (_settingsFile(root, path)) _settingsBase[path] = data == null ? null : utf8.decode(data, allowMalformed: true);
-    return data;
+    return f.existsSync() ? f.readAsBytesSync() : null;
+  }
+
+  @override
+  Future<Uint8List?> readModelSettings(String path) async {
+    final f = File(await _path(AppRoot.support, path));
+    try {
+      final data = f.readAsBytesSync();
+      _settingsBase[path] = utf8.decode(data, allowMalformed: true);
+      return data;
+    } on PathNotFoundException {
+      _settingsBase[path] = null;
+      return null;
+    }
   }
 
   @override

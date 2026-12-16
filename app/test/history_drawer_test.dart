@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache/chat/chat_controller.dart';
 import 'package:cache/history/conversation_store.dart';
 import 'package:cache/history/date_groups.dart';
@@ -6,6 +8,18 @@ import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/act_core_stand_in.dart';
+
+class _DelaysDeletion extends ChatController {
+  _DelaysDeletion() : super(actCore: const ActCoreStandIn(), tools: const []);
+
+  final finishDelete = Completer<void>();
+
+  @override
+  Future<DeletedConversation?> deleteConversation(int id) async {
+    await finishDelete.future;
+    return super.deleteConversation(id);
+  }
+}
 
 Conversation conv(int id, String title, DateTime updated, {bool pinned = false}) => Conversation(
       id: id,
@@ -85,6 +99,37 @@ void main() {
       chat = ChatController(actCore: const ActCoreStandIn(), tools: const [])..attachStore(store);
     });
     tearDown(() => store.close());
+
+    testWidgets('shows Undo after the drawer unmounts during a delete', (tester) async {
+      final controller = _DelaysDeletion()..attachStore(store);
+      final shown = ValueNotifier(true);
+      addTearDown(shown.dispose);
+      final id = seed('Pending deletion', now);
+      await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(CacheThemeId.dark),
+        home: Scaffold(body: ValueListenableBuilder(
+          valueListenable: shown,
+          builder: (_, visible, _) => visible
+              ? HistoryDrawer(chat: controller, now: () => now, docked: true, share: (_, _) async {})
+              : const SizedBox(),
+        )),
+      ));
+      await tester.longPress(find.text('Pending deletion'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('delete-confirm-button')));
+      await tester.pumpAndSettle();
+      shown.value = false;
+      await tester.pumpAndSettle();
+      expect(find.byType(HistoryDrawer), findsNothing);
+      controller.finishDelete.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Undo'), findsOneWidget);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(store.get(id), isNotNull);
+    });
 
     testWidgets('shows New chat, search, pinned and date groups in order', (tester) async {
       seed('Water from a stream', DateTime(2026, 10, 26, 9));

@@ -649,8 +649,12 @@ char *cs_place_delete(cs_handle *h, const char *key);
  *   "recovery_place_keys" {}                            {"keys":[place_key...]} for held saved places
  *   "recovery_effects" {}                               {"effects":[{"id":batch_id,"action":"delete"|"restore","payload":object}...]}
  *   "recovery_ack_effect" {"id":batch_id,"action"}         {"acknowledged":bool}, after the caller durably saves the effect
+ *   "recovery_capture_effect" {"id":batch_id,"payload"}    {"captured":bool}, save shortcuts captured after layout loads
  *   "recovery_sync_ids" {}                              IDs reserved by recovery in the entries, notebooks and attachments lists
- *   "recovery_sync_entry" {"id":entry_id}                {entry,notebook} snapshot for comparing an incoming file, or {}
+ *   "recovery_sync_entry" {"id":entry_id}                {entry,notebook,batch_id} snapshot for comparing an incoming file, or {}
+ *     "entry_save" may carry "held_sync_edit": {"id":entry_id,"batch_id","title"?,"full_content","complete_photos"} on a
+ *     new private draft. It records the draft and its recovery link in the same transaction. Its optional
+ *     "sync_extra": {"format","lines"} preserves other file properties separately from the entry body.
  *   "recovery_restore" {"id":batch_id}                   {"restored":batch,"effects":object|null}
  *   "recovery_purge"  {"id":batch_id}                    {"purged":n,"files_pending":n}
  *   "recovery_purge_all" / "recovery_purge_expired" {}     same result, for all held or all due

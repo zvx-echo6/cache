@@ -553,16 +553,26 @@ class ServerConversationStore implements ConversationStore {
   }
 
   @override
-  List<DeletedConversation> listDeletedConversations() => _held.values.toList()
-    ..sort((a, b) {
-      final byTime = b.deletedAt.compareTo(a.deletedAt);
-      return byTime != 0 ? byTime : b.id.compareTo(a.id);
-    });
+  List<DeletedConversation> listDeletedConversations() {
+    final now = _now();
+    return _held.values.where((chat) => chat.expiresAt.isAfter(now)).toList()
+      ..sort((a, b) {
+        final byTime = b.deletedAt.compareTo(a.deletedAt);
+        return byTime != 0 ? byTime : b.id.compareTo(a.id);
+      });
+  }
 
   @override
   Future<bool> restoreDeletedConversation(int id, String operationId) async {
     final result = await _request('history.restore', {'id': id, 'operationId': operationId}, id: id);
-    if (result == null) return false;
+    if (result == null) {
+      final held = _held[id];
+      if (held != null && held.operationId == operationId) {
+        _held.remove(id);
+        onChanged?.call();
+      }
+      return false;
+    }
     _held.remove(id);
     _apply((result as Map).cast<String, dynamic>());
     onChanged?.call();

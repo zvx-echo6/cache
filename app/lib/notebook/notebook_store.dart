@@ -36,10 +36,10 @@ mixin NotebookRecovery {
     return (entries: getIds('entries'), notebooks: getIds('notebooks'), attachments: getIds('attachments'));
   }
 
-  Future<({Notebook book, NbEntry entry})?> heldSyncEntry(String id) async {
+  Future<({String batchId, Notebook book, NbEntry entry})?> heldSyncEntry(String id) async {
     final row = await recoveryCall('recovery_sync_entry', {'id': id});
     if (row['entry'] is! Map) return null;
-    return (book: Notebook.fromJson(row['notebook'] as Map), entry: NbEntry.fromJson(row['entry'] as Map));
+    return (batchId: row['batch_id'] as String, book: Notebook.fromJson(row['notebook'] as Map), entry: NbEntry.fromJson(row['entry'] as Map));
   }
 
   Future<DeletedNotebookBatch> deleteEntryToBatch(String id) => _deleteToBatch('entry_delete', id);
@@ -73,6 +73,16 @@ abstract interface class PermanentNotebookDeletion {
   Future<void> deleteEntryPermanently(String id);
   Future<void> deleteNotebookPermanently(String id);
 }
+
+/// Metadata written atomically with a local draft of an incoming sync edit.
+typedef HeldSyncEdit = ({
+  String entryId, String batchId, String? title, bool fullContent, bool completePhotos,
+});
+
+Map<String, dynamic> heldSyncEditJson(HeldSyncEdit edit) => {
+  'id': edit.entryId, 'batch_id': edit.batchId, 'title': edit.title,
+  'full_content': edit.fullContent, 'complete_photos': edit.completePhotos,
+};
 
 /// What the notebook sync engine needs of the app's notebooks, and nothing of Flutter: the phone's [NotebookState] implements it,
 /// and the Dart helper on a server gives the engine one backed by the core. The engine's reads (`notebooks`, `notebook`, `journal`,
@@ -127,6 +137,8 @@ abstract class NotebookStore {
     bool draft = false,
     bool private = false,
     Map<String, dynamic> props = const {},
+    HeldSyncEdit? syncEdit,
+    ({String format, List<String> lines})? syncExtra,
   });
 
   Future<void> deleteEntry(String id);

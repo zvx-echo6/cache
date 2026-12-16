@@ -52,7 +52,7 @@ class PlaceAlerts extends ChangeNotifier {
     try {
       final String text;
       if (_fs != null) {
-        text = await _fs.readString(AppRoot.support, _path) ?? '';
+        text = await readSettingsString(_fs, _path) ?? '';
         if (text.isEmpty) return;
       } else {
         final f = await file!();

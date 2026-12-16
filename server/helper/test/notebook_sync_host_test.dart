@@ -251,7 +251,7 @@ void main() {
       if (op == 'place_delete') {
         expect(args['effects'], {'place_key': 'cabin', 'watched': null, 'alert_rule': null});
       } else {
-        expect(args['effects'], isNull);
+        expect(args['effects'], {'notebook_id': 'book', 'capture_shortcuts': true});
       }
       return {'deleted': args['id']};
     });
@@ -319,6 +319,38 @@ void main() {
     queue.add({'id': 'b', 'action': 'restore', 'payload': payload});
     host.after('recovery_restore');
     expect((jsonDecode(layout.readAsStringSync()) as Map)['shortcuts'], before);
+  });
+
+  test('a notebook deleted before the layout is readable captures shortcuts when replay can read it', () {
+    final layout = File('${support.path}/layout.json')..writeAsStringSync('Unreadable');
+    final shortcut = {'kind': 'notebook', 'title': 'Journal', 'data': {'id': 'j'}};
+    final queue = <Map<String, dynamic>>[];
+    Map? captured;
+    final host = NotebookRecoveryHost(support: support, dispatch: (op, args) {
+      switch (op) {
+        case 'recovery_effects':
+          return {'effects': queue.toList()};
+        case 'recovery_capture_effect':
+          captured = args['payload'] as Map;
+          return {'captured': true};
+        case 'recovery_ack_effect':
+          queue.clear();
+      }
+      return {};
+    });
+    final deferred = host.prepare('notebook_delete', {'id': 'j'})['effects'];
+    expect(deferred, {'notebook_id': 'j', 'capture_shortcuts': true});
+    queue.add({'id': 'b', 'action': 'delete', 'payload': deferred});
+    host.after('notebook_delete');
+    expect(queue, hasLength(1));
+    layout.writeAsStringSync(jsonEncode({'shortcuts': [shortcut]}));
+    host.replay();
+    expect(queue, isEmpty);
+    expect(captured?['shortcuts'], [{'index': 0, 'value': shortcut}]);
+    expect((jsonDecode(layout.readAsStringSync()) as Map)['shortcuts'], isEmpty);
+    queue.add({'id': 'b', 'action': 'restore', 'payload': captured});
+    host.replay();
+    expect((jsonDecode(layout.readAsStringSync()) as Map)['shortcuts'], [shortcut]);
   });
 
   group('the core as the engine\'s NotebookStore', () {

@@ -65,6 +65,19 @@ class SyncReport {
   /// Entries both sides changed in the same words: one version stays on the entry, the other is kept as a new entry in the same
   /// notebook (their titles).
   final List<String> keptAsTwo = [];
+  final List<String> keptDeletedEdits = [];
+  int failed = 0;
+
+  String status(String completed) {
+    final notes = [
+      if (conflicts > 0) conflicts == 1 ? '1 change needs a decision' : '$conflicts changes need a decision',
+      if (failed > 0) failed == 1 ? '1 item could not sync' : '$failed items could not sync',
+      if (keptDeletedEdits.isNotEmpty) keptDeletedEdits.length == 1
+          ? '1 edit to a deleted entry saved as a draft'
+          : '${keptDeletedEdits.length} edits to deleted entries saved as drafts',
+    ];
+    return notes.isEmpty ? completed : notes.join('. ');
+  }
 
   /// Photos of such a kept-as-new version whose bytes were not on this device (nor in the folder): left out of that new entry.
   int photosLeftOut = 0;
@@ -212,6 +225,7 @@ class NotebookSyncCore {
 
   /// Entries the person stopped syncing with this folder: kept in Cache, never written here again.
   final Set<String> _stopped = {};
+  final Map<String, Set<String>> _consumed = {};
 
   List<SyncConflict> get conflicts => List.unmodifiable(_conflicts);
   Set<String> _heldPhotoIds = {};
@@ -232,6 +246,11 @@ class NotebookSyncCore {
       if (!await stateFile.exists()) return;
       final j = jsonDecode(await stateFile.readAsString()) as Map;
       _items = {for (final e in (j['items'] as Map? ?? const {}).entries) '${e.key}': _Item.fromJson(e.value as Map)};
+      _consumed
+        ..clear()
+        ..addEntries((j['consumed'] as Map? ?? const {}).entries.map(
+          (e) => MapEntry(e.key as String, (e.value as List).cast<String>().toSet()),
+        ));
       _props = {for (final e in (j['props'] as Map? ?? const {}).entries) '${e.key}': (e.value as Map).cast<String, String>()};
       _conflicts = [for (final c in (j['conflicts'] as List? ?? const [])) ?SyncConflict.fromJson(c as Map)];
       _ignored
@@ -255,6 +274,7 @@ class NotebookSyncCore {
         'conflicts': [for (final c in _conflicts) c.toJson()],
         'ignored': [..._ignored],
         if (_stopped.isNotEmpty) 'stopped': [..._stopped],
+        if (_consumed.isNotEmpty) 'consumed': {for (final e in _consumed.entries) e.key: e.value.toList()},
       }),
     );
   }
@@ -291,7 +311,7 @@ class NotebookSyncCore {
       fields: {for (final f in n.def.fields) if (f.fid != null && e.values.containsKey(f.fid) && m[f.fid] != null) m[f.fid]!: e.values[f.fid]},
       private: e.private,
       template: kind == SyncKind.share ? templateKeyOf(n) : null,
-      extra: _items[e.id]?.extra ?? const [],
+      extra: e.syncExtras[kind.name] ?? _items[e.id]?.extra ?? const [],
       // Only the Cache-to-Cache share carries them: a person's own Obsidian vault or Logseq graph gets no Cache properties it
       // did not have.
       props: kind != SyncKind.share || e.props.isEmpty ? null : {for (final k in const ['color', 'icon', 'on_map']) if (e.props[k] != null) k: e.props[k]},
@@ -658,13 +678,36 @@ class NotebookSyncCore {
     final it = _items[id];
     if (it == null) return;
     if (kind == SyncKind.share) {
-      await folder.writeText('$_markerDir/$id.json', jsonEncode({'id': id, 'at': _now().millisecondsSinceEpoch}));
+      await _writeDeleteMarker(id);
     }
     if (_logseq) {
       await _removeBlock(it.path, id);
     } else {
       await folder.delete(it.path);
     }
+  }
+
+  Future<void> _writeDeleteMarker(String id) =>
+      folder.writeText('$_markerDir/$id.json', jsonEncode({'id': id, 'at': _now().millisecondsSinceEpoch}));
+
+  Future<void> _consumeSharedDelete(String id, _Unit file, _Item? previous, Set<String> marks, SyncReport report) async {
+    final hashes = _consumed.putIfAbsent(id, () => {});
+    if (previous != null) hashes.add(_sha(previous.base));
+    hashes.add(_sha(file.text));
+    // Persist the consumed version before touching the share. A retry after
+    // either operation fails or the batch is purged still recognizes it.
+    await _save();
+    if (marks.add(id)) await _writeDeleteMarker(id);
+    final current = await folder.readText(file.path);
+    if (current != null) {
+      if (_sha(current) != _sha(file.text)) throw const FileSystemException('A shared entry changed during deletion');
+      await folder.delete(file.path);
+      report.deleted++;
+    }
+    if (previous != null && previous.path != file.path && await folder.readText(previous.path) == previous.base) {
+      await folder.delete(previous.path);
+    }
+    _items.remove(id);
   }
 
   // ---- reading into Cache ----
@@ -763,7 +806,7 @@ class NotebookSyncCore {
 
   /// [d] into Cache as entry [id] (made or replaced); returns the entry as stored. Values that do not fit their field stay in
   /// the file as the person's own properties.
-  Future<NbEntry> _apply(String id, EntryDoc d, Map<String, Notebook> byName, {String? text, Notebook? draftIn}) async {
+  Future<NbEntry> _apply(String id, EntryDoc d, Map<String, Notebook> byName, {String? text, Notebook? draftIn, HeldSyncEdit? syncEdit}) async {
     final known = byName.containsKey(d.notebook);
     if (!known && draftIn == null) await _followRename(id, d.notebook, byName);
     var book = draftIn ?? await _bookFor(d, byName);
@@ -849,6 +892,10 @@ class NotebookSyncCore {
       draft: draftIn != null,
       private: draftIn != null || (kind == SyncKind.share ? d.private : (existing?.private ?? d.private)),
       props: (kind == SyncKind.share ? d.props : null) ?? existing?.props ?? const {},
+      syncEdit: syncEdit,
+      syncExtra: syncEdit != null || existing?.syncExtras.containsKey(kind.name) == true
+          ? (format: kind.name, lines: extra)
+          : null,
     );
     _rec(id, _items[id]?.path ?? '', '', saved.rev, extra: extra);
     return saved;
@@ -943,6 +990,11 @@ class NotebookSyncCore {
         final c = cache[id];
         final s = _items[id];
         final f = outside[id];
+        if (c != null) _consumed.remove(id);
+        if (kind == SyncKind.share && c == null && f != null && _consumed[id]?.contains(_sha(f.text)) == true) {
+          await _consumeSharedDelete(id, f, s, marks, r);
+          continue;
+        }
         if (c == null && f != null && recovery != null) {
           if (reservations.entries.contains(id)) {
             final snapshot = await recovery.heldSyncEntry(id);
@@ -950,11 +1002,14 @@ class NotebookSyncCore {
               final before = _docOf(snapshot.book, snapshot.entry);
               final incoming = _parseAs(id, f.text, snapshot.book, when: before.when) ?? f.doc;
               if (s?.base != f.text && _render(incoming) != _render(before)) {
-                await _keepHeldEdit(f, incoming, snapshot.book, byName, r);
+                await _keepHeldEdit(f, incoming, snapshot.book, byName, r,
+                  originalTitle: snapshot.entry.title, batchId: snapshot.batchId);
+                if (kind != SyncKind.share) continue;
+              }
+              if (kind == SyncKind.share) {
+                await _consumeSharedDelete(id, f, s, marks, r);
                 continue;
               }
-              // The ordinary delete still publishes its marker on the first
-              // pass. An echo that arrives after that pass stays out of Cache.
               if (s == null || s.base != f.text) continue;
             }
           } else if (reservations.notebooks.isNotEmpty && !byName.containsKey(f.doc.notebook)) {
@@ -1113,7 +1168,8 @@ class NotebookSyncCore {
           r.read++;
           r.arrived++;
         }
-      } on Exception catch (e) {
+      } catch (e) {
+        r.failed++;
         _logError('Notebook sync: could not process an entry', error: e, detail: outside[id]?.path);
       }
     }
@@ -1122,7 +1178,8 @@ class NotebookSyncCore {
       if (held.contains(u.kind == 'block' ? '${u.path}\u0000${lsBlockKey(u.text.split('\n').first)}' : u.path)) continue;
       try {
         await _import(u, byName, r);
-      } on Exception catch (e) {
+      } catch (e) {
+        r.failed++;
         _logError('Notebook sync: could not import a tagged note', error: e, detail: u.path);
       }
     }
@@ -1149,7 +1206,8 @@ class NotebookSyncCore {
           await folder.writeText(u.path, text);
         }
         r.read++;
-      } on Exception catch (e) {
+      } catch (e) {
+        r.failed++;
         _logError('Notebook sync: could not import a file', error: e, detail: u.path);
       }
     }
@@ -1185,27 +1243,44 @@ class NotebookSyncCore {
     return '${h.substring(0, 8)}-${h.substring(8, 12)}-4${h.substring(13, 16)}-$variant${h.substring(17, 20)}-${h.substring(20, 32)}';
   }
 
-  Future<void> _keepHeldEdit(_Unit file, EntryDoc doc, Notebook original, Map<String, Notebook> byName, SyncReport report) async {
-    final copyId = _derivedId(doc.id, file.text, variant: '9');
+  Future<void> _keepHeldEdit(_Unit file, EntryDoc doc, Notebook original, Map<String, Notebook> byName, SyncReport report,
+      {String? originalTitle, String? batchId}) async {
+    final idKey = batchId == null ? doc.id : '${doc.id}/$batchId';
+    final copyId = _derivedId(idKey, file.text, variant: '9');
     if (await notebook.entry(copyId) != null) return;
+    final title = originalTitle ?? (batchId == null ? doc.title : null);
+    final label = title == null || title.trim().isEmpty ? 'Edit to a deleted entry' : 'Edit to a deleted entry: $title';
     var book = notebook.notebook(original.id);
     if (book == null) {
       final base = '${String.fromCharCodes(original.name.runes.take(50))} (sync edits)';
+      List<Map<String, dynamic>> portableFields(Notebook n) => [
+        for (final f in n.def.fields) {...f.toTemplate(), if (f.hidden) 'hidden': true},
+      ];
+      final fields = portableFields(original);
+      bool matches(Notebook? other) => other != null && other.private && other.template == original.template &&
+          jsonEncode(portableFields(other)) == jsonEncode(fields);
       var name = base;
       var suffix = 2;
-      while (byName[name]?.private != true && notebook.nameTaken(name)) {
+      while (!matches(byName[name]) && notebook.nameTaken(name)) {
         name = '$base ${suffix++}';
       }
       book = byName[name] ?? await notebook.saveNotebook(
         template: original.template,
-        def: original.def.copyWith(name: name),
+        def: original.def.copyWith(name: name, fields: [for (final field in fields) LogField.fromJson(field)!]),
         private: true,
         map: false,
       );
       byName[book.name] = book;
+      final originalProps = _fieldProps(original);
+      final draftProps = _fieldProps(book);
+      for (var i = 0; i < book.def.fields.length && i < original.def.fields.length; i++) {
+        final name = originalProps[original.def.fields[i].fid];
+        final fid = book.def.fields[i].fid;
+        if (name != null && fid != null) draftProps[fid] = name;
+      }
     }
-    await _makeCopy(copyId, doc, byName, report, draftIn: book, sourceText: file.text);
-    _logError('Notebook sync: kept an incoming edit to a deleted entry as a local draft');
+    await _makeCopy(copyId, doc, byName, report, draftIn: book, copyTitle: String.fromCharCodes(label.runes.take(200)), batchId: batchId);
+    report.keptDeletedEdits.add(label);
   }
 
   Future<bool> _copyIncomingPhoto(String from, String to, {bool preferIncoming = false}) async {
@@ -1276,8 +1351,10 @@ class NotebookSyncCore {
   }
 
   /// [d] as a new entry [copyId] in its notebook: titled "<title> (other version)", with its own copies of its photos.
-  Future<void> _makeCopy(String copyId, EntryDoc d, Map<String, Notebook> byName, SyncReport r, {String? at, Notebook? draftIn, String? sourceText}) async {
+  Future<void> _makeCopy(String copyId, EntryDoc d, Map<String, Notebook> byName, SyncReport r,
+      {String? at, Notebook? draftIn, String? copyTitle, String? batchId}) async {
     if (_items.containsKey(copyId) || await notebook.entry(copyId) != null) return;
+    final missingBefore = r.photosLeftOut;
     // A photo belongs to one entry (deleting an entry deletes its photos' files), so the copy gets its own under a new id.
     Future<String?> own(String pid) async {
       final to = _derivedId(pid, copyId, variant: '8');
@@ -1296,8 +1373,8 @@ class NotebookSyncCore {
       id: copyId,
       notebook: d.notebook,
       when: d.when,
-      title: named,
-      body: draftIn != null && sourceText != null && sourceText.runes.length <= 100000 ? sourceText : d.body,
+      title: copyTitle ?? named,
+      body: d.body,
       place: d.place,
       photos: [for (final p in d.photos) ?await own(p)],
       fields: fields,
@@ -1306,7 +1383,13 @@ class NotebookSyncCore {
       props: d.props,
       template: d.template,
     );
-    final saved = await _apply(copyId, copy, byName, draftIn: draftIn);
+    final saved = await _apply(copyId, copy, byName, draftIn: draftIn, syncEdit: batchId == null ? null : (
+      entryId: d.id,
+      batchId: batchId,
+      title: (d.title ?? '').trim().isEmpty ? null : String.fromCharCodes(d.title!.trim().runes.take(200)),
+      fullContent: _items[d.id]?.imp == null,
+      completePhotos: r.photosLeftOut == missingBefore,
+    ));
     if (draftIn != null) {
       _items.remove(copyId);
       return;

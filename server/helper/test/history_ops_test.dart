@@ -65,6 +65,7 @@ void main() {
     delete(h, 1);
     expect(purge(h, 2), isFalse, reason: 'only a deleted one');
     expect(purge(h, 1), isTrue);
+    expect(purge(h, 1), isTrue, reason: 'a repeated purge of the same ID succeeds');
     s = sync(h, rev);
     expect(s['gone'], [1]);
     expect(sync(HistoryOps(Directory('${tmp.path}/history')))['gone'], [1], reason: 'tombstones survive a restart');
@@ -126,7 +127,7 @@ void main() {
     expect(h.handle('history.update', {'id': 1, 'generation': 'delete', 'fields': {'title': 'fresh'}}), isTrue);
     expect(h.handle('history.deleteAll', {'requestId': 'wipe'}), 1);
     expect(() => create(1), stale());
-    expect(purge(h, 1), isFalse);
+    expect(purge(h, 1), isTrue, reason: 'a permanently removed chat is already gone');
     create(2);
     final again = HistoryOps(Directory('${tmp.path}/history'), now: () => clock);
     expect(again.handle('history.deleteAll', {'requestId': 'wipe'}), 1);
@@ -238,6 +239,57 @@ void main() {
       expect(abandoned.existsSync(), isFalse);
       open();
       expect(File('${hdir.path}/c2.json').existsSync(), isFalse);
+    });
+
+    test('malformed tombstones rebuild live and held history and exclude pending purges', () {
+      final o = HistoryOps(hdir, now: () => clock, log: logs.add, deleteFile: (_) => throw const FileSystemException('locked'));
+      for (final id in [1, 2, 3]) {
+        o.handle('history.create', {'conversation': {'id': id, 'title': 'Chat $id'}});
+      }
+      delete(o, 2);
+      expect(o.handle('history.deleteAll', {'requestId': 'wipe-before-corruption'}), 3);
+      for (final id in [4, 5, 6]) {
+        o.handle('history.create', {'conversation': {'id': id, 'title': 'Chat $id'}});
+      }
+      final held = delete(o, 5);
+      final legacy = File('${hdir.path}/c6.json');
+      final legacyRow = jsonDecode(legacy.readAsStringSync()) as Map;
+      legacy.writeAsStringSync(jsonEncode(legacyRow..['deletedAt'] = clock.millisecondsSinceEpoch));
+      final previousRev = sync(o)['rev'] as int;
+      final tombstones = File('${hdir.path}/tombstones.json')..writeAsStringSync('broken journal');
+      final recovered = open();
+      final snapshot = sync(recovered, previousRev);
+      expect(snapshot['full'], isTrue);
+      expect((snapshot['conversations'] as List).map((row) => row['id']), [4]);
+      expect((snapshot['held'] as List).map((row) => row['id']).toSet(), {5, 6});
+      expect((snapshot['held'] as List).singleWhere((row) => row['id'] == 5), held);
+      expect([for (final id in [1, 2, 3]) File('${hdir.path}/c$id.json').existsSync()], [false, false, false]);
+      expect(tombstones.existsSync(), isTrue);
+      final bad = hdir.listSync().whereType<File>().singleWhere((file) => file.path.contains('tombstones.json.bad-'));
+      expect(bad.readAsStringSync(), 'broken journal');
+      expect(logs.any((line) => line.contains('moved malformed tombstones')), isTrue);
+      expect(() => recovered.handle('history.create', {'conversation': {'id': 1}}), stale());
+      expect(restore(recovered, 5), isNotNull);
+    });
+
+    test('retired IDs and bulk results retain only their newest bounded records', () {
+      hdir.createSync(recursive: true);
+      final journal = File('${hdir.path}/tombstones.json')..writeAsStringSync(jsonEncode({
+        'recent': [], 'retired': List.generate(8100, (i) => i + 1),
+        'floor': 10, 'pendingUnlinks': [],
+        'bulkResults': {for (var i = 0; i < 300; i++) 'history.deleteAll:wipe-$i': i},
+      }));
+      final o = open();
+      o.handle('history.create', {'conversation': {'id': 9000}});
+      expect(o.handle('history.deleteAll', {'requestId': 'wipe-299'}), 299);
+      expect((sync(o)['conversations'] as List).single['id'], 9000);
+      expect(o.handle('history.purgeAll', {'requestId': 'latest'}), 0);
+      final bounded = jsonDecode(journal.readAsStringSync()) as Map;
+      expect(bounded['retired'], hasLength(8000));
+      expect((bounded['retired'] as List).first, 101);
+      expect(bounded['bulkResults'], hasLength(256));
+      expect((bounded['bulkResults'] as Map).keys, contains('history.purgeAll:latest'));
+      expect((bounded['bulkResults'] as Map).keys, isNot(contains('history.deleteAll:wipe-0')));
     });
 
     test('a failed tombstone commit leaves both live and retained content intact', () {

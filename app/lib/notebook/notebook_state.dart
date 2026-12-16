@@ -95,6 +95,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     AppFs? fs,
     this.retention,
     this.captureRecoveryEffects,
+    this.capturePendingRecoveryEffect,
     this.applyRecoveryEffect,
     this.reloadRecoveryPreferences,
   }) : _fsOverride = fs;
@@ -107,6 +108,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   final NotebookBackend backend;
   final DeletedItemRetention Function()? retention;
   final Future<Map<String, dynamic>?> Function(String op, String id)? captureRecoveryEffects;
+  final Future<Map<String, dynamic>> Function(String notebookId)? capturePendingRecoveryEffect;
   final Future<void> Function(Map payload, bool restore)? applyRecoveryEffect;
   final Future<void> Function()? reloadRecoveryPreferences;
 
@@ -131,10 +133,15 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
       final failed = <(Object?, Object?)>{};
       for (final effect in result['effects'] as List) {
         final row = effect as Map;
-        final payload = row['payload'] as Map;
+        var payload = row['payload'] as Map;
         final target = (payload['place_key'], payload['notebook_id']);
         if (failed.contains(target)) continue;
         try {
+          if (row['action'] == 'delete' && payload['capture_shortcuts'] == true) {
+            final capture = capturePendingRecoveryEffect ?? (throw StateError('Home shortcuts could not be read'));
+            payload = await capture(payload['notebook_id'] as String);
+            await backend.call('recovery_capture_effect', {'id': row['id'], 'payload': payload});
+          }
           await apply(payload, row['action'] == 'restore');
           await backend.call('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
         } catch (e) {
@@ -367,6 +374,8 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     bool draft = false,
     bool private = false,
     Map<String, dynamic> props = const {},
+    HeldSyncEdit? syncEdit,
+    ({String format, List<String> lines})? syncExtra,
   }) =>
       _change(() async => NbEntry.fromJson(await backend.call('entry_save', {
             'id': ?id,
@@ -381,6 +390,8 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
             'draft': draft,
             'private': private,
             if (props.isNotEmpty) 'props': props,
+            if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
+            if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},
           })));
 
   final Set<String> _hidden = {};

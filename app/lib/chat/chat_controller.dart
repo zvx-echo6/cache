@@ -159,6 +159,7 @@ class ChatController extends ChangeNotifier {
   int _epoch = 0;
   Object? _turn;
   bool _preparing = false;
+  bool _wipingHistory = false;
   bool busy = false;
   bool _voice = false;
   List<Map<String, dynamic>> _definitions = const [];
@@ -194,7 +195,7 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool get canSend => _backend != null && !busy;
+  bool get canSend => _backend != null && !busy && !_wipingHistory;
 
   /// Counts the chats started ([newChat]); a request held for a chat is meant for the one it was held in.
   int get chatEpoch => _epoch;
@@ -256,7 +257,7 @@ class ChatController extends ChangeNotifier {
   /// Shows a stored conversation as it was. Sending continues it.
   void openConversation(int id) {
     final store = _store;
-    if (store == null || id == _activeId || store.get(id) == null) return;
+    if (_wipingHistory || store == null || id == _activeId || store.get(id) == null) return;
     newChat();
     _activeId = id;
     _voice = store.get(id)!.voice;
@@ -326,9 +327,16 @@ class ChatController extends ChangeNotifier {
   }
 
   Future<void> deleteAllConversations() async {
-    await _store?.deleteAll();
-    newChat();
-    _bump();
+    if (_wipingHistory) return;
+    _wipingHistory = true;
+    try {
+      newChat();
+      await _store?.deleteAll();
+      _bump();
+    } finally {
+      _wipingHistory = false;
+      notifyListeners();
+    }
   }
 
   /// The conversation as Markdown, or null if it does not exist.
@@ -417,7 +425,7 @@ class ChatController extends ChangeNotifier {
   Future<void> send(String text, {AskAbout? seed}) async {
     text = text.trim();
     final backend = _backend;
-    if (text.isEmpty || backend == null || busy) return;
+    if (text.isEmpty || backend == null || !canSend) return;
     logContent('Ask: $text');
     busy = true;
     final epoch = _epoch;
@@ -593,7 +601,7 @@ class ChatController extends ChangeNotifier {
   /// lets the model write a short follow-up. Only taps decide; nothing typed confirms a card.
   Future<void> resolveConfirm(ConfirmCard card, {required bool confirm}) async {
     final backend = _backend;
-    if (card.state != ConfirmState.open || busy || backend == null) return;
+    if (card.state != ConfirmState.open || !canSend || backend == null) return;
     card.state = ConfirmState.running;
     busy = true;
     final epoch = _epoch;

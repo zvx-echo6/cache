@@ -78,6 +78,12 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
         Some(v) => return Err(Error { code: "unsupported", message: format!("notebook.sqlite has schema {v}; this Cache knows {SCHEMA_VERSION}") }),
     }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recovery_sync_edits(
+            batch_id TEXT NOT NULL, entry_id TEXT NOT NULL, draft_id TEXT NOT NULL,
+            title TEXT, full_content INTEGER NOT NULL, complete_photos INTEGER NOT NULL,
+            PRIMARY KEY(batch_id,entry_id,draft_id));",
+    )?;
     // The Journal exists by default: made once, so a user who deletes it keeps it deleted.
     let made: Option<String> = c.query_row("SELECT value FROM meta WHERE key='journal_made'", [], |r| r.get(0)).optional()?;
     if made.is_none() {
@@ -611,7 +617,7 @@ pub fn notebook_delete(c: &mut Connection, media: &Path, args: &Value) -> Result
 // ---- entries ----
 
 const ENTRY_COLS: &str = "e.id, e.notebook_id, e.occurred_at, e.draft, e.private OR n.private, e.title, e.body, e.values_json, e.lat, e.lon,
-    e.place_label, e.place_key, e.created, e.updated, e.rev, e.app_props";
+    e.place_label, e.place_key, e.created, e.updated, e.rev, e.app_props, e.extra_props";
 
 fn attached_list(c: &Connection, entry_id: &str, kind: &str, batch: Option<&str>) -> Result<Vec<Attached>> {
     let mut st = c.prepare(if batch.is_some() {
@@ -655,6 +661,9 @@ fn entry_json_for_batch(c: &Connection, id: &str, batch: Option<&str>) -> Result
                 m.insert("place".into(), Place { lat, lon, label: r.get(10)?, key: r.get(11)? }.to_json());
             }
             let props: Option<String> = r.get(15)?;
+            if let Some(extras) = r.get::<_, Option<String>>(16)?.and_then(|v| serde_json::from_str::<Value>(&v).ok()) {
+                m.insert("sync_extras".into(), extras);
+            }
             let tail = json!({
                 "draft": r.get::<_, i64>(3)? != 0,
                 "private": r.get::<_, i64>(4)? != 0,
@@ -793,6 +802,9 @@ fn index_entry(c: &Connection, id: &str) -> Result<()> {
 /// that entry (rev + 1). An entry of a private notebook is private. Saving an entry that is not a draft makes its notebook the
 /// most recently used. Photos and files the entry no longer has are deleted from `media_dir`.
 pub fn entry_save(c: &mut Connection, media: &Path, args: &Value) -> Result<Value> {
+    if args.get("held_sync_edit").is_some() {
+        return recovery::save_sync_edit(c, args);
+    }
     let tx = c.transaction()?;
     let (out, gone) = entry_save_in(&tx, args)?;
     tx.commit()?;
@@ -803,7 +815,7 @@ pub fn entry_save(c: &mut Connection, media: &Path, args: &Value) -> Result<Valu
 /// [`entry_save`] inside a transaction the caller owns (and commits): the entry as saved, and the photos and files it no
 /// longer has, `(id, kind)`, for the caller to delete once the transaction is committed.
 pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec<(String, String)>)> {
-    check_keys(args, &["id", "notebook_id", "occurred_at", "title", "body", "values", "place", "photos", "files", "draft", "private", "props"])?;
+    check_keys(args, &["id", "notebook_id", "occurred_at", "title", "body", "values", "place", "photos", "files", "draft", "private", "props", "sync_extra"])?;
     let id = match args.get("id") {
         None | Some(Value::Null) => new_id(),
         Some(Value::String(s)) if valid_id(s) => s.clone(),
@@ -858,6 +870,22 @@ pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec
             "INSERT INTO entries(id,notebook_id,occurred_at,occurred_day,occurred_ts,created,updated,rev,draft,private,title,body,
              values_json,lat,lon,place_label,place_key,app_props) VALUES(?1,?2,?3,?4,?5,?6,?6,1,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![id, nb_id, occurred_at, day, ts, now, draft as i64, private as i64, title, body, values_text, lat, lon, label, key, props],
+        )?;
+    }
+    if let Some(extra) = args.get("sync_extra") {
+        check_keys(extra, &["format", "lines"])?;
+        let format = str_arg(extra, "format")?;
+        if !matches!(format, "share" | "obsidian" | "logseq" | "logseqExport") {
+            return Err(Error::bad("unknown sync property format"));
+        }
+        let lines = extra["lines"].as_array().ok_or_else(|| Error::bad("sync property lines must be a list"))?;
+        let length = lines.iter().try_fold(0usize, |n, l| l.as_str().map(|s| n.saturating_add(s.len()).saturating_add(1)));
+        if length.is_none_or(|n| n > MAX_TEXT * 4) {
+            return Err(Error::bad("invalid sync property lines"));
+        }
+        tx.execute(
+            "UPDATE entries SET extra_props=json_set(COALESCE(extra_props,'{}'), ?2, json(?3)) WHERE id=?1",
+            params![id, format!("$.{format}"), extra["lines"].to_string()],
         )?;
     }
     tx.execute("DELETE FROM attachments WHERE entry_id=?1", [&id])?;

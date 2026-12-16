@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 
 import '../app_fs.dart';
 import '../notebook/recovery_preferences.dart';
-import '../platform/app_log.dart';
 import 'modules.dart';
 
 /// The blocks Home can show.
@@ -250,7 +249,7 @@ class LayoutState extends ChangeNotifier {
 
   Future<void> _read() async {
     try {
-      final text = await _fs!.readString(AppRoot.support, _name);
+      final text = await readSettingsString(_fs!, _name);
       if (text == null) {
         _groupsReadFailed = false;
         return;
@@ -322,10 +321,14 @@ class LayoutState extends ChangeNotifier {
 
   Map<String, dynamic>? recoveryShortcuts(String notebookId) {
     if (_groupsReadFailed != false) {
-      logError('Notebook recovery could not capture Home shortcuts from layout.json');
-      return null;
+      return {'notebook_id': notebookId, 'capture_shortcuts': true};
     }
     return captureNotebookShortcuts({'shortcuts': shortcutsJson}, notebookId);
+  }
+
+  Map<String, dynamic> capturePendingRecoveryShortcuts(String notebookId) {
+    if (_groupsReadFailed != false) throw StateError('Home shortcuts could not be read');
+    return recoveryShortcuts(notebookId) ?? {'notebook_id': notebookId, 'shortcuts': []};
   }
 
   void applyRecoveryShortcuts(Map payload, {required bool restore}) {

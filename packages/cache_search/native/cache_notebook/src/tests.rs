@@ -392,7 +392,107 @@ fn restore_keeps_the_entries_own_private_flag_and_its_latest_effect() {
     call(&nb, "recovery_ack_effect", json!({"id":deleted["batch"]["id"],"action":"restore"}));
     let again = call(&nb, "entry_delete", json!({"id":entry["id"],"effects":{"place_key":"home","watched":false}}));
     call(&nb, "recovery_purge", json!({"id":again["batch"]["id"]}));
+    assert_eq!(call(&nb, "recovery_effects", json!({}))["effects"], json!([
+        {"id":again["batch"]["id"],"action":"delete","payload":{"notebook_id":null,"place_key":"home"}}
+    ]));
+    call(&nb, "recovery_ack_effect", json!({"id":again["batch"]["id"],"action":"delete"}));
     assert_eq!(call(&nb, "recovery_effects", json!({}))["effects"], json!([]));
+}
+
+#[test]
+fn restore_uses_an_untouched_sync_edit_and_keeps_an_edited_draft() {
+    let (nb, _tmp) = notebook("recovery-foreign-edit");
+    let book = journal_id(&nb);
+    let when = "2026-10-27T16:12:00-06:00";
+    for edited in [false, true] {
+        let original = call(&nb, "entry_save", json!({
+            "notebook_id":book,"occurred_at":when,"title":"Original","body":"Before",
+        }));
+        let deleted = call(&nb, "entry_delete", json!({"id":original["id"]}));
+        let batch = &deleted["batch"]["id"];
+        let older = (!edited).then(|| call(&nb, "entry_save", json!({
+            "id":"earlier-draft","notebook_id":book,"occurred_at":when,"body":"Different outside version",
+            "draft":true,"private":true,"held_sync_edit":{"batch_id":batch,"id":original["id"]},
+        })));
+        let draft = call(&nb, "entry_save", json!({
+            "id":if edited { "edited-draft" } else { "incoming-draft" },
+            "notebook_id":book,"occurred_at":when,"title":"Edit to a deleted entry: Original","body":"Outside",
+            "draft":true,"private":true,
+            "held_sync_edit":{"batch_id":batch,"id":original["id"],"title":"New title","full_content":true,"complete_photos":true},
+            "sync_extra":{"format":"share","lines":["custom: edit"]},
+        }));
+        assert_eq!(call(&nb, "recovery_sync_entry", json!({"id":original["id"]}))["batch_id"], *batch);
+        if edited {
+            call(&nb, "entry_save", json!({
+                "id":draft["id"],"notebook_id":book,"occurred_at":when,"title":draft["title"],
+                "body":"My own words","draft":true,"private":true,
+            }));
+        }
+        call(&nb, "recovery_restore", json!({"id":batch}));
+        let entry = call(&nb, "entry", json!({"id":original["id"]}));
+        assert_eq!(entry["title"], if edited { "Original" } else { "New title" });
+        assert_eq!(entry["body"], if edited { "Before" } else { "Outside" });
+        assert_eq!(entry["private"], false);
+        if edited {
+            assert!(entry.get("sync_extras").is_none());
+            assert_eq!(call(&nb, "entry", json!({"id":draft["id"]}))["body"], "My own words");
+        } else {
+            assert_eq!(entry["sync_extras"], json!({"share":["custom: edit"]}));
+            assert_eq!(err(&nb, "entry", json!({"id":draft["id"]})).code, "not_found");
+            assert_eq!(call(&nb, "entry", json!({"id":older.unwrap()["id"]}))["body"], "Different outside version");
+        }
+    }
+}
+
+#[test]
+fn delayed_shortcut_capture_is_retained_for_restore() {
+    let (nb, _tmp) = notebook("recovery-late-layout");
+    let book = journal_id(&nb);
+    let deleted = call(&nb, "notebook_delete", json!({
+        "id":book,"effects":{"notebook_id":book,"capture_shortcuts":true},
+    }));
+    let batch = &deleted["batch"]["id"];
+    let payload = json!({"notebook_id":book,"shortcuts":[{"index":0,"value":{"kind":"notebook","data":{"id":book}}}]});
+    assert_eq!(call(&nb, "recovery_capture_effect", json!({"id":batch,"payload":payload}))["captured"], true);
+    call(&nb, "recovery_ack_effect", json!({"id":batch,"action":"delete"}));
+    call(&nb, "recovery_restore", json!({"id":batch}));
+    assert_eq!(call(&nb, "recovery_effects", json!({}))["effects"], json!([
+        {"id":batch,"action":"restore","payload":payload}
+    ]));
+}
+
+#[test]
+fn a_sync_edit_in_a_separate_draft_notebook_restores_fields_and_keeps_retained_photos() {
+    let (nb, _tmp) = notebook("recovery-sync-fields");
+    let when = "2026-10-27T16:12:00-06:00";
+    let book = call(&nb, "notebook_save", json!({
+        "template":"log","def":{"name":"Log","fields":[
+            {"label":"Unused","type":"text"},{"label":"Level","type":"number"},{"label":"Picture","type":"photo"}
+        ]},
+    }));
+    call(&nb, "notebook_save", json!({
+        "id":book["id"],"def":{"name":"Log","fields":[
+            {"fid":"f2","label":"Level","type":"number"},{"fid":"f3","label":"Picture","type":"photo"}
+        ]},
+    }));
+    let original = call(&nb, "entry_save", json!({
+        "notebook_id":book["id"],"occurred_at":when,"values":{"f2":1,"f3":["retained"]},
+    }));
+    let delete = call(&nb, "notebook_delete", json!({"id":book["id"]}));
+    let batch = &delete["batch"]["id"];
+    let copies = call(&nb, "notebook_save", json!({
+        "template":"log","private":true,"def":{"name":"Log (sync edits)","fields":[
+            {"label":"Level","type":"number"},{"label":"Picture","type":"photo"}
+        ]},
+    }));
+    call(&nb, "entry_save", json!({
+        "id":"outside-draft","notebook_id":copies["id"],"occurred_at":when,"values":{"f1":2,"f2":["arrived"]},
+        "draft":true,"private":true,
+        "held_sync_edit":{"batch_id":batch,"id":original["id"],"full_content":true,"complete_photos":false},
+    }));
+    call(&nb, "recovery_restore", json!({"id":batch}));
+    assert_eq!(call(&nb, "entry", json!({"id":original["id"]}))["values"], json!({"f2":2,"f3":["retained","arrived"]}));
+    assert_eq!(err(&nb, "entry", json!({"id":"outside-draft"})).code, "not_found");
 }
 
 #[test]

@@ -181,7 +181,7 @@ class AppSettings extends ChangeNotifier {
     final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsRead);
     try {
       final fs = _fs!;
-      final bytes = await fs.readBytes(AppRoot.support, _name);
+      final bytes = await readSettingsBytes(fs, _name);
       if (bytes == null) {
         _preferencesReadable = true;
         _deletedItemRetention = DeletedItemRetention.defaultValue;
