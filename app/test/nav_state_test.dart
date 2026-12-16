@@ -918,6 +918,16 @@ void main() {
       expect(backend.routerReleases, 1);
     });
 
+    test('a route preview opened as End returns keeps the pending router release from running', () async {
+      await startGuidance();
+      await nav.end();
+      final snapshot = MapRoute.fromJson(fakeRouteJson(id: 'immediate-preview'));
+      expect(nav.previewSnapshot(snapshot), isTrue);
+      await settle();
+      expect(nav.route, same(snapshot));
+      expect(backend.routerReleases, 0);
+    });
+
     test('arrival keeps the router while guidance is active, then releases on automatic End', () async {
       nav.arrivalEndAfter = const Duration(milliseconds: 100);
       await startGuidance();

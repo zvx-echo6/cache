@@ -1084,17 +1084,29 @@ class NavState extends ChangeNotifier {
     _routerReleaseInFlight = true;
     final done = Completer<void>();
     _pendingRouterRelease = done;
-    unawaited(backend.releaseRouter().then((released) {
-      _routerHeld = false;
-      logInfo(released ? 'Routing: road router released' : 'Routing: no road router to release');
-      if (released) _firstRouteAfterRelease = true;
-    }, onError: (Object e) {
-      logInfo('Routing: the road router could not be released: $e');
-    }).whenComplete(() {
-      _routerReleaseInFlight = false;
-      if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
-      done.complete();
-    }));
+
+    // A preview can be opened synchronously as End returns. Defer enqueueing the core call one event turn, then recheck all
+    // guards so a route that becomes visible in the meantime keeps its router.
+    Timer.run(() async {
+      if (guiding || routes.isNotEmpty || routing || _routeCallsInFlight > 0 || _disposed) {
+        _routerReleaseInFlight = false;
+        if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
+        done.complete();
+        return;
+      }
+      try {
+        final released = await backend.releaseRouter();
+        _routerHeld = false;
+        logInfo(released ? 'Routing: road router released' : 'Routing: no road router to release');
+        if (released) _firstRouteAfterRelease = true;
+      } catch (e) {
+        logInfo('Routing: the road router could not be released: $e');
+      } finally {
+        _routerReleaseInFlight = false;
+        if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
+        done.complete();
+      }
+    });
   }
 
   /// The app went to the background. Let go of an idle router; the visible route and active guidance keep it.
