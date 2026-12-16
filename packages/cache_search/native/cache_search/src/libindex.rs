@@ -23,10 +23,12 @@ use crate::qbuild;
 use crate::search::top_deterministic;
 use edge::{EdgeShardRead, PointId, ScrollRequest, WithVector};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::SystemTime;
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, TermSetQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, STORED, STRING};
-use tantivy::{doc, Index, IndexReader, TantivyDocument};
+use tantivy::{doc, Index, IndexReader, TantivyDocument, Term};
 
 /// Points per scroll page.
 const BATCH: usize = 1000;
@@ -110,6 +112,13 @@ pub struct KwHit {
 /// the exact phrase. Reserve candidate slots for passages that cover every query token before filling from the broader
 /// BM25 results. A high-scoring partial match can otherwise displace a complete match before coverage is measured.
 pub fn keyword_hits(oi: &LibOpenIndex, query: &str, candidates: usize) -> Result<(Vec<KwHit>, usize)> {
+    keyword_candidates(oi, query, candidates, &[])
+}
+
+/// Include the keyword evidence for passages already found by dense retrieval, even when BM25 alone would not
+/// retrieve them in its candidate window. The point filter changes only eligibility, so scores and coverage
+/// are comparable with the ordinary keyword hits.
+pub(crate) fn keyword_candidates(oi: &LibOpenIndex, query: &str, candidates: usize, dense_ids: &[&str]) -> Result<(Vec<KwHit>, usize)> {
     let searcher = oi.reader.searcher();
     let query_fields = [(oi.fields.title, 2.0), (oi.fields.body, 1.0)];
     let plan = qbuild::build(&oi.index, &query_fields, query)?;
@@ -127,6 +136,24 @@ pub fn keyword_hits(oi: &LibOpenIndex, query: &str, candidates: usize) -> Result
             hits.retain(|hit| hit.coverage < 1.0);
             hits = complete.into_iter().map(|(raw, _, point_id)| KwHit { point_id, raw, coverage: 1.0 })
                 .chain(hits).take(candidates).collect();
+        }
+    }
+    if !dense_ids.is_empty() && count > hits.len() {
+        let seen: HashSet<&str> = hits.iter().map(|hit| hit.point_id.as_str()).collect();
+        let missing: Vec<_> = dense_ids.iter().copied().filter(|id| !seen.contains(id))
+            .map(|id| Term::from_field_text(oi.fields.point_id, id)).collect();
+        if !missing.is_empty() {
+            let limit = missing.len();
+            let filter = TermSetQuery::new(missing);
+            let within = BooleanQuery::new(vec![
+                (Occur::Must, plan.query.box_clone()),
+                (Occur::Must, Box::new(BoostQuery::new(Box::new(filter), 0.0))),
+            ]);
+            if let Ok((extra, _)) = top_deterministic(&searcher, &within, limit, oi.fields.point_id) {
+                hits.extend(extra.into_iter().map(|(raw, addr, point_id)| {
+                    KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields) }
+                }));
+            }
         }
     }
     Ok((hits, count))

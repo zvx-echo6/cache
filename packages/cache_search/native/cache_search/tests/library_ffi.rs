@@ -893,6 +893,45 @@ fn a_books_exact_line_outranks_a_partial_match_with_a_higher_vector_rank() {
 }
 
 #[test]
+fn a_dense_library_hit_gets_keyword_credit_beyond_the_bm25_window() {
+    let tmp = TempDir::new("lexical-evidence-for-dense-hit");
+    let dir = tmp.0.join("shard");
+    let idx = tmp.0.join("index");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&dir, cfg).unwrap();
+    let point = |id, vector, title: String, content: &str| PointStruct::new(id, vector, json!({
+        "title": title, "content": content, "doc_hash": title, "_start_page": 2, "source_type": "book",
+    }));
+    let query_vector = cluster_vec(0);
+    let opposite: Vec<_> = query_vector.iter().map(|v| -*v).collect();
+    let text = format!(
+        "{} The ceramic filter keeps sediment out of the drinking water.",
+        "Check the condition of the other equipment before opening the case. ".repeat(20),
+    );
+    let mut points = vec![point(1u64, query_vector.clone(), "Field Notes".into(), &text)];
+    for id in 2..=60 {
+        points.push(point(id, opposite.clone(), format!("Ceramic Filter Catalog {id}"), "A ceramic filter and ceramic filter assembly."));
+    }
+    for id in 61..=120 {
+        points.push(point(id, cluster_vec(id), format!("Similar guide {id}"), "Inspect the equipment before the trip."));
+    }
+    upsert(&shard, points);
+    shard.flush().unwrap();
+    drop(shard);
+    assert_eq!(build_index(&dir, &idx, 200)["state"], "done");
+
+    let opts = json!({"k":12, "query_vector":{"model":MODEL,"vector":query_vector}});
+    let h = open_idx(&dir, Some(settings(default_leave_out(), true)), idx.to_str().unwrap());
+    assert!(!addrs(&ksearch(h, "ceramic filter", 12)).iter().any(|id| id == "lib:t/1"));
+    let r: Value = serde_json::from_str(
+        &take(unsafe { cs_search(h, cstr("ceramic filter").as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap(),
+    ).unwrap();
+    unsafe { cs_close(h) };
+    assert_eq!(r["results"][0]["address"], "lib:t/1", "{r}");
+}
+
+#[test]
 fn an_older_passage_with_a_page_range_displays_both_labels() {
     let tmp = TempDir::new("page-range");
     let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();

@@ -1221,9 +1221,9 @@ impl LibSlot {
         }
     }
 
-    /// The library's keyword list for `query`, best first, and the number of matches; `None` when it has no
-    /// keyword source (off, or the device index is missing, stale or building).
-    pub fn keyword_list(&mut self, query: &str, candidates: usize, snippet_chars: usize) -> Result<Option<(Vec<LibKwHit>, usize)>> {
+    /// The library's keyword candidates for `query` and the number of matches. A ready device index can also score
+    /// passages returned by vector retrieval. Returns `None` when the library has no ready keyword source.
+    pub(crate) fn keyword_list(&mut self, query: &str, candidates: usize, snippet_chars: usize, dense_hits: &[LibHit]) -> Result<Option<(Vec<LibKwHit>, usize)>> {
         let lib_id = self.id().to_string();
         let addr = |pid: &str| format!("lib:{lib_id}/{pid}");
         match self.keyword_source() {
@@ -1248,7 +1248,8 @@ impl LibSlot {
                     return Ok(None);
                 }
                 let Some(oi) = self.device_index()? else { return Ok(None) };
-                let (hits, count) = libindex::keyword_hits(oi, query, candidates)?;
+                let dense_ids: Vec<_> = dense_hits.iter().filter_map(|h| h.address.rsplit_once('/').map(|(_, id)| id)).collect();
+                let (hits, count) = libindex::keyword_candidates(oi, query, candidates, &dense_ids)?;
                 let out = hits
                     .into_iter()
                     .map(|h| LibKwHit { address: addr(&h.point_id), point_id: h.point_id, raw: h.raw, coverage: Some(h.coverage), hit: None })

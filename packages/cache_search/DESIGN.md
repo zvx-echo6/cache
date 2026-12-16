@@ -300,11 +300,13 @@ at index time. If the library has its own scored text index (`keyword_source` "o
 tagged with its embedding model id:
 1. Keyword: top 50 (plus offset) from each selected source's keyword index (BM25): a ZIM's own Xapian index
    if it has one (feature `xapian`), else its Tantivy index; a library's own scored index if present, else the
-   library's device Tantivy index.
+   library's device Tantivy index. The device library index keeps room for passages covering every analyzed query token.
 2. Vector: only for libraries whose settings `embedding.model` matches the query vector's model id; other
-   libraries are keyword-only, and the response says which sources used vectors.
+   libraries are keyword-only, and the response says which sources used vectors. For a library with a ready device
+   keyword index, the same keyword query scores vector candidates outside the keyword window.
 3. Merge. The keyword lists of all sources (ZIMs and libraries) are scored hit by hit and merged into one list; where a
-   vector list exists it joins that list in a reciprocal rank fusion (k=60), one entry per address. A source's best hit
+   vector list exists it joins that list in a reciprocal rank fusion (k=60), one entry per address. Verified lexical
+   matches retain their priority in the fused results. A source's best hit
    is not worth the same everywhere (the earlier merge gave every source's best hit 1.0, so with 19 sources the weak
    matches of small ZIMs competed with the strong ones), so each hit gets a score of its own:
    - `rel`: the hit's raw score over the best raw score of its source (Tantivy BM25; for a Xapian source libzim's

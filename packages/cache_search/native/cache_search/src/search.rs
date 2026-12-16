@@ -604,6 +604,7 @@ impl Handle {
             Some(s) => serde_json::from_str(s)?,
         };
         let candidates = self.candidates_per_list.max(1) as usize + opts.offset;
+        let need = opts.offset + opts.k;
         let snippet_chars = self.snippet_chars as usize;
         let min_cov = self.min_term_coverage;
         let min_rel = self.min_relevance;
@@ -661,6 +662,41 @@ impl Handle {
             });
         }
 
+        // Collect vector candidates first so a device keyword index can score this same pool as well as its own hits.
+        let mut keyword_only: Vec<String> = per.iter().map(|p| p.id.clone()).collect();
+        let mut vector_sources: Vec<String> = Vec::new();
+        let mut meaning_timed_out: Vec<String> = Vec::new();
+        let meaning_limit = opts.meaning_ms.map(std::time::Duration::from_millis);
+        let mut libs: Vec<(usize, Vec<LibHit>)> = Vec::new();
+        for (src_i, s) in self.sources.iter().enumerate() {
+            let Source::Library(l) = s else { continue };
+            if let Some(f) = &filter {
+                if !f.contains(&l.id().to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+            let used = match &opts.query_vector {
+                Some(q) if l.accepts_vector(&q.model, q.vector.len()) => {
+                    match l.dense_search_within(&q.vector, need, candidates, snippet_chars, meaning_limit) {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            if e.code == crate::error::ErrorCode::Cancelled {
+                                meaning_timed_out.push(l.id().to_string());
+                            }
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            match used {
+                Some(h) => {
+                    vector_sources.push(l.id().to_string());
+                    libs.push((src_i, h));
+                }
+                None => keyword_only.push(l.id().to_string()),
+            }
+        }
 
         // Libraries' keyword lists (own scored index or device index) join the cross-source keyword merge.
         let mut lib_kw: Vec<LibKw> = Vec::new();
@@ -674,7 +710,8 @@ impl Handle {
                     continue;
                 }
             }
-            if let Ok(Some((hits, count))) = l.keyword_list(query, candidates, snippet_chars) {
+            let dense_hits = libs.iter().find(|(i, _)| *i == src_i).map(|(_, hits)| hits.as_slice()).unwrap_or_default();
+            if let Ok(Some((hits, count))) = l.keyword_list(query, candidates, snippet_chars, dense_hits) {
                 lib_kw.push(LibKw { src_i, hits, count });
             }
         }
@@ -758,7 +795,6 @@ impl Handle {
                 .map(|h| KwItem { addr: kwindex::address_of(k.kind, &k.source_id, &h.piece.pid), raw: h.raw, coverage: h.coverage, title_cov: h.coverage, priority: LexicalMatch::Other })
                 .collect()
         }));
-        let need = opts.offset + opts.k;
         // A ZIM's PDF index is Tantivy BM25 like the ZIM's own index, so the two lists are normalised together (against the
         // best raw score of both): a PDF piece does not look twice as strong only because its list has its own best hit.
         let mut group: Vec<usize> = (0..lists.len()).collect();
@@ -779,43 +815,6 @@ impl Handle {
                 Entry::Kw(m.si - per.len() - lib_kw.len() - pdf_kw.len(), m.hi)
             }
         };
-
-        // Libraries: a vector list for each library whose embedding model matches the query vector.
-        let mut keyword_only: Vec<String> = per.iter().map(|p| p.id.clone()).collect();
-        let mut vector_sources: Vec<String> = Vec::new();
-        let mut meaning_timed_out: Vec<String> = Vec::new();
-        let meaning_limit = opts.meaning_ms.map(std::time::Duration::from_millis);
-        let mut libs: Vec<(usize, Vec<LibHit>)> = Vec::new();
-        let base = self.candidates_per_list.max(1) as usize + opts.offset;
-        for (src_i, s) in self.sources.iter().enumerate() {
-            let Source::Library(l) = s else { continue };
-            if let Some(f) = &filter {
-                if !f.contains(&l.id().to_ascii_lowercase()) {
-                    continue;
-                }
-            }
-            let used = match &opts.query_vector {
-                Some(q) if l.accepts_vector(&q.model, q.vector.len()) => {
-                    match l.dense_search_within(&q.vector, need, base, snippet_chars, meaning_limit) {
-                        Ok(h) => Some(h),
-                        Err(e) => {
-                            if e.code == crate::error::ErrorCode::Cancelled {
-                                meaning_timed_out.push(l.id().to_string());
-                            }
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            };
-            match used {
-                Some(h) => {
-                    vector_sources.push(l.id().to_string());
-                    libs.push((src_i, h));
-                }
-                None => keyword_only.push(l.id().to_string()),
-            }
-        }
 
         // Fuse by rank within each level of lexical evidence. A strong lexical match keeps its priority even when
         // a partial match appears in both lists. A point found by both still uses the vector list's payload.
