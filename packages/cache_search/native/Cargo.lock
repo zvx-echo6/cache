@@ -1039,6 +1039,8 @@ dependencies = [
  "sha2 0.10.9",
  "tiny_http",
  "tokio",
+ "unicode-normalization",
+ "unicode-segmentation",
  "ureq",
 ]
 
@@ -5285,6 +5287,7 @@ dependencies = [
  "bzip2 0.5.2",
  "cache_embed",
  "cache_places",
+ "cache_regions",
  "chrono",
  "csv",
  "flate2",

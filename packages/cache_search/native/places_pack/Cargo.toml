@@ -4,14 +4,20 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Builds a region's places.sqlite pack from Overture places and an OpenStreetMap extract (desktop CLI, later GitHub Actions)"
+default-run = "places_pack"
 
 [[bin]]
 name = "places_pack"
 path = "src/main.rs"
 
+[[bin]]
+name = "voice_names"
+path = "src/bin/voice_names.rs"
+
 [dependencies]
 cache_places = { path = "../cache_places" }
 cache_embed = { path = "../cache_embed" }
+cache_regions = { path = "../cache_regions" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 # OpenStreetMap PBF reader (MIT).
 osmpbf = "0.3"
