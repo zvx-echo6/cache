@@ -89,6 +89,7 @@ import 'notebook/pin_image.dart' show PinStyle;
 import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
 import 'sharing/groups_models.dart' show FixedLocation;
 import 'notebook/notebook_state.dart';
+import 'notebook/recovery_preferences.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
 import 'notebook/media.dart' show storePhoto;
@@ -358,6 +359,11 @@ class _CacheAppState extends State<CacheApp> {
     settings: settings,
     policy: policy,
     core: SearchLiveCore(sources.whenCoreReady),
+    heldPlaceKeys: () async {
+      final result = await notebooks.backend.call('recovery_place_keys');
+      return (result['keys'] as List).cast<String>();
+    },
+    deleteSavedPlace: (key) async { await notebooks.deleteSavedPlaceToBatch(key); },
     secrets: platformTokenStore(),
     // A browser keeps these on Cache Server: the catalogues in the support folder, and the core's source folder (the server opens its
     // core with `<docs>/live-defs`) in the documents folder.
@@ -1093,7 +1099,61 @@ class _CacheAppState extends State<CacheApp> {
   late final NotebookState notebooks = NotebookState(
     backend: CoreNotebookBackend(sources.whenCoreReady),
     mediaDir: () async => Directory('${await appSupportPath()}/notebook'),
+    retention: plat.isWeb ? null : () => settings.deletedItemRetention,
+    captureRecoveryEffects: plat.isWeb ? null : _captureNotebookRecoveryEffects,
+    applyRecoveryEffect: plat.isWeb ? null : _applyNotebookRecoveryEffect,
+    reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
   );
+
+  Future<Map<String, dynamic>> _readRecoveryPreferences(String file) async {
+    final text = await _appFs.readString(AppRoot.support, file);
+    if (text == null) return {};
+    return (jsonDecode(text) as Map).cast<String, dynamic>();
+  }
+
+  Future<Map<String, dynamic>?> _captureNotebookRecoveryEffects(String op, String id) async {
+    if (op == 'notebook_delete') {
+      return captureNotebookShortcuts(await _readRecoveryPreferences('layout.json'), id);
+    }
+    String? key = op == 'place_delete' ? id : null;
+    if (op == 'entry_delete') {
+      final entry = await notebooks.entry(id);
+      if (entry != null && !entry.draft && entry.place?.key != null &&
+          (await notebooks.storedNotebook(entry.notebookId))?.savedPlaces == true) {
+        key = entry.place!.key;
+      }
+    }
+    if (key == null) return null;
+    return capturePlacePreferences(
+      await _readRecoveryPreferences('preferences.json'),
+      await _readRecoveryPreferences(kPlaceAlertsFile),
+      key,
+    );
+  }
+
+  Future<void> _applyNotebookRecoveryEffect(Map payload, bool restore) async {
+    Future<void> update(String file, bool Function(Map<String, dynamic>) edit) async {
+      final json = await _readRecoveryPreferences(file);
+      if (edit(json)) await _appFs.writeStringAtomic(AppRoot.support, file, jsonEncode(json));
+    }
+    if (payload['notebook_id'] is String) {
+      await update('layout.json', (json) => applyNotebookShortcuts(json, payload, restore));
+      await layout.reload();
+    }
+    if (payload['place_key'] is String) {
+      await update('preferences.json', (json) {
+        applyPlaceWatch(json, payload, restore);
+        return true;
+      });
+      await update(kPlaceAlertsFile, (json) => applyPlaceAlert(json, payload, restore));
+      await settings.reload();
+      await placeAlerts.reload();
+    }
+  }
+
+  Future<void> _reloadNotebookRecoveryPreferences() async {
+    await Future.wait([layout.reload(), settings.reload(), placeAlerts.reload()]);
+  }
   late final NotebookPublisher notebookActions = NotebookPublisher(registry: actionRegistry, notebook: notebooks);
   late final PlaceChoices notebookPlaces = PlaceChoices(
     here: () async => switch (location.fix) {
@@ -1181,6 +1241,7 @@ class _CacheAppState extends State<CacheApp> {
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
     diagnostics: _diagnostics,
+    deleteSavedPlace: (key) async { await notebooks.deleteSavedPlaceToBatch(key); },
     supportsLiveNavigation: plat.isAndroid || plat.isIOS,
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
@@ -1439,6 +1500,10 @@ class _CacheAppState extends State<CacheApp> {
     unawaited(weatherStart.then((_) {}, onError: (Object _) {}));
     // Once the core is open: at the first start, or after Try again in Ask started it again.
     settingsRead.then((_) => supportRead).then((_) => sources.whenCoreOpen()).then((core) async {
+      await _soft('notebook recovery', () async {
+        await _layoutRead;
+        await notebooks.replayRecoveryEffects();
+      });
       // In a browser a part that cannot start (it needs a phone feature) is logged and the rest still starts; on a phone nothing changes.
       await _soft('web search', webSearch.apply);
       await _soft('alert notifier', LocalAlertNotifier.instance.init);
@@ -1497,8 +1562,6 @@ class _CacheAppState extends State<CacheApp> {
       }
       // A place removed from its card is no longer watched; the core deleted its entry in the Places notebook.
       if (e is PlaceRemoved) {
-        settings.forgetWatched(['place:${e.key}']);
-        unawaited(placeAlerts.forget('place:${e.key}'));
         appActions.publishWatch();
         unawaited(notebooks.reload());
       }

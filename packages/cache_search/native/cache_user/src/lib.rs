@@ -4,7 +4,7 @@
 pub mod mapdata;
 
 use cache_tool::{SavedPlace, SavedPlaces};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -47,6 +47,38 @@ pub struct UserStore {
     /// Opened read-only ([UserStore::read_only]): no table is made, nothing is written, and a missing file or table reads as no
     /// places.
     read_only: bool,
+}
+
+/// The exact saved-place row, including timestamps used for its ordering.
+#[derive(Serialize, Deserialize)]
+pub struct PlaceSnapshot {
+    pub key: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub label: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl PlaceSnapshot {
+    pub fn from_entry(key: String, name: String, lat: f64, lon: f64, label: Option<String>) -> Self {
+        let time = now();
+        Self { key, name, lat, lon, label, created_at: time, updated_at: time }
+    }
+}
+
+/// Kept in the same transaction as the external write. Notebook recovery
+/// removes the receipt after committing its side of that write.
+pub(crate) fn begin_recovery(c: &Connection, batch: &str, action: &str) -> Result<bool> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS notebook_recovery_applied(
+        batch_id TEXT NOT NULL, action TEXT NOT NULL, PRIMARY KEY(batch_id,action));")?;
+    Ok(c.execute("INSERT OR IGNORE INTO notebook_recovery_applied VALUES(?1,?2)", params![batch, action])? != 0)
+}
+
+pub(crate) fn forget_recovery(c: &Connection, batch: &str, action: &str) -> Result<()> {
+    c.execute("DELETE FROM notebook_recovery_applied WHERE batch_id=?1 AND action=?2", params![batch, action])?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -139,6 +171,43 @@ impl UserStore {
     pub fn list_json(&self) -> Result<String> {
         let v: Vec<_> = self.all()?.iter().map(out_json).collect();
         Ok(serde_json::json!({"places": v}).to_string())
+    }
+
+    pub fn recovery_snapshot(&self, key: &str) -> Result<Option<PlaceSnapshot>> {
+        Ok(self.db()?.query_row(
+            "SELECT key,name,lat,lon,label,created_at,updated_at FROM places WHERE key=?1", [key],
+            |r| Ok(PlaceSnapshot {
+                key: r.get(0)?, name: r.get(1)?, lat: r.get(2)?, lon: r.get(3)?, label: r.get(4)?,
+                created_at: r.get(5)?, updated_at: r.get(6)?,
+            }),
+        ).optional()?)
+    }
+
+    pub fn apply_recovery(&self, batch: &str, restore: bool, p: &PlaceSnapshot) -> Result<()> {
+        self.writable()?;
+        let mut c = self.db()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let action = if restore { "restore_place" } else { "delete_place" };
+        if begin_recovery(&tx, batch, action)? {
+            if restore {
+                let inserted = tx.execute(
+                    "INSERT INTO places(key,name,lat,lon,label,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                     ON CONFLICT(key) DO NOTHING",
+                    params![p.key, p.name, p.lat, p.lon, p.label, p.created_at, p.updated_at],
+                )?;
+                if inserted == 0 {
+                    return Err(Error { code: "conflict", message: format!("the saved-place key {:?} is already in use", p.key) });
+                }
+            } else {
+                tx.execute("DELETE FROM places WHERE key=?1", [&p.key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_recovery(&self, batch: &str, restore: bool) -> Result<()> {
+        forget_recovery(&self.db()?, batch, if restore { "restore_place" } else { "delete_place" })
     }
 
     /// `cs_place_save`: `{key?, name, lat, lon, label?}`. Inserts, or updates when the key exists. Without a key one is

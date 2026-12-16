@@ -125,6 +125,7 @@ class NavState extends ChangeNotifier {
     this.voiceLevel,
     this.hiddenPlaces,
     this.placesBuild,
+    this.deleteSavedPlace,
   }) : _clock = clock ?? DateTime.now {
     location.addListener(_onLocation);
     restored = _restore();
@@ -142,6 +143,8 @@ class NavState extends ChangeNotifier {
 
   /// The name of the places build on the phone, so a hidden place is forgotten when the places are updated; null: not known.
   final String? Function()? placesBuild;
+
+  final Future<void> Function(String key)? deleteSavedPlace;
 
   /// The voice layer: landmarks folded into the turn prompts. It lives for the drive, and a re-route keeps what it has said.
   final VoiceScheduler voice = VoiceScheduler();
@@ -741,7 +744,7 @@ class NavState extends ChangeNotifier {
   /// Removes a saved place; the app stops watching it (see [PlaceRemoved]).
   Future<void> removePlace(SavedPlaceRecord s) async {
     try {
-      await backend.deletePlace(s.key);
+      await (deleteSavedPlace ?? backend.deletePlace)(s.key);
       _events.add(PlaceRemoved(s.key));
     } catch (_) {
       _events.add(const NavNotice('Could not remove the place'));

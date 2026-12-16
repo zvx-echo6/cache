@@ -274,7 +274,7 @@ fn private_is_a_flag() {
 }
 
 #[test]
-fn deleting_removes_entries_notebooks_photos_and_files() {
+fn deleting_holds_attachments_and_purging_unlinks_them() {
     let (nb, t) = notebook("delete");
     for d in ["photos", "thumbs", "files"] {
         std::fs::create_dir_all(t.0.join(d)).unwrap();
@@ -294,9 +294,10 @@ fn deleting_removes_entries_notebooks_photos_and_files() {
     assert!(!t.0.join("thumbs/p2.jpg").exists());
     assert!(t.0.join("photos/p1.jpg").exists());
     assert_eq!(err(&nb, "entry_save", json!({"notebook_id": j, "occurred_at": "2026-10-27T16:12:00-06:00", "files": [{"id": "d2"}]})).code, "bad_json");
-    assert_eq!(call(&nb, "entry_delete", json!({"id": e["id"]})), json!({"deleted": e["id"]}));
-    assert!(!t.0.join("photos/p1.jpg").exists());
-    assert!(!t.0.join("files/d1").exists());
+    let deleted = call(&nb, "entry_delete", json!({"id": e["id"]}));
+    assert_eq!(deleted["deleted"], e["id"]);
+    assert!(t.0.join("photos/p1.jpg").exists());
+    assert!(t.0.join("files/d1").exists());
     assert_eq!(err(&nb, "entry", json!({"id": e["id"]})).code, "not_found");
     assert_eq!(err(&nb, "entry_delete", json!({"id": e["id"]})).code, "not_found");
     assert!(call(&nb, "search", json!({"query": "photos"}))["hits"].as_array().unwrap().is_empty());
@@ -304,11 +305,120 @@ fn deleting_removes_entries_notebooks_photos_and_files() {
     let lid = new_log(&nb, json!({"name": "Receipts", "fields": [{"label": "Receipt", "type": "photo"}, {"label": "Shop", "type": "text"}]}));
     add(&nb, &lid, "2026-10-27T16:12:00-06:00", json!({"f1": ["p3"], "f2": "Feed store"}));
     add(&nb, &lid, "2026-10-28T16:12:00-06:00", json!({"f2": "Hardware"}));
-    assert_eq!(call(&nb, "notebook_delete", json!({"id": lid})), json!({"deleted": lid, "entries": 2}));
-    assert!(!t.0.join("photos/p3.jpg").exists());
+    let book = call(&nb, "notebook_delete", json!({"id": lid}));
+    assert_eq!((book["deleted"].clone(), book["entries"].clone()), (json!(lid), json!(2)));
+    assert!(t.0.join("photos/p3.jpg").exists());
     assert_eq!(names(&nb), ["Journal"]);
     assert!(call(&nb, "search", json!({"query": "feed"}))["hits"].as_array().unwrap().is_empty());
     assert_eq!(err(&nb, "entries", json!({"notebook_id": lid})).code, "not_found");
+    assert_eq!(call(&nb, "recovery_purge", json!({"id": deleted["batch"]["id"]}))["purged"], 1);
+    assert!(!t.0.join("photos/p1.jpg").exists());
+    assert!(!t.0.join("thumbs/p1.jpg").exists());
+    assert!(!t.0.join("files/d1").exists());
+    assert!(t.0.join("photos/p3.jpg").exists());
+    assert_eq!(call(&nb, "recovery_purge_all", json!({}))["purged"], 1);
+    assert!(!t.0.join("photos/p3.jpg").exists());
+}
+
+#[test]
+fn recovery_upgrades_existing_rows_and_rolls_back_a_failed_move() {
+    let (nb, t) = notebook("recovery-upgrade");
+    let id = journal_id(&nb);
+    let entry = call(&nb, "entry_save", json!({
+        "id": "old", "notebook_id": id, "occurred_at": "2026-10-27T16:12:00-06:00", "body": "Searchable old data",
+    }));
+    nb.raw_sql("UPDATE meta SET value='2' WHERE key='schema_version';
+        DROP TABLE recovery_batches; DROP TABLE recovery_entries; DROP TABLE recovery_notebooks;
+        DROP TABLE recovery_attachments; DROP TABLE recovery_migrations; DROP TABLE recovery_sources;
+        DROP TABLE recovery_effects; DROP TABLE recovery_files; DROP TABLE recovery_unlink;").unwrap();
+    drop(nb);
+    let nb = Notebook::new(cfg(&t.0));
+    assert_eq!(call(&nb, "entry", json!({"id":"old"})), entry);
+    nb.raw_sql("CREATE TRIGGER fail_move BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT,'simulated disk write failure'); END;").unwrap();
+    assert_eq!(err(&nb, "entry_delete", json!({"id":"old"})).code, "io");
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+    assert_eq!(call(&nb, "search", json!({"query":"searchable"}))["hits"][0]["entry"], entry);
+    nb.raw_sql("DROP TRIGGER fail_move;").unwrap();
+    let deleted = call(&nb, "entry_delete", json!({"id":"old", "retention_days":7}));
+    assert_eq!(call(&nb, "search", json!({"query":"searchable"}))["hits"], json!([]));
+    assert_eq!(err(&nb, "entry", json!({"id":"old"})).code, "not_found");
+    call(&nb, "recovery_restore", json!({"id":deleted["batch"]["id"]}));
+    assert_eq!(call(&nb, "search", json!({"query":"searchable"}))["hits"][0]["entry"], entry);
+}
+
+#[test]
+fn recovery_restores_one_entry_into_a_missing_parent_without_its_siblings() {
+    let (nb, t) = notebook("recovery-nested");
+    let book = call(&nb, "notebook_save", json!({"template":"log","private":true,"def":{"name":"Private log", "fields":[]}}));
+    let when = "2026-10-27T16:12:00-06:00";
+    let one = call(&nb, "entry_save", json!({"notebook_id":book["id"], "occurred_at":when, "title":"Original", "draft":true}));
+    let two = call(&nb, "entry_save", json!({"notebook_id":book["id"], "occurred_at":when, "title":"Sibling"}));
+    let first = call(&nb, "entry_delete", json!({"id":one["id"], "retention_days":7}))["batch"].clone();
+    assert_eq!(first["private"], true);
+    assert_eq!(first["parent_id"], book["id"]);
+    let whole = call(&nb, "notebook_delete", json!({"id":book["id"], "retention_days":90}))["batch"].clone();
+    assert_eq!(whole["entry_count"], 1);
+    drop(nb);
+    let nb = Notebook::new(cfg(&t.0));
+    for (batch, days) in [(&first, 7), (&whole, 90)] {
+        assert_eq!(batch["expires_at"].as_i64().unwrap() - batch["deleted_at"].as_i64().unwrap(), days * 86_400_000);
+    }
+    let listing = call(&nb, "recovery_list", json!({}));
+    assert_eq!(listing["batches"], json!([whole, first]));
+    call(&nb, "recovery_restore", json!({"id":first["id"]}));
+    assert_eq!(call(&nb, "entry", json!({"id":one["id"]})), one);
+    assert_eq!(err(&nb, "entry", json!({"id":two["id"]})).code, "not_found");
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":whole["id"]})).code, "conflict");
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([whole]));
+}
+
+#[test]
+fn recovery_preserves_media_and_refuses_missing_files_and_expired_batches() {
+    let (nb, t) = notebook("recovery-media");
+    std::fs::create_dir_all(t.0.join("files")).unwrap();
+    let file = t.0.join("files/attachment");
+    std::fs::write(&file, b"original data").unwrap();
+    let book = journal_id(&nb);
+    let args = json!({"id":"original", "notebook_id":book,"occurred_at":"2026-10-27T16:12:00-06:00",
+        "files":[{"id":"attachment","name":"original.pdf"}]});
+    let original = call(&nb, "entry_save", args.clone());
+    let batch = call(&nb, "entry_delete", json!({"id":"original"}))["batch"].clone();
+    assert!(batch["bytes"].as_u64().unwrap() >= 13);
+    assert_eq!(err(&nb, "entry_save", args).code, "conflict");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":batch["id"]})).code, "conflict");
+    std::fs::write(&file, b"original data").unwrap();
+    call(&nb, "recovery_restore", json!({"id":batch["id"]}));
+    assert_eq!(call(&nb, "entry", json!({"id":"original"})), original);
+    assert!(file.is_file());
+    let batch = call(&nb, "entry_delete", json!({"id":"original"}))["batch"].clone();
+    assert_eq!(call(&nb, "recovery_purge_expired", json!({}))["purged"], 0);
+    nb.raw_sql("UPDATE recovery_batches SET expires_at=0;").unwrap();
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":batch["id"]})).code, "expired");
+    assert_eq!(call(&nb, "recovery_purge_expired", json!({}))["purged"], 1);
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_failed_purge_unlink_retries_after_reopening() {
+    let (nb, t) = notebook("recovery-unlink");
+    std::fs::create_dir_all(t.0.join("files")).unwrap();
+    let file = t.0.join("files/attachment");
+    std::fs::write(&file, b"original data").unwrap();
+    let book = journal_id(&nb);
+    call(&nb, "entry_save", json!({"id":"draft", "notebook_id":book,"occurred_at":"2026-10-27T16:12:00-06:00",
+        "draft":true, "files":[{"id":"attachment","name":"original.pdf"}]}));
+    let batch = call(&nb, "entry_delete", json!({"id":"draft"}))["batch"].clone();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(call(&nb, "recovery_purge", json!({"id":batch["id"]})), json!({"purged":1,"files_pending":1}));
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, b"original data").unwrap();
+    drop(nb);
+    let nb = Notebook::new(cfg(&t.0));
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+    assert!(!file.exists());
 }
 
 #[test]
@@ -400,7 +510,7 @@ fn a_version_1_database_gains_props() {
     drop(nb);
     let c = rusqlite::Connection::open(t.0.join("notebook.sqlite")).unwrap();
     let v: String = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "2");
+    assert_eq!(v, "3");
 }
 
 #[test]
@@ -560,13 +670,35 @@ fn an_entry_without_a_ledger_row_is_matched_by_claim_and_only_has_its_blanks_fil
 }
 
 #[test]
-fn deleting_the_notebook_takes_its_ledger_and_the_ledger_is_not_in_the_way_of_an_older_build() {
+fn deleting_a_notebook_holds_its_ledger_until_restore() {
     let (nb, _t) = notebook("src-delete");
     let id = merge_new(&nb, first_file())["notebook"]["id"].as_str().unwrap().to_string();
-    call(&nb, "notebook_delete", json!({"id": id}));
+    let before = call(&nb, "source_rows", json!({"notebook_id": id}));
+    let deleted = call(&nb, "notebook_delete", json!({"id": id}));
     assert_eq!(call(&nb, "source_rows", json!({"notebook_id": id}))["rows"].as_array().unwrap().len(), 0);
     let schema: String = nb.with_conn(|c| Ok(c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))?)).unwrap();
-    assert_eq!(schema, "2", "the schema version an older build checks is unchanged");
+    assert_eq!(schema, "3");
+    call(&nb, "recovery_restore", json!({"id":deleted["batch"]["id"]}));
+    assert_eq!(call(&nb, "source_rows", json!({"notebook_id": id})), before);
+}
+
+#[test]
+fn a_held_repeater_survives_a_missing_and_returning_source_row() {
+    let (nb, _t) = notebook("recovery-source");
+    let book = merge_new(&nb, first_file())["notebook"]["id"].as_str().unwrap().to_string();
+    let entry = entry_titled(&nb, &book, "KX0BBB");
+    let edited = call(&nb, "entry_save", json!({
+        "id":entry["id"], "notebook_id":book, "occurred_at":NOW, "title":"KX0BBB", "body":"Personal notes",
+        "place":entry["place"], "values":entry["values"],
+    }));
+    let deleted = call(&nb, "entry_delete", json!({"id":entry["id"]}));
+    merge_into(&nb, &book, first_file().into_iter().filter(|r| r["key"] != "b").collect());
+    let again = merge_into(&nb, &book, first_file());
+    assert_eq!(again["added"], 0);
+    assert_eq!(again["deleted"][0]["key"], "b");
+    call(&nb, "recovery_restore", json!({"id":deleted["batch"]["id"]}));
+    assert_eq!(entry_titled(&nb, &book, "KX0BBB"), edited);
+    assert_eq!(merge_into(&nb, &book, first_file())["added"], 0);
 }
 
 #[test]

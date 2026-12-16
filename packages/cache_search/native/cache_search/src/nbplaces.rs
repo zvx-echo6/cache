@@ -13,13 +13,30 @@
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::ext::Ext;
-use cache_user::mapdata::{self, Feature, Geom, NotebookLayer, NotebookPoint};
+use cache_user::mapdata::{self, Feature, Geom, NotebookLayer, NotebookLayerSnapshot, NotebookPoint};
+use cache_user::PlaceSnapshot;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Mutex};
 
 /// The ops that change notebooks or entries (after them the map layers are brought in step).
-const CHANGES: [&str; 5] = ["notebook_save", "notebook_delete", "entry_save", "entry_delete", "import"];
+const CHANGES: &[&str] = &[
+    "notebook_save", "notebook_delete", "entry_save", "entry_delete", "import",
+    "entry_delete_permanent", "notebook_delete_permanent", "recovery_restore",
+];
+
+// The map, background work and notebook sync can have separate core handles in
+// one process. Serialize operations that coordinate notebook and user storage.
+static PLACE_OPERATIONS: Mutex<()> = Mutex::new(());
+
+#[derive(Serialize, Deserialize)]
+enum ExternalPart {
+    #[serde(rename = "place")]
+    Place(PlaceSnapshot),
+    #[serde(rename = "layer")]
+    Layer(NotebookLayerSnapshot),
+}
 
 fn nb_err(e: cache_notebook::Error) -> Error {
     Error::new(ErrorCode::from_str_code(e.code), e.message)
@@ -86,15 +103,12 @@ impl Ext {
     /// `cs_notebook`: one op of Notebooks (cache_search.h lists them), with the saved places and the map layers kept in step.
     pub fn notebook(&self, op: &str, args_json: Option<&str>) -> Result<String> {
         let nb = self.nb()?;
-        if !self.places_synced.swap(true, Ordering::SeqCst) {
-            if let Err(e) = self.sync_places() {
-                self.places_synced.store(false, Ordering::SeqCst);
-                eprintln!("cache_search: saved places and notebooks not in step yet: {}", e.message);
-            }
-        }
+        let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready_places()?;
         self.migrate_repeaters_once();
         let out = match op {
-            "entry_save" | "entry_delete" | "import" | "repeaters_import" | "repeaters_add_back" => {
+            "entry_save" | "entry_delete" | "entry_delete_permanent" | "notebook_delete" | "place_delete"
+            | "recovery_restore" | "import" | "repeaters_import" | "repeaters_add_back" => {
                 let args: Value = match args_json.map(str::trim).filter(|a| !a.is_empty()) {
                     Some(a) => serde_json::from_str(a).map_err(|e| Error::bad_json(format!("args: {e}")))?,
                     None => json!({}),
@@ -105,6 +119,10 @@ impl Ext {
                 match op {
                     "entry_save" => self.entry_save(&args)?.to_string(),
                     "entry_delete" => self.entry_delete(&args)?.to_string(),
+                    "entry_delete_permanent" => self.entry_delete_permanent(&args)?.to_string(),
+                    "notebook_delete" => self.notebook_delete(&args)?.to_string(),
+                    "place_delete" => self.delete_place(&args)?.to_string(),
+                    "recovery_restore" => self.restore_batch(&args)?.to_string(),
                     "repeaters_import" | "repeaters_add_back" => self.repeaters_op(op, &args)?.to_string(),
                     _ => self.import(&args)?.to_string(),
                 }
@@ -119,6 +137,31 @@ impl Ext {
         Ok(out)
     }
 
+    pub(crate) fn recover_at_open(&self) -> Result<()> {
+        if self.notebook.as_ref().is_some_and(|n| std::path::Path::new(&n.cfg().db_path).exists()) {
+            let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+            self.replay_recovery()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_places<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if self.notebook.is_some() {
+            self.ready_places()?;
+        }
+        f()
+    }
+
+    fn ready_places(&self) -> Result<()> {
+        self.replay_recovery()?;
+        if !self.places_synced.load(Ordering::SeqCst) {
+            self.sync_places()?;
+            self.places_synced.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     fn saved_id(&self) -> Result<String> {
         self.nb()?.saved_places_id().map_err(nb_err)
     }
@@ -130,6 +173,11 @@ impl Ext {
         };
         if nb_id != self.saved_id()? || args.get("draft").and_then(Value::as_bool) == Some(true) {
             return self.nb_call("entry_save", args);
+        }
+        if let Some(id) = args["id"].as_str() {
+            if self.nb()?.entry_reserved(id).map_err(nb_err)? {
+                return Err(Error::new(ErrorCode::Conflict, "this entry ID is held for recovery"));
+            }
         }
         let place = args.get("place").filter(|p| p.is_object()).ok_or_else(|| Error::bad_json("a saved place needs its place (lat and lon)"))?;
         let (Some(lat), Some(lon)) = (place.get("lat").and_then(Value::as_f64), place.get("lon").and_then(Value::as_f64)) else {
@@ -172,8 +220,175 @@ impl Ext {
 
     /// `entry_delete`; an entry of the saved-places notebook takes its saved place (and the live data kept for it) along.
     fn entry_delete(&self, args: &Value) -> Result<Value> {
+        let id = args["id"].as_str().ok_or_else(|| Error::bad_json("id is missing"))?;
+        let entry = match self.nb_call("entry", &json!({"id": id})) {
+            Err(error) if error.code == ErrorCode::NotFound => return self.previous_delete("entry", id, error),
+            result => result?,
+        };
+        if let Some(user) = &self.user {
+            if entry["notebook_id"].as_str() == Some(self.saved_id()?.as_str()) && entry["draft"] != true {
+                if let Some(key) = entry["place"]["key"].as_str() {
+                    let place = match user.recovery_snapshot(key).map_err(user_err)? {
+                        Some(place) => place,
+                        None => PlaceSnapshot::from_entry(
+                            key.to_string(), place_name(entry["title"].as_str(), entry["place"]["label"].as_str()),
+                            entry["place"]["lat"].as_f64().ok_or_else(|| Error::bad_json("place latitude is missing"))?,
+                            entry["place"]["lon"].as_f64().ok_or_else(|| Error::bad_json("place longitude is missing"))?,
+                            entry["place"]["label"].as_str().map(str::to_string),
+                        ),
+                    };
+                    return self.delete_with_external("entry_delete", args, ExternalPart::Place(place));
+                }
+            }
+        }
+        self.nb_call("entry_delete", args)
+    }
+
+    fn notebook_delete(&self, args: &Value) -> Result<Value> {
+        if let (Some(map), Some(id)) = (&self.map_data, args["id"].as_str()) {
+            if let Some(layer) = map.recovery_snapshot(id).map_err(user_err)? {
+                return self.delete_with_external("notebook_delete", args, ExternalPart::Layer(layer));
+            }
+        }
+        match self.nb_call("notebook_delete", args) {
+            Err(error) if error.code == ErrorCode::NotFound => {
+                let id = args["id"].as_str().ok_or_else(|| Error::bad_json("id is missing"))?;
+                self.previous_delete("notebook", id, error)
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn delete_place(&self, args: &Value) -> Result<Value> {
+        let key = args["id"].as_str().ok_or_else(|| Error::bad_json("id is missing"))?;
+        let user = self.user.as_ref().ok_or_else(|| Error::new(ErrorCode::NotConfigured, "saved places need a user database"))?;
+        if self.notebook.is_none() {
+            let out = parse(&user.delete(key).map_err(user_err)?)?;
+            if let Some(live) = &self.live {
+                live.forget_place(key);
+            }
+            return Ok(out);
+        }
+        let Some(place) = user.recovery_snapshot(key).map_err(user_err)? else {
+            return self.previous_delete("place", key, Error::not_found(format!("no saved place with key {key:?}")));
+        };
+        let saved_id = self.saved_id()?;
+        let books = self.nb()?.places_books().map_err(nb_err)?;
+        let entry = books.iter().find(|b| b.id == saved_id)
+            .and_then(|b| b.points.iter().find(|p| p.key.as_deref() == Some(key)));
+        let mut batch_args = args.clone();
+        let op = if let Some(entry) = entry {
+            batch_args["id"] = json!(entry.entry_id);
+            "entry_delete"
+        } else {
+            "place_delete"
+        };
+        let mut out = self.delete_with_external(op, &batch_args, ExternalPart::Place(place))?;
+        out["deleted"] = json!(key);
+        Ok(out)
+    }
+
+    fn previous_delete(&self, kind: &str, id: &str, missing: Error) -> Result<Value> {
+        self.nb()?.previous_delete(kind, id).map_err(nb_err)?.ok_or(missing)
+    }
+
+    fn delete_with_external(&self, op: &str, args: &Value, external: ExternalPart) -> Result<Value> {
+        let payload = serde_json::to_value(&external)?;
+        let out = self.nb()?.delete_with_external(op, args, &payload).map_err(nb_err)?;
+        let id = out["batch"]["id"].as_str().ok_or_else(|| Error::internal("missing recovery ID"))?;
+        self.complete_delete(id, &external)?;
+        Ok(out)
+    }
+
+    fn complete_delete(&self, id: &str, external: &ExternalPart) -> Result<()> {
+        self.apply_external(id, false, external)?;
+        self.nb()?.recovery_deleted_external(id).map_err(nb_err)?;
+        self.clear_receipt(id, false, external);
+        Ok(())
+    }
+
+    fn restore_batch(&self, args: &Value) -> Result<Value> {
+        if args.as_object().is_some_and(|m| m.len() != 1) {
+            return Err(Error::bad_json("recovery_restore requires only id"));
+        }
+        let id = args["id"].as_str().ok_or_else(|| Error::bad_json("id is missing"))?;
+        match self.nb()?.prepare_restore(id).map_err(nb_err)? {
+            Some(payload) => self.complete_restore(id, &serde_json::from_value(payload)?),
+            None => self.nb()?.finish_restore(id, || Ok(())).map_err(nb_err),
+        }
+    }
+
+    fn complete_restore(&self, id: &str, external: &ExternalPart) -> Result<Value> {
+        let result = self.nb()?.finish_restore(id, || {
+            self.apply_external(id, true, external).map_err(|e| cache_notebook::Error { code: e.code.as_str(), message: e.message })
+        }).map_err(nb_err);
+        match &result {
+            Ok(out) => {
+                self.clear_receipt(id, true, external);
+                // A legacy saved-place row can exist without a corresponding
+                // entry. Reconcile only that row when restoring such a batch.
+                if out["restored"]["entry_count"] == 0 {
+                    if let ExternalPart::Place(place) = external {
+                        let result = self.saved_id().and_then(|book| {
+                            self.entry_for_place(&book, &place.key, &place.name, place.lat, place.lon, place.label.as_deref())
+                        });
+                        if let Err(e) = result {
+                            self.places_synced.store(false, Ordering::SeqCst);
+                            eprintln!("cache_search: restored place entry will retry: {}", e.message);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.code == ErrorCode::Conflict => self.nb()?.cancel_restore(id).map_err(nb_err)?,
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn apply_external(&self, id: &str, restore: bool, external: &ExternalPart) -> Result<()> {
+        match external {
+            ExternalPart::Place(place) => {
+                self.user.as_ref().ok_or_else(|| Error::internal("saved-place recovery needs user.sqlite"))?
+                    .apply_recovery(id, restore, place).map_err(user_err)?;
+                if !restore {
+                    if let Some(live) = &self.live {
+                        live.forget_place(&place.key);
+                    }
+                }
+            }
+            ExternalPart::Layer(layer) => self.map_data.as_ref().ok_or_else(|| Error::internal("map recovery needs user.sqlite"))?
+                .apply_recovery(id, restore, layer).map_err(user_err)?,
+        }
+        Ok(())
+    }
+
+    fn clear_receipt(&self, id: &str, restore: bool, external: &ExternalPart) {
+        let result = match external {
+            ExternalPart::Place(_) => self.user.as_ref().map(|u| u.finish_recovery(id, restore)),
+            ExternalPart::Layer(_) => self.map_data.as_ref().map(|m| m.finish_recovery(id, restore)),
+        };
+        if let Some(Err(e)) = result {
+            eprintln!("cache_search: could not clear a recovery receipt: {}", e.message);
+        }
+    }
+
+    fn replay_recovery(&self) -> Result<()> {
+        for (id, op, payload) in self.nb()?.pending_recovery().map_err(nb_err)? {
+            let external = serde_json::from_value(payload)?;
+            if op == "delete" {
+                self.complete_delete(&id, &external)?;
+            } else if let Err(e) = self.complete_restore(&id, &external) {
+                if e.code != ErrorCode::Conflict {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn entry_delete_permanent(&self, args: &Value) -> Result<Value> {
         let before = args.get("id").and_then(Value::as_str).and_then(|id| self.nb_call("entry", &json!({"id": id})).ok());
-        let out = self.nb_call("entry_delete", args)?;
+        let out = self.nb_call("entry_delete_permanent", args)?;
         if let (Some(e), Some(user)) = (before, self.user.as_ref()) {
             if e["notebook_id"].as_str() == Some(self.saved_id()?.as_str()) {
                 if let Some(k) = e["place"]["key"].as_str() {
@@ -259,24 +474,6 @@ impl Ext {
         })();
         if let Err(e) = r {
             eprintln!("cache_search: the saved place's notebook entry was not updated: {}", e.message);
-        }
-    }
-
-    /// After `cs_place_delete`: the saved place's entry goes too.
-    pub(crate) fn place_deleted(&self, key: &str) {
-        if self.notebook.is_none() {
-            return;
-        }
-        let r = (|| -> Result<()> {
-            let id = self.saved_id()?;
-            let books = self.nb()?.places_books().map_err(nb_err)?;
-            if let Some(p) = books.iter().find(|b| b.id == id).and_then(|b| b.points.iter().find(|p| p.key.as_deref() == Some(key))) {
-                self.nb_call("entry_delete", &json!({"id": p.entry_id}))?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
-            eprintln!("cache_search: the saved place's notebook entry was not deleted: {}", e.message);
         }
     }
 

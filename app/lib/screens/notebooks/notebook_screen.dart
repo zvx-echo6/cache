@@ -256,9 +256,11 @@ class _NotebookScreenState extends State<NotebookScreen> {
           ),
         );
         if (yes != true) return;
-        widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
-        widget.deps.layout?.removeShortcut(Shortcut.journalEntry(id: book.id, name: book.name));
         await nb.deleteNotebook(book.id);
+        if (!nb.managesRecoveryEffects) {
+          widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
+          widget.deps.layout?.removeShortcut(Shortcut.journalEntry(id: book.id, name: book.name));
+        }
         if (mounted) Navigator.of(context).pop();
     }
   }

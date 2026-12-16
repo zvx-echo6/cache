@@ -607,7 +607,7 @@ char *cs_place_delete(cs_handle *h, const char *key);
  * "private" (an entry's own, or its notebook's) is stored only: it is what sharing, sync and export leave out by default.
  * Private items are searched like the rest. "map": the notebook's entries with a place are drawn on the map (default true).
  * Photos and files: the app writes media_dir/photos/<id>.jpg (and thumbs/<id>.jpg) or media_dir/files/<id> before saving the
- * entry that names them; an entry or notebook that is deleted, or a photo or file taken out of an entry, deletes them.
+ * entry that names them. A recoverable deletion holds them in place until purge. Editing attachments out still removes them.
  *
  * A place: {"lat","lon","label"?,"key"?} (key = a saved place). occurred_at: local ISO 8601 with its offset
  * ("2026-10-25T16:12:00-06:00"); lists are by its instant, newest first.
@@ -637,14 +637,18 @@ char *cs_place_delete(cs_handle *h, const char *key);
  *   "notebook_save"   {"id"?,"template"?,"def","private"?,"map"?,"template_ref"?}   makes a notebook (no id, or a new id;
  *                                                     "template" required) or replaces its definition and switches (a
  *                                                     switch left out keeps its value); fields without fid are new
- *   "notebook_delete" {"id"}                            the notebook, its entries and their photos and files:
- *                                                     {"deleted":"<id>","entries":n}
+ *   "notebook_delete" {"id","retention_days"?,"effects"?}   {"deleted":"<id>","entries":n,"batch":batch}
  *   "entries"         {"notebook_id","limit"? (default 1000)}   {"entries":[entry...]}, drafts included
  *   "entry"           {"id"}                            entry
  *   "entry_save"      the whole entry: {"id"?,"notebook_id","occurred_at","title"?,"body"?,"values"?,"place"?,"photos"?,
  *                     "files"?,"props"?,"draft"?,"private"?}. A new entry (no id, or a new id) or a replacement (rev + 1). One that is
  *                     not a draft makes its notebook the most recently used. Returns the entry
- *   "entry_delete"    {"id"}                            {"deleted":"<id>"}
+ *   "entry_delete"    {"id","retention_days"?,"effects"?}   {"deleted":"<id>","entries":1,"batch":batch}
+ *   "place_delete"    {"id":place_key,"retention_days"?,"effects"?}   {"deleted":place_key,"entries":n,"batch":batch}
+ *   "recovery_list"   {}                                 {"batches":[batch...]} newest first
+ *   "recovery_restore" {"id":batch_id}                   {"restored":batch,"effects":object|null}
+ *   "recovery_purge"  {"id":batch_id}                    {"purged":n,"files_pending":n}
+ *   "recovery_purge_all" / "recovery_purge_expired" {}     same result, for all held or all due
  *   "search"          {"query","notebook_id"?,"limit"? (default 50)}   {"hits":[{"entry","notebook","snippet"}]}: every word
  *                                                     must match (the last also as a prefix) in a title, text, a value with its
  *                                                     label, a place, a file name or the notebook's name; drafts are not
@@ -659,7 +663,10 @@ char *cs_place_delete(cs_handle *h, const char *key);
  *                                                     entry (name = title, notes = text, "When" = "now", default now in UTC),
  *                                                     lines and areas stay with the notebook's map layer.
  *                                                     {"notebook","places":n,"lines":n,"areas":n,"skipped":n}
- * Errors: "not_configured" without a "notebook" section, "not_found", "bad_json" (the message says what is wrong),
+ * A batch describes an entry, notebook or saved place: {"id","kind","object_id","parent_id","title","parent_title","private",
+ * "deleted_at","expires_at","entry_count","bytes"}. Timestamps are Unix ms in UTC; retention_days is 7, 30 (default) or 90.
+ * Effects are local preferences carried by the app. An unresolved restore returns "conflict" or "expired" and keeps the batch.
+ * Errors also include "not_configured" without a "notebook" section, "not_found", "bad_json" (the message says what is wrong),
  * "unsupported" for an unknown op or a notebook.sqlite made by a newer Cache, "io". */
 char *cs_notebook(cs_handle *h, const char *op, const char *args_json);
 

@@ -21,7 +21,7 @@ typedef NotebookCall = FutureOr<Map<String, dynamic>> Function(String op, Map<St
 ///
 /// The engine's reads (`notebooks`, `notebook`, `journal`, `nameTaken`) answer from the list read by the last [reload] or write,
 /// as the phone's store does.
-class CoreNotebookStore implements NotebookStore {
+class CoreNotebookStore with NotebookRecovery implements NotebookStore, PermanentNotebookDeletion {
   CoreNotebookStore({required this.call, required this.mediaDir});
 
   final NotebookCall call;
@@ -84,6 +84,11 @@ class CoreNotebookStore implements NotebookStore {
   @override
   Future<void> deleteNotebook(String id) => _change(() async {
         await call('notebook_delete', {'id': id});
+      });
+
+  @override
+  Future<void> deleteNotebookPermanently(String id) => _change(() async {
+        await call('notebook_delete_permanent', {'id': id});
       });
 
   /// As the phone's store: a notebook that exists keeps the fields it has, hidden ones included, whatever [def] lists.
@@ -156,6 +161,24 @@ class CoreNotebookStore implements NotebookStore {
   Future<void> deleteEntry(String id) => _change(() async {
         await call('entry_delete', {'id': id});
       });
+
+  @override
+  Future<void> deleteEntryPermanently(String id) => _change(() async {
+        await call('entry_delete_permanent', {'id': id});
+      });
+
+  @override
+  Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args) async {
+    switch (op) {
+      case 'entry_delete':
+      case 'notebook_delete':
+      case 'place_delete':
+      case 'recovery_restore':
+        return _change(() async => call(op, args));
+      default:
+        return call(op, args);
+    }
+  }
 
   // ---- photos ----
 

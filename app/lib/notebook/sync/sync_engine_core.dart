@@ -609,7 +609,12 @@ class NotebookSyncCore {
       if (n == null || n.savedPlaces || n.created > m.at || !(includePrivate || !n.private || privateBooks.contains(n.id))) continue;
       if ((await notebook.entries(n.id)).isNotEmpty) continue;
       try {
-        await notebook.deleteNotebook(n.id);
+        final store = notebook;
+        if (store is PermanentNotebookDeletion) {
+          await (store as PermanentNotebookDeletion).deleteNotebookPermanently(n.id);
+        } else {
+          await store.deleteNotebook(n.id);
+        }
         gone.add(n.id);
       } catch (e) {
         _logError('Notebook sync: could not delete a notebook deleted on another device', error: e, detail: m.name);
@@ -950,7 +955,12 @@ class NotebookSyncCore {
         // last sync: the later action wins, by this device's change time against the marker's (near-ties keep the entry). A kept
         // entry is written out again below (its file is missing, or it is there and travels back) and its notebook stays.
         if (c != null && !cacheChanged && !fileChanged && await _deleteIsLater(id, s)) {
-          await notebook.deleteEntry(id);
+          final store = notebook;
+          if (store is PermanentNotebookDeletion) {
+            await (store as PermanentNotebookDeletion).deleteEntryPermanently(id);
+          } else {
+            await store.deleteEntry(id);
+          }
           if (f != null) await folder.delete(f.path);
           _items.remove(id);
           r.deleted++;

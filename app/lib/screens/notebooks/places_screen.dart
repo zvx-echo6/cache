@@ -211,8 +211,10 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
           ),
         );
         if (yes != true) return;
-        widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: false));
         await nb.deleteNotebook(book.id);
+        if (!nb.managesRecoveryEffects) {
+          widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: false));
+        }
         if (mounted) Navigator.of(context).pop();
     }
   }
@@ -304,8 +306,10 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
       onDismissed: (_) async {
         await nb.deleteEntry(e.id);
         if (id != null) {
-          pd?.setWatched(id, false);
-          await pd?.alerts.forget(id);
+          if (!nb.managesRecoveryEffects) {
+            pd?.setWatched(id, false);
+            await pd?.alerts.forget(id);
+          }
           await pd?.placesChanged?.call();
         }
       },
@@ -873,8 +877,10 @@ class _PlaceFormState extends State<PlaceForm> {
     Navigator.pop(context, 'deleted');
     await nb.deleteEntry(e.id);
     if (id != null) {
-      pd?.setWatched(id, false);
-      await pd?.alerts.forget(id);
+      if (!nb.managesRecoveryEffects) {
+        pd?.setWatched(id, false);
+        await pd?.alerts.forget(id);
+      }
       await pd?.placesChanged?.call();
     }
     messenger.showSnackBar(SnackBar(content: Text('${entryTitle(e)} deleted')));

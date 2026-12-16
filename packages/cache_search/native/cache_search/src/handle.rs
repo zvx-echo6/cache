@@ -724,6 +724,9 @@ impl Handle {
         let layers_ms = t.elapsed().as_millis() as u64;
         let t = std::time::Instant::now();
         self.ext.configure_notebook(cfg.notebook);
+        if let Err(e) = self.ext.recover_at_open() {
+            eprintln!("cache_search: notebook recovery will retry before places reconciliation: {}", e.message);
+        }
         let notebook_ms = t.elapsed().as_millis() as u64;
         self.ext.plug_elevation();
         let total_ms = t_all.elapsed().as_millis() as u64;

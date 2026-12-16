@@ -42,11 +42,11 @@ class FakeNotebookBackend implements NotebookBackend {
         'notebooks' => {'notebooks': [for (final n in _ordered()) _nbJson(n)]},
         'notebook' => _nbJson(_nb(a['id'] as String)),
         'notebook_save' => _nbJson(_save(a)),
-        'notebook_delete' => _deleteNb(a['id'] as String),
+        'notebook_delete' || 'notebook_delete_permanent' => _deleteNb(a['id'] as String),
         'entries' => {'entries': _page(_entriesOf(_nb(a['notebook_id'] as String)['id'] as String), a['limit'] as int?)},
         'entry' => _entryJson(_entry(a['id'] as String)),
         'entry_save' => _entryJson(_saveEntry(a)),
-        'entry_delete' => _deleteEntry(a['id'] as String),
+        'entry_delete' || 'entry_delete_permanent' => _deleteEntry(a['id'] as String),
         'search' => _search(a),
         'pins' => {
             'entries': [

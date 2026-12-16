@@ -15,7 +15,7 @@ pub mod store;
 mod xml;
 mod zip;
 
-pub use store::{parse_repeater_files, LegacyRepeaterList, MapStore, NotebookLayer, NotebookPoint, ParsedRepeaters};
+pub use store::{parse_repeater_files, LegacyRepeaterList, MapStore, NotebookLayer, NotebookLayerSnapshot, NotebookPoint, ParsedRepeaters};
 
 use serde::{Deserialize, Serialize};
 

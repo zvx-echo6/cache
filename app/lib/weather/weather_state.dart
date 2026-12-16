@@ -208,6 +208,8 @@ class WeatherState extends ChangeNotifier {
     this.notifier,
     this.told,
     this.onPlacesChanged,
+    this.heldPlaceKeys,
+    this.deleteSavedPlace,
     FetchBytes? fetch,
     OwnFetch? ownFetch,
     this.ownTimeout = const Duration(seconds: 20),
@@ -226,6 +228,8 @@ class WeatherState extends ChangeNotifier {
   final AppSettings settings;
   final DataPolicy policy;
   final LiveCore core;
+  final Future<Iterable<String>> Function()? heldPlaceKeys;
+  final Future<void> Function(String key)? deleteSavedPlace;
 
   /// How long "Where I am" must stay at its key before its sources are fetched ([positionChanged]).
   final Duration hereSettle;
@@ -1459,9 +1463,13 @@ class WeatherState extends ChangeNotifier {
     List<SavedPlaceRecord> saved;
     try {
       saved = await core.savedPlaces();
-      // A newly saved place is watched (see AppSettings.noteSavedPlaces).
-      settings.noteSavedPlaces([for (final s in saved) 'place:${s.key}']);
       _keepSaved(saved);
+      // A newly saved place is watched (see AppSettings.noteSavedPlaces).
+      final held = await heldPlaceKeys?.call() ?? const <String>[];
+      settings.noteSavedPlaces(
+        [for (final s in saved) 'place:${s.key}'],
+        held: [for (final key in held) 'place:$key'],
+      );
     } catch (_) {
       saved = _savedKept ?? const [];
     }
@@ -1687,8 +1695,8 @@ class WeatherState extends ChangeNotifier {
   Future<void> removePlace(WatchPlace p) async {
     final key = p.key;
     if (p.kind != PlaceKind.saved || key == null) return;
-    await core.deleteSavedPlace(key);
-    settings.forgetWatched([p.id]);
+    await (deleteSavedPlace ?? core.deleteSavedPlace)(key);
+    if (deleteSavedPlace == null) settings.forgetWatched([p.id]);
     notifyListeners();
     onPlacesChanged?.call();
   }

@@ -3,6 +3,65 @@ import 'dart:typed_data';
 
 import 'notebook_model.dart';
 
+/// The information Storage needs without loading the retained content.
+class DeletedNotebookBatch {
+  DeletedNotebookBatch.fromJson(Map json)
+      : id = json['id'] as String,
+        kind = json['kind'] as String,
+        objectId = json['object_id'] as String,
+        parentId = json['parent_id'] as String?,
+        title = json['title'] as String,
+        parentTitle = json['parent_title'] as String?,
+        private = json['private'] as bool,
+        deletedAt = DateTime.fromMillisecondsSinceEpoch(json['deleted_at'] as int, isUtc: true),
+        expiresAt = DateTime.fromMillisecondsSinceEpoch(json['expires_at'] as int, isUtc: true),
+        entryCount = json['entry_count'] as int,
+        bytes = json['bytes'] as int;
+
+  final String id, kind, objectId, title;
+  final String? parentId, parentTitle;
+  final bool private;
+  final DateTime deletedAt, expiresAt;
+  final int entryCount, bytes;
+}
+
+/// The app and host share the recovery call and result shapes. Each owner
+/// supplies its local policy and updates its own state after a live change.
+mixin NotebookRecovery {
+  Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args);
+
+  Future<DeletedNotebookBatch> deleteEntryToBatch(String id) => _deleteToBatch('entry_delete', id);
+  Future<DeletedNotebookBatch> deleteNotebookToBatch(String id) => _deleteToBatch('notebook_delete', id);
+  Future<DeletedNotebookBatch> deleteSavedPlaceToBatch(String key) => _deleteToBatch('place_delete', key);
+
+  Future<DeletedNotebookBatch> _deleteToBatch(String op, String id) async =>
+      DeletedNotebookBatch.fromJson((await recoveryCall(op, {'id': id}))['batch'] as Map);
+
+  Future<List<DeletedNotebookBatch>> listDeletedBatches() async => [
+    for (final json in (await recoveryCall('recovery_list', const {}))['batches'] as List)
+      DeletedNotebookBatch.fromJson(json as Map),
+  ];
+
+  /// A conflict or expired deadline is reported by the core as a
+  /// CacheSearchException with a specific reason. The batch remains held.
+  Future<DeletedNotebookBatch> restoreDeletedBatch(String id) async =>
+      DeletedNotebookBatch.fromJson((await recoveryCall('recovery_restore', {'id': id}))['restored'] as Map);
+
+  Future<int> purgeDeletedBatch(String id) => _purge('recovery_purge', {'id': id});
+  Future<int> purgeAllDeletedBatches() => _purge('recovery_purge_all');
+  Future<int> purgeExpiredDeletedBatches() => _purge('recovery_purge_expired');
+
+  Future<int> _purge(String op, [Map<String, dynamic> args = const {}]) async =>
+      (await recoveryCall(op, args))['purged'] as int;
+}
+
+/// Paths that were already permanent, including a delete received by notebook
+/// sync and removal of an unused Discover starter.
+abstract interface class PermanentNotebookDeletion {
+  Future<void> deleteEntryPermanently(String id);
+  Future<void> deleteNotebookPermanently(String id);
+}
+
 /// What the notebook sync engine needs of the app's notebooks, and nothing of Flutter: the phone's [NotebookState] implements it,
 /// and the Dart helper on a server gives the engine one backed by the core. The engine's reads (`notebooks`, `notebook`, `journal`,
 /// `nameTaken`, `entries`, `entry`) answer from what the store has now, after [reload]; its writes go through [saveNotebook],

@@ -65,6 +65,7 @@ class FakeNotebookCore {
           'props': a['props'] ?? {},
         };
       case 'entry_delete':
+      case 'entry_delete_permanent':
         entries.remove(a['id']);
         return {'ok': true};
     }
@@ -189,6 +190,111 @@ void main() {
       : [];
 
   Map<String, dynamic> flag() => jsonDecode(File('${data.path}/sharing.json').readAsStringSync()) as Map<String, dynamic>;
+
+  test('the host captures the live preferences, retries their write, and restores them', () async {
+    final prefs = File('${support.path}/preferences.json')
+      ..writeAsStringSync(jsonEncode({
+        'deletedItemRetentionDays': 7,
+        'weatherWatch': {'format': 1, 'here': false, 'regions': ['Idaho'], 'places': ['cabin', 'home']},
+      }));
+    final alerts = File('${support.path}/place_alerts.json')
+      ..writeAsStringSync(jsonEncode({'place:cabin': {'mode': 'off'}}));
+    final queue = <Map<String, dynamic>>[];
+    late Map payload;
+    var interrupted = true;
+    Map<String, dynamic> core(String op, Map<String, dynamic> args) {
+      switch (op) {
+        case 'recovery_effects':
+          return {'effects': queue.toList()};
+        case 'recovery_ack_effect':
+          if (interrupted) throw const FileSystemException('interrupted before acknowledgement');
+          queue.removeWhere((e) => e['id'] == args['id'] && e['action'] == args['action']);
+          return {'acknowledged': true};
+        case 'place_delete':
+          expect(args['retention_days'], 7, reason: 'the current host choice wins over a stale tab');
+          payload = args['effects'] as Map;
+          queue.add({'id': 'batch', 'action': 'delete', 'payload': {'place_key': 'cabin'}});
+          return {'deleted': 'cabin'};
+        case 'recovery_restore':
+          queue.add({'id': 'batch', 'action': 'restore', 'payload': payload});
+          return {'restored': 'cabin'};
+        default:
+          throw StateError(op);
+      }
+    }
+    final host = NotebookRecoveryHost(support: support, dispatch: core);
+    host.call('place_delete', {'id': 'cabin', 'retention_days': 90});
+    expect(queue, hasLength(1));
+    expect((jsonDecode(prefs.readAsStringSync()) as Map)['weatherWatch']['places'], ['home']);
+    expect(jsonDecode(alerts.readAsStringSync()), isEmpty);
+    interrupted = false;
+    final restarted = NotebookRecoveryHost(support: support, dispatch: core);
+    restarted.replay();
+    expect(queue, isEmpty);
+    restarted.call('recovery_restore', {'id': 'batch'});
+    expect(jsonDecode(prefs.readAsStringSync()), containsPair('seenSavedPlaces', ['place:cabin']));
+    expect((jsonDecode(prefs.readAsStringSync()) as Map)['weatherWatch']['places'], ['cabin', 'home']);
+    expect(jsonDecode(alerts.readAsStringSync()), {'place:cabin': {'mode': 'off'}});
+  });
+
+  test('recovery adapters reload after live changes and only those changes trigger sharing', () async {
+    final summary = {
+      'id': 'batch', 'kind': 'entry', 'object_id': 'e1', 'title': 'Camp',
+      'private': true, 'deleted_at': 0, 'expires_at': 604800000,
+      'entry_count': 1, 'bytes': 12,
+    };
+    final ops = <String>[];
+    final store = CoreNotebookStore(mediaDir: tmp, call: (op, args) {
+      ops.add(op);
+      return switch (op) {
+        'entry_delete' => {'batch': summary},
+        'recovery_list' => {'batches': [summary]},
+        'recovery_restore' => {'restored': summary},
+        'recovery_purge' || 'recovery_purge_expired' || 'recovery_purge_all' => {'purged': 1},
+        'notebooks' => {'notebooks': []},
+        _ => throw StateError(op),
+      };
+    });
+    final deleted = await store.deleteEntryToBatch('e1');
+    expect(deleted.id, 'batch');
+    expect(deleted.private, isTrue);
+    expect(deleted.expiresAt.difference(deleted.deletedAt), const Duration(days: 7));
+    expect((await store.listDeletedBatches()).single.bytes, 12);
+    expect((await store.restoreDeletedBatch(deleted.id)).objectId, 'e1');
+    expect(await store.purgeDeletedBatch(deleted.id), 1);
+    expect(await store.purgeExpiredDeletedBatches(), 1);
+    expect(await store.purgeAllDeletedBatches(), 1);
+    expect(ops, ['entry_delete', 'notebooks', 'recovery_list', 'recovery_restore', 'notebooks',
+      'recovery_purge', 'recovery_purge_expired', 'recovery_purge_all']);
+    var changes = 0;
+    final hook = NotebookWriteHook(() => changes++);
+    for (final op in ops) {
+      hook.after('notebook', {'op': op});
+    }
+    expect(changes, 2);
+  });
+
+  test('notebook recovery removes and restores both Home shortcuts in their original order', () {
+    final before = [
+      {'kind': 'notebook', 'title': 'Journal', 'data': {'id': 'j'}},
+      {'kind': 'module', 'title': 'Maps', 'data': {'module': 'maps'}},
+      {'kind': 'notebook', 'title': 'New journal entry', 'data': {'id': 'j', 'newEntry': true}},
+    ];
+    final layout = File('${support.path}/layout.json')..writeAsStringSync(jsonEncode({'shortcuts': before}));
+    final queue = <Map<String, dynamic>>[];
+    final host = NotebookRecoveryHost(support: support, dispatch: (op, args) {
+      if (op == 'recovery_effects') return {'effects': queue.toList()};
+      queue.clear();
+      return {};
+    });
+    final payload = host.prepare('notebook_delete', {'id': 'j'})['effects'];
+    queue.add({'id': 'b', 'action': 'delete', 'payload': {'notebook_id': 'j'}});
+    host.after('notebook_delete');
+    expect((jsonDecode(layout.readAsStringSync()) as Map)['shortcuts'], [before[1]]);
+    queue.add({'id': 'b', 'action': 'restore', 'payload': payload});
+    host.after('recovery_restore');
+    expect((jsonDecode(layout.readAsStringSync()) as Map)['shortcuts'], before);
+  });
 
   group('the core as the engine\'s NotebookStore', () {
     test('reads and writes through the core\'s ops; an existing notebook keeps its fields; a missing one is null', () async {

@@ -9,9 +9,10 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 mod source;
+pub(crate) mod recovery;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_TITLE: usize = 200;
 const MAX_TEXT: usize = 100_000;
@@ -63,9 +64,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     )?;
     let have: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
     match have.as_deref() {
-        None => {
-            c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?1)", [SCHEMA_VERSION])?;
-        }
+        None | Some("2") => recovery::migrate(&c)?,
         Some(SCHEMA_VERSION) => {}
         // 1 -> 2: an entry's app properties (a place's marker colour and its map switch).
         Some("1") => {
@@ -74,8 +73,8 @@ pub fn open(path: &Path) -> Result<Connection> {
             if !has {
                 tx.execute_batch("ALTER TABLE entries ADD COLUMN app_props TEXT;")?;
             }
-            tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version'", [SCHEMA_VERSION])?;
             tx.commit()?;
+            recovery::migrate(&c)?;
         }
         Some(v) => return Err(Error { code: "unsupported", message: format!("notebook.sqlite has schema {v}; this Cache knows {SCHEMA_VERSION}") }),
     }
@@ -528,6 +527,9 @@ pub(crate) fn notebook_save_in(tx: &Connection, args: &Value) -> Result<Value> {
         Some(_) => return Err(Error::bad("id must be letters, digits and -")),
     };
     let old = load_notebook(tx, &id)?;
+    if old.is_none() && recovery::reserved(tx, "notebooks", &id)? {
+        return Err(Error::conflict("this notebook ID is held for recovery"));
+    }
     let lower = given.name.to_lowercase();
     for other in all_notebooks(tx)? {
         if other.id != id && other.def.name.to_lowercase() == lower {
@@ -825,6 +827,9 @@ pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec
     }
     let values_text = (!values.is_empty()).then(|| Value::Object(values).to_string());
     let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id=?1)", [&id], |r| r.get(0))?;
+    if !exists && recovery::reserved(tx, "entries", &id)? {
+        return Err(Error::conflict("this entry ID is held for recovery"));
+    }
     let old_attached = attached_of(tx, "entry_id=?1", &id)?;
     let now = now_ms();
     let (lat, lon, label, key) = match &place {
@@ -848,6 +853,9 @@ pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec
     let mut kept: Vec<String> = Vec::new();
     {
         let mut add = |a: &Attached, kind: &str, field: Option<&str>, ord: usize| -> Result<()> {
+            if recovery::reserved(tx, "attachments", &a.id)? {
+                return Err(Error::conflict("this attachment ID is held for recovery"));
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO attachments(id,entry_id,kind,field_id,ord,name,mime,width,height,bytes,created)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",

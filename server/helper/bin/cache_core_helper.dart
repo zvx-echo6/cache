@@ -157,12 +157,23 @@ Future<void> main() async {
   // Notebook sync with the linked devices, run here with no tab open: the notebooks in the core and `<support>/notebook-share` are
   // kept the same by the phone's engine; a browser's change to the notebooks (the write hook below) exports.
   NotebookSyncHost? notebookSync;
+  late final FolderConnections folders;
+  final notebookRecovery = NotebookRecoveryHost(
+    support: dirs.support,
+    dispatch: (op, args) => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+    changed: () {
+      notebookSync?.changed();
+      folders.changed();
+    },
+    fileChanged: (path) => unawaited(settingsSync?.fileChanged(path) ?? Future<void>.value()),
+    log: log,
+  );
   if (sharing != null) {
     final host = sharing;
     final nb = NotebookSyncHost(
       support: dirs.support,
       store: CoreNotebookStore(
-        call: (op, args) async => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+        call: notebookRecovery.call,
         mediaDir: Directory('${dirs.support.path}/notebook'),
       ),
       shareOn: () => host.running && host.shareOf('notebooks') != null,
@@ -177,10 +188,10 @@ Future<void> main() async {
   }
   // Obsidian and Logseq folders of this computer, chosen in the browser's folder picker (`devfs.list`): the notebooks in the core and
   // the folder are kept the same by the phone's engine (`nbfolders.*`), with no tab open. It needs no sharing.
-  final folders = FolderConnections(
+  folders = FolderConnections(
     support: dirs.support,
     store: CoreNotebookStore(
-      call: (op, args) async => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+      call: notebookRecovery.call,
       mediaDir: Directory('${dirs.support.path}/notebook'),
     ),
     templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
@@ -224,6 +235,7 @@ Future<void> main() async {
       technicalRecording,
       OpenOp(dirs, dispatcher, log: log, indexer: indexer, guide: guide, own: own, given: givenSources, onOpened: () {
         updateIndexes();
+        notebookRecovery.replayAfterCommit();
         unawaited(notebookSync?.start() ?? Future<void>.value());
         unawaited(folders.start());
         regionsOps.afterOpen();
@@ -238,6 +250,7 @@ Future<void> main() async {
       regionsOps,
       videoOps,
       HistoryOps(Directory('${dirs.support.path}/history'), log: log),
+      notebookRecovery,
       keys,
       FolderPickOps(),
       folders,
@@ -247,7 +260,7 @@ Future<void> main() async {
     hook: NotebookWriteHook(() {
       nbSync?.changed();
       folders.changed();
-    }, then: keys),
+    }, then: keys, recovery: notebookRecovery),
     onEnd: () async {
       await technicalRecording.close();
       settingsSync?.stop();

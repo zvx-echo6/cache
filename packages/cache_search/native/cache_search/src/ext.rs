@@ -397,12 +397,14 @@ impl Ext {
     }
 
     pub fn userlayers_list(&self) -> Result<String> {
-        self.migrate_repeaters_once();
-        self.map_data()?.list_json().map_err(user_err)
+        self.with_places(|| {
+            self.migrate_repeaters_once();
+            self.map_data()?.list_json().map_err(user_err)
+        })
     }
 
     pub fn userlayer_get(&self, id: &str) -> Result<String> {
-        self.map_data()?.get(id).map_err(user_err)
+        self.with_places(|| self.map_data()?.get(id).map_err(user_err))
     }
 
     pub fn userlayer_set_visible(&self, json: &str) -> Result<String> {
@@ -414,7 +416,7 @@ impl Ext {
     }
 
     pub fn userlayer_export(&self, json: &str) -> Result<String> {
-        self.map_data()?.export(json).map_err(user_err)
+        self.with_places(|| self.map_data()?.export(json).map_err(user_err))
     }
 
     fn live(&self) -> Result<&Live> {
@@ -435,24 +437,24 @@ impl Ext {
     }
 
     pub fn places_list(&self) -> Result<String> {
-        self.user()?.list_json().map_err(user_err)
+        self.with_places(|| self.user()?.list_json().map_err(user_err))
     }
 
     /// Saves the place; its entry in the saved-places notebook follows (nbplaces.rs).
     pub fn place_save(&self, json: &str) -> Result<String> {
-        let out = self.user()?.save(json).map_err(user_err)?;
-        self.place_saved(&out);
-        Ok(out)
+        self.with_places(|| {
+            let out = self.user()?.save(json).map_err(user_err)?;
+            self.place_saved(&out);
+            Ok(out)
+        })
     }
 
     /// Deletes the place, the live data downloaded for it and its entry in the saved-places notebook.
     pub fn place_delete(&self, key: &str) -> Result<String> {
-        let out = self.user()?.delete(key).map_err(user_err)?;
-        if let Some(l) = &self.live {
-            l.forget_place(key);
-        }
-        self.place_deleted(key);
-        Ok(out)
+        self.with_places(|| {
+            self.delete_place(&serde_json::json!({"id": key}))?;
+            Ok(serde_json::json!({"deleted": key}).to_string())
+        })
     }
 
     pub fn live_sources(&self) -> Result<String> {

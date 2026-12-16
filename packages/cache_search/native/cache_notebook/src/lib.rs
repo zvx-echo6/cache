@@ -4,7 +4,7 @@
 //! the app lists it; its definition is data (a name, fields of six types, how often it is due), and its entries hold values by
 //! the field's stable id (`fid`), so a label can be renamed without touching them. A Journal notebook is made the first time
 //! the database is opened. Photos and attached files are files the app writes under `media_dir` (`photos/`, `thumbs/`,
-//! `files/`); the store keeps their ids and deletes the files with what they belong to.
+//! `files/`); recoverable deletions keep their references until restore or purge.
 //!
 //! Private (project decision, 2026-10-29) is a stored flag: it decides what sharing, sync and export leave out by default.
 //! Nothing here encrypts or hides it; private rows are searched like the rest.
@@ -18,6 +18,7 @@ mod time;
 pub use def::{validate_due_every, NotebookDef};
 pub use store::{PlacePoint, PlacesBook};
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -36,6 +37,10 @@ impl Error {
     }
     pub(crate) fn not_found(m: impl Into<String>) -> Error {
         Error { code: "not_found", message: m.into() }
+    }
+
+    pub(crate) fn conflict(m: impl Into<String>) -> Error {
+        Error { code: "conflict", message: m.into() }
     }
 }
 
@@ -85,7 +90,9 @@ impl Notebook {
     fn with_conn<T>(&self, f: impl FnOnce(&mut rusqlite::Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = Some(store::open(Path::new(&self.cfg.db_path))?);
+            let mut c = store::open(Path::new(&self.cfg.db_path))?;
+            store::recovery::unlink(&mut c, &self.media_dir())?;
+            *guard = Some(c);
         }
         f(guard.as_mut().expect("opened above"))
     }
@@ -116,6 +123,40 @@ impl Notebook {
         self.with_conn(|c| store::books_by_template(c, template))
     }
 
+    /// Stages a deletion with data owned by the caller's second store.
+    pub fn delete_with_external(&self, op: &str, args: &Value, external: &Value) -> Result<Value> {
+        self.with_conn(|c| store::recovery::delete(c, &self.media_dir(), op, args, external))
+    }
+
+    pub fn pending_recovery(&self) -> Result<Vec<(String, String, Value)>> {
+        self.with_conn(|c| store::recovery::pending(c))
+    }
+
+    pub fn previous_delete(&self, kind: &str, object_id: &str) -> Result<Option<Value>> {
+        self.with_conn(|c| store::recovery::previous_delete(c, kind, object_id))
+    }
+
+    /// Check before a caller changes the saved-place row for an entry save.
+    pub fn entry_reserved(&self, id: &str) -> Result<bool> {
+        self.with_conn(|c| store::recovery::reserved(c, "entries", id))
+    }
+
+    pub fn recovery_deleted_external(&self, id: &str) -> Result<()> {
+        self.with_conn(|c| store::recovery::deleted_external(c, id))
+    }
+
+    pub fn prepare_restore(&self, id: &str) -> Result<Option<Value>> {
+        self.with_conn(|c| store::recovery::prepare_restore(c, &self.media_dir(), id))
+    }
+
+    pub fn cancel_restore(&self, id: &str) -> Result<()> {
+        self.with_conn(|c| store::recovery::cancel_restore(c, id))
+    }
+
+    pub fn finish_restore(&self, id: &str, external: impl FnOnce() -> Result<()>) -> Result<Value> {
+        self.with_conn(|c| store::recovery::restore(c, &self.media_dir(), id, external))
+    }
+
     /// Runs `op` with `args_json` (an object; empty or absent = `{}`).
     pub fn call(&self, op: &str, args_json: Option<&str>) -> Result<String> {
         let args: serde_json::Value = match args_json.map(str::trim).filter(|a| !a.is_empty()) {
@@ -130,11 +171,21 @@ impl Notebook {
             "notebooks" => store::notebooks(c, &args)?,
             "notebook" => store::notebook_get(c, &args)?,
             "notebook_save" => store::notebook_save(c, &args)?,
-            "notebook_delete" => store::notebook_delete(c, &media, &args)?,
+            "notebook_delete" | "entry_delete" => store::recovery::delete(c, &media, op, &args, &Value::Null)?,
+            "notebook_delete_permanent" => store::notebook_delete(c, &media, &args)?,
             "entries" => store::entries(c, &args)?,
             "entry" => store::entry_get(c, &args)?,
             "entry_save" => store::entry_save(c, &media, &args)?,
-            "entry_delete" => store::entry_delete(c, &media, &args)?,
+            "entry_delete_permanent" => store::entry_delete(c, &media, &args)?,
+            "recovery_list" => store::recovery::list(c)?,
+            "recovery_place_keys" => store::recovery::place_keys(c)?,
+            "recovery_restore" => {
+                let id = args["id"].as_str().ok_or_else(|| Error::bad("id is missing"))?;
+                store::recovery::restore(c, &media, id, || Ok(()))?
+            }
+            "recovery_purge" | "recovery_purge_all" | "recovery_purge_expired" => store::recovery::purge(c, &media, op, &args)?,
+            "recovery_effects" => store::recovery::effects(c)?,
+            "recovery_ack_effect" => store::recovery::ack_effect(c, &args)?,
             "search" => store::search(c, &args)?,
             "pins" => store::pins(c, &args)?,
             "saved_places" => store::saved_places(c, &args)?,

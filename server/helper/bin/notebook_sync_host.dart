@@ -2,13 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import '../../../app/lib/files.dart' show writeStringAtomic;
+import '../../../app/lib/files.dart' show writeStringAtomic, writeStringAtomicSync;
 import '../../../app/lib/notebook/notebook_store.dart';
+import '../../../app/lib/notebook/recovery_preferences.dart';
 import '../../../app/lib/notebook/sync/folder.dart';
 import '../../../app/lib/notebook/sync/photo_gate.dart';
 import '../../../app/lib/notebook/sync/sync_engine_core.dart';
 import '../../../app/lib/notebook/templates_model.dart';
 import '../../../app/lib/sharing/share_rules.dart' show kNotebookShareDir;
+import '../../../app/lib/settings/retention.dart';
+import '../../../app/lib/weather/place_alert_rule.dart' show kPlaceAlertsFile;
+import '../../../packages/cache_search/lib/src/errors.dart';
 import 'core_notebook_store.dart';
 import 'line_protocol.dart';
 import 'pass_lock.dart';
@@ -259,26 +263,156 @@ class NotebookSyncHost {
   }
 }
 
-/// The notebook ops of the core that only read; any other `notebook` op may change the notebooks.
-const Set<String> kNotebookReadOps = {'notebooks', 'notebook', 'entries', 'entry', 'search', 'pins', 'source_rows'};
+/// The notebook ops that do not change the live items exported to sharing.
+const Set<String> kNotebookReadOps = {
+  'notebooks', 'notebook', 'entries', 'entry', 'search', 'pins', 'source_rows',
+  'recovery_list', 'recovery_place_keys', 'recovery_effects', 'recovery_ack_effect',
+  'recovery_purge', 'recovery_purge_expired', 'recovery_purge_all',
+};
+
+const _recoveryDeletes = {'notebook_delete', 'entry_delete', 'place_delete'};
+
+/// Host-side preference capture. Requests from any tab use the host's current
+/// preferences and clock. The core queues file changes with the batch so a
+/// restart can retry them before notebook sync or weather uses the settings.
+class NotebookRecoveryHost implements OpHandler {
+  NotebookRecoveryHost({
+    required this.support,
+    required this.dispatch,
+    this.changed,
+    this.fileChanged,
+    this.log,
+  });
+
+  final Directory support;
+  final Map<String, dynamic> Function(String op, Map<String, dynamic> args) dispatch;
+  final void Function()? changed;
+  final void Function(String path)? fileChanged;
+  final void Function(String message)? log;
+
+  Map<String, dynamic> _read(String name) {
+    final file = File('${support.path}/$name');
+    if (!file.existsSync()) return {};
+    return (jsonDecode(file.readAsStringSync()) as Map).cast<String, dynamic>();
+  }
+
+  void _write(String name, Map<String, dynamic> json) {
+    writeStringAtomicSync(File('${support.path}/$name'), jsonEncode(json));
+    fileChanged?.call(name);
+  }
+
+  Map<String, dynamic> prepare(String op, Map<String, dynamic> args) {
+    if (!_recoveryDeletes.contains(op)) return args;
+    replay();
+    final id = args['id'];
+    if (id is! String) return args;
+    final prefs = _read('preferences.json');
+    final retention = DeletedItemRetention.read(prefs[DeletedItemRetention.preferenceKey]);
+    Map<String, dynamic>? effects;
+    if (op == 'notebook_delete') {
+      effects = captureNotebookShortcuts(_read('layout.json'), id);
+    } else {
+      String? key = op == 'place_delete' ? id : null;
+      if (op == 'entry_delete') {
+        try {
+          final entry = dispatch('entry', {'id': id});
+          final place = entry['place'];
+          if (entry['draft'] != true && place is Map && place['key'] is String &&
+              dispatch('notebook', {'id': entry['notebook_id']})['saved_places'] == true) {
+            key = place['key'] as String;
+          }
+        } on CacheSearchException catch (e) {
+          // A retry can find the original batch even after the entry is gone.
+          if (e.code != 'not_found') rethrow;
+        }
+      }
+      if (key != null) effects = capturePlacePreferences(prefs, _read(kPlaceAlertsFile), key);
+    }
+    return {
+      ...args,
+      'retention_days': retention.days,
+      'effects': effects,
+    };
+  }
+
+  void replay() {
+    final result = dispatch('recovery_effects', const {});
+    for (final effect in result['effects'] as List) {
+      final row = effect as Map;
+      final payload = row['payload'] as Map;
+      final restore = row['action'] == 'restore';
+      if (payload['notebook_id'] is String) {
+        final layout = _read('layout.json');
+        if (applyNotebookShortcuts(layout, payload, restore)) _write('layout.json', layout);
+      }
+      if (payload['place_key'] is String) {
+        final prefs = _read('preferences.json');
+        final alerts = _read(kPlaceAlertsFile);
+        applyPlaceWatch(prefs, payload, restore);
+        _write('preferences.json', prefs);
+        if (applyPlaceAlert(alerts, payload, restore)) _write(kPlaceAlertsFile, alerts);
+      }
+      dispatch('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
+    }
+  }
+
+  void after(String op) {
+    if (!_recoveryDeletes.contains(op) && op != 'recovery_restore') return;
+    replayAfterCommit();
+  }
+
+  void replayAfterCommit() {
+    try {
+      replay();
+    } catch (e) {
+      log?.call('notebook recovery: preferences will retry: $e');
+    }
+  }
+
+  Map<String, dynamic> call(String op, Map<String, dynamic> args) {
+    final out = dispatch(op, prepare(op, args));
+    after(op);
+    return out;
+  }
+
+  @override
+  bool handles(String op) => op == 'deleteSavedPlace' || op == 'placeDelete';
+
+  @override
+  Object? handle(String op, Map<String, dynamic> args) {
+    final out = call('place_delete', {'id': args['key']});
+    changed?.call();
+    return op == 'placeDelete' ? {'deleted': out['deleted']} : null;
+  }
+}
 
 /// A look at the core's ops that tells the host when the notebooks were written (a browser's `notebook` op that is not a read), so
 /// it exports. The sync's own writes go through [CoreNotebookStore] and never reach here.
 class NotebookWriteHook implements CoreHook {
-  NotebookWriteHook(this._changed, {this.then});
+  NotebookWriteHook(this._changed, {this.then, this.recovery});
 
   final void Function() _changed;
   final CoreHook? then;
+  final NotebookRecoveryHost? recovery;
 
   @override
-  Map<String, dynamic> before(String op, Map<String, dynamic> args) => then?.before(op, args) ?? args;
+  Map<String, dynamic> before(String op, Map<String, dynamic> args) {
+    final next = then?.before(op, args) ?? args;
+    final inner = next['op'];
+    if (op != 'notebook' || inner is! String || !_recoveryDeletes.contains(inner) || recovery == null) return next;
+    final innerArgs = (next['args'] as Map? ?? const {}).cast<String, dynamic>();
+    return {...next, 'args': recovery!.prepare(inner, innerArgs)};
+  }
 
   @override
   void after(String op, Map<String, dynamic> args) {
     then?.after(op, args);
     if (op != 'notebook') return;
     final inner = args['op'];
-    if (inner is String && !kNotebookReadOps.contains(inner)) _changed();
+    if (inner is String && !kNotebookReadOps.contains(inner)) {
+      recovery?.after(inner);
+      _changed();
+    }
   }
 }
 

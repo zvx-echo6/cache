@@ -5,6 +5,7 @@ import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/damaged_files.dart';
 import 'package:cache/settings/data_kinds.dart';
 import 'package:cache/settings/data_policy.dart';
+import 'package:cache/settings/retention.dart';
 import 'package:cache/settings/space.dart';
 import 'package:cache/settings/storage_usage.dart';
 import 'package:cache/update/update_ui.dart' show installedBuild;
@@ -62,6 +63,37 @@ void main() {
     await s.init();
     return s;
   }
+
+  test('retention defaults, validates corrupt preferences, and survives restart', () async {
+    final prefs = File('${dir.path}/preferences.json');
+    expect((await open()).deletedItemRetention, DeletedItemRetention.month);
+    for (final invalid in ['7', 7.0, 15, true, null]) {
+      prefs.writeAsStringSync(jsonEncode({DeletedItemRetention.preferenceKey: invalid}));
+      expect((await open()).deletedItemRetention, DeletedItemRetention.month);
+    }
+    final s = await open();
+    await s.setDeletedItemRetention(DeletedItemRetention.week);
+    final original = DateTime.parse('2026-12-16T04:15:00-07:00');
+    final storedDeadline = s.deletedItemRetention.deadline(original);
+    expect(storedDeadline.toIso8601String(), '2026-12-23T11:15:00.000Z');
+    expect((await open()).deletedItemRetention, DeletedItemRetention.week);
+    await s.setDeletedItemRetention(DeletedItemRetention.quarter);
+    final restarted = await open();
+    expect(restarted.deletedItemRetention, DeletedItemRetention.quarter);
+    expect(storedDeadline.difference(original), const Duration(days: 7));
+    expect(restarted.deletedItemRetention.deadline(original).difference(original), const Duration(days: 90));
+  });
+
+  test('observing a held place does not turn on its watch when its key returns', () async {
+    final s = await open();
+    s.noteSavedPlaces(const ['place:cabin']);
+    s.noteSavedPlaces(const [], held: const ['place:cabin']);
+    final again = await open();
+    again.noteSavedPlaces(const ['place:cabin', 'place:new'], held: const ['place:cabin']);
+    expect(again.watchedSavedPlaces, {'new'});
+    again.noteSavedPlaces(const ['place:cabin', 'place:new']);
+    expect(again.watchedSavedPlaces, {'new'});
+  });
 
   test('the defaults: serious alerts pop up, quiet 10 PM to 6 AM, updates always on mobile data, downloads off, web search off', () async {
     final s = await open();

@@ -61,7 +61,10 @@ fn notebook_through_the_c_abi() {
     assert_eq!(unsafe { cs_set_sources(h, cstr(r#"{"sources": []}"#).as_ptr()) }, 0);
     assert_eq!(nb(h, "notebooks", None).unwrap()["notebooks"].as_array().unwrap().len(), 2);
     assert_eq!(unsafe { cs_set_sources(h, cstr(&cfg.to_string()).as_ptr()) }, 0);
-    assert_eq!(nb(h, "notebook_delete", Some(json!({"id": id}))).unwrap(), json!({"deleted": id, "entries": 1}));
+    let deleted = nb(h, "notebook_delete", Some(json!({"id": id}))).unwrap();
+    assert_eq!(deleted["deleted"], id);
+    assert_eq!(deleted["entries"], 1);
+    assert_eq!(deleted["batch"]["kind"], "notebook");
     unsafe { cs_close(h) };
 
     // without the section

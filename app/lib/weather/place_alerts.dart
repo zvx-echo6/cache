@@ -31,6 +31,14 @@ class PlaceAlerts extends ChangeNotifier {
 
   PlaceAlertRule ruleFor(String placeId) => _rules[placeId] ?? PlaceAlertRule.same;
 
+  /// Reads rules after notebook recovery changed the on-disk settings.
+  Future<void> reload() async {
+    _rules = {};
+    _read = false;
+    await load();
+    notifyListeners();
+  }
+
   Future<void> load() async {
     if (_read) return;
     _read = true;
