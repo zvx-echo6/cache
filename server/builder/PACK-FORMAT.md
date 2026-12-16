@@ -59,7 +59,8 @@ Every other line is a piece:
 
 Verbatim text only: whitespace is normalized, words hyphenated at a line end are made whole, ligatures are expanded and
 leader dots in tables of contents are dropped. The library packer keeps every piece on one physical PDF page. It keeps heading
-paths across pages and can repeat the last one or two sentences (at most 40 words) within a page. Packs with chunker version 1
+paths across pages and can repeat the last one or two sentences (at most 40 words) within a page. Chunker version 3 finishes a
+word split at a page break on its starting page and writes heading-only pages as searchable text. Packs with chunker version 1
 may have pieces spanning multiple pages. When those pieces carry both labels, search shows the range. Getting a single,
 accurate page for those hits requires re-packing from the PDF or its page-separated text.
 
@@ -212,12 +213,15 @@ and `--layout-version N` (only when the producer laid the pages out with a layou
 `"text_source": "ocr"` needs the OCR record (`book.ocr`); `pages_ocrd` defaults to the number of such pages.
 `cache-build pages <in.pdf> --out pages.json` writes the pages the layout step makes of a PDF (for debugging and the equality test).
 
-The Add PDF job in the core (packages/cache_ingest, API in its INGEST-API.md) makes its packs with the same writer, one `body` block per paragraph of each page's text. It records `pdfium` as the pack's extractor where `cache-build pdf` records `mupdf`; that is the only intended difference between a pack made on a phone and one made on Linux from the same PDF.
+The Add PDF job in the core (packages/cache_ingest, API in its INGEST-API.md) passes one `body` block per paragraph of each
+page's text to the same writer. It records `pdfium` as the pack's extractor. `cache-build pdf` records `mupdf` and its
+layout version.
 
 ## Layout version
 
-`layout::LAYOUT_VERSION` (2 now; 1 was the layout before the column fix) is written to every pack `cache-build pdf` makes, as
-`extractor.layout_version`, beside the extractor version (`EXTRACTOR_VERSION`) and the chunker version (`CHUNKER_VERSION`). The
+`layout::LAYOUT_VERSION` (currently 3) is written to every pack `cache-build pdf` makes, as
+`extractor.layout_version`, beside the extractor version (`EXTRACTOR_VERSION`) and the Library chunker version
+(`PAGE_BOUNDED_CHUNKER_VERSION`). The
 three together say how a pack's passages were made. **Bump it when the layout step could give different headings, paragraphs
 or reading order for the same extracted pages** (a change to `layout()` or what it calls that changes its output); do not bump it
 for a refactor, a comment or speed, or for a change to extraction or chunking, which have their own versions. A pack with a lower

@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use crate::conv::Cite;
 use crate::handle::{Handle, Source};
 use crate::library::{self, LibHit, LibKwHit};
+use crate::libindex::PassageMatch;
 use crate::kwindex::{self, KwHit};
 use crate::pdfindex::{self, PdfHit};
 use crate::html;
@@ -22,7 +23,7 @@ use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnal
 use tantivy::{DocAddress, DocSet, Searcher, TantivyDocument, Term};
 
 /// A keyword hit: its score, where it is in the index, and its key.
-type ScoredDoc = (f32, DocAddress, String);
+pub(crate) type ScoredDoc = (f32, DocAddress, String);
 
 /// The id of the app's own guide library (tools/guide/BUILD.md: the `library_id` is always `cache-guide`).
 pub const GUIDE_LIBRARY_ID: &str = "cache-guide";
@@ -127,13 +128,13 @@ fn five() -> usize {
 /// once, at its best rank). Returns addresses by fused score, best first. Equal fused scores (for example two
 /// sources whose best hits are both rank 1) are ordered by the higher raw engine score, then by address.
 pub fn rrf(lists: &[Vec<(String, f32)>]) -> Vec<(String, f64)> {
-    weighted_rrf(lists, |_, _| 1.0)
+    fuse_ranks(lists, |_, _, vote| vote)
 }
 
-fn weighted_rrf(lists: &[Vec<(String, f32)>], weight: impl Fn(usize, &str) -> f64) -> Vec<(String, f64)> {
+fn fuse_ranks(lists: &[Vec<(String, f32)>], vote: impl Fn(usize, &str, f64) -> f64) -> Vec<(String, f64)> {
     let mut score: HashMap<&str, (f64, f32)> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
-    for (list_index, l) in lists.iter().enumerate() {
+    for (list, l) in lists.iter().enumerate() {
         let mut seen: Vec<&str> = Vec::new();
         for (i, (a, raw)) in l.iter().enumerate() {
             if seen.contains(&a.as_str()) {
@@ -144,7 +145,7 @@ fn weighted_rrf(lists: &[Vec<(String, f32)>], weight: impl Fn(usize, &str) -> f6
                 order.push(a);
                 (0.0, f32::MIN)
             });
-            e.0 += weight(list_index, a) / (RRF_K + (i + 1) as f64);
+            e.0 += vote(list, a, 1.0 / (RRF_K + (i + 1) as f64));
             e.1 = e.1.max(*raw);
         }
     }
@@ -247,29 +248,33 @@ struct Merged {
     raw: f32,
     pass: bool,
     priority: LexicalMatch,
+    /// Ordered body proximity of a hit that meets the relevance cutoff.
+    proximity: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LexicalMatch {
     #[default]
     Other,
-    /// All analyzed query tokens are present in a Library passage's indexed title or body.
-    CompletePassage,
     /// The existing exact title match in a ZIM's Xapian index.
     ExactTitle,
 }
 
-fn rank_hybrid(lists: &[Vec<(String, f32)>], priorities: &HashMap<&str, LexicalMatch>) -> Vec<(String, f64)> {
-    let priority = |addr: &str| priorities.get(addr).copied().unwrap_or_default();
-    // The first list is keyword. A complete Library match already earns its priority from keyword evidence.
-    // Give meaning rank more influence within that group, where frequency or a title match can favor a less relevant passage.
-    const COMPLETE_PASSAGE_VECTOR_WEIGHT: f64 = 2.0;
-    let mut ranked = weighted_rrf(lists, |list, addr| match (list, priority(addr)) {
-        (1.., LexicalMatch::CompletePassage) => COMPLETE_PASSAGE_VECTOR_WEIGHT,
-        _ => 1.0,
-    });
-    ranked.sort_by_key(|(addr, _)| std::cmp::Reverse(priority(addr)));
-    ranked
+fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, f64)> {
+    let keyword: HashMap<_, _> = merged.iter().map(|m| (m.addr.as_str(), m)).collect();
+    let best = merged.iter().map(|m| m.score).fold(0.0, f64::max);
+    let first_vote = 1.0 / (RRF_K + 1.0);
+    fuse_ranks(lists, |list, addr, vote| {
+        if list != 0 || best <= 0.0 {
+            return vote;
+        }
+        let Some(hit) = keyword.get(addr) else { return vote };
+        // A crowded Library can spread close body matches over dozens of ranks. The closer the
+        // tokens in the body, the more the keyword vote reflects the score itself. Proximity adds
+        // up to half a vote.
+        let score_vote = first_vote * (hit.score / best + 0.5);
+        vote + hit.proximity * (score_vote - vote)
+    })
 }
 
 /// Share of a hit's score factor that comes from its title coverage (the rest from its overall coverage).
@@ -283,14 +288,16 @@ struct KwItem {
     coverage: f32,
     title_cov: f32,
     priority: LexicalMatch,
+    body_match: PassageMatch,
 }
 
 /// Merge keyword hits across sources; `lists[source][rank]` (best first within a source). A hit's relevance `rel` is
 /// its raw score over the best raw score of its source (for a Xapian source the raw score is libzim's percentage, which
-/// is 100 for the source's best hit, so it is relative too). Its score is `rel * (coverage + title_cov) / 2`. A hit counts as good only when its coverage is at
+/// is 100 for the source's best hit). The device Library can also qualify by its independently normalized body
+/// score scaled by proximity. The merge uses the stronger relevance score. A hit counts as good only when its coverage is at
 /// least `min_cov` and its `rel` at least `min_rel`; the others are dropped unless fewer than `need` good hits would
-/// remain, in which case the best of the dropped ones fill up to `need` (after all the good ones). Verified lexical
-/// matches remain eligible and come first. Ties on score go to the higher raw score, then the smaller address.
+/// remain, in which case the best of the dropped ones fill up to `need` (after all the good ones). An exact Xapian
+/// title keeps its existing priority. Close matches in a qualifying passage body earn a bounded score bonus.
 #[cfg(test)]
 fn merge_keyword(lists: &[Vec<KwItem>], min_cov: f32, min_rel: f32, need: usize) -> Vec<Merged> {
     let own: Vec<usize> = (0..lists.len()).collect();
@@ -309,16 +316,20 @@ fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, m
             .flat_map(|(_, l)| l.iter().map(|h| h.raw))
             .fold(f32::MIN, f32::max);
         for (hi, h) in l.iter().enumerate() {
-            let rel = if top > 0.0 { (h.raw / top) as f64 } else { 1.0 };
+            let keyword_rel = if top > 0.0 { (h.raw / top) as f64 } else { 1.0 };
+            let rel = keyword_rel.max(h.body_match.relevance);
             let factor = (1.0 - TITLE_WEIGHT) * h.coverage as f64 + TITLE_WEIGHT * h.title_cov as f64;
+            let pass = h.priority == LexicalMatch::ExactTitle || (h.coverage >= min_cov && rel >= min_rel as f64);
+            let body_bonus = if pass { h.body_match.relevance } else { 0.0 };
             all.push(Merged {
                 si,
                 hi,
                 addr: h.addr.clone(),
-                score: rel * factor,
+                score: rel * factor + 0.25 * body_bonus,
                 raw: h.raw,
-                pass: h.priority != LexicalMatch::Other || (h.coverage >= min_cov && rel >= min_rel as f64),
+                pass,
                 priority: h.priority,
+                proximity: if pass { h.body_match.proximity } else { 0.0 },
             });
         }
     }
@@ -579,7 +590,8 @@ pub(crate) fn top_deterministic(
     let mut l = limit;
     loop {
         let (top, count) = searcher.search(q, &(TopDocs::with_limit(l).order_by_score(), Count))?;
-        let complete = top.len() < l
+        let complete = top.len() == count
+            || top.len() < l
             || l >= TIE_CAP
             || top.last().map(|t| t.0).unwrap_or(0.0) < top[limit - 1].0;
         if !complete {
@@ -728,7 +740,7 @@ impl Handle {
                 }
             }
             let dense_hits = libs.iter().find(|(i, _)| *i == src_i).map(|(_, hits)| hits.as_slice()).unwrap_or_default();
-            if let Ok(Some((hits, count))) = l.keyword_list(query, candidates, snippet_chars, dense_hits) {
+            if let Ok(Some((hits, count))) = l.keyword_list(query, candidates, snippet_chars, dense_hits, min_rel) {
                 lib_kw.push(LibKw { src_i, hits, count });
             }
         }
@@ -780,6 +792,7 @@ impl Handle {
                         coverage: h.coverage,
                         title_cov: h.title_cov,
                         priority: if h.exact_title { LexicalMatch::ExactTitle } else { LexicalMatch::Other },
+                        body_match: PassageMatch::default(),
                     })
                     .collect()
             })
@@ -789,8 +802,7 @@ impl Handle {
                 .iter()
                 .map(|h| {
                     let coverage = h.coverage.unwrap_or(1.0);
-                    let priority = if h.coverage == Some(1.0) { LexicalMatch::CompletePassage } else { LexicalMatch::Other };
-                    KwItem { addr: h.address.clone(), raw: h.raw, coverage, title_cov: coverage, priority }
+                    KwItem { addr: h.address.clone(), raw: h.raw, coverage, title_cov: coverage, priority: LexicalMatch::Other, body_match: h.body_match }
                 })
                 .collect()
         }));
@@ -803,13 +815,14 @@ impl Handle {
                     coverage: h.coverage,
                     title_cov: h.coverage,
                     priority: LexicalMatch::Other,
+                    body_match: PassageMatch::default(),
                 })
                 .collect()
         }));
         lists.extend(kw_kw.iter().map(|k| {
             k.hits
                 .iter()
-                .map(|h| KwItem { addr: kwindex::address_of(k.kind, &k.source_id, &h.piece.pid), raw: h.raw, coverage: h.coverage, title_cov: h.coverage, priority: LexicalMatch::Other })
+                .map(|h| KwItem { addr: kwindex::address_of(k.kind, &k.source_id, &h.piece.pid), raw: h.raw, coverage: h.coverage, title_cov: h.coverage, priority: LexicalMatch::Other, body_match: PassageMatch::default() })
                 .collect()
         }));
         // A ZIM's PDF index is Tantivy BM25 like the ZIM's own index, so the two lists are normalised together (against the
@@ -833,8 +846,8 @@ impl Handle {
             }
         };
 
-        // Fuse by rank within each level of lexical evidence. A strong lexical match keeps its priority even when
-        // a partial match appears in both lists. A point found by both still uses the vector list's payload.
+        // Fuse keyword and meaning by rank, with a bounded bonus for proximity in relevant passage bodies.
+        // A point found by both uses the vector list's payload.
         let order: Vec<Entry> = if libs.is_empty() {
             merged.iter().map(entry_of).collect()
         } else {
@@ -854,8 +867,7 @@ impl Handle {
                 }
                 rank_lists.push(l);
             }
-            let priorities: HashMap<_, _> = merged.iter().map(|m| (m.addr.as_str(), m.priority)).collect();
-            rank_hybrid(&rank_lists, &priorities).into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
+            rank_hybrid(&rank_lists, &merged).into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
         };
 
         // The guide gate: the app's guide is a library like any other, but a query that is not about the app should not
@@ -1413,16 +1425,45 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_ranking_favors_meaning_between_complete_passage_matches() {
-        let mut keyword = vec![("catalogue".to_string(), 20.0)];
-        keyword.extend((1..39).map(|n| (format!("keyword-{n}"), 15.0)));
-        keyword.push(("guide".into(), 10.0));
-        let mut vector = vec![("vector-0".to_string(), 1.0), ("guide".to_string(), 0.9)];
-        vector.extend((2..19).map(|n| (format!("vector-{n}"), 0.8)));
-        vector.push(("catalogue".into(), 0.7));
-        let priorities = HashMap::from([("guide", LexicalMatch::CompletePassage), ("catalogue", LexicalMatch::CompletePassage)]);
-        let results = rank_hybrid(&[keyword, vector], &priorities);
+    fn hybrid_proximity_beats_scattered_coverage_without_overriding_agreement() {
+        let mut library = vec![KwItem { body_match: PassageMatch { relevance: 1.0, proximity: 1.0 }, ..item(20.0, 1.0, "line".into()) }];
+        library.extend((1..39).map(|n| item(if n < 19 { 19.0 } else { 16.0 }, 1.0, format!("keyword-{n}"))));
+        library.push(KwItem { body_match: PassageMatch { relevance: 0.05, proximity: 0.05 }, ..item(18.0, 1.0, "scattered".into()) });
+        let merged = merge_keyword(&[library], 0.5, 0.5, 12);
+        let keyword = merged.iter().map(|m| (m.addr.clone(), m.raw)).collect();
+        let mut vector = vec![("vector-0".to_string(), 1.0), ("scattered".to_string(), 0.9)];
+        vector.extend((2..34).map(|n| (format!("vector-{n}"), 0.8)));
+        vector.push(("line".into(), 0.7));
+        let lists = [keyword, vector];
+        assert_eq!(rrf(&lists)[0].0, "scattered");
+        let results = rank_hybrid(&lists, &merged);
+        assert_eq!(results[0].0, "line");
+
+        let library = vec![
+            item(20.0, 1.0, "guide".into()),
+            KwItem { body_match: PassageMatch { relevance: 0.5, proximity: 1.0 }, ..item(10.0, 1.0, "incidental".into()) },
+        ];
+        let merged = merge_keyword(&[library], 0.5, 0.5, 1);
+        let keyword = merged.iter().map(|m| (m.addr.clone(), m.raw)).collect();
+        let results = rank_hybrid(&[keyword, vec![("guide".into(), 1.0)]], &merged);
         assert_eq!(results[0].0, "guide");
+    }
+
+    #[test]
+    fn hybrid_uses_keyword_score_when_many_near_tied_hits_push_down_a_semantic_match() {
+        let close = |raw, addr: String| KwItem { body_match: PassageMatch { relevance: raw / 20.0, proximity: 1.0 },
+            ..item(raw as f32, 1.0, addr) };
+        let mut library = vec![close(20.0, "catalogue".into())];
+        library.extend((1..39).map(|n| close(19.0, format!("keyword-{n}"))));
+        library.push(close(18.0, "guide".into()));
+        let merged = merge_keyword(&[library], 0.5, 0.5, 12);
+        let keyword = merged.iter().map(|m| (m.addr.clone(), m.raw)).collect();
+        let mut vector = vec![("guide".to_string(), 1.0)];
+        vector.extend((1..21).map(|n| (format!("vector-{n}"), 0.8)));
+        vector.push(("catalogue".into(), 0.7));
+        let lists = [keyword, vector];
+        assert_eq!(rrf(&lists)[0].0, "catalogue");
+        assert_eq!(rank_hybrid(&lists, &merged)[0].0, "guide");
     }
 
     #[test]
@@ -1448,7 +1489,7 @@ mod tests {
 
     /// Give each hit an address that sorts in (source, rank) order.
     fn item(raw: f32, coverage: f32, addr: String) -> KwItem {
-        KwItem { addr, raw, coverage, title_cov: coverage, priority: LexicalMatch::Other }
+        KwItem { addr, raw, coverage, title_cov: coverage, priority: LexicalMatch::Other, body_match: PassageMatch::default() }
     }
 
     fn addr(lists: &[Vec<(f32, f32)>]) -> Vec<Vec<KwItem>> {
@@ -1461,6 +1502,32 @@ mod tests {
 
     fn order(m: &[Merged]) -> Vec<(usize, usize)> {
         m.iter().map(|x| (x.si, x.hi)).collect()
+    }
+
+    #[test]
+    fn full_library_coverage_does_not_override_relevance_or_cross_source_ranking() {
+        let lists = vec![
+            vec![
+                item(20.0, 1.0, "library-top".into()),
+                KwItem { body_match: PassageMatch { relevance: 0.45, proximity: 0.9 }, ..item(9.0, 1.0, "library-incidental".into()) },
+            ],
+            vec![item(25.0, 1.0, "epub-treatment".into())],
+        ];
+        let merged = merge_keyword(&lists, 0.5, 0.5, 2);
+        assert_eq!(order(&merged), [(1, 0), (0, 0)]);
+        let fallback = merge_keyword(&lists, 0.5, 0.5, 3);
+        assert_eq!(fallback[2].proximity, 0.0);
+    }
+
+    #[test]
+    fn a_close_body_match_can_meet_the_relevance_cutoff_when_a_title_sets_the_bm25_peak() {
+        let lists = vec![vec![
+            item(20.0, 1.0, "title".into()),
+            KwItem { body_match: PassageMatch { relevance: 0.75, proximity: 1.0 }, ..item(9.0, 1.0, "body".into()) },
+            KwItem { body_match: PassageMatch { relevance: 0.1, proximity: 0.2 }, ..item(9.0, 1.0, "scattered".into()) },
+        ]];
+        let merged = merge_keyword(&lists, 0.5, 0.5, 1);
+        assert_eq!(order(&merged), [(0, 0), (0, 1)]);
     }
 
     #[test]
@@ -1582,7 +1649,7 @@ mod tests {
     }
 
     fn xitem(addr: &str, rel: f32, coverage: f32, title_cov: f32) -> KwItem {
-        KwItem { addr: addr.into(), raw: rel * 100.0, coverage, title_cov, priority: LexicalMatch::Other }
+        KwItem { addr: addr.into(), raw: rel * 100.0, coverage, title_cov, priority: LexicalMatch::Other, body_match: PassageMatch::default() }
     }
 
     /// "Ray Charles": the article named exactly that ranked below its discography and an album (higher BM25 for the repeated

@@ -9,7 +9,7 @@
 //! - The text is the book's own words; only whitespace, hyphenation at line ends and ligatures were touched upstream.
 
 use crate::Element;
-use crate::text::{ends_sentence, join_pair, split_sentences, word_count};
+use crate::text::{dehyphenated_prefix, ends_sentence, join_pair, split_sentences, word_count};
 
 pub const TARGET_WORDS: usize = 200;
 pub const MIN_WORDS: usize = 100;
@@ -23,7 +23,7 @@ pub const TAIL_WORDS: usize = 50;
 /// The chunker's version, recorded in packs.
 pub const CHUNKER_VERSION: u32 = 1;
 /// The PDF pack chunker, with each piece confined to one page.
-pub const PAGE_BOUNDED_CHUNKER_VERSION: u32 = 2;
+pub const PAGE_BOUNDED_CHUNKER_VERSION: u32 = 3;
 
 /// One piece of a document.
 #[derive(Debug, Clone, PartialEq)]
@@ -184,6 +184,31 @@ struct Start {
     inline: String,
 }
 
+type Paragraph = (String, usize, bool, bool);
+
+/// Finish only the split word on the page where it starts. Leave the rest of the paragraph on its own page.
+fn finish_split_word<'a>(previous: Option<&mut Paragraph>, next: &'a Element) -> Option<&'a str> {
+    let Some((left, page, _, false)) = previous else { return None };
+    let Element::Para { text, page: next_page, bullet: false, aside: false } = next else { return None };
+    if page.checked_add(1) != Some(*next_page) {
+        return None;
+    }
+    let right = text.trim_start();
+    let prefix_len = dehyphenated_prefix(left, right)?.len();
+    let end = right.find(char::is_whitespace).unwrap_or(right.len());
+    left.truncate(prefix_len);
+    left.push_str(&right[..end]);
+    Some(right[end..].trim_start())
+}
+
+/// Materialize the headings of a heading-only page in the searchable passage body.
+fn keep_heading_page(page: usize, path: &[String], run: &mut Start, out: &mut Vec<Piece>) {
+    if !run.inline.is_empty() && out.last().is_none_or(|p| p.page != page) {
+        let text = std::mem::take(&mut run.inline);
+        chunk_section(&[(text, page, false, false)], path, 1, out);
+    }
+}
+
 /// Chunk a document's elements (in reading order) into pieces.
 ///
 /// A piece never crosses a heading, except that a piece under 100 words is merged forward into the first piece of the next
@@ -202,12 +227,12 @@ fn chunk_elements(elements: &[Element], page_bounded: bool) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     let mut starts: std::collections::HashMap<usize, Start> = std::collections::HashMap::new();
     let mut stack: Vec<(u8, String)> = Vec::new();
-    let mut paras: Vec<(String, usize, bool, bool)> = Vec::new();
+    let mut paras: Vec<Paragraph> = Vec::new();
     let mut path: Vec<String> = Vec::new();
     let mut run = Start { major: false, inline: String::new() };
     let mut previous_page = None;
     let min_words = if page_bounded { 1 } else { 3 };
-    let mut flush = |paras: &mut Vec<(String, usize, bool, bool)>, path: &[String], run: &mut Start, out: &mut Vec<Piece>| {
+    let mut flush = |paras: &mut Vec<Paragraph>, path: &[String], run: &mut Start, out: &mut Vec<Piece>| {
         let before = out.len();
         chunk_section(paras, path, min_words, out);
         paras.clear();
@@ -217,12 +242,15 @@ fn chunk_elements(elements: &[Element], page_bounded: bool) -> Vec<Piece> {
         }
     };
     for el in elements {
+        let mut remainder = None;
         if page_bounded {
             let page = match el {
                 Element::Heading { page, .. } | Element::Para { page, .. } => *page,
             };
-            if previous_page.is_some_and(|prev| prev != page) {
+            if let Some(prev) = previous_page.filter(|prev| *prev != page) {
+                remainder = finish_split_word(paras.last_mut(), el);
                 flush(&mut paras, &path, &mut run, &mut out);
+                keep_heading_page(prev, &path, &mut run, &mut out);
                 run = Start { major: false, inline: String::new() };
             }
             previous_page = Some(page);
@@ -245,10 +273,18 @@ fn chunk_elements(elements: &[Element], page_bounded: bool) -> Vec<Piece> {
                 run.inline.push_str(text);
                 run.major |= *level <= 2;
             }
-            Element::Para { text, page, bullet, aside } => paras.push((text.clone(), *page, *bullet, *aside)),
+            Element::Para { text, page, bullet, aside } => {
+                let text = remainder.unwrap_or(text);
+                if !page_bounded || !text.trim().is_empty() {
+                    paras.push((text.to_string(), *page, *bullet, *aside));
+                }
+            }
         }
     }
     flush(&mut paras, &path, &mut run, &mut out);
+    if let Some(page) = previous_page {
+        keep_heading_page(page, &path, &mut run, &mut out);
+    }
     merge_small(out, &starts, page_bounded)
 }
 
@@ -282,6 +318,32 @@ fn merge_small(pieces: Vec<Piece>, starts: &std::collections::HashMap<usize, Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_bounded_pieces_keep_split_words_and_standalone_headings_searchable() {
+        let body = |page, text: &str| Element::Para { text: text.into(), page, bullet: false, aside: false };
+        let elements = [
+            body(3, "Follow the procedure for decon-"),
+            body(4, "tamination before removing the suit."),
+            Element::Heading { level: 3, text: "Inspection schedule".into(), page: 5 },
+            body(6, "Check the straps before the next use."),
+            body(7, "This foot-"),
+            body(9, "note starts after a missing page."),
+            Element::Heading { level: 2, text: "Appendix".into(), page: 10 },
+        ];
+        let pieces = chunk_with_page_boundaries(&elements);
+        let pages: Vec<_> = pieces.iter().map(|p| (p.page, p.page_end, p.text.as_str())).collect();
+        assert_eq!(pages, [
+            (3, 3, "Follow the procedure for decontamination"),
+            (4, 4, "before removing the suit."),
+            (5, 5, "Inspection schedule"),
+            (6, 6, "Check the straps before the next use."),
+            (7, 7, "This foot-"),
+            (9, 9, "note starts after a missing page."),
+            (10, 10, "Appendix"),
+        ]);
+        assert_eq!(pieces[3].heading_path, ["Inspection schedule"]);
+    }
 
     fn sentence(i: usize, words: usize) -> String {
         let mut s = format!("S{i}");

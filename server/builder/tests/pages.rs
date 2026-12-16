@@ -6,7 +6,7 @@ mod common;
 use cache_builder::build::{build_pack, pages_of, BuildOptions};
 use cache_builder::embed::FakeEmbedder;
 use cache_builder::extract::extract_pdf;
-use cache_builder::layout::{layout, LAYOUT_VERSION};
+use cache_builder::layout::{layout_for_library, LAYOUT_VERSION};
 use cache_builder::pack::{pack_bytes, read_header, read_pack, read_pack_bytes, write_pack, Pack, Tool};
 use cache_builder::pagewriter::{build_pack_from_pages, normalize_pages, pages_json, parse_pages, BlockKind, PageBlock, PageIn, PagesSource, TextSource};
 use common::*;
@@ -65,10 +65,28 @@ fn pdf_pack(pdf: &[u8]) -> Pack {
     build_pack(pdf, &BuildOptions::new("book.pdf", STAMP), &FakeEmbedder).expect("build").0
 }
 
+#[test]
+fn pdf_builder_keeps_split_words_and_sparse_heading_pages() {
+    let mut a = Page::new();
+    a.line(45.0, 50.0, 10.0, Font::Regular, "Wear the suit during decon-");
+    let mut b = Page::new();
+    b.line(45.0, 50.0, 10.0, Font::Regular, "tamination. Then check all equipment for damage.");
+    let mut c = Page::new();
+    c.line(45.0, 50.0, 22.0, Font::Bold, "Inspection");
+    let mut d = Page::new();
+    d.line(45.0, 50.0, 10.0, Font::Regular, "Check the straps before the next use.");
+    let pdf = make_pdf(&[a, b, c, d], Some("Field handbook"));
+    let pack = pdf_pack(&pdf);
+    assert!(pack.pieces.iter().any(|p| p.pdf_page == Some(1) && p.text.contains("decontamination")), "{:?}", pack.pieces);
+    assert!(pack.pieces.iter().any(|p| p.pdf_page == Some(3) && p.text == "Inspection"), "{:?}", pack.pieces);
+    assert!(pack.pieces.iter().all(|p| p.pdf_page_end.is_none() || p.pdf_page == p.pdf_page_end));
+    same_pack_from_pages(&pdf);
+}
+
 /// The pages the layout step makes of the PDF, through JSON and back (what `cache-build pages` writes and `pack` reads).
 fn dumped(pdf: &[u8]) -> (PagesSource, Vec<PageIn>) {
     let ext = extract_pdf(pdf).unwrap();
-    let lay = layout(&ext);
+    let lay = layout_for_library(&ext);
     let (src, pages) = pages_of(&ext, &lay, pdf, "book.pdf");
     let mut back = parse_pages(&pages_json(&pages).unwrap()).unwrap();
     assert_eq!(back, pages, "pages.json round-trips");

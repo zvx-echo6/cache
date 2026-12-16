@@ -503,7 +503,7 @@ fn cmd_pages(a: &Args) -> i32 {
             return 1;
         }
     };
-    let lay = cache_builder::layout::layout(&ext);
+    let lay = cache_builder::layout::layout_for_library(&ext);
     let name = PathBuf::from(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
     let (_, pages) = cache_builder::build::pages_of(&ext, &lay, &bytes, &name);
     match pagewriter::pages_json(&pages).and_then(|t| std::fs::write(&out, t).map_err(|e| cache_builder::Error::ctx(&format!("writing {out}"), e))) {

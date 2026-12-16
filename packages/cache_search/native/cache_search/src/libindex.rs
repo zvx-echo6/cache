@@ -20,15 +20,16 @@ use crate::index::{
 };
 use crate::library::{open_shard_for_scroll, resolve_settings};
 use crate::qbuild;
-use crate::search::top_deterministic;
+use crate::search::{top_deterministic, ScoredDoc};
 use edge::{EdgeShardRead, PointId, ScrollRequest, WithVector};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, TermSetQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, TermSetQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, STORED, STRING};
-use tantivy::{doc, Index, IndexReader, TantivyDocument, Term};
+use tantivy::tokenizer::TextAnalyzer;
+use tantivy::{doc, Index, IndexReader, Searcher, TantivyDocument, Term};
 
 /// Points per scroll page.
 const BATCH: usize = 1000;
@@ -103,14 +104,68 @@ impl LibOpenIndex {
 pub struct KwHit {
     pub point_id: String,
     pub raw: f32,
-    /// Fraction of distinct query terms present in the title or body.
+    /// Fraction of analyzed query tokens present in the title or body.
     pub coverage: f32,
+    /// BM25 from the body alone, when it contains all analyzed query tokens.
+    pub body_raw: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PassageMatch {
+    /// Body-only BM25 relative to the best body score, scaled by proximity.
+    pub relevance: f64,
+    /// Ordered token proximity in the passage body.
+    pub proximity: f64,
+}
+
+/// Ordered proximity in the analyzed passage body. The device indexes store body frequencies, so measure
+/// positions from the text of the bounded candidate set. This also works with existing keyword snapshots.
+pub(crate) struct PassageProximity {
+    analyzer: TextAnalyzer,
+    terms: HashMap<String, Vec<usize>>,
+    starts: Vec<Option<usize>>,
+}
+
+impl PassageProximity {
+    pub(crate) fn new(oi: &LibOpenIndex, query: &str) -> Option<Self> {
+        let mut analyzer = oi.index.tokenizers().get(ANALYZER)?;
+        let mut terms: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut len = 0;
+        analyzer.token_stream(query).process(&mut |token| {
+            terms.entry(token.text.clone()).or_default().push(len);
+            len += 1;
+        });
+        (len >= 2).then(|| Self { analyzer, terms, starts: vec![None; len] })
+    }
+
+    pub(crate) fn measure(&mut self, text: &str) -> f64 {
+        self.starts.fill(None);
+        let last = self.starts.len() - 1;
+        let mut smallest_gap = usize::MAX;
+        let mut stream = self.analyzer.token_stream(cap_bytes(text, MAX_BODY_BYTES));
+        while smallest_gap != 0 && stream.advance() {
+            let t = stream.token();
+            let Some(positions) = self.terms.get(&t.text) else { continue };
+            // Traverse repeated tokens backwards so a single occurrence cannot fill two query positions.
+            for &i in positions.iter().rev() {
+                if i == 0 {
+                    self.starts[0] = Some(t.position);
+                } else if let Some(start) = self.starts[i - 1] {
+                    self.starts[i] = Some(start);
+                    if i == last {
+                        smallest_gap = smallest_gap.min(t.position - start - last);
+                    }
+                }
+            }
+        }
+        if smallest_gap == usize::MAX { 0.0 } else { 1.0 / (1.0 + smallest_gap as f64) }
+    }
 }
 
 /// BM25 over title (boosted 2x, as for ZIMs) and body. The query is built by `qbuild` (not Tantivy's `QueryParser`), so a
 /// word like "COVID-19" or "don't" matches the body too, which has no positions; the title, which has them, also asks for
-/// the exact phrase. Reserve candidate slots for passages that cover every query token before filling from the broader
-/// BM25 results. A high-scoring partial match can otherwise displace a complete match before coverage is measured.
+/// the exact phrase. In multi-token searches, also consider passages containing every query token in the body.
+/// Keep the original BM25 candidates so both can compete in the normal relevance merge.
 pub fn keyword_hits(oi: &LibOpenIndex, query: &str, candidates: usize) -> Result<(Vec<KwHit>, usize)> {
     keyword_candidates(oi, query, candidates, &[])
 }
@@ -127,36 +182,70 @@ pub(crate) fn keyword_candidates(oi: &LibOpenIndex, query: &str, candidates: usi
     let fields = [oi.fields.title, oi.fields.body];
     let mut hits: Vec<_> = top
         .into_iter()
-        .map(|(raw, addr, point_id)| KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields) })
+        .map(|(raw, addr, point_id)| KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields), body_raw: None })
         .collect();
-    if count > hits.len() && hits.iter().any(|hit| hit.coverage < 1.0) {
-        if let Some(full_query) = plan.full_coverage_query(&query_fields) {
-            let (complete, _) = top_deterministic(&searcher, &full_query, candidates, oi.fields.point_id)
-                .map_err(|e| Error::io(format!("tantivy: {e}")))?;
-            hits.retain(|hit| hit.coverage < 1.0);
-            hits = complete.into_iter().map(|(raw, _, point_id)| KwHit { point_id, raw, coverage: 1.0 })
-                .chain(hits).take(candidates).collect();
-        }
+    if count == 0 {
+        return Ok((hits, count));
     }
     if !dense_ids.is_empty() && count > hits.len() {
-        let seen: HashSet<&str> = hits.iter().map(|hit| hit.point_id.as_str()).collect();
-        let missing: Vec<_> = dense_ids.iter().copied().filter(|id| !seen.contains(id))
-            .map(|id| Term::from_field_text(oi.fields.point_id, id)).collect();
-        if !missing.is_empty() {
-            let limit = missing.len();
-            let filter = TermSetQuery::new(missing);
-            let within = BooleanQuery::new(vec![
-                (Occur::Must, plan.query.box_clone()),
-                (Occur::Must, Box::new(BoostQuery::new(Box::new(filter), 0.0))),
-            ]);
-            if let Ok((extra, _)) = top_deterministic(&searcher, &within, limit, oi.fields.point_id) {
-                hits.extend(extra.into_iter().map(|(raw, addr, point_id)| {
-                    KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields) }
-                }));
-            }
+        let seen: HashSet<_> = hits.iter().map(|h| h.point_id.as_str()).collect();
+        let missing = dense_ids.iter().copied().filter(|id| !seen.contains(id));
+        if let Ok(extra) = score_points(&searcher, &*plan.query, oi.fields.point_id, missing) {
+            hits.extend(extra.into_iter().map(|(raw, addr, point_id)| {
+                KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields), body_raw: None }
+            }));
         }
     }
+    if let Some(body_hits) = body_matches(oi, &searcher, query, candidates, &hits)? {
+        let mut original: HashMap<_, _> = hits.iter_mut().map(|hit| (hit.point_id.clone(), hit)).collect();
+        let mut extra = Vec::new();
+        for (raw, _, point_id) in body_hits {
+            if let Some(hit) = original.get_mut(&point_id) {
+                hit.body_raw = Some(raw);
+            } else {
+                // Body BM25 is also a lower bound on the combined score outside the primary window.
+                extra.push(KwHit { point_id, raw, coverage: 1.0, body_raw: Some(raw) });
+            }
+        }
+        hits.extend(extra);
+    }
     Ok((hits, count))
+}
+
+/// Measure body relevance against the strongest body matches. A boost from a book title is evidence
+/// about that title and should not move the body relevance cutoff for the whole Library.
+fn body_matches(
+    oi: &LibOpenIndex, searcher: &Searcher, query: &str, candidates: usize, hits: &[KwHit],
+) -> Result<Option<Vec<ScoredDoc>>> {
+    let fields = [(oi.fields.body, 1.0)];
+    let plan = qbuild::build(&oi.index, &fields, query)?;
+    let Some(complete) = plan.full_coverage_query(&fields) else { return Ok(None) };
+    let (mut top, count) = top_deterministic(searcher, &complete, candidates, oi.fields.point_id)
+        .map_err(|e| Error::io(format!("tantivy: {e}")))?;
+    if count > top.len() {
+        let seen: HashSet<_> = top.iter().map(|(_, _, id)| id.as_str()).collect();
+        let missing = hits.iter().filter(|h| h.coverage == 1.0 && !seen.contains(h.point_id.as_str())).map(|h| h.point_id.as_str());
+        if let Ok(extra) = score_points(searcher, &complete, oi.fields.point_id, missing) {
+            top.extend(extra);
+        }
+    }
+    Ok(Some(top))
+}
+
+fn score_points<'a>(
+    searcher: &Searcher, query: &dyn Query, id_field: Field, ids: impl Iterator<Item = &'a str>,
+) -> tantivy::Result<Vec<ScoredDoc>> {
+    let ids: Vec<_> = ids.map(|id| Term::from_field_text(id_field, id)).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = ids.len();
+    let filter = TermSetQuery::new(ids);
+    let within = BooleanQuery::new(vec![
+        (Occur::Must, query.box_clone()),
+        (Occur::Must, Box::new(BoostQuery::new(Box::new(filter), 0.0))),
+    ]);
+    top_deterministic(searcher, &within, limit, id_field).map(|(top, _)| top)
 }
 
 pub struct LibBuildParams<'a> {
@@ -591,9 +680,24 @@ mod tests {
             ("optics", "Mirror", "Mirror finishes and decorative mirror mounting."),
             (TARGET, "Field Handbook", &body),
         ]);
-        let best = |query| keyword_hits(&oi, query, 1).unwrap().0.into_iter().next().unwrap().point_id;
-        assert_eq!(best("Use a signal mirror to aim reflected sunlight at a distant aircraft"), TARGET);
-        assert_eq!(best("signal mirror"), TARGET);
+        let matched = |query| keyword_hits(&oi, query, 1).unwrap().0;
+        assert_eq!(matched("Use a signal mirror to aim reflected sunlight at a distant aircraft")[0].point_id, TARGET);
+        let short = matched("signal mirror");
+        assert_eq!(short.len(), 2, "keep the original BM25 candidate");
+        assert!(short.iter().any(|h| h.point_id == TARGET && h.coverage == 1.0));
+        drop(oi);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn passage_proximity_requires_an_ordered_span_and_counts_repeated_query_terms() {
+        let (dir, oi) = two_point_index("proximity");
+        let mut query = PassageProximity::new(&oi, "Mirror signal mirror").unwrap();
+        assert_eq!(query.measure("mirror signal"), 0.0);
+        assert_eq!(query.measure("Mirror, signal, then mirror."), 0.5);
+        assert_eq!(query.measure("Let the mirror signal. Mirrors can be used again."), 1.0);
+        assert_eq!(query.measure("A mirror in this sentence is used to signal with the mirror."), 1.0 / 9.0);
+        assert!(PassageProximity::new(&oi, "mirror").is_none());
         drop(oi);
         let _ = std::fs::remove_dir_all(dir);
     }
