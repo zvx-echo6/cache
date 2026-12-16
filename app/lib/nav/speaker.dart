@@ -1,12 +1,11 @@
 import 'dart:async';
-import 'dart:collection';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import '../platform.dart' as plat;
 import '../platform/app_log.dart';
 
-/// Speaks the guidance prompts. The real one is the phone's own text-to-speech (flutter_tts: Android's TextToSpeech and iOS's
-/// AVSpeechSynthesizer), which runs on the phone with the voices it has installed. Tests give a recorder.
+/// Speaks the guidance prompts with the installed system voices. Tests give a recorder.
 abstract class Speaker {
   /// Says [text], after whatever is being said.
   Future<void> speak(String text);
@@ -43,23 +42,23 @@ abstract class IdleSpeaker implements Speaker {
   set onIdle(void Function()? f);
 }
 
-/// flutter_tts. Prompts queue behind each other, the voice ducks other audio like a navigation app's, and nothing is sent
-/// anywhere.
+/// Prompts queue behind each other and use the system's navigation audio settings. The phone bridge carries the native
+/// utterance ID back to Dart. Other platforms use flutter_tts.
 ///
 /// A voice that has stopped moving is cleared before the next prompt: another app taking the audio (an assistant, a call)
-/// can leave the system's synthesizer paused, or holding a prompt it never finishes. flutter_tts then never says a new
-/// prompt: on iOS, speak() on a paused synthesizer only tries to resume the old one, and every new prompt waits behind the
-/// one held. So when the voice was paused, or prompts are waiting and nothing has started or finished for [stuckAfter], the
-/// voice is stopped (which empties it) and the new prompt is said on a clean voice.
+/// can leave the system's synthesizer paused, or holding a prompt it never finishes. When the voice was paused, or prompts
+/// are waiting and nothing has started or finished for [stuckAfter], stop it before sending the next prompt.
 class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
-  FlutterTtsSpeaker({FlutterTts? tts, bool? isIOS, DateTime Function()? clock, this.stuckAfter = const Duration(seconds: 30)})
-      : _tts = tts ?? FlutterTts(),
-        _isIOS = isIOS ?? plat.isIOS,
-        _clock = clock ?? DateTime.now;
+  FlutterTtsSpeaker({MethodChannel? channel, DateTime Function()? clock, this.stuckAfter = const Duration(seconds: 30)})
+      : _channel = channel ?? (plat.isAndroid || plat.isIOS ? const MethodChannel('co.cache/guidance_speech') : null),
+        _clock = clock ?? DateTime.now {
+    if (_channel == null) _legacyTts = FlutterTts();
+  }
 
-  final FlutterTts _tts;
-  final bool _isIOS;
+  final MethodChannel? _channel;
+  FlutterTts? _legacyTts;
   final DateTime Function() _clock;
+  static int _nextUtteranceId = 0;
 
   /// No guidance prompt takes this long to say: prompts waiting with no start or end for this long are held by a voice that
   /// has stopped moving.
@@ -71,12 +70,23 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
   void Function()? onIdle;
 
   /// Prompts handed to the voice and not yet finished, cancelled or failed.
-  final _receipts = Queue<Completer<bool>>();
+  final _receipts = <String, Completer<bool>>{};
   int get _waiting => _receipts.length;
   bool _paused = false;
   DateTime? _moved;
 
   Future<void> _init() => _ready ??= () async {
+        final channel = _channel;
+        if (channel != null) {
+          channel.setMethodCallHandler(_speechEvent);
+          try {
+            await channel.invokeMethod<void>('prepare');
+          } catch (_) {
+            // A failed platform setup is also reported when submitting the prompt.
+          }
+          return;
+        }
+        final tts = _legacyTts!;
         Future<void> tryIt(Future<dynamic> Function() f) async {
           try {
             await f();
@@ -85,35 +95,40 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
           }
         }
 
-        _tts.setStartHandler(() {
-          _paused = false;
-          _moved = _clock();
-        });
-        _tts.setContinueHandler(() {
-          _paused = false;
-          _moved = _clock();
-        });
-        _tts.setCompletionHandler(() => _completeNext(true));
-        _tts.setErrorHandler((_) => _completeNext(false));
-        // A system cancellation belongs to the current utterance. [stop] clears its own receipts before calling the platform.
-        _tts.setCancelHandler(() => _completeNext(false));
-        _tts.setPauseHandler(() => _paused = true);
-        await tryIt(() => _tts.setLanguage('en-US'));
-        await tryIt(() => _tts.setSpeechRate(0.5));
-        await tryIt(() => _tts.setQueueMode(1));
-        if (_isIOS) {
-          await tryIt(() => _tts.setSharedInstance(true));
-          await tryIt(() => _tts.autoStopSharedSession(true));
-          await tryIt(() => _tts.setIosAudioCategory(
-            IosTextToSpeechAudioCategory.playback,
-            [IosTextToSpeechAudioCategoryOptions.duckOthers, IosTextToSpeechAudioCategoryOptions.interruptSpokenAudioAndMixWithOthers],
-            IosTextToSpeechAudioMode.voicePrompt,
-          ));
-        } else {
-          await tryIt(() => _tts.setAudioAttributesForNavigation());
-        }
-        await tryIt(() => _tts.awaitSpeakCompletion(false));
+        tts.setStartHandler(_started);
+        tts.setContinueHandler(_started);
+        tts.setCompletionHandler(() => _completeLegacy(true));
+        tts.setErrorHandler((_) => _completeLegacy(false));
+        tts.setCancelHandler(() => _completeLegacy(false));
+        tts.setPauseHandler(() => _paused = true);
+        await tryIt(() => tts.setLanguage('en-US'));
+        await tryIt(() => tts.setSpeechRate(0.5));
+        await tryIt(() => tts.setQueueMode(1));
+        await tryIt(() => tts.setAudioAttributesForNavigation());
+        await tryIt(() => tts.awaitSpeakCompletion(false));
       }();
+
+  Future<void> _speechEvent(MethodCall call) async {
+    final id = call.arguments;
+    if (id is! String || !_receipts.containsKey(id)) return;
+    switch (call.method) {
+      case 'start':
+      case 'continue':
+        _started();
+      case 'pause':
+        _paused = true;
+      case 'complete':
+        _complete(id, true);
+      case 'cancel':
+      case 'error':
+        _complete(id, false);
+    }
+  }
+
+  void _started() {
+    _paused = false;
+    _moved = _clock();
+  }
 
   bool get _stuck {
     if (_paused) return true;
@@ -121,9 +136,14 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
     return _waiting > 0 && moved != null && _clock().difference(moved) >= stuckAfter;
   }
 
-  void _completeNext(bool spoken) {
-    if (_receipts.isEmpty) return;
-    _receipts.removeFirst().complete(spoken);
+  void _completeLegacy(bool spoken) {
+    if (_receipts.isNotEmpty) _complete(_receipts.keys.first, spoken);
+  }
+
+  void _complete(String id, bool spoken) {
+    final receipt = _receipts.remove(id);
+    if (receipt == null) return;
+    receipt.complete(spoken);
     _paused = false;
     _moved = _clock();
     if (_receipts.isEmpty) onIdle?.call();
@@ -161,22 +181,26 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
       // A timed utterance can go stale while the system is still playing an earlier prompt.
       while (_receipts.isNotEmpty) {
         try {
-          await _receipts.last.future.timeout(stuckAfter);
+          await _receipts.values.last.future.timeout(stuckAfter);
         } on TimeoutException {
           return null;
         }
         if (epoch != _speechEpoch || !isCurrent()) return null;
       }
     }
+    final id = (++_nextUtteranceId).toString();
     final receipt = Completer<bool>();
-    _receipts.addLast(receipt);
+    _receipts[id] = receipt;
     // A voice that was idle starts its count of time now.
     if (_waiting == 1 || _moved == null) _moved = _clock();
     try {
-      final accepted = await _tts.speak(text);
-      if (accepted == 0 && _receipts.remove(receipt)) receipt.complete(false);
+      final channel = _channel;
+      final accepted = channel == null
+          ? await _legacyTts!.speak(text) != 0
+          : await channel.invokeMethod<bool>('speak', {'id': id, 'text': text}) == true;
+      if (!accepted) _receipts.remove(id)?.complete(false);
     } catch (_) {
-      if (_receipts.remove(receipt)) receipt.complete(false);
+      _receipts.remove(id)?.complete(false);
     }
     return receipt;
   }
@@ -184,13 +208,19 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
   @override
   Future<void> stop() async {
     _speechEpoch++;
-    while (_receipts.isNotEmpty) {
-      _receipts.removeFirst().complete(false);
+    for (final receipt in _receipts.values) {
+      receipt.complete(false);
     }
+    _receipts.clear();
     _paused = false;
     _moved = _clock();
     try {
-      await _tts.stop();
+      final channel = _channel;
+      if (channel == null) {
+        await _legacyTts!.stop();
+      } else {
+        await channel.invokeMethod<void>('stop');
+      }
     } catch (_) {}
   }
 }

@@ -4,84 +4,83 @@ import 'dart:io';
 import 'package:cache/nav/speaker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_tts/flutter_tts.dart';
 
-class RecordingTts extends FlutterTts {
+class RecordingTts {
+  static const channel = MethodChannel('co.cache/guidance_speech');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final events = <String>[];
+  final ids = <String>[];
   Future<void>? initGate;
-  @override
-  Future<dynamic> setLanguage(String language) async {
-    await initGate;
+
+  Future<Object?> handle(MethodCall call) async {
+    if (call.method == 'speak') {
+      final args = call.arguments as Map;
+      ids.add(args['id'] as String);
+      events.add('speak:${args['text']}');
+      return true;
+    }
+    events.add(call.method);
+    if (call.method == 'prepare') await initGate;
+    return null;
   }
-  @override
-  Future<dynamic> setSharedInstance(bool value) async => events.add('shared:$value');
-  @override
-  Future<dynamic> autoStopSharedSession(bool value) async => events.add('autoStop:$value');
-  @override
-  Future<dynamic> setIosAudioCategory(IosTextToSpeechAudioCategory category,
-      List<IosTextToSpeechAudioCategoryOptions> options,
-      [IosTextToSpeechAudioMode mode = IosTextToSpeechAudioMode.defaultMode]) async {
-    expect(category, IosTextToSpeechAudioCategory.playback);
-    expect(mode, IosTextToSpeechAudioMode.voicePrompt);
-    expect(options, contains(IosTextToSpeechAudioCategoryOptions.duckOthers));
-    expect(options, contains(IosTextToSpeechAudioCategoryOptions.interruptSpokenAudioAndMixWithOthers));
-    events.add('iosAudio');
-  }
-  @override
-  Future<dynamic> setAudioAttributesForNavigation() async => events.add('androidAudio');
-  @override
-  Future<dynamic> speak(String text, {bool focus = false}) async => events.add('speak:$text');
-  @override
-  Future<dynamic> stop() async => events.add('stop');
+
+  Future<void> emit(String method, int utterance) => messenger.handlePlatformMessage(
+    channel.name,
+    const StandardMethodCodec().encodeMethodCall(MethodCall(method, ids[utterance])),
+    (_) {},
+  );
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late RecordingTts tts;
+  late FlutterTtsSpeaker speaker;
+
   setUp(() {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-      const MethodChannel('flutter_tts'), (_) async => 1,
-    );
+    tts = RecordingTts();
+    speaker = FlutterTtsSpeaker(channel: RecordingTts.channel);
+    tts.messenger.setMockMethodCallHandler(RecordingTts.channel, tts.handle);
   });
+
   tearDown(() {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-      const MethodChannel('flutter_tts'), null,
-    );
+    tts.messenger.setMockMethodCallHandler(RecordingTts.channel, null);
+    RecordingTts.channel.setMethodCallHandler(null);
   });
-  test('iOS voice prompts configure lock-screen playback before speaking, only once', () async {
-    final tts = RecordingTts();
-    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: true);
+
+  test('system speech prepares once before queueing prompts and can stop them', () async {
     await speaker.speak('Turn left');
     await speaker.speak('Then turn right');
     await speaker.stop();
-    expect(tts.events, ['shared:true', 'autoStop:true', 'iosAudio', 'speak:Turn left', 'speak:Then turn right', 'stop']);
+    expect(tts.events, ['prepare', 'speak:Turn left', 'speak:Then turn right', 'stop']);
   });
-  test('Android keeps navigation audio attributes and never configures the iOS session', () async {
-    final tts = RecordingTts();
-    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
-    await speaker.speak('Turn left');
-    expect(tts.events, ['androidAudio', 'speak:Turn left']);
+
+  test('the phone bridges configure the system navigation audio session', () {
+    final ios = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+    expect(ios, contains('setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])'));
+    const androidPath = 'android/app/src/main/kotlin/com/happylittlellc/cache/GuidanceSpeech.kt';
+    final android = File(androidPath).readAsStringSync();
+    expect(android, contains('USAGE_ASSISTANCE_NAVIGATION_GUIDANCE'));
+    expect(android, contains('CONTENT_TYPE_SPEECH'));
+    expect(android, contains('TextToSpeech.QUEUE_ADD'));
   });
 
   test('stopping during the system voice setup discards old speech', () async {
     final ready = Completer<void>();
-    final tts = RecordingTts()..initGate = ready.future;
-    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
+    tts.initGate = ready.future;
     final old = speaker.speak('Old turn');
     await speaker.stop();
     ready.complete();
     await old;
     await speaker.speak('New turn');
-    expect(tts.events.where((e) => e.startsWith('speak:') || e == 'stop'), ['stop', 'speak:New turn']);
+    expect(tts.events, ['prepare', 'stop', 'speak:New turn']);
   });
 
   test('tracked TTS reports playback completion and a stop separately', () async {
-    final tts = RecordingTts();
-    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
     await speaker.speak('Opening');
     final first = speaker.speakTracked('Left turn');
     await Future<void>.delayed(Duration.zero);
-    tts.completionHandler!(); // Opening.
-    tts.completionHandler!(); // Left turn.
+    await tts.emit('complete', 0);
+    await tts.emit('complete', 1);
     expect(await first, isTrue);
     final second = speaker.speakTracked('Right turn');
     await Future<void>.delayed(Duration.zero);
@@ -90,51 +89,71 @@ void main() {
   });
 
   test('a system cancellation completes only the cancelled utterance receipt', () async {
-    final tts = RecordingTts();
-    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: true);
     var idle = 0;
     speaker.onIdle = () => idle++;
     final cancelled = speaker.speakTracked('Left turn');
     final completed = speaker.speakTracked('Right turn');
     await Future<void>.delayed(Duration.zero);
-    tts.startHandler!();
-    tts.cancelHandler!();
+    await tts.emit('start', 0);
+    await tts.emit('cancel', 0);
     expect(await cancelled.timeout(const Duration(milliseconds: 200)), isFalse);
     expect(idle, 0);
-    tts.startHandler!();
-    tts.completionHandler!();
+    await tts.emit('start', 1);
+    await tts.emit('complete', 1);
     expect(await completed.timeout(const Duration(milliseconds: 200)), isTrue);
     expect(idle, 1);
   });
 
+  for (final oldCount in [1, 3]) {
+    test('a late cancel from a flush of $oldCount utterances leaves the next receipt intact', () async {
+      var idle = 0;
+      speaker.onIdle = () => idle++;
+      final flushed = [for (var i = 0; i < oldCount; i++) speaker.speakTracked('Turn right')];
+      await Future<void>.delayed(Duration.zero);
+      await tts.emit('start', 0);
+      await speaker.stop();
+      expect(await Future.wait(flushed), everyElement(isFalse));
+
+      final next = speaker.speakTracked('Turn right');
+      await Future<void>.delayed(Duration.zero);
+      expect(tts.ids.toSet(), hasLength(oldCount + 1));
+      await tts.emit('start', oldCount);
+      // An engine can still report a flushed utterance after the new one has started.
+      for (var i = oldCount - 1; i >= 0; i--) {
+        await tts.emit('cancel', i);
+      }
+      await tts.emit('complete', 0);
+      expect(idle, 0);
+
+      await tts.emit('complete', oldCount);
+      expect(await next.timeout(const Duration(milliseconds: 200)), isTrue);
+      expect(idle, 1);
+    });
+  }
+
   test('a tracked offer is checked again before it enters the system TTS queue', () async {
-    final tts = RecordingTts();
-    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
     await speaker.speak('Opening');
     var visible = true;
     final offer = speaker.speakTracked('Route offer', isCurrent: () => visible);
     await Future<void>.delayed(Duration.zero);
     visible = false;
-    tts.completionHandler!();
+    await tts.emit('complete', 0);
     expect(await offer, isFalse);
     expect(tts.events, isNot(contains('speak:Route offer')));
   });
 
-  group('another app took the audio: the voice is cleared before the next prompt, only when it has stopped moving', () {
+  group('another app took the audio: clear the voice only when it has stopped moving', () {
     late DateTime now;
-    late RecordingTts tts;
-    late FlutterTtsSpeaker speaker;
     List<String> said() => [for (final e in tts.events) if (e.startsWith('speak:') || e == 'stop') e];
     setUp(() {
       now = DateTime(2026, 11, 14, 12);
-      tts = RecordingTts();
-      speaker = FlutterTtsSpeaker(tts: tts, isIOS: true, clock: () => now);
+      speaker = FlutterTtsSpeaker(channel: RecordingTts.channel, clock: () => now);
     });
 
-    test('a voice left paused (iOS pauses it for another app) is stopped, and the new prompt said', () async {
+    test('a paused voice is stopped before the new prompt', () async {
       await speaker.speak('Turn left');
-      tts.startHandler!();
-      tts.pauseHandler!();
+      await tts.emit('start', 0);
+      await tts.emit('pause', 0);
       now = now.add(const Duration(seconds: 2));
       await speaker.speak('Then turn right');
       expect(said(), ['speak:Turn left', 'stop', 'speak:Then turn right']);
@@ -145,37 +164,37 @@ void main() {
       now = now.add(const Duration(seconds: 31));
       await speaker.speak('Then turn right');
       expect(said(), ['speak:Turn left', 'stop', 'speak:Then turn right']);
-      tts.startHandler!();
-      tts.completionHandler!();
+      await tts.emit('start', 1);
+      await tts.emit('complete', 1);
       now = now.add(const Duration(minutes: 5));
       await speaker.speak('Arrived');
       expect(said(), ['speak:Turn left', 'stop', 'speak:Then turn right', 'speak:Arrived']);
     });
 
-    test('the voice says when it has said the last prompt it was given, not before', () async {
+    test('the voice says when it has said the last prompt it was given', () async {
       var idle = 0;
       speaker.onIdle = () => idle++;
       await speaker.speak('Turn left');
       await speaker.speak('Then turn right');
-      tts.startHandler!();
-      tts.completionHandler!();
+      await tts.emit('start', 0);
+      await tts.emit('complete', 0);
       expect(idle, 0, reason: 'one prompt is still to be said');
-      tts.startHandler!();
-      tts.completionHandler!();
+      await tts.emit('start', 1);
+      await tts.emit('complete', 1);
       expect(idle, 1);
       await speaker.speak('Arrived');
-      tts.errorHandler!('failed');
+      await tts.emit('error', 2);
       expect(idle, 2, reason: 'a prompt that failed is done with too');
     });
 
-    test('a voice that is moving is never cut: a prompt queued while one plays, or long after the last one finished', () async {
+    test('a voice that is moving is never cut', () async {
       await speaker.speak('Turn left');
-      tts.startHandler!();
+      await tts.emit('start', 0);
       now = now.add(const Duration(seconds: 10));
       await speaker.speak('Then turn right');
-      tts.completionHandler!();
-      tts.startHandler!();
-      tts.completionHandler!();
+      await tts.emit('complete', 0);
+      await tts.emit('start', 1);
+      await tts.emit('complete', 1);
       now = now.add(const Duration(minutes: 10));
       await speaker.speak('Arrived');
       expect(said(), ['speak:Turn left', 'speak:Then turn right', 'speak:Arrived']);
