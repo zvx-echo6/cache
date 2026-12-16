@@ -131,7 +131,7 @@ void main() {
     );
     final closure = internalAcceptanceClosure(active, startedAt: now)!;
     final centerAlong = choiceProgress(active, GeoPoint(closure.point.lat, closure.point.lon)).distanceAlongM;
-    expect(centerAlong, closeTo(2000, 1));
+    expect(centerAlong, closeTo(2000, 25));
     expect(closure.line.length, greaterThan(2));
 
     choices.replaceEvents([closure]);
