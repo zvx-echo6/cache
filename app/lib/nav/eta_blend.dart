@@ -12,7 +12,8 @@ import 'dart:math' as math;
 ///   follows a new pace over minutes, not at one fix.
 /// - Stopped (under [movingMps] along the route since the last fix: a red light, a queue), the time left stays as it is; the
 ///   arrival clock, worked out from the fix's moment, moves later as the clock runs.
-/// - Moving, the time left never falls faster than the clock, nor rises faster than it, so the minutes shown never jump.
+/// - Moving, the time left can rise by at most the elapsed time. When the estimate is too high, it counts down and gradually
+///   corrects the excess to converge on the measured pace.
 /// - A new plan (a new route, a re-route, a fresh start) starts it again ([reset]); so does arrival.
 ///
 /// The result is seconds; the phone and both cars show it through the one rounding rule (units.dart, shownMinutes).
@@ -90,6 +91,7 @@ class EtaBlend {
       }
     }
     if (moving) {
+      final alpha = 1 - math.exp(-dt / (settle.inMilliseconds / 1000));
       var secs = 0.0, planDriven = 0.0;
       for (final (_, s, p) in _samples) {
         secs += s;
@@ -97,9 +99,14 @@ class EtaBlend {
       }
       if (planDriven > 0) {
         final measured = (secs / planDriven).clamp(minRatio, maxRatio).toDouble();
-        _ratio += (measured - _ratio) * (1 - math.exp(-dt / (settle.inMilliseconds / 1000)));
+        _ratio += (measured - _ratio) * alpha;
       }
-      _left = (plan * _ratio).clamp(_left - dt, _left + dt).toDouble();
+      final target = plan * _ratio;
+      final countdown = _left - dt;
+      // Counting down at the clock rate alone preserves any existing overestimate when the target falls at the same rate.
+      _left = target < countdown
+          ? countdown + (target - countdown) * alpha
+          : math.min(target, _left + dt);
     }
     if (_left < 0) _left = 0;
     _lastAt = at;
