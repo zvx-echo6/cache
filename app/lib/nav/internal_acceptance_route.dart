@@ -46,6 +46,12 @@ RoadEvent? internalAcceptanceClosure(MapRoute route, {required DateTime startedA
   final point = _pointAt(line, cumulative, center);
   final start = _pointAt(line, cumulative, before);
   final end = _pointAt(line, cumulative, after);
+  final geometry = <GeoPoint>[
+    start,
+    for (var i = 0; i < line.length; i++)
+      if (cumulative[i] > before && cumulative[i] < after) line[i],
+    end,
+  ];
   final expiresAt = startedAt.add(const Duration(minutes: 15));
   final epoch = startedAt.millisecondsSinceEpoch ~/ 1000;
   return RoadEvent(
@@ -54,7 +60,7 @@ RoadEvent? internalAcceptanceClosure(MapRoute route, {required DateTime startedA
     sourceId: 'internal-acceptance',
     kind: RoadEventKind.closure,
     road: 'Test closure',
-    line: [LL(start.lat, start.lon), LL(end.lat, end.lon)],
+    line: [for (final p in geometry) LL(p.lat, p.lon)],
     point: LL(point.lat, point.lon),
     fullClosure: true,
     startUnix: epoch,

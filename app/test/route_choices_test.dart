@@ -1,5 +1,8 @@
+import 'dart:math' as math;
+
 import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/route_choices.dart';
+import 'package:cache/nav/internal_acceptance_route.dart';
 import 'package:cache/roads/road_event.dart';
 import 'package:cache/roads/road_geo.dart';
 import 'package:cache_search/cache_search.dart';
@@ -95,6 +98,55 @@ void main() {
     expect(evaluate(bypass(), originPosition: accepted, latest: accepted), hasLength(1));
     final tooFarAhead = position(age: const Duration(milliseconds: -2001));
     expect(evaluate(bypass(), originPosition: tooFarAhead, latest: tooFarAhead), isEmpty);
+  });
+
+  test('internal acceptance closure follows a quarter-circle route and matches through choice hazards', () {
+    const arcStartM = 1882.2;
+    const radiusM = 150.0;
+    const arcEndM = arcStartM + radiusM;
+    final activeShape = <GeoPoint>[
+      choicePoint(0),
+      choicePoint(600),
+      choicePoint(arcStartM),
+      for (var i = 1; i <= 8; i++)
+        choicePoint(
+          arcStartM + radiusM * math.cos(-math.pi / 2 + math.pi / 2 * i / 8),
+          radiusM + radiusM * math.sin(-math.pi / 2 + math.pi / 2 * i / 8),
+        ),
+      choicePoint(arcEndM, 2000),
+    ];
+    active = choiceRoute(shape: activeShape);
+    final candidate = choiceRoute(
+      id: 'curved-bypass',
+      road: 'Bypass Road',
+      durationS: 1200,
+      detour: true,
+      shape: [
+        choicePoint(0),
+        choicePoint(600),
+        choicePoint(600, 500),
+        choicePoint(arcEndM, 500),
+        choicePoint(arcEndM, 2000),
+      ],
+    );
+    final closure = internalAcceptanceClosure(active, startedAt: now)!;
+    final centerAlong = choiceProgress(active, GeoPoint(closure.point.lat, closure.point.lon)).distanceAlongM;
+    expect(centerAlong, closeTo(2000, 1));
+    expect(closure.line.length, greaterThan(2));
+
+    choices.replaceEvents([closure]);
+    final origin = position();
+    final offers = choices.evaluate(
+      active: active,
+      reply: candidate,
+      originPosition: origin,
+      latest: origin,
+      origin: RouteChoiceOrigin.overview,
+      requestKey: 'curved-test-closure',
+    );
+    expect(offers, hasLength(1));
+    expect(offers.single.eventId, closure.id);
+    expect(offers.single.reason, RouteChoiceReason.fullClosure);
   });
 
   test('a feed refresh changes the revision for hazards that change, go stale or expire', () {
