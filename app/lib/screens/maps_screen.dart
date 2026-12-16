@@ -584,7 +584,6 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     setState(() {
       _peek = false;
       _spot = null;
-      _swapped = false;
     });
     _pushNav();
     final was = _followBeforePeek;
@@ -598,6 +597,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// The spot last shown, marked on the map as the step card marks a turn (null: none). It goes when the phase changes.
   GeoPoint? _spot;
   NavPhase? _spotPhase;
+  int _mapInteraction = 0;
 
   /// Shows what [NavState.mapShow] asks for, or an area [MapsState.showAreaOnMap] asks for, once the map is ready: from the drive
   /// screen the map comes on first ([_peek]); the camera moves after the frame that lays the map out.
@@ -613,7 +613,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       return;
     }
     _startPeek();
-    if (s.route && _insetOn) _swapped = true;
+    if (s.route) _swapped = false;
+    final interaction = ++_mapInteraction;
     maps.setFollow(FollowMode.free);
     // The view is now the one asked for: a route preview is not fitted again over it.
     _fitTouched = true;
@@ -630,12 +631,27 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       if (s.area != null) {
         _fitArea(c, s.area!);
       } else if (s.route) {
-        if (r != null && !_swapped) _fitWhole(c, r);
+        if (r != null) unawaited(_showWholeRoute(c, r, interaction));
       } else if (s.at != null) {
         _showSpot(s.at!.lat, s.at!.lon);
       }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _showWholeRoute(MapLibreMapController c, MapRoute route, int interaction) async {
+    final check = _peek && nav.guiding && nav.routeChoice == null
+        ? nav.requestRouteChoice(surface: RouteChoiceSurface.phone) : null;
+    await _fitWhole(c, route, candidates: nav.routeComparisonCandidates);
+    if (check == null) return;
+    final offer = (await check).firstOrNull;
+    // Fit a new comparison only while the driver is still looking at the same whole-route map.
+    if (!mounted || !_peek || _swapped || c != _controller || interaction != _mapInteraction ||
+        maps.follow != FollowMode.free || !identical(nav.route, route) ||
+        offer == null || nav.routeChoice?.token != offer.token) {
+      return;
+    }
+    await _fitWhole(c, route, candidates: nav.routeComparisonCandidates);
   }
 
   /// While the drive screen shows, the map comes on the tab instead ([_peek]) until Back; how the map followed is kept for then.
@@ -682,10 +698,10 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, groupsMap: widget.groupsMap, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
 
   /// The whole of [r] in view, clear of what covers the map (any phase: the route fit of the preview is [_fitRoute]).
-  Future<void> _fitWhole(MapLibreMapController c, MapRoute r) async {
+  Future<void> _fitWhole(MapLibreMapController c, MapRoute r, {List<MapRoute> candidates = const []}) async {
     if (r.points.length < 2) return;
     final pad = _fitPaddingFor(r);
-    final b = r.bounds;
+    final b = routeComparisonBounds(r, candidates);
     _camPad = null;
     try {
       await c.animateCamera(
@@ -3253,9 +3269,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   Widget _inset(BuildContext context) {
     final k = context.t;
     final side = _insetSide;
+    final checksRoutes = !_swapped && nav.supportsLiveNavigation && nav.mode == 'drive';
     return Semantics(
       button: true,
-      label: _swapped ? 'Swap to the close-up' : nav.supportsLiveNavigation ? 'Routes, swap to the whole route' : 'Swap to the whole route',
+      label: _swapped ? 'Swap to the close-up' : 'Swap to the whole route',
+      hint: checksRoutes ? 'Checks for an alternative route' : null,
       child: GestureDetector(
         key: const ValueKey('route-inset'),
         behavior: HitTestBehavior.opaque,
@@ -3291,7 +3309,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
                       child: Icon(Icons.open_in_full, size: 14, color: k.text),
                     ),
                   ),
-                  if (!_swapped && nav.supportsLiveNavigation && nav.mode == 'drive')
+                  if (checksRoutes)
                     Positioned(
                       left: 5, bottom: 5,
                       child: ExcludeSemantics(
@@ -3489,8 +3507,12 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
               return Listener(
               behavior: HitTestBehavior.translucent,
               // A finger moving on the map while it follows the phone means the user wants to look elsewhere.
-              onPointerSignal: (_) => _foldCredits(),
+              onPointerSignal: (_) {
+                _mapInteraction++;
+                _foldCredits();
+              },
               onPointerDown: (e) {
+                _mapInteraction++;
                 // A finger or a mouse button on the map (a tap, a pan, the start of a pinch): the credit line folds to the (i).
                 _foldCredits();
                 // The ring is drawn inside the Stack, so its centre is kept in the Stack's own coordinates (not the screen's, which a

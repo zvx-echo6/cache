@@ -869,7 +869,6 @@ class NavState extends ChangeNotifier {
     _mapShow = const MapShow(route: true);
     notifyListeners();
     requestMap();
-    if (guiding) unawaited(requestRouteChoice(surface: RouteChoiceSurface.phone));
   }
 
   /// A place from elsewhere in the app (a saved place's page) on the Maps tab: its card while looking at the map; while a route
