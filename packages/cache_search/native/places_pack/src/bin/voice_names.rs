@@ -39,9 +39,13 @@ fn label_tags(tags: &[(&str,&str)]) -> Vec<(String,String,String)> {
     out
 }
 fn feature(tags: &[(&str,&str)]) -> Option<String> {
-    if tags.iter().any(|(k,v)| (*k=="highway" && !matches!(*v,"services"|"rest_area"|"bus_stop")) || *k=="place" || *k=="amenity" || *k=="tourism" || *k=="natural" || *k=="historic" || *k=="leisure" || *k=="man_made" || *k=="route") {
-        Some(if tags.iter().any(|(k,_)|*k=="highway"||*k=="route") {"road"} else if tags.iter().any(|(k,_)|*k=="place") {"place"} else {"feature"}.into())
-    } else { None }
+    if tags.iter().any(|(k,v)| *k=="type" && *v=="route") && tags.iter().any(|(k,_)|*k=="route") { return Some("route_relation".into()); }
+    if tags.iter().any(|(k,v)| *k=="highway" && !matches!(*v,"services"|"rest_area"|"bus_stop")) { return Some("road".into()); }
+    if tags.iter().any(|(k,_)|*k=="place") { return Some("place".into()); }
+    if tags.iter().any(|(k,_)|*k=="natural") { return Some("natural".into()); }
+    if tags.iter().any(|(k,_)|matches!(*k,"amenity"|"tourism"|"historic"|"leisure"|"man_made")) { return Some("poi".into()); }
+    if tags.iter().any(|(k,_)|*k=="route") { return Some("route_other".into()); }
+    None
 }
 fn extract(pbf:&str,out:&str)->Result<(),String>{
     let mut pos=HashMap::<i64,(f64,f64)>::new();
@@ -177,8 +181,16 @@ mod tests {
         assert_eq!(cells(&[(43.99,-116.5),(44.01,-116.5)]).len(),2);
     }
     #[test]
-    fn route_relations_are_retained_as_roads() {
-        assert_eq!(feature(&[("type","route"),("route","road"),("name","US Route 20")]).as_deref(),Some("road"));
+    fn route_relations_are_counted_separately() {
+        assert_eq!(feature(&[("type","route"),("route","road"),("name","US Route 20")]).as_deref(),Some("route_relation"));
+    }
+    #[test]
+    fn named_features_have_auditable_categories() {
+        assert_eq!(feature(&[("highway","residential")]).as_deref(),Some("road"));
+        assert_eq!(feature(&[("place","city")]).as_deref(),Some("place"));
+        assert_eq!(feature(&[("amenity","hospital")]).as_deref(),Some("poi"));
+        assert_eq!(feature(&[("natural","waterfall")]).as_deref(),Some("natural"));
+        assert_eq!(feature(&[("route","shuttle")]).as_deref(),Some("route_other"));
     }
     #[test]
     fn pack_is_deterministic_and_sorted() {
