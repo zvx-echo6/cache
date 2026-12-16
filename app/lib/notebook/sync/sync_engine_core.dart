@@ -1141,8 +1141,10 @@ class NotebookSyncCore {
                   _ => true,
                 })) {
               if (book != null) {
-                conflicts.add(SyncConflict(entryId: '', kind: ConflictKind.unreadable,
-                    title: 'A notebook named ${book.name} came from another device while a deleted notebook with that name is held', path: f.path));
+                final title = 'A notebook named ${book.name} came from another device while a deleted notebook with that name is held';
+                if (!conflicts.any((c) => c.entryId.isEmpty && c.title == title)) {
+                  conflicts.add(SyncConflict(entryId: '', kind: ConflictKind.unreadable, title: title, path: f.path));
+                }
               }
               continue;
             }
