@@ -1198,6 +1198,14 @@ class _CacheAppState extends State<CacheApp> {
     voiceLevel: maps.voiceLevelForMode,
     hiddenPlaces: VoiceHiddenPlaces(),
     placesBuild: () => regions.placesBuild,
+    routeChoiceData: () {
+      final routing = regions.installedRoutingKey;
+      final core = sources.core;
+      if (routing == null || core == null || !sources.coreReady) return null;
+      return (routing, regions.placesGeneration, core);
+    },
+    routeChoiceDataChanges: Listenable.merge([regions, sources]),
+    onChoiceElevation: (route) => routeElevation.request(route),
   );
   // Guidance's position: the phone's GPS, or the car's test drive along the route (Android Auto's onAutoDriveEnabled).
   // The elevation of the route shown: one for the phone's Maps screen and the car's climb card.
@@ -1792,7 +1800,7 @@ class _CacheAppState extends State<CacheApp> {
 
   void _voiceElevation() {
     final r = nav.route, prof = routeElevation.profile;
-    if (r == null || !nav.guiding || prof == null || routeElevation.loading) return;
+    if (r == null || !nav.guiding || prof == null || !routeElevation.isCompleteFor(r)) return;
     nav.setVoiceElevation(prof, routeM: r.distanceM, key: '${r.routeId}:${identityHashCode(prof)}');
   }
 
