@@ -68,3 +68,58 @@ fn an_older_receiver_ignores_the_inline_field_and_an_older_sender_has_none() {
     let bad = Change { p: "a".into(), c: 1, e: None, i: Some("***".into()) };
     assert!(inline_bytes(&bad).is_none());
 }
+
+#[test]
+fn an_excluded_path_never_uses_a_row_or_inline_budget() {
+    let mut index = Index::default();
+    put(&mut index, "a-excluded", "hidden-hash", 10);
+    put(&mut index, "b-visible", "valid-hash", 11);
+    let index = stamp(&Index::default(), &index);
+    let mut without = index.clone();
+    without.files.remove("a-excluded");
+    let admits = |path: &str, _: &Entry| path == "b-visible";
+    let inline = |path: &str, _: &Entry| {
+        assert_eq!(path, "b-visible");
+        Some(vec![7])
+    };
+    let filtered = diff_page_with(&index, &index.epoch, 0, None, &admits, 1, &inline);
+    let absent = diff_page_with(&without, &without.epoch, 0, None, &all, 1, &inline);
+    assert_eq!(serde_json::to_vec(&filtered).unwrap(), serde_json::to_vec(&absent).unwrap());
+    assert_eq!(filtered.changes[0].p, "b-visible");
+    assert_eq!(inline_bytes(&filtered.changes[0]), Some(vec![7]));
+}
+
+#[test]
+fn a_locally_kept_delete_rebuilds_the_linked_mirror_without_sending_the_path() {
+    use cache_sync::SyncEngine;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("local-only-delete.txt");
+    std::fs::write(&path, b"admitted while live").unwrap();
+    std::fs::File::open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)).unwrap();
+    let cfg = serde_json::from_value(json!({
+        "dir":tmp.path().join("engine"), "local_deletes":{"files":["local-only-delete.txt"]}, "reserve_bytes":0
+    })).unwrap();
+    let engine = SyncEngine::open(cfg).unwrap();
+    let call = |method, args| engine.call(method, &args).unwrap();
+    call("share_add", json!({"id":"files","path":root}));
+    call("test_round", json!({}));
+    let old = call("test_view", json!({"peer":"fixture"}));
+    let share = &old["shares"][0];
+    let prior: Index = serde_json::from_value(share["index"].clone()).unwrap();
+    assert!(prior.files.contains_key("local-only-delete.txt"));
+    std::fs::remove_file(path).unwrap();
+    call("test_round", json!({}));
+
+    let delta = call("test_diff", json!({"peer":"fixture", "ask":{
+        "share":"files", "epoch":prior.epoch, "fp":share["fp"], "c":prior.counter
+    }}));
+    assert_eq!(delta["full"], true);
+    assert!(!delta.to_string().contains("local-only-delete.txt"));
+    let full = call("test_view", json!({"peer":"fixture"}));
+    assert_eq!(full["shares"][0]["index"]["files"], json!({}));
+    engine.close();
+}

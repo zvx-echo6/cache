@@ -45,7 +45,7 @@ fn negotiate(host: &SyncEngine, group: GroupId, peer: PublicKey) {
     let mut query = cursor(group, &head(host, group));
     query["group_sync_versions"] = json!([1]);
     let response: Rosters = serde_json::from_slice(&reply(host, &peer, query)).unwrap();
-    assert_eq!(response.group_sync_versions.as_deref(), Some([1].as_slice()));
+    assert_eq!(response.group_sync_versions.as_deref().and_then(sync_versions), Some(vec![1]));
 }
 
 fn discover(
@@ -132,6 +132,40 @@ fn authorization_checks_the_requested_group_and_current_item_policy() {
         Err(Refused)
     );
     assert_eq!(discover(&host, linked, req, Some(bound)), Err(Refused));
+    host.close();
+}
+
+#[test]
+fn signed_removal_approval_does_not_revoke_access_until_the_roster_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = open(tmp.path(), true);
+    let (member, approver) = (SecretKey::generate(), SecretKey::generate());
+    let group = make_group(&host, &member);
+    admit(&host, group, &approver, [3; 64], Some(&member));
+    let request = request(&host, group, Kind::Library);
+    choose(&host, request.circle);
+    negotiate(&host, group, member.public());
+    let ask = Asker::Member(member.public());
+    let send = Operation::Send(Resource::View);
+    let bound = host.authorize_group_sync(ask, request, send, None).unwrap();
+
+    let approval = {
+        let saved = host.inner.groups.saved.lock().unwrap();
+        let rosters = saved.get(&group).unwrap().chain.rosters();
+        let parent = rosters.last().unwrap();
+        let since = parent.member(&member.public()).unwrap().added_at;
+        let approval = Approval::sign(
+            &approver, group, ApprovalKind::Remove, Some(member.public()), "", since, parent.version, "removal",
+        );
+        let now = now_ms();
+        let remove = PendingOp { by: host.inner.device.public(), t: now, op: Op::Remove(member.public()) };
+        let proposed = apply(parent, &[remove], &[], &host.inner.device, now).unwrap().unwrap();
+        Proofs::of_approval(&approval).check_in(rosters, &proposed.roster).unwrap();
+        approval
+    };
+    assert_eq!(host.authorize_group_sync(ask, request, send, Some(bound)), Ok(bound));
+    remove_now(&host.inner, &json!({"group":hex(&group),"dev":member.public()}), Some(&approval)).unwrap();
+    assert_eq!(host.authorize_group_sync(ask, request, send, Some(bound)), Err(Refused));
     host.close();
 }
 
@@ -227,7 +261,7 @@ fn choice_switch_and_settings_direction_invalidate_work_across_restart() {
     let mut query = cursor(group, &head(&host, group));
     query["group_sync_versions"] = json!([1]);
     let response: Rosters = serde_json::from_slice(&reply(&host, &peer.public(), query)).unwrap();
-    assert!(response.group_sync_versions.is_none());
+    assert_eq!(response.group_sync_versions.as_deref().map(serde_json::value::RawValue::get), Some("null"));
     host.close();
 
     let host = open(tmp.path(), true);

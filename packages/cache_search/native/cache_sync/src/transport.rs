@@ -424,10 +424,18 @@ pub trait Serve: Send + Sync + 'static {
             Speed::Slow => SLOW_PAGE_BYTES,
         }
     }
-    /// A window of the file `hash` is about to be served to `peer` over a link of class `speed`: false when this file's kind may
-    /// not go over it (the big kinds on a Medium link).
-    fn blob_allowed(&self, _peer: &str, _hash: &str, _speed: Speed) -> bool {
-        true
+    fn blob_access(&self, _peer: &str, _hash: &str, _speed: Speed) -> cache_rns::blobs::Access {
+        cache_rns::blobs::Access::Missing
+    }
+    fn group_exchange(&self) -> bool {
+        false
+    }
+    fn group_data(self: Arc<Self>, _asker: cache_rns::Asker, _route: cache_rns::GroupRoute, _path: String, _body: Vec<u8>) -> BoxFut<'static, Result<cache_rns::GroupReply>> {
+        Box::pin(async { Err(anyhow!("unknown path")) })
+    }
+    #[cfg(feature = "test-hooks")]
+    fn test_serve_speed(&self, speed: cache_rns::Speed) -> cache_rns::Speed {
+        speed
     }
     /// A window of the file `hash` was refused to `peer`: the file is bigger than the cap of the entry point its route comes in through.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {}

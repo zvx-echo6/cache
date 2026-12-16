@@ -2,7 +2,10 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-struct Answer;
+#[derive(Default)]
+struct Answer {
+    offered_hash: Option<String>,
+}
 impl Serve for Answer {
     fn pair_short(self: Arc<Self>, _: Vec<u8>) -> BoxFut<'static, Vec<u8>> { panic!("unexpected pairing") }
     fn answer(self: Arc<Self>, _: String, _: Ask) -> BoxFut<'static, Vec<u8>> {
@@ -12,6 +15,13 @@ impl Serve for Answer {
         panic!("unexpected delta")
     }
     fn asked(&self, _: &str) {}
+    fn blob_access(&self, _: &str, hash: &str, _: Speed) -> blobs::Access {
+        if self.offered_hash.as_deref() == Some(hash) {
+            blobs::Access::Offered
+        } else {
+            blobs::Access::Missing
+        }
+    }
     fn nearby_linked(&self, _: &str, _: &str, _: &str, _: &str) { panic!("unexpected pairing") }
 }
 
@@ -46,7 +56,7 @@ async fn enabling_ip_restores_configured_wifi_on_the_same_bluetooth_node() {
         let client = transport(dir.path(), &key).await;
         if start_denied { client.set_ip_allowed(false).await.unwrap(); }
         let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-        client.start_rns(key, &store, Arc::new(Answer), vec![Iface::WifiAuto], false).await.unwrap();
+        client.start_rns(key, &store, Arc::new(Answer::default()), vec![Iface::WifiAuto], false).await.unwrap();
         if !start_denied {
             assert_eq!(wifi_ids(&client.node().unwrap()).await.len(), 1);
             client.set_ip_allowed(false).await.unwrap();
@@ -85,7 +95,7 @@ async fn enabling_ip_does_not_add_wifi_to_an_explicit_no_wifi_configuration() {
     let client = transport(dir.path(), &key).await;
     client.set_ip_allowed(false).await.unwrap();
     let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-    client.start_rns(key, &store, Arc::new(Answer), vec![], false).await.unwrap();
+    client.start_rns(key, &store, Arc::new(Answer::default()), vec![], false).await.unwrap();
     let node = client.node().unwrap();
     client.set_ip_allowed(true).await.unwrap();
     assert!(Arc::ptr_eq(&node, &client.node().unwrap()));
@@ -99,7 +109,7 @@ async fn denying_ip_fences_the_retained_node_before_a_busy_restart_gate_opens() 
     let key = SecretKey::generate();
     let client = transport(dir.path(), &key).await;
     let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-    client.start_rns(key, &store, Arc::new(Answer), vec![Iface::WifiAuto], false).await.unwrap();
+    client.start_rns(key, &store, Arc::new(Answer::default()), vec![Iface::WifiAuto], false).await.unwrap();
     let old = client.node().unwrap();
     let busy = client.restart_gate.lock().await;
     let mut deny = client.set_ip_allowed(false);
@@ -126,7 +136,7 @@ async fn denial_rechecks_an_ip_node_published_while_it_waited_for_launch() {
     let key = SecretKey::generate();
     let client = transport(dir.path(), &key).await;
     let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-    client.start_rns(key, &store, Arc::new(Answer), vec![Iface::WifiAuto], false).await.unwrap();
+    client.start_rns(key, &store, Arc::new(Answer::default()), vec![Iface::WifiAuto], false).await.unwrap();
     let busy = client.restart_gate.lock().await;
     // Hold a real constructed IP node at launch's publication boundary. Denial initially
     // observes no published node, exactly as it can during asynchronous RnsNode::start.
@@ -156,7 +166,7 @@ async fn queued_denial_cannot_resurrect_a_node_removed_by_shutdown() {
     let key = SecretKey::generate();
     let client = transport(dir.path(), &key).await;
     let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-    client.start_rns(key, &store, Arc::new(Answer), vec![Iface::WifiAuto], false).await.unwrap();
+    client.start_rns(key, &store, Arc::new(Answer::default()), vec![Iface::WifiAuto], false).await.unwrap();
     let busy = client.restart_gate.lock().await;
     let mut shutdown = client.shutdown();
     // Tokio's mutex queues shutdown first. Both public operations are then polled together.
@@ -237,11 +247,11 @@ async fn production_health_wrapper_retires_a_silent_cached_link_before_its_total
         max_bytes: MAX_INDEX as u64,
         blobs: None,
         pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
-    }, Arc::new(Serving { serve: Arc::new(Answer) })).await.unwrap());
+    }, Arc::new(Serving { serve: Arc::new(Answer::default()) })).await.unwrap());
     let relay = relay(server.0.tcp_listen_addresses()[0]).await;
     let client = transport(dir.path(), &ka).await;
     let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-    client.start_rns(ka, &store, Arc::new(Answer), vec![Iface::TcpConnect(relay.address.to_string())], false).await.unwrap();
+    client.start_rns(ka, &store, Arc::new(Answer::default()), vec![Iface::TcpConnect(relay.address.to_string())], false).await.unwrap();
     let peer = kb.public();
     let peer_text = peer.to_string();
     client.allow(&peer_text);
@@ -306,7 +316,7 @@ fn f6_real_same_reticulum_case(force_test_epoch:bool,replace_link:bool)->bool{
     });
     let (_engine_dir,e)=crate::route_health_tests::reproduction_engine_with_transport(client.clone());
     rt.block_on(async{
-        client.start_rns(ka.clone(),e.inner.store.raw(),Arc::new(Answer),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
+        client.start_rns(ka.clone(),e.inner.store.raw(),Arc::new(Answer::default()),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
         client.allow(&peer_text);let dest=server.node.destination();assert!(client.learn_rns(&peer_text,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(&kb,&dest))));
         client.set_probe_every(Duration::from_secs(3600));
         let node=client.node().unwrap();tokio::time::timeout(Duration::from_secs(10),async{while !node.reachable(&peer){server.node.announce().await.unwrap();tokio::time::sleep(Duration::from_millis(25)).await;}}).await.unwrap();
@@ -403,11 +413,11 @@ async fn same_reticulum_contact_without_a_file_preserves_metadata_epoch() {
         max_bytes: MAX_INDEX as u64,
         blobs: None,
         pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
-    }, Arc::new(Serving { serve: Arc::new(Answer) })).await.unwrap());
+    }, Arc::new(Serving { serve: Arc::new(Answer::default()) })).await.unwrap());
     let relay = relay(server.0.tcp_listen_addresses()[0]).await;
     let client = transport(dir.path(), &ka).await;
     let store = Store::open(&dir.path().join("store"), Default::default()).unwrap();
-    client.start_rns(ka, &store, Arc::new(Answer), vec![Iface::TcpConnect(relay.address.to_string())], false).await.unwrap();
+    client.start_rns(ka, &store, Arc::new(Answer::default()), vec![Iface::TcpConnect(relay.address.to_string())], false).await.unwrap();
     let peer = kb.public();
     let peer_text = peer.to_string();
     client.allow(&peer_text);
@@ -442,9 +452,10 @@ async fn completed_or_dropped_file_claim(drop_pending:bool) {
     let destination=Store::open(&a.path().join("store"),Default::default()).unwrap();let source=Store::open(&b.path().join("store"),Default::default()).unwrap();
     let data=vec![0x43;1024*1024];let hash=source.add_bytes(&data).unwrap().hash;let peer=kb.public().to_string();let other=ka.public().to_string();
     client.allow(&peer);server.allow(&other);
-    server.start_rns(kb.clone(),&source,Arc::new(Answer),vec![Iface::TcpListen("127.0.0.1:0".into())],false).await.unwrap();
+    let offered = Answer { offered_hash: Some(hash.to_string()) };
+    server.start_rns(kb.clone(),&source,Arc::new(offered),vec![Iface::TcpListen("127.0.0.1:0".into())],false).await.unwrap();
     let relay=relay(server.node().unwrap().tcp_listen_addresses()[0]).await;
-    client.start_rns(ka.clone(),&destination,Arc::new(Answer),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
+    client.start_rns(ka.clone(),&destination,Arc::new(Answer::default()),vec![Iface::TcpConnect(relay.address.to_string())],false).await.unwrap();
     for (node,who,key) in [(&client,&peer,&kb),(&server,&other,&ka)] {
         let dest=cache_rns::destination_for(key).unwrap();assert!(node.learn_rns(who,&cache_rns::dest_hex(&dest),&hex(&cache_rns::vouch_destination(key,&dest))));
     }

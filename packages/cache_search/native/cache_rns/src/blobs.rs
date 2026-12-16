@@ -24,7 +24,25 @@ use crate::RnsNode;
 pub const BLOB_PATH: &str = "/cache/blob/window";
 /// 16 MiB of 1 KiB chunks.
 pub const WINDOW_CHUNKS: u64 = 16 * 1024;
-pub(crate) const CHUNK: u64 = 1024;
+pub const CHUNK: u64 = 1024;
+
+/// The linked export policy for this hash and this connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Offered,
+    Missing,
+    TooSlow,
+}
+
+impl Access {
+    pub(crate) fn refusal(self) -> Option<u8> {
+        match self {
+            Self::Offered => None,
+            Self::Missing => Some(MISSING),
+            Self::TooSlow => Some(TOO_SLOW),
+        }
+    }
+}
 
 pub(crate) const OK: u8 = 0;
 pub(crate) const MISSING: u8 = 1;

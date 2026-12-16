@@ -22,6 +22,9 @@ use std::{
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
 
+mod serving;
+pub(crate) use serving::ServingStamp;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Audience {
     Linked,
@@ -112,7 +115,7 @@ impl Folder {
             || (self == Self::Indexes && matches!(kind, Kind::Library | Kind::Maps | Kind::Videos))
     }
 
-    fn kind(self) -> Option<Kind> {
+    pub(crate) fn kind(self) -> Option<Kind> {
         Some(match self {
             Self::Library | Self::Libraries => Kind::Library,
             Self::Maps | Self::Regions => Kind::Maps,
@@ -319,6 +322,8 @@ struct CircleState {
     counter: u64,
     revisions: BTreeMap<ItemId, Revision>,
     mirrors: BTreeMap<String, BTreeMap<Folder, Mirror>>,
+    #[serde(default, skip_serializing_if = "serving::History::is_empty")]
+    serving: serving::History,
 }
 
 impl CircleState {
@@ -330,6 +335,7 @@ impl CircleState {
             counter: 0,
             revisions: BTreeMap::new(),
             mirrors: BTreeMap::new(),
+            serving: serving::History::default(),
         }
     }
 
@@ -409,6 +415,7 @@ impl CircleState {
         if changed {
             self.counter = next;
         }
+        self.refresh_serving(items);
     }
 }
 
@@ -614,7 +621,7 @@ impl Catalogue {
     pub(crate) fn open(dir: &Path, me: String) -> (Self, Option<String>) {
         let private = dir.join(PRIVATE_ITEMS);
         let state_path = private.join("catalogue.json");
-        let (state, available, note) = match load_catalogue(&private, &state_path) {
+        let (mut state, available, note) = match load_catalogue(&private, &state_path) {
             Ok((state, note)) => (state, true, note),
             Err(error) => (
                 State::default(),
@@ -622,6 +629,11 @@ impl Catalogue {
                 Some(format!("Circle catalogue unavailable: {error:#}")),
             ),
         };
+        // Older catalogues have no wire history. Seed from their current admitted
+        // records. The baseline can be reconstructed until the next catalogue save.
+        for circle in &mut state.circles {
+            circle.refresh_serving(&state.items);
+        }
         (
             Self {
                 state_path,

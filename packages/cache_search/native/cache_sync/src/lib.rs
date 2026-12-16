@@ -19,6 +19,7 @@ pub mod circles;
 pub mod delta;
 mod diagnostics;
 pub mod entries;
+pub mod group_serving;
 pub mod identity;
 pub mod index;
 pub mod missing;
@@ -2376,7 +2377,22 @@ impl Inner {
             }
             Some(bytes)
         };
-        let page = delta::diff_page_with(&self.load_index(&ask.share), &ask.epoch, ask.c, ask.p.as_deref(), &|p, e| inputs.admits(p, e), cap, &inline);
+        let index = self.load_index(&ask.share);
+        // A locally kept delete can drop a live row out of the view under the
+        // same fingerprint. Rebuild the mirror without naming the deleted path.
+        if !inputs.local_deletes.is_empty() && index.files.iter().any(|(path, entry)| {
+            if !entry.deleted || !delta::after_cursor(path, entry.ctr, ask.c, ask.p.as_deref())
+                || !excluded(&inputs.local_deletes, path)
+            {
+                return false;
+            }
+            let mut live = entry.clone();
+            live.deleted = false;
+            inputs.admits(path, &live)
+        }) {
+            return full();
+        }
+        let page = delta::diff_page_with(&index, &ask.epoch, ask.c, ask.p.as_deref(), &|p, e| inputs.admits(p, e), cap, &inline);
         serde_json::to_vec(&page).unwrap_or_default()
     }
 
@@ -2985,6 +3001,25 @@ impl Inner {
         let Some(modes) = self.with.lock().unwrap().get(share).cloned() else { return true };
         let mode = link_mode(self.saved.lock().unwrap().peers.iter().find(|p| p.id == peer).and_then(|p| p.link.as_ref()));
         modes.contains(&mode)
+    }
+
+    /// The linked view used for file access and the serving status.
+    fn linked_blob_offer(&self, peer: &str, hash: &str, mut accepts: impl FnMut(&str, u64) -> bool) -> Option<(String, u64)> {
+        let saved = self.saved.lock().unwrap();
+        let mode = link_mode(saved.peers.iter().find(|p| p.id == peer)?.link.as_ref());
+        let shares = saved.shares.clone();
+        drop(saved);
+        let with = self.with.lock().unwrap().clone();
+        for share in shares.into_iter().filter(|sh| with.get(&sh.id).is_none_or(|modes| modes.contains(&mode))) {
+            let inputs = self.view_inputs(&share.id);
+            let index = self.load_index(&share.id);
+            if let Some((_, entry)) = index.files.iter().find(|(path, entry)| {
+                !entry.deleted && entry.hash == hash && inputs.admits(path, entry) && accepts(&share.id, entry.size)
+            }) {
+                return Some((share.id, entry.size));
+            }
+        }
+        None
     }
 
     /// What to do with `remote` (a linked device's view of `share`, [`Inner::remote_view`]): [`index::merge`] with this device's
@@ -4243,6 +4278,21 @@ fn rns_ifaces(cfg: &Config, entries: &[entries::EntryPoint]) -> Vec<cache_rns::I
 impl Serve for Inner {
     fn connector_changed(self:Arc<Self>,observed:Instant){let mut pending=self.connector_pending.lock().unwrap();*pending=Some(pending.map_or(observed,|old|old.min(observed)));drop(pending);self.connector_wake.notify_one();}
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
+    fn group_exchange(&self) -> bool {
+        self.group_exchange
+    }
+    fn group_data(self: Arc<Self>, asker: cache_rns::Asker, route: cache_rns::GroupRoute, path: String, body: Vec<u8>) -> transport::BoxFut<'static, Result<cache_rns::GroupReply>> {
+        Box::pin(async move { self.serve_group_data(asker, route, &path, &body).await })
+    }
+    #[cfg(feature = "test-hooks")]
+    fn test_serve_speed(&self, speed: cache_rns::Speed) -> cache_rns::Speed {
+        match std::fs::read_to_string(self.dir.join("serve-speed")).as_deref().map(str::trim) {
+            Ok("fast") => cache_rns::Speed::Fast,
+            Ok("medium") => cache_rns::Speed::Medium,
+            Ok("slow") => cache_rns::Speed::Slow,
+            _ => speed,
+        }
+    }
     fn group_request(self: Arc<Self>, peer: String, linked: bool, path: String, body: Vec<u8>) -> transport::BoxFut<'static, Result<Vec<u8>>> {
         Box::pin(async move { self.groups_serve(&peer, linked, &path, &body).await })
     }
@@ -4350,8 +4400,6 @@ impl Serve for Inner {
         }
     }
 
-    /// The big kinds do not go over a Medium link: a window is refused when every folder kept with `peer` that lists the file is
-    /// one of them. A file no folder lists (or any folder that is not a big kind lists) goes, subject to its size.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {
         self.refused_cap.fetch_add(1, Ordering::Relaxed);
     }
@@ -4378,17 +4426,20 @@ impl Serve for Inner {
         self.dir.join("refuse-blobs").exists()
     }
 
-    fn blob_allowed(&self, peer: &str, hash: &str, speed: Speed) -> bool {
-        if speed != Speed::Medium {
-            return true;
+    fn blob_access(&self, peer: &str, hash: &str, speed: Speed) -> cache_rns::blobs::Access {
+        use cache_rns::blobs::Access;
+        let mut has_offer = false;
+        let matching = self.linked_blob_offer(peer, hash, |share, size| {
+            has_offer = true;
+            class_carries(speed, &self.bulk, share, size)
+        });
+        if matching.is_some() {
+            Access::Offered
+        } else if has_offer {
+            Access::TooSlow
+        } else {
+            Access::Missing
         }
-        let shares = self.saved.lock().unwrap().shares.clone();
-        let listing: Vec<&Share> = shares
-            .iter()
-            .filter(|sh| self.shares_with(&sh.id, peer))
-            .filter(|sh| self.load_index(&sh.id).files.values().any(|e| !e.deleted && e.hash == hash))
-            .collect();
-        listing.is_empty() || listing.iter().any(|sh| !self.bulk.contains(&sh.id))
     }
 
     fn link_closed(&self, peer: &str, reason: &str, open_secs: Option<u64>, rtt_ms: Option<u64>) {
@@ -4469,13 +4520,9 @@ impl Serve for Inner {
             }
         }
         // The first window of a file: which folder of ours lists it, and its size there (our own index).
-        let shares = self.saved.lock().unwrap().shares.clone();
-        let found = shares.iter().filter(|sh| self.shares_with(&sh.id, peer)).find_map(|sh| {
-            self.load_index(&sh.id).files.values().find(|e| !e.deleted && e.hash == hash).map(|e| (sh.id.clone(), e.size))
-        });
-        let (share, size) = found.map(|(a, b)| (Some(a), b)).unwrap_or((None, 0));
+        let Some((share, size)) = self.linked_blob_offer(peer, hash, |_, _| true) else { return };
         let high = if size > 0 { end.min(size) } else { end };
-        self.serving.lock().unwrap().insert(peer.to_string(), Serving { hash: hash.to_string(), share, size, high, at: now });
+        self.serving.lock().unwrap().insert(peer.to_string(), Serving { hash: hash.to_string(), share: Some(share), size, high, at: now });
     }
 
     fn nearby_linked(&self, peer: &str, name: &str, dest: &str, sig: &str) {

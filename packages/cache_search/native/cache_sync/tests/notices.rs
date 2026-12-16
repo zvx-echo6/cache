@@ -12,6 +12,8 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
 use cache_sync::{Config, SyncEngine};
 use common::*;
 use serde_json::{json, Value};
@@ -49,6 +51,66 @@ fn asked(e: &SyncEngine) -> (u64, u64, u64) {
 fn notices(e: &SyncEngine) -> (u64, u64) {
     let v = call(e, "test_asked", json!({}));
     (v["notice_sent"].as_u64().unwrap(), v["notice_got"].as_u64().unwrap())
+}
+
+#[test]
+fn group_notices_are_bound_to_members_and_keep_excluded_changes_out() {
+    use cache_sync::{circles::{Folder, Kind, Selection}, group_serving::{Query, Reply, NOTICE}};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let receiver = scoped::engine(&tmp.path().join("receiver"), "Receiver", port, true, true);
+    let sender = scoped::engine(&tmp.path().join("sender"), "Sender", port, false, true);
+    let outsider = scoped::engine(&tmp.path().join("outsider"), "Outsider", port, false, true);
+    scoped::link(&receiver, &outsider);
+    let group = scoped::group(&receiver, "Circle");
+    scoped::join(&receiver, &sender, group, false);
+    let request = scoped::scope(&receiver, group, Kind::Library);
+    scoped::enable(&receiver, request);
+    let root = tmp.path().join("library");
+    scoped::put(&root.join("included.zim"), b"included example");
+    scoped::put(&root.join("excluded.zim"), b"hidden notice marker");
+    sender.register_circle_root(Folder::Library, &root).unwrap();
+    round(&sender);
+    let excluded = sender.circles().items(Kind::Library).into_iter().find(|(_, item)| {
+        item.manifest.files.iter().any(|file| file.path == "excluded.zim")
+    }).unwrap().0;
+    sender.circles().set_selection(request.circle, Selection {
+        enabled: true, items: [(excluded, false)].into(), ..Default::default()
+    }).unwrap();
+    scoped::negotiate(&receiver, &sender, group);
+    let receiver_key = scoped::key(&receiver);
+    let sender_key = scoped::key(&sender);
+    let offered = scoped::summary(&receiver, sender_key, request);
+    assert_eq!(offered.revision, 1);
+    let body = |view| {
+        let mut body = scoped::raw_scope(request);
+        body.as_object_mut().unwrap().extend(serde_json::to_value(view).unwrap().as_object().unwrap().clone());
+        body
+    };
+    let linked_notices = notices(&receiver);
+    assert_eq!(sender.group_data_request(receiver_key, request, Query::Notice { view: offered }).unwrap(), Reply::Notice);
+    let notice = scoped::raw(&sender, receiver_key, NOTICE, body(offered));
+    assert_eq!(notice["ok"], true, "{notice}");
+    let reply: Value = serde_json::from_str(notice["reply"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["view"]["view_revision"], 1);
+    assert_eq!(reply["type"], "notice");
+    assert_eq!(reply["binding"]["requester"], json!(sender_key));
+    assert_eq!(reply["binding"]["provider"], json!(receiver_key));
+    assert!(!notice.to_string().contains("excluded"));
+
+    std::fs::remove_file(root.join("excluded.zim")).unwrap();
+    round(&sender);
+    assert_eq!(scoped::summary(&receiver, sender_key, request), offered);
+    assert_eq!(scoped::raw(&sender, receiver_key, NOTICE, body(offered)), notice);
+    assert_eq!(scoped::raw(&outsider, receiver_key, NOTICE, body(offered))["error"], "group sync refused");
+    let mut stale = body(offered);
+    stale["key_epoch"] = json!(request.head.key_epoch + 1);
+    assert_eq!(scoped::raw(&sender, receiver_key, NOTICE, stale)["error"], "group sync refused");
+    assert_eq!(notices(&receiver), linked_notices);
+    for engine in [receiver, sender, outsider] {
+        engine.close();
+    }
 }
 
 fn peer_id(dir: &Path) -> String {

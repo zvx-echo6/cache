@@ -5,20 +5,26 @@ use super::*;
 struct LegacyAtHead {
     chain: Chain,
     traffic: Mutex<(usize, usize, usize)>, // cursor discoveries, signed roster pushes, accepted key grants
-    versions: Mutex<Option<Vec<u16>>>,
+    versions: Mutex<Option<Value>>,
     offered: Mutex<Option<Value>>,
     silent: AtomicBool,
+    silent_seen: AtomicBool,
+    wrong_through: AtomicBool,
 }
 
 impl LegacyAtHead {
     fn new(chain: Chain) -> Self {
-        Self { chain, traffic: Default::default(), versions: Default::default(), offered: Default::default(), silent: AtomicBool::new(false) }
+        Self {
+            chain, traffic: Default::default(), versions: Default::default(), offered: Default::default(),
+            silent: AtomicBool::new(false), silent_seen: AtomicBool::new(false), wrong_through: AtomicBool::new(false),
+        }
     }
 }
 
 impl cache_rns::Handler for LegacyAtHead {
     fn request(&self, _: cache_rns::Asker, path: &str, bytes: Vec<u8>) -> cache_rns::BoxFut<Result<Vec<u8>>> {
         if path == PATH_GROUP_ROSTER && self.silent.load(Ordering::Relaxed) {
+            self.silent_seen.store(true, Ordering::Relaxed);
             return Box::pin(std::future::pending());
         }
         let reply = (|| -> Result<Vec<u8>> {
@@ -29,7 +35,10 @@ impl cache_rns::Handler for LegacyAtHead {
                     *self.offered.lock().unwrap() = q.get("group_sync_versions").cloned();
                     let mut reply = json!({"rosters":self.chain.rosters(), "removed":{}});
                     if let Some(versions) = self.versions.lock().unwrap().as_ref() {
-                        reply["group_sync_versions"] = json!(versions);
+                        reply["group_sync_versions"] = versions.clone();
+                    }
+                    if self.wrong_through.load(Ordering::Relaxed) {
+                        reply["through"] = json!({"version":u64::MAX,"hash":"wrong"});
                     }
                     Ok(serde_json::to_vec(&reply)?)
                 }
@@ -172,7 +181,12 @@ fn roster_probe_distinguishes_legacy_no_overlap_and_timeout_and_sees_an_upgrade(
     use crate::group_sync::Compatibility;
 
     let tmp = tempfile::tempdir().unwrap();
-    let host = engine(tmp.path());
+    let address = format!("127.0.0.1:{}", common::free_port());
+    let host = SyncEngine::open(serde_json::from_value(json!({
+        "dir": tmp.path(), "name": "Capability probe", "reticulum": true,
+        "rns_interfaces": {"tcp_listen": address, "ingress_control": false},
+        "reserve_bytes": 0
+    })).unwrap()).unwrap();
     let id = create(&host);
     let peer = SecretKey::generate();
     let dev = peer.public();
@@ -180,7 +194,7 @@ fn roster_probe_distinguishes_legacy_no_overlap_and_timeout_and_sees_an_upgrade(
     let chain = host.inner.groups.saved.lock().unwrap().get(&id).unwrap().chain.clone();
     let responder = Arc::new(LegacyAtHead::new(chain));
     let cfg = cache_rns::Config {
-        device: peer, interfaces: vec![cache_rns::Iface::TcpConnect(common::hub())], peers: vec![],
+        device: peer, interfaces: vec![cache_rns::Iface::TcpConnect(address)], peers: vec![],
         wifi_group: None, paths: vec![PATH_GROUP_ROSTER.into()], open_paths: vec![],
         max_bytes: SINGLE_ROSTER_BYTES as u64, blobs: None, pair_local_tcp: false,
         members: vec![(host.inner.device.public(), host.inner.group_rid().unwrap(), vec![id])],
@@ -194,13 +208,26 @@ fn roster_probe_distinguishes_legacy_no_overlap_and_timeout_and_sees_an_upgrade(
     common::wait("legacy device answers its roster probe", 120, || host.probe_group_sync(id, dev) == Compatibility::UpdateRequired);
     assert_eq!(*responder.offered.lock().unwrap(), Some(json!([1])));
     assert_eq!(status(), Compatibility::UpdateRequired);
-    *responder.versions.lock().unwrap() = Some(vec![9]);
+    *responder.versions.lock().unwrap() = Some(json!([9]));
     assert_eq!(host.probe_group_sync(id, dev), Compatibility::UpdateRequired);
-    *responder.versions.lock().unwrap() = Some(vec![1, 9]);
+    for invalid in [Value::Null, json!({"shape":"future"}), json!(vec![1; 17])] {
+        *responder.versions.lock().unwrap() = Some(invalid);
+        assert_eq!(host.probe_group_sync(id, dev), Compatibility::Unknown);
+        assert_eq!(status(), Compatibility::Unknown);
+    }
+    *responder.versions.lock().unwrap() = Some(json!([1, 9]));
     assert_eq!(host.probe_group_sync(id, dev), Compatibility::Compatible { version: 1 });
     assert_eq!(status(), Compatibility::Compatible { version: 1 });
-    responder.silent.store(true, Ordering::Relaxed);
+    *responder.versions.lock().unwrap() = None;
+    responder.wrong_through.store(true, Ordering::Relaxed);
     assert_eq!(host.probe_group_sync(id, dev), Compatibility::Unknown);
+    assert_eq!(status(), Compatibility::Compatible { version: 1 });
+    responder.wrong_through.store(false, Ordering::Relaxed);
+    responder.silent.store(true, Ordering::Relaxed);
+    assert!((0..3).any(|_| {
+        host.probe_group_sync(id, dev) == Compatibility::Unknown
+            && responder.silent_seen.load(Ordering::Relaxed)
+    }), "an answered hello followed by a silent roster probe expires compatibility");
     assert_eq!(status(), Compatibility::Unknown);
     node.stop();
     host.close();

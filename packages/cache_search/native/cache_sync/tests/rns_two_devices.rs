@@ -4,12 +4,21 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
+
 use common::*;
 use serde_json::json;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+// Each case runs live Reticulum nodes. Keep the 150 MiB transfer from competing
+// with the scoped request timings on the same loopback and Rust test process.
+static RETICULUM_FIXTURES: Mutex<()> = Mutex::new(());
 
 #[test]
 fn link_sync_cut_and_resume_over_reticulum() {
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let (da, db) = (tmp.path().join("a"), tmp.path().join("b"));
     let (fa, fb) = (tmp.path().join("folder-a"), tmp.path().join("folder-b"));
@@ -71,4 +80,318 @@ fn link_sync_cut_and_resume_over_reticulum() {
     a.close();
     b.close();
     let _ = Duration::from_secs(0);
+}
+
+#[test]
+fn linked_windows_require_a_current_offer_on_fast_and_medium() {
+    use cache_store::{Hash, Options, Store};
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let provider_dir = tmp.path().join("provider");
+    let root = tmp.path().join("files");
+    let offered = b"offered linked file";
+    let hidden = b"cached linked file switched off";
+    let unlisted = b"complete blob with no share";
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, contents) in [("offered.txt", offered.as_slice()), ("hidden.txt", hidden.as_slice())] {
+        let path = root.join(name);
+        std::fs::write(&path, contents).unwrap();
+        std::fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+    let store = Store::open(&provider_dir.join("store"), Options::default()).unwrap();
+    let added = store.add_bytes(unlisted).unwrap();
+    store.set_tag(b"unlisted-fixture", &added.hash).unwrap();
+    drop(added);
+    store.shutdown().unwrap();
+    drop(store);
+
+    let port = free_port();
+    let provider = engine(&provider_dir, "Provider", Some(port), None);
+    let client = engine(&tmp.path().join("client"), "Client", None, Some(port));
+    let code = call(&provider, "link_code", json!({}));
+    call(&client, "link", json!({"code":code["code"]}));
+    let peer = call(&provider, "status", json!({}))["id"].clone();
+    call(&provider, "share_add", json!({"id":"files","path":root}));
+    call(&provider, "test_round", json!({}));
+    let window = |contents: &[u8]| {
+        let hash = Hash::from(blake3::hash(contents));
+        let result = call(&client, "test_group_raw", json!({
+            "peer":peer,"path":cache_rns::blobs::BLOB_PATH,"bytes":cache_rns::blobs::encode_want(&hash,0,1)
+        }));
+        assert_eq!(result["ok"], true, "{result}");
+        result["reply"].as_str().unwrap().to_owned()
+    };
+    let expected = window(offered);
+    assert_eq!(expected.as_bytes()[0], 0);
+    assert_eq!(window(hidden).as_bytes()[0], 0, "the source is readable and cached");
+    call(&provider, "set_off", json!({"id":"files","off":["hidden.txt"]}));
+    for speed in ["fast", "medium"] {
+        std::fs::write(provider_dir.join("serve-speed"), speed).unwrap();
+        assert_eq!(window(offered), expected, "{speed}");
+        assert_eq!(window(hidden).as_bytes(), [1], "{speed}");
+        assert_eq!(window(unlisted).as_bytes(), [1], "{speed}");
+    }
+    provider.close();
+    client.close();
+}
+
+#[test]
+fn scoped_views_and_windows_omit_excluded_items_and_require_the_exact_circle() {
+    use cache_store::{Hash, Options, Store};
+    use cache_sync::{
+        circles::{Folder, Kind, Selection}, group_serving::{Cursor, PageOptions, Query, Reply, SUMMARY},
+    };
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let provider_dir = tmp.path().join("provider");
+    let client_dir = tmp.path().join("client");
+    let root = tmp.path().join("models");
+    let bytes = b"scoped cached bytes";
+    let hidden = b"group-secret-marker";
+    scoped::put(&root.join("alpha.gguf"), bytes);
+    scoped::put(&root.join("second.gguf"), b"second visible model");
+    scoped::put(&root.join("hidden-alias.gguf"), bytes);
+    scoped::put(&root.join("hidden-unique.gguf"), hidden);
+    let store = Store::open(&provider_dir.join("store"), Options::default()).unwrap();
+    for (tag, data) in [(b"shared-hash".as_slice(), bytes.as_slice()), (b"hidden-hash".as_slice(), hidden.as_slice())] {
+        let held = store.add_bytes(data).unwrap();
+        store.set_tag(tag, &held.hash).unwrap();
+    }
+    store.shutdown().unwrap();
+    drop(store);
+
+    let port = free_port();
+    let provider = scoped::engine(&provider_dir, "Provider", port, true, true);
+    let client = scoped::engine(&client_dir, "Member", port, false, true);
+    let other = scoped::engine(&tmp.path().join("other"), "Other group", port, false, true);
+    let outsider = scoped::engine(&tmp.path().join("outsider"), "Linked outsider", port, false, true);
+    scoped::link(&provider, &outsider);
+    let group = scoped::group(&provider, "Library circle");
+    let other_group = scoped::group(&provider, "Other circle");
+    scoped::join(&provider, &client, group, false);
+    scoped::join(&provider, &other, other_group, false);
+    assert!(call(&client, "status", json!({}))["peers"].as_array().unwrap().is_empty());
+    let peer = scoped::key(&provider);
+    let request = scoped::scope(&provider, group, Kind::Models);
+    let other_scope = scoped::scope(&provider, other_group, Kind::Models);
+    scoped::enable(&client, request);
+    scoped::enable(&provider, other_scope);
+    scoped::enable(&other, other_scope);
+    scoped::negotiate(&provider, &client, group);
+    scoped::negotiate(&provider, &other, other_group);
+    provider.register_circle_root(Folder::Models, &root).unwrap();
+    call(&provider, "test_round", json!({}));
+    let items = provider.circles().items(Kind::Models);
+    let item_id = |path: &str| {
+        items.iter().find(|(_, item)| item.manifest.files.iter().any(|f| f.path == path)).unwrap().0.clone()
+    };
+    let alias = item_id("hidden-alias.gguf");
+    let unique = item_id("hidden-unique.gguf");
+    provider.circles().set_selection(request.circle, Selection {
+        enabled: true, items: [(alias.clone(), false), (unique, false)].into(), ..Default::default()
+    }).unwrap();
+
+    for (asker, scope) in [(&client, other_scope), (&other, request), (&outsider, request)] {
+        let refusal = scoped::raw(asker, peer, SUMMARY, scoped::raw_scope(scope));
+        assert_eq!(refusal, json!({"ok":false,"error":"group sync refused"}));
+    }
+    for field in ["roster_version", "key_epoch", "version", "group_id"] {
+        let mut scope = scoped::raw_scope(request);
+        scope[field] = if field == "group_id" { json!("00000000000000000000000000000000") } else { json!(99) };
+        assert_eq!(scoped::raw(&client, peer, SUMMARY, scope)["error"], "group sync refused");
+    }
+    let view = scoped::summary(&client, peer, request);
+    let list = scoped::list(&client, peer, request, Some(1), true).unwrap();
+    assert_eq!(list.0, view);
+    assert_eq!(view.revision, 1, "the absent or excluded records do not advance the counter");
+    assert_eq!(list.1.len(), 2);
+    let changes_query = Query::Changes { view, page: PageOptions { inline: true, ..Default::default() } };
+    let changes = scoped::ask(&client, peer, request, changes_query.clone()).unwrap();
+    let Reply::Changes(_, page) = &changes else { panic!("expected changes") };
+    assert_eq!(page.records, list.1);
+    let visible = list.1.iter().find(|row| row.file.as_ref().unwrap().relative_path == "alpha.gguf").unwrap();
+    let offered = scoped::window(visible);
+    assert_eq!(visible.inline_bytes().unwrap().as_deref(), Some(bytes.as_slice()));
+    assert_eq!(offered.file.hash, Hash::from(blake3::hash(bytes)));
+    std::fs::write(provider_dir.join("serve-speed"), "fast").unwrap();
+    let Reply::Window(group_only_piece) = scoped::ask(&client, peer, request, Query::Window { view, file: offered.clone() }).unwrap() else {
+        panic!("expected a window on the group-only link");
+    };
+    assert_eq!(&group_only_piece[8..], bytes);
+    scoped::link(&provider, &client);
+    let mut excluded = offered.clone();
+    excluded.publication.item_id = serde_json::to_value(alias).unwrap().as_str().unwrap().to_owned();
+    excluded.file.relative_path = "hidden-alias.gguf".into();
+    let mut wrong_range = offered.clone();
+    wrong_range.end_chunk = 2;
+    assert_eq!(scoped::raw_window(&client, peer, request, view, &wrong_range)["error"], "group sync refused");
+    let mut wrong_hash = offered.clone();
+    wrong_hash.file.hash = Hash::from(blake3::hash(hidden));
+    let mut wrong_version = offered.clone();
+    wrong_version.revision += 1;
+    let mut wrong_path = offered.clone();
+    wrong_path.file.relative_path = excluded.file.relative_path.clone();
+    for speed in ["fast", "medium", "slow"] {
+        std::fs::write(provider_dir.join("serve-speed"), speed).unwrap();
+        let result = scoped::ask(&client, peer, request, Query::Window { view, file: offered.clone() });
+        if speed == "slow" {
+            assert_eq!(result.unwrap_err().to_string(), "group sync refused");
+            assert_eq!(scoped::ask(&client, peer, request, changes_query.clone()).unwrap(), changes);
+        } else {
+            let Reply::Window(piece) = result.unwrap() else { panic!("expected a verified window") };
+            assert_eq!(&piece[8..], bytes);
+        }
+        for file in [&excluded, &wrong_range, &wrong_hash, &wrong_version, &wrong_path] {
+            assert_eq!(
+                scoped::ask(&client, peer, request, Query::Window { view, file: file.clone() }).unwrap_err().to_string(),
+                "group sync refused", "{speed} {file:?}"
+            );
+        }
+        let unlisted = call(&outsider, "test_group_raw", json!({
+            "peer":peer,"path":cache_rns::blobs::BLOB_PATH,"bytes":cache_rns::blobs::encode_want(&offered.file.hash,0,1)
+        }));
+        let expected = if speed == "slow" { [4] } else { [1] };
+        assert_eq!(unlisted["reply"].as_str().unwrap().as_bytes(), expected);
+    }
+
+    for name in ["hidden-alias.gguf", "hidden-unique.gguf"] {
+        std::fs::remove_file(root.join(name)).unwrap();
+    }
+    call(&provider, "test_round", json!({}));
+    assert_eq!(scoped::summary(&client, peer, request), view);
+    assert_eq!(scoped::list(&client, peer, request, Some(1), true).unwrap(), list);
+    assert_eq!(scoped::ask(&client, peer, request, changes_query).unwrap(), changes);
+
+    let Reply::List(_, first) = scoped::ask(&client, peer, request, Query::List { view: Some(view), page: scoped::first_page() }).unwrap() else {
+        panic!("expected the first list page");
+    };
+    let next = first.next.unwrap();
+    let mut choice = provider.circles().selection(request.circle);
+    choice.items.insert(item_id("second.gguf"), false);
+    provider.circles().set_selection(request.circle, choice).unwrap();
+    let stale = Query::List { view: Some(view), page: PageOptions { cursor: next, ..Default::default() } };
+    assert_eq!(scoped::ask(&client, peer, request, stale).unwrap_err().to_string(), "group sync view changed");
+    let (replacement, list) = scoped::list(&client, peer, request, Some(1), true).unwrap();
+    assert_ne!(replacement.fp, view.fp);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].file.as_ref().unwrap().relative_path, "alpha.gguf");
+    assert!(scoped::ask(&client, peer, request, Query::Changes {
+        view, page: PageOptions { cursor: Cursor { c: view.revision, p: None }, ..Default::default() },
+    }).is_err());
+
+    let edited = b"new bytes in the visible model";
+    scoped::put(&root.join("alpha.gguf"), edited);
+    call(&provider, "test_round", json!({}));
+    let changed = scoped::summary(&client, peer, request);
+    assert_eq!((changed.epoch, changed.fp), (replacement.epoch, replacement.fp));
+    assert_eq!(changed.revision, replacement.revision + 1);
+    let Reply::Changes(_, page) = scoped::ask(&client, peer, request, Query::Changes {
+        view: changed, page: PageOptions { cursor: Cursor { c: replacement.revision, p: None }, inline: true, ..Default::default() },
+    }).unwrap() else {
+        panic!("expected the scoped edit");
+    };
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].inline_bytes().unwrap().as_deref(), Some(edited.as_slice()));
+
+    provider.circles().record_delete(&item_id("alpha.gguf")).unwrap();
+    let deleted = scoped::summary(&client, peer, request);
+    let Reply::Changes(_, page) = scoped::ask(&client, peer, request, Query::Changes {
+        view: deleted, page: PageOptions { cursor: Cursor { c: changed.revision, p: None }, ..Default::default() },
+    }).unwrap() else {
+        panic!("expected the scoped deletion");
+    };
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].operation, cache_sync::group_serving::RecordOperation::Delete);
+    assert_eq!(page.records[0].publication, offered.publication);
+    assert!(page.records[0].file.is_none());
+
+    provider.close();
+    let provider = scoped::engine(&provider_dir, "Provider", port, true, false);
+    wait("the linked path answers after restart", 40, || {
+        scoped::raw(&outsider, peer, "/cache/summary", json!({}))["ok"] == true
+    });
+    std::thread::scope(|threads| {
+        let unknown = threads.spawn(|| scoped::raw(&outsider, peer, "/cache/group/sync/v1/unknown", scoped::raw_scope(request)));
+        let disabled = scoped::raw(&outsider, peer, SUMMARY, scoped::raw_scope(request));
+        assert_eq!(disabled, unknown.join().unwrap());
+        assert_eq!(disabled["ok"], false);
+    });
+
+    for engine in [provider, client, other, outsider] {
+        engine.close();
+    }
+}
+
+#[test]
+fn scoped_windows_recheck_after_waits_and_reject_stale_resume_after_restart() {
+    use cache_sync::{circles::{Folder, Kind}, group_serving::{Query, Reply}};
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("provider");
+    let root = tmp.path().join("models");
+    let blob = random(4096, 51);
+    scoped::put(&root.join("model.gguf"), &blob);
+    let port = free_port();
+    let provider = scoped::engine(&dir, "Provider", port, true, true);
+    let client = scoped::engine(&tmp.path().join("client"), "Client", port, false, true);
+    std::fs::write(dir.join("serve-speed"), "fast").unwrap();
+    scoped::link(&provider, &client);
+    let group = scoped::group(&provider, "Group");
+    scoped::join(&provider, &client, group, true);
+    let peer = scoped::key(&provider);
+    let request = scoped::scope(&provider, group, Kind::Models);
+    scoped::enable(&provider, request);
+    scoped::enable(&client, request);
+    scoped::negotiate(&provider, &client, group);
+    provider.register_circle_root(Folder::Models, &root).unwrap();
+    call(&provider, "test_round", json!({}));
+    let current = || {
+        let request = scoped::scope(&provider, group, Kind::Models);
+        let (view, rows) = scoped::list(&client, peer, request, None, false).unwrap();
+        (request, Query::Window { view, file: scoped::window(&rows[0]) })
+    };
+    let hold = dir.join("hold-group-window");
+    let waiting = dir.join("group-window-waiting");
+    let during_wait = |action: &dyn Fn()| {
+        let (request, window) = current();
+        let Query::Window { view, file } = window else { panic!("expected a window request") };
+        std::fs::write(&hold, b"hold").unwrap();
+        std::thread::scope(|threads| {
+            let in_flight = threads.spawn(|| scoped::raw_window(&client, peer, request, view, &file));
+            wait("the provider encoded the window and paused before releasing it", 20, || waiting.exists());
+            action();
+            std::fs::remove_file(&hold).unwrap();
+            assert_eq!(in_flight.join().unwrap(), json!({"ok":false,"error":"group sync refused"}));
+        });
+        std::fs::remove_file(&waiting).unwrap();
+    };
+    let selection = provider.circles().selection(request.circle);
+    let mut withdrawn = selection.clone();
+    withdrawn.items.insert(provider.circles().items(Kind::Models).into_keys().next().unwrap(), false);
+    during_wait(&|| provider.circles().set_selection(request.circle, withdrawn.clone()).unwrap());
+    provider.circles().set_selection(request.circle, selection.clone()).unwrap();
+    let group_hex = data_encoding::HEXLOWER.encode(&group);
+    during_wait(&|| {
+        call(&provider, "test_group_rename_now", json!({"group":group_hex,"name":"Renamed during wait"}));
+    });
+    scoped::negotiate(&provider, &client, group);
+    let (resume_scope, old_window) = current();
+    assert!(matches!(scoped::ask(&client, peer, resume_scope, old_window.clone()).unwrap(), Reply::Window(_)));
+    provider.circles().set_selection(request.circle, withdrawn).unwrap();
+    provider.circles().set_selection(request.circle, selection).unwrap();
+    provider.close();
+
+    let provider = scoped::engine(&dir, "Provider", port, true, true);
+    scoped::negotiate(&provider, &client, group);
+    let recovered = scoped::summary(&client, peer, resume_scope);
+    assert!(matches!(&old_window, Query::Window { view, .. } if view.fp != recovered.fp));
+    assert_eq!(scoped::ask(&client, peer, resume_scope, old_window).unwrap_err().to_string(), "group sync view changed");
+    let (view, list) = scoped::list(&client, peer, resume_scope, None, false).unwrap();
+    let request = Query::Window { view, file: scoped::window(&list[0]) };
+    assert!(matches!(scoped::ask(&client, peer, resume_scope, request).unwrap(), Reply::Window(_)));
+    client.close();
+    provider.close();
 }

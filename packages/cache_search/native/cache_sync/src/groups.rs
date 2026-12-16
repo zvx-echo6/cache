@@ -1704,7 +1704,7 @@ impl Inner {
                     };
                     self.observe_sync(group, peer, scope, started, versions.as_deref());
                 }
-                Err(err) if err.is::<UnverifiedRosterHead>() || (explicit_probe && cache_rns::is_no_response(err)) => {
+                Err(err) if explicit_probe && cache_rns::is_no_response(err) => {
                     self.observe_sync(group, peer, scope, started, None);
                 }
                 _ => {}
@@ -1784,7 +1784,9 @@ impl Inner {
                     return Err(UnverifiedRosterHead.into());
                 }
                 query.through = Some(end.clone());
-            } else if query.through.as_ref() != Some(&last) {
+            } else if query.through.as_ref() != Some(&last)
+                || got.through.as_ref().is_some_and(|through| through != &last)
+            {
                 return Err(UnverifiedRosterHead.into());
             }
             if pages.is_none() {

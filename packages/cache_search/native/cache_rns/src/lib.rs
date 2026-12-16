@@ -372,7 +372,7 @@ pub enum Asker {
     /// A linked device, proven by its identity on the link.
     Linked(PublicKey),
     /// A device that is not linked but is in some group's roster ([`RnsNode::set_members`]), proven by its hello like a linked
-    /// device. It may use only the `/cache/group/` paths ([`GROUP_PATH_PREFIX`]); blob windows are not served to it yet.
+    /// device. It may use only the `/cache/group/` paths ([`GROUP_PATH_PREFIX`]).
     Member(PublicKey),
     /// Not a linked device (only seen on open paths).
     Unlinked,
@@ -387,6 +387,7 @@ pub type Rid = [u8; 64];
 pub type MemberRow = (PublicKey, Rid, Vec<GroupId>);
 /// The request paths a [`Asker::Member`] may use, all of them under this prefix. The caller lists them in [`Config::paths`].
 pub const GROUP_PATH_PREFIX: &str = "/cache/group/";
+pub const GROUP_SYNC_PATH_PREFIX: &str = "/cache/group/sync/v1/";
 /// A group roster, asked of a member or linked device (the handler answers with the signed roster; a long one travels as a
 /// Resource, as any long reply does).
 pub const GROUP_ROSTER_PATH: &str = "/cache/group/roster";
@@ -431,6 +432,20 @@ impl RouteFrom {
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// Limits taken from the link that carried this request.
+#[derive(Clone, Copy)]
+pub struct GroupRoute {
+    pub speed: Speed,
+    pub byte_cap: Option<u64>,
+    pub bluetooth: bool,
+}
+
+/// The engine's final admission check for a scoped reply, including after pacing.
+pub struct GroupReply {
+    pub body: Vec<u8>,
+    pub still_allowed: Box<dyn Fn() -> bool + Send>,
+}
+
 /// The caller's side: answers requests and takes notifications.
 pub trait Handler: Send + Sync + 'static {
     fn connector_changed(&self,_observed:std::time::Instant) {}
@@ -441,10 +456,17 @@ pub trait Handler: Send + Sync + 'static {
     fn request_at(&self, asker: Asker, _speed: Speed, path: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
         self.request(asker, path, body)
     }
-    /// A window of the blob `hash` is about to be served to `peer` over a link of class `speed` (Medium here: the file's kind may
-    /// not go over it). False answers the window "too slow". Called per request; do not block.
-    fn blob_allowed(&self, _peer: PublicKey, _hash: cache_store::Hash, _speed: Speed) -> bool {
-        true
+    /// Check the linked offer before reading or releasing a window.
+    fn blob_access(&self, _peer: PublicKey, _hash: cache_store::Hash, _speed: Speed) -> blobs::Access {
+        blobs::Access::Offered
+    }
+    /// A v1 group data request. The engine checks the exact scope and supplies a final admission check.
+    fn group_data(&self, _asker: Asker, _route: GroupRoute, _path: &str, _body: Vec<u8>) -> BoxFut<Result<GroupReply>> {
+        Box::pin(async { Err(anyhow!("unknown path")) })
+    }
+    #[cfg(feature = "test-hooks")]
+    fn test_serve_speed(&self, speed: Speed) -> Speed {
+        speed
     }
     /// A window of the blob `hash` was refused to `peer` because the file is bigger than the cap of the entry point its route comes
     /// in through ([`blobs::OVER_CAP`]). Called per refusal; do not block.
@@ -1984,7 +2006,7 @@ impl RnsNode {
                                     .or_else(|| verified_member(&s, &token.link_id, identity, &name).map(Asker::Member))
                                     .unwrap_or(Asker::Unlinked)
                             };
-                            // A member may use the group paths only (blob windows of a group's items are not served yet): anything else is refused
+                            // A member may use the group paths only: anything else is refused
                             // in silence, as an unlinked device is, except the paths marked open.
                             if matches!(asker, Asker::Member(_)) && !name.starts_with(GROUP_PATH_PREFIX) && !open.contains(&name) {
                                 #[cfg(feature="diagnostics")]
@@ -2028,10 +2050,13 @@ impl RnsNode {
                                 });
                                 // Over the cellular connection while this device is metered, the class is held to Medium (the link the
                                 // request came in on is the one that counts).
-                                let speed = {
+                                #[allow(unused_mut)]
+                                let mut speed = {
                                     let s = state.lock().unwrap();
                                     metered_class(speeds.serve_speed(&from), s.metered, s.link_via.get(&token.link_id))
                                 };
+                                #[cfg(feature = "test-hooks")]
+                                { speed = handler.test_serve_speed(speed); }
                                 let state = state.clone();
                                 let serve_speeds = speeds.clone();
                                 // Counted on the link while it is served: a serving link is never probed, and a link the device
@@ -2054,27 +2079,47 @@ impl RnsNode {
                                         let refused = handler.refuse_blobs();
                                         #[cfg(not(feature = "test-hooks"))]
                                         let refused = false;
-                                        let slow_for_this = speed != Speed::Fast
-                                            && (speed.window_chunks().is_none_or(|w| end.saturating_sub(start) > w) || !handler.blob_allowed(from, hash, speed));
-                                        if refused || slow_for_this {
-                                            let _submitted=handle.respond_owned_bytes(token, vec![blobs::TOO_SLOW]).is_some();
+                                        let refusal = if refused
+                                            || (speed != Speed::Fast && speed.window_chunks().is_none_or(|w| end.saturating_sub(start) > w))
+                                        {
+                                            Some(blobs::TOO_SLOW)
+                                        } else if end > start && end - start <= blobs::WINDOW_CHUNKS {
+                                            handler.blob_access(from, hash, speed).refusal()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(reason) = refusal {
+                                            let _submitted=handle.respond_owned_bytes(token, vec![reason]).is_some();
                                             #[cfg(feature="diagnostics")]
                                             if observe_provider { request_diagnostics::submission(12,_submitted,diagnostic_link_token); }
                                             #[cfg(feature="diagnostics")]
                                             if observe_provider { request_diagnostics::provider_done(12,diagnostic_link_token); }
                                             return;
                                         }
-                                        handler.served(from, hash, end.saturating_mul(blobs::CHUNK));
+                                        if end > start && end - start <= blobs::WINDOW_CHUNKS {
+                                            handler.served(from, hash, end.saturating_mul(blobs::CHUNK));
+                                        }
                                     }
                                     // The most this file may be for the route the asker's windows come back by: the entry point it comes in
                                     // through has a cap, and a bigger file is not served over it, whatever the asker thinks of it.
                                     let cap = asker_cap(&handle, &state, from).await;
-                                    let reply = blobs::serve_window(&store, &data, speed, cap).await;
+                                    let access = || want
+                                        .filter(|(_, start, end)| end > start && end - start <= blobs::WINDOW_CHUNKS)
+                                        .and_then(|(hash, _, _)| handler.blob_access(from, hash, speed).refusal());
+                                    let mut reply = match access() {
+                                        Some(reason) => vec![reason],
+                                        None => blobs::serve_window(&store, &data, speed, cap).await,
+                                    };
                                     // Bluetooth airtime on the serving side: the wire has no shorter reply, so a window is paced instead.
                                     // It is answered after the wait that leaves the link its duty for other Bluetooth use (headphones).
                                     if reply.first() == Some(&blobs::OK) && serve_speeds.is_bluetooth(&from) {
                                         let wait = serve_speeds.ble_serve_pace(&from, reply.len() as u64);
                                         if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                                    }
+                                    if reply.first() == Some(&blobs::OK) {
+                                        if let Some(reason) = access() {
+                                            reply = vec![reason];
+                                        }
                                     }
                                     if let (Some((hash, _, _)), true) = (want, reply.first() == Some(&blobs::OVER_CAP)) {
                                         handler.refused_over_cap(from, hash);
@@ -2082,7 +2127,7 @@ impl RnsNode {
                                     if let (Some((hash, _, _)), true) = (want, reply.first() == Some(&blobs::MISSING)) {
                                         handler.answered_missing(from, hash);
                                     }
-                                    if let Some((hash, _, end)) = want {
+                                    if let (Some((hash, _, end)), Some(&blobs::OK)) = (want, reply.first()) {
                                         handler.served(from, hash, end.saturating_mul(blobs::CHUNK));
                                     }
                                     let _submitted=handle.respond_owned_bytes(token, reply).is_some();
@@ -2093,6 +2138,53 @@ impl RnsNode {
                                 };
                                 #[cfg(feature="diagnostics")]
                                 let response=response.instrument(provider_span.clone());
+                                tokio::spawn(response);
+                                continue;
+                            }
+                            if name.starts_with(GROUP_SYNC_PATH_PREFIX) {
+                                let (Asker::Linked(peer) | Asker::Member(peer)) = asker else { continue };
+                                let (via, iface, rtt, metered, byte_cap) = {
+                                    let s = state.lock().unwrap();
+                                    let via = s.link_via.get(&token.link_id).cloned();
+                                    let byte_cap = match &via {
+                                        Some(Via::Entry(id)) => s.caps.get(id).copied(),
+                                        _ => None,
+                                    };
+                                    (via, s.link_iface.get(&token.link_id).copied(), s.link_info.get(&token.link_id).and_then(|i| i.1), s.metered, byte_cap)
+                                };
+                                let bluetooth = matches!(via, Some(Via::Bluetooth));
+                                let hop = iface.and_then(|id| handle.interface_timing_inventory().into_iter().find(|i| i.id == id).map(|i| i.bitrate.get()));
+                                let speed = metered_class(speed::classify_link(rtt, None, hop, bluetooth), metered, via.as_ref());
+                                #[cfg(feature = "test-hooks")]
+                                let speed = handler.test_serve_speed(speed);
+                                let route = GroupRoute { speed, byte_cap, bluetooth };
+                                let serving = link_supervisor::Inflight::new(&state, token.link_id);
+                                let (handler, handle, speeds) = (handler.clone(), handle.clone(), speeds.clone());
+                                let response = async move {
+                                    let _serving = serving;
+                                    let reply = match handler.group_data(asker, route, &name, data).await {
+                                        Ok(reply) => {
+                                            if bluetooth && name.ends_with("/window") {
+                                                let wait = speeds.ble_serve_pace(&peer, reply.body.len() as u64);
+                                                if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                                            }
+                                            if (reply.still_allowed)() {
+                                                reply.body
+                                            } else {
+                                                b"error: group sync refused".to_vec()
+                                            }
+                                        }
+                                        Err(e) => format!("error: {e}").into_bytes(),
+                                    };
+                                    let _submitted = handle.respond_owned_bytes(token, reply).is_some();
+                                    #[cfg(feature="diagnostics")]
+                                    if observe_provider {
+                                        request_diagnostics::submission(12, _submitted, diagnostic_link_token);
+                                        request_diagnostics::provider_done(12, diagnostic_link_token);
+                                    }
+                                };
+                                #[cfg(feature="diagnostics")]
+                                let response = response.instrument(provider_span.clone());
                                 tokio::spawn(response);
                                 continue;
                             }

@@ -195,7 +195,7 @@ fn receipt_via(via: Option<&Via>) -> String {
 }
 
 /// The engine's class for cache_rns's.
-fn speed_of(s: cache_rns::Speed) -> Speed {
+pub(crate) fn speed_of(s: cache_rns::Speed) -> Speed {
     match s {
         cache_rns::Speed::Slow => Speed::Slow,
         cache_rns::Speed::Medium => Speed::Medium,
@@ -251,7 +251,7 @@ impl MultiTransport {
     async fn launch(&self) -> Result<()> {
         let a = self.start_args.lock().unwrap().clone().ok_or_else(|| anyhow!("Reticulum was not set up"))?;
         let ip_at_launch = self.ip_allowed.load(Ordering::Relaxed);
-        let cfg = RnsConfig {
+        let mut cfg = RnsConfig {
             device: a.device.clone(),
             interfaces: a.interfaces.iter().filter(|i| ip_at_launch || !i.uses_ip()).cloned()
                 .chain(self.entries.lock().unwrap().iter().filter(|e| e.on && ip_at_launch).cloned().map(Iface::Entry)).collect(),
@@ -263,6 +263,9 @@ impl MultiTransport {
             blobs: Some(a.blobs.clone()),
             pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed), route_dir: None, route_bluetooth: false,
         };
+        if a.serve.group_exchange() {
+            cfg.paths.extend(crate::group_serving::PATHS.iter().map(|path| (*path).to_owned()));
+        }
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
         node.set_former(&self.former_keys());
@@ -756,7 +759,7 @@ impl Transport for MultiTransport {
         Box::pin(async move {
             let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
             let key: PublicKey = peer.parse().map_err(|_| anyhow!("not a device id"))?;
-            let wait = Duration::from_secs(30);
+            let wait = if path == crate::group_serving::WINDOW { WINDOW_TIMEOUT } else { Duration::from_secs(30) };
             let still = &*still;
             let reply = if linked { node.request_checked(&key, path, &body, wait, still).await? } else { node.request_member_checked(&key, path, &body, wait, still).await? };
             if let Some(why) = reply.strip_prefix(b"error: ") {
@@ -1318,8 +1321,17 @@ impl Handler for Serving {
         self.serve.clone().answered_missing(&peer.to_string(), &hash.to_string());
     }
 
-    fn blob_allowed(&self, peer: PublicKey, hash: Hash, speed: cache_rns::Speed) -> bool {
-        self.serve.blob_allowed(&peer.to_string(), &hash.to_string(), speed_of(speed))
+    fn blob_access(&self, peer: PublicKey, hash: Hash, speed: cache_rns::Speed) -> blobs::Access {
+        self.serve.blob_access(&peer.to_string(), &hash.to_string(), speed_of(speed))
+    }
+
+    fn group_data(&self, asker: Asker, route: cache_rns::GroupRoute, path: &str, body: Vec<u8>) -> RnsFut<Result<cache_rns::GroupReply>> {
+        self.serve.clone().group_data(asker, route, path.to_owned(), body)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn test_serve_speed(&self, speed: cache_rns::Speed) -> cache_rns::Speed {
+        self.serve.test_serve_speed(speed)
     }
 
     fn lxmf_message(&self, message_id: [u8; 32], _from_rid: cache_rns::Rid, from_dev: PublicKey, payload: Vec<u8>) {

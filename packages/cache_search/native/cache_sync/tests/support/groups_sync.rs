@@ -152,6 +152,14 @@ fn malformed_and_oversized_offers_leave_the_roster_exchange_working() {
         assert_eq!(ask(invalid), Value::Null);
         assert_eq!(status(), Compatibility::Unknown);
     }
+    let a_key = a_id.parse().unwrap();
+    let compatible = Compatibility::Compatible { version: 1 };
+    wait("B observes A's offer at the current head", 60, || b.probe_group_sync(gid, a_key) == compatible);
+    let unavailable = tmp.path().join("b/group-roster-pull-unavailable");
+    std::fs::write(&unavailable, b"local fetch failure").unwrap();
+    assert!(b.call("test_group_fetch", &json!({"group":group,"from":a_id})).is_err());
+    assert_eq!(b.probe_group_sync(gid, a_key), compatible);
+    std::fs::remove_file(unavailable).unwrap();
     call(&a, "groups_set_enabled", json!({"on":false}));
     assert_eq!(ask(json!([1])), Value::Null);
     assert_eq!(b.probe_group_sync(gid, a_id.parse().unwrap()), Compatibility::Unknown);
