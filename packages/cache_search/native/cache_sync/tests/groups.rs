@@ -4454,3 +4454,258 @@ fn an_unreadable_saved_groups_file_keeps_the_events_owed_for_its_groups() {
 }
 
 include!("support/groups_removal_attribution.rs");
+
+#[test]
+fn group_exchange_off_keeps_private_items_and_choices_out_of_peer_traffic() {
+    use cache_sync::{
+        circles::{Circle, Folder, GroupPublication, Kind, Manifest, ManifestFile, Selection},
+        index::{Entry, Ver},
+    };
+
+    fn put(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::open(path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)),
+            )
+            .unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    // All traffic is direct TCP loopback. The quieter timers keep this probe
+    // separate from the periodic full-sync integration fixtures.
+    let address = format!("127.0.0.1:{}", common::free_port());
+    let open = |name: &str, interfaces: Value| {
+        let dir = tmp.path().join(name);
+        lax(&dir);
+        let config = serde_json::from_value(json!({
+            "dir":dir, "name":name, "reticulum":true, "rns_interfaces":interfaces,
+            "interval_secs":3600, "safety_secs":3600, "reserve_bytes":0,
+        }))
+        .unwrap();
+        SyncEngine::open(config).unwrap()
+    };
+    let b = open("Provider", json!({"tcp_listen": address}));
+    let a = open("Linked", json!({"tcp_connect": address, "ingress_control":false}));
+    let c = open("Group only", json!({"tcp_connect": address, "ingress_control":false}));
+    let (provider, linked_id) = link(&b, &a, "Provider", "Linked");
+    let group = call(&b, "group_create", json!({"name":"Family"}))["group"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    add(&b, &group, &linked_id);
+    let invite = call(&b, "group_invite_code", json!({"group": group}));
+    join_by(&c, &b, invite["code"].as_str().unwrap());
+    for peer in [&a, &b, &c] {
+        wait("the three peers hold the roster", 60, || {
+            group_of(peer, &group).is_some_and(|row| row["members"] == 3)
+        });
+    }
+    let gid: [u8; 16] = data_encoding::HEXLOWER
+        .decode(group.as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let library = Circle::group(gid, Kind::Library);
+    let models = Circle::group(gid, Kind::Models);
+    for circle in [library, models] {
+        b.circles()
+            .set_selection(
+                circle,
+                Selection {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    b.circles()
+        .set_selection(
+            Circle::group(gid, Kind::ApiKeys),
+            Selection {
+                enabled: true,
+                key_names: ["private-key-choice-marker".to_owned()].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let linked_root = tmp.path().join("linked");
+    let public = b"linked-control-bytes";
+    put(&linked_root.join("visible.txt"), public);
+    call(&b, "share_add", json!({"id":"visible","path":linked_root}));
+    // An ordinary locally owned, group-only item with its own registered root.
+    let private_root = tmp.path().join("own-libraries");
+    let local = b"group-only-local-contents";
+    put(&private_root.join("local-group-only.zim"), local);
+    b.register_circle_root(Folder::Library, &private_root).unwrap();
+    let stage = b.circles().begin_import().unwrap();
+    let imported = b"group-only-received-contents";
+    put(&stage.path().join("models/received-group-only.gguf"), imported);
+    b.circles()
+        .admit_group_item(
+            stage,
+            GroupPublication {
+                circle: models,
+                publisher: "private-publication-marker".into(),
+                item: "private-item-marker".into(),
+            },
+            Manifest {
+                files: vec![ManifestFile {
+                    folder: Folder::Models,
+                    path: "received-group-only.gguf".into(),
+                    entry: Entry {
+                        hash: blake3::hash(imported).to_hex().to_string(),
+                        size: imported.len() as u64,
+                        deleted: false,
+                        ver: Ver {
+                            at: 1,
+                            by: "private-publication-marker".into(),
+                        },
+                        hist: vec![],
+                        ctr: 0,
+                    },
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    call(&b, "test_round", json!({}));
+    assert_eq!(b.circles().view(library).changes.len(), 1);
+    assert_eq!(b.circles().view(models).changes.len(), 1);
+
+    let mut forbidden = vec![
+        "local-group-only.zim".to_owned(),
+        "received-group-only.gguf".to_owned(),
+        "private-key-choice-marker".to_owned(),
+        "private-publication-marker".to_owned(),
+        "private-item-marker".to_owned(),
+    ];
+    for bytes in [local.as_slice(), imported.as_slice()] {
+        forbidden.extend([
+            String::from_utf8(bytes.to_vec()).unwrap(),
+            blake3::hash(bytes).to_hex().to_string(),
+            data_encoding::BASE64.encode(bytes),
+        ]);
+    }
+    let safe = |path: &str, reply: Value| {
+        let text = reply.to_string();
+        for marker in &forbidden {
+            assert!(!text.contains(marker), "{path} exposed {marker}: {reply}");
+        }
+        reply
+    };
+    let request = |peer: &SyncEngine, path: &str, body: Value| {
+        safe(
+            path,
+            call(peer, "test_group_raw", json!({"peer":provider,"path":path,"body":body})),
+        )
+    };
+    let payload = |path: &str, reply: Value| {
+        assert_eq!(reply["ok"], true, "{path}: {reply}");
+        serde_json::from_str::<Value>(reply["reply"].as_str().unwrap()).unwrap()
+    };
+    let list = payload("/cache/index", request(&a, "/cache/index", json!({})));
+    assert!(list["shares"][0]["index"]["files"]["visible.txt"].is_object());
+    let summary = payload("/cache/summary", request(&a, "/cache/summary", json!({})));
+    let share = &summary["shares"][0];
+    assert_eq!(share["id"], "visible");
+    let diff = payload(
+        "/cache/diff",
+        request(
+            &a,
+            "/cache/diff",
+            json!({
+                "share":"visible","epoch":share["index"]["epoch"],"fp":share["fp"],"c":0,"inl":true
+            }),
+        ),
+    );
+    assert_eq!(diff["changes"][0]["p"], "visible.txt");
+    let unknown = payload(
+        "unknown folder /cache/diff",
+        request(
+            &a,
+            "/cache/diff",
+            json!({
+                "share":"library","epoch":"unavailable","fp":"unavailable","c":0,"inl":true
+            }),
+        ),
+    );
+    assert_eq!(unknown["full"], true);
+    let window = |bytes: &[u8]| {
+        let hash = cache_store::Hash::from(blake3::hash(bytes));
+        let path = cache_rns::blobs::BLOB_PATH;
+        let reply = safe(
+            path,
+            call(
+                &a,
+                "test_group_raw",
+                json!({
+                    "peer":provider, "path":path, "bytes":cache_rns::blobs::encode_want(&hash,0,1)
+                }),
+            ),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["reply"].as_str().unwrap().to_owned()
+    };
+    assert!(window(public).starts_with('\0'));
+    for content in [local.as_slice(), imported.as_slice()] {
+        assert_eq!(
+            window(content).as_bytes(),
+            [1],
+            "group hash must be missing from the serving store"
+        );
+    }
+    let notice = request(&a, "/cache/notice", json!({"s":"visible","e":"fixture","c":0}));
+    assert_eq!(notice["reply"], "ok");
+    for peer in [&a, &c] {
+        let roster = payload(
+            "/cache/group/roster",
+            request(peer, "/cache/group/roster", json!({"group":group})),
+        );
+        assert!(roster["rosters"].is_array(), "{roster}");
+        let notice = request(peer, "/cache/group/notice", json!({"group":group,"version":0}));
+        assert_eq!(notice["reply"], "ok");
+    }
+    for path in [
+        "/cache/group/identity",
+        "/cache/group/key",
+        "/cache/group/place",
+        "/cache/group/snapshot",
+        "/cache/group/req",
+        "/cache/group/add",
+        "/cache/group/invite",
+        "/cache/group/join",
+        "/cache/group/gone",
+        "/cache/group/leave",
+        "/cache/pair",
+        "/cache/entries",
+        "/cache/secrets",
+    ] {
+        request(&a, path, json!({"group":group,"epoch":0}));
+    }
+    call(
+        &b,
+        "test_group_rename_now",
+        json!({"group":group,"name":"Normal roster traffic"}),
+    );
+    for peer in [&a, &c] {
+        wait("peer receives the roster notice", 30, || {
+            group_of(peer, &group).is_some_and(|row| row["name"] == "Normal roster traffic")
+        });
+        assert!(peer.circles().items(Kind::Models).is_empty());
+        assert!(peer.circles().items(Kind::Library).is_empty());
+        safe("roster notice and sync follow-up", call(peer, "status", json!({})));
+    }
+    assert_eq!(request(&c, "/cache/index", json!({}))["ok"], false);
+    assert_eq!(
+        request(&a, "/cache/file/received-group-only.gguf", json!({}))["ok"],
+        false
+    );
+    assert_eq!(call(&b, "test_group_exchange", json!({})), false);
+    for engine in [a, b, c] {
+        engine.close();
+    }
+}

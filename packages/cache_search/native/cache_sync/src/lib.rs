@@ -237,6 +237,10 @@ impl SendGate {
 pub struct Config {
     /// Where the identity, the store and the indexes live (the app's private storage).
     pub dir: PathBuf,
+    /// Defaults off. Every group sync network path introduced in E3 or later
+    /// must check this flag before accepting requests or sending group data.
+    #[serde(default)]
+    pub group_exchange: bool,
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
@@ -975,6 +979,8 @@ struct Inner {
     /// Local group-sync choices and item provenance. Only the legacy linked
     /// index and mirrors are used by the transport in this round.
     circles: circles::Catalogue,
+    #[allow(dead_code, reason = "E3 group data paths will check this opt-in")]
+    group_exchange: bool,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -4665,11 +4671,13 @@ impl SyncEngine {
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
-        let circles = circles::Catalogue::open(&cfg.dir, secret.public().to_string())?;
+        let (circles, mut catalogue_note) = circles::Catalogue::open(&cfg.dir, secret.public().to_string());
         for share in &saved.shares {
             circles.protect_root(&share.path)?;
         }
-        circles.retain_linked(&saved.shares.iter().filter_map(|sh| circles::Folder::from_share(&sh.id)).collect())?;
+        if let Err(error) = circles.retain_linked(&saved.shares.iter().filter_map(|sh| circles::Folder::from_share(&sh.id)).collect()) {
+            catalogue_note = Some(format!("Could not restore linked catalogue selections: {error:#}"));
+        }
         if saved.name.is_empty() {
             saved.name = cfg.name.clone().unwrap_or_else(|| "Cache device".into());
         }
@@ -4729,6 +4737,7 @@ impl SyncEngine {
             device: secret.clone(),
             groups: groups_state,
             circles,
+            group_exchange: cfg.group_exchange,
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -4824,6 +4833,9 @@ impl SyncEngine {
         });
         inner.save()?;
         if let Some(n) = groups_note {
+            inner.note(n);
+        }
+        if let Some(n) = catalogue_note {
             inner.note(n);
         }
         if let Some(n) = off_note {
@@ -5055,6 +5067,25 @@ impl SyncEngine {
                 let peer = s("peer").ok_or_else(|| anyhow!("peer is required"))?;
                 let bytes = serde_json::to_vec(&args["ask"])?;
                 Ok(serde_json::from_slice(&inner.diff_answer(&peer, &bytes))?)
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_group_exchange" => Ok(json!(inner.group_exchange)),
+            #[cfg(feature = "test-hooks")]
+            "test_linked_wire" => {
+                let peer = s("peer").ok_or_else(|| anyhow!("peer is required"))?;
+                match s("what").as_deref() {
+                    Some("list" | "summary") => {
+                        let mut reply = inner.index_for(&peer, args["what"] == "list");
+                        // Pin the environment-dependent field, preserving its wire representation.
+                        reply.free_bytes = Some(123_456);
+                        Ok(Value::String(serde_json::to_string(&reply)?))
+                    }
+                    Some("diff") => {
+                        let ask = serde_json::to_vec(&args["ask"])?;
+                        Ok(Value::String(String::from_utf8(inner.diff_answer(&peer, &ask))?))
+                    }
+                    _ => bail!("expected list, summary or diff"),
+                }
             }
             #[cfg(feature = "test-hooks")]
             "test_mirror" => {

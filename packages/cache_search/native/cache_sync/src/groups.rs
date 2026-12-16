@@ -1250,7 +1250,10 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             // A request on `path` to `peer` as written by the caller (to try what a real device would not send).
             let peer = args.get("peer").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("peer is required"))?.to_string();
             let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?.to_string();
-            let body = serde_json::to_vec(args.get("body").unwrap_or(&Value::Null))?;
+            let body = match args.get("bytes") {
+                Some(bytes) => serde_json::from_value::<Vec<u8>>(bytes.clone())?,
+                None => serde_json::to_vec(args.get("body").unwrap_or(&Value::Null))?,
+            };
             let linked = inner.saved.lock().unwrap().peers.iter().any(|p| p.id == peer);
             let net = inner.net.clone();
             Ok(match e.rt.block_on(async move { net.group_request(&peer, linked, &path, body).await }) {

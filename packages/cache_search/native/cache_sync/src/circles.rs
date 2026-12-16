@@ -6,15 +6,15 @@ use crate::{
     delta::Mirror,
     hash_file,
     index::{Entry, Index, Ver},
-    mtime_ms, now_ms, safe_join_with, token, walk, write_json, Seen, ViewInputs, SETTLE,
+    mtime_ms, now_ms, safe_join_with, token, walk, Seen, ViewInputs, SETTLE,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cache_groups::GroupId;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -415,6 +415,14 @@ struct Root {
     standalone: bool,
 }
 
+struct RootScan<'a> {
+    files: &'a BTreeMap<String, Entry>,
+    linked_view: Option<&'a ViewInputs>,
+    seen: Option<&'a Seen>,
+    held: &'a BTreeSet<String>,
+    retained: Option<&'a Index>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct State {
     items: BTreeMap<ItemId, Item>,
@@ -472,42 +480,157 @@ impl Drop for StagedItem {
     }
 }
 
+fn read_catalogue(path: &Path) -> Result<Option<(State, Vec<u8>)>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(meta.is_file(), "catalogue is not a regular file"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = fs::read(path)?;
+    Ok(Some((serde_json::from_slice(&bytes)?, bytes)))
+}
+
+fn load_catalogue(private: &Path, path: &Path) -> Result<(State, Option<String>)> {
+    match fs::symlink_metadata(private) {
+        Ok(meta) => ensure!(meta.is_dir(), "the private item root is not a real directory"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((State::default(), None)),
+        Err(error) => return Err(error.into()),
+    }
+    let damaged = match read_catalogue(path) {
+        Ok(Some((state, _))) => return Ok((state, None)),
+        Ok(None) => false,
+        Err(_) => {
+            keep_damaged(path)?;
+            true
+        }
+    };
+    match read_catalogue(&path.with_extension("json.bak")) {
+        Ok(Some((state, bytes))) => {
+            // Restore the primary atomically, including after a stop that
+            // happened just after moving a damaged copy aside.
+            replace_catalogue(path, &bytes)?;
+            Ok((
+                state,
+                Some("The circle catalogue was restored from the last good copy".into()),
+            ))
+        }
+        backup => {
+            let note = (damaged || backup.is_err()).then(|| {
+                "The circle catalogue could not be read and had no good copy. The catalogue starts empty".into()
+            });
+            Ok((State::default(), note))
+        }
+    }
+}
+
+fn keep_damaged(path: &Path) -> Result<()> {
+    let aside = path.with_extension(format!("json.damaged.{}", token()));
+    fs::rename(path, &aside).with_context(|| format!("could not preserve {}", path.display()))?;
+    sync_directory(path.parent().unwrap())?;
+    Ok(())
+}
+
+fn create_catalogue_dir(dir: &Path) -> Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => sync_directory(dir.parent().unwrap())?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::symlink_metadata(dir)?.is_dir(),
+                "the private item root is not a real directory"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn save_catalogue(path: &Path, state: &State) -> Result<()> {
+    create_catalogue_dir(path.parent().unwrap())?;
+    let bytes = serde_json::to_vec(state)?;
+    let backup = path.with_extension("json.bak");
+    let previous = read_catalogue(path)?;
+    let saved_backup = read_catalogue(&backup);
+    if saved_backup.is_err() {
+        keep_damaged(&backup)?;
+    }
+    if let Some((_, previous)) = previous {
+        replace_catalogue(&backup, &previous)?;
+    } else if !matches!(saved_backup, Ok(Some(_))) {
+        // The first successful write has a backup too.
+        replace_catalogue(&backup, &bytes)?;
+    }
+    replace_catalogue(path, &bytes)
+}
+
+fn replace_catalogue(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap();
+    let temporary = path.with_extension(format!("tmp.{}", token()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let write = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = write.and_then(|_| {
+        sync_directory(dir)?;
+        fs::rename(&temporary, path)?;
+        sync_directory(dir)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.with_context(|| format!("could not commit {}", path.display()))
+}
+
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 pub struct Catalogue {
     state_path: PathBuf,
     private: PathBuf,
     me: String,
+    available: bool,
     state: Mutex<State>,
 }
 
 impl Catalogue {
-    pub(crate) fn open(dir: &Path, me: String) -> Result<Self> {
+    pub(crate) fn open(dir: &Path, me: String) -> (Self, Option<String>) {
         let private = dir.join(PRIVATE_ITEMS);
-        match fs::symlink_metadata(&private) {
-            Ok(meta) => ensure!(meta.is_dir(), "private item root must be a real directory"),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
         let state_path = private.join("catalogue.json");
-        let state = match fs::read(&state_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("could not read the item catalogue")?,
-            Err(e) if e.kind() == ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(e).context("could not open the item catalogue"),
+        let (state, available, note) = match load_catalogue(&private, &state_path) {
+            Ok((state, note)) => (state, true, note),
+            Err(error) => (
+                State::default(),
+                false,
+                Some(format!("Circle catalogue unavailable: {error:#}")),
+            ),
         };
-        Ok(Self {
-            state_path,
-            private,
-            me,
-            state: Mutex::new(state),
-        })
+        (
+            Self {
+                state_path,
+                private,
+                me,
+                available,
+                state: Mutex::new(state),
+            },
+            note,
+        )
     }
 
     /// Stage and publish the state together. Readers see either complete version.
     fn change<T>(&self, apply: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        ensure!(self.available, "circle catalogue unavailable");
         let mut current = self.state.lock().unwrap();
         let mut next = current.clone();
         let result = apply(&mut next)?;
         if next != *current {
-            write_json(&self.state_path, &next)?;
+            save_catalogue(&self.state_path, &next)?;
             *current = next;
         }
         Ok(result)
@@ -685,16 +808,16 @@ impl Catalogue {
     /// The legacy scans (including indexes and notebooks) must never root in a
     /// private managed directory, even if the caller uses a symlink to one.
     pub(crate) fn protect_root(&self, path: &Path) -> Result<()> {
-        let private = fs::canonicalize(&self.private).unwrap_or_else(|_| {
-            let dir = self.private.parent().unwrap();
-            fs::canonicalize(dir)
-                .unwrap_or_else(|_| dir.to_owned())
-                .join(PRIVATE_ITEMS)
-        });
         ensure!(
             !path.components().any(|part| part.as_os_str() == PRIVATE_ITEMS),
             "the private circle item store cannot be a share root"
         );
+        // A damaged alias is unavailable as a catalogue. Its unrelated target
+        // does not become private storage just because it was pointed to.
+        let private = match fs::symlink_metadata(&self.private) {
+            Ok(meta) if meta.is_dir() => fs::canonicalize(&self.private).unwrap_or_else(|_| self.private.clone()),
+            _ => return Ok(()),
+        };
         let mut ancestor = path;
         loop {
             match fs::canonicalize(ancestor) {
@@ -719,11 +842,8 @@ impl Catalogue {
     }
 
     pub fn begin_import(&self) -> Result<StagedItem> {
-        fs::create_dir_all(&self.private)?;
-        ensure!(
-            fs::symlink_metadata(&self.private)?.is_dir(),
-            "private item root must be a real directory"
-        );
+        ensure!(self.available, "circle catalogue unavailable");
+        create_catalogue_dir(&self.private)?;
         let items = self.private.join("items");
         fs::create_dir_all(&items)?;
         ensure!(
@@ -853,6 +973,7 @@ impl Catalogue {
             if !item.deleted {
                 item.deleted = true;
                 item.available = false;
+                item.linked.clear();
                 item.manifest.version += 1;
                 state.refresh(None);
             }
@@ -879,6 +1000,9 @@ impl Catalogue {
     }
 
     pub(crate) fn detach_linked(&self, folder: Folder) -> Result<()> {
+        if !self.available {
+            return Ok(());
+        }
         self.change(|state| {
             state.clear_linked(folder);
             state.refresh(None);
@@ -887,7 +1011,13 @@ impl Catalogue {
     }
 
     pub(crate) fn retain_linked(&self, active: &BTreeSet<Folder>) -> Result<()> {
+        if !self.available {
+            return Ok(());
+        }
         self.change(|state| {
+            for item in state.items.values_mut().filter(|item| item.deleted) {
+                item.linked.clear();
+            }
             for folder in state.roots.keys().copied().collect::<Vec<_>>() {
                 if !active.contains(&folder) {
                     state.clear_linked(folder);
@@ -899,17 +1029,23 @@ impl Catalogue {
     }
 
     pub(crate) fn observe_linked(&self, folder: Folder, root: &Path, index: &Index, view: &ViewInputs) -> Result<()> {
-        self.observe_root(folder, root, &index.files, Some(view), None)
+        if !self.available {
+            return Ok(());
+        }
+        self.observe_root(
+            folder,
+            root,
+            RootScan {
+                files: &index.files,
+                linked_view: Some(view),
+                seen: None,
+                held: &BTreeSet::new(),
+                retained: None,
+            },
+        )
     }
 
-    fn observe_root(
-        &self,
-        folder: Folder,
-        path: &Path,
-        index: &BTreeMap<String, Entry>,
-        view: Option<&ViewInputs>,
-        seen: Option<&Seen>,
-    ) -> Result<()> {
+    fn observe_root(&self, folder: Folder, path: &Path, scan: RootScan<'_>) -> Result<()> {
         let Some(kind) = folder.kind() else { return Ok(()) };
         let path = fs::canonicalize(path)?;
         self.change(|state| {
@@ -927,12 +1063,14 @@ impl Catalogue {
                 .items
                 .iter()
                 .filter_map(|(id, item)| match &item.location {
-                    Location::Root { folder: f, unit } if *f == folder => Some((unit.clone(), id.clone())),
+                    Location::Root { folder: f, unit } if *f == folder && !item.deleted => {
+                        Some((unit.clone(), id.clone()))
+                    }
                     _ => None,
                 })
                 .collect();
             let mut candidates: BTreeMap<&str, Vec<ManifestFile>> = BTreeMap::new();
-            for (rel, entry) in index {
+            for (rel, entry) in scan.files {
                 if !entry.deleted && folder.valid(rel) {
                     if let Some(unit) = folder.unit(rel) {
                         let mut entry = entry.clone();
@@ -950,29 +1088,28 @@ impl Catalogue {
                 candidates.retain(|unit, files| files.iter().any(|file| file.path == *unit));
             }
             for (unit, id) in &known {
-                if !candidates.contains_key(unit.as_str()) {
+                if !candidates.contains_key(unit.as_str()) && !scan.held.contains(unit) {
                     let item = state.items.get_mut(id).unwrap();
                     item.available = false;
                     item.linked.clear();
                 }
             }
             for (unit, files) in candidates {
+                if scan.held.contains(unit) {
+                    continue;
+                }
                 let linked = files
                     .iter()
-                    .filter(|file| view.is_some_and(|view| view.admits(&file.path, &file.entry)))
+                    .filter(|file| {
+                        scan.linked_view
+                            .is_some_and(|view| view.admits(&file.path, &file.entry))
+                    })
                     .map(|file| file.path.clone())
                     .collect();
                 let id = known.get(unit).cloned().unwrap_or_else(|| ItemId(token()));
                 let item = state.items.entry(id).or_insert_with(|| Item {
                     kind,
-                    origin: if files
-                        .iter()
-                        .any(|f| f.entry.ver.by != self.me || f.entry.hist.iter().any(|v| v.by != self.me))
-                    {
-                        Origin::Linked
-                    } else {
-                        Origin::Local
-                    },
+                    origin: Origin::Local,
                     manifest: Manifest::default(),
                     location: Location::Root {
                         folder,
@@ -984,12 +1121,27 @@ impl Catalogue {
                     linked: BTreeSet::new(),
                     seen: BTreeMap::new(),
                 });
-                if item.deleted {
-                    continue;
+                if item.origin == Origin::Local
+                    && files.iter().any(|file| {
+                        let foreign =
+                            |entry: &Entry| entry.ver.by != self.me || entry.hist.iter().any(|v| v.by != self.me);
+                        foreign(&file.entry)
+                            || scan
+                                .retained
+                                .and_then(|index| index.files.get(&file.path))
+                                .is_some_and(|entry| {
+                                    !entry.deleted
+                                        && entry.hash == file.entry.hash
+                                        && entry.size == file.entry.size
+                                        && foreign(entry)
+                                })
+                    })
+                {
+                    item.origin = Origin::Linked;
                 }
                 item.available = true;
                 item.linked = linked;
-                if let Some(seen) = seen {
+                if let Some(seen) = scan.seen {
                     let keys = files
                         .iter()
                         .filter_map(|f| seen.get(&f.path).map(|key| (f.path.clone(), *key)))
@@ -1037,6 +1189,9 @@ impl Catalogue {
         exclude: &BTreeMap<String, Vec<String>>,
         legacy_index: impl Fn(Folder) -> Index,
     ) -> Result<()> {
+        if !self.available {
+            return Ok(());
+        }
         let (roots, active_kinds) = {
             let state = self.state.lock().unwrap();
             let kinds: BTreeSet<_> = state
@@ -1047,37 +1202,42 @@ impl Catalogue {
                 .collect();
             (state.roots.clone(), kinds)
         };
+        let mut errors = Vec::new();
         for (folder, root) in roots {
             let in_use = root.standalone || folder.kind().is_some_and(|kind| active_kinds.contains(&kind));
             if in_use && !active_linked.contains(&folder) {
                 let extra = exclude.get(folder.name()).map_or(&[][..], Vec::as_slice);
-                self.scan_root(folder, &root.path, extra, legacy_index(folder))?;
+                if let Err(error) = self.scan_root(folder, &root.path, extra, legacy_index(folder)) {
+                    errors.push(format!("{}: {error:#}", folder.name()));
+                }
             }
         }
-        self.rescan_private()
+        if let Err(error) = self.rescan_private() {
+            errors.push(format!("private items: {error:#}"));
+        }
+        scan_result(errors)
     }
 
     fn scan_root(&self, folder: Folder, root: &Path, extra: &[String], history: Index) -> Result<()> {
+        if matches!(fs::symlink_metadata(root), Err(error) if error.kind() == ErrorKind::NotFound) {
+            // A root may be temporarily unmounted. Keep its inventory.
+            return Ok(());
+        }
         let mut files = Vec::new();
         let mut complete = true;
         let mut skip: Vec<_> = folder.skip().iter().map(|s| s.to_string()).collect();
         skip.extend_from_slice(extra);
         walk(root, root, &skip, &[], &mut files, &mut complete);
-        if !complete {
-            return Ok(());
-        }
+        ensure!(complete, "could not list the complete inventory at {}", root.display());
         // An upgraded root can keep its linked history after its linked switch
         // was turned off. Use that history when classifying its first scan.
-        let mut old = history.files;
-        old.retain(|_, entry| !entry.deleted);
+        let mut old = BTreeMap::new();
         let mut seen = Seen::new();
         {
             let state = self.state.lock().unwrap();
-            for item in state
-                .items
-                .values()
-                .filter(|item| matches!(item.location, Location::Root { folder: f, .. } if f == folder))
-            {
+            for item in state.items.values().filter(|item| {
+                !item.deleted && matches!(item.location, Location::Root { folder: f, .. } if f == folder)
+            }) {
                 old.extend(
                     item.manifest
                         .files
@@ -1092,60 +1252,100 @@ impl Catalogue {
             }
         }
         let mut index = BTreeMap::new();
+        let mut held = BTreeSet::new();
+        let mut errors = Vec::new();
         for (rel, path, metadata) in files {
-            if folder.unit(&rel).is_none() {
-                continue;
-            }
+            let Some(unit) = folder.unit(&rel) else { continue };
             let key = (metadata.len(), mtime_ms(&metadata));
             if seen.get(&rel) != Some(&key) && (now_ms() as i64).saturating_sub(key.1) < SETTLE.as_millis() as i64 {
-                // Keep the last whole inventory while a package is changing.
-                return Ok(());
+                held.insert(unit.to_owned());
+                continue;
             }
-            let entry = scan_entry(&self.me, &path, key, old.get(&rel), seen.get(&rel).copied())?;
-            seen.insert(rel.clone(), key);
-            index.insert(rel, entry);
+            let previous = old
+                .get(&rel)
+                .or_else(|| history.files.get(&rel).filter(|entry| !entry.deleted));
+            match scan_entry(&self.me, &path, key, previous, seen.get(&rel).copied()) {
+                Ok(entry) => {
+                    seen.insert(rel.clone(), key);
+                    index.insert(rel, entry);
+                }
+                Err(error) => {
+                    held.insert(unit.to_owned());
+                    errors.push(format!("{rel}: {error:#}"));
+                }
+            }
         }
-        self.observe_root(folder, root, &index, None, Some(&seen))
+        if let Err(error) = self.observe_root(
+            folder,
+            root,
+            RootScan {
+                files: &index,
+                linked_view: None,
+                seen: Some(&seen),
+                held: &held,
+                retained: Some(&history),
+            },
+        ) {
+            errors.push(format!("{error:#}"));
+        }
+        scan_result(errors)
     }
 
     fn rescan_private(&self) -> Result<()> {
-        self.change(|state| {
+        let errors = self.change(|state| {
+            let mut errors = Vec::new();
             for (id, item) in &mut state.items {
                 if item.location != Location::Private || item.deleted {
                     continue;
                 }
                 let base = self.private.join("items").join(&id.0);
-                let mut files = item.manifest.files.clone();
-                let mut seen = item.seen.clone();
-                let mut available = true;
-                let mut settled = true;
-                for file in &mut files {
-                    let Ok(path) = managed_path(&base, file.folder, &file.path) else {
-                        available = false;
-                        break;
-                    };
-                    let key = file_key(&path)?;
-                    let old_key = item.seen.get(&file.folder).and_then(|s| s.get(&file.path)).copied();
-                    if old_key != Some(key) && (now_ms() as i64).saturating_sub(key.1) < SETTLE.as_millis() as i64 {
-                        settled = false;
-                        continue;
-                    }
-                    file.entry = scan_entry(&self.me, &path, key, Some(&file.entry), old_key)?;
-                    seen.entry(file.folder).or_default().insert(file.path.clone(), key);
-                }
-                item.available = available && (item.available || settled);
-                if available && settled {
-                    item.update_files(files);
-                    item.seen = seen;
+                if let Err(error) = item.rescan_private(&self.me, &base) {
+                    errors.push(format!("{}: {error:#}", id.0));
                 }
             }
             state.refresh(None);
-            Ok(())
-        })
+            Ok(errors)
+        })?;
+        scan_result(errors)
     }
 }
 
 impl Item {
+    fn rescan_private(&mut self, me: &str, base: &Path) -> Result<()> {
+        let mut files = self.manifest.files.clone();
+        let mut seen = self.seen.clone();
+        let mut settled = true;
+        for file in &mut files {
+            let path = match managed_path(base, file.folder, &file.path) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.available = false;
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+                    {
+                        return Ok(());
+                    }
+                    return Err(error).with_context(|| format!("could not inspect {}", file.path));
+                }
+            };
+            let key = file_key(&path)?;
+            let old_key = self.seen.get(&file.folder).and_then(|s| s.get(&file.path)).copied();
+            if old_key != Some(key) && (now_ms() as i64).saturating_sub(key.1) < SETTLE.as_millis() as i64 {
+                settled = false;
+                continue;
+            }
+            file.entry = scan_entry(me, &path, key, Some(&file.entry), old_key)?;
+            seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+        }
+        if settled {
+            self.available = true;
+            self.update_files(files);
+            self.seen = seen;
+        }
+        Ok(())
+    }
+
     fn update_files(&mut self, files: Vec<ManifestFile>) {
         // A legacy rescan can stamp bytes that this catalogue already saw
         // while the linked kind was off. Only a content change updates the item.
@@ -1154,6 +1354,13 @@ impl Item {
             self.manifest.files = files;
         }
     }
+}
+
+fn scan_result(errors: Vec<String>) -> Result<()> {
+    if !errors.is_empty() {
+        bail!("{}", errors.join(" | "));
+    }
+    Ok(())
 }
 
 fn same_content(a: &Manifest, b: &Manifest) -> bool {
@@ -1208,6 +1415,7 @@ fn scan_entry(
     if let Some(old) = old.filter(|_| old_key == Some(key)) {
         return Ok(old.clone());
     }
+    ensure!(file_key(path)? == key, "file changed during inventory");
     let hash = hash_file(path)?;
     ensure!(file_key(path)? == key, "file changed during inventory");
     Ok(match old {
