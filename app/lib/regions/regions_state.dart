@@ -37,9 +37,13 @@ const String kRegionsAppFile = 'regions-app.json';
 /// How often a tab renews Ask's hold on the downloads while Ask answers (the server lets it go after about a minute without).
 const Duration kAskLeaseRenew = Duration(seconds: 20);
 
+/// A content-addressed pronunciation file included in a Directions plan.
+typedef VoiceNameFile = ({String sha256, int bytes, int downloadBytes});
+
 /// What downloading one part of a region (road routing, or places and addresses) costs, from the core's plan.
 class PartPlan {
-  const PartPlan({required this.tiles, required this.bytes, required this.downloadBytes, required this.sharedTiles, this.sharedDirectionsBytes = 0, this.sharedDirectionsDiskBytes = 0});
+  const PartPlan({required this.tiles, required this.bytes, required this.downloadBytes, required this.sharedTiles, this.sharedDirectionsBytes = 0,
+    this.sharedDirectionsDiskBytes = 0, this.voiceNameFiles = const [], this.voiceNamesPlanned = false});
 
   final int tiles;
   final int bytes;
@@ -49,15 +53,27 @@ class PartPlan {
   final int sharedTiles;
   final int sharedDirectionsBytes;
   final int sharedDirectionsDiskBytes;
+  final List<VoiceNameFile> voiceNameFiles;
+  final bool voiceNamesPlanned;
 
-  factory PartPlan.fromJson(Map<String, dynamic> j) => PartPlan(
-    tiles: (j['tiles'] as num?)?.toInt() ?? 0,
-    bytes: (j['bytes'] as num?)?.toInt() ?? 0,
-    downloadBytes: (j['download_bytes'] as num?)?.toInt() ?? 0,
-    sharedTiles: (j['shared_tiles'] as num?)?.toInt() ?? 0,
-    sharedDirectionsBytes: (j['shared_download_bytes'] as num?)?.toInt() ?? 0,
-    sharedDirectionsDiskBytes: (j['shared_bytes'] as num?)?.toInt() ?? 0,
-  );
+  factory PartPlan.fromJson(Map<String, dynamic> j) {
+    final names = (j['voice_names'] as Map?)?['files'];
+    final files = <VoiceNameFile>[
+      for (final f in (names as List? ?? const []).whereType<Map>())
+        if (f['sha256'] is String && f['bytes'] is num && f['download_bytes'] is num)
+          (sha256: f['sha256'] as String, bytes: (f['bytes'] as num).toInt(), downloadBytes: (f['download_bytes'] as num).toInt()),
+    ];
+    return PartPlan(
+      tiles: (j['tiles'] as num?)?.toInt() ?? 0,
+      bytes: ((j['bytes'] as num?)?.toInt() ?? 0) + files.fold(0, (n, f) => n + f.bytes),
+      downloadBytes: ((j['download_bytes'] as num?)?.toInt() ?? 0) + files.fold(0, (n, f) => n + f.downloadBytes),
+      sharedTiles: (j['shared_tiles'] as num?)?.toInt() ?? 0,
+      sharedDirectionsBytes: (j['shared_download_bytes'] as num?)?.toInt() ?? 0,
+      sharedDirectionsDiskBytes: (j['shared_bytes'] as num?)?.toInt() ?? 0,
+      voiceNameFiles: files,
+      voiceNamesPlanned: names != null,
+    );
+  }
 }
 
 /// One map layer of a region's map part and the layer engine's estimate for the region's box.
@@ -349,6 +365,7 @@ class LocalRegion {
     this.asked = true,
     this.meter,
     this.voicePart,
+    this.voiceNames,
     this.awaitingPlaces = false,
     this.offroad = const [],
     this.terrain = const [],
@@ -406,6 +423,8 @@ class LocalRegion {
 
   /// Shared voice and local places data are members of this region's directions package.
   final RegionPartStatus? voicePart;
+  final Map<String, dynamic>? voiceNames;
+  Map<String, dynamic>? get voiceNamesUpdate => (voiceNames?['update'] as Map?)?.cast<String, dynamic>();
   final bool awaitingPlaces;
 
   bool get hasRouting => wantsRouting || routing != null;
@@ -432,7 +451,8 @@ class LocalRegion {
   int get bytes {
     final other = {for (final a in [...areas, ...terrain]) a.id};
     final heights = directionsTerrain.where((a) => !other.contains(a.id)).fold<int>(0, (n, a) => n + a.bytes);
-    return (voicePart?.bytes ?? 0) + routingBytes + placesBytes + mapBytes + offroadBytes + heights;
+    final names = (voiceNames?['installed_bytes'] as num?)?.toInt() ?? _partBytes(voiceNames);
+    return (voicePart?.bytes ?? 0) + names + routingBytes + placesBytes + mapBytes + offroadBytes + heights;
   }
 
   /// Download packages shown to the user. Search data needed for navigation rides in Directions.
@@ -510,11 +530,21 @@ class LocalRegion {
     RegionPartStatus? directions = roads;
     if (groupDirections && roads != null && roads.state != PartState.notAvailable) {
       final heights = tiles(RegionPartKind.directions, directionsTerrain);
+      final names = voiceNames;
+      final namesState = switch (names?['state']) {
+        'ready' => PartState.ready,
+        'paused' || 'retrying' => PartState.paused,
+        'downloading' => PartState.downloading,
+        _ => PartState.waiting,
+      };
       final members = [
         roads,
         ?search,
         if (awaitingPlaces && search == null) const RegionPartStatus(RegionPartKind.directions, PartState.waiting),
         ?voicePart,
+        if (names != null) RegionPartStatus(RegionPartKind.directions, namesState,
+            bytes: (names['done_bytes'] as num?)?.toInt() ?? 0, totalBytes: (names['bytes'] as num?)?.toInt(),
+            problem: names['error'] as String?, noSpace: names['code'] == 'no_space'),
         if (heights != null) RegionPartStatus(RegionPartKind.directions, heights.state, bytes: heights.bytes,
             totalBytes: heights.ready || (terrainBytesPlanned ?? 0) < heights.bytes ? heights.bytes : terrainBytesPlanned,
             fraction: heights.fraction, problem: heights.problem),
@@ -937,6 +967,7 @@ class RegionsState extends ChangeNotifier {
 
   int _refreshSequence = 0;
   int _appliedRefresh = 0;
+  final _voiceNamesEstimates = <String, int>{};
 
   Future<void> _refreshObserved(DiagnosticSpan? span) async {
     final read = ++_refreshSequence;
@@ -953,6 +984,9 @@ class RegionsState extends ChangeNotifier {
         return;
       }
       _appliedRefresh = read;
+      if (next['build'] != status['build'] || next['names_generation'] != status['names_generation']) {
+        _voiceNamesEstimates.clear();
+      }
       status = next;
       // A concurrent refresh may already see this ready inventory. Register its
       // routing-file write before yielding to sharing or notifying a map widget.
@@ -1121,9 +1155,11 @@ class RegionsState extends ChangeNotifier {
       try {
         final reply = await _checkFeed(core, part);
         if (!_eligible) return;
-        final pending = part == 'routing' ? routingUpdate : placesUpdate;
         final offer = reply['update'];
-        if (offer is Map && !(pending?['downloading'] == true && pending?['build'] == offer['build'])) {
+        final pending = part == 'places' ? placesUpdate : offer is Map && offer['names_revision'] != null ? _namesUpdate : routingUpdate;
+        if (offer is Map && !(offer['downloading'] == true || (pending?['downloading'] == true &&
+            pending?['build'] == offer['build'] && pending?['names_revision'] == offer['names_revision'] &&
+            pending?['names_index_sha256'] == offer['names_index_sha256']))) {
           await policy.checkDownload();
           if (!_eligible) return;
           _packageChanges++;
@@ -1314,22 +1350,24 @@ class RegionsState extends ChangeNotifier {
 
   /// An update can replace a common file without changing a region's build ID.
   bool directionsUpdatePending(LocalRegion region) => _hasLocalRoads(region.id) &&
-      (routingUpdate != null || placesUpdate != null || _needsPlaces(region.id) || _needsElevation(region.id) || _kindTableDownloadBytes > 0 || (voice != null && voice!.status != VoiceStatus.ready));
+      (routingUpdate != null || region.voiceNamesUpdate != null || placesUpdate != null || _needsPlaces(region.id) || _needsElevation(region.id) || _kindTableDownloadBytes > 0 || (voice != null && voice!.status != VoiceStatus.ready));
 
   bool directionsUpdateInProgress(LocalRegion region) => _hasLocalRoads(region.id) &&
-      (routingUpdate?['downloading'] == true || placesUpdate?['downloading'] == true || _addingPlaces.containsKey(region.id) || _addingElevation.containsKey(region.id) ||
+      (routingUpdate?['downloading'] == true || region.voiceNamesUpdate?['downloading'] == true || placesUpdate?['downloading'] == true || _addingPlaces.containsKey(region.id) || _addingElevation.containsKey(region.id) ||
        region.directionsTerrain.any((a) => a.phase == AreaPhase.running) ||
        voice?.status == VoiceStatus.downloading || voice?.status == VoiceStatus.preparing);
 
   int? directionsUpdateBytes(LocalRegion region) {
     if (!directionsUpdatePending(region)) return 0;
+    final names = region.voiceNamesUpdate;
     if (_needsElevation(region.id) || _needsPlaces(region.id) ||
+        (names != null && names['download_bytes'] == null) ||
         ((routingUpdate != null || placesUpdate != null) && localDirections.length != 1)) {
       return null;
     }
     final shared = placesUpdate == null ? sharedDirectionsDownloadBytes : (voice?.downloadBytes ?? 0);
     return shared + ((routingUpdate?['download_bytes'] as num?)?.toInt() ?? 0) +
-        ((placesUpdate?['download_bytes'] as num?)?.toInt() ?? 0);
+        ((placesUpdate?['download_bytes'] as num?)?.toInt() ?? 0) + ((names?['download_bytes'] as num?)?.toInt() ?? 0);
   }
 
   /// Tells [onPlacesChanged] when the core's places generation moved (the first status only sets where it starts).
@@ -1360,6 +1398,7 @@ class RegionsState extends ChangeNotifier {
     final watching = _watchPlacesUntil != null && DateTime.now().isBefore(_watchPlacesUntil!);
     final busy = watching ||
         _routingRegions.any((r) => r['state'] == 'downloading') ||
+        _namesUpdate?['downloading'] == true ||
         _kept.values.any((k) => (k.routing || k.places) && _statusOf(k.id) == null) ||
         placesUpdate?['downloading'] == true ||
         (plat.isWeb && _packRuns.values.any((r) => r.running));
@@ -1416,7 +1455,12 @@ class RegionsState extends ChangeNotifier {
   }
 
   /// A new road routing build: {"build","download_bytes"}, or null.
-  Map<String, dynamic>? get routingUpdate => (status['update'] as Map?)?.cast<String, dynamic>();
+  Map<String, dynamic>? get routingUpdate {
+    final update = (status['update'] as Map?)?.cast<String, dynamic>();
+    return update?['names_revision'] == null ? update : null;
+  }
+
+  Map<String, dynamic>? get _namesUpdate => (status['names_update'] as Map?)?.cast<String, dynamic>();
 
   /// A new places build: {"build","download_bytes","downloading"}, or null.
   Map<String, dynamic>? get placesUpdate => ((status['updates'] as Map?)?['places'] as Map?)?.cast<String, dynamic>();
@@ -1473,6 +1517,7 @@ class RegionsState extends ChangeNotifier {
       wantsPlaces: (k?.places ?? false) && (r == null || _placesOf(r) != null),
       asked: _asked.contains(id),
       voicePart: _hasLocalRoads(id) ? _voicePart : null,
+      voiceNames: (r?['voice_names'] as Map?)?.cast<String, dynamic>(),
       awaitingPlaces: _hasLocalRoads(id) && placesPublished && _placesOf(r) == null,
       meter: _meter,
       terrainPending: _needsElevation(id),
@@ -1581,9 +1626,14 @@ class RegionsState extends ChangeNotifier {
         routingProblem = 'Could not size directions terrain.';
       }
       final roads = routing;
+      if (roads.voiceNamesPlanned) {
+        _voiceNamesEstimates[r.id] = roads.voiceNameFiles.fold(0, (n, f) => n + f.downloadBytes);
+      }
       final shared = voice?.downloadBytes ?? 0;
       routing = PartPlan(tiles: roads.tiles, sharedTiles: roads.sharedTiles, sharedDirectionsBytes: shared + (places?.sharedDirectionsBytes ?? 0),
           sharedDirectionsDiskBytes: shared + (places?.sharedDirectionsDiskBytes ?? 0),
+          voiceNameFiles: roads.voiceNameFiles,
+          voiceNamesPlanned: roads.voiceNamesPlanned,
           bytes: roads.bytes + (places?.bytes ?? 0) + shared + (terrain?.bytes ?? 0) + (terrain?.bytesAlready ?? 0),
           downloadBytes: roads.downloadBytes + (places?.downloadBytes ?? 0) + shared + (terrain?.bytes ?? 0));
     }
@@ -2369,10 +2419,11 @@ class RegionsState extends ChangeNotifier {
     final terrain = _elevation.version == null || installedHeights ? 0 :
         _elevationEstimates[r.id]?.bytes ?? sz?.offroadTerrain;
     final roads = _core == null ? null : sz?.routing;
+    final names = _voiceNamesEstimates[r.id] ?? (supportsDirectionsVoiceNames ? sz?.voiceNames : null) ?? 0;
     return RegionCost(
       sharedOffroadTerrainBytes: offroad == null || terrain == null ? 0 : terrain.clamp(0, sz?.offroadTerrain ?? 0),
       routing: roads == null || (roads > 0 && terrain == null) ? null :
-          roads + (roads > 0 ? (placesAvailable ? sz?.places ?? 0 : 0) + sharedDirectionsDownloadBytes + terrain! : 0),
+          roads + (roads > 0 ? (placesAvailable ? sz?.places ?? 0 : 0) + sharedDirectionsDownloadBytes + terrain! + names : 0),
       places: placesAvailable ? sz?.places : null,
       map: map,
       offroad: offroad,
@@ -2645,9 +2696,12 @@ class RegionsState extends ChangeNotifier {
     final k = _kept[id];
     final l = regionOf(id);
     final changesBefore = _packageChanges;
+    final namesBefore = status['names_generation'];
     final hadPackageWork = (l != null && directionsUpdatePending(l)) || _needsPlaces(id, includeMapOnly: true);
     if (_eligible) await checkUpdates();
-    final updatingDirections = hadPackageWork || changesBefore != _packageChanges || _needsPlaces(id, includeMapOnly: true);
+    final updated = regionOf(id);
+    final updatingDirections = hadPackageWork || changesBefore != _packageChanges || namesBefore != status['names_generation'] ||
+        (updated != null && directionsUpdatePending(updated)) || _needsPlaces(id, includeMapOnly: true);
     if (_needsPlaces(id, includeMapOnly: true)) await _addPlacesOnce(id, anyway: anyway, includeMapOnly: true);
     for (final p in k?.offroad ?? const <_KeptPack>[]) {
       if (_packRuns[p.path]?.running != true) unawaited(_fetchPack(p));
@@ -2774,6 +2828,7 @@ class RegionsState extends ChangeNotifier {
   /// never invalidate a ready map solely because a navigation component changed.
   Future<void> updateAll({bool anyway = false}) async {
     final changesBefore = _packageChanges;
+    final namesBefore = status['names_generation'];
     bool pending() => localDirections.any(directionsUpdatePending) || placesUpdate != null ||
         _ownIds.any((id) => _needsPlaces(id, includeMapOnly: true));
     var packageWork = pending();
@@ -2786,7 +2841,7 @@ class RegionsState extends ChangeNotifier {
         if (_needsPlaces(id, includeMapOnly: true)) await _addPlacesOnce(id, anyway: anyway, includeMapOnly: true);
       }
     }
-    if (!packageWork && changesBefore == _packageChanges) {
+    if (!packageWork && changesBefore == _packageChanges && namesBefore == status['names_generation']) {
       for (final id in _kept.keys.toList()) {
         await updateMap(id, anyway: anyway);
       }

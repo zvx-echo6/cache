@@ -9,7 +9,7 @@ import 'package:cache/regions/region_catalogue.dart';
 import 'package:cache/regions/regions_state.dart';
 import 'package:cache/maps/ui/format.dart';
 import 'package:cache/maps/layers/layer_def.dart';
-import 'package:cache/regions/ui/region_actions.dart' show regionMapNotes;
+import 'package:cache/regions/ui/region_actions.dart' show planSizeOf, regionMapNotes;
 import 'package:cache/regions/ui/region_page.dart' show offerLine;
 import 'package:cache/regions/ui/regions_screen.dart';
 import 'package:flutter/material.dart';
@@ -54,6 +54,41 @@ Future<void> _openDialog(WidgetTester tester, SettingsRig s, RegionsState region
 }
 
 void main() {
+  testWidgets('Directions sizes count shared pronunciation objects by digest across regions', (tester) async {
+    final (regions, core, s) = await _boot(tester);
+    final records = (await tester.runAsync(() => regions.catalogue.shard('us')))!;
+    final county = records[_county]!, state = records['us-id']!;
+    core.alreadyBytes = 0;
+    final estimate = (await tester.runAsync(() async {
+      await regions.plan(county);
+      return regions.costOf(county).routing;
+    }))!;
+    core.voiceNamePlans
+      ..[county.id] = [
+        {'sha256': 'shared-shard', 'bytes': 163, 'download_bytes': 209},
+        {'sha256': 'index', 'bytes': 128, 'download_bytes': 128},
+      ]
+      ..[state.id] = [
+        {'sha256': 'shared-shard', 'bytes': 163, 'download_bytes': 209},
+        {'sha256': 'index', 'bytes': 128, 'download_bytes': 128},
+        {'sha256': 'state-only', 'bytes': 111, 'download_bytes': 90},
+      ];
+    const directions = RegionOffer(RegionOfferKind.download, routing: true);
+    await tester.runAsync(() async {
+      final plan = await regions.plan(county);
+      expect(plan.routing!.tiles, 100);
+      expect(plan.routing!.voiceNameFiles, hasLength(2));
+      expect(regions.costOf(county).routing, estimate + 209 + 128);
+      final all = (await planSizeOf(regions, [(county, directions), (state, directions)]))!;
+      core.voiceNamePlans.clear();
+      final roads = (await planSizeOf(regions, [(county, directions), (state, directions)]))!;
+      expect(all.onDevice - roads.onDevice, 163 + 128 + 111);
+      expect(all.download - roads.download, 209 + 128 + 90);
+    });
+    regions.dispose();
+    await s.dispose(tester);
+  });
+
   testWidgets('the pop-up says what the region takes on the device and what is fetched, from the core\'s plan', (tester) async {
     final (regions, core, s) = await _boot(tester);
     core.sizes[_county] = 120 << 20; // on the device

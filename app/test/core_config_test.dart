@@ -1,9 +1,25 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache/nav/voice/voice_catalogue.dart';
 import 'package:cache/search/core_config.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Directions opts into names with the pinned Joe and eSpeak data contract', () {
+    final manifest = jsonDecode(File('../packages/cache_voice/assets/espeak-ng-data/manifest.json').readAsStringSync()) as Map;
+    final support = Directory('/s');
+    expect(regionsConfig(support, voiceNames: true)['voice_names'], {
+      'voice': kJoeVoice.id,
+      'config_sha256': kJoeVoice.config.sha256,
+      'espeak_data': manifest['version'],
+    });
+    expect(regionsConfig(support, voiceNames: false), isNot(contains('voice_names')));
+    final extras = buildCoreExtras(filesDir: Directory('/f'), supportDir: support);
+    expect(extras['regions'], regionsConfig(support));
+    expect((extras['regions'] as Map).containsKey('voice_names'), Platform.isAndroid || Platform.isIOS);
+  });
+
   test('the native library folder is read from where the core library is mapped', () {
     final dir = Directory.systemTemp.createTempSync('maps_');
     addTearDown(() => dir.deleteSync(recursive: true));

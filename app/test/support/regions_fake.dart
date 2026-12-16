@@ -30,6 +30,9 @@ class FakeRegions implements RegionsCoreLike {
 
   /// A newer build {"build","download_bytes"}, or null.
   Map<String, dynamic>? update;
+  Map<String, dynamic>? namesUpdate;
+  Map<String, dynamic>? publishedNamesUpdate;
+  final voiceNamePlans = <String, List<Map<String, dynamic>>>{};
 
   /// The places part is on (the config has a places address and the core knows the part).
   bool placesEnabled = false;
@@ -116,6 +119,13 @@ class FakeRegions implements RegionsCoreLike {
   Map<String, dynamic> _copy(Map<String, dynamic> r) => {
     ...r,
     if (r['parts'] is Map) 'parts': {for (final e in (r['parts'] as Map).entries) e.key: Map<String, dynamic>.of(e.value as Map<String, dynamic>)},
+    if (r['voice_names'] case final Map names) 'voice_names': {
+      ...names,
+      if (namesUpdate case final pending?) ...{
+        'state': pending['downloading'] == true ? 'downloading' : 'waiting',
+        'update': pending,
+      },
+    },
   };
 
   /// The person's Pause (`set_policy` `hold`).
@@ -134,7 +144,8 @@ class FakeRegions implements RegionsCoreLike {
           'tile_dir': tileDir,
           'regions': [for (final r in regions.values) _copy(r)],
           'stream': {'tiles': 0, 'bytes': 0, 'cap': 1 << 30},
-          'update': update,
+          'update': update ?? namesUpdate,
+          if (namesUpdate != null) 'names_update': namesUpdate,
           'paused': held ? 'Paused' : (network ? null : 'No network it may use'),
           if (placesEnabled) ...{
             'places': {
@@ -157,8 +168,12 @@ class FakeRegions implements RegionsCoreLike {
       case 'plan':
         await planGate?.future;
         if (offline) throw const CacheSearchException('offline', 'The routing index could not be reached');
-        final size = _size(args['id'] as String);
-        final routing = {'tiles': 100, 'bytes': size, 'download_bytes': size - alreadyBytes, 'shared_tiles': 30};
+        final id = args['id'] as String;
+        final size = _size(id);
+        final routing = {
+          'tiles': 100, 'bytes': size, 'download_bytes': size - alreadyBytes, 'shared_tiles': 30,
+          if (voiceNamePlans[id] case final files?) 'voice_names': {'files': files},
+        };
         if (!placesEnabled) return routing;
         return {
           ...routing,
@@ -215,12 +230,17 @@ class FakeRegions implements RegionsCoreLike {
           if (placesMissing) throw const CacheSearchException('fetch_failed', 'HTTP 404 from https://data.cached.info/places/current.json');
           return placesReply;
         }
-        return {'build': build, 'update': update, if (placesEnabled && component == null) 'places': placesReply};
+        return {'build': build, 'update': update ?? publishedNamesUpdate ?? namesUpdate, if (placesEnabled && component == null) 'places': placesReply};
       case 'update':
         final c = args['component'];
         if (c is String) updatedComponents.add(c);
         if (c == null || c == 'routing') {
-          if (update != null) build = update!['build'] as String;
+          if (update != null) {
+            build = update!['build'] as String;
+          } else if ((publishedNamesUpdate ?? namesUpdate) case final names?) {
+            namesUpdate = {...names, 'downloading': true};
+            publishedNamesUpdate = null;
+          }
           update = null;
         }
         if ((c == null || c == 'places') && placesUpdate != null) {

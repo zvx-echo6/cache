@@ -2,6 +2,7 @@
 // helper reads it), and dart:ffi stays behind conditional imports with a web stub (the web build cannot import dart:ffi).
 
 import 'dart:io';
+import '../nav/voice/voice_catalogue.dart';
 import '../platform.dart' as plat;
 
 import 'indexes_dir.dart' show kIndexesDirName;
@@ -76,13 +77,21 @@ Map<String, String> notebookConfig(Directory supportDir) =>
 
 /// The region engine's config, the same for the search core and the regions screen (one engine per folder in the process).
 /// Its tile indexes are kept as syncable snapshots in the indexes folder (search/indexes_share.dart).
-Map<String, Object?> regionsConfig(Directory supportDir, {String routingBaseUrl = kRoutingBaseUrl, String placesBaseUrl = kPlacesBaseUrl}) => {
+Map<String, Object?> regionsConfig(Directory supportDir, {String routingBaseUrl = kRoutingBaseUrl, String placesBaseUrl = kPlacesBaseUrl, bool? voiceNames}) => {
   'dir': '${supportDir.path}/regions',
   'base_url': routingBaseUrl,
   'places_base_url': placesBaseUrl,
   'landmark_kinds': kDirectionsLandmarkKinds,
   'indexes_dir': '${supportDir.path}/$kIndexesDirName',
+  if (voiceNames ?? supportsDirectionsVoiceNames)
+    'voice_names': {
+      'voice': kJoeVoice.id,
+      'config_sha256': kJoeVoice.config.sha256,
+      'espeak_data': kJoeEspeakDataVersion,
+    },
 };
+
+bool get supportsDirectionsVoiceNames => plat.isAndroid || plat.isIOS;
 
 /// The folder Android unpacked this app's native libraries to (where libvalhalla_shim.so is), found from where
 /// libflutter.so is mapped (it is loaded before any Dart runs, unlike the core library, which the core's own isolate opens

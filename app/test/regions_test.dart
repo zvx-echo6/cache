@@ -754,6 +754,7 @@ void main() {
       for (final rec in records) {
         await r.regions.download(rec, routing: true, map: false, places: true);
         r.core.finish(rec.id);
+        r.core.regions[rec.id]!['voice_names'] = {'state': 'ready', 'bytes': 2 << 20, 'done_bytes': 2 << 20};
       }
       await r.regions.refresh();
       await r.regions.recheckPublished();
@@ -767,12 +768,46 @@ void main() {
       final directions = find.byKey(const ValueKey('part-directions'));
       await r.settleUntil(tester, () => _shown(directions));
       expect(find.text('Directions'), findsOneWidget);
-      expect(find.descendant(of: directions, matching: find.text('Ready · 140 MB')), findsOneWidget);
+      expect(find.descendant(of: directions, matching: find.text('Ready · 142 MB')), findsOneWidget);
       expect(find.byKey(const ValueKey('part-places')), findsNothing);
       expect(find.textContaining(RegExp('Joe|landmarks?|road notes', caseSensitive: false)), findsNothing);
       await tester.pageBack();
       await tester.pumpAndSettle();
     }
+    await r.dispose(tester);
+  });
+
+  testWidgets('same-road-build pronunciations update in Directions without refreshing a map', (tester) async {
+    final r = await _Rig.boot(tester);
+    await tester.runAsync(() async {
+      await r.regions.download(r.county, routing: true, map: true);
+      r.core.finish(_county);
+      r.core.regions[_county]!['voice_names'] = {'state': 'ready', 'bytes': 2 << 20, 'done_bytes': 2 << 20};
+      await r.regions.refresh();
+      await r.regions.recheckPublished();
+      r.s.engine.updatedAreas.clear();
+      r.core.updatedComponents.clear();
+    });
+    final build = r.core.build;
+    r.core.publishedNamesUpdate = {'build': build, 'names_revision': 'id-002', 'download_bytes': 321, 'downloading': false};
+    await tester.runAsync(() => r.regions.updateRegion(_county));
+    expect(r.core.build, build);
+    expect(r.core.updatedComponents, ['routing']);
+    expect(r.s.engine.updatedAreas, isEmpty);
+    expect(r.regions.routingUpdate, isNull);
+    expect(r.regions.directionsUpdateBytes(r.regions.regionOf(_county)!), 321);
+    await r.s.show(tester, RegionsScreen(regions: r.regions, initialTab: 2));
+    final directions = find.byKey(const ValueKey('directions-$_county'));
+    expect(directions, findsOneWidget);
+    expect(find.descendant(of: directions, matching: find.text('Updating')), findsOneWidget);
+    expect(find.byKey(const ValueKey('map-$_county')), findsOneWidget);
+
+    await tester.runAsync(r.regions.recheckPublished);
+    expect(r.core.updatedComponents, ['routing'], reason: 'the same revision is already in progress');
+    r.core.publishedNamesUpdate = {'build': build, 'names_revision': 'id-003', 'download_bytes': 123, 'downloading': false};
+    await tester.runAsync(r.regions.updateAll);
+    expect(r.core.updatedComponents, ['routing', 'routing']);
+    expect(r.s.engine.updatedAreas, isEmpty);
     await r.dispose(tester);
   });
 

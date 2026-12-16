@@ -125,6 +125,23 @@ void main() {
     await o.dispose(tester);
   });
 
+  testWidgets('a restored directions region includes pronunciation bytes in its existing row', (tester) async {
+    final o = await OwnerState.boot(tester);
+    final before = o.regions.regionOf('us-id')!;
+    const namesBytes = 163;
+    o.core.regions['us-id']!['voice_names'] = {'state': 'ready', 'bytes': namesBytes, 'done_bytes': namesBytes};
+    await tester.runAsync(o.regions.refresh);
+    final after = o.regions.regionOf('us-id')!;
+    expect(after.routingBytes, before.routingBytes);
+    expect(after.bytes, before.bytes + namesBytes);
+    expect(after.parts.where((p) => p.kind == RegionPartKind.directions).single.bytes,
+        before.parts.where((p) => p.kind == RegionPartKind.directions).single.bytes + namesBytes);
+    await _show(tester, o, RegionPage(regions: o.regions, id: 'us-id'));
+    expect(find.byKey(const ValueKey('part-directions')), findsOneWidget);
+    expect(find.byKey(const ValueKey('part-places')), findsNothing);
+    await o.dispose(tester);
+  });
+
   test('a core error is said in plain words with the next step, never as the core wrote it', () {
     const raw = 'a download needs "bbox" [west, south, east, north] or "polygon" [[lon, lat], ...]';
     final w = downloadProblemWords(const CacheSearchException('bad_json', raw), what: 'carry on with Idaho');
@@ -138,7 +155,7 @@ void main() {
 
   test('a region the catalogue has no sizes for says "Size unknown", never waits', () {
     expect(RegionSizes.fromJson(null), isNull);
-    final s = RegionSizes.fromJson({'routing': 5, 'map': {'basemap': [4, 15]}, 'offroad': {'packs': {'idaho': 9}, 'terrain': 3}})!;
-    expect((s.routing, s.map['basemap'], s.offroadPacks['idaho'], s.offroadTerrain, s.places), (5, 4, 9, 3, null));
+    final s = RegionSizes.fromJson({'routing': 5, 'voice_names': 2, 'map': {'basemap': [4, 15]}, 'offroad': {'packs': {'idaho': 9}, 'terrain': 3}})!;
+    expect((s.routing, s.voiceNames, s.map['basemap'], s.offroadPacks['idaho'], s.offroadTerrain, s.places), (5, 2, 4, 9, 3, null));
   });
 }

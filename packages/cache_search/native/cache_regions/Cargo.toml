@@ -19,7 +19,7 @@ sha2 = "0.10"
 # Free space before a region starts (the same version as cache_sync's).
 fs4 = "=1.1.0"
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 # The places part: the merged places database is written through cache_places::merged (cache_places does not depend on

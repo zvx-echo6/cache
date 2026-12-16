@@ -475,9 +475,12 @@ class _UpdatesTabState extends State<UpdatesTab> {
       return [Part(partStateWords(directions), Tone.warn)];
     }
     final pending = r.directionsUpdatePending(region);
-    final reason = r.paused;
+    final reason = r.paused ?? region.voiceNamesUpdate?['paused'] as String?;
     if (pending && reason != null) {
       return [Part(reason, Tone.warn)];
+    }
+    if (region.voiceNames?['state'] == 'retrying') {
+      return [const Part('Waiting to retry', Tone.warn)];
     }
     if (r.directionsUpdateInProgress(region)) {
       return [const Part('Updating')];

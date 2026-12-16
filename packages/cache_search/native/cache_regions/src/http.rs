@@ -29,9 +29,17 @@ impl std::fmt::Display for Fail {
     }
 }
 
-pub fn agent(user_agent: &str) -> ureq::Agent {
+fn builder(user_agent: &str) -> ureq::AgentBuilder {
     // the public-address guard when the Linux server's helper installed it (a no-op on a phone)
-    cache_netguard::guarded(ureq::AgentBuilder::new()).timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(60)).user_agent(user_agent).max_idle_connections_per_host(8).build()
+    cache_netguard::guarded(ureq::AgentBuilder::new()).timeout_connect(Duration::from_secs(8)).timeout(Duration::from_secs(60)).user_agent(user_agent).max_idle_connections_per_host(8)
+}
+
+pub fn agent(user_agent: &str) -> ureq::Agent {
+    builder(user_agent).build()
+}
+
+pub(crate) fn names_agent(user_agent: &str) -> ureq::Agent {
+    builder(user_agent).redirects(0).build()
 }
 
 /// An https address, or http to this machine (the tests' server). Anything else is never fetched.
@@ -50,13 +58,17 @@ pub fn url_ok(url: &str) -> bool {
 
 /// One GET with `timeout` for the whole request. One attempt: the callers decide what is tried again.
 pub fn get(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<Vec<u8>, Fail> {
+    get_bounded(agent, url, timeout, MAX_BODY)
+}
+
+pub(crate) fn get_bounded(agent: &ureq::Agent, url: &str, timeout: Duration, limit: u64) -> Result<Vec<u8>, Fail> {
     if !url_ok(url) {
         return Err(Fail::Status(0, format!("{url} is not an https address")));
     }
     match agent.get(url).timeout(timeout.max(Duration::from_millis(1))).call() {
         Ok(resp) => {
             let mut body = Vec::new();
-            resp.into_reader().take(MAX_BODY).read_to_end(&mut body).map_err(|e| Fail::Net(format!("reading {url}: {e}")))?;
+            resp.into_reader().take(limit).read_to_end(&mut body).map_err(|e| Fail::Net(format!("reading {url}: {e}")))?;
             Ok(body)
         }
         Err(ureq::Error::Status(code, _)) => Err(Fail::Status(code, format!("HTTP {code} from {url}"))),

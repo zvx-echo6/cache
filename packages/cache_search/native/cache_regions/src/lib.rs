@@ -197,6 +197,9 @@ pub struct Config {
     pub places_base_url: Option<String>,
     #[serde(default)]
     pub landmark_kinds: Option<DirectionsFile>,
+    /// An opt-in contract for the device's local directions voice.
+    #[serde(default)]
+    pub voice_names: Option<voice_names::Contract>,
     /// Cap of the places tiles fetched for searches that belong to no downloaded region.
     #[serde(default = "default_places_cap")]
     pub places_stream_cap_bytes: u64,
@@ -277,6 +280,7 @@ struct State {
     paused: Option<String>,
     /// The places part.
     p: PState,
+    names: voice_names::NamesState,
 }
 
 impl State {
@@ -327,6 +331,7 @@ enum Next {
     Places(Batch),
     /// Set up the places build, or a region's places tile list.
     PlacesInit,
+    Names,
     Wait(Duration),
     Again,
 }
@@ -353,6 +358,9 @@ struct Inner {
     seq: AtomicU64,
     /// The places part, when the config has `places_base_url`.
     places: Option<PlacesPart>,
+    names_contract: Option<voice_names::Contract>,
+    names_fetch: Mutex<()>,
+    names_agent: ureq::Agent,
     /// One "is this build gone from the server?" check at a time, and when each build was last seen still there.
     still_there: Mutex<HashMap<String, Instant>>,
 }
@@ -736,6 +744,7 @@ impl Inner {
         }
         st.present.retain(|b, _| b == new);
         st.present.entry(new.to_string()).or_default();
+        self.names_rebuild(st);
         let mut trash = None;
         if let Some(old) = old.filter(|o| o != new) {
             self.indexes().remove(&old);
@@ -994,7 +1003,7 @@ impl Inner {
                 }
             }
             st.paused = None;
-            return Next::Wait(IDLE);
+            return self.names_next(&mut st).unwrap_or(Next::Wait(IDLE));
         };
         if !self.may_use_network() {
             st.paused = Some(NO_NETWORK.into());
@@ -1071,6 +1080,7 @@ impl Inner {
                 Next::Batch(b) => self.run_batch(b),
                 Next::Places(b) => self.p_run_batch(b),
                 Next::PlacesInit => self.p_init(),
+                Next::Names => self.names_work(),
                 Next::Wait(d) => self.sleep(d),
                 Next::Again => {}
             }
@@ -1085,7 +1095,7 @@ impl Inner {
         let build = st.build.clone();
         let present = build.as_ref().and_then(|b| st.present.get(b)).unwrap_or(&empty);
         let places_shared = self.places.as_ref().zip(st.p.build.as_deref()).map_or(0, |(p, b)| p.shared_bytes(b));
-        let regions: Vec<Value> = st
+        let mut regions: Vec<Value> = st
             .regions
             .iter()
             .map(|r| {
@@ -1147,11 +1157,15 @@ impl Inner {
                 }
             }
         }
-        let update = st.update.as_ref().map(|(b, bytes)| {
+        let mut update = st.update.as_ref().map_or(Value::Null, |(b, bytes)| {
             let downloading = st.updating.as_deref() == Some(b.as_str());
             let left = if downloading { Self::left_to_fetch(&st, b) } else { *bytes };
-            json!({"build": b, "download_bytes": left, "downloading": downloading})
+            json!({"build": b, "download_bytes": left + self.names_road_update_bytes(&st, b), "downloading": downloading})
         });
+        let names_update = self.names_status(&st, &mut regions);
+        if update.is_null() {
+            update = names_update.clone();
+        }
         let mut out = json!({
             "build": build,
             "tile_dir": build.as_ref().map(|b| self.build_dir(b).to_string_lossy().into_owned()),
@@ -1160,6 +1174,10 @@ impl Inner {
             "update": update,
             "paused": st.paused,
         });
+        if self.names_contract.is_some() {
+            out["names_update"] = names_update;
+            out["names_generation"] = json!(st.names.generation());
+        }
         // Where each build's index is: its source ids and "snapshot" | "legacy" | "none".
         let builds = |a: &Option<String>, b: &Option<String>, c: Option<String>| {
             let mut v: Vec<String> = Vec::new();
@@ -1274,6 +1292,7 @@ impl Inner {
     fn plan_routing(&self, shape: &geo::Shape) -> Result<Value> {
         let (build, idx) = self.build_for_new_region()?;
         let tiles = idx.tiles_for(shape);
+        let names = (!tiles.is_empty()).then(|| self.names_plan(&build, shape)).flatten();
         let st = self.st();
         let (mut bytes, mut download, mut shared) = (0u64, 0u64, 0u64);
         for t in &tiles {
@@ -1284,7 +1303,11 @@ impl Inner {
                 download += t.gz;
             }
         }
-        Ok(json!({"tiles": tiles.len(), "bytes": bytes, "download_bytes": download, "shared_tiles": shared}))
+        let mut plan = json!({"tiles": tiles.len(), "bytes": bytes, "download_bytes": download, "shared_tiles": shared});
+        if let Some(files) = names {
+            plan["voice_names"] = json!({"files": files});
+        }
+        Ok(plan)
     }
 
     fn add(&self, args: &Value) -> Result<Value> {
@@ -1359,6 +1382,9 @@ impl Inner {
                 self.delete_unused(&mut st, b, l.keys());
             }
         }
+        if routing {
+            self.names_rebuild(&mut st);
+        }
         let (mut bytes, mut download) = (0u64, 0u64);
         for t in &tiles {
             bytes += t.bytes;
@@ -1397,6 +1423,9 @@ impl Inner {
             tx.commit()?;
         }
         let r = st.regions.remove(pos);
+        if r.has(ROUTING) {
+            self.names_rebuild(&mut st);
+        }
         let mut deleted = 0;
         for (b, l) in &r.lists {
             deleted += self.delete_unused(&mut st, b, l.keys());
@@ -1612,6 +1641,9 @@ impl Inner {
             let st = self.st();
             (st.build.clone(), !st.any_routing())
         };
+        if dev.as_deref() == Some(c.build.as_str()) && !no_regions {
+            self.names_check(&c);
+        }
         // Nothing downloaded: the device simply moves to the newest build, there is nothing to update.
         if dev.as_deref() == Some(c.build.as_str()) || no_regions {
             let mut st = self.st();
@@ -1624,20 +1656,26 @@ impl Inner {
             let db = self.db();
             self.meta_set(&db, "update", None)?;
             self.meta_set(&db, "updating", None)?;
+            let names_update = self.names_update_status(&st);
             drop(db);
             drop(st);
             if let Some(t) = trash {
                 let _ = std::fs::remove_dir_all(t);
             }
-            return Ok(json!({"build": c.build, "update": null}));
+            return Ok(json!({"build": c.build, "update": names_update}));
         }
         let idx = self.fetch_index(&c, REQUEST_TIMEOUT)?;
         let mut st = self.st();
         let mut seen = HashSet::new();
         let mut bytes = 0u64;
+        let mut names_eligible = Vec::new();
         for r in st.regions.iter().filter(|r| r.has(ROUTING)) {
             let Ok(shape) = geo::Shape::parse(&Value::String(r.geometry.clone())) else { continue };
-            for t in idx.tiles_for(&shape) {
+            let tiles = idx.tiles_for(&shape);
+            if self.names_contract.is_some() && !tiles.is_empty() {
+                names_eligible.push((r.id.clone(), shape));
+            }
+            for t in tiles {
                 if !st.has(&c.build, &t.path) && seen.insert(t.path.clone()) {
                     bytes += t.gz;
                 }
@@ -1653,24 +1691,40 @@ impl Inner {
         if st.updating.is_none() {
             self.meta_set(&db, "updating", None)?;
         }
-        Ok(json!({"build": c.build, "update": {"build": c.build, "download_bytes": bytes}}))
+        drop(db);
+        drop(st);
+        let names_bytes = self.names_check_road_update(&c, names_eligible);
+        Ok(json!({"build": c.build, "update": {"build": c.build, "download_bytes": bytes + names_bytes}}))
     }
 
     fn update(&self) -> Result<Value> {
         let pending = self.st().update.clone();
         let target = match pending {
             Some((b, _)) => b,
-            None => match self.check_update()?["update"]["build"].as_str() {
-                Some(b) => b.to_string(),
-                None => {
-                    let st = self.st();
-                    return Ok(json!({"ok": true, "build": st.build, "download_bytes": 0}));
+            None => {
+                if self.names_update_status(&self.st()).is_null() {
+                    self.check_update()?;
                 }
-            },
+                let road_update = self.st().update.clone();
+                if let Some((build, _)) = road_update {
+                    build
+                } else {
+                    self.names_enqueue();
+                    let st = self.st();
+                    let mut names = self.names_update_status(&st);
+                    if names.is_null() {
+                        return Ok(json!({"ok": true, "build": st.build, "download_bytes": 0}));
+                    }
+                    names["ok"] = json!(true);
+                    return Ok(names);
+                }
+            }
         };
         let idx = self.index_of(&target, REQUEST_TIMEOUT)?;
         let mut st = self.st();
         if st.build.as_deref() == Some(target.as_str()) {
+            drop(st);
+            self.names_enqueue();
             return Ok(json!({"ok": true, "build": target, "download_bytes": 0}));
         }
         // Each region's tiles of the new build, worked out while the state is held so that no region is left without them.
@@ -1708,11 +1762,13 @@ impl Inner {
         std::fs::create_dir_all(self.build_dir(&target))?;
         st.present.entry(target.clone()).or_default();
         st.updating = Some(target.clone());
+        self.names_stage_road_update(&mut st, &target);
         let left = Self::left_to_fetch(&st, &target);
         st.update = Some((target.clone(), left));
+        let names_bytes = self.names_road_update_bytes(&st, &target);
         drop(st);
         self.poke();
-        Ok(json!({"ok": true, "build": target, "download_bytes": left}))
+        Ok(json!({"ok": true, "build": target, "download_bytes": left + names_bytes}))
     }
 }
 
@@ -1871,6 +1927,13 @@ impl Regions {
         if let Some(c) = &st.current {
             store.note(c);
         }
+        let names_contract = cfg.voice_names.filter(voice_names::Contract::supported);
+        if let Some(contract) = &names_contract {
+            match voice_names::NamesState::open(&cfg.dir, &mut db, &st, contract) {
+                Ok(names) => st.names = names,
+                Err(e) => eprintln!("cache_regions: could not restore pronunciation data: {e}"),
+            }
+        }
         let inner = Arc::new(Inner {
             dir: cfg.dir.clone(),
             base,
@@ -1888,6 +1951,9 @@ impl Regions {
             tick: AtomicU64::new(tick.unwrap_or(0).max(0) as u64),
             seq: AtomicU64::new(0),
             places,
+            names_contract,
+            names_fetch: Mutex::new(()),
+            names_agent: http::names_agent(&ua),
             still_there: Mutex::new(HashMap::new()),
         });
         let w = inner.clone();
@@ -1933,6 +1999,7 @@ impl Regions {
         }
         match method {
             "status" => Ok(inner.status()),
+            "voice_names" => Ok(inner.names_lookup(args)),
             "plan" => inner.plan(args),
             "add" => inner.add(args),
             "remove" => inner.remove(args),
@@ -1943,18 +2010,22 @@ impl Regions {
             }
             "stream" => Ok(inner.stream(args)),
             "set_policy" => {
+                let mut changed = false;
                 if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
-                    inner.network.store(n, Ordering::Relaxed);
+                    changed |= inner.network.swap(n, Ordering::Relaxed) != n;
                 }
                 if let Some(h) = args.get("hold").and_then(|v| v.as_bool()) {
-                    inner.held.store(h, Ordering::Relaxed);
+                    changed |= inner.held.swap(h, Ordering::Relaxed) != h;
                     let mut st = inner.st();
                     if !h && st.paused.as_deref() == Some(HELD) {
                         st.paused = None;
                     }
                 }
                 if let Some(r) = args.get("reserve_bytes").and_then(|v| v.as_u64()) {
-                    inner.reserve.store(r, Ordering::Relaxed);
+                    changed |= inner.reserve.swap(r, Ordering::Relaxed) != r;
+                }
+                if changed {
+                    inner.names_policy_changed(&mut inner.st());
                 }
                 inner.poke();
                 Ok(json!({"ok": true}))

@@ -84,6 +84,7 @@ List<String> regionMapNotes(RegionPlan p) {
 Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsState regions, List<(RegionRecord, RegionOffer)> list, {Future<RegionPlan>? singlePlan}) async {
   var onDevice = 0, download = 0;
   var includedSharedDirections = false;
+  final includedVoiceNames = <String, VoiceNameFile>{};
   final notes = <String>[];
   for (final (rec, o) in list) {
     try {
@@ -98,6 +99,17 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
           download -= r.sharedDirectionsBytes;
         }
         if (r.sharedDirectionsDiskBytes > 0 || r.sharedDirectionsBytes > 0) includedSharedDirections = true;
+        for (final file in r.voiceNameFiles) {
+          final previous = includedVoiceNames[file.sha256];
+          if (previous != null) {
+            onDevice -= file.bytes;
+            // A file can finish while the other regions are being planned.
+            download -= previous.downloadBytes > file.downloadBytes ? previous.downloadBytes : file.downloadBytes;
+          }
+          if (previous == null || file.downloadBytes < previous.downloadBytes) {
+            includedVoiceNames[file.sha256] = file;
+          }
+        }
       }
       if (o.places && !o.routing) {
         final pl = p.places;

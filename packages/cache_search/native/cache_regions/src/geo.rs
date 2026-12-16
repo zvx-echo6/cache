@@ -180,6 +180,14 @@ impl Shape {
         })
     }
 
+    /// Whether the point is inside an outer ring and outside its holes.
+    pub(crate) fn contains(&self, lon: f64, lat: f64) -> bool {
+        self.polys.iter().any(|p| {
+            let [w, s, e, n] = p.bbox;
+            lon >= w && lon <= e && lat >= s && lat <= n && point_inside(edges(p), [lon, lat])
+        })
+    }
+
     /// Every tile of `level` the outline touches, in id order.
     pub fn tiles(&self, level: u8) -> Vec<u64> {
         let mut out = std::collections::BTreeSet::new();
@@ -252,7 +260,10 @@ fn poly_touches(edges: &[([f64; 2], [f64; 2])], bbox: [f64; 4], r: [f64; 4]) -> 
     }
     // No edge comes near the cell, so it is wholly inside or wholly outside: its centre says which. Even-odd over every ring
     // counts a point in a hole as outside.
-    let c = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+    point_inside(edges.iter().copied(), [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0])
+}
+
+fn point_inside(edges: impl Iterator<Item = ([f64; 2], [f64; 2])>, c: [f64; 2]) -> bool {
     let mut inside = false;
     for (a, b) in edges {
         if (a[1] > c[1]) != (b[1] > c[1]) && c[0] < (b[0] - a[0]) * (c[1] - a[1]) / (b[1] - a[1]) + a[0] {

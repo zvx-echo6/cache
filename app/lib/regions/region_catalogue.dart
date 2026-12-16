@@ -25,10 +25,13 @@ const String kAreaRegionKind = 'area';
 /// the published routing and places indexes, the map layers' tile directories and the off-road catalogue: nothing is worked out on
 /// the phone. A part the catalogue cannot size is left out (null, or missing from [map]).
 class RegionSizes {
-  const RegionSizes({this.routing, this.places, this.map = const {}, this.offroadPacks = const {}, this.offroadTerrain});
+  const RegionSizes({this.routing, this.voiceNames, this.places, this.map = const {}, this.offroadPacks = const {}, this.offroadTerrain});
 
   /// Road routing: the gzipped tiles of the region's outline.
   final int? routing;
+
+  /// Estimated compressed pronunciation data for Directions.
+  final int? voiceNames;
 
   /// Places and addresses; null while places are not published.
   final int? places;
@@ -59,7 +62,7 @@ class RegionSizes {
         if (b != null) packs[e.key as String] = b;
       }
     }
-    return RegionSizes(routing: n(v['routing']), places: n(v['places']), map: map, offroadPacks: packs, offroadTerrain: off is Map ? n(off['terrain']) : null);
+    return RegionSizes(routing: n(v['routing']), voiceNames: n(v['voice_names']), places: n(v['places']), map: map, offroadPacks: packs, offroadTerrain: off is Map ? n(off['terrain']) : null);
   }
 }
 

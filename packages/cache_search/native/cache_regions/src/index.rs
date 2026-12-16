@@ -48,6 +48,18 @@ pub struct Current {
     pub landmark_places: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landmark_places_sha256: Option<String>,
+    /// An independent optional routing extension. Its schema is checked by the names consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_json")]
+    pub voice_names: Option<serde_json::Value>,
+}
+
+fn optional_json<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    // An unknown or invalid extension, including numeric values beyond Value's range,
+    // must not fail deserialization of a routing manifest.
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(d)?;
+    Ok(raw
+        .filter(|v| v.get().len() <= 4096)
+        .and_then(|v| serde_json::from_str(v.get()).ok()))
 }
 
 /// A places build's common file, as current.json names it.
@@ -279,6 +291,7 @@ mod tests {
             common_gz_bytes: None,
             landmark_places: None,
             landmark_places_sha256: None,
+            voice_names: None,
         };
         assert!(c.check().is_ok() && c.check_routing().is_ok());
         assert!(c.check_places(1).is_err(), "a routing current.json is not places");

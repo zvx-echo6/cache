@@ -75,6 +75,9 @@ const String _piperVoices = 'https://huggingface.co/rhasspy/piper-voices/resolve
 const String kPronunciationFilesUrl =
     'https://raw.githubusercontent.com/zvx-echo6/cache/23ea04343aee566d61f797b6eaad1b0a10310f47/packages/cache_voice/assets/espeak-ng-data';
 
+/// Version in cache_voice's pinned espeak-ng-data manifest.
+const String kJoeEspeakDataVersion = '064bc504821f5721';
+
 /// Joe, the retrained US English voice (Piper 1.5): CC0 dataset, trained by the Piper project.
 const VoiceEntry kJoeVoice = VoiceEntry(
   id: 'en_US-joe-medium',
