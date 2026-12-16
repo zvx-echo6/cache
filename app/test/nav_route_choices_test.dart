@@ -288,14 +288,14 @@ void main() {
     expect(t.nav.roadEventsForTesting.map((e) => e.id), ['real-event']);
   });
 
-  testWidgets('internal acceptance closure expires after fifteen minutes', (tester) async {
+  testWidgets('internal acceptance closure is removed when its expiry timer fires', (tester) async {
     final t = await trip();
     await t.nav.openDirections(_place('destination', 4000));
     final startedAt = t.now;
     final event = internalAcceptanceClosure(t.nav.route!, startedAt: startedAt)!;
-    t.nav.installInternalAcceptanceEvent(event, expiresAt: startedAt.add(const Duration(minutes: 15)));
+    t.nav.installInternalAcceptanceEvent(event, expiresAt: startedAt.add(const Duration(milliseconds: 10)));
     expect(t.nav.roadEventsForTesting, hasLength(1));
-    await tester.pump(const Duration(minutes: 15));
+    await tester.pump(const Duration(milliseconds: 11));
     expect(t.nav.roadEventsForTesting, isEmpty);
   });
 
