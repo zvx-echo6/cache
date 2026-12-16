@@ -482,6 +482,14 @@ The entry point is added on all your linked devices.
 
 If your device supports Bluetooth, "Ways to connect" has a "Bluetooth" switch. A phone can exchange small changes while Cache is open. On Linux the Cache service uses the computer's Bluetooth adapter, even with the browser closed. "Ready for nearby devices" means it is available. If you see "Bluetooth unavailable on this computer", read the reason below it. Check whether Bluetooth is powered on, the adapter and the BlueZ Bluetooth service are available, and the Cache service has permission to use them. Local network and internet routes can still work.
 
+On Linux, the Cache installer turns off battery reading in the desktop Bluetooth service so phone connections stay up. The desktop stops showing battery levels for other Bluetooth devices too. To turn battery reading back on, follow these steps.
+
+1. Delete `/etc/systemd/system/bluetooth.service.d/50-cache-no-battery.conf`.
+2. Run `sudo systemctl daemon-reload`.
+3. Run `sudo systemctl restart bluetooth`. Connected Bluetooth devices will reconnect.
+
+Reinstalling Cache or running `install.sh --repair` writes the file again.
+
 Each row shows its address, "Private" if it has a passphrase, the port, and how it is doing:
 - "Connected";
 - "Connected, nothing heard yet": connected, but nothing has come through it yet. A quiet private network can stay like this;
