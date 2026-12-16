@@ -46,6 +46,8 @@ object CarLink {
     /** A car session is attached. */
     var carConnected = false
         private set
+    internal var routeChoiceAlerts = false
+        private set
 
     var trip: CarTrip = CarTrip.EMPTY
         private set
@@ -85,8 +87,9 @@ object CarLink {
         listeners.remove(l)
     }
 
-    fun setCarConnected(on: Boolean) {
+    fun setCarConnected(on: Boolean, supportsRouteChoiceAlerts: Boolean = false) {
         carConnected = on
+        routeChoiceAlerts = on && supportsRouteChoiceAlerts
         if (!on) {
             stopping = false
             trip = CarTrip.EMPTY
@@ -94,7 +97,12 @@ object CarLink {
             routeBounds = null
             CarPins.clear()
         }
-        if (dartReady) channel?.invokeMethod("connected", mapOf("on" to on))
+        if (dartReady) channel?.invokeMethod("connected", connectionState("on"))
+    }
+
+    private fun connectionState(key: String) = buildMap {
+        put(key, carConnected)
+        if (routeChoiceAlerts) put("routeChoiceAlerts", true)
     }
 
     /**
@@ -177,7 +185,7 @@ object CarLink {
         when (call.method) {
             "hello" -> {
                 dartReady = true
-                result.success(mapOf("connected" to carConnected))
+                result.success(connectionState("connected"))
                 each { it.onDartReady() }
             }
             "trip" -> {
@@ -236,6 +244,7 @@ object CarLink {
         routeBounds = null
         CarPins.clear()
         carConnected = false
+        routeChoiceAlerts = false
         stopping = false
         dartReady = false
         channel = null

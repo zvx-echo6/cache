@@ -97,7 +97,7 @@ class RouteChoiceOffer {
     > 0 => '$displayDeltaMinutes min longer',
     _ => 'Same travel time',
   };
-  String get subtitle => eventId == null ? deltaLabel : '$road avoids $incident · $deltaLabel';
+  String get subtitle => eventId == null ? deltaLabel : 'Avoids $incident · $deltaLabel';
 
   /// The retained JSON is frozen. A reader may manipulate its own route model
   /// without changing the geometry or maneuver list used at acceptance.

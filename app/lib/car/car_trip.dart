@@ -87,7 +87,7 @@ Map<String, Object> carRouteChoice(RouteChoiceOffer offer, int revision) => {
   'deltaS': offer.deltaS,
   'kind': offer.avoidsClosure ? 'closure' : 'faster',
   'expiresAt': offer.expiresAt.millisecondsSinceEpoch,
-  'alertTitle': 'Route via ${offer.road}',
+  'alertTitle': offer.actionLabel,
   'alertSubtitle': offer.subtitle,
   'acceptLabel': offer.actionLabel,
 };

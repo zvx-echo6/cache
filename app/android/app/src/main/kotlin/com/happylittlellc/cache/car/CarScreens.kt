@@ -20,6 +20,7 @@ import androidx.car.app.navigation.model.MapWithContentTemplate
 import androidx.car.app.navigation.model.MessageInfo
 import androidx.car.app.navigation.model.NavigationTemplate
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 
 /**
@@ -44,6 +45,7 @@ abstract class TripScreen(carContext: CarContext, protected val map: CarMapRende
 
             override fun onStop(owner: LifecycleOwner) {
                 CarLink.removeListener(this@TripScreen)
+                onHidden()
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
@@ -53,6 +55,7 @@ abstract class TripScreen(carContext: CarContext, protected val map: CarMapRende
     }
 
     open fun onShown() {}
+    open fun onHidden() {}
     open fun onGone() {}
 
     override fun onTrip(trip: CarTrip) = invalidate()
@@ -399,6 +402,10 @@ class RoutePreviewScreen(carContext: CarContext, map: CarMapRenderer, private va
 
 /** Turn by turn: the phone's guidance, with End route, Route overview and the voice switch. */
 class NavigationScreen(carContext: CarContext, map: CarMapRenderer) : TripScreen(carContext, map) {
+    internal var alerts: RouteChoiceAlerts? = null
+    private var alertTemplateReady = false
+    private val main = Handler(Looper.getMainLooper())
+
     init {
         // The car's Back key while guiding. Left to the library it popped this screen: the home screen showed (its Search and
         // Saved places buttons, no turn card, no arrival card, the map's free area changed under the overlay) until the next
@@ -440,7 +447,26 @@ class NavigationScreen(carContext: CarContext, map: CarMapRenderer) : TripScreen
             else -> b.setNavigationInfo(CarModels.routingInfo(t) { CarIcons.maneuver(it) })
         }
         if (!t.arrived) CarModels.travelEstimate(t)?.let { b.setDestinationTravelEstimate(it) }
+        if (!alertTemplateReady && alerts != null) {
+            // Let the host receive this NavigationTemplate before asking it to show an alert on it.
+            main.post {
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && screenManager.top === this) {
+                    alertTemplateReady = true
+                    alerts?.update(CarLink.trip.routeChoice)
+                }
+            }
+        }
         return b.build()
+    }
+
+    override fun onTrip(trip: CarTrip) {
+        if (alertTemplateReady) alerts?.update(trip.routeChoice)
+        super.onTrip(trip)
+    }
+
+    override fun onHidden() {
+        alertTemplateReady = false
+        alerts?.clear()
     }
 
     // End route: over on the car at once, and the phone is asked to end its guidance.
@@ -460,7 +486,14 @@ class RouteOverviewScreen(carContext: CarContext, map: CarMapRenderer) : TripScr
     override val overGuidance: Boolean = true
     private var shownSig: String? = null
 
-    override fun onShown() = map.setOverview(true)
+    override fun onShown() {
+        map.setOverview(true)
+        if (CarLink.routeChoiceAlerts) CarLink.call("requestRouteChoice", mapOf("open" to true))
+    }
+
+    override fun onHidden() {
+        if (CarLink.routeChoiceAlerts) CarLink.call("requestRouteChoice", mapOf("open" to false))
+    }
 
     override fun onGone() = map.setOverview(false)
 

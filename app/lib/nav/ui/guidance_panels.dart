@@ -42,7 +42,7 @@ class RouteChoiceRow extends StatelessWidget {
         child: Semantics(
           container: true,
           button: true,
-          label: '${offer.actionLabel}. ${offer.subtitle}',
+          label: '${offer.actionLabel}, ${offer.subtitle}',
           excludeSemantics: true,
           onTap: accept,
           child: InkWell(
@@ -67,8 +67,6 @@ class RouteChoiceRow extends StatelessWidget {
                         ],
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Icon(Icons.chevron_right, color: k.accent),
                   ],
                 ),
               ),

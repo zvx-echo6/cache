@@ -6,7 +6,7 @@
   "deltaS": 240,
   "kind": "closure",
   "expiresAt": 1797440415000,
-  "alertTitle": "Route via Bypass Road",
-  "alertSubtitle": "Bypass Road avoids the reported closure · 4 min longer",
+  "alertTitle": "Take Bypass Road",
+  "alertSubtitle": "Avoids the reported closure · 4 min longer",
   "acceptLabel": "Take Bypass Road"
 }

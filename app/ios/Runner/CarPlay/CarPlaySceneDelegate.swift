@@ -125,7 +125,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     // The map view only after the engine: its plugins are registered by then (see CarMapViewController.startMap).
     controller.startMap()
     CarLink.shared.addListener(self)
-    CarLink.shared.setCarConnected(true)
+    CarLink.shared.setCarConnected(true, supportsRouteChoiceAlerts: true)
     Self.log.info("car link: car connected, Dart ready: \(CarLink.shared.dartReady)")
   }
 
@@ -295,6 +295,17 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
   /// While another app is in front on the car screen, CarPlay shows the next turn as a banner.
   func mapTemplate(_ mapTemplate: CPMapTemplate, shouldShowNotificationFor maneuver: CPManeuver) -> Bool {
     true
+  }
+
+  func mapTemplate(_ mapTemplate: CPMapTemplate, shouldShowNotificationFor navigationAlert: CPNavigationAlert) -> Bool {
+    false
+  }
+
+  func mapTemplate(
+    _ mapTemplate: CPMapTemplate, didDismiss navigationAlert: CPNavigationAlert,
+    dismissalContext: CPNavigationAlert.DismissalContext
+  ) {
+    guidance?.routeChoiceAlertDidDismiss(navigationAlert)
   }
 
   // ---- panning -------------------------------------------------------------------------------------------------------------

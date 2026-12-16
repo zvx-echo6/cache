@@ -113,9 +113,10 @@ void main() {
     final semantics = tester.ensureSemantics();
     await offer(tester, closure: true);
     await pumpSurface(tester, theme: CacheThemeId.light);
-    const subtitle = 'Bypass Road avoids the reported closure · 4 min longer';
+    const subtitle = 'Avoids the reported closure · 4 min longer';
     expect(find.text(subtitle), findsOneWidget);
-    expect(find.bySemanticsLabel('Take Bypass Road. $subtitle'), findsOneWidget);
+    expect(find.bySemanticsLabel('Take Bypass Road, $subtitle'), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.byIcon(Icons.chevron_right)), findsNothing);
     semantics.dispose();
     expect(tester.getRect(row).width, tester.getRect(find.byType(GuidanceBar)).width);
     await capture(tester, 'Day - closure');
@@ -145,7 +146,7 @@ void main() {
   testWidgets('the connected phone layout keeps the row readable in landscape at 200 percent', (tester) async {
     await offer(tester, closure: true);
     await pumpSurface(tester, theme: CacheThemeId.dark, large: true);
-    final title = find.text('Take Bypass Road'), sub = find.textContaining('avoids the reported closure');
+    final title = find.text('Take Bypass Road'), sub = find.textContaining('Avoids the reported closure');
     expect(row, findsOneWidget);
     expect(tester.renderObject<RenderParagraph>(title).didExceedMaxLines, isFalse);
     expect(tester.renderObject<RenderParagraph>(sub).didExceedMaxLines, isFalse);

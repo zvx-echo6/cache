@@ -4,13 +4,18 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Looper
 import android.os.IBinder
+import androidx.car.app.AppManager
 import androidx.car.app.CarContext
+import androidx.car.app.HandshakeInfo
 import androidx.car.app.HostDispatcher
 import androidx.car.app.ICarHost
+import androidx.car.app.OnDoneCallback
+import androidx.car.app.SurfaceCallback
 import androidx.car.app.navigation.INavigationHost
 import androidx.car.app.navigation.NavigationManagerCallback
 import androidx.car.app.serialization.Bundleable
 import androidx.car.app.model.ListTemplate
+import androidx.car.app.model.Alert
 import androidx.car.app.model.MessageTemplate
 import androidx.car.app.model.Row
 import androidx.car.app.model.SearchTemplate
@@ -92,6 +97,104 @@ class CarSessionTest {
 
     private val screens get() = car.getCarService(TestScreenManager::class.java)
     private val nav get() = car.getCarService(TestNavigationManager::class.java)
+
+    private class AlertHost(car: TestCarContext) : AppManager(car, HostDispatcher(), car.lifecycleOwner.lifecycle) {
+        val shown = mutableListOf<Alert>()
+        val dismissed = mutableListOf<Int>()
+
+        override fun setSurfaceCallback(surfaceCallback: SurfaceCallback?) {}
+        override fun showAlert(alert: Alert) { shown += alert }
+        override fun dismissAlert(alertId: Int) { dismissed += alertId }
+    }
+
+    private fun alertHost(apiLevel: Int): AlertHost {
+        car.updateHandshakeInfo(HandshakeInfo("example.host", apiLevel))
+        return AlertHost(car).also { car.overrideCarService(AppManager::class.java, it) }
+    }
+
+    private fun routeChoice(token: String) = mapOf(
+        "token" to token, "revision" to 7L, "road" to "Bypass Road", "kind" to "closure", "reason" to "closure",
+        "expiresAt" to System.currentTimeMillis() + 15_000, "deltaS" to 240, "alertTitle" to "Take Bypass Road",
+        "alertSubtitle" to "Avoids the reported closure · 4 min longer", "acceptLabel" to "Take Bypass Road",
+    )
+
+    @Test
+    fun alertIsDismissedByEndAndDisconnectWithoutAccepting() {
+        val host = alertHost(7)
+        val asked = mutableListOf<String>()
+        CarLink.dartForTests = { method, _, done ->
+            asked += method
+            done(null)
+        }
+        val session = start()
+        val withChoice = guiding + ("routeChoice" to routeChoice("first"))
+        push("trip", trip("guiding", withChoice))
+        assertTrue(host.shown.isEmpty())
+        templateOf(screens.top)
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
+        val first = host.shown.single()
+        assertTrue(CarLink.routeChoiceAlerts)
+        (screens.top as NavigationScreen).stop()
+        assertEquals(listOf(first.id), host.dismissed)
+
+        main.idle()
+        push("trip", trip("browsing"))
+        push("trip", trip("guiding", guiding + ("routeChoice" to routeChoice("second"))))
+        templateOf(screens.top)
+        main.idle()
+        assertEquals(2, host.shown.size)
+        session.moveToState(Lifecycle.State.DESTROYED)
+        for (alert in host.shown) alert.actions.single().onClickDelegate!!.sendClick(object : OnDoneCallback {})
+        main.idle()
+        assertEquals(host.shown.map { it.id }, host.dismissed)
+        assertEquals(listOf("stop"), asked)
+    }
+
+    @Test
+    fun apiWithoutAlertsKeepsGuidanceAndOverviewOnly() {
+        val host = alertHost(4)
+        start()
+        push("trip", trip("guiding", guiding + ("routeChoice" to routeChoice("first"))))
+        val screen = screens.top as NavigationScreen
+        val navigation = templateOf(screen) as NavigationTemplate
+        assertEquals(4, navigation.actionStrip!!.actions.size)
+        screen.openOverview()
+        assertEquals(1, savedList(screens.top).singleList!!.items.size)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(CarLink.routeChoiceAlerts)
+        assertTrue(host.shown.isEmpty())
+        assertTrue(host.dismissed.isEmpty())
+    }
+
+    @Test
+    fun takingAnOfferSendsItsIdentityAndDeclinedResultsLeaveGuidanceRunning() {
+        val host = alertHost(7)
+        start()
+        val main = shadowOf(Looper.getMainLooper())
+        val hostReply = object : OnDoneCallback {}
+        for (status in listOf("stale", "busy", "unavailable")) {
+            val offer = routeChoice(status)
+            val accepted = mutableListOf<Any?>()
+            CarLink.dartForTests = { method, args, done ->
+                assertEquals("acceptRouteChoice", method)
+                accepted += args
+                done(mapOf("status" to status))
+            }
+            push("trip", trip("guiding", guiding + ("routeChoice" to offer)))
+            templateOf(screens.top)
+            main.idle()
+            host.shown.last().actions.single().onClickDelegate!!.sendClick(hostReply)
+            main.idle()
+            assertEquals(listOf<Any?>(mapOf("token" to offer["token"], "revision" to offer["revision"])), accepted)
+            assertTrue(screens.top is NavigationScreen)
+            assertTrue(CarLink.trip.guiding)
+            assertEquals(1, nav.navigationStartedCount)
+            assertEquals(0, nav.navigationEndedCount)
+        }
+        assertEquals(3, host.shown.size)
+        assertEquals(host.shown.map { it.id }, host.dismissed)
+    }
 
     private fun place(n: Int, name: String = "Place $n"): Map<String, Any?> =
         mapOf("id" to "place:$n", "name" to name, "address" to "", "lat" to 42.0 + n, "lon" to -113.0, "distanceM" to 1000.0 * n)

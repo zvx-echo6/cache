@@ -51,7 +51,7 @@ class CarModelsTest {
         val trip = CarTrip.from(guidingMap + ("routeChoice" to block))
         assertEquals(CarRouteChoice(
             "example-offer", 7, "Bypass Road", "closure", 240, "closure", 1_797_440_415_000,
-            "Route via Bypass Road", "Bypass Road avoids the reported closure · 4 min longer", "Take Bypass Road",
+            "Take Bypass Road", "Avoids the reported closure · 4 min longer", "Take Bypass Road",
         ), trip.routeChoice)
         assertNull(trip.ended().routeChoice)
         assertNull(CarTrip.from(guidingMap).routeChoice)
