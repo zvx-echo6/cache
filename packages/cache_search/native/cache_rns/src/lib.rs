@@ -90,6 +90,31 @@ impl std::fmt::Display for Unlisted {
 
 impl std::error::Error for Unlisted {}
 
+#[derive(Debug)]
+struct NoResponse(String);
+
+impl std::fmt::Display for NoResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoResponse {}
+
+/// Distinguish a Reticulum timeout from transport, decoding and remote handler errors.
+pub fn is_no_response(error: &anyhow::Error) -> bool {
+    error.is::<NoResponse>() || error.is::<ContactDeadline>()
+}
+
+fn response_error(error: SendError<personal_rns::engine::SendRequestFailure>) -> anyhow::Error {
+    let text = format!("the request failed: {error:?}");
+    if matches!(error, SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {
+        NoResponse(text).into()
+    } else {
+        anyhow!(text)
+    }
+}
+
 /// What a device answers to the hello of a device it used to be linked with and is not linked with now.
 pub const NOT_LINKED: &[u8] = b"not linked";
 /// This peer was unlinked but still has authenticated group access. Linked requests see the unlink;
@@ -2970,14 +2995,14 @@ impl RnsNode {
                 if observe_request { request_diagnostics::failure(12,&e,diagnostic_link_token); }
                 *phase = blobs::RequestPhase::NativeRequest;
                 self.forget_link(peer, link);
-                Err(anyhow!("the request failed: {e:?}"))
+                Err(response_error(e))
             }
             Err(_) => {
                 #[cfg(feature="diagnostics")]
                 if observe_request { tracing::info!(target:"cache::diagnostics",operationCode=12u64,phaseCode=6u64,outcomeCode=3u64,reasonCode=68u64,requestKindCode=diagnostic_request_kind(path),rnsLinkToken=diagnostic_link_token.unwrap_or(0)); }
                 *phase = blobs::RequestPhase::ResponseDeadline;
                 self.forget_link(peer, link);
-                Err(anyhow!("timed out"))
+                Err(NoResponse("timed out".into()).into())
             }
         }
     }
@@ -3114,7 +3139,15 @@ impl RnsNode {
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
                     .await
-                    .map_err(|e| anyhow::Error::new(Unlisted).context(format!("no hello answer: {e:?}")))?;
+                    .map_err(|e| {
+                        let text = format!("no hello answer: {e:?}");
+                        let error = anyhow::Error::new(Unlisted);
+                        if matches!(e, SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {
+                            error.context(NoResponse(text))
+                        } else {
+                            error.context(text)
+                        }
+                    })?;
                 let answer = unpack_bin(hello.0)?;
                 if answer != b"ok" && !(path.starts_with(GROUP_PATH_PREFIX) && answer == GROUP_ONLY) {
                     return Err(Unlisted.into());
@@ -3127,7 +3160,7 @@ impl RnsNode {
                     .handle
                     .request_with_response_timeout(link, RequestPathHash::of(path), body, exact(timeout))
                     .await
-                    .map_err(|e| anyhow!("the request failed: {e:?}"))?;
+                    .map_err(response_error)?;
                 unpack_bin(reply)
             }
             .await;
@@ -3136,8 +3169,8 @@ impl RnsNode {
         };
         match tokio::time::timeout_at(deadline, work).await {
             Ok(r) => r,
-            Err(_) if hello_pending.load(std::sync::atomic::Ordering::Relaxed) => Err(anyhow::Error::new(Unlisted).context("no hello answer in time")),
-            Err(_) => Err(anyhow!("timed out")),
+            Err(_) if hello_pending.load(std::sync::atomic::Ordering::Relaxed) => Err(anyhow::Error::new(Unlisted).context(NoResponse("no hello answer in time".into()))),
+            Err(_) => Err(NoResponse("timed out".into()).into()),
         }
     }
 

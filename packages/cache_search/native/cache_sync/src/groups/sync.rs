@@ -141,7 +141,7 @@ impl Capabilities {
     ) -> bool {
         let key = (group, peer);
         let previous = self.get(group, peer, scope);
-        // None is a failed probe. A successful legacy reply passes an empty slice.
+        // None is an unavailable observation. A complete legacy reply passes an empty slice.
         let Some(versions) = versions else {
             self.0.remove(&key);
             return previous != Compatibility::Unknown;
@@ -254,18 +254,12 @@ impl Inner {
             return Compatibility::Unknown;
         }
         let from = peer.to_string();
-        match self.fetch_roster_checked(group, &from).await {
+        if matches!(self.fetch_roster_checked(group, &from, true).await, Ok(Some(true))) {
             // A catch-up can establish a new local head. Advertise that exact
             // head in a fresh exchange before using the new scope.
-            Ok(Some(true)) => {
-                if self.sync_scope(group, peer).is_none()
-                    || !matches!(self.fetch_roster_checked(group, &from).await, Ok(Some(_)))
-                {
-                    return Compatibility::Unknown;
-                }
+            if self.sync_scope(group, peer).is_some() {
+                let _ = self.fetch_roster_checked(group, &from, true).await;
             }
-            Ok(Some(false)) => {}
-            _ => return Compatibility::Unknown,
         }
         let saved = self.groups.saved.lock().unwrap();
         let Some(g) = current_group(&saved, &group, self.device.public(), peer) else {
