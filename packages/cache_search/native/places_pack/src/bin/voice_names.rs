@@ -1,13 +1,21 @@
 //! Idaho name inventory and deterministic cell packer.
-use cache_regions::voice_names::{
-    index_header, key, valid_ipa, valid_key, CELL_COUNT, FORMAT, MAX_INDEX_BYTES, MAX_INDEX_GZ,
-    MAX_KEY_BYTES, MAX_SHARD_BYTES, MAX_SHARD_GZ, MAX_SHARD_ROWS,
+use cache_regions::{
+    index::Current,
+    voice_names::{
+        index_header, key, valid_ipa, valid_key, Contract, Release, ReleaseId, CELL_COUNT, FORMAT,
+        MAX_INDEX_BYTES, MAX_INDEX_GZ, MAX_KEY_BYTES, MAX_SHARD_BYTES, MAX_SHARD_GZ, MAX_SHARD_ROWS,
+    },
 };
-use flate2::{write::GzEncoder, Compression};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use osmpbf::{Element, ElementReader};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs::File, io::{BufRead, BufReader, BufWriter, Write}};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +229,96 @@ fn pack(input: &Path, dir: &Path, index: &Path, build: &str, road_sha: &str) -> 
     std::fs::write(index, ix_gz).map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct VerifiedShard {
+    cell: u64,
+    bytes: usize,
+    gz_bytes: usize,
+    rows: usize,
+    file: String,
+}
+
+fn verify(
+    roads: &Path,
+    index: &Path,
+    objects: &Path,
+    revision: &str,
+    contract: Contract,
+) -> Result<serde_json::Value, String> {
+    if !contract.supported() {
+        return Err("device does not support this Joe voice contract".into());
+    }
+    let mut current: Current = serde_json::from_reader(File::open(roads).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    current.check_routing()?;
+    let index_gz = std::fs::read(index).map_err(|e| e.to_string())?;
+    if index_gz.len() as u64 > MAX_INDEX_GZ {
+        return Err("compressed index exceeds the device limit".into());
+    }
+    let mut tsv = String::new();
+    GzDecoder::new(index_gz.as_slice())
+        .take(MAX_INDEX_BYTES + 1)
+        .read_to_string(&mut tsv)
+        .map_err(|e| e.to_string())?;
+    let manifest = json!({
+        "format": FORMAT,
+        "revision": revision,
+        "voice": contract.voice,
+        "config_sha256": contract.config_sha256,
+        "espeak_data": contract.espeak_data,
+        "index": format!("voice-names/{revision}/index.tsv.gz"),
+        "index_sha256": format!("{:x}", Sha256::digest(&index_gz)),
+        "gz_bytes": index_gz.len(),
+        "bytes": tsv.len(),
+    });
+    current.voice_names = Some(manifest.clone());
+    let id = ReleaseId::from_current(&current, &contract)
+        .ok_or("device rejected the names manifest metadata")?;
+    let road_build = current.build.clone();
+    let road_index_sha256 = current.index_sha256.clone();
+    let release = Release::parse(id, current, index_gz).ok_or("device rejected the names index")?;
+
+    let mut shards = Vec::new();
+    for line in tsv.lines().skip(1) {
+        // Release::parse already checked the row fields, cell and hash.
+        let cell = line.split('\t').next().unwrap().parse::<u64>().unwrap();
+        let hash = line.rsplit('\t').next().unwrap().to_ascii_lowercase();
+        let file = format!("{hash}.json.gz");
+        let gz = std::fs::read(objects.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+        let raw = release.shard(cell).unwrap().verify(&gz)
+            .ok_or_else(|| format!("device rejected shard for cell {cell}: {file}"))?;
+        let shard: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        shards.push(VerifiedShard {
+            cell,
+            bytes: raw.len(),
+            gz_bytes: gz.len(),
+            rows: shard["rows"].as_array().unwrap().len(),
+            file,
+        });
+    }
+    let mut expected_files: Vec<_> = shards.iter().map(|shard| shard.file.as_str()).collect();
+    expected_files.sort();
+    let mut actual_files = std::fs::read_dir(objects).map_err(|e| e.to_string())?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    actual_files.sort();
+    if expected_files != actual_files {
+        return Err("shard directory contents do not match the verified index".into());
+    }
+    Ok(json!({
+        "road_build": road_build,
+        "road_index_sha256": road_index_sha256,
+        "voice_names": manifest,
+        "shard_count": shards.len(),
+        "shard_bytes": shards.iter().map(|shard| shard.bytes).sum::<usize>(),
+        "shard_gz_bytes": shards.iter().map(|shard| shard.gz_bytes).sum::<usize>(),
+        "rows": shards.iter().map(|shard| shard.rows).sum::<usize>(),
+        "largest_raw": shards.iter().max_by_key(|shard| shard.bytes),
+        "largest_gzip": shards.iter().max_by_key(|shard| shard.gz_bytes),
+        "shards": shards,
+    }))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.as_slice() {
@@ -228,9 +326,23 @@ fn main() {
         [_, cmd, input, dir, index, build, road_sha] if cmd == "pack" => {
             pack(input.as_ref(), dir.as_ref(), index.as_ref(), build, road_sha)
         }
+        [_, cmd, outline] if cmd == "coverage" => {
+            std::fs::read(outline).map_err(|e| e.to_string())
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+                .and_then(|geometry| cache_regions::geo::Shape::parse(&geometry))
+                .map(|shape| println!("{}", json!(shape.tiles(1))))
+        }
+        [_, cmd, roads, index, objects, revision, config_sha256, espeak_data] if cmd == "verify" => {
+            verify(roads.as_ref(), index.as_ref(), objects.as_ref(), revision, Contract {
+                voice: "en_US-joe-medium".into(),
+                config_sha256: config_sha256.clone(),
+                espeak_data: espeak_data.clone(),
+            }).map(|summary| println!("{summary:#}"))
+        }
         _ => Err(concat!(
-            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | ",
-            "pack <decisions.jsonl> <shards-dir> <index.tsv.gz> <road-build> <road-index-sha256>",
+            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | coverage <outline.geojson> | ",
+            "pack <decisions.jsonl> <shards-dir> <index.tsv.gz> <road-build> <road-index-sha256> | ",
+            "verify <road-current.json> <index.tsv.gz> <shards-dir> <revision> <joe-config-sha256> <espeak-data>",
         ).into()),
     };
     if let Err(error) = result {
@@ -242,10 +354,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cache_regions::{index::Current, voice_names::{Contract, Release, ReleaseId}};
-    use flate2::read::GzDecoder;
-    use serde_json::json;
-    use std::io::Read;
 
     const BUILD: &str = "roads-2026-12-15";
     const ROAD_SHA: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";

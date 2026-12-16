@@ -107,7 +107,8 @@ pub struct Contract {
 }
 
 impl Contract {
-    pub(crate) fn supported(&self) -> bool {
+    /// Whether the device can use these voice-name assets with its pinned speech data.
+    pub fn supported(&self) -> bool {
         self.voice == "en_US-joe-medium"
             && self.config_sha256 == "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56"
             && self.espeak_data == "064bc504821f5721"
