@@ -456,7 +456,8 @@ class ConversationStore {
   }
 
   /// Held summaries, newest first. A due row may remain until its next sweep.
-  List<DeletedConversation> listDeletedConversations() => _deletedRows('c.expires_at > ?', [_ms(_now())]);
+  List<DeletedConversation> listDeletedConversations({bool includeExpired = false}) =>
+      includeExpired ? _deletedRows('c.deletion_id IS NOT NULL', []) : _deletedRows('c.expires_at > ?', [_ms(_now())]);
 
   List<DeletedConversation> _deletedRows(String where, List<Object?> args) => [
     for (final r in _db.select('''

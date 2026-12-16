@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../delete_feedback.dart';
 
 import '../../layout/adaptive.dart';
 
@@ -193,18 +194,18 @@ class _NotebookScreenState extends State<NotebookScreen> {
   }
 
   Future<void> _read() async {
-    _readAt = nb.revision;
+    final revision = _readAt = nb.revision;
     try {
       final list = await nb.entries(widget.notebookId);
       final gone = nb.notebook(widget.notebookId)?.isRepeaters == true ? await nb.notInLatestFile(widget.notebookId) : const <String>{};
-      if (mounted) {
+      if (mounted && revision == _readAt) {
         setState(() {
           _entries = list;
           _gone = gone;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _entries = const []);
+      if (mounted && revision == _readAt) setState(() => _entries = const []);
     }
   }
 
@@ -245,23 +246,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? 'Added to Home' : 'Already on Home')));
       case 'delete':
         final n = book.entryCount;
-        final yes = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            content: Text('Delete ${book.name} and its ${n == 1 ? '1 entry' : '$n entries'}? This can\'t be undone.'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-              TextButton(key: const ValueKey('confirm-delete'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
-            ],
-          ),
-        );
-        if (yes != true) return;
-        await nb.deleteNotebook(book.id);
-        if (!nb.managesRecoveryEffects) {
-          widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
-          widget.deps.layout?.removeShortcut(Shortcut.journalEntry(id: book.id, name: book.name));
-        }
-        if (mounted) Navigator.of(context).pop();
+        await confirmAndDeleteNotebook(context, nb, book, '$n ${n == 1 ? 'entry' : 'entries'}', widget.deps.layout);
     }
   }
 
@@ -272,7 +257,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
     if (book.isPlaces) return PlacesNotebookScreen(deps: widget.deps, notebookId: book.id);
     final k = context.t;
     final now = widget.deps.now();
-    final all = [for (final e in _entries ?? const <NbEntry>[]) if (!nb.isHidden(e.id)) e];
+    final all = _entries ?? const <NbEntry>[];
     final draft = book.isLog ? null : all.where((e) => e.draft).firstOrNull;
     final entries = [for (final e in all) if (!e.draft) e];
     // The Linux desktop has no floating button. A Log has "Add entry" in its page; another notebook has it in the page bar.
@@ -425,7 +410,17 @@ class _NotebookScreenState extends State<NotebookScreen> {
           color: k.emergency,
           child: const Text('Delete', style: TextStyle(color: Colors.white, fontSize: 16)),
         ),
-        onDismissed: (_) => deleteWithUndo(ScaffoldMessenger.of(context), nb, e, 'Entry deleted'),
+        confirmDismiss: (_) async {
+          final store = nb;
+          await deleteWithUndo(
+            ScaffoldMessenger.of(context),
+            kind: 'Entry',
+            linked: store.sharedDelete?.call(book, e) ?? false,
+            delete: () => store.deleteEntryToBatch(e.id),
+            restore: (batch) async { await store.restoreDeletedBatch(batch.id); },
+          );
+          return false; // The store's refreshed list owns the row.
+        },
         child: book.isLog ? _logRow(book, e, now, k) : book.isRepeaters ? _repeaterRow(book, e, k) : _entryRow(book, e, now, k),
       ));
     }

@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 
 import '../../notebook/sync/connections.dart';
+import '../../notebook/notebook_store.dart';
 import '../../notebook/sync/folder_access.dart';
 import '../../notebook/sync/formats.dart' show kDefaultImportTag, validImportTag;
 import '../../notebook/sync/sync_engine.dart';
 import '../../platform.dart' as plat;
 import '../../theme.dart';
 import '../../layout/adaptive.dart' show showFittedSheet;
+import '../delete_feedback.dart';
 
 /// Chooses a folder: its stored form and name, or null when none was chosen (tests give their own).
 typedef PickFolder = Future<({String path, String display})?> Function();
@@ -14,7 +16,7 @@ typedef PickFolder = Future<({String path, String display})?> Function();
 /// Notebooks > Connections: Obsidian and Logseq folders, and notebook sync between your devices. Each says once what it does,
 /// its status line, and the changes that need a decision (a file removed outside, a file Cache cannot read).
 class ConnectionsScreen extends StatelessWidget {
-  const ConnectionsScreen({super.key, required this.connections, this.pickFolder = pickSyncFolder, this.shareAvailable = false, this.folders = true, this.phone});
+  const ConnectionsScreen({super.key, required this.connections, this.notebook, this.pickFolder = pickSyncFolder, this.shareAvailable = false, this.folders = true, this.phone});
 
   /// On a phone (Android, iOS): the Obsidian section says that Obsidian syncs only while it is open. Null: this device.
   final bool? phone;
@@ -22,6 +24,7 @@ class ConnectionsScreen extends StatelessWidget {
   bool get _phone => phone ?? (plat.isAndroid || plat.isIOS);
 
   final SyncConnections connections;
+  final NotebookRecovery? notebook;
   final PickFolder pickFolder;
 
   /// Sharing and sync is set up on this phone (notebook sync is ticked there, as Notebooks).
@@ -271,7 +274,16 @@ class ConnectionsScreen extends StatelessWidget {
               children: [
                 TextButton(key: const ValueKey('conflict-keep-cache'), onPressed: () => connections.resolve(id, c, keepCache: true), child: Text(keepLabel)),
                 if (otherLabel != null)
-                  TextButton(key: const ValueKey('conflict-keep-file'), onPressed: () => connections.resolve(id, c, keepCache: false), child: Text(otherLabel)),
+                  TextButton(
+                    key: const ValueKey('conflict-keep-file'),
+                    onPressed: () => deleteWithUndo(
+                      ScaffoldMessenger.of(context),
+                      kind: 'Entry',
+                      delete: () => connections.resolve(id, c, keepCache: false),
+                      restore: (batch) async { await notebook!.restoreDeletedBatch(batch); },
+                    ),
+                    child: Text(otherLabel),
+                  ),
               ],
             ),
           ],

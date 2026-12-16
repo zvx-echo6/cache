@@ -97,6 +97,8 @@ class _Rig {
 
 class _HeldBackend extends FakeNotebookBackend {
   final held = <String, Map<String, dynamic>>{};
+  final heldBooks = <String>{};
+  final heldBookDefs = <Map<String, dynamic>>[];
   final links = <Map<String, dynamic>>[];
   String? failingId;
 
@@ -107,9 +109,15 @@ class _HeldBackend extends FakeNotebookBackend {
       case 'entry_delete':
         final entry = await super.call('entry', args);
         final book = await super.call('notebook', {'id': entry['notebook_id']});
-        held[id as String] = {'entry': entry, 'notebook': book, 'batch_id': 'batch-$id'};
+        final result = await super.call(op, args);
+        held[id as String] = {'entry': entry, 'notebook': book, 'batch_id': result['batch']['id']};
+        return result;
+      case 'recovery_restore':
+        final result = await super.call(op, args);
+        held.remove(result['restored']['object_id']);
+        return result;
       case 'recovery_sync_ids':
-        return {'entries': held.keys.toList(), 'notebooks': [], 'attachments': []};
+        return {'entries': held.keys.toList(), 'notebooks': heldBooks.toList(), 'attachments': [], 'notebook_defs': heldBookDefs};
       case 'recovery_sync_entry':
         return held[id] ?? {};
       case 'entry_save':
@@ -124,6 +132,101 @@ class _HeldBackend extends FakeNotebookBackend {
 }
 
 void main() {
+  test('a byte-identical peer restore is live once the consumed delete marker is gone', () async {
+    final backend = _HeldBackend();
+    final r = _Rig(SyncKind.share, backend: backend);
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T16:12:00-06:00', body: 'Original to restore');
+    await r.engine.run();
+    final file = r.folder.text.entries.singleWhere((e) => e.value.contains('Original to restore'));
+    await r.nb.deleteEntry(entry.id);
+    await r.engine.run();
+    final marker = '_deleted/${entry.id}.json';
+    expect(r.folder.text, contains(marker));
+    backend.held.clear();
+    r.folder.text.remove(marker);
+    // A pass can see the marker removal before it sees the returning file.
+    await r.engine.run();
+    expect((jsonDecode(r.state.readAsStringSync()) as Map)['consumed'], isNull);
+    r.folder.text[file.key] = file.value;
+    await r.engine.run();
+    expect(await r.nb.entry(entry.id), isNotNull);
+    expect(r.folder.text, isNot(contains(marker)));
+  });
+
+  test('a byte-identical peer restore unholds the matching local entry', () async {
+    final backend = _HeldBackend();
+    final r = _Rig(SyncKind.share, backend: backend);
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T16:12:00-06:00', body: 'Both devices held this');
+    await r.engine.run();
+    final file = r.folder.text.entries.singleWhere((e) => e.value.contains('Both devices held this'));
+    await r.nb.deleteEntry(entry.id);
+    await r.engine.run();
+    final marker = '_deleted/${entry.id}.json';
+    expect(r.folder.text, contains(marker));
+    r.folder.text.remove(marker);
+    r.folder.text[file.key] = file.value;
+    await r.engine.run();
+    expect(await r.nb.entry(entry.id), isNotNull);
+    expect(backend.recovery, isEmpty);
+    expect(r.folder.text, isNot(contains(marker)));
+  });
+
+  test('a peer restores an entry without unholding its whole local notebook', () async {
+    final backend = _HeldBackend();
+    final r = _Rig(SyncKind.share, backend: backend);
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T16:12:00-06:00', body: 'A peer can restore this');
+    await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T17:00:00-06:00', body: 'Keep this sibling held');
+    await r.engine.run();
+    final file = r.folder.text.entries.singleWhere((e) => e.value.contains('A peer can restore this'));
+    final data = await backend.call('entry', {'id': entry.id});
+    final def = await backend.call('notebook', {'id': book.id});
+    final batch = await r.nb.deleteNotebookToBatch(book.id);
+    backend.held[entry.id] = {'entry': data, 'notebook': def, 'batch_id': batch.id};
+    backend.heldBooks.add(book.id);
+    await r.engine.run();
+    final marker = '_deleted/${entry.id}.json';
+    expect(r.folder.text, contains(marker));
+    r.folder.text.remove(marker);
+    r.folder.text[file.key] = file.value;
+    await r.engine.run();
+    await r.engine.run();
+    expect(r.nb.notebook(book.id), isNull);
+    expect(backend.recovery, hasLength(1));
+    expect(r.folder.text[file.key], file.value);
+    expect(r.folder.text, isNot(contains(marker)));
+  });
+
+  test('a new peer entry in a held notebook is drafted and its echo stays deleted after purge', () async {
+    final backend = _HeldBackend();
+    final r = _Rig(SyncKind.share, backend: backend);
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    await r.engine.run();
+    final bookDef = await backend.call('notebook', {'id': book.id});
+    await r.nb.deleteNotebook(book.id);
+    backend.heldBooks.add(book.id);
+    backend.heldBookDefs.add(bookDef);
+    r.folder.text.remove('.cache/notebooks.json');
+    const path = 'Journal/new.md';
+    const markdown = '---\ncache_id: new-id\nnotebook: Journal\nwhen: 2026-10-27T16:12:00\n---\nNew while the book was held';
+    r.folder.text[path] = markdown;
+    final report = await r.engine.run();
+    expect(report.keptDeletedEdits, hasLength(1));
+    expect(r.folder.text, contains('_deleted/new-id.json'));
+    expect(r.folder.text, isNot(contains(path)));
+    backend.heldBooks.clear();
+    r.folder.text[path] = markdown;
+    await r.engine.run();
+    expect(await r.nb.entry('new-id'), isNull);
+    expect(r.folder.text, isNot(contains(path)));
+  });
+
   for (final kind in [SyncKind.share, SyncKind.obsidian, SyncKind.logseq]) {
     test('${kind.name} skips a held echo and saves a changed version locally while other entries sync', () async {
       final backend = _HeldBackend();
@@ -1497,6 +1600,8 @@ void main() {
         expect(ph('photos', q).readAsBytesSync(), [1, 2, 3]);
         await a.nb.deleteEntry(deleteOriginal ? orig.id : copy.id);
         final kept = deleteOriginal ? q : p, gone = deleteOriginal ? p : q;
+        expect(ph('photos', gone).existsSync(), isTrue, reason: 'the deleted entry keeps its photo while held');
+        expect(await a.nb.purgeAllDeletedBatches(), 1);
         expect(ph('photos', kept).existsSync(), isTrue, reason: 'the other entry keeps its photo');
         expect(ph('thumbs', kept).existsSync(), isTrue);
         expect(ph('photos', gone).existsSync(), isFalse);

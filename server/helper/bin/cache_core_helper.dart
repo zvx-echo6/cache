@@ -23,6 +23,7 @@ import 'folder_pick_ops.dart';
 import 'notebook_sync_host.dart';
 import 'pass_lock.dart';
 import 'regions_ops.dart';
+import 'recovery_expiry.dart';
 import 'server_settings_sync.dart';
 import 'sharing_host.dart';
 import 'technical_recording.dart';
@@ -223,6 +224,13 @@ Future<void> main() async {
   }
   final nbSync = notebookSync;
   final history = HistoryOps(Directory('${dirs.support.path}/history'), log: log)..startExpiry();
+  final expiry = RecoveryExpiry(
+    notebook: notebookRecovery.call,
+    history: history,
+    applySharedChanges: () async { await nbSync?.run(); },
+    notebookPurged: nbSync?.changed,
+    log: log,
+  );
   await serveLines(
     stdin,
     (line) async {
@@ -237,6 +245,8 @@ Future<void> main() async {
       OpenOp(dirs, dispatcher, log: log, indexer: indexer, guide: guide, own: own, given: givenSources, onOpened: () {
         updateIndexes();
         notebookRecovery.replayAfterCommit();
+        history.stopExpiry();
+        expiry.start();
         unawaited(notebookSync?.start() ?? Future<void>.value());
         unawaited(folders.start());
         regionsOps.afterOpen();
@@ -251,6 +261,7 @@ Future<void> main() async {
       regionsOps,
       videoOps,
       history,
+      expiry,
       notebookRecovery,
       keys,
       FolderPickOps(),
@@ -261,9 +272,10 @@ Future<void> main() async {
     hook: NotebookWriteHook(() {
       nbSync?.changed();
       folders.changed();
-    }, then: keys, recovery: notebookRecovery),
+    }, then: keys, recovery: notebookRecovery, recoveryPurged: nbSync?.changed),
     onEnd: () async {
       history.stopExpiry();
+      expiry.stop();
       await technicalRecording.close();
       settingsSync?.stop();
       notebookSync?.stop();

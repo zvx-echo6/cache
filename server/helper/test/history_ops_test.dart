@@ -290,6 +290,25 @@ void main() {
       expect(bounded['bulkResults'], hasLength(256));
       expect((bounded['bulkResults'] as Map).keys, contains('history.purgeAll:latest'));
       expect((bounded['bulkResults'] as Map).keys, isNot(contains('history.deleteAll:wipe-0')));
+      expect(() => open().handle('history.create', {'conversation': {'id': 100}}), stale());
+      journal.writeAsStringSync('broken journal');
+      final recovered = open();
+      expect(() => recovered.handle('history.create', {'conversation': {'id': 8100}}), stale());
+      recovered.handle('history.create', {'conversation': {'id': 9001}});
+      expect((sync(recovered)['conversations'] as List).map((c) => c['id']).toSet(), {9000, 9001});
+    });
+
+    test('opening a valid journal replaces an uncommitted pending purge before quarantine', () {
+      final o = open();
+      o.handle('history.create', {'conversation': {'id': 1}});
+      o.handle('history.create', {'conversation': {'id': 2}});
+      delete(o, 1);
+      purge(o, 1);
+      final pending = File('${hdir.path}/pending-purges.json')..writeAsStringSync('[2]');
+      expect((sync(open())['conversations'] as List).single['id'], 2);
+      expect(jsonDecode(pending.readAsStringSync()), isEmpty);
+      File('${hdir.path}/tombstones.json').writeAsStringSync('broken journal');
+      expect((sync(open())['conversations'] as List).single['id'], 2);
     });
 
     test('a failed tombstone commit leaves both live and retained content intact', () {

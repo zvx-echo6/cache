@@ -269,7 +269,7 @@ class NotebookSyncHost {
 const Set<String> kNotebookReadOps = {
   'notebooks', 'notebook', 'entries', 'entry', 'search', 'pins', 'source_rows',
   'recovery_list', 'recovery_place_keys', 'recovery_effects', 'recovery_ack_effect', 'recovery_capture_effect',
-  'recovery_sync_ids', 'recovery_sync_entry',
+  'recovery_sync_ids', 'recovery_sync_entry', 'recovery_ack_shared_photo',
   'recovery_purge', 'recovery_purge_expired', 'recovery_purge_all',
 };
 
@@ -420,11 +420,12 @@ class NotebookRecoveryHost implements OpHandler {
 /// A look at the core's ops that tells the host when the notebooks were written (a browser's `notebook` op that is not a read), so
 /// it exports. The sync's own writes go through [CoreNotebookStore] and never reach here.
 class NotebookWriteHook implements CoreHook {
-  NotebookWriteHook(this._changed, {this.then, this.recovery});
+  NotebookWriteHook(this._changed, {this.then, this.recovery, this.recoveryPurged});
 
   final void Function() _changed;
   final CoreHook? then;
   final NotebookRecoveryHost? recovery;
+  final void Function()? recoveryPurged;
 
   @override
   Map<String, dynamic> before(String op, Map<String, dynamic> args) {
@@ -440,6 +441,7 @@ class NotebookWriteHook implements CoreHook {
     then?.after(op, args);
     if (op != 'notebook') return;
     final inner = args['op'];
+    if (inner is String && inner.startsWith('recovery_purge')) recoveryPurged?.call();
     if (inner is String && !kNotebookReadOps.contains(inner)) {
       recovery?.after(inner);
       _changed();

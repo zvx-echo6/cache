@@ -191,7 +191,12 @@ pub(crate) fn delete(
     Ok(json!({"deleted": object_id, "entries": count, "batch": summary}))
 }
 
-const SUMMARY: &str = "id,kind,object_id,parent_id,title,parent_title,private,deleted_at,expires_at,entry_count,bytes";
+const SUMMARY: &str = "id,kind,object_id,parent_id,title,
+    CASE WHEN EXISTS(SELECT 1 FROM recovery_notebooks n WHERE n.batch_id=recovery_batches.id AND n.private=1)
+           OR EXISTS(SELECT 1 FROM notebooks n WHERE n.id=recovery_batches.parent_id AND n.private=1)
+         THEN NULL ELSE parent_title END,
+    (private OR EXISTS(SELECT 1 FROM notebooks n WHERE n.id=recovery_batches.parent_id AND n.private=1)),
+    deleted_at,expires_at,entry_count,bytes";
 
 fn summary_row(r: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -204,7 +209,16 @@ fn summary_row(r: &Row<'_>) -> rusqlite::Result<Value> {
 
 fn summary(c: &Connection, id: &str) -> Result<Value> {
     let sql = format!("SELECT {SUMMARY} FROM recovery_batches WHERE id=?1");
-    c.query_row(&sql, [id], summary_row).optional()?.ok_or_else(|| Error::not_found("this recovery batch is gone"))
+    if let Some(row) = c.query_row(&sql, [id], summary_row).optional()? {
+        return Ok(row);
+    }
+    let retired: Option<(i64, i64)> = c.query_row(
+        "SELECT expires_at,purged_at FROM recovery_retired WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    if retired.is_some_and(|(expires, purged)| expires <= purged) {
+        return Err(Error { code: "expired", message: "the recovery deadline has passed".into() });
+    }
+    Err(Error::not_found("this recovery batch is gone"))
 }
 
 /// Consulted only when the live object is absent. A caller that lost its
@@ -223,39 +237,58 @@ pub(crate) fn previous_delete(c: &Connection, kind: &str, object_id: &str) -> Re
 pub(crate) fn list(c: &Connection) -> Result<Value> {
     let mut stmt = c.prepare(&format!("SELECT {SUMMARY} FROM recovery_batches ORDER BY deleted_at DESC,rowid DESC"))?;
     let batches = stmt.query_map([], summary_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"batches": batches}))
+    let files_pending: i64 = c.query_row("SELECT count(*) FROM recovery_unlink", [], |r| r.get(0))?;
+    Ok(json!({"batches": batches, "files_pending": files_pending, "server_now": now_ms()}))
 }
 
 pub(crate) fn sync_ids(c: &Connection) -> Result<Value> {
+    let mut photos = c.prepare("SELECT id,entry_id FROM recovery_shared_photos")?;
+    let photos = photos.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>();
+    let whole = ids_of(c, "SELECT id FROM recovery_batches WHERE kind='notebook' ORDER BY deleted_at", &[])?;
+    let books = whole.iter().map(|batch| held_notebook(c, batch)).collect::<Result<Vec<_>>>()?;
     Ok(json!({
         "entries": ids_of(c, "SELECT DISTINCT id FROM recovery_entries", &[])?,
         "notebooks": ids_of(c, "SELECT DISTINCT n.id FROM recovery_notebooks n JOIN recovery_batches b ON n.batch_id=b.id WHERE b.kind='notebook'", &[])?,
         "attachments": ids_of(c, "SELECT DISTINCT id FROM recovery_attachments", &[])?,
+        "shared_photos": photos?,
+        "notebook_defs": books,
     }))
+}
+
+pub(crate) fn ack_shared_photo(c: &Connection, args: &Value) -> Result<Value> {
+    check_keys(args, &["id"])?;
+    c.execute("DELETE FROM recovery_shared_photos WHERE id=?1", [str_arg(args, "id")?])?;
+    Ok(json!({}))
 }
 
 /// Only sync calls this, to distinguish a stale echo from a changed version.
 pub(crate) fn sync_entry(c: &Connection, args: &Value) -> Result<Value> {
     check_keys(args, &["id"])?;
     let id = str_arg(args, "id")?;
-    let batch: Option<String> = c.query_row(
-        "SELECT batch_id FROM recovery_entries WHERE id=?1 ORDER BY rowid DESC LIMIT 1", [id], |r| r.get(0),
+    let held: Option<(String, i64)> = c.query_row(
+        "SELECT e.batch_id,b.expires_at FROM recovery_entries e JOIN recovery_batches b ON b.id=e.batch_id
+         WHERE e.id=?1 ORDER BY e.rowid DESC LIMIT 1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;
-    let Some(batch) = batch else { return Ok(json!({})) };
+    let Some((batch, expires_at)) = held else { return Ok(json!({})) };
+    let entry = entry_json_for_batch(c, id, Some(&batch))?;
+    Ok(json!({
+        "entry": entry, "batch_id": batch, "expires_at": expires_at, "notebook": held_notebook(c, &batch)?,
+    }))
+}
+
+fn held_notebook(c: &Connection, batch: &str) -> Result<Value> {
     let notebook = c.query_row(
         "SELECT id,template,def_json,private,map,template_ref,created FROM recovery_notebooks WHERE batch_id=?1",
-        [&batch], |r| Ok((
+        [batch], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?,
         )),
     )?;
-    let entry = entry_json_for_batch(c, id, Some(&batch))?;
     let def: Value = serde_json::from_str(&notebook.2)?;
     Ok(json!({
-        "entry": entry, "batch_id": batch, "notebook": {
-            "id":notebook.0, "template":notebook.1, "def":def, "private":notebook.3, "map":notebook.4,
-            "template_ref":notebook.5, "created":notebook.6, "saved_places":saved_places_id(c)?.as_deref() == Some(notebook.0.as_str()),
-        },
+        "id":notebook.0, "template":notebook.1, "def":def, "private":notebook.3, "map":notebook.4,
+        "template_ref":notebook.5, "created":notebook.6, "saved_places":saved_places_id(c)?.as_deref() == Some(notebook.0.as_str()),
     }))
 }
 
@@ -400,8 +433,9 @@ pub(crate) fn cancel_restore(c: &Connection, id: &str) -> Result<()> {
 pub(crate) fn restore(
     c: &mut Connection, media: &Path, id: &str, finish_external: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
+    plan_copy_media(c, id)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let batch = summary(&tx, id)?;
+    let mut batch = summary(&tx, id)?;
     let pending: Option<String> = tx.query_row("SELECT pending FROM recovery_batches WHERE id=?1", [id], |r| r.get(0))?;
     if pending.as_deref() != Some("restore") && batch["expires_at"].as_i64().unwrap_or_default() <= now_ms() {
         return Err(Error { code: "expired", message: "the recovery deadline has passed".into() });
@@ -415,7 +449,8 @@ pub(crate) fn restore(
     }
     tx.execute(&format!("INSERT INTO entries({ENTRY}) SELECT {ENTRY} FROM recovery_entries WHERE batch_id=?1"), [id])?;
     tx.execute(&format!("INSERT INTO attachments({ATTACHMENT}) SELECT {ATTACHMENT} FROM recovery_attachments WHERE batch_id=?1"), [id])?;
-    apply_sync_edits(&tx, id, batch["kind"] == "place")?;
+    let mut copies = ConflictMedia::default();
+    batch["with_later_edit"] = json!(apply_sync_edits(&tx, media, &mut copies, id, batch["kind"] == "place")?);
     if batch["kind"] == "notebook" {
         tx.execute(
             &format!("INSERT INTO source_rows({SOURCE}) SELECT {SOURCE} FROM recovery_sources WHERE batch_id=?1
@@ -440,6 +475,7 @@ pub(crate) fn restore(
     }
     finish_external()?;
     tx.commit()?;
+    copies.0.clear();
     if let Err(error) = unlink(c, media) {
         eprintln!("notebook recovery: could not retry attachment cleanup: {error:?}");
     }
@@ -447,11 +483,11 @@ pub(crate) fn restore(
     Ok(json!({"restored": batch, "effects": effects}))
 }
 
-fn apply_sync_edits(c: &Connection, batch: &str, saved_place: bool) -> Result<()> {
-    type Edit = (String, String, Option<String>, bool, bool, bool);
+fn apply_sync_edits(c: &Connection, media: &Path, copies: &mut ConflictMedia, batch: &str, saved_place: bool) -> Result<bool> {
+    type Edit = (String, String, Option<String>, bool, bool, bool, String);
     let mut stmt = c.prepare(
         "SELECT r.entry_id,r.draft_id,r.title,r.full_content,r.complete_photos,
-                a.draft=1 AND a.private=1 AND a.rev=1
+                a.draft=1 AND a.private=1 AND a.rev=1,a.notebook_id
            FROM recovery_sync_edits r JOIN entries a ON a.id=r.draft_id
           WHERE r.batch_id=?1 AND r.rowid=(
               SELECT MAX(other.rowid) FROM recovery_sync_edits other JOIN entries d ON d.id=other.draft_id
@@ -459,12 +495,15 @@ fn apply_sync_edits(c: &Connection, batch: &str, saved_place: bool) -> Result<()
           )",
     )?;
     let edits = stmt.query_map([batch], |r| Ok((
-        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
     )))?.collect::<rusqlite::Result<Vec<Edit>>>()?;
-    for (entry, draft, title, full, photos, untouched) in edits {
+    let mut adopted = false;
+    for (entry, draft, title, full, photos, untouched, draft_book) in edits {
         if !untouched {
             continue;
         }
+        let original_book = keep_other_version(c, media, copies, batch, &entry, saved_place)?;
+        adopted = true;
         c.execute(
             "UPDATE entries SET (title,body,updated,rev,occurred_at,occurred_day,occurred_ts,
                  lat,lon,place_label,app_props,extra_props) =
@@ -472,9 +511,9 @@ fn apply_sync_edits(c: &Connection, batch: &str, saved_place: bool) -> Result<()
                  CASE WHEN ?5 THEN d.occurred_at ELSE entries.occurred_at END,
                  CASE WHEN ?5 THEN d.occurred_day ELSE entries.occurred_day END,
                  CASE WHEN ?5 THEN d.occurred_ts ELSE entries.occurred_ts END,
-                 CASE WHEN ?5 AND NOT ?6 THEN d.lat ELSE entries.lat END,
-                 CASE WHEN ?5 AND NOT ?6 THEN d.lon ELSE entries.lon END,
-                 CASE WHEN ?5 AND NOT ?6 THEN d.place_label ELSE entries.place_label END,
+                 CASE WHEN ?5 AND (NOT ?6 OR d.lat IS NOT NULL AND d.lon IS NOT NULL) THEN d.lat ELSE entries.lat END,
+                 CASE WHEN ?5 AND (NOT ?6 OR d.lat IS NOT NULL AND d.lon IS NOT NULL) THEN d.lon ELSE entries.lon END,
+                 CASE WHEN ?5 AND (NOT ?6 OR d.lat IS NOT NULL AND d.lon IS NOT NULL) THEN d.place_label ELSE entries.place_label END,
                  CASE WHEN json_type(d.extra_props,'$.share') IS NOT NULL THEN d.app_props
                       ELSE COALESCE(d.app_props,entries.app_props) END,
                  CASE WHEN d.extra_props IS NULL THEN entries.extra_props
@@ -495,8 +534,113 @@ fn apply_sync_edits(c: &Connection, batch: &str, saved_place: bool) -> Result<()
         c.execute("DELETE FROM attachments WHERE entry_id=?1", [&draft])?;
         c.execute("DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE id=?1)", [&draft])?;
         c.execute("DELETE FROM entries WHERE id=?1", [&draft])?;
+        if draft_book != original_book && sync_edit_book_name(c, &draft_book, batch)? {
+            c.execute(
+                "DELETE FROM notebooks WHERE id=?1 AND private=1 AND map=0 AND last_used IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM entries WHERE notebook_id=?1)
+                 AND NOT EXISTS(SELECT 1 FROM source_rows WHERE notebook_id=?1)",
+                [&draft_book],
+            )?;
+        }
     }
+    Ok(adopted)
+}
+
+fn sync_edit_book_name(c: &Connection, draft: &str, batch: &str) -> Result<bool> {
+    let (Some(draft), Some((_, original))) = (load_notebook(c, draft)?, parent(c, batch)?) else {
+        return Ok(false);
+    };
+    let base = format!("{} (sync edits)", NotebookDef::from_stored(&original)?.name.chars().take(50).collect::<String>());
+    Ok(draft.def.name == base ||
+        draft.def.name.strip_prefix(&base).and_then(|suffix| suffix.strip_prefix(' '))
+            .and_then(|suffix| suffix.parse::<u32>().ok()).is_some_and(|n| n >= 2))
+}
+
+/// Conflict copies own their attachments, just as copies made during a
+/// sync pass do. Drop the new paths if any part of restore rolls back.
+#[derive(Default)]
+struct ConflictMedia(Vec<PathBuf>);
+
+impl Drop for ConflictMedia {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn plan_copy_media(c: &mut Connection, batch: &str) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let attachments = {
+        let mut stmt = tx.prepare(
+            "SELECT a.id,a.kind FROM recovery_attachments a WHERE a.batch_id=?1
+             AND EXISTS(SELECT 1 FROM recovery_sync_edits e WHERE e.batch_id=a.batch_id AND e.entry_id=a.entry_id)
+             AND NOT EXISTS(SELECT 1 FROM recovery_copy_media p WHERE p.batch_id=a.batch_id AND p.original_id=a.id)",
+        )?;
+        let rows = stmt.query_map([batch], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    // Commit each chosen destination before writing its bytes. A stopped
+    // restore reuses the same destination on retry, and expiry can reclaim it.
+    for (id, kind) in attachments {
+        tx.execute("INSERT INTO recovery_copy_media VALUES(?1,?2,?3,?4)", params![batch, id, new_id(), kind])?;
+    }
+    tx.commit()?;
     Ok(())
+}
+
+fn keep_other_version(c: &Connection, media: &Path, copies: &mut ConflictMedia, batch: &str, entry: &str, saved_place: bool) -> Result<String> {
+    let (book, title, values): (String, Option<String>, Option<String>) = c.query_row(
+        "SELECT notebook_id,title,values_json FROM entries WHERE id=?1", [entry], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let copy = new_id();
+    let suffix = " (other version)";
+    let title = title.map(|t| format!("{}{suffix}", t.chars().take(MAX_TITLE - suffix.len()).collect::<String>()));
+    let mut values: Map<String, Value> = serde_json::from_str(values.as_deref().unwrap_or("{}"))?;
+    c.execute(
+        &format!("INSERT INTO entries({ENTRY})
+         SELECT ?2,notebook_id,occurred_at,occurred_day,occurred_ts,?3,?3,1,draft,(private OR ?5),?4,body,
+                NULL,lat,lon,place_label,NULL,extra_props,
+                CASE WHEN ?5 THEN json_set(COALESCE(app_props,'{{}}'),'$.on_map',json('false'),'$.saved_place_copy',1)
+                     ELSE app_props END
+           FROM entries WHERE id=?1"),
+        params![entry, copy, now_ms(), title, saved_place],
+    )?;
+    for (id, kind) in attached_of(c, "entry_id=?1", entry)? {
+        let new_attachment: String = c.query_row(
+            "SELECT copy_id FROM recovery_copy_media WHERE batch_id=?1 AND original_id=?2",
+            params![batch, id], |r| r.get(0),
+        )?;
+        for (from, to) in media_paths(&id, &kind).into_iter().zip(media_paths(&new_attachment, &kind)) {
+            let destination = media.join(to);
+            let source = media.join(&from);
+            match std::fs::metadata(&source) {
+                Ok(_) => {
+                    copies.0.push(destination.clone());
+                    std::fs::copy(source, &destination)
+                        .and_then(|_| std::fs::File::open(destination)?.sync_all())
+                        .map_err(|e| Error { code: "io", message: format!("copy retained attachment {from}: {e}") })?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(Error { code: "io", message: format!("inspect retained attachment {from}: {e}") }),
+            }
+        }
+        c.execute(
+            &format!("INSERT INTO attachments({ATTACHMENT})
+             SELECT ?2,?3,kind,field_id,ord,name,mime,width,height,bytes,created FROM attachments WHERE id=?1"),
+            params![id, new_attachment, copy],
+        )?;
+        for photos in values.values_mut().filter_map(Value::as_array_mut) {
+            for photo in photos.iter_mut().filter(|photo| photo.as_str() == Some(id.as_str())) {
+                *photo = json!(new_attachment);
+            }
+        }
+    }
+    if !values.is_empty() {
+        c.execute("UPDATE entries SET values_json=?2 WHERE id=?1", params![copy, Value::Object(values).to_string()])?;
+    }
+    index_entry(c, &copy)?;
+    Ok(book)
 }
 
 fn adopt_sync_fields(c: &Connection, batch: &str, entry: &str, draft: &str, replace_photos: bool) -> Result<()> {
@@ -571,7 +715,16 @@ fn move_sync_photos(
 }
 
 fn erase(c: &Connection, id: &str, keep_delete_effect: bool) -> Result<()> {
-    for table in ["recovery_notebooks", "recovery_entries", "recovery_attachments", "recovery_sources", "recovery_migrations", "recovery_files", "recovery_sync_edits"] {
+    let mut stmt = c.prepare("SELECT copy_id,kind FROM recovery_copy_media WHERE batch_id=?1")?;
+    let paths = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in paths {
+        let (copy, kind) = row?;
+        for path in media_paths(&copy, &kind) {
+            c.execute("INSERT OR IGNORE INTO recovery_unlink VALUES(?1)", [path])?;
+        }
+    }
+    drop(stmt);
+    for table in ["recovery_notebooks", "recovery_entries", "recovery_attachments", "recovery_sources", "recovery_migrations", "recovery_files", "recovery_sync_edits", "recovery_copy_media"] {
         c.execute(&format!("DELETE FROM {table} WHERE batch_id=?1"), [id])?;
     }
     c.execute("DELETE FROM recovery_effects WHERE batch_id=?1 AND (NOT ?2 OR action<>'delete')", params![id, keep_delete_effect])?;
@@ -602,6 +755,15 @@ pub(crate) fn purge(c: &mut Connection, media: &Path, op: &str, args: &Value) ->
         }
     };
     for id in &batches {
+        tx.execute(
+            "INSERT OR IGNORE INTO recovery_retired SELECT id,expires_at,?2 FROM recovery_batches WHERE id=?1",
+            params![id, now_ms()],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO recovery_shared_photos
+             SELECT id,entry_id FROM recovery_attachments WHERE batch_id=?1 AND kind='photo'",
+            [id],
+        )?;
         let mut stmt = tx.prepare("SELECT id,kind FROM recovery_attachments WHERE batch_id=?1")?;
         let files = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in files {

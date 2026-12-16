@@ -14,6 +14,7 @@ Future<ConversationStore> openHistoryStore({
   DeletedItemRetention Function()? retention,
 }) {
   return ServerConversationStore.open(
-    HttpTransport(), onChanged: onChanged, onInvalidated: onInvalidated, attempts: 4, keepOnFailure: true,
+    HttpTransport(requestTimeout: const Duration(seconds: 15)),
+    onChanged: onChanged, onInvalidated: onInvalidated, attempts: 4, keepOnFailure: true,
   );
 }

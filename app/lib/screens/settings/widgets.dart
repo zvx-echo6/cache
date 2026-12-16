@@ -327,9 +327,10 @@ class SwitchRow extends StatelessWidget {
 
 /// A small outlined button at the end of a row ("Set up", "Replace").
 class RowButton extends StatelessWidget {
-  const RowButton({super.key, required this.label, required this.onPressed});
+  const RowButton({super.key, required this.label, required this.onPressed, this.semanticLabel});
 
   final String label;
+  final String? semanticLabel;
   final VoidCallback? onPressed;
 
   @override
@@ -344,7 +345,7 @@ class RowButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 14),
         shape: kControlShape,
       ),
-      child: Text(label, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
+      child: Text(label, semanticsLabel: semanticLabel, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
     );
   }
 }

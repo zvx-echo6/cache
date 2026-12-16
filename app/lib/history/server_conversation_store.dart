@@ -553,9 +553,9 @@ class ServerConversationStore implements ConversationStore {
   }
 
   @override
-  List<DeletedConversation> listDeletedConversations() {
+  List<DeletedConversation> listDeletedConversations({bool includeExpired = false}) {
     final now = _now();
-    return _held.values.where((chat) => chat.expiresAt.isAfter(now)).toList()
+    return _held.values.where((chat) => includeExpired || chat.expiresAt.isAfter(now)).toList()
       ..sort((a, b) {
         final byTime = b.deletedAt.compareTo(a.deletedAt);
         return byTime != 0 ? byTime : b.id.compareTo(a.id);

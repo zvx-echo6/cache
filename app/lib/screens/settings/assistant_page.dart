@@ -26,7 +26,7 @@ class AssistantPage extends StatelessWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Delete all conversations?'),
-        content: const Text('This permanently deletes every saved chat on this device, including recently deleted chats.'),
+        content: Text('This permanently deletes every saved chat on ${linuxUi ? 'this computer' : 'this device'}, including recently deleted chats.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           TextButton(

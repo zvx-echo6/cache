@@ -71,7 +71,7 @@ abstract interface class SyncConnections implements Listenable {
   Future<void> setPaused(String id, bool paused);
   Future<void> setImportTag(String id, String tag);
   Future<void> syncAll();
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache});
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache});
 
   /// Cache's own folder picker, when the system has none to offer (a browser): opens in the page's navigator and gives the folder
   /// chosen, or null. Null here: the phone's system picker is used.
@@ -450,14 +450,15 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   }
 
   @override
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache}) async {
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async {
     final t = _targets.where((x) => x.id == id).firstOrNull;
-    if (t == null) return;
+    if (t == null) return null;
     final e = await _engine(t);
-    await e.resolve(c, keepCache: keepCache);
+    final batch = await e.resolve(c, keepCache: keepCache);
     _conflicts[id] = [for (final x in conflicts(id)) if (!(x.entryId == c.entryId && x.kind == c.kind && x.path == c.path)) x];
     notifyListeners();
     unawaited(syncAll());
+    return batch;
   }
 
   static String _clock(DateTime t) {

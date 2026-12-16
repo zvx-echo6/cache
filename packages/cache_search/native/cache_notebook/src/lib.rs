@@ -188,6 +188,7 @@ impl Notebook {
             "recovery_place_keys" => store::recovery::place_keys(c)?,
             "recovery_sync_ids" => store::recovery::sync_ids(c)?,
             "recovery_sync_entry" => store::recovery::sync_entry(c, &args)?,
+            "recovery_ack_shared_photo" => store::recovery::ack_shared_photo(c, &args)?,
             "recovery_restore" => {
                 let id = args["id"].as_str().ok_or_else(|| Error::bad("id is missing"))?;
                 store::recovery::restore(c, &media, id, || Ok(()))?

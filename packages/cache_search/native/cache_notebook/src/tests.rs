@@ -428,7 +428,8 @@ fn restore_uses_an_untouched_sync_edit_and_keeps_an_edited_draft() {
                 "body":"My own words","draft":true,"private":true,
             }));
         }
-        call(&nb, "recovery_restore", json!({"id":batch}));
+        let restored = call(&nb, "recovery_restore", json!({"id":batch}));
+        assert_eq!(restored["restored"]["with_later_edit"], !edited);
         let entry = call(&nb, "entry", json!({"id":original["id"]}));
         assert_eq!(entry["title"], if edited { "Original" } else { "New title" });
         assert_eq!(entry["body"], if edited { "Before" } else { "Outside" });
@@ -438,6 +439,8 @@ fn restore_uses_an_untouched_sync_edit_and_keeps_an_edited_draft() {
             assert_eq!(call(&nb, "entry", json!({"id":draft["id"]}))["body"], "My own words");
         } else {
             assert_eq!(entry["sync_extras"], json!({"share":["custom: edit"]}));
+            let earlier = call(&nb, "search", json!({"query":"Before"}));
+            assert_eq!(earlier["hits"][0]["entry"]["title"], "Original (other version)");
             assert_eq!(err(&nb, "entry", json!({"id":draft["id"]})).code, "not_found");
             assert_eq!(call(&nb, "entry", json!({"id":older.unwrap()["id"]}))["body"], "Different outside version");
         }
@@ -463,7 +466,10 @@ fn delayed_shortcut_capture_is_retained_for_restore() {
 
 #[test]
 fn a_sync_edit_in_a_separate_draft_notebook_restores_fields_and_keeps_retained_photos() {
-    let (nb, _tmp) = notebook("recovery-sync-fields");
+    let (nb, tmp) = notebook("recovery-sync-fields");
+    std::fs::create_dir_all(tmp.0.join("photos")).unwrap();
+    std::fs::write(tmp.0.join("photos/retained.jpg"), b"earlier photo").unwrap();
+    std::fs::write(tmp.0.join("photos/arrived.jpg"), b"later photo").unwrap();
     let when = "2026-10-27T16:12:00-06:00";
     let book = call(&nb, "notebook_save", json!({
         "template":"log","def":{"name":"Log","fields":[
@@ -476,12 +482,12 @@ fn a_sync_edit_in_a_separate_draft_notebook_restores_fields_and_keeps_retained_p
         ]},
     }));
     let original = call(&nb, "entry_save", json!({
-        "notebook_id":book["id"],"occurred_at":when,"values":{"f2":1,"f3":["retained"]},
+        "notebook_id":book["id"],"occurred_at":when,"body":"Earlier body","values":{"f2":1,"f3":["retained"]},
     }));
     let delete = call(&nb, "notebook_delete", json!({"id":book["id"]}));
     let batch = &delete["batch"]["id"];
     let copies = call(&nb, "notebook_save", json!({
-        "template":"log","private":true,"def":{"name":"Log (sync edits)","fields":[
+        "template":"log","private":true,"map":false,"def":{"name":"Log (sync edits)","fields":[
             {"label":"Level","type":"number"},{"label":"Picture","type":"photo"}
         ]},
     }));
@@ -493,6 +499,73 @@ fn a_sync_edit_in_a_separate_draft_notebook_restores_fields_and_keeps_retained_p
     call(&nb, "recovery_restore", json!({"id":batch}));
     assert_eq!(call(&nb, "entry", json!({"id":original["id"]}))["values"], json!({"f2":2,"f3":["retained","arrived"]}));
     assert_eq!(err(&nb, "entry", json!({"id":"outside-draft"})).code, "not_found");
+    assert_eq!(err(&nb, "notebook", json!({"id":copies["id"]})).code, "not_found");
+    let earlier = call(&nb, "search", json!({"query":"Earlier body"}))["hits"][0]["entry"].clone();
+    let copy_photo = earlier["values"]["f3"][0].as_str().unwrap();
+    assert_ne!(copy_photo, "retained");
+    assert_eq!(std::fs::read(tmp.0.join(format!("photos/{copy_photo}.jpg"))).unwrap(), b"earlier photo");
+    call(&nb, "entry_delete_permanent", json!({"id":original["id"]}));
+    assert_eq!(std::fs::read(tmp.0.join(format!("photos/{copy_photo}.jpg"))).unwrap(), b"earlier photo");
+}
+
+#[test]
+fn copying_a_complete_sync_edit_keeps_both_photo_versions_and_rolls_back_on_failure() {
+    let (nb, tmp) = notebook("recovery-complete-sync-photos");
+    let media = tmp.0.join("photos");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("old.jpg"), b"original").unwrap();
+    std::fs::write(media.join("new.jpg"), b"later").unwrap();
+    let book = journal_id(&nb);
+    let when = "2026-10-27T16:12:00-06:00";
+    call(&nb, "entry_save", json!({"id":"original","notebook_id":book,"occurred_at":when,
+        "title":"Original","body":"Original words","photos":[{"id":"old"}]}));
+    let batch = call(&nb, "entry_delete", json!({"id":"original"}))["batch"]["id"].clone();
+    call(&nb, "entry_save", json!({"id":"draft","notebook_id":book,"occurred_at":when,
+        "title":"Later","body":"Later words","draft":true,"private":true,"photos":[{"id":"new"}],
+        "held_sync_edit":{"batch_id":batch,"id":"original","title":"Later","full_content":true,"complete_photos":true}}));
+    nb.raw_sql("CREATE TRIGGER interrupted_copy BEFORE INSERT ON attachments WHEN NEW.id NOT IN ('old','new')
+                BEGIN SELECT RAISE(ABORT,'interrupted copy'); END;").unwrap();
+    assert!(nb.call("recovery_restore", Some(&json!({"id":batch}).to_string())).is_err());
+    assert_eq!(std::fs::read_dir(&media).unwrap().count(), 2);
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"][0]["id"], batch);
+    let pending: String = nb.with_conn(|c| Ok(c.query_row("SELECT copy_id FROM recovery_copy_media", [], |r| r.get(0))?)).unwrap();
+    std::fs::write(media.join(format!("{pending}.jpg")), b"interrupted copy").unwrap();
+    nb.raw_sql("DROP TRIGGER interrupted_copy;").unwrap();
+    drop(nb);
+    let nb = Notebook::new(cfg(&tmp.0));
+    call(&nb, "recovery_restore", json!({"id":batch}));
+
+    let restored = call(&nb, "entry", json!({"id":"original"}));
+    assert_eq!(restored["photos"][0]["id"], "new");
+    let copy = call(&nb, "search", json!({"query":"Original"}))["hits"][0]["entry"].clone();
+    assert_eq!(copy["title"], "Original (other version)");
+    assert_eq!(copy["photos"][0]["id"], pending);
+    let copy_photo = media.join(format!("{}.jpg", copy["photos"][0]["id"].as_str().unwrap()));
+    assert_eq!(std::fs::read(copy_photo).unwrap(), b"original");
+    assert_eq!(std::fs::read(media.join("new.jpg")).unwrap(), b"later");
+    assert!(!media.join("old.jpg").exists());
+}
+
+#[test]
+fn expiry_removes_media_staged_by_an_interrupted_restore() {
+    let (nb, tmp) = notebook("expiry-staged-media");
+    let media = tmp.0.join("photos");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("old.jpg"), b"original").unwrap();
+    std::fs::write(media.join("staged.jpg"), b"partial copy").unwrap();
+    let book = journal_id(&nb);
+    call(&nb, "entry_save", json!({"id":"original","notebook_id":book,
+        "occurred_at":"2026-10-27T16:12:00-06:00","photos":[{"id":"old"}]}));
+    call(&nb, "entry_delete", json!({"id":"original"}));
+    nb.raw_sql(
+        "INSERT INTO recovery_copy_media SELECT id,'old','staged','photo' FROM recovery_batches;
+         UPDATE recovery_batches SET expires_at=0;",
+    ).unwrap();
+    drop(nb);
+    let nb = Notebook::new(cfg(&tmp.0));
+    assert_eq!(call(&nb, "recovery_purge_expired", json!({}))["purged"], 1);
+    assert!(!media.join("old.jpg").exists());
+    assert!(!media.join("staged.jpg").exists());
 }
 
 #[test]
@@ -539,6 +612,10 @@ fn recovery_preserves_media_and_refuses_missing_files_and_expired_batches() {
     assert_eq!(err(&nb, "recovery_restore", json!({"id":batch["id"]})).code, "expired");
     assert_eq!(call(&nb, "recovery_purge_expired", json!({}))["purged"], 1);
     assert!(!file.exists());
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":batch["id"]})).code, "expired");
+    drop(nb);
+    let nb = Notebook::new(cfg(&t.0));
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":batch["id"]})).code, "expired");
 }
 
 #[test]
@@ -555,11 +632,13 @@ fn a_failed_purge_unlink_retries_after_reopening() {
     std::fs::create_dir(&file).unwrap();
     assert_eq!(call(&nb, "recovery_purge", json!({"id":batch["id"]})), json!({"purged":1,"files_pending":1}));
     assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+    assert_eq!(call(&nb, "recovery_list", json!({}))["files_pending"], 1);
     std::fs::remove_dir(&file).unwrap();
     std::fs::write(&file, b"original data").unwrap();
     drop(nb);
     let nb = Notebook::new(cfg(&t.0));
     assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+    assert_eq!(call(&nb, "recovery_list", json!({}))["files_pending"], 0);
     assert!(!file.exists());
 }
 

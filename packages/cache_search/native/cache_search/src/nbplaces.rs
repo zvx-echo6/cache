@@ -349,6 +349,12 @@ impl Ext {
                         }
                     }
                 }
+                if matches!(external, ExternalPart::Place(_)) && out["restored"]["with_later_edit"] == true {
+                    if let Err(error) = self.sync_places() {
+                        self.places_synced.store(false, Ordering::SeqCst);
+                        eprintln!("cache_search: restored place will sync again: {}", error.message);
+                    }
+                }
             }
             Err(e) if e.code == ErrorCode::Conflict => self.nb()?.cancel_restore(id).map_err(nb_err)?,
             Err(_) => {}

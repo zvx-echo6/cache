@@ -94,10 +94,12 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     required this.mediaDir,
     AppFs? fs,
     this.retention,
+    this.refreshRetention,
     this.captureRecoveryEffects,
     this.capturePendingRecoveryEffect,
     this.applyRecoveryEffect,
     this.reloadRecoveryPreferences,
+    this.sharedDelete,
   }) : _fsOverride = fs;
 
   final AppFs? _fsOverride;
@@ -107,6 +109,8 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
 
   final NotebookBackend backend;
   final DeletedItemRetention Function()? retention;
+  final Future<void> Function()? refreshRetention;
+  final bool Function(Notebook, NbEntry?)? sharedDelete;
   final Future<Map<String, dynamic>?> Function(String op, String id)? captureRecoveryEffects;
   final Future<Map<String, dynamic>> Function(String notebookId)? capturePendingRecoveryEffect;
   final Future<void> Function(Map payload, bool restore)? applyRecoveryEffect;
@@ -198,6 +202,15 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
 
   /// After every change that went through.
   VoidCallback? onChanged;
+
+  Future<int> retentionDays() async {
+    try {
+      await refreshRetention?.call();
+    } catch (error) {
+      logError('Notebook recovery retention could not be refreshed', error: error);
+    }
+    return (retention?.call() ?? DeletedItemRetention.defaultValue).days;
+  }
 
   /// Private notebooks included in sync and sharing; null where there is no sync.
   PrivateSharing? privateSharing;
@@ -393,19 +406,6 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
             if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
             if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},
           })));
-
-  final Set<String> _hidden = {};
-
-  /// Entries deleted with an Undo still on screen: the lists leave them out until the delete is done or undone.
-  bool isHidden(String entryId) => _hidden.contains(entryId);
-
-  void hide(String entryId) {
-    if (_hidden.add(entryId)) notifyListeners();
-  }
-
-  void unhide(String entryId) {
-    if (_hidden.remove(entryId)) notifyListeners();
-  }
 
   @override
   Future<void> deleteEntry(String id) async {

@@ -202,11 +202,11 @@ class MemoryConversationStore implements ConversationStore {
   }
 
   @override
-  List<DeletedConversation> listDeletedConversations() {
+  List<DeletedConversation> listDeletedConversations({bool includeExpired = false}) {
     final now = _now();
     return [
       for (final r in _rows.values)
-        if (r.deletion case final deletion? when deletion.expiresAt.isAfter(now)) deletion,
+        if (r.deletion case final deletion? when includeExpired || deletion.expiresAt.isAfter(now)) deletion,
     ]..sort((a, b) {
         final byTime = b.deletedAt.compareTo(a.deletedAt);
         return byTime != 0 ? byTime : b.id.compareTo(a.id);

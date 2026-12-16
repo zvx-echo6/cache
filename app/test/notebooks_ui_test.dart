@@ -10,6 +10,7 @@ import 'package:cache/notebook/templates.dart';
 import 'package:cache/screens/notebooks/notebook_editor.dart';
 import 'package:cache/screens/notebooks/notebook_screen.dart';
 import 'package:cache/screens/notebooks/notebooks_screen.dart';
+import 'package:cache/screens/notebooks/quick_add_sheet.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -210,6 +211,80 @@ void main() {
     await tester.pump(const Duration(seconds: 7));
     await tester.pumpAndSettle();
     expect(r.store.entries, isEmpty);
+    expect(r.store.recovery, hasLength(1));
+  });
+
+  testWidgets('rapid swipes keep both exact recovery batches and a failed save keeps the row', (tester) async {
+    final r = _Rig();
+    await r.nb.start();
+    final book = r.nb.journal!;
+    for (final name in ['First', 'Second', 'Failed']) {
+      await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-28T09:00:00-06:00', title: name);
+    }
+    await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+    await tester.drag(find.text('First'), const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    await tester.drag(find.text('Second'), const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    expect(r.store.recovery.values.map((item) => item.summary['title']).toSet(), {'First', 'Second'});
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(find.text('First'), findsOneWidget);
+    expect(find.text('Second'), findsNothing);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(find.text('Second'), findsOneWidget);
+
+    r.store.failNext = 'no_space';
+    await tester.drag(find.text('Failed'), const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Failed'), findsOneWidget);
+    expect(find.text('Could not delete entry (failed)'), findsOneWidget);
+    expect(r.store.recovery, isEmpty);
+  });
+
+  testWidgets('the entry editor and quick editor both save recovery before closing', (tester) async {
+    final r = _Rig();
+    await r.nb.start();
+    final journal = r.nb.journal!;
+    final entry = await r.nb.saveEntry(notebookId: journal.id, occurredAt: '2026-10-28T09:00:00-06:00', title: 'Editable');
+    await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: journal.id));
+    await tester.tap(find.text('Editable'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('editor-menu')));
+    await tester.pumpAndSettle();
+    r.store.failNext = 'no_space';
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('editor-menu')), findsOneWidget);
+    expect(r.store.entries, hasLength(1));
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('editor-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(r.store.recovery.values.single.summary['object_id'], entry.id);
+    expect(find.byKey(const ValueKey('editor-menu')), findsNothing);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+
+    final log = await r.generator();
+    final saved = (await r.nb.entries(log.id)).single;
+    await r.pump(tester, Builder(builder: (context) => Scaffold(body: TextButton(
+      onPressed: () => showQuickAdd(context, notebook: r.nb, log: log, places: _places, entry: saved),
+      child: const Text('Edit log entry'),
+    ))));
+    await tester.tap(find.text('Edit log entry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('quick-delete')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('quick-delete')), findsNothing);
+    expect(r.store.recovery.values.single.summary['object_id'], saved.id);
+    expect(find.text('Entry deleted'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(await r.nb.entry(saved.id), isNotNull);
   });
 
   testWidgets('a Notes entry shows its checklist (Markdown) and documents; the row counts them', (tester) async {
@@ -305,7 +380,14 @@ void main() {
   testWidgets('deleting a notebook asks once, with its entry count', (tester) async {
     final r = _Rig();
     final g = await r.generator();
-    await r.pump(tester, NotebooksScreen(deps: r.deps, templates: _templates()));
+    final directory = Directory.systemTemp.createTempSync('notebook-restore-layout');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final layout = LayoutState(settingsDirOverride: directory);
+    addTearDown(layout.dispose);
+    await tester.runAsync(layout.init);
+    layout.addShortcut(Shortcut.notebook(id: g.id, name: g.name, log: g.isLog));
+    final before = layout.shortcutsJson;
+    await r.pump(tester, NotebooksScreen(deps: NotebookDeps(notebook: r.nb, places: _places, layout: layout), templates: _templates()));
     await tester.tap(find.byKey(ValueKey('notebook-${g.id}')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('notebook-menu')));
@@ -313,12 +395,19 @@ void main() {
     expect(find.text('Show on map'), findsNothing, reason: 'no entries with places');
     await tester.tap(find.text('Delete notebook'));
     await tester.pumpAndSettle();
-    expect(find.text("Delete Generator test and its 1 entry? This can't be undone."), findsOneWidget);
+    expect(find.text('Delete Generator test and its 1 entry? You can restore it from Settings → Storage for 30 days.'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('confirm-delete')));
     await tester.pumpAndSettle();
     expect(r.nb.notebook(g.id), isNull);
     expect(r.store.entries, isEmpty);
+    expect(layout.shortcutsJson, isEmpty);
     expect(find.text('Journal'), findsOneWidget);
+    expect(find.text('Notebook deleted'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(r.nb.notebook(g.id), isNotNull);
+    expect(r.store.entries, hasLength(1));
+    expect(layout.shortcutsJson, before);
   });
 
   test('My layers are the notebooks with places, by their own names; pins carry their entry', () async {

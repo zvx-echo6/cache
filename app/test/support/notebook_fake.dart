@@ -16,6 +16,9 @@ class FakeNotebookBackend implements NotebookBackend {
   final List<Map<String, dynamic>> notebooks = [];
   final List<Map<String, dynamic>> entries = [];
   final List<String> calls = [];
+  final recovery = <String, ({Map<String, dynamic> summary, Map<String, dynamic> book, List<Map<String, dynamic>> entries})>{};
+  int filesPending = 0;
+  int Function() recoveryNow = () => DateTime.now().millisecondsSinceEpoch;
 
   /// When set, the fake does what the core does with photo files: an entry that no longer names a photo (or is deleted) takes the
   /// photo's files (`photos/<id>.jpg`, `thumbs/<id>.jpg`) with it, and a photo id belongs to the entry that saved it last.
@@ -42,11 +45,15 @@ class FakeNotebookBackend implements NotebookBackend {
         'notebooks' => {'notebooks': [for (final n in _ordered()) _nbJson(n)]},
         'notebook' => _nbJson(_nb(a['id'] as String)),
         'notebook_save' => _nbJson(_save(a)),
-        'notebook_delete' || 'notebook_delete_permanent' => _deleteNb(a['id'] as String),
+        'notebook_delete_permanent' => _deleteNb(a['id'] as String),
         'entries' => {'entries': _page(_entriesOf(_nb(a['notebook_id'] as String)['id'] as String), a['limit'] as int?)},
         'entry' => _entryJson(_entry(a['id'] as String)),
         'entry_save' => _entryJson(_saveEntry(a)),
-        'entry_delete' || 'entry_delete_permanent' => _deleteEntry(a['id'] as String),
+        'entry_delete_permanent' => _deleteEntry(a['id'] as String),
+        'entry_delete' || 'notebook_delete' || 'place_delete' => _hold(op, a),
+        'recovery_list' => {'batches': [for (final row in recovery.values) row.summary], 'files_pending': filesPending},
+        'recovery_restore' => _restore(a['id'] as String),
+        'recovery_purge_all' || 'recovery_purge_expired' => _purge(expired: op == 'recovery_purge_expired'),
         'search' => _search(a),
         'pins' => {
             'entries': [
@@ -63,6 +70,63 @@ class FakeNotebookBackend implements NotebookBackend {
         'source_rows' => {'rows': sourceRows},
         _ => throw CacheSearchException('unsupported', 'unknown notebook op $op'),
       };
+
+  Map<String, dynamic> _hold(String op, Map<String, dynamic> args) {
+    final id = args['id'] as String;
+    final whole = op == 'notebook_delete';
+    final entry = whole ? null : op == 'place_delete'
+        ? entries.firstWhere((e) => (e['place'] as Map?)?['key'] == id)
+        : _entry(id);
+    final book = _nb(whole ? id : entry!['notebook_id'] as String);
+    final bookId = book['id'];
+    final contents = whole ? entries.where((e) => e['notebook_id'] == bookId).toList() : [entry!];
+    final now = recoveryNow();
+    final batch = <String, dynamic>{
+      'id': 'batch-${++_ids}',
+      'object_id': entry?['id'] ?? id,
+      'kind': whole ? 'notebook' : book['saved_places'] == true ? 'place' : 'entry',
+      'title': whole ? book['def']['name'] : entry!['title'] ?? '',
+      'parent_id': whole ? null : bookId,
+      'parent_title': whole || book['private'] == true ? null : book['def']['name'],
+      'private': book['private'] == true || entry?['private'] == true,
+      'deleted_at': now,
+      'expires_at': now + (args['retention_days'] as int? ?? 30) * Duration.millisecondsPerDay,
+      'entry_count': contents.length,
+      'bytes': 2048,
+    };
+    entries.removeWhere(contents.contains);
+    if (whole) notebooks.remove(book);
+    recovery[batch['id'] as String] = (summary: batch, book: book, entries: contents);
+    return {'batch': batch, 'deleted': id, 'entries': contents.length};
+  }
+
+  Map<String, dynamic> _restore(String id) {
+    final batch = recovery[id];
+    if (batch == null) throw const CacheSearchException('not_found', 'The recovery batch is gone');
+    if ((batch.summary['expires_at'] as int) <= recoveryNow()) {
+      throw const CacheSearchException('expired', 'The recovery deadline has passed');
+    }
+    if (batch.entries.any((held) => entries.any((entry) => entry['id'] == held['id']))) {
+      throw const CacheSearchException('conflict', 'An original entry ID is already in use');
+    }
+    if (!notebooks.any((b) => b['id'] == batch.book['id'])) notebooks.add(batch.book);
+    entries.addAll(batch.entries);
+    recovery.remove(id);
+    return {'restored': batch.summary};
+  }
+
+  Map<String, dynamic> _purge({required bool expired}) {
+    final ids = [
+      for (final item in recovery.entries)
+        if (!expired || (item.value.summary['expires_at'] as int) <= recoveryNow()) item.key,
+    ];
+    for (final id in ids) {
+      for (final entry in recovery.remove(id)!.entries) {
+        _dropPhotos(_photoIds(entry));
+      }
+    }
+    return {'purged': ids.length, 'files_pending': filesPending};
+  }
 
   /// Like the core: `entries` answers at most `limit` entries (1000 when the call gives none), and never more than [entryCap] when
   /// that is set (a page, a limit or a timeout: whatever stops a read short).

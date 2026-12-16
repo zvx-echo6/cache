@@ -13,6 +13,7 @@ class DeletedNotebookBatch {
         title = json['title'] as String,
         parentTitle = json['parent_title'] as String?,
         private = json['private'] as bool,
+        withLaterEdit = json['with_later_edit'] == true,
         deletedAt = DateTime.fromMillisecondsSinceEpoch(json['deleted_at'] as int, isUtc: true),
         expiresAt = DateTime.fromMillisecondsSinceEpoch(json['expires_at'] as int, isUtc: true),
         entryCount = json['entry_count'] as int,
@@ -21,6 +22,7 @@ class DeletedNotebookBatch {
   final String id, kind, objectId, title;
   final String? parentId, parentTitle;
   final bool private;
+  final bool withLaterEdit;
   final DateTime deletedAt, expiresAt;
   final int entryCount, bytes;
 }
@@ -30,16 +32,26 @@ class DeletedNotebookBatch {
 mixin NotebookRecovery {
   Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args);
 
-  Future<({Set<String> entries, Set<String> notebooks, Set<String> attachments})> heldSyncIds() async {
+  Future<({Set<String> entries, Set<String> notebooks, Set<String> attachments, Map<String, String> sharedPhotos, Map<String, Notebook> heldBooks})> heldSyncIds() async {
     final ids = await recoveryCall('recovery_sync_ids', const {});
     Set<String> getIds(String key) => (ids[key] as List? ?? const []).cast<String>().toSet();
-    return (entries: getIds('entries'), notebooks: getIds('notebooks'), attachments: getIds('attachments'));
+    final books = (ids['notebook_defs'] as List? ?? const []).cast<Map>().map(Notebook.fromJson);
+    return (
+      entries: getIds('entries'), notebooks: getIds('notebooks'), attachments: getIds('attachments'),
+      sharedPhotos: (ids['shared_photos'] as Map? ?? const {}).cast<String, String>(),
+      heldBooks: {for (final book in books) book.name: book},
+    );
   }
 
-  Future<({String batchId, Notebook book, NbEntry entry})?> heldSyncEntry(String id) async {
+  Future<({String batchId, Notebook book, NbEntry entry, DateTime? expiresAt})?> heldSyncEntry(String id) async {
     final row = await recoveryCall('recovery_sync_entry', {'id': id});
     if (row['entry'] is! Map) return null;
-    return (batchId: row['batch_id'] as String, book: Notebook.fromJson(row['notebook'] as Map), entry: NbEntry.fromJson(row['entry'] as Map));
+    return (
+      batchId: row['batch_id'] as String,
+      book: Notebook.fromJson(row['notebook'] as Map),
+      entry: NbEntry.fromJson(row['entry'] as Map),
+      expiresAt: row['expires_at'] is int ? DateTime.fromMillisecondsSinceEpoch(row['expires_at'] as int, isUtc: true) : null,
+    );
   }
 
   Future<DeletedNotebookBatch> deleteEntryToBatch(String id) => _deleteToBatch('entry_delete', id);
@@ -49,10 +61,16 @@ mixin NotebookRecovery {
   Future<DeletedNotebookBatch> _deleteToBatch(String op, String id) async =>
       DeletedNotebookBatch.fromJson((await recoveryCall(op, {'id': id}))['batch'] as Map);
 
-  Future<List<DeletedNotebookBatch>> listDeletedBatches() async => [
-    for (final json in (await recoveryCall('recovery_list', const {}))['batches'] as List)
-      DeletedNotebookBatch.fromJson(json as Map),
-  ];
+  Future<List<DeletedNotebookBatch>> listDeletedBatches() async => (await deletedBatchStatus()).batches;
+
+  Future<({List<DeletedNotebookBatch> batches, bool filesPending, DateTime? serverNow})> deletedBatchStatus() async {
+    final result = await recoveryCall('recovery_list', const {});
+    return (
+      batches: [for (final json in result['batches'] as List) DeletedNotebookBatch.fromJson(json as Map)],
+      filesPending: (result['files_pending'] as int? ?? 0) > 0,
+      serverNow: result['server_now'] is int ? DateTime.fromMillisecondsSinceEpoch(result['server_now'] as int, isUtc: true) : null,
+    );
+  }
 
   /// A conflict or expired deadline is reported by the core as a
   /// CacheSearchException with a specific reason. The batch remains held.

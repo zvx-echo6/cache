@@ -62,6 +62,15 @@ fn main() {
         }
         let reply = match op.as_str() {
             "fs.cleanupTemps" => json!({"id": id, "ok": true, "result": {"bytes": 0}}),
+            "recovery.expiryStatus" | "recovery.sweep" => {
+                let due = std::env::var_os("CACHE_APP_SUPPORT").map(PathBuf::from).map(|p| p.join("fixture-expired"));
+                if op == "recovery.sweep" {
+                    if let Some(path) = &due {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                json!({"id": id, "ok": true, "result": {"has_due": due.is_some_and(|p| p.exists())}})
+            }
             "version" => json!({"id": id, "ok": true, "result": "fake-1"}),
             "status" => match std::env::var("FAKE_STATUS") {
                 Ok(t) => json!({"id": id, "ok": true, "result": serde_json::from_str::<Value>(&t).unwrap()}),

@@ -378,9 +378,10 @@ class AskModule {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'This deletes ${_app.models.isEmpty ? '' : 'the model${chats > 0 ? ' and ' : ''}'}'
-              '${chats > 0 ? '$chats saved ${chats == 1 ? 'conversation' : 'conversations'}, including any recently deleted chats,' : ''}'
-              ' from this device. Ask stays off. This cannot be undone.',
+              'This permanently deletes ${_app.models.isEmpty ? '' : 'the model${chats > 0 ? ' and ' : ''}'}'
+              '${chats > 0 ? '$chats saved ${chats == 1 ? 'conversation' : 'conversations'}' : ''}'
+              ' from ${plat.isWeb ? 'this computer' : 'this device'}. '
+              '${chats > 0 ? 'Recently deleted chats are deleted too. ' : ''}Ask stays off.',
               key: const ValueKey('ask-delete-confirm'),
             ),
             if (bytes > 0) ...[

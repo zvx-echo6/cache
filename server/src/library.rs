@@ -1085,6 +1085,7 @@ impl Library {
             "regions": kind(&[support.join("regions"), support.join("layers")]),
             "videos": kind(&[docs.join("videos")]),
             "notebooks": kind(&[support.join("notebook-share"), support.join("notebook")]),
+            "history": kind(&[support.join("history")]),
         }})
     }
 
@@ -1137,24 +1138,33 @@ impl Library {
     /// The HTTP path includes the helper's Dart-owned writer and reader leases.
     /// Test the download guard before invoking either recovery implementation.
     pub async fn cleanup_all(self: &Arc<Self>, delete: bool) -> Result<Value, ApiErr> {
-        if delete && self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|j| matches!(j.state, State::Queued | State::Running)) {
-            return Err(api_err(409, "busy", "Wait for the downloads to finish, then clean up."));
-        }
-        let dart = if let Some(helper) = &self.helper {
+        if delete { self.cleanup_ready()?; }
+        let before = delete.then(|| (self.free)(&self.data)).flatten();
+        let (dart, has_due) = if let Some(helper) = &self.helper {
             let reply = helper.call("fs.cleanupTemps", json!({"delete": delete})).await.map_err(|e| api_err(502, "cleanup_failed", e.to_string()))?;
             if reply["ok"] != true { return Err(api_err(502, "cleanup_failed", "The helper could not check temporary files.")); }
-            reply["result"]["bytes"].as_u64().ok_or_else(|| api_err(502, "cleanup_failed", "The helper did not return a cleanup size."))?
-        } else { 0 };
+            let bytes = reply["result"]["bytes"].as_u64().ok_or_else(|| api_err(502, "cleanup_failed", "The helper did not return a cleanup size."))?;
+            if delete { self.cleanup_ready()?; }
+            let op = if delete { "recovery.sweep" } else { "recovery.expiryStatus" };
+            let recovery = helper.call(op, json!({})).await.map_err(|e| api_err(502, "cleanup_failed", e.to_string()))?;
+            if recovery["ok"] != true {
+                return Err(api_err(502, "cleanup_failed", "Recently deleted items could not be checked. Clean up will retry."));
+            }
+            (bytes, recovery["result"]["has_due"] == true)
+        } else { (0, false) };
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
             let native = me.stranded(delete).map_err(|e| api_err(500, "cleanup_failed", e.to_string()))?;
             if delete {
                 let mut result = me.cleanup()?;
-                result["freed"] = json!(result["freed"].as_u64().unwrap_or(0) + native + dart);
+                let leftovers = result["freed"].as_u64().unwrap_or(0) + native + dart;
+                let measured = before.zip((me.free)(&me.data)).map_or(0, |(before, after)| after.saturating_sub(before));
+                result["freed"] = json!(leftovers.max(measured));
                 Ok(result)
             } else {
                 let mut result = me.cleanup_bytes();
                 result["bytes"] = json!(result["bytes"].as_u64().unwrap_or(0) + native + dart);
+                if has_due { result["has_due"] = json!(true); }
                 Ok(result)
             }
         }).await.map_err(|e| api_err(500, "cleanup_failed", e.to_string()))?
@@ -1163,10 +1173,7 @@ impl Library {
     /// `POST /api/library/cleanup`: removes the leftovers and tells the bytes freed. Waits (409) while a download is queued or running,
     /// as the phone's Clean up does.
     pub fn cleanup(&self) -> Result<Value, ApiErr> {
-        let busy = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|j| matches!(j.state, State::Queued | State::Running));
-        if busy {
-            return Err(api_err(409, "busy", "Wait for the downloads to finish, then clean up."));
-        }
+        self.cleanup_ready()?;
         let mut freed = 0;
         for p in self.leftovers() {
             let n = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
@@ -1176,6 +1183,13 @@ impl Library {
         }
         self.log.add(crate::applog::Level::Standard, "CLEANUP", &format!("Clean up freed {freed} bytes"));
         Ok(json!({"freed": freed}))
+    }
+
+    fn cleanup_ready(&self) -> Result<(), ApiErr> {
+        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|j| matches!(j.state, State::Queued | State::Running)) {
+            return Err(api_err(409, "busy", "Wait for the downloads to finish, then clean up."));
+        }
+        Ok(())
     }
 
     /// `POST /api/library/rescan`: the core reads the library folders again. The number of sources it now has.

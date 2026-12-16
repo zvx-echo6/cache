@@ -475,6 +475,7 @@ void main() {
       s.create(title: 'Old chat');
       final chat = make(s, ScriptedBackend([(_) => say('Hi.')]), BatchSearch([[]]));
       final wipe = chat.deleteAllConversations();
+      expect(chat.deleteAllConversations(), same(wipe));
       expect(chat.canSend, isFalse);
       await chat.send('Sent during the wipe');
       s.finishWipe.complete();

@@ -310,14 +310,15 @@ class FolderConnections implements OpHandler {
     unawaited(syncAll());
   }
 
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache}) async {
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async {
     final t = target(id);
-    if (t == null) return;
+    if (t == null) return null;
     await store.reload();
     final e = await _engine(t);
-    await e.resolve(c, keepCache: keepCache);
+    final batch = await e.resolve(c, keepCache: keepCache);
     _conflicts[id] = [for (final x in conflicts(id)) if (!(x.entryId == c.entryId && x.kind == c.kind && x.path == c.path)) x];
     unawaited(syncAll());
+    return batch;
   }
 
   // ---- the ops ----
@@ -369,8 +370,7 @@ class FolderConnections implements OpHandler {
       case 'nbfolders.resolve':
         final kind = ConflictKind.values.where((k) => k.name == a['kind']).firstOrNull;
         if (kind == null) throw const CacheSearchException('bad_args', 'kind is needed');
-        await resolve(id(), SyncConflict(entryId: '${a['entry']}', kind: kind, title: '${a['title'] ?? ''}', path: '${a['path'] ?? ''}'), keepCache: a['keep_cache'] == true);
-        return null;
+        return resolve(id(), SyncConflict(entryId: '${a['entry']}', kind: kind, title: '${a['title'] ?? ''}', path: '${a['path'] ?? ''}'), keepCache: a['keep_cache'] == true);
     }
     throw CacheSearchException('unsupported', 'unknown op $op');
   }

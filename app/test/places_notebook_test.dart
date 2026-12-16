@@ -349,7 +349,7 @@ void main() {
       expect(props['on_map'], isFalse);
     });
 
-    testWidgets('Delete place asks first, then the place, its weather switch and its alert rule go', (tester) async {
+    testWidgets('Delete place saves recovery and Undo restores the place, watch and alert rule', (tester) async {
       final r = _Rig();
       final book = await r.saved();
       final e = await r.place(book, 'Cabin', 44.1, -115.2);
@@ -361,17 +361,31 @@ void main() {
       await tester.dragUntilVisible(find.byKey(const ValueKey('place-delete')), find.byType(ListView), const Offset(0, -300));
       await tester.tap(find.byKey(const ValueKey('place-delete')));
       await tester.pumpAndSettle();
-      expect(find.text('Delete Cabin?'), findsOneWidget);
-      await tester.tap(find.text('Cancel'));
-      await tester.pumpAndSettle();
-      expect(r.store.entries.any((x) => x['id'] == e.id), isTrue);
-      await tester.tap(find.byKey(const ValueKey('place-delete')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('confirm-delete-place')));
-      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
       expect(r.store.entries.any((x) => x['id'] == e.id), isFalse);
       expect(r.watched.contains('place:cabin'), isFalse);
       expect(r.alerts.ruleFor('place:cabin'), PlaceAlertRule.same);
+      expect(find.text('Saved place deleted'), findsOneWidget);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(r.store.entries.any((x) => x['id'] == e.id), isTrue);
+      expect(r.watched.contains('place:cabin'), isTrue);
+      expect(r.alerts.ruleFor('place:cabin').mode, PlaceAlertMode.off);
+    });
+
+    testWidgets('the Places list swipe saves recovery without a dialog', (tester) async {
+      final r = _Rig();
+      final book = await r.saved();
+      final entry = await r.place(book, 'Cabin', 44.1, -115.2);
+      await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+      await tester.drag(find.text('Cabin'), const Offset(-600, 0));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Cabin'), findsNothing);
+      expect(r.store.recovery.values.single.summary['object_id'], entry.id);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(find.text('Cabin'), findsOneWidget);
     });
 
     testWidgets('another Places notebook has no weather row and can be renamed or deleted', (tester) async {

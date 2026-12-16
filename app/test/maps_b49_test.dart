@@ -15,6 +15,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
+import 'support/notebook_fake.dart';
+
+class _RecoveredPlaces extends FakeBackend {
+  _RecoveredPlaces(this.notebook);
+
+  final FakeNotebookBackend notebook;
+
+  @override
+  Future<List<SavedPlaceRecord>> savedPlaces() async => [
+    for (final row in notebook.entries)
+      if (row['place'] case final Map place)
+        SavedPlaceRecord(key: place['key'] as String, name: row['title'] as String, lat: place['lat'] as double, lon: place['lon'] as double),
+  ];
+}
 
 class _NoSource implements PositionSource {
   @override
@@ -83,6 +97,32 @@ void main() {
   group('the place card', () {
     const notebookPlace = MapPlace(id: 'notebook:e1', type: 'place', name: 'Hot spring', kind: 'Places', address: 'Off Hwy 30', lat: 42.6, lon: -113.4, matched: '');
     const found = MapPlace(id: 'place:osm:n4', type: 'place', name: 'Cassia Regional Hospital', kind: 'Hospital', address: 'Burley', lat: 42.5, lon: -113.5, matched: 'name');
+
+    testWidgets('removing a saved place on the map commits recovery and Undo restores the card', (tester) async {
+      final core = FakeNotebookBackend();
+      final notebook = fakeNotebook(core);
+      await notebook.start();
+      final book = await notebook.ensureSavedPlaces();
+      final entry = await notebook.saveEntry(notebookId: book.id, occurredAt: '2026-11-01T10:00:00-07:00',
+        title: found.name, place: NbPlace(lat: found.lat, lon: found.lon));
+      final map = NavState(backend: _RecoveredPlaces(core), location: location, speaker: FakeSpeaker(),
+        positionSource: FakeNavPosition(), fmt: const Fmt(UnitSystem.imperial), placeRecovery: notebook);
+      addTearDown(map.dispose);
+      await map.refreshSaved();
+      await tester.pumpWidget(app(Scaffold(body: ListenableBuilder(
+        listenable: map, builder: (context, child) => PlaceCard(nav: map, place: found, fmt: map.fmt, onClose: () {}),
+      ))));
+      await tester.tap(find.byKey(const ValueKey('place-remove')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(core.recovery.values.single.summary['object_id'], entry.id);
+      expect(find.byKey(const ValueKey('place-save')), findsOneWidget);
+      expect(find.text('Saved place deleted'), findsOneWidget);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(core.recovery, isEmpty);
+      expect(find.byKey(const ValueKey('place-remove')), findsOneWidget);
+    });
 
     testWidgets('a place from a notebook is not offered for saving', (tester) async {
       await tester.pumpWidget(app(Scaffold(body: PlaceCard(nav: nav, place: notebookPlace, fmt: const Fmt(UnitSystem.imperial), onClose: () {}))));

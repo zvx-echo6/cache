@@ -5,11 +5,13 @@ import 'package:cache/app_fs_base.dart';
 import 'package:cache/app_fs_io.dart' show IoAppFs;
 import 'package:cache/app_fs_web.dart' show WebAppFs;
 import 'package:cache/notebook/recovery_preferences.dart';
+import 'package:cache/history/conversation_store.dart';
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/damaged_files.dart';
 import 'package:cache/settings/data_kinds.dart';
 import 'package:cache/settings/data_policy.dart';
 import 'package:cache/settings/retention.dart';
+import 'package:cache/settings/recently_deleted.dart';
 import 'package:cache/settings/space.dart';
 import 'package:cache/settings/storage_usage.dart';
 import 'package:cache/update/update_ui.dart' show installedBuild;
@@ -23,6 +25,7 @@ import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart';
+import 'support/notebook_fake.dart';
 
 class _SettingsHost implements CoreTransport {
   _SettingsHost(this.text);
@@ -55,6 +58,103 @@ void main() {
 
   setUp(() => dir = Directory.systemTemp.createTempSync('settings-model'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  test('cleanup counts held files once, waits for downloads and retries a failed unlink', () async {
+    final store = FakeNotebookBackend();
+    final book = fakeNotebook(store);
+    await book.start();
+    final when = DateTime(2026, 12, 16, 9);
+    var now = when;
+    store.recoveryNow = () => now.millisecondsSinceEpoch;
+    final entry = await book.saveEntry(notebookId: book.journal!.id, occurredAt: '2026-12-16T09:00:00-07:00', title: 'Held');
+    final batch = await book.deleteEntryToBatch(entry.id);
+    final history = ConversationStore.memory(now: () => now);
+    addTearDown(history.close);
+    final chat = history.create(title: 'Held chat').id;
+    final heldChat = (await history.delete(chat))!;
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => history,
+      restoreChat: (id, deletion) async => history.restoreDeletedConversation(id, deletion),
+      onPurged: () {},
+      now: () => now,
+    );
+    addTearDown(recently.dispose);
+    final notes = Directory('${dir.path}/notebooks')..createSync();
+    final file = File('${notes.path}/only-once')..writeAsBytesSync(List.filled(3000, 0));
+    final db = File('${dir.path}/conversations.db')..writeAsBytesSync(List.filled(1024, 0));
+    final wal = File('${dir.path}/conversations.db-wal')..writeAsBytesSync(List.filled(128, 0));
+    var busy = false;
+    var free = 50;
+    final u = StorageUsage(
+      kinds: [
+        DataKind(id: 'notebooks', label: 'Notebooks', icon: Icons.book, local: () => [notes, notes]),
+        DataKind(id: 'history', label: 'Ask history', icon: Icons.chat, localFiles: () => [file, db, wal]),
+      ],
+      recentlyDeleted: recently, freeIn: () => dir, busy: () => busy, freeSpace: (_) => free, totalSpace: (_) => 10000,
+      recoverTemps: (delete) async {
+        if (delete && store.filesPending == 0 && !now.isBefore(batch.expiresAt)) free += 15;
+        return 0;
+      },
+    );
+    await recently.refresh();
+    await u.measure();
+    expect(u.usedBytes, 4152);
+    expect(recently.heldBytes, batch.bytes + heldChat.bytes);
+    expect(u.cleanupBytes, 0);
+    expect(await u.cleanUp(), 0);
+    expect(store.recovery, hasLength(1));
+    expect(history.listDeletedConversations(), hasLength(1));
+    now = batch.expiresAt;
+    expect(u.hasDue, isTrue);
+    busy = true;
+    final attempts = store.calls.where((op) => op == 'recovery_purge_expired').length;
+    expect(await u.cleanUp(), 0);
+    expect(store.calls.where((op) => op == 'recovery_purge_expired'), hasLength(attempts));
+    busy = false;
+    store.filesPending = 1;
+    await expectLater(u.cleanUp(), throwsA(isA<Exception>()));
+    expect(store.recovery, isEmpty);
+    expect(u.hasDue, isTrue);
+    store.filesPending = 0;
+    expect(await u.cleanUp(), 15);
+    expect(u.hasDue, isFalse);
+    expect(u.freeBytes, 65);
+  });
+
+  testWidgets('expiry runs at the next deadline and catches up on resume', (tester) async {
+    final backend = FakeNotebookBackend();
+    final book = fakeNotebook(backend);
+    await book.start();
+    var now = DateTime(2026, 12, 16, 9);
+    backend.recoveryNow = () => now.millisecondsSinceEpoch;
+    Future<void> hold(String title) async {
+      final row = await book.saveEntry(notebookId: book.journal!.id, occurredAt: '2026-12-16T09:00:00-07:00', title: title);
+      final batch = await book.deleteEntryToBatch(row.id);
+      backend.recovery[batch.id]!.summary['expires_at'] = now.add(const Duration(seconds: 5)).millisecondsSinceEpoch;
+    }
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => null, restoreChat: (_, _) async => false, onPurged: () {}, now: () => now,
+    );
+    addTearDown(recently.dispose);
+    await hold('First');
+    recently.resume();
+    await tester.pump();
+    now = now.add(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 4));
+    expect(backend.recovery, hasLength(1));
+    now = now.add(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(backend.recovery, isEmpty);
+    await hold('Second');
+    await recently.refresh();
+    recently.pause();
+    now = now.add(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 10));
+    expect(backend.recovery, hasLength(1));
+    recently.resume();
+    await tester.pump();
+    expect(backend.recovery, isEmpty);
+  });
 
   for (final web in [false, true]) {
     test('${web ? 'web' : 'device'} saves exactly the model and raw reads cannot replace its baseline', () async {
@@ -406,10 +506,10 @@ void main() {
     );
     await u.measure();
     expect(u.bytesOf('library'), 4000);
-    expect(u.bytesOf('regions'), 3000);
+    expect(u.bytesOf('regions'), 0, reason: 'the files under this nested directory are counted in Library');
     expect(u.bytesOf('models'), 0);
-    expect(u.bytesOf('videos'), 500);
-    expect(u.usedBytes, 7500);
+    expect(u.bytesOf('videos'), 0);
+    expect(u.usedBytes, 4000);
     expect(u.freeBytes, 12345);
     expect(u.reserveBytes, (64 << 30) ~/ 10, reason: '10% of a 64 GB phone');
     // Clean up empties the leftover folders and nothing else.

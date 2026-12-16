@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import '../../../app/lib/settings/retention.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
@@ -35,6 +36,9 @@ class HistoryOps implements OpHandler {
   final Map<String, int> _bulkResults = {};
   int _rev = 0;
   int _floor = 0;
+  int _forgottenThrough = -1;
+  int _highestPurged = -1;
+  int _savedWatermark = -1;
   bool _readable = true;
   Timer? _expiry;
 
@@ -49,6 +53,9 @@ class HistoryOps implements OpHandler {
   // IDs only. This independently protects content awaiting unlink if the
   // revision journal becomes unreadable.
   File get _unlinkJournal => File('${dir.path}/pending-purges.json');
+  // A malformed revision journal loses every ID it held. Remember their
+  // upper bound independently before unlinking the corresponding files.
+  File get _watermarkFile => File('${dir.path}/purge-watermark.json');
 
   /// Sweeps even when no browser has opened Ask.
   void startExpiry({Duration interval = const Duration(minutes: 1)}) {
@@ -72,6 +79,9 @@ class HistoryOps implements OpHandler {
   void _load() {
     try {
       var rebuilding = false;
+      if (_watermarkFile.existsSync()) {
+        _savedWatermark = jsonDecode(_watermarkFile.readAsStringSync()) as int;
+      }
       if (_journal.existsSync()) {
         try {
           _loadTombstones();
@@ -79,6 +89,14 @@ class HistoryOps implements OpHandler {
           if (e is! FormatException && e is! TypeError && e is! ArgumentError && e is! CacheSearchException) rethrow;
           _quarantineTombstones(e);
           rebuilding = true;
+        }
+        if (!rebuilding) {
+          _saveWatermark();
+          // The intent file is written first on purge. A valid revision
+          // journal is authoritative if power was lost between the writes.
+          if (_unlinkJournal.existsSync() || _pendingUnlinks.isNotEmpty) {
+            _write(_unlinkJournal, _pendingUnlinks.toList());
+          }
         }
       }
       if (!dir.existsSync()) return;
@@ -128,6 +146,7 @@ class HistoryOps implements OpHandler {
   }
 
   void _quarantineTombstones(Object error) {
+    _pendingUnlinks = {};
     if (_unlinkJournal.existsSync()) {
       _pendingUnlinks.addAll((jsonDecode(_unlinkJournal.readAsStringSync()) as List).cast<int>());
     }
@@ -141,12 +160,22 @@ class HistoryOps implements OpHandler {
     _purgedIds = {..._pendingUnlinks};
     _bulkResults.clear();
     _rev = _floor = 0;
+    _highestPurged = _largestId(_pendingUnlinks, _savedWatermark);
+    _forgottenThrough = _highestPurged;
     _log('history: moved malformed tombstones to $path: $error');
   }
 
   static List<T> _newest<T>(Iterable<T> source, int limit) {
     final list = source.toList();
     return list.length <= limit ? list : list.sublist(list.length - limit);
+  }
+
+  static int _largestId(Iterable<int> ids, int previous) => ids.fold(previous, math.max);
+
+  void _saveWatermark() {
+    if (_highestPurged <= _savedWatermark) return;
+    _write(_watermarkFile, _highestPurged);
+    _savedWatermark = _highestPurged;
   }
 
   void _loadTombstones() {
@@ -172,10 +201,13 @@ class HistoryOps implements OpHandler {
     }
     if (!legacy) {
       _floor = json['floor'] as int;
-      final retired = _newest((json['retired'] as List).cast<int>(), _maxRetired);
+      final allRetired = (json['retired'] as List).cast<int>();
+      final retired = _newest(allRetired, _maxRetired);
+      _forgottenThrough = _largestId(allRetired.take(allRetired.length - retired.length), json['forgottenThrough'] as int? ?? -1);
       _purgedIds = {...retired, ..._purgedIds};
       _bulkResults.addEntries(_newest((json['bulkResults'] as Map? ?? const {}).cast<String, int>().entries, _maxBulkResults));
     }
+    _highestPurged = _largestId({..._purgedIds, ..._pendingUnlinks}, math.max(_forgottenThrough, _savedWatermark));
     if (_floor > _rev) _rev = _floor;
   }
 
@@ -209,6 +241,7 @@ class HistoryOps implements OpHandler {
     required Set<int> pending,
     required int floor,
     required Map<String, int> bulkResults,
+    int? forgottenThrough,
   }) {
     final recentIds = {for (final t in recent) t.id};
     _write(_journal, {
@@ -216,11 +249,13 @@ class HistoryOps implements OpHandler {
       'retired': _newest(purged.where((id) => !recentIds.contains(id)), _maxRetired),
       'pendingUnlinks': pending.toList(),
       'floor': floor,
+      'forgottenThrough': forgottenThrough ?? _forgottenThrough,
       'bulkResults': bulkResults,
     });
   }
 
   void _retryUnlinks() {
+    _saveWatermark();
     if (_pendingUnlinks.isEmpty) return;
     _write(_unlinkJournal, _pendingUnlinks.toList());
     final remaining = <int>{};
@@ -254,23 +289,28 @@ class HistoryOps implements OpHandler {
     final added = [for (final id in ids) (id: id, rev: ++nextRev)];
     var recent = [..._tombs, ...added];
     var floor = _floor;
+    var forgotten = _forgottenThrough;
     if (recent.length > _maxTombs) {
       final trim = recent.length - _maxTombs;
       floor = recent[trim - 1].rev;
+      forgotten = _largestId(recent.take(trim).map((t) => t.id), forgotten);
       recent = recent.sublist(trim);
     }
     final recentIds = {for (final t in recent) t.id};
     final previouslyPurged = {..._purgedIds, ...ids};
-    final purged = {..._newest(previouslyPurged.where((id) => !recentIds.contains(id)), _maxRetired), ...recentIds};
+    final retired = previouslyPurged.where((id) => !recentIds.contains(id)).toList();
+    final kept = _newest(retired, _maxRetired);
+    forgotten = _largestId(retired.take(retired.length - kept.length), forgotten);
+    final purged = {...kept, ...recentIds};
     final pending = {..._pendingUnlinks, ...ids};
     final bulkResults = Map.fromEntries(_newest(
-      {..._bulkResults, if (request != null) request: ids.length}.entries,
+      {..._bulkResults, ?request: ids.length}.entries,
       _maxBulkResults,
     ));
     // Commit the permanent IDs before removing any content, including on a wipe.
     if (ids.isNotEmpty) _write(_unlinkJournal, pending.toList());
     try {
-      _saveTombstones(recent: recent, purged: purged, pending: pending, floor: floor, bulkResults: bulkResults);
+      _saveTombstones(recent: recent, purged: purged, pending: pending, floor: floor, bulkResults: bulkResults, forgottenThrough: forgotten);
     } catch (_) {
       if (ids.isNotEmpty) {
         try {
@@ -283,6 +323,8 @@ class HistoryOps implements OpHandler {
     }
     _rev = nextRev;
     _floor = floor;
+    _forgottenThrough = forgotten;
+    _highestPurged = _largestId(ids, _highestPurged);
     _tombs = recent;
     _purgedIds = purged;
     _pendingUnlinks = pending;
@@ -296,12 +338,31 @@ class HistoryOps implements OpHandler {
   }
 
   int purgeExpired() {
+    if (!_readable) throw const CacheSearchException('io_error', 'History storage could not be opened');
     final now = _now().millisecondsSinceEpoch;
     return _purgeBatch([
       for (final row in _convs.values)
         if (row['deleted'] == true && _expired(row, now))
           row['id'] as int,
     ], null);
+  }
+
+  bool get hasExpiryWork {
+    final now = _now().millisecondsSinceEpoch;
+    return _pendingUnlinks.isNotEmpty ||
+        _convs.values.any((row) => row['deleted'] == true && _expired(row, now));
+  }
+
+  DateTime? get nextExpiry {
+    int? earliest;
+    final current = _now().millisecondsSinceEpoch;
+    for (final row in _convs.values) {
+      final end = row['expiresAt'] as int?;
+      if (row['deleted'] == true && end != null && end > current && (earliest == null || end < earliest)) {
+        earliest = end;
+      }
+    }
+    return earliest == null ? null : DateTime.fromMillisecondsSinceEpoch(earliest, isUtc: true);
   }
 
   static int _id(Object? v, String what) {
@@ -423,7 +484,10 @@ class HistoryOps implements OpHandler {
         if (c is! Map) throw const CacheSearchException('bad_args', 'history.create needs a "conversation"');
         final id = _id(c['id'], 'conversation.id');
         final existing = _convs[id];
-        if (_purgedIds.contains(id) || _pendingUnlinks.contains(id) || existing?['deleted'] == true || existing?['generation'] != null) throw _stale;
+        if (id <= _forgottenThrough || _purgedIds.contains(id) || _pendingUnlinks.contains(id) ||
+            existing?['deleted'] == true || existing?['generation'] != null) {
+          throw _stale;
+        }
         if (existing != null) return null;
         final now = _now().millisecondsSinceEpoch;
         _save({

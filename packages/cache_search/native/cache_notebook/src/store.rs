@@ -82,7 +82,14 @@ pub fn open(path: &Path) -> Result<Connection> {
         "CREATE TABLE IF NOT EXISTS recovery_sync_edits(
             batch_id TEXT NOT NULL, entry_id TEXT NOT NULL, draft_id TEXT NOT NULL,
             title TEXT, full_content INTEGER NOT NULL, complete_photos INTEGER NOT NULL,
-            PRIMARY KEY(batch_id,entry_id,draft_id));",
+            PRIMARY KEY(batch_id,entry_id,draft_id));
+         CREATE TABLE IF NOT EXISTS recovery_retired(
+            id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, purged_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS recovery_shared_photos(
+            id TEXT PRIMARY KEY, entry_id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS recovery_copy_media(
+            batch_id TEXT NOT NULL, original_id TEXT NOT NULL, copy_id TEXT NOT NULL, kind TEXT NOT NULL,
+            PRIMARY KEY(batch_id,original_id));",
     )?;
     // The Journal exists by default: made once, so a user who deletes it keeps it deleted.
     let made: Option<String> = c.query_row("SELECT value FROM meta WHERE key='journal_made'", [], |r| r.get(0)).optional()?;
@@ -454,7 +461,8 @@ pub fn places_books(c: &Connection) -> Result<Vec<PlacesBook>> {
     for n in books {
         let mut st = c.prepare(
             "SELECT id, title, body, lat, lon, place_label, place_key FROM entries
-             WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY created, rowid",
+             WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND lon IS NOT NULL
+               AND COALESCE(json_extract(app_props,'$.saved_place_copy'),0)=0 ORDER BY created, rowid",
         )?;
         let points = st
             .query_map([&n.id], |r| {
@@ -677,8 +685,9 @@ fn entry_json_for_batch(c: &Connection, id: &str, batch: Option<&str>) -> Result
     let Some((mut m, tail, props)) = row else { return Ok(None) };
     m.insert("photos".into(), Value::Array(attached_list(c, id, "photo", batch)?.iter().map(Attached::to_json).collect()));
     m.insert("files".into(), Value::Array(attached_list(c, id, "file", batch)?.iter().map(Attached::to_json).collect()));
-    if let Some(p) = props.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
-        m.insert("props".into(), p);
+    if let Some(Value::Object(mut p)) = props.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
+        p.remove("saved_place_copy");
+        m.insert("props".into(), Value::Object(p));
     }
     for (k, v) in tail.as_object().expect("object") {
         m.insert(k.clone(), v.clone());

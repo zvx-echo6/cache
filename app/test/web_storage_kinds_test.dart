@@ -57,13 +57,17 @@ void main() {
     final seen = <String>[];
     final client = MockClient((r) async {
       seen.add('${r.method} ${r.url.path}');
-      return http.Response(jsonEncode({'ok': true, 'result': r.method == 'POST' ? {'freed': 700} : {'bytes': 700}}), 200);
+      return http.Response(jsonEncode({'ok': true, 'result': r.method == 'POST' ? {'freed': 700} : {'bytes': 700, 'has_due': true}}), 200);
     });
     expect(await readServerCleanup(client: client), 700);
     expect(await runServerCleanup(client: client), 700);
     expect(seen, ['GET /api/library/cleanup', 'POST /api/library/cleanup']);
+    expect(await readServerCleanupDetails(client: client), (bytes: 700, hasDue: true));
     expect(await readServerCleanup(client: MockClient((r) async => http.Response('{}', 404))), isNull);
     expect(await runServerCleanup(client: MockClient((r) async => http.Response('{}', 409))), isNull);
+    await expectLater(runServerCleanup(throwOnFailure: true, client: MockClient((r) async =>
+      http.Response('{"ok":false,"error":{"code":"busy","message":"Downloads are active."}}', 409))),
+      throwsA(isA<DeviceException>().having((error) => error.code, 'code', 'busy')));
     expect(await runServerCleanup(client: MockClient((r) async => throw Exception('down'))), isNull);
   });
 

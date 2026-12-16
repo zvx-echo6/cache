@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../delete_feedback.dart';
 
 import '../../notebook/markdown_text.dart';
 import '../../notebook/notebook_model.dart';
@@ -131,9 +132,20 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
 
   Future<void> _delete() async {
     final e = widget.entry;
-    if (e == null) return;
-    Navigator.pop(context);
-    await deleteWithUndo(widget.messenger, widget.notebook, e, 'Entry deleted');
+    if (e == null || _saving) return;
+    setState(() => _saving = true);
+    final notebook = widget.notebook;
+    final deleted = await deleteWithUndo(
+      widget.messenger,
+      kind: 'Entry',
+      linked: notebook.sharedDelete?.call(widget.log, e) ?? false,
+      delete: () => notebook.deleteEntryToBatch(e.id),
+      restore: (batch) async { await notebook.restoreDeletedBatch(batch.id); },
+      onDeleted: () {
+        if (mounted) Navigator.pop(context);
+      },
+    );
+    if (!deleted && mounted) setState(() => _saving = false);
   }
 
   @override
@@ -224,30 +236,5 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
         ),
       ),
     );
-  }
-}
-
-/// Deletes [e] after the 6 seconds of its "Undo" snackbar (UX: reversible beats a dialog); Undo keeps it. The entry leaves the
-/// lists at once through [NotebookState.hide].
-Future<void> deleteWithUndo(ScaffoldMessengerState? messenger, NotebookState nb, NbEntry e, String text) async {
-  nb.hide(e.id);
-  if (messenger == null) {
-    await nb.deleteEntry(e.id);
-    return;
-  }
-  messenger.hideCurrentSnackBar();
-  final reason = await messenger
-      .showSnackBar(SnackBar(
-        duration: const Duration(seconds: 6),
-        persist: false, // a snack bar with an action would otherwise stay until dismissed
-        content: Text(text),
-        action: SnackBarAction(label: 'Undo', onPressed: () {}),
-      ))
-      .closed;
-  if (reason == SnackBarClosedReason.action) {
-    nb.unhide(e.id);
-  } else {
-    await nb.deleteEntry(e.id);
-    nb.unhide(e.id);
   }
 }

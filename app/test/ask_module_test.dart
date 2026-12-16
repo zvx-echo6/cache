@@ -206,7 +206,7 @@ void main() {
     await showModules(tester);
     await tester.tap(find.byKey(const ValueKey('delete-ask-data')));
     await settle(tester);
-    expect(find.textContaining('including any recently deleted chats'), findsOneWidget);
+    expect(find.textContaining('Recently deleted chats are deleted too.'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('ask-delete-go')));
     await settle(tester);
     expect(r.store.conversationCountForWipe, 0);

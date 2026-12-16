@@ -15,7 +15,7 @@ import '../../notebook/places.dart';
 import '../../notebook/sync/connections.dart';
 import '../../theme.dart';
 import 'field_inputs.dart';
-import 'quick_add_sheet.dart' show deleteWithUndo;
+import '../delete_feedback.dart';
 
 /// The entry editor, the same for every notebook (UX 2.2): [x] the date (tap to change) [Done]; a title; the text (Markdown,
 /// formatted as it is typed; a checklist is `- [ ]` lines in it); then only what applies: the notebook's fields when it has
@@ -65,6 +65,7 @@ class _EntryEditorState extends State<EntryEditor> {
   final List<NbFile> _addedFiles = [];
   Timer? _debounce;
   Future<void>? _saving;
+  bool _deleting = false;
   bool _failed = false;
   bool _dirty = false;
 
@@ -108,6 +109,7 @@ class _EntryEditorState extends State<EntryEditor> {
   Future<void> _save({bool done = false}) async {
     _debounce?.cancel();
     await _saving;
+    if (_deleting) return;
     if (_empty && _id == null) return;
     final run = () async {
       try {
@@ -143,6 +145,7 @@ class _EntryEditorState extends State<EntryEditor> {
   }
 
   Future<void> _close({required bool done}) async {
+    if (_deleting) return;
     if (_dirty || done) await _save(done: done);
     if (_failed) return;
     if (mounted) Navigator.pop(context);
@@ -159,6 +162,7 @@ class _EntryEditorState extends State<EntryEditor> {
   }
 
   Future<void> _delete() async {
+    if (_deleting) return;
     final id = _id;
     final from = id == null ? null : widget.connections?.importedFrom(id);
     if (from != null) {
@@ -168,7 +172,7 @@ class _EntryEditorState extends State<EntryEditor> {
         builder: (ctx) => AlertDialog(
           key: const ValueKey('delete-imported'),
           title: const Text('Delete this entry?'),
-          content: Text('It is removed from Cache. The note in $from stays and loses its Cache ID. '
+          content: Text('You can restore the entry in Settings → Storage. The note in $from stays and loses its Cache ID. '
               'Cache does not add it again unless you delete the line "cachesync: off" from it.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -178,15 +182,30 @@ class _EntryEditorState extends State<EntryEditor> {
       );
       if (yes != true || !mounted) return;
     }
+    if (_deleting || !mounted) return;
+    _deleting = true;
     _debounce?.cancel();
     final messenger = ScaffoldMessenger.of(context);
-    Navigator.pop(context);
+    await _saving;
+    if (!mounted) return;
     if (id == null) {
       await discardUnsaved(widget.notebook, photos: _addedPhotos, files: _addedFiles);
+      if (mounted) Navigator.pop(context);
       return;
     }
-    final e = await widget.notebook.entry(id);
-    if (e != null) await deleteWithUndo(messenger, widget.notebook, e, 'Entry deleted');
+    final notebook = widget.notebook;
+    final deleted = await deleteWithUndo(
+      messenger,
+      kind: 'Entry',
+      linked: notebook.sharedDelete?.call(widget.book, widget.entry) ?? false,
+      delete: () => notebook.deleteEntryToBatch(id),
+      restore: (batch) async { await notebook.restoreDeletedBatch(batch.id); },
+      onDeleted: () {
+        if (mounted) Navigator.pop(context);
+      },
+    );
+    if (deleted) await discardUnsaved(notebook, photos: _addedPhotos, files: _addedFiles);
+    _deleting = false;
   }
 
   Future<void> _stopSyncing() async {

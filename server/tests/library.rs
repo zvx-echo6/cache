@@ -1195,7 +1195,11 @@ async fn clean_up_removes_orphan_download_parts_and_keeps_a_paused_downloads_par
     std::fs::write(&stranded, vec![1; 200]).unwrap();
     let live = stranded_dir.join(format!(".phone.sqlite.tmp{}", std::process::id()));
     std::fs::write(&live, b"live writer").unwrap();
+    let expired = rig.data().join("app/support/fixture-expired");
+    std::fs::write(&expired, b"retained until cleanup").unwrap();
     assert_eq!(rig.call("POST", "/api/library/cleanup", "").await.0, 409);
+    assert!(expired.exists());
+    assert!(!rig.log().iter().any(|op| op.starts_with("recovery.sweep ")));
     assert!(retired.exists() && stranded.exists() && live.exists());
     let (s, _) = rig.call("POST", &format!("/api/library/jobs/{aid}/pause"), "").await;
     assert_eq!(s, 200);
@@ -1209,10 +1213,12 @@ async fn clean_up_removes_orphan_download_parts_and_keeps_a_paused_downloads_par
     std::fs::write(&upload, vec![7u8; 50]).unwrap();
     std::fs::write(rig.zims().join("keep.zim"), vec![1u8; 100]).unwrap();
     let (s, v) = rig.call("GET", "/api/library/cleanup", "").await;
-    assert_eq!((s, v["result"].clone()), (200, json!({"bytes": 1200})), "{v}");
-    assert!(retired.exists() && stranded.exists());
+    assert_eq!((s, v["result"].clone()), (200, json!({"bytes": 1200, "has_due": true})), "{v}");
+    assert!(retired.exists() && stranded.exists() && expired.exists());
     let (s, v) = rig.call("POST", "/api/library/cleanup", "").await;
-    assert_eq!((s, v["result"].clone()), (200, json!({"freed": 1200})), "{v}");
+    assert_eq!(s, 200, "{v}");
+    assert!(v["result"]["freed"].as_u64().unwrap() >= 1200);
+    assert!(!expired.exists());
     assert!(!retired.exists() && !stranded.exists() && live.exists());
     assert!(!orphan.exists() && kept.exists() && upload.exists() && rig.zims().join("keep.zim").exists());
     assert_eq!(rig.call("GET", "/api/library/cleanup", "").await.1["result"], json!({"bytes": 0}));

@@ -159,7 +159,8 @@ class ChatController extends ChangeNotifier {
   int _epoch = 0;
   Object? _turn;
   bool _preparing = false;
-  bool _wipingHistory = false;
+  Future<void>? _historyWipe;
+  bool get _wipingHistory => _historyWipe != null;
   bool busy = false;
   bool _voice = false;
   List<Map<String, dynamic>> _definitions = const [];
@@ -326,15 +327,25 @@ class ChatController extends ChangeNotifier {
     return restored;
   }
 
-  Future<void> deleteAllConversations() async {
-    if (_wipingHistory) return;
-    _wipingHistory = true;
+  Future<void> deleteAllConversations() {
+    final running = _historyWipe;
+    if (running != null) return running;
+    final completion = Completer<void>();
+    _historyWipe = completion.future;
+    unawaited(_deleteAllConversations(completion));
+    return completion.future;
+  }
+
+  Future<void> _deleteAllConversations(Completer<void> completion) async {
     try {
       newChat();
       await _store?.deleteAll();
       _bump();
+      completion.complete();
+    } catch (error, stack) {
+      completion.completeError(error, stack);
     } finally {
-      _wipingHistory = false;
+      _historyWipe = null;
       notifyListeners();
     }
   }

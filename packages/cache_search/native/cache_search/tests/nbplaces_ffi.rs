@@ -445,6 +445,35 @@ fn recovery_replays_a_restore_after_the_place_write_already_committed() {
 }
 
 #[test]
+fn a_saved_place_conflict_copy_keeps_its_location_without_creating_a_second_saved_place() {
+    let mut h = H::open("recovery-place-other-version");
+    let book = h.nb_ok("saved_places", json!({}))["id"].clone();
+    let old = h.nb_ok("entry_save", json!({"notebook_id":book, "occurred_at":NOW,
+        "title":"Cabin", "body":"Original notes", "place":{"lat":42.1,"lon":-115.2}}));
+    let deleted = h.nb_ok("place_delete", json!({"id":"cabin"}));
+    let batch = deleted["batch"]["id"].as_str().unwrap();
+    h.nb_ok("entry_save", json!({"id":"later-draft","notebook_id":book,"occurred_at":NOW,
+        "title":"Later notes","body":"Received later","draft":true,"private":true,
+        "place":{"lat":42.2,"lon":-115.3},
+        "held_sync_edit":{"id":old["id"],"batch_id":batch,"title":"New cabin","full_content":true,"complete_photos":true},
+    }));
+    let out = h.nb_ok("recovery_restore", json!({"id":batch}));
+    assert_eq!(out["restored"]["with_later_edit"], true);
+    assert_eq!(h.nb_ok("entry", json!({"id":old["id"]}))["body"], "Received later");
+    let all = h.nb_ok("entries", json!({"notebook_id":book}));
+    let copy = all["entries"].as_array().unwrap().iter().find(|e| e["title"] == "Cabin (other version)").unwrap();
+    assert_eq!(copy["body"], "Original notes");
+    assert_eq!(copy["place"]["lat"], 42.1);
+    assert!(copy["place"]["key"].is_null());
+    h.reopen();
+    let saved = h.places();
+    assert_eq!(saved["places"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["places"][0]["key"], "cabin");
+    assert_eq!(saved["places"][0]["name"], "New cabin");
+    assert_eq!(saved["places"][0]["lat"], 42.2);
+}
+
+#[test]
 fn a_held_places_notebook_restores_its_original_map_list_and_shapes() {
     let h = H::open("recovery-geometry");
     let imported = h.nb_ok("import", json!({"path":fixture("rally-points.geojson"), "now":NOW}));

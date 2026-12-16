@@ -308,13 +308,18 @@ Future<Map<String, int>?> readServerStorage({http.Client? client}) async {
 
 /// What Clean up would free on the server (its unfinished downloads and upload leftovers), from `GET /api/library/cleanup`; null
 /// when it cannot be read.
-Future<int?> readServerCleanup({http.Client? client}) async {
+Future<int?> readServerCleanup({http.Client? client}) async => (await readServerCleanupDetails(client: client))?.bytes;
+
+typedef ServerCleanup = ({int bytes, bool hasDue});
+
+Future<ServerCleanup?> readServerCleanupDetails({http.Client? client}) async {
   try {
     final r = await (client ?? http.Client()).get(Uri.parse('/api/library/cleanup')).timeout(kDeviceCallTimeout);
     if (r.statusCode != 200) return null;
     final j = jsonDecode(utf8.decode(r.bodyBytes));
-    final b = j is Map && j['ok'] == true && j['result'] is Map ? (j['result'] as Map)['bytes'] : null;
-    return b is num ? b.toInt() : null;
+    final result = j is Map && j['ok'] == true && j['result'] is Map ? j['result'] as Map : null;
+    final b = result?['bytes'];
+    return b is num ? (bytes: b.toInt(), hasDue: result?['has_due'] == true) : null;
   } catch (_) {
     return null;
   }
@@ -322,14 +327,16 @@ Future<int?> readServerCleanup({http.Client? client}) async {
 
 /// Clean up on the server (`POST /api/library/cleanup`): the bytes it freed; null when it would not (a download is running) or
 /// could not be reached.
-Future<int?> runServerCleanup({http.Client? client}) async {
+Future<int?> runServerCleanup({http.Client? client, bool throwOnFailure = false}) async {
+  final api = HttpDeviceApi(client: client);
   try {
-    final r = await (client ?? http.Client()).post(Uri.parse('/api/library/cleanup')).timeout(kDeviceCallTimeout);
-    if (r.statusCode != 200) return null;
-    final j = jsonDecode(utf8.decode(r.bodyBytes));
-    final b = j is Map && j['ok'] == true && j['result'] is Map ? (j['result'] as Map)['freed'] : null;
+    final result = await api._result('POST', '/api/library/cleanup');
+    final b = result is Map ? result['freed'] : null;
     return b is num ? b.toInt() : null;
   } catch (_) {
+    if (throwOnFailure) rethrow;
     return null;
+  } finally {
+    if (client == null) api._client.close();
   }
 }
