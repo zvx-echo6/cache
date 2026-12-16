@@ -8,6 +8,7 @@ import '../../layout/layout_state.dart';
 import '../../layout/modules.dart';
 import '../../models/model_downloads.dart';
 import '../../models/recommendations.dart';
+import '../../platform/app_log.dart' show logError;
 import '../../platform.dart' as plat;
 import '../../theme.dart';
 import '../../video/format.dart' show formatBytes;
@@ -404,18 +405,21 @@ class AskModule {
       if (await _app.deleteModel(m)) {
         continue;
       }
-      final reason = _app.loading?.path == m.path
-          ? 'is still loading'
-          : _app.active?.path == m.path
-              ? 'is in use'
-              : _app.loadError ?? 'could not be deleted';
-      failures.add('${_app.displayName(m)} $reason');
+      final name = _app.displayName(m);
+      if (_app.active?.path == m.path) {
+        failures.add("Couldn't delete $name: it's in use.");
+      } else if (_app.loading != null) {
+        failures.add("Couldn't delete $name: it's still loading.");
+      } else {
+        logError('Ask model could not be deleted', error: _app.loadError, detail: name);
+        failures.add("Couldn't delete $name: its file couldn't be removed.");
+      }
     }
     deps.chat.deleteAllConversations();
     if (failures.isNotEmpty && context.mounted) {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text("Couldn't delete ${failures.join('; ')}.")));
+        ..showSnackBar(SnackBar(content: Text(failures.join('\n'))));
     }
   }
 }
