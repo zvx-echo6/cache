@@ -363,7 +363,8 @@ void main() {
     final engine = r.engine;
     final report = await engine.run();
     expect(await r.nb.entry('peer-id'), isNull);
-    expect(report.conflicts, 1);
+    expect(report.conflicts, 0);
+    expect(report.status('Synced 2:00 PM'), 'Synced 2:00 PM');
     expect(engine.conflicts.single.kind, ConflictKind.heldNotebook);
     expect(engine.conflicts.single.title, callFails
         ? 'A private notebook came from another device while a deleted notebook with that name is held'
@@ -2520,13 +2521,20 @@ void main() {
       ));
       final first = const ValueKey('conflict--heldNotebook-one/peer.md');
       final second = const ValueKey('conflict--heldNotebook-two/peer.md');
+      const publicNotice = 'A notebook named Journal came from another device while a deleted notebook with that name is held';
+      const privateNotice = 'A private notebook came from another device while a deleted notebook with that name is held';
       expect(find.byKey(first), findsOneWidget);
       expect(find.byKey(second), findsOneWidget);
       expect(find.text('Ignore'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('conflict-dismiss-one/peer.md')));
       await tester.pump();
-      expect(find.byKey(first), findsNothing);
+      expect(find.text(publicNotice), findsNothing);
       expect(find.byKey(second), findsOneWidget);
+      c.rows.removeAt(0);
+      c.notifyListeners();
+      await tester.pump();
+      expect(find.byKey(second), findsOneWidget, reason: 'the remaining notice keeps its own undismissed state');
+      expect(find.text(privateNotice), findsOneWidget);
       expect(c.resolveCalls, 0);
       expect(c.syncCalls, 0);
     });

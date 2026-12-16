@@ -1357,7 +1357,7 @@ class NotebookSyncCore {
       }
     }
     _conflicts = conflicts;
-    r.conflicts = conflicts.length;
+    r.conflicts = conflicts.where((c) => c.kind != ConflictKind.heldNotebook).length;
     var gone = const <String>{};
     if (kind == SyncKind.share) {
       // Before `.cache/notebooks.json` is written again: it says what was here at the last sync.

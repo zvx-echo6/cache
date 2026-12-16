@@ -255,7 +255,12 @@ class ConnectionsScreen extends StatelessWidget {
   }
 
   Widget _conflict(BuildContext context, String id, SyncConflict c) {
-    if (c.kind == ConflictKind.heldNotebook) return _InformationalConflict(conflict: c);
+    if (c.kind == ConflictKind.heldNotebook) {
+      return _InformationalConflict(
+        key: ValueKey('conflict-${c.entryId}-${c.kind.name}-${c.path}'),
+        conflict: c,
+      );
+    }
     final k = context.t;
     final (title, keepLabel, otherLabel) = switch (c.kind) {
       ConflictKind.removedOutside => ('Removed in the folder: ${c.title}', 'Keep in Cache', 'Delete here too'),
@@ -297,7 +302,7 @@ class ConnectionsScreen extends StatelessWidget {
 }
 
 class _InformationalConflict extends StatefulWidget {
-  const _InformationalConflict({required this.conflict});
+  const _InformationalConflict({super.key, required this.conflict});
 
   final SyncConflict conflict;
 
@@ -314,7 +319,6 @@ class _InformationalConflictState extends State<_InformationalConflict> {
     final k = context.t;
     final c = widget.conflict;
     return Card(
-      key: ValueKey('conflict-${c.entryId}-${c.kind.name}-${c.path}'),
       margin: const EdgeInsets.only(top: 8),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
