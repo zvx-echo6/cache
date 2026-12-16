@@ -973,18 +973,27 @@ class NavState extends ChangeNotifier {
     _routeFrom = from;
     notifyListeners();
     try {
+      await _pendingRouterRelease?.future;
+      if (seq != _routeSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
       final timed = _firstRouteAfterRelease ? (Stopwatch()..start()) : null;
       _firstRouteAfterRelease = false;
+      _routerHeld = true;
+      _routeCallsInFlight++;
       final r = await backend.route(
-          from: {'lat': from.lat, 'lon': from.lon, 'name': fromPin?.name ?? 'Your location'},
-          to: to.toEnd(),
-          via: _via(),
-          mode: mode,
-          landAccess: offroad ? landAccess : null,
-          alternatives: stops.isEmpty ? 2 : 0,
-          avoidHighways: _sendAvoidHighways,
-          avoidTolls: _sendAvoidTolls).whenComplete(() {
+        from: {'lat': from.lat, 'lon': from.lon, 'name': fromPin?.name ?? 'Your location'},
+        to: to.toEnd(),
+        via: _via(),
+        mode: mode,
+        landAccess: offroad ? landAccess : null,
+        alternatives: stops.isEmpty ? 2 : 0,
+        avoidHighways: _sendAvoidHighways,
+        avoidTolls: _sendAvoidTolls,
+      ).whenComplete(() {
         if (timed != null) logInfo('Routing: first route after the release took ${timed.elapsedMilliseconds} ms');
+        _routeCallsInFlight--;
       });
       if (seq != _routeSeq) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
@@ -1012,6 +1021,7 @@ class NavState extends ChangeNotifier {
       routeError = e is CacheSearchException ? (e.code == 'unsupported' ? 'Directions are not available in this build yet' : e.message) : 'Could not get directions';
     } finally {
       if (seq == _routeSeq) routing = false;
+      _releaseRouterIfIdle();
       notifyListeners();
     }
   }
@@ -1056,19 +1066,39 @@ class NavState extends ChangeNotifier {
   /// True from the start of a guidance session until the road router has been let go after it.
   bool _routerHeld = false;
 
+  /// Route calls are synchronous in the core worker, but their Futures can still be pending in Dart when the screen is cleared.
+  /// Wait for those calls before enqueueing release so cancellation cannot race the route that opened the router.
+  int _routeCallsInFlight = 0;
+
+  bool _routerReleaseInFlight = false;
+
+  Completer<void>? _pendingRouterRelease;
+
   /// Set when the router was let go: the next route fetch is timed and logged once (it opens the router again).
   bool _firstRouteAfterRelease = false;
 
   /// After a guidance session, once guidance is not running and no route is on screen: lets go of the road router (its tile cache
   /// is native memory that stays in use for as long as the app runs). Once per session; never while guiding or with a route shown.
   void _releaseRouterIfIdle() {
-    if (!_routerHeld || guiding || routes.isNotEmpty || _disposed) return;
-    _routerHeld = false;
+    if (!_routerHeld || guiding || routes.isNotEmpty || _routeCallsInFlight > 0 || _routerReleaseInFlight || _disposed) return;
+    _routerReleaseInFlight = true;
+    final done = Completer<void>();
+    _pendingRouterRelease = done;
     unawaited(backend.releaseRouter().then((released) {
+      _routerHeld = false;
       logInfo(released ? 'Routing: road router released' : 'Routing: no road router to release');
       if (released) _firstRouteAfterRelease = true;
-    }, onError: (Object e) => logInfo('Routing: the road router could not be released: $e')));
+    }, onError: (Object e) {
+      logInfo('Routing: the road router could not be released: $e');
+    }).whenComplete(() {
+      _routerReleaseInFlight = false;
+      if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
+      done.complete();
+    }));
   }
+
+  /// The app went to the background. Let go of an idle router; the visible route and active guidance keep it.
+  void appBackgrounded() => _releaseRouterIfIdle();
 
   // ---- guidance ----------------------------------------------------------------------------------------------
 

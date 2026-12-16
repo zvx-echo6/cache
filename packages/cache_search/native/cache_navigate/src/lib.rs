@@ -931,6 +931,73 @@ mod release_router_tests {
     }
 
     #[test]
+    fn release_during_a_route_call_keeps_the_call_alive_until_it_finishes() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingRoute {
+            alive: Arc<AtomicUsize>,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+        impl Drop for BlockingRoute {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl Valhalla for BlockingRoute {
+            fn locate(&self, _: f64, _: f64, _: &str) -> Option<LocateSnap> {
+                None
+            }
+            fn route(&self, _: (f64, f64), _: (f64, f64), _: &str) -> Result<Trip, ValhallaError> {
+                let (state, wake) = &*self.gate;
+                let mut state = state.lock().unwrap();
+                state.0 = true;
+                wake.notify_all();
+                while !state.1 {
+                    state = wake.wait(state).unwrap();
+                }
+                Err(ValhallaError::msg("finished"))
+            }
+            fn trace_attributes(&self, _: &str) -> Result<Trace, ValhallaError> {
+                Err(ValhallaError::msg("no"))
+            }
+        }
+
+        let alive = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let (a, g) = (alive.clone(), gate.clone());
+        let open: RouterOpener = Box::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(BlockingRoute { alive: a.clone(), gate: g.clone() }) as Arc<dyn Valhalla>)
+        });
+        let c = Arc::new(NavCore::with_router_opener(
+            NavigateCfg { valhalla: None, offroad: None },
+            Default::default(),
+            open,
+        ));
+        let route = c.valhalla().unwrap();
+        let in_call = route.clone();
+        let worker = std::thread::spawn(move || in_call.route((0.0, 0.0), (1.0, 1.0), "auto"));
+        {
+            let (state, wake) = &*gate;
+            let mut state = state.lock().unwrap();
+            while !state.0 {
+                state = wake.wait(state).unwrap();
+            }
+        }
+
+        assert!(c.release_router(), "the core drops its router slot during the active call");
+        assert_eq!(alive.load(Ordering::SeqCst), 1, "the active call's Arc keeps the router and tiles alive");
+        {
+            let (state, wake) = &*gate;
+            state.lock().unwrap().1 = true;
+            wake.notify_all();
+        }
+        assert!(worker.join().unwrap().is_err());
+        drop(route);
+        assert_eq!(alive.load(Ordering::SeqCst), 0, "the router is freed after the call drops its handle");
+    }
+
+    #[test]
     fn an_injected_router_is_not_released() {
         let alive = Arc::new(AtomicUsize::new(1));
         let c = NavCore::with_valhalla(NavigateCfg { valhalla: None, offroad: None }, Default::default(), Arc::new(Counted(alive.clone())));
