@@ -130,6 +130,32 @@ CsNative _slowChoiceWorker() => _SlowChoiceMap();
 
 CsNative _olderWorkerFake() => _OlderMapFake();
 
+class _LateChoiceStart implements CoreTransport {
+  final started = Completer<int>();
+  final freed = Completer<int>();
+  final calls = <String>[];
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    calls.add(op);
+    switch (op) {
+      case 'open':
+      case 'close':
+        return null;
+      case 'mapChoiceStart':
+        return started.future;
+      case 'jobFree':
+        freed.complete(args['job'] as int);
+        return null;
+      default:
+        throw StateError('Unexpected core call $op');
+    }
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
 void main() {
   group('reading the answers of the core', () {
     test('polyline6 round trips Valhalla\'s encoding', () {
@@ -395,6 +421,20 @@ void main() {
       await timedOut;
       await expectLater(core.mapRoute(to: {'name': 'invalid'}, driveChoice: true, baseRouteId: 'active'),
           throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', 'to: not found')));
+    });
+
+    test('a delayed choice start times out and frees a job admitted after the deadline', () async {
+      final transport = _LateChoiceStart();
+      final core = await SearchCore.open(const [], transport: transport);
+      addTearDown(core.close);
+      const to = {'lat': 44.2, 'lon': -114.9};
+      final route = core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
+      await expectLater(route.timeout(const Duration(seconds: 3)),
+        throwsA(isA<TimeoutException>().having((e) => e.message, 'message', 'The route choice timed out')));
+      expect(transport.calls, ['open', 'mapChoiceStart']);
+      transport.started.complete(22);
+      expect(await transport.freed.future.timeout(const Duration(seconds: 1)), 22);
+      expect(transport.calls, ['open', 'mapChoiceStart', 'jobFree']);
     });
 
     test('the screen\'s avoid toggles and notes: sent only when on, read when present', () async {

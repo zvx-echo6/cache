@@ -105,11 +105,20 @@ pub trait TileStream: Send + Sync {
 
 /// The Valhalla config for `tiles`: a folder of tiles (`mjolnir.tile_dir`) or a tiles.tar (`mjolnir.tile_extract`).
 pub fn valhalla_config(tiles: &Path) -> String {
+    router_config(tiles, true)
+}
+
+fn router_config(tiles: &Path, check_tile_connectivity: bool) -> String {
     if tiles.is_dir() {
-        config_for_tile_dir(tiles)
-    } else {
-        config_for_tiles(tiles)
+        return config_for_tile_dir(tiles);
     }
+    let config = config_for_tiles(tiles);
+    if check_tile_connectivity {
+        return config;
+    }
+    let mut config: Value = serde_json::from_str(&config).expect("generated Valhalla config");
+    config["loki"]["use_connectivity"] = Value::Bool(false);
+    config.to_string()
 }
 
 /// The newest modification time of any file under `dir`.
@@ -178,6 +187,7 @@ pub struct NavCore {
     places: PlaceSlot,
     /// The router, and the tiles it was started on (it starts again when they move).
     valhalla: Mutex<Option<(Arc<dyn Valhalla>, String)>>,
+    check_tile_connectivity: bool,
     offroad: Mutex<Option<Arc<OffroadData>>>,
     /// Elevation for the region packs (the map layer engine's elevation layer, plugged in by cache_search).
     elevation: RwLock<Option<Arc<dyn ElevationSource>>>,
@@ -334,6 +344,7 @@ impl NavCore {
             cfg,
             places,
             valhalla: Mutex::new(None),
+            check_tile_connectivity: true,
             offroad: Mutex::new(None),
             elevation: RwLock::new(None),
             injected: false,
@@ -345,17 +356,10 @@ impl NavCore {
 
     /// For tests: a Valhalla supplied by the caller; the file checks are skipped.
     pub fn with_valhalla(cfg: NavigateCfg, places: PlaceSlot, valhalla: Arc<dyn Valhalla>) -> NavCore {
-        NavCore {
-            cfg,
-            places,
-            valhalla: Mutex::new(Some((valhalla, String::new()))),
-            offroad: Mutex::new(None),
-            elevation: RwLock::new(None),
-            injected: true,
-            tool_routes: Mutex::new(Default::default()),
-            stream: RwLock::new(None),
-            folder_age: Mutex::new(None),
-        }
+        let mut core = Self::new(cfg, places);
+        core.valhalla = Mutex::new(Some((valhalla, String::new())));
+        core.injected = true;
+        core
     }
 
     /// Plug in (or take out) where a folder of tiles is filled from; see [`TileStream`].
@@ -423,7 +427,9 @@ impl NavCore {
         if let Some(v) = &mut cfg.valhalla {
             v.tiles = self.tiles_path().unwrap_or_default();
         }
-        let core = Self::new(cfg, PlaceSlot::default());
+        let mut core = Self::new(cfg, PlaceSlot::default());
+        // The optional short-lived actor searches the installed graph without rebuilding the extract's connectivity map.
+        core.check_tile_connectivity = false;
         let elevation = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone();
         core.set_elevation(elevation);
         core
@@ -462,11 +468,15 @@ impl NavCore {
                 return Ok(r.clone());
             }
         }
-        let config = valhalla_config(Path::new(&tiles));
+        let config = self.router_config(Path::new(&tiles));
         let shim = ShimValhalla::load(Path::new(&v.shim), &config).map_err(|e| err(ToolError::NOT_SET_UP, format!("the road router could not start: {e}")))?;
         let shim: Arc<dyn Valhalla> = Arc::new(shim);
         *g = Some((shim.clone(), tiles));
         Ok(shim)
+    }
+
+    fn router_config(&self, tiles: &Path) -> String {
+        router_config(tiles, self.check_tile_connectivity)
     }
 
     /// The off-road packs and elevation, opened on first use and again when the downloaded packs change; None while there are
@@ -781,6 +791,17 @@ impl Args {
 #[cfg(test)]
 mod region_pack_tests {
     use super::*;
+
+    #[test]
+    fn short_lived_choice_actor_omits_extract_connectivity() {
+        let core = NavCore::new(NavigateCfg::default(), PlaceSlot::default());
+        let path = Path::new("idaho-tiles.tar");
+        let regular: Value = serde_json::from_str(&core.router_config(path)).unwrap();
+        let probe: Value = serde_json::from_str(&core.choice_router().router_config(path)).unwrap();
+        assert_eq!(regular["loki"]["use_connectivity"], true);
+        assert_eq!(probe["loki"]["use_connectivity"], false);
+        assert_eq!(probe["mjolnir"]["tile_extract"], "idaho-tiles.tar");
+    }
 
     struct Flat;
     impl ElevationSource for Flat {

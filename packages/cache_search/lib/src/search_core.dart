@@ -210,22 +210,31 @@ class SearchCore {
       final raw = await _call('mapRoute', args);
       return MapRoute.fromJson((raw as Map).cast<String, dynamic>());
     }
+    return _mapChoice(args);
+  }
+
+  Future<MapRoute> _mapChoice(Map<String, dynamic> args) {
+    const limit = Duration(milliseconds: 1500);
+    const what = 'The route choice';
     final clock = Stopwatch()..start();
-    Object? id;
-    try {
-      id = await _call('mapChoiceStart', args);
-    } on CacheSearchException catch (e) {
-      if (!(e.code == 'internal' && e.message.startsWith('Unknown call'))) rethrow;
+    Future<MapRoute> probe() async {
+      Object? id;
+      try {
+        id = await _call('mapChoiceStart', args);
+      } on CacheSearchException catch (e) {
+        if (!(e.code == 'internal' && e.message.startsWith('Unknown call'))) rethrow;
+      }
+      if (id is int) {
+        // A late start still has to free its native job. With no time left, _jobResult skips polling and frees it.
+        return MapRoute.fromJson(await _jobResult(id, what, limit: limit - clock.elapsed));
+      }
+      // Older cores have only the synchronous route call, which would block progress.
+      return MapRoute.fromJson({
+        'ok': false,
+        'errors': [{'code': 'no_choice', 'message': 'Route choices are unavailable in this core'}],
+      });
     }
-    if (id is int) {
-      return MapRoute.fromJson(await _jobResult(id, 'The route choice',
-          limit: const Duration(milliseconds: 1500) - clock.elapsed));
-    }
-    // Older cores have only the synchronous route call, which would block progress.
-    return MapRoute.fromJson({
-      'ok': false,
-      'errors': [{'code': 'no_choice', 'message': 'Route choices are unavailable in this core'}],
-    });
+    return probe().timeout(limit - clock.elapsed, onTimeout: () => throw TimeoutException('$what timed out'));
   }
 
   /// Retrieves a retained exact route; never computes a replacement route.
