@@ -9,17 +9,19 @@ import 'nav_state.dart';
 /// The internal acceptance trigger. Production constructs it only inside the
 /// compile-time-gated route preview; tests can set [enabled] explicitly.
 class InternalAcceptanceRouteTrigger {
-  const InternalAcceptanceRouteTrigger({required this.enabled, DateTime Function()? clock}) : _clock = clock;
+  const InternalAcceptanceRouteTrigger({required this.enabled, this.clock});
 
   final bool enabled;
-  final DateTime Function()? _clock;
+  final DateTime Function()? clock;
 
   Future<void> start(NavState nav) async {
-    if (!enabled || !nav.supportsLiveNavigation || nav.route == null || nav.phase != NavPhase.previewing) return;
+    if (!enabled || !nav.supportsLiveNavigation || nav.route == null || nav.phase != NavPhase.previewing) {
+      return;
+    }
     final route = nav.route!;
     await nav.start();
     if (!nav.guiding) return;
-    final startedAt = (_clock ?? DateTime.now)();
+    final startedAt = (clock ?? DateTime.now)();
     final event = internalAcceptanceClosure(route, startedAt: startedAt);
     if (event == null) return;
     nav.installInternalAcceptanceEvent(event, expiresAt: startedAt.add(const Duration(minutes: 15)));
@@ -38,8 +40,8 @@ RoadEvent? internalAcceptanceClosure(MapRoute route, {required DateTime startedA
   }
   final length = cumulative.last;
   if (!length.isFinite || length <= 0) return null;
-  final center = math.min(2000, length / 2);
-  final before = math.max(0, center - 100);
+  final center = math.min(2000.0, length / 2);
+  final before = math.max(0.0, center - 100);
   final after = math.min(length, center + 100);
   final point = _pointAt(line, cumulative, center);
   final start = _pointAt(line, cumulative, before);

@@ -1701,7 +1701,7 @@ class NavState extends ChangeNotifier {
   void _applyRoadEvents() {
     _storedRoadEvents = List.unmodifiable([
       ..._realRoadEvents,
-      if (_internalAcceptanceEvent case final event?) event,
+      ?_internalAcceptanceEvent,
     ]);
     final r = route;
     if (r != null && guiding) _matchHazards(r);
