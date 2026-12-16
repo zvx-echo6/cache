@@ -50,10 +50,10 @@ void main() {
     } catch (_) {}
   });
 
-  Future<void> boot(WidgetTester tester, Widget Function() home) async {
+  Future<void> boot(WidgetTester tester, Widget Function() home, {bool synced = false}) async {
     await tester.runAsync(() async {
       final engine = TestLayerEngine(published: TestLayerEngine.layersOf(File('test/fixtures/catalogue.json').readAsStringSync()));
-      maps = MapsState(engine: engine, settingsDirOverride: dir, network: _Allowed());
+      maps = MapsState(engine: engine, settingsDirOverride: dir, network: _Allowed(), deleteReachesOtherDevices: () => synced);
       await maps.init();
     });
     addTearDown(maps.dispose);
@@ -123,9 +123,22 @@ void main() {
     await tester.tap(find.byTooltip('Delete'));
     await tester.pumpAndSettle();
     expect(find.text('Delete Home?'), findsOneWidget);
+    expect(find.text('The downloaded tiles are removed from this device.'), findsOneWidget);
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
     expect(maps.engine.areasOf('hillshade'), isEmpty);
+  });
+
+  testWidgets('deleting a downloaded area explains that linked devices sharing Maps also lose it', (tester) async {
+    await boot(tester, () => CatalogueScreen(maps: maps), synced: true);
+    final area = (await tester.runAsync(() => maps.engine.download('hillshade', maps.viewBounds!, label: 'Home')))!;
+    await settle(tester, () => area.phase == AreaPhase.done);
+    await tester.pump();
+    await tester.tap(find.byTooltip('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.text('The downloaded tiles are removed from this device and your linked devices that share Maps.'), findsOneWidget);
+    await tester.tap(find.text('Keep'));
+    await tester.pumpAndSettle();
   });
 
   // Link audit, batch 2: a layer's card opens the layer sheet at its switch on the Maps tab. A downloaded area's row opens the

@@ -155,7 +155,7 @@ class AreaPage extends StatelessWidget {
                     icon: const Icon(Icons.delete_outline),
                     label: Text('Delete ${a.label}'),
                     onPressed: () async {
-                      if (await askDeleteArea(context, maps.engine, a) && context.mounted) Navigator.of(context).maybePop();
+                      if (await askDeleteArea(context, maps.engine, a, synced: maps.deleteReachesOtherDevices?.call() ?? false) && context.mounted) Navigator.of(context).maybePop();
                     },
                   ),
                 ),

@@ -21,6 +21,16 @@ import 'shelves_calls.dart';
 /// `title`, `source_blake3`, `pieces`, `pages`.
 const String kDocumentsFile = 'documents.tsv';
 
+/// The book's packs and lists were deleted, but at least one local PDF could not be unlinked.
+class PdfCopyNotRemoved implements Exception {
+  PdfCopyNotRemoved(Iterable<String> paths) : paths = List.unmodifiable(paths);
+
+  final List<String> paths;
+
+  @override
+  String toString() => 'One or more PDF copies could not be removed: ${paths.join(', ')}';
+}
+
 /// A library's folder of old per-device logs and its seed log (`log/*.jsonl`).
 const String kLogDir = 'log';
 
@@ -1308,17 +1318,20 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         }
       }
     }
+    final pdfFailures = <String>[];
     for (final f in files) {
       try {
         if (f.pdf.existsSync()) f.pdf.deleteSync();
       } catch (e) {
         _log('Delete: a PDF could not be removed: $e');
+        pdfFailures.add(f.pdf.path);
       }
     }
     // the shard and the lists follow the packs (LibrariesState.rescan runs own_library_sync, then reads the folder again)
     await libraries?.rescan();
     _signature = '';
     await _read();
+    if (pdfFailures.isNotEmpty) throw PdfCopyNotRemoved(pdfFailures);
     return files.length;
   }
 

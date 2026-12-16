@@ -103,7 +103,7 @@ class _VideoScreenState extends State<VideoScreen> {
   }
 
   Future<void> _delete(DownloadedVideo saved) async {
-    if (!await confirmDeleteVideo(context, bytes: saved.size)) return;
+    if (!await confirmDeleteVideo(context, bytes: saved.size, synced: widget.video.deleteReachesOtherDevices?.call() ?? false)) return;
     try {
       await widget.video.deleteSaved(saved);
       // With the site's page not loaded (no connection, or the site removed) nothing is left to show.
