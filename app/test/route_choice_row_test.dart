@@ -70,7 +70,8 @@ void main() {
     if (closure) {
       final p = choicePoint(1200);
       nav.setRoadEvents([RoadEvent(id: 'closed', source: RoadEventSource.event511, sourceId: 'test',
-        kind: RoadEventKind.closure, fullClosure: true, road: 'Main Road', line: const [],
+        kind: RoadEventKind.closure, fullClosure: true, road: 'Main Road',
+        line: [for (final east in [1160.0, 1240.0]) LL(p.lat, choicePoint(east).lon)],
         point: LL(p.lat, p.lon), fetchedAt: now)]);
     }
     expect(await nav.requestRouteChoice(), hasLength(1));
