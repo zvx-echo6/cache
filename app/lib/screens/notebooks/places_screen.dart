@@ -324,12 +324,16 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
       confirmDismiss: (_) async {
         if (!_deleting.add(e.id)) return false;
         setState(() {});
-        final deleted = await _deletePlace(ScaffoldMessenger.of(context), nb, pd, e);
-        if (mounted) {
-          setState(() {
-            if (deleted) _entries = _entries?.where((entry) => entry.id != e.id).toList();
-            _deleting.remove(e.id);
-          });
+        var deleted = false;
+        try {
+          deleted = await _deletePlace(ScaffoldMessenger.of(context), nb, pd, e);
+        } finally {
+          if (mounted) {
+            setState(() {
+              if (deleted) _entries = _entries?.where((entry) => entry.id != e.id).toList();
+              _deleting.remove(e.id);
+            });
+          }
         }
         return false;
       },

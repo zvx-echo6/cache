@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -134,7 +135,66 @@ class _HeldBackend extends FakeNotebookBackend {
   }
 }
 
+class _HangingConnections extends ChangeNotifier implements SyncConnections {
+  @override
+  List<SyncTargetConfig> get targets => const [];
+  @override
+  SyncTargetConfig? target(SyncKind kind) => null;
+  @override
+  bool get syncing => false;
+  @override
+  String? status(String id) => null;
+  @override
+  List<SyncConflict> conflicts(String id) => const [];
+  @override
+  List<String> merged(String id) => const [];
+  @override
+  List<String> keptAsTwo(String id) => const [];
+  @override
+  int notAdded(String id) => 0;
+  @override
+  Future<String?> connect(SyncKind kind, String path, {String? display}) async => null;
+  @override
+  Future<void> disconnect(String id) async {}
+  @override
+  Future<void> setPaused(String id, bool paused) async {}
+  @override
+  Future<void> setImportTag(String id, String tag) async {}
+  @override
+  Future<void> syncAll() async {}
+  @override
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async => null;
+  @override
+  Future<String?> importedFrom(String entryId) => Completer<String?>().future;
+  @override
+  Future<({String path, String display})?> Function(BuildContext context)? get ownPicker => null;
+}
+
 void main() {
+  testWidgets('a hanging import-source check restores the notebook swipe row after 30 seconds', (tester) async {
+    final r = _Rig(SyncKind.obsidian);
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T16:12:00-06:00', title: 'Slow source', body: 'Keep me');
+    final connections = _HangingConnections();
+    addTearDown(connections.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.dark),
+      home: NotebookScreen(deps: NotebookDeps(notebook: r.nb, places: PlaceChoices.none, deviceConnections: connections), notebookId: book.id),
+    ));
+    await tester.pumpAndSettle();
+    final row = tester.widget<Dismissible>(find.byKey(ValueKey('entry-${entry.id}')));
+    final completed = Completer<bool?>();
+    row.confirmDismiss!(DismissDirection.endToStart).then(completed.complete, onError: completed.completeError);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 31));
+    expect(completed.isCompleted, isTrue);
+    expect(await completed.future, isFalse);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not check where this entry was imported from. Try again.'), findsOneWidget);
+    expect(find.text('Slow source'), findsOneWidget);
+  });
+
   test('a byte-identical peer restore is live once the consumed delete marker is gone', () async {
     final backend = _HeldBackend();
     final r = _Rig(SyncKind.share, backend: backend);
@@ -237,10 +297,47 @@ void main() {
     expect(r.folder.text, isNot(contains(path)));
   });
 
+  for (final callFails in [true, false]) {
+  test('a held same-name notebook is not consumed when peer file dates are unavailable: callFails=$callFails', () async {
+    final backend = _HeldBackend();
+    const path = 'Journal/peer.md';
+    const text = '---\ncache_id: peer-id\nnotebook: Journal\nwhen: 2026-10-27T16:12:00\n---\nNew notebook';
+    final r = _Rig(SyncKind.share, backend: backend, readShareVersions: () async {
+      if (callFails) throw const FormatException('unavailable');
+      return {'files': {path: [1, 123, text.length]}};
+    });
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    await r.engine.run();
+    final bookDef = await backend.call('notebook', {'id': book.id});
+    await r.nb.deleteNotebook(book.id);
+    backend.heldBooks.add(book.id);
+    backend.heldBookDefs.add(bookDef);
+    r.folder.text.remove('.cache/notebooks.json');
+    r.folder.text['_deleted/notebook-${book.id}.json'] = jsonEncode({
+      'notebook': book.id,
+      'name': book.name,
+      'at': DateTime(2026, 10, 29, 17, 2).millisecondsSinceEpoch,
+    });
+    r.folder.text[path] = text;
+    final engine = r.engine;
+    final report = await engine.run();
+    expect(await r.nb.entry('peer-id'), isNull);
+    expect(report.conflicts, 1);
+    expect(engine.conflicts.single.title,
+        'A notebook named Journal came from another device while a deleted notebook with that name is held');
+  });
+  }
+
   for (final markerPresent in [true, false]) {
     test('a new same-name peer notebook survives with marker present: $markerPresent', () async {
       final backend = _HeldBackend();
-      final r = _Rig(SyncKind.share, backend: backend);
+      const path = 'Journal/peer.md';
+      const text = '---\ncache_id: peer-id\nnotebook: Journal\nwhen: 2026-10-27T16:12:00\n---\nA new notebook';
+      late int arrival;
+      final r = _Rig(SyncKind.share, backend: backend, readShareVersions: () async => {
+        'files': {path: [arrival, arrival, text.length]},
+      });
       addTearDown(() => r.state.parent.deleteSync(recursive: true));
       final book = await r.journal();
       await r.engine.run();
@@ -254,10 +351,9 @@ void main() {
         r.folder.text['_deleted/notebook-${book.id}.json'] =
             jsonEncode({'notebook': book.id, 'name': book.name, 'at': deletedAt});
       }
-      const path = 'Journal/peer.md';
-      const text = '---\ncache_id: peer-id\nnotebook: Journal\nwhen: 2026-10-27T16:12:00\n---\nA new notebook';
+      arrival = deletedAt + 30000;
       r.folder.text[path] = text;
-      r.folder.mtime[path] = deletedAt + 30000;
+      r.folder.mtime[path] = arrival;
       expect((await r.engine.run()).keptDeletedEdits, isEmpty);
       await r.engine.run();
       final entry = await r.nb.entry('peer-id');
@@ -279,14 +375,50 @@ void main() {
     final batch = await r.nb.deleteEntryToBatch(entry.id);
     await r.engine.run();
     expect(r.folder.text[path], contains('cachesync: off'));
-    r.folder.text[path] = r.folder.text[path]!.replaceFirst('The original line.', 'An outside edit while deleted.');
     await r.nb.restoreDeletedBatch(batch.id);
     await r.engine.run();
     final files = r.folder.text.keys.where((path) => path.endsWith('.md'));
     expect(files, [path]);
     expect(r.folder.text[path], contains('cache_id: ${entry.id}'));
     expect(r.folder.text[path], isNot(contains('cachesync: off')));
-    expect((await r.nb.entry(entry.id))?.body, contains('An outside edit while deleted.'));
+    expect((await r.nb.entry(entry.id))?.body, contains('The original line.'));
+  });
+
+  test('restoring an edited released Obsidian note writes a new note and leaves the edit alone', () async {
+    final r = _Rig(SyncKind.obsidian, backend: _HeldBackend());
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    await r.journal();
+    const path = 'My original.md';
+    r.folder.text[path] = '#cachesync\nThe original line.\n';
+    await r.engine.run();
+    final entry = (await r.nb.entries(r.nb.journal!.id)).single;
+    final batch = await r.nb.deleteEntryToBatch(entry.id);
+    await r.engine.run();
+    const edit = 'An outside edit while deleted.';
+    r.folder.text[path] = r.folder.text[path]!.replaceFirst('The original line.', edit);
+    await r.nb.restoreDeletedBatch(batch.id);
+    await r.engine.run();
+    expect(r.folder.text[path], contains(edit));
+    expect(r.folder.text[path], isNot(contains('cache_id: ${entry.id}')));
+    expect(r.folder.text.entries.where((e) => e.key != path && e.key.endsWith('.md')).any((e) => e.value.contains('cache_id: ${entry.id}')), isTrue);
+  });
+
+  test('re-adoption ignores only the release property, not another off line in the note', () async {
+    final r = _Rig(SyncKind.obsidian, backend: _HeldBackend());
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    await r.journal();
+    const path = 'My original.md';
+    r.folder.text[path] = '#cachesync\nThe original line.\ncachesync: on\n';
+    await r.engine.run();
+    final entry = (await r.nb.entries(r.nb.journal!.id)).single;
+    final batch = await r.nb.deleteEntryToBatch(entry.id);
+    await r.engine.run();
+    r.folder.text[path] = r.folder.text[path]!.replaceFirst('cachesync: on', 'cachesync: off');
+    await r.nb.restoreDeletedBatch(batch.id);
+    await r.engine.run();
+    expect(r.folder.text[path], contains('cachesync: off'));
+    expect(r.folder.text[path], isNot(contains('cache_id: ${entry.id}')));
+    expect(r.folder.text.values.join(), contains('cache_id: ${entry.id}'));
   });
 
   test('an imported entry whose original is gone is restored to a new file', () async {
@@ -325,15 +457,65 @@ void main() {
       final batch = await r.nb.deleteEntryToBatch(entry.id);
       await r.engine.run();
       expect(r.folder.text[path], contains('cachesync:: off'));
-      String edit(String text) => text.replaceFirst('stove', 'fuel').replaceFirst('Pack list', 'Camp gear');
-      r.folder.text[path] = edit(r.folder.text[path]!);
       await r.nb.restoreDeletedBatch(batch.id);
       await r.engine.run();
       expect(r.folder.text.keys.where((key) => key.endsWith('.md')), [path]);
-      expect(r.folder.text[path], edit(imported));
-      expect((await r.nb.entry(entry.id))?.body, contains('fuel'));
+      expect(r.folder.text[path], imported);
+      expect((await r.nb.entry(entry.id))?.body, isNotEmpty);
     });
   }
+
+  test('restoring an edited released Logseq page exports a new page and keeps the original edit', () async {
+    final r = _Rig(SyncKind.logseq, backend: _HeldBackend());
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    await r.journal();
+    const path = 'pages/Gear list.md';
+    r.folder.text[path] = 'tags:: cachesync\n\n- Water filter\n- stove\n';
+    await r.engine.run();
+    final entry = (await r.nb.entries(r.nb.journal!.id)).single;
+    final batch = await r.nb.deleteEntryToBatch(entry.id);
+    await r.engine.run();
+    r.folder.text[path] = r.folder.text[path]!.replaceFirst('stove', 'fuel');
+    await r.nb.restoreDeletedBatch(batch.id);
+    await r.engine.run();
+    expect(r.folder.text[path], contains('fuel'));
+    expect(r.folder.text.values.join(), contains('cache-id:: ${entry.id}'));
+  });
+
+  test('restoring an edited released Logseq block writes a new block and leaves the edit alone', () async {
+    final r = _Rig(SyncKind.logseq, backend: _HeldBackend());
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    await r.journal();
+    const path = 'journals/2026_10_29.md';
+    r.folder.text[path] = '- Pack list #cachesync\n\t- stove\n';
+    await r.engine.run();
+    final entry = (await r.nb.entries(r.nb.journal!.id)).single;
+    final batch = await r.nb.deleteEntryToBatch(entry.id);
+    await r.engine.run();
+    r.folder.text[path] = r.folder.text[path]!.replaceFirst('stove', 'fuel');
+    await r.nb.restoreDeletedBatch(batch.id);
+    await r.engine.run();
+    expect(r.folder.text[path], contains('fuel'));
+    expect(r.folder.text.values.join(), contains('cache-id:: ${entry.id}'));
+  });
+
+  test('restoring an imported block with multiple matching released blocks does not stop sync', () async {
+    final r = _Rig(SyncKind.logseq, backend: _HeldBackend());
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    await r.journal();
+    const path = 'journals/2026_10_29.md';
+    r.folder.text[path] = '- Pack list #cachesync\n\t- stove\n';
+    await r.engine.run();
+    final entry = (await r.nb.entries(r.nb.journal!.id)).single;
+    final batch = await r.nb.deleteEntryToBatch(entry.id);
+    await r.engine.run();
+    final released = r.folder.text[path]!;
+    r.folder.text[path] = '$released$released';
+    await r.nb.restoreDeletedBatch(batch.id);
+    await r.engine.run();
+    expect((await r.nb.entry(entry.id)), isNotNull);
+    expect(r.folder.text.values.join(), contains('cache-id:: ${entry.id}'));
+  });
 
   for (final kind in [SyncKind.share, SyncKind.obsidian, SyncKind.logseq]) {
     test('${kind.name} skips a held echo and saves a changed version locally while other entries sync', () async {

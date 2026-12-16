@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/notebook/notebook_state.dart';
+import 'package:cache/notebook/notebook_model.dart';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 
 /// cs_notebook in memory, with the core's rules that the screens rely on: a Journal on first use, field ids, most recently used
@@ -382,8 +383,9 @@ class FakeNotebookBackend implements NotebookBackend {
 }
 
 /// A NotebookState on the fake, with a media folder in the system temp folder.
-NotebookState fakeNotebook(FakeNotebookBackend backend, {Directory? media, Future<void> Function()? reloadRecoveryLayers}) {
+NotebookState fakeNotebook(FakeNotebookBackend backend, {Directory? media, Future<void> Function()? reloadRecoveryLayers,
+    bool Function(Notebook, NbEntry?)? sharedDelete}) {
   backend.media = media;
-  return NotebookState(backend: backend, reloadRecoveryLayers: reloadRecoveryLayers,
+  return NotebookState(backend: backend, reloadRecoveryLayers: reloadRecoveryLayers, sharedDelete: sharedDelete,
       mediaDir: () async => media ?? Directory('${Directory.systemTemp.path}/cache-notebook-test-media'));
 }

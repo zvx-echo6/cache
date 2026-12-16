@@ -422,7 +422,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
           setState(() {});
           var deleted = false;
           try {
-            if (!await confirmImportedEntryDelete(context, widget.deps.importSource(e.id)) || !mounted) return false;
+            if (!await confirmImportedEntryDelete(context, widget.deps.importSource(e.id).timeout(const Duration(seconds: 30))) || !mounted) return false;
             deleted = await deleteWithUndo(
               ScaffoldMessenger.of(context),
               kind: 'Entry',

@@ -99,7 +99,7 @@ class SyncReport {
 
 /// One entry's state at the last sync: where it is, the text it had there, and the entry's rev then.
 class _Item {
-  _Item(this.path, this.base, this.rev, {this.extra = const [], this.imp, this.w0, this.uk = const [], this.ht = false, this.ch, this.releasedAround});
+  _Item(this.path, this.base, this.rev, {this.extra = const [], this.imp, this.w0, this.uk = const [], this.ht = false, this.ch, this.releasedAround, this.releaseHash});
 
   String path;
   String base;
@@ -122,11 +122,13 @@ class _Item {
   /// none was recorded (or the record is from before it was kept). Weighed against a delete marker's `at`: the later wins.
   final int? ch;
   ({String? before, String? after})? releasedAround;
+  String? releaseHash;
 
   Map<String, dynamic> toJson() => {
         'path': path, 'base': base, 'rev': rev, if (extra.isNotEmpty) 'extra': extra, if (imp != null) 'imp': imp, if (w0 != null) 'w0': w0, if (uk.isNotEmpty) 'uk': uk,
         if (ht) 'ht': true, if (ch != null) 'ch': ch,
         if (releasedAround case final a?) 'releasedAround': [a.before, a.after],
+        if (releaseHash != null) 'releaseHash': releaseHash,
       };
 
   static _Item fromJson(Map j) => _Item('${j['path']}', '${j['base']}', (j['rev'] as num?)?.toInt() ?? 0,
@@ -134,7 +136,7 @@ class _Item {
       releasedAround: switch (j['releasedAround']) {
         [final String? before, final String? after] => (before: before, after: after),
         _ => null,
-      });
+      }, releaseHash: j['releaseHash'] as String?);
 }
 
 /// A note the person made with the import tag and no Cache id, found by the scan.
@@ -1128,10 +1130,22 @@ class NotebookSyncCore {
             final book = shared == null ? (kind == SyncKind.share ? reservations.heldBooks[f.doc.notebook] : null)
                 : (reservations.notebooks.contains(shared['id']) ? Notebook.fromJson(shared) : null);
             final listing = f.listing;
-            final entryModified = switch (shareVersions?[f.path]) {
+            final version = shareVersions?[f.path];
+            final entryModified = switch (version) {
               [final int at, final int mtime, final int size] when listing?.mtime == mtime && listing?.size == size => at,
-              _ => listing?.mtime ?? 0,
+              _ => 0,
             };
+            if (kind == SyncKind.share && bookMarks.isNotEmpty &&
+                (readShareVersions == null || shareVersions == null || switch (version) {
+                  [final int _, final int mtime, final int size] => listing?.mtime != mtime || listing?.size != size,
+                  _ => true,
+                })) {
+              if (book != null) {
+                conflicts.add(SyncConflict(entryId: '', kind: ConflictKind.unreadable,
+                    title: 'A notebook named ${book.name} came from another device while a deleted notebook with that name is held', path: f.path));
+              }
+              continue;
+            }
             // A matching name can belong to a new notebook. Only an entry
             // written under the old notebook's own marker can be consumed.
             if (book != null && entryModified > 0 && bookMarks.any((m) =>
@@ -1741,16 +1755,34 @@ class NotebookSyncCore {
     }
     if (path == null || cur == null) return;
     final String? next;
+    String? releasedText;
     switch (s.imp) {
       case 'note':
         next = releasedObsidian(cur);
+        releasedText = next;
       case 'page':
         next = lsPageReleased(cur);
+        releasedText = next;
       default:
         final p = splitPage(cur);
-        next = p.head + [for (final b in p.blocks) b.cacheId == id ? lsBlockReleased(b) : b.text].join();
+        final blocks = <String>[];
+        for (final b in p.blocks) {
+          if (b.cacheId == id) {
+            releasedText = lsBlockReleased(b);
+            blocks.add(releasedText);
+          } else {
+            blocks.add(b.text);
+          }
+        }
+        next = p.head + blocks.join();
     }
-    if (next != null && next != cur) await folder.writeText(path, next);
+    if (next != null && next != cur) {
+      await folder.writeText(path, next);
+      if (remember) {
+        if (releasedText != null) s.releaseHash = _sha(_releaseComparable(releasedText, s.imp!));
+        await _save();
+      }
+    }
   }
 
   ({String? before, String? after}) _aroundBlock(List<LsBlock> blocks, int index) {
@@ -1767,8 +1799,10 @@ class NotebookSyncCore {
     String? next;
     switch (item.imp) {
       case 'note':
+        if (item.releaseHash != null && _sha(_releaseComparable(cur, 'note')) != item.releaseHash) return null;
         next = unit = readoptObsidian(cur, id);
       case 'page':
+        if (item.releaseHash != null && _sha(_releaseComparable(cur, 'page')) != item.releaseHash) return null;
         next = unit = readoptLsPage(cur, id);
       case 'block':
         final page = splitPage(cur);
@@ -1786,8 +1820,9 @@ class NotebookSyncCore {
         final old = lsBlockReleased(lsBlockOf(item.base));
         final exact = candidates.where((b) => b.text == old).toList();
         final matches = exact.isEmpty ? candidates : exact;
-        if (matches.length != 1) throw const FileSystemException('More than one released block matches the import');
+        if (matches.length != 1) return null;
         final block = matches.single;
+        if (item.releaseHash != null && _sha(_releaseComparable(block.text, 'block')) != item.releaseHash) return null;
         unit = readoptLsBlock(block, id);
         next = page.head + [for (final b in page.blocks) identical(b, block) ? unit : b.text].join();
     }
@@ -1796,6 +1831,23 @@ class NotebookSyncCore {
     if (doc == null) throw const FileSystemException('Could not read the released note');
     await folder.writeText(item.path, next);
     return _Unit(item.path, unit, doc);
+  }
+
+  String _releaseComparable(String text, String kind) {
+    if (kind == 'note') {
+      final t = text.replaceAll('\r\n', '\n');
+      final end = t.indexOf('\n---', 3);
+      if (end < 0) return t;
+      final properties = t.substring(0, end + 1).replaceFirst(
+          RegExp(r'^[ \t]*cachesync:[ \t]*off[ \t]*\n', multiLine: true, caseSensitive: false), '');
+      return properties + t.substring(end + 1);
+    }
+    final off = RegExp(r'^[ \t]*cachesync::[ \t]*off[ \t]*\r?\n', multiLine: true, caseSensitive: false);
+    if (kind == 'page') {
+      final page = splitPage(text);
+      return page.head.replaceFirst(off, '') + page.blocks.map((block) => block.text).join();
+    }
+    return text.replaceFirst(off, '');
   }
 
   /// An imported note that is still there without Cache's id (the person took it out): a file or page at its place, a block

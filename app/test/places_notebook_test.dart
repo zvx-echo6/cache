@@ -32,8 +32,8 @@ Future<({double lat, double lon})?> _here() async => (lat: 42.5600, lon: -114.46
 Future<List<NbPlace>> _saved() async => const [];
 
 class _Rig {
-  _Rig() : store = FakeNotebookBackend() {
-    nb = fakeNotebook(store);
+  _Rig({bool failSharedDelete = false}) : store = FakeNotebookBackend() {
+    nb = fakeNotebook(store, sharedDelete: failSharedDelete ? (book, entry) => throw StateError('shared-delete failed') : null);
     alerts = PlaceAlerts.memory();
   }
 
@@ -385,6 +385,23 @@ void main() {
       expect(r.store.recovery.values.single.summary['object_id'], entry.id);
       await tester.tap(find.text('Undo'));
       await tester.pumpAndSettle();
+      expect(find.text('Cabin'), findsOneWidget);
+    });
+
+    testWidgets('a Places swipe restores the row when shared-delete lookup throws', (tester) async {
+      final r = _Rig(failSharedDelete: true);
+      final book = await r.saved();
+      final entry = await r.place(book, 'Cabin', 44.1, -115.2);
+      await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+      final row = tester.widget<Dismissible>(find.byKey(ValueKey('place-${entry.id}')));
+      Object? thrown;
+      try {
+        await row.confirmDismiss!(DismissDirection.endToStart);
+      } catch (error) {
+        thrown = error;
+      }
+      await tester.pumpAndSettle();
+      expect(thrown, isA<StateError>());
       expect(find.text('Cabin'), findsOneWidget);
     });
 
