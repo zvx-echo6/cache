@@ -87,6 +87,48 @@ void main() {
     );
   }
 
+  test('a fix up to two seconds ahead of the phone clock can yield an offer', () {
+    final accepted = position(age: const Duration(seconds: -2));
+    expect(evaluate(bypass(), originPosition: accepted, latest: accepted), hasLength(1));
+    final tooFarAhead = position(age: const Duration(milliseconds: -2001));
+    expect(evaluate(bypass(), originPosition: tooFarAhead, latest: tooFarAhead), isEmpty);
+  });
+
+  test('a feed refresh changes the revision for hazards that change, go stale or expire', () {
+    final end = now.add(const Duration(minutes: 5)).millisecondsSinceEpoch ~/ 1000;
+    List<RoadEvent> events({double east = 1200, bool stale = false}) => [
+      event('closure', east, endUnix: end, stale: stale),
+    ];
+    expect(choices.replaceEvents(events()), isTrue);
+    final revision = choices.eventRevision;
+    now = now.add(const Duration(minutes: 1));
+    expect(choices.replaceEvents(events()), isFalse);
+    expect(choices.eventRevision, revision);
+    expect(choices.replaceEvents(events(east: 1300)), isTrue);
+    expect(choices.replaceEvents(events(east: 1300, stale: true)), isTrue);
+    expect(choices.replaceEvents(events(east: 1300, stale: true)), isFalse);
+    expect(choices.replaceEvents(events(east: 1300)), isTrue);
+    now = now.add(const Duration(minutes: 5));
+    expect(choices.replaceEvents(events(east: 1300)), isTrue);
+    expect(choices.replaceEvents(events(east: 1300)), isFalse);
+  });
+
+  test('an unchanged hazard ages out using the latest fetch time', () {
+    final fetched = now;
+    final initial = event('closure', 1200, full: true);
+    expect(choices.replaceEvents([initial]), isTrue);
+    final first = evaluate(bypass(), trigger: null).single;
+    expect(first.eventId, 'closure');
+    now = fetched.add(const Duration(hours: 5));
+    final refreshed = event('closure', 1200, full: true);
+    expect(choices.replaceEvents([refreshed]), isFalse);
+    now = fetched.add(const Duration(hours: 7));
+    expect(evaluate(bypass(), trigger: null).single.eventId, 'closure');
+    now = fetched.add(const Duration(hours: 12));
+    expect(choices.replaceEvents([refreshed]), isTrue);
+    expect(evaluate(bypass(), trigger: null).single.eventId, isNull);
+  });
+
   test('the smaller saving must satisfy both 180 seconds and 10 percent', () {
     expect(evaluate(bypass(time: 820)).single.deltaS, -180);
     expect(evaluate(bypass(time: 821)), isEmpty);

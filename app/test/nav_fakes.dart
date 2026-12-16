@@ -159,6 +159,7 @@ class FakeBackend implements MapBackend {
   /// The (avoid highways, avoid tolls) sent with each route call.
   final List<(bool, bool)> avoids = [];
   final List<bool> driveChoices = [];
+  final List<String?> baseRouteIds = [];
   final List<Map<String, dynamic>> destinations = [];
   final List<int> alternativeCounts = [];
   Future<MapSearchResponse> Function(String query, {GeoPoint? near, bool? meaning})? onSearch;
@@ -191,13 +192,14 @@ class FakeBackend implements MapBackend {
   }
 
   @override
-  Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false}) async {
+  Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false, String? baseRouteId}) async {
     calls.add('route:$mode:${to['name']}:${from == null ? 'nofrom' : 'from'}');
     froms.add(from);
     vias.add(via);
     landAccesses.add(landAccess);
     avoids.add((avoidHighways, avoidTolls));
     driveChoices.add(driveChoice);
+    baseRouteIds.add(baseRouteId);
     destinations.add(to);
     alternativeCounts.add(alternatives);
     final h = onRoute;

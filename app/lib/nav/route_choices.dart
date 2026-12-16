@@ -91,6 +91,7 @@ class RouteChoiceOffer {
 }
 
 const routeChoiceJobLimit = Duration(seconds: 5);
+const _fixClockSkew = Duration(seconds: 2);
 const _autoInterval = Duration(minutes: 1);
 const _periodicTime = Duration(minutes: 5);
 const _periodicDistanceM = 3000;
@@ -107,7 +108,7 @@ const _leadAcceptS = 20.0;
 
 bool _reliableFix(Fix fix, DateTime now) {
   final age = now.difference(fix.time);
-  return !age.isNegative &&
+  return age >= -_fixClockSkew &&
       age <= routeChoiceJobLimit &&
       fix.lat.isFinite &&
       fix.lon.isFinite &&
@@ -127,6 +128,7 @@ class RouteChoices {
   final _lines = Expando<_RouteLine>();
   final _hazards = Expando<_HazardCache>();
   List<RoadEvent> _events = const [];
+  Map<String, Object> _eventKeys = const {};
   int _eventRevision = 0;
   int get eventRevision => _eventRevision;
 
@@ -283,12 +285,22 @@ class RouteChoices {
   }
 
   bool replaceEvents(List<RoadEvent> events) {
-    Object key(RoadEvent e) => (_material(e), e.stale, e.fetchedAt);
-    final next = {for (final e in events) e.id: key(e)};
-    if (next.length == _events.length && _events.every((e) => next[e.id] == key(e))) {
+    final now = clock();
+    final next = {
+      for (final e in events)
+        e.id: (
+          _material(e),
+          e.stale,
+          e.endUnix != null && e.endUnix! * 1000 < now.millisecondsSinceEpoch,
+          e.fetchedAt != null && now.difference(e.fetchedAt!) <= kHazardMaxAge,
+        ),
+    };
+    // Keep the newest fetch times for the hazard cache's next expiry check.
+    _events = List.unmodifiable(events);
+    if (next.length == _eventKeys.length && next.entries.every((e) => _eventKeys[e.key] == e.value)) {
       return false;
     }
-    _events = List.unmodifiable(events);
+    _eventKeys = next;
     _eventRevision++;
     return true;
   }

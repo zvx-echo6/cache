@@ -44,7 +44,7 @@ class DemoMapBackend implements MapBackend {
   }
 
   @override
-  Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false}) async {
+  Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false, String? baseRouteId}) async {
     if (driveChoice) {
       return MapRoute.fromJson({
         'ok': false,

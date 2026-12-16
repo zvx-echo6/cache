@@ -708,7 +708,7 @@ impl crate::handle::Handle {
             return Ok(snapshot.to_string());
         }
         for k in o.keys() {
-            if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls", "drive_choice"].contains(&k.as_str()) {
+            if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls", "drive_choice", "base_route_id"].contains(&k.as_str()) {
                 return Err(Error::bad_json(format!("{k}: not allowed")));
             }
         }
@@ -722,6 +722,11 @@ impl crate::handle::Handle {
             }
         };
         let drive_choice = flag("drive_choice")?;
+        let base_route_id = match o.get("base_route_id") {
+            None => None,
+            Some(_) if !drive_choice => return Err(Error::bad_json("base_route_id: requires drive_choice")),
+            Some(id) => Some(id.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| Error::bad_json("base_route_id: must be a non-empty string"))?.to_owned()),
+        };
         let to = self.map_end(Some(o.get("to").ok_or_else(|| Error::bad_json("to: required"))?), "to", !drive_choice)?;
         let from = self.map_end(o.get("from"), "from", !drive_choice)?;
         let via = match o.get("via") {
@@ -731,8 +736,8 @@ impl crate::handle::Handle {
         };
         let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
         let (avoid_highways, avoid_tolls) = (flag("avoid_highways")?, flag("avoid_tolls")?);
-        let req = cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, from_heading_deg, avoid_highways, avoid_tolls };
-        let (out, active) = cache_navigate::map::route(nav, &req).map_err(tool_err)?;
+        let req = cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, base_route_id, from_heading_deg, avoid_highways, avoid_tolls };
+        let (out, active) = cache_navigate::map::route(nav, &req, &self.ext.routes).map_err(tool_err)?;
         if !active.is_empty() {
             self.ext.routes.add(&active);
         }
@@ -750,11 +755,7 @@ impl crate::handle::Handle {
                 let wanted = v["route_id"].as_str().or(r["route_id"].as_str()).unwrap_or("");
                 match self.ext.routes.get(wanted) {
                     Some(a) => a,
-                    None => {
-                        let a = std::sync::Arc::new(cache_navigate::map::ActiveRoute::from_json(r).map_err(Error::bad_json)?);
-                        self.ext.routes.add(std::slice::from_ref(&a));
-                        a
-                    }
+                    None => self.ext.routes.load_snapshot(r).map_err(Error::bad_json)?,
                 }
             }
             (None, None) => return Err(Error::bad_json("route_id (or a route object) is required")),

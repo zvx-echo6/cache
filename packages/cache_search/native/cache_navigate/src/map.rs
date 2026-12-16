@@ -86,6 +86,7 @@ pub struct MapRouteReq {
     pub alternatives: usize,
     /// Probe on installed roads and vary only the first leg. The snapshots are not stored for progress.
     pub drive_choice: bool,
+    pub base_route_id: Option<String>,
     /// The vehicle's heading at `from` when it is moving (a re-route), degrees clockwise from north.
     pub from_heading_deg: Option<f64>,
     /// Drive only: avoid highways / tolls.
@@ -176,11 +177,12 @@ fn major_road_streets(steps: &[Step], name: &str) -> Value {
     StreetName::list_json(streets)
 }
 
-fn route_object(legs: &[Directions], ends: &[&MapEnd], mode: TravelMode, land: Boundary, have_offroad: bool) -> Value {
+fn route_object(legs: &[impl std::borrow::Borrow<Directions>], ends: &[&MapEnd], mode: TravelMode, land: Boundary, have_offroad: bool) -> Value {
     let mut pts: Vec<(f64, f64)> = Vec::new();
     // (step, begin index, end index in the combined geometry, leg)
     let mut placed: Vec<(Step, usize, usize)> = Vec::new();
     for (li, d) in legs.iter().enumerate() {
+        let d = d.borrow();
         let leg_pts = decode_polyline6(&d.shape);
         let base = if pts.is_empty() { 0 } else { pts.len() - 1 };
         let mut cursor = 0usize;
@@ -289,14 +291,14 @@ fn route_object(legs: &[Directions], ends: &[&MapEnd], mode: TravelMode, land: B
     // (+ 0.0 turns the -0.0 that an empty sum gives into 0.0)
     let (road_m, offroad_m) = (seg_len(true) + 0.0, seg_len(false) + 0.0);
     let total_m = pts.len().checked_sub(1).map(at).unwrap_or(0.0);
-    let duration_s: i64 = legs.iter().map(|d| d.duration_s).sum();
+    let duration_s: i64 = legs.iter().map(|d| d.borrow().duration_s).sum();
 
-    let first = &legs[0];
-    let last = &legs[legs.len() - 1];
+    let first = legs[0].borrow();
+    let last = legs[legs.len() - 1].borrow();
     let id = if legs.len() == 1 {
         first.route_id.clone()
     } else {
-        format!("{}+{:08x}", first.route_id, fnv(&legs.iter().map(|d| d.route_id.as_str()).collect::<String>()))
+        format!("{}+{:08x}", first.route_id, fnv(&legs.iter().map(|d| d.borrow().route_id.as_str()).collect::<String>()))
     };
     let mut o = Map::new();
     o.insert("route_id".into(), json!(id));
@@ -319,12 +321,12 @@ fn route_object(legs: &[Directions], ends: &[&MapEnd], mode: TravelMode, land: B
     o.insert("major_roads".into(), Value::Array(first.major_roads.iter().map(|(n, k)| json!({"name": n, "distance_km": k, "streets": major_road_streets(&first.steps, n)})).collect()));
     let mut warnings: Vec<Value> = Vec::new();
     for d in legs {
-        warnings.extend(build::warnings(d, have_offroad, DEFAULT_OFFROAD_SNAP_M));
+        warnings.extend(build::warnings(d.borrow(), have_offroad, DEFAULT_OFFROAD_SNAP_M));
     }
     o.insert("warnings".into(), Value::Array(warnings));
     // how the route was made, in plain words (data missing and what was used): only when there is something to say
     let mut notes: Vec<String> = Vec::new();
-    for n in legs.iter().flat_map(|d| d.notes.iter()) {
+    for n in legs.iter().flat_map(|d| d.borrow().notes.iter()) {
         if !notes.contains(n) {
             notes.push(n.clone());
         }
@@ -414,18 +416,14 @@ fn no_drive_choice(req: &MapRouteReq, message: &str) -> (Value, Vec<Arc<ActiveRo
 /// The complete route: `{"ok": true, ...route object..., "alternatives": [route objects]}`, or `{"ok": false, "errors": [...]}`.
 /// Also returns the routes (best first, then alternatives) in the form `cs_map_progress` follows. A drive-choice probe
 /// returns only snapshots. An accepted snapshot can later be loaded with a fresh ID using `cs_map_progress`.
-pub fn route(core: &NavCore, req: &MapRouteReq) -> Result<(Value, Vec<Arc<ActiveRoute>>), ToolError> {
-    if req.drive_choice && req.mode != TravelMode::Drive {
-        return Ok(no_drive_choice(req, "Route choices are available for driving on roads"));
-    }
+pub fn route(core: &NavCore, req: &MapRouteReq, store: &RouteStore) -> Result<(Value, Vec<Arc<ActiveRoute>>), ToolError> {
     let mut stops: Vec<&MapEnd> = vec![&req.from];
     stops.extend(req.via.iter());
     stops.push(&req.to);
-    let prep = if req.drive_choice {
-        crate::TilePrep { state: crate::FetchState::Offline, ..Default::default() }
-    } else {
-        core.prepare_tiles(&stops.iter().map(|e| (e.lat, e.lon)).collect::<Vec<_>>())
-    };
+    if req.drive_choice {
+        return drive_choice(core, req, store, &stops);
+    }
+    let prep = core.prepare_tiles(&stops.iter().map(|e| (e.lat, e.lon)).collect::<Vec<_>>());
     let mut legs: Vec<Directions> = Vec::new();
     let mut have_offroad = false;
     for (i, pair) in stops.windows(2).enumerate() {
@@ -436,56 +434,89 @@ pub fn route(core: &NavCore, req: &MapRouteReq) -> Result<(Value, Vec<Arc<Active
         }
         legs.push(d);
     }
-    let first_ends = if req.drive_choice {
-        let Some(ends) = legs.iter().map(road_leg_ends).collect::<Option<Vec<_>>>() else {
-            return Ok(no_drive_choice(req, "Route choices require a complete road route"));
-        };
-        // route_object shares one geometry point at each join. A different snap would skip a point of the unchanged leg.
-        if ends.windows(2).any(|pair| pair[0][1] != pair[1][0]) {
-            return Ok(no_drive_choice(req, "A stop snaps to different points on its incoming and outgoing roads"));
-        }
-        Some(ends[0])
-    } else {
-        None
-    };
     let mut main = route_object(&legs, &stops, req.mode, req.land_access, have_offroad);
     let mut alternatives: Vec<Value> = Vec::new();
-    if req.alternatives > 0 && (req.drive_choice || legs.len() == 1) && main["routing"] == "road" {
+    if req.alternatives > 0 && legs.len() == 1 && main["routing"] == "road" {
         let nr = leg_request(req, stops[0], stops[1], true);
-        for mut d in core.alternatives(&nr, req.alternatives)? {
-            if let Some(ends) = first_ends {
-                if road_leg_ends(&d) != Some(ends) {
-                    continue;
-                }
-                // The road-only alternatives call does not compute last-mile warnings for these same snaps.
-                d.warnings.clone_from(&legs[0].warnings);
-            }
-            // Keep the remaining legs intact, including their maneuvers and warnings, for every choice.
-            std::mem::swap(&mut legs[0], &mut d);
-            let o = route_object(&legs, &stops, req.mode, req.land_access, have_offroad);
-            std::mem::swap(&mut legs[0], &mut d);
+        for d in core.alternatives(&nr, req.alternatives)? {
+            let o = route_object(&[d], &stops, req.mode, req.land_access, have_offroad);
             if o["geometry"] != main["geometry"] && !alternatives.iter().any(|a| a["geometry"] == o["geometry"]) {
                 alternatives.push(o);
             }
         }
     }
     let mut active = Vec::new();
-    if req.drive_choice {
-        let check = NEXT_DRIVE_CHOICE.fetch_add(1, Ordering::Relaxed);
-        for (i, snapshot) in std::iter::once(&mut main).chain(&mut alternatives).enumerate() {
-            snapshot["route_id"] = json!(format!("choice:{check}:{i}"));
-        }
-    } else {
-        for snapshot in std::iter::once(&main).chain(&alternatives) {
-            active.push(Arc::new(ActiveRoute::from_json(snapshot).map_err(|e| ToolError::new(ToolError::INTERNAL, e))?));
+    for snapshot in std::iter::once(&main).chain(&alternatives) {
+        active.push(ActiveRoute::from_json(snapshot).map_err(|e| ToolError::new(ToolError::INTERNAL, e))?);
+    }
+    if legs.len() > 1 {
+        if let Some(base) = &mut active[0].choice_base {
+            base.tail = ChoiceTail::from_legs(legs.into_iter().skip(1), have_offroad);
         }
     }
+    Ok((route_reply(&mut main, alternatives), active.into_iter().map(Arc::new).collect()))
+}
+
+fn route_reply(main: &mut Value, alternatives: Vec<Value>) -> Value {
     let m = main.as_object_mut().expect("object");
     m.insert("alternatives".into(), Value::Array(alternatives));
     let mut out = Map::new();
     out.insert("ok".into(), json!(true));
     out.extend(std::mem::take(m));
-    Ok((Value::Object(out), active))
+    Value::Object(out)
+}
+
+fn drive_choice(core: &NavCore, req: &MapRouteReq, store: &RouteStore, stops: &[&MapEnd]) -> Result<(Value, Vec<Arc<ActiveRoute>>), ToolError> {
+    if req.mode != TravelMode::Drive {
+        return Ok(no_drive_choice(req, "Route choices are available for driving on roads"));
+    }
+    let Some(base) = req.base_route_id.as_deref().and_then(|id| store.get(id)) else {
+        return Ok(no_drive_choice(req, "The active route is no longer available"));
+    };
+    let reached = base.state.lock().unwrap_or_else(|e| e.into_inner()).reached;
+    let Some(suffix) = base.choice_suffix(req, reached) else {
+        return Ok(no_drive_choice(req, "The active route does not match the remaining stops and destination"));
+    };
+    let nr = leg_request(req, stops[0], stops[1], true);
+    let (first, have_offroad) = core.navigate(nr.clone())?;
+    if !first.ok {
+        let prep = crate::TilePrep { state: crate::FetchState::Offline, ..Default::default() };
+        return Ok((failure(&first, req, &prep, (0, 1), stops.len() - 1), vec![]));
+    }
+    let Some(ends) = road_leg_ends(&first) else {
+        return Ok(no_drive_choice(req, "Route choices require a complete road route"));
+    };
+    if ends[1] != suffix.join {
+        return Ok(no_drive_choice(req, "The next stop snaps to a different point on the active route"));
+    }
+    let assemble = |leg: &Directions| {
+        let legs = std::iter::once(leg).chain(suffix.legs.iter().map(|l| l.directions.as_ref())).collect::<Vec<_>>();
+        route_object(&legs, stops, req.mode, req.land_access, suffix.have_offroad.unwrap_or(have_offroad))
+    };
+    let mut main = assemble(&first);
+    let mut alternatives: Vec<Value> = Vec::new();
+    if req.alternatives > 0 {
+        for mut d in core.alternatives(&nr, req.alternatives)? {
+            if road_leg_ends(&d) != Some(ends) {
+                continue;
+            }
+            // The road-only alternatives call does not compute last-mile warnings for these same snaps.
+            d.warnings.clone_from(&first.warnings);
+            let alternative = assemble(&d);
+            if alternative["geometry"] != main["geometry"] && !alternatives.iter().any(|a| a["geometry"] == alternative["geometry"]) {
+                alternatives.push(alternative);
+            }
+        }
+    }
+    let check = NEXT_DRIVE_CHOICE.fetch_add(1, Ordering::Relaxed);
+    for (i, snapshot) in std::iter::once(&mut main).chain(&mut alternatives).enumerate() {
+        snapshot["route_id"] = json!(format!("choice:{check}:{i}"));
+        if !suffix.legs.is_empty() {
+            // Progress can attach these same native legs when it loads a candidate snapshot.
+            snapshot["base_route_id"] = json!(base.id);
+        }
+    }
+    Ok((route_reply(&mut main, alternatives), vec![]))
 }
 
 // ---- following the route ---------------------------------------------------------------------------------------------
@@ -514,6 +545,39 @@ struct ProgState {
 /// A segment's closest point to a fix: (segment, distance along the route, offset in metres, the point).
 type Hit = (usize, f64, f64, (f64, f64));
 
+#[derive(Clone)]
+struct ChoiceLeg {
+    directions: Arc<Directions>,
+    ends: [(f64, f64); 2],
+}
+
+struct ChoiceTail {
+    legs: Vec<ChoiceLeg>,
+    have_offroad: bool,
+}
+
+impl ChoiceTail {
+    fn from_legs(legs: impl Iterator<Item = Directions>, have_offroad: bool) -> Option<Self> {
+        let legs = legs.map(|d| Some(ChoiceLeg { ends: road_leg_ends(&d)?, directions: Arc::new(d) })).collect::<Option<Vec<_>>>()?;
+        if legs.windows(2).any(|pair| pair[0].ends[1] != pair[1].ends[0]) {
+            return None;
+        }
+        Some(Self { legs, have_offroad })
+    }
+}
+
+struct ChoiceBase {
+    to: Value,
+    via: Vec<Value>,
+    tail: Option<ChoiceTail>,
+}
+
+struct ChoiceSuffix<'a> {
+    join: (f64, f64),
+    legs: &'a [ChoiceLeg],
+    have_offroad: Option<bool>,
+}
+
 /// A route held for `cs_map_progress`: its points, distances along it, maneuvers, and the fix-to-fix state (where the last fix
 /// matched, how many fixes in a row were off the route).
 pub struct ActiveRoute {
@@ -525,6 +589,7 @@ pub struct ActiveRoute {
     total_s: f64,
     /// Where along the route each stop (via point) is, in order.
     vias: Vec<f64>,
+    choice_base: Option<ChoiceBase>,
     state: Mutex<ProgState>,
 }
 
@@ -563,8 +628,39 @@ impl ActiveRoute {
         }
         let total_m = *cum.last().unwrap();
         let total_s = r["duration_s"].as_f64().unwrap_or_else(|| mans.iter().map(|m| m.duration_s).sum());
-        let vias = mans.iter().filter(|m| m.json["type"] == "via").map(|m| m.begin_m).collect();
-        Ok(ActiveRoute { id, pts, cum, mans, total_m, total_s, vias, state: Mutex::new(ProgState { last_m: 0.0, max_m: 0.0, reached: 0, off_count: 0, fixes: 0 }) })
+        let vias: Vec<_> = mans.iter().filter(|m| m.json["type"] == "via").map(|m| m.begin_m).collect();
+        let choice_base = r["via"].as_array()
+            .filter(|via| r["mode"] == "drive" && r["routing"] == "road" && via.len() == vias.len() && r["to"].is_object())
+            .map(|via| ChoiceBase { to: r["to"].clone(), via: via.clone(), tail: None });
+        Ok(ActiveRoute { id, pts, cum, mans, total_m, total_s, vias, choice_base, state: Mutex::new(ProgState { last_m: 0.0, max_m: 0.0, reached: 0, off_count: 0, fixes: 0 }) })
+    }
+
+    fn via_index(&self, via: usize) -> Option<usize> {
+        let index = self.mans.iter().filter(|m| m.json["type"] == "via").nth(via)?.json["begin_index"].as_u64()? as usize;
+        (index < self.pts.len()).then_some(index)
+    }
+
+    fn choice_suffix(&self, req: &MapRouteReq, reached: usize) -> Option<ChoiceSuffix<'_>> {
+        let base = self.choice_base.as_ref()?;
+        let via = base.via.get(reached..)?;
+        let same_end = |end: &MapEnd, saved: &Value| {
+            let json = end.json(None);
+            ["id", "name", "lat", "lon"].into_iter().all(|k| saved[k] == json[k])
+        };
+        if !same_end(&req.to, &base.to) || via.len() != req.via.len() || !req.via.iter().zip(via).all(|(end, saved)| same_end(end, saved)) {
+            return None;
+        }
+        if via.is_empty() {
+            return Some(ChoiceSuffix { join: *self.pts.last()?, legs: &[], have_offroad: None });
+        }
+        let tail = base.tail.as_ref()?;
+        let legs = tail.legs.get(reached..)?;
+        let join = self.pts[self.via_index(reached)?];
+        // The combined geometry shares the incoming stop point with the unchanged outgoing leg.
+        if legs.len() != via.len() || legs.first()?.ends[0] != join {
+            return None;
+        }
+        Some(ChoiceSuffix { join, legs, have_offroad: Some(tail.have_offroad) })
     }
 
     /// The maneuver a distance along the route falls in: the last one that has begun, leaving the final arrival (a point, not a
@@ -851,6 +947,31 @@ pub struct RouteStore {
 }
 
 impl RouteStore {
+    /// Load the full progress snapshot. A candidate can inherit its unchanged native legs
+    /// while the source route is still stored and the remaining stops and geometry agree.
+    pub fn load_snapshot(&self, snapshot: &Value) -> Result<Arc<ActiveRoute>, String> {
+        let mut route = ActiveRoute::from_json(snapshot)?;
+        if let Some(tail) = snapshot["base_route_id"].as_str().and_then(|id| self.get(id)).and_then(|source| {
+            let base = source.choice_base.as_ref()?;
+            let target = route.choice_base.as_ref()?;
+            let tail = base.tail.as_ref()?;
+            let passed = base.via.len().checked_sub(target.via.len())?;
+            if target.via.is_empty() || target.to != base.to || target.via != base.via[passed..]
+                || route.pts[route.via_index(0)?..] != source.pts[source.via_index(passed)?..]
+            {
+                return None;
+            }
+            Some(ChoiceTail { legs: tail.legs.get(passed..)?.to_vec(), have_offroad: tail.have_offroad })
+        }) {
+            if let Some(base) = &mut route.choice_base {
+                base.tail = Some(tail);
+            }
+        }
+        let route = Arc::new(route);
+        self.add(std::slice::from_ref(&route));
+        Ok(route)
+    }
+
     pub fn add(&self, routes: &[Arc<ActiveRoute>]) {
         let mut g = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         for r in routes {

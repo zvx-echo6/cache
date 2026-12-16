@@ -226,6 +226,7 @@ extension _NavRouteChoices on NavState {
             avoidHighways: request.avoidHighways,
             avoidTolls: request.avoidTolls,
             driveChoice: true,
+            baseRouteId: request.route.routeId,
           ),
         ).whenComplete(() => _choices.workerBusy = false).timeout(routeChoiceJobLimit);
         if (_requestCurrent(request) && _clock().difference(started) <= routeChoiceJobLimit) {
@@ -352,6 +353,12 @@ extension _NavRouteChoices on NavState {
         if (remaining <= Duration.zero || !_choices.current(offer, sentPosition, newerFix: fix)) {
           break;
         }
+        if (!identical(sentPosition.fix, fix)) {
+          final progress = _fixProgress;
+          if (progress == null) break;
+          await progress.timeout(remaining);
+          continue;
+        }
         _choices.workerBusy = true;
         final validated = await Future<MapProgress>.sync(
           () => backend.progress(
@@ -372,8 +379,7 @@ extension _NavRouteChoices on NavState {
         }
         // If another fix came into the existing stream during validation, it
         // needs its own check before any route or progress can be installed.
-        if (!identical(lastFix, fix)) continue;
-        if (!identical(_choice.position!.fix, fix)) break;
+        if (!identical(lastFix, fix) || !identical(_choice.position!.fix, fix)) continue;
         _installChoice(request, candidate, fix, validated);
         return RouteChoiceAcceptance.applied;
       }

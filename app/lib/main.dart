@@ -1207,7 +1207,7 @@ class _CacheAppState extends State<CacheApp> {
       return (routing, regions.placesGeneration, core);
     },
     routeChoiceDataChanges: Listenable.merge([regions, sources]),
-    onChoiceElevation: (route) => routeElevation.request(route),
+    onChoiceElevation: (route) => routeElevation.request(route, following: true),
   );
   // Guidance's position: the phone's GPS, or the car's test drive along the route (Android Auto's onAutoDriveEnabled).
   // The elevation of the route shown: one for the phone's Maps screen and the car's climb card.

@@ -197,6 +197,7 @@ void main() {
     expect(offer.snapshot.geometry, previousPrimary.geometry);
     expect(offer.baseRouteId, previousAlt.routeId);
     expect(t.backend.driveChoices, [false, true]);
+    expect(t.backend.baseRouteIds, [null, previousAlt.routeId]);
     expect(t.backend.alternativeCounts.last, 2);
   });
 
@@ -285,6 +286,53 @@ void main() {
     expect(validations.every((r) => identical(r.route, original)), isTrue);
     expect(t.nav.progress!.distanceAlongM, closeTo(18, 1));
     expect(t.gps.starts, 1);
+  });
+
+  test('acceptance waits for the old route progress of a newer fix', () async {
+    final t = await trip();
+    await t.start();
+    final offer = await t.offer();
+    final firstValidation = Completer<MapProgress>();
+    final oldProgress = Completer<MapProgress>();
+    final latest = choicePoint(18);
+    t.progress = (route, at) {
+      if (route.routeId == t.active.routeId) return oldProgress.future;
+      return at.lon == 0 ? firstValidation.future : choiceProgress(route, at);
+    };
+    final applying = t.nav.acceptRouteChoice(offer.token);
+    final candidate = t.backend.progressRequests.last.route;
+    await t.send(18);
+    firstValidation.complete(choiceProgress(candidate, choicePoint(0)));
+    await _flush();
+    expect(t.nav.routeChoiceState, RouteChoiceState.applying);
+    expect(t.nav.route, same(t.active));
+    expect(t.backend.progressRequests.where((r) => r.reset), hasLength(1));
+
+    oldProgress.complete(choiceProgress(t.active, latest));
+    expect(await applying, RouteChoiceAcceptance.applied);
+    expect(t.backend.progressRequests.where((r) => r.reset).map((r) => r.lon), [0, latest.lon]);
+    expect(t.nav.progress!.distanceAlongM, closeTo(18, 1));
+  });
+
+  test('a timestamp-only road feed refresh preserves the offer and its acceptance', () async {
+    final t = await trip();
+    await t.start();
+    t.nav.setRoadEvents([t.closure()]);
+    final offer = await t.offer();
+    expect(offer.eventId, 'closure');
+    await t.send(10);
+    t.nav.setRoadEvents([t.closure()]);
+    expect(t.nav.routeOffers.single, same(offer));
+
+    final validating = Completer<MapProgress>();
+    t.progress = (route, at) =>
+        route.routeId == t.active.routeId ? choiceProgress(route, at) : validating.future;
+    final applying = t.nav.acceptRouteChoice(offer.token);
+    t.now = t.now.add(const Duration(seconds: 1));
+    t.nav.setRoadEvents([t.closure()]);
+    expect(t.nav.routeChoiceState, RouteChoiceState.applying);
+    validating.complete(choiceProgress(offer.snapshot, choicePoint(10)));
+    expect(await applying, RouteChoiceAcceptance.applied);
   });
 
   for (final (name, east, north) in [('past the fork', 650.0, 0.0), ('off the common line', 35.0, 100.0)]) {

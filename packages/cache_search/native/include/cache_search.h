@@ -914,7 +914,7 @@ char *cs_live_preview(const char *request_json);
  *      route end "kind:<id>" is the nearest place of that kind to the GPS fix.
  *
  * cs_map_route: {"from"?, "to", "via"?: [...], "mode"?: "drive"|"walk"|"bike"|"offroad_foot"|"offroad_vehicle", "land_access"?: "strict"|"pragmatic"|"emergency",
- *   "alternatives"?: 0-3 (default 2), "drive_choice"?: bool (default false)}
+ *   "alternatives"?: 0-3 (default 2), "drive_choice"?: bool (default false), "base_route_id"?: string}
  *   An end is {"id"?, "lat"?, "lon"?, "name"?} (a result's id brings the place's own category) or a string (an id, coordinates,
  *   a saved place, a place name). No "from" is the last GPS fix. The complete route, built by the same code as the navigate
  *   tool: {"ok":true,"route_id","mode","land_access","routing":"road"|"offroad","from","via","to","distance_m","duration_s",
@@ -927,10 +927,12 @@ char *cs_live_preview(const char *request_json);
  *   A route that cannot be made is {"ok":false,"route_id","mode","from","to","errors":[{"code","message"}]} with code no_route,
  *   too_far, out_of_coverage, route_too_long, upstream_timeout or internal, or not_set_up for an off-road mode where no
  *   off-road data covers both ends. Ordinary routes and their alternatives are kept for cs_map_progress.
- *   "drive_choice":true uses installed data and seeks alternatives only to the next via point or the destination. Each
- *   alternative shares the remaining legs with the primary result, including their stop joins. An unusable road choice may
- *   return {"ok":false,"errors":[{"code":"no_choice","message":...}],...}. Choice snapshots have separate route IDs and use
- *   no progress-store entries. To follow a choice, send its full snapshot with a fresh route_id to cs_map_progress.
+ *   "drive_choice":true uses installed data and seeks alternatives only to the next via point or the destination. It
+ *   accepts "base_route_id" only in this mode. The ID names the active route in this handle. The requested via points
+ *   must match the unvisited stops in order, and the destination must match. Every choice reuses that route's later
+ *   legs. A missing or unsuitable base returns {"ok":false,"errors":[{"code":"no_choice","message":...}],...}.
+ *   Choice snapshots use no progress-store entries. Follow one by sending its full snapshot with a fresh route_id to
+ *   cs_map_progress. Keep the returned base_route_id in a multi-leg choice snapshot so its native legs can be inherited.
  *
  * cs_map_progress: {"route_id" | "route": <a route object>, "lat","lon","accuracy_m"?,"now"?,"reset"?,"off_route_m"?: 50,
  *   "off_route_fixes"?: 3,"arrive_m"?: 25}

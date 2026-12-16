@@ -564,6 +564,7 @@ class NavState extends ChangeNotifier {
   double? get farStageM => _engine?.stages.first;
   StreamSubscription<Fix>? _fixSub;
   bool _busyProgress = false;
+  Future<void>? _fixProgress;
   Fix? _pendingFix;
   bool _sendRoute = true;
   DateTime? _lastReroute;
@@ -1335,10 +1336,11 @@ class NavState extends ChangeNotifier {
       Fix? cur = f;
       while (cur != null && guiding && !_ending && !arrived) {
         _pendingFix = null;
-        await _progressFor(cur);
+        await (_fixProgress = _progressFor(cur));
         cur = _pendingFix;
       }
     } finally {
+      _fixProgress = null;
       _busyProgress = false;
     }
   }

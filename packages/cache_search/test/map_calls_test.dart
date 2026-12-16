@@ -92,6 +92,13 @@ class _OlderMapFake extends MapFake {
       error = '{"code":"bad_json","message":"to: not found"}';
       return null;
     }
+    if (request.containsKey('base_route_id')) {
+      if (request['base_route_id'] != 'active' || request['drive_choice'] != true) {
+        throw StateError('Expected the active route ID in a choice probe only');
+      }
+      error = '{"code":"bad_json","message":"base_route_id: not allowed"}';
+      return null;
+    }
     if (request.containsKey('drive_choice')) {
       if (request['drive_choice'] != true) throw StateError('Expected the flag only when enabled');
       error = '{"code":"bad_json","message":"drive_choice: not allowed"}';
@@ -351,6 +358,8 @@ void main() {
       expect(choice.ok, isFalse);
       expect(choice.errors.single.code, 'no_choice');
       expect(choice.alternatives, isEmpty);
+      final basedChoice = await core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
+      expect(basedChoice.errors.single.code, 'no_choice');
       expect((await core.mapRoute(to: to)).ok, isTrue);
       await expectLater(core.mapRoute(to: {'name': 'invalid'}, driveChoice: true),
           throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', 'to: not found')));
