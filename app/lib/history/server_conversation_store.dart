@@ -194,7 +194,7 @@ class ServerConversationStore implements ConversationStore {
             if (cid != null) {
               // An older poll may still have a snapshot from before this rejection.
               _touched.add(cid);
-              if (_generations[cid] == o.args['generation'] && _forgetLive(cid)) onChanged?.call();
+              if (o.op != 'history.create' && _generations[cid] == o.args['generation'] && _forgetLive(cid)) onChanged?.call();
             }
             _forceFull = true;
             refreshNeeded = true;

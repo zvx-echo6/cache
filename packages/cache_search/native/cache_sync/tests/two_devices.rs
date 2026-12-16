@@ -73,6 +73,13 @@ fn two_devices_link_share_and_stay_the_same() {
     wait("the files on B", 60, || fb.join("maps/region.bin").exists() && fb.join("notes.txt").exists());
     assert_eq!(std::fs::read(fb.join("maps/region.bin")).unwrap(), big);
     assert!(!fb.join(".hidden").exists(), "hidden files are never shared");
+    let notebook_version = |e: &SyncEngine| call(e, "share_file_versions", json!({"id": id}))["files"]["notes.txt"].clone();
+    wait("both devices indexed the notebook file", 20, || notebook_version(&a).is_array() && notebook_version(&b).is_array());
+    let source = notebook_version(&a);
+    let received = notebook_version(&b);
+    assert!(source[0].as_u64().unwrap() > 0);
+    assert_eq!(source[0], received[0], "the receiving filesystem does not change the edit time");
+    assert_eq!(received[2], 5);
 
     // An edit on B arrives on A.
     std::thread::sleep(Duration::from_millis(1100));

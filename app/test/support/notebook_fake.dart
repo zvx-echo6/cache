@@ -382,7 +382,8 @@ class FakeNotebookBackend implements NotebookBackend {
 }
 
 /// A NotebookState on the fake, with a media folder in the system temp folder.
-NotebookState fakeNotebook(FakeNotebookBackend backend, {Directory? media}) {
+NotebookState fakeNotebook(FakeNotebookBackend backend, {Directory? media, Future<void> Function()? reloadRecoveryLayers}) {
   backend.media = media;
-  return NotebookState(backend: backend, mediaDir: () async => media ?? Directory('${Directory.systemTemp.path}/cache-notebook-test-media'));
+  return NotebookState(backend: backend, reloadRecoveryLayers: reloadRecoveryLayers,
+      mediaDir: () async => media ?? Directory('${Directory.systemTemp.path}/cache-notebook-test-media'));
 }

@@ -105,8 +105,15 @@ void main() {
       final book = await notebook.ensureSavedPlaces();
       final entry = await notebook.saveEntry(notebookId: book.id, occurredAt: '2026-11-01T10:00:00-07:00',
         title: found.name, place: NbPlace(lat: found.lat, lon: found.lon));
-      final map = NavState(backend: _RecoveredPlaces(core), location: location, speaker: FakeSpeaker(),
-        positionSource: FakeNavPosition(), fmt: const Fmt(UnitSystem.imperial), placeRecovery: notebook);
+      var weatherRefresh = 0;
+      late final NavState map;
+      map = NavState(backend: _RecoveredPlaces(core), location: location, speaker: FakeSpeaker(),
+        positionSource: FakeNavPosition(), fmt: const Fmt(UnitSystem.imperial), placeRecovery: notebook,
+        onPlaceRestored: () async {
+          expect(core.recovery, isEmpty);
+          weatherRefresh++;
+          await map.refreshSaved();
+        });
       addTearDown(map.dispose);
       await map.refreshSaved();
       await tester.pumpWidget(app(Scaffold(body: ListenableBuilder(
@@ -121,6 +128,7 @@ void main() {
       await tester.tap(find.text('Undo'));
       await tester.pumpAndSettle();
       expect(core.recovery, isEmpty);
+      expect(weatherRefresh, 1);
       expect(find.byKey(const ValueKey('place-remove')), findsOneWidget);
     });
 

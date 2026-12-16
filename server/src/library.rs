@@ -1140,33 +1140,36 @@ impl Library {
     pub async fn cleanup_all(self: &Arc<Self>, delete: bool) -> Result<Value, ApiErr> {
         if delete { self.cleanup_ready()?; }
         let before = delete.then(|| (self.free)(&self.data)).flatten();
-        let (dart, has_due) = if let Some(helper) = &self.helper {
+        let (dart, has_due, recovery_warning) = if let Some(helper) = &self.helper {
             let reply = helper.call("fs.cleanupTemps", json!({"delete": delete})).await.map_err(|e| api_err(502, "cleanup_failed", e.to_string()))?;
             if reply["ok"] != true { return Err(api_err(502, "cleanup_failed", "The helper could not check temporary files.")); }
             let bytes = reply["result"]["bytes"].as_u64().ok_or_else(|| api_err(502, "cleanup_failed", "The helper did not return a cleanup size."))?;
             if delete { self.cleanup_ready()?; }
             let op = if delete { "recovery.sweep" } else { "recovery.expiryStatus" };
-            let recovery = helper.call(op, json!({})).await.map_err(|e| api_err(502, "cleanup_failed", e.to_string()))?;
-            if recovery["ok"] != true {
-                return Err(api_err(502, "cleanup_failed", "Recently deleted items could not be checked. Clean up will retry."));
+            match helper.call(op, json!({})).await {
+                Ok(reply) if reply["ok"] == true && reply["result"]["has_due"].is_boolean() => {
+                    (bytes, reply["result"]["has_due"] == true, reply["result"]["recovery_warning"] == true)
+                }
+                _ => (bytes, true, true),
             }
-            (bytes, recovery["result"]["has_due"] == true)
-        } else { (0, false) };
+        } else { (0, false, false) };
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
             let native = me.stranded(delete).map_err(|e| api_err(500, "cleanup_failed", e.to_string()))?;
-            if delete {
+            let mut result = if delete {
                 let mut result = me.cleanup()?;
                 let leftovers = result["freed"].as_u64().unwrap_or(0) + native + dart;
                 let measured = before.zip((me.free)(&me.data)).map_or(0, |(before, after)| after.saturating_sub(before));
                 result["freed"] = json!(leftovers.max(measured));
-                Ok(result)
+                result
             } else {
                 let mut result = me.cleanup_bytes();
                 result["bytes"] = json!(result["bytes"].as_u64().unwrap_or(0) + native + dart);
-                if has_due { result["has_due"] = json!(true); }
-                Ok(result)
-            }
+                result
+            };
+            if has_due { result["has_due"] = json!(true); }
+            if recovery_warning { result["recovery_warning"] = json!(true); }
+            Ok(result)
         }).await.map_err(|e| api_err(500, "cleanup_failed", e.to_string()))?
     }
 

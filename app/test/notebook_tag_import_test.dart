@@ -700,7 +700,8 @@ void main() {
       await tester.tap(find.text('Delete'));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('delete-imported')), findsOneWidget);
-      expect(find.textContaining('The note in Obsidian stays and loses its Cache ID.'), findsOneWidget);
+      expect(find.textContaining('Deleting this entry removes the Cache ID from the note in Obsidian.'), findsOneWidget);
+      expect(find.textContaining('Restore it from Storage in Settings to reconnect the original note.'), findsOneWidget);
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
       expect(find.byType(EntryEditor), findsOneWidget, reason: 'cancel keeps the entry open');

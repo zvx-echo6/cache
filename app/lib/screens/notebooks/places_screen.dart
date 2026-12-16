@@ -159,6 +159,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
   NotebookState get nb => widget.deps.notebook;
   PlaceNotebookDeps? get pd => widget.deps.placesDeps;
   List<NbEntry>? _entries;
+  final _deleting = <String>{};
   int _readAt = -1;
   ({double lat, double lon})? _here;
 
@@ -245,7 +246,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
     final h = _here;
     final all = _entries ?? const <NbEntry>[];
     double d(NbEntry e) => h == null || e.place == null ? double.infinity : distanceM(h.lat, h.lon, e.place!.lat, e.place!.lon);
-    final list = [...all]..sort((a, b) {
+    final list = [for (final entry in all) if (!_deleting.contains(entry.id)) entry]..sort((a, b) {
         final c = d(a).compareTo(d(b));
         return c != 0 ? c : entryTitle(a).toLowerCase().compareTo(entryTitle(b).toLowerCase());
       });
@@ -321,7 +322,15 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
         child: const Text('Delete', style: TextStyle(color: Colors.white, fontSize: 16)),
       ),
       confirmDismiss: (_) async {
-        await _deletePlace(ScaffoldMessenger.of(context), nb, pd, e);
+        if (!_deleting.add(e.id)) return false;
+        setState(() {});
+        final deleted = await _deletePlace(ScaffoldMessenger.of(context), nb, pd, e);
+        if (mounted) {
+          setState(() {
+            if (deleted) _entries = _entries?.where((entry) => entry.id != e.id).toList();
+            _deleting.remove(e.id);
+          });
+        }
         return false;
       },
       child: _Card(

@@ -97,6 +97,29 @@ void main() {
     device.dispose();
   });
 
+  test('a recovery warning keeps the library estimates and a successful partial cleanup', () async {
+    final device = DeviceLibrary(api: FakeDeviceApi(), fs: MemoryAppFs(), leaveWarning: (_) {});
+    addTearDown(device.dispose);
+    var getFails = false;
+    final client = MockClient((r) async {
+      if (r.method == 'POST') {
+        return http.Response('{"ok":true,"result":{"freed":700,"has_due":true,"recovery_warning":true}}', 200);
+      }
+      return getFails ? http.Response('{}', 502)
+          : http.Response('{"ok":true,"result":{"bytes":700,"has_due":true,"recovery_warning":true}}', 200);
+    });
+    final usage = StorageUsage(kinds: [], freeIn: () => null, device: device,
+      deviceCleanupDetails: () => readServerCleanupDetails(client: client),
+      deviceCleanUpDetails: () => runServerCleanupDetails(client: client));
+    await usage.measure();
+    getFails = true;
+    await usage.measure();
+    expect(usage.cleanupBytes, 700);
+    expect(usage.hasDue, isTrue);
+    expect(await usage.cleanUp(), 700);
+    expect(usage.cleanupRecoveryWarning, isTrue);
+  });
+
   test('in the browser, Clean up waits while a download runs', () async {
     final device = DeviceLibrary(api: FakeDeviceApi(), fs: MemoryAppFs(), leaveWarning: (_) {});
     var ran = 0;

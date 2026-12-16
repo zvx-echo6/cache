@@ -86,6 +86,16 @@ class ServerConnections extends ChangeNotifier implements SyncConnections {
   @override
   int notAdded(String id) => _rows[id]?.notAdded ?? 0;
 
+  @override
+  Future<String?> importedFrom(String entryId) async {
+    final kind = await _t.call('nbfolders.imported_from', {'id': entryId});
+    return switch (kind) {
+      'obsidian' => NotebookConnections.appName(SyncKind.obsidian),
+      'logseq' => NotebookConnections.appName(SyncKind.logseq),
+      _ => null,
+    };
+  }
+
   /// Reads Cache's state on the computer.
   Future<void> refresh() async {
     if (_asking || _disposed) return;

@@ -12,6 +12,7 @@ const ENTRY: &str = "id,notebook_id,occurred_at,occurred_day,occurred_ts,created
 const ATTACHMENT: &str = "id,entry_id,kind,field_id,ord,name,mime,width,height,bytes,created";
 const SOURCE: &str = "notebook_id,key,entry_id,source,base,state";
 const DAY_MS: i64 = 86_400_000;
+const PURGED_RECORD_AGE_MS: i64 = 180 * DAY_MS;
 
 pub(super) fn migrate(c: &Connection) -> Result<()> {
     let tx = c.unchecked_transaction()?;
@@ -199,10 +200,12 @@ const SUMMARY: &str = "id,kind,object_id,parent_id,title,
     deleted_at,expires_at,entry_count,bytes";
 
 fn summary_row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let private: bool = r.get(6)?;
+    let title = if private { None } else { Some(r.get::<_, String>(4)?) };
     Ok(json!({
         "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "object_id": r.get::<_, String>(2)?,
-        "parent_id": r.get::<_, Option<String>>(3)?, "title": r.get::<_, String>(4)?, "parent_title": r.get::<_, Option<String>>(5)?,
-        "private": r.get::<_, bool>(6)?, "deleted_at": r.get::<_, i64>(7)?, "expires_at": r.get::<_, i64>(8)?,
+        "parent_id": r.get::<_, Option<String>>(3)?, "title": title, "parent_title": r.get::<_, Option<String>>(5)?,
+        "private": private, "deleted_at": r.get::<_, i64>(7)?, "expires_at": r.get::<_, i64>(8)?,
         "entry_count": r.get::<_, i64>(9)?, "bytes": r.get::<_, i64>(10)?,
     }))
 }
@@ -235,6 +238,7 @@ pub(crate) fn previous_delete(c: &Connection, kind: &str, object_id: &str) -> Re
 }
 
 pub(crate) fn list(c: &Connection) -> Result<Value> {
+    prune_retired(c)?;
     let mut stmt = c.prepare(&format!("SELECT {SUMMARY} FROM recovery_batches ORDER BY deleted_at DESC,rowid DESC"))?;
     let batches = stmt.query_map([], summary_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     let files_pending: i64 = c.query_row("SELECT count(*) FROM recovery_unlink", [], |r| r.get(0))?;
@@ -254,6 +258,13 @@ pub(crate) fn sync_ids(c: &Connection) -> Result<Value> {
         "shared_photos": photos?,
         "notebook_defs": books,
     }))
+}
+
+pub(super) fn prune_retired(c: &Connection) -> Result<()> {
+    let cutoff = now_ms() - PURGED_RECORD_AGE_MS;
+    c.execute("DELETE FROM recovery_retired WHERE purged_at<=?1", [cutoff])?;
+    c.execute("DELETE FROM recovery_shared_photos WHERE purged_at<=?1", [cutoff])?;
+    Ok(())
 }
 
 pub(crate) fn ack_shared_photo(c: &Connection, args: &Value) -> Result<Value> {
@@ -734,6 +745,8 @@ fn erase(c: &Connection, id: &str, keep_delete_effect: bool) -> Result<()> {
 
 pub(crate) fn purge(c: &mut Connection, media: &Path, op: &str, args: &Value) -> Result<Value> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    prune_retired(&tx)?;
+    let purged_at = now_ms();
     let batches = match op {
         "recovery_purge" => {
             check_keys(args, &["id"])?;
@@ -757,12 +770,12 @@ pub(crate) fn purge(c: &mut Connection, media: &Path, op: &str, args: &Value) ->
     for id in &batches {
         tx.execute(
             "INSERT OR IGNORE INTO recovery_retired SELECT id,expires_at,?2 FROM recovery_batches WHERE id=?1",
-            params![id, now_ms()],
+            params![id, purged_at],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO recovery_shared_photos
-             SELECT id,entry_id FROM recovery_attachments WHERE batch_id=?1 AND kind='photo'",
-            [id],
+            "INSERT OR IGNORE INTO recovery_shared_photos(id,entry_id,purged_at)
+             SELECT id,entry_id,?2 FROM recovery_attachments WHERE batch_id=?1 AND kind='photo'",
+            params![id, purged_at],
         )?;
         let mut stmt = tx.prepare("SELECT id,kind FROM recovery_attachments WHERE batch_id=?1")?;
         let files = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

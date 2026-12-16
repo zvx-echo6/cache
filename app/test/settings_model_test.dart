@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -53,11 +54,85 @@ class _SettingsHost implements CoreTransport {
   Future<void> close() async {}
 }
 
+class _PurgeProbe extends FakeNotebookBackend {
+  _PurgeProbe({this.finish});
+
+  final Completer<void>? finish;
+  final started = Completer<void>();
+  int attempts = 0;
+  bool restored = false;
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> a = const {}]) async {
+    if (op == 'recovery_purge_expired') {
+      if (attempts++ == 0) started.complete();
+      if (finish != null) await finish!.future;
+    }
+    if (op == 'recovery_restore') restored = true;
+    return super.call(op, a);
+  }
+}
+
 void main() {
   late Directory dir;
 
   setUp(() => dir = Directory.systemTemp.createTempSync('settings-model'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  test('Storage and direct notebook recovery share one restore and purge queue', () async {
+    final backend = _PurgeProbe(finish: Completer<void>());
+    final book = fakeNotebook(backend);
+    await book.start();
+    final entry = await book.saveEntry(notebookId: book.journal!.id, occurredAt: '2026-12-16T09:00:00-07:00', title: 'Held');
+    final batch = await book.deleteEntryToBatch(entry.id);
+    final recently = RecentlyDeleted(notebooks: book, history: () => null, restoreChat: (_, _) async => false, onPurged: () {});
+    addTearDown(recently.dispose);
+    final purge = recently.purge(expired: true);
+    await backend.started.future;
+    final restore = book.restoreDeletedBatch(batch.id);
+    await Future<void>.delayed(Duration.zero);
+    final restoredEarly = backend.restored;
+    backend.finish!.complete();
+    await purge;
+    expect((await restore).id, batch.id);
+    expect(restoredEarly, isFalse);
+  });
+
+  testWidgets('failed recovery unlinks back off and do not trigger share passes', (tester) async {
+    final backend = _PurgeProbe()..filesPending = 1;
+    final book = fakeNotebook(backend);
+    await book.start();
+    var now = DateTime.utc(2026, 12, 16);
+    var sharedPasses = 0;
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => null, restoreChat: (_, _) async => false, onPurged: () {},
+      now: () => now, beforeExpiry: () async { sharedPasses++; },
+    );
+    addTearDown(recently.dispose);
+    Future<void> minutes(int count) async {
+      final delay = Duration(minutes: count);
+      now = now.add(delay);
+      await tester.pump(delay);
+    }
+    recently.resume();
+    await tester.pump();
+    expect(backend.attempts, 1);
+    await minutes(1);
+    expect(backend.attempts, 2);
+    await minutes(1);
+    expect(backend.attempts, 2);
+    backend.filesPending = 0;
+    await minutes(1);
+    expect(recently.hasDue, isFalse);
+    expect(sharedPasses, 0);
+    backend.filesPending = 1;
+    recently.resume();
+    await tester.pump();
+    final afterReset = backend.attempts;
+    await minutes(1);
+    expect(backend.attempts, afterReset + 1);
+    recently.pause();
+  });
 
   test('cleanup counts held files once, waits for downloads and retries a failed unlink', () async {
     final store = FakeNotebookBackend();

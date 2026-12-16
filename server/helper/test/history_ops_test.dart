@@ -24,7 +24,7 @@ void main() {
         'id': id, 'role': 'user', 'content': 'q$id', 'message': {'role': 'user', 'content': 'q$id'}, 'citations': [], 'error': null,
         'created': 5, 'promptTokens': 0, 'generatedTokens': 0, 'durationMs': 0, 'inTranscript': inTranscript, 'navigationActions': [],
       };
-  void create(int id, [String title = 'T']) => h.handle('history.create', {'conversation': {'id': id, 'title': title, 'created': 10, 'updated': 10}});
+  Object? create(int id, [String title = 'T']) => h.handle('history.create', {'conversation': {'id': id, 'title': title, 'created': 10, 'updated': 10}});
   Map delete(HistoryOps o, int id, {String operation = 'delete', String? generation}) =>
       o.handle('history.delete', {'id': id, 'operationId': operation, 'generation': ?generation}) as Map;
   Object? restore(HistoryOps o, int id, [String operation = 'delete']) =>
@@ -119,7 +119,7 @@ void main() {
       expect(() => h.handle(e.key, {'id': 1, ...e.value}), stale());
     }
     expect(restore(h, 1), isNotNull);
-    expect(() => create(1), stale());
+    expect(create(1), isNull, reason: 'a create retry acknowledges the live row');
     expect(() => delete(h, 1), stale(), reason: 'replayed delete cannot start a second retention period');
     for (final e in changes.entries) {
       expect(() => h.handle(e.key, {'id': 1, ...e.value}), stale());
@@ -133,6 +133,22 @@ void main() {
     expect(again.handle('history.deleteAll', {'requestId': 'wipe'}), 1);
     expect((sync(again)['conversations'] as List).single['id'], 2);
     expect(() => again.handle('history.create', {'conversation': {'id': 1}}), stale());
+  });
+
+  test('a live chat below the purge watermark accepts a create retry without changing it', () {
+    create(1);
+    create(2);
+    delete(h, 2);
+    purge(h, 2);
+    final dir = Directory('${tmp.path}/history');
+    final journal = File('${dir.path}/tombstones.json');
+    final saved = jsonDecode(journal.readAsStringSync()) as Map;
+    journal.writeAsStringSync(jsonEncode({...saved, 'forgottenThrough': 2}));
+    final opened = HistoryOps(dir, now: () => clock);
+    final before = sync(opened)['conversations'];
+    expect(opened.handle('history.create', {'conversation': {'id': 1, 'title': 'Retry'}}), isNull);
+    expect(sync(opened)['conversations'], before);
+    expect(() => opened.handle('history.create', {'conversation': {'id': 2}}), stale());
   });
 
   test('a held-only wipe survives a restart and the host timer expires chats without sync', () async {

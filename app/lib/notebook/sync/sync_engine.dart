@@ -20,6 +20,7 @@ class NotebookSync extends NotebookSyncCore {
     super.privateBooks,
     super.logseqConfig,
     super.importTag,
+    super.readShareVersions,
     super.clock,
     Future<Templates> Function()? templates,
   }) : super(templates: templates ?? loadTemplates, onError: logError);

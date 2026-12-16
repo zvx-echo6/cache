@@ -585,6 +585,43 @@ fn sqlite_full_during_delete_preserves_the_entry_and_its_search_row() {
 }
 
 #[test]
+fn recovery_summaries_mask_private_entry_and_notebook_titles() {
+    let (nb, _t) = notebook("recovery-private-summary");
+    let book = call(&nb, "notebook_save", json!({
+        "template":"notes", "def":{"name":"Private book title","fields":[], "sort":"recent"}, "private":true
+    }));
+    call(&nb, "entry_save", json!({"id":"private-entry", "notebook_id":book["id"],
+        "occurred_at":"2026-10-27T16:12:00-06:00", "title":"Private note title"}));
+    let entry = call(&nb, "entry_delete", json!({"id":"private-entry"}))["batch"].clone();
+    assert_eq!(entry["private"], true);
+    assert!(entry["title"].is_null());
+    assert!(entry["parent_title"].is_null());
+    assert!(call(&nb, "recovery_list", json!({}))["batches"][0]["title"].is_null());
+    assert!(call(&nb, "recovery_restore", json!({"id":entry["id"]}))["restored"]["title"].is_null());
+    let book = call(&nb, "notebook_delete", json!({"id":book["id"]}))["batch"].clone();
+    assert_eq!(book["private"], true);
+    assert!(book["title"].is_null());
+    assert!(call(&nb, "recovery_list", json!({}))["batches"][0]["title"].is_null());
+    assert!(call(&nb, "recovery_restore", json!({"id":book["id"]}))["restored"]["title"].is_null());
+}
+
+#[test]
+fn recovery_maintenance_prunes_old_retired_rows_without_a_share() {
+    let (nb, _t) = notebook("recovery-retired-age");
+    nb.raw_sql("INSERT INTO recovery_retired VALUES('old', 0, 1);").unwrap();
+    call(&nb, "recovery_list", json!({}));
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":"old"})).code, "not_found");
+    nb.raw_sql(
+        "INSERT INTO recovery_shared_photos VALUES('old-photo', 'old', 1);
+         INSERT INTO recovery_shared_photos VALUES('recent-photo', 'recent', (unixepoch()-100*86400)*1000);
+         INSERT INTO recovery_retired VALUES('recent', 0, (unixepoch()-100*86400)*1000);",
+    ).unwrap();
+    call(&nb, "recovery_list", json!({}));
+    assert_eq!(call(&nb, "recovery_sync_ids", json!({}))["shared_photos"], json!({"recent-photo":"recent"}));
+    assert_eq!(err(&nb, "recovery_restore", json!({"id":"recent"})).code, "expired");
+}
+
+#[test]
 fn recovery_preserves_media_and_refuses_missing_files_and_expired_batches() {
     let (nb, t) = notebook("recovery-media");
     std::fs::create_dir_all(t.0.join("files")).unwrap();

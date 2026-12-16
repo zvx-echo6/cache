@@ -128,6 +128,7 @@ class NavState extends ChangeNotifier {
     this.hiddenPlaces,
     this.placesBuild,
     this.placeRecovery,
+    this.onPlaceRestored,
     this.savedPlacesShared,
   }) : _clock = clock ?? DateTime.now {
     location.addListener(_onLocation);
@@ -148,6 +149,7 @@ class NavState extends ChangeNotifier {
   final String? Function()? placesBuild;
 
   final NotebookRecovery? placeRecovery;
+  final Future<void> Function()? onPlaceRestored;
   final bool Function()? savedPlacesShared;
 
   /// The voice layer: landmarks folded into the turn prompts. It lives for the drive, and a re-route keeps what it has said.
@@ -782,6 +784,15 @@ class NavState extends ChangeNotifier {
 
   Future<void> restorePlace(DeletedNotebookBatch batch) async {
     await placeRecovery!.restoreDeletedBatch(batch.id);
+    final refresh = onPlaceRestored;
+    if (refresh != null) {
+      try {
+        await refresh();
+        return;
+      } catch (error) {
+        logError('Could not refresh weather after restoring a saved place', error: error.runtimeType);
+      }
+    }
     await refreshSaved();
   }
 

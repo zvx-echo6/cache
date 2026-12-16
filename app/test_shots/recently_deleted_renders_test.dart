@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:cache/linux_ui.dart';
 import 'package:cache/notebook/notebook_model.dart';
+import 'package:cache/notebook/places.dart';
+import 'package:cache/screens/notebooks/entry_editor.dart';
 import 'package:cache/screens/settings/storage_page.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
@@ -58,4 +60,22 @@ void main() {
       await r.dispose(tester);
     });
   }
+
+  testWidgets('deleting an imported Obsidian entry explains how the original is restored', (tester) async {
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    await notebook.start();
+    final book = notebook.journal!;
+    final entry = await notebook.saveEntry(notebookId: book.id, occurredAt: '2026-12-15T16:30:00-07:00',
+        title: 'Trail notes', body: 'An imported Obsidian note.');
+    phone(tester, size: const Size(390, 844), ratio: 1);
+    await tester.pumpWidget(shotApp(EntryEditor(
+      notebook: notebook, book: book, places: PlaceChoices.none, entry: entry, deviceImportSource: (_) async => 'Obsidian',
+    )));
+    await tester.tap(find.byKey(const ValueKey('editor-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('delete-imported')), findsOneWidget);
+    await snap(tester, 'recently_deleted', 'imported-entry-confirmation');
+  });
 }

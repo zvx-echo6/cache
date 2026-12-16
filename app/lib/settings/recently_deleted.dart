@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../history/conversation_store.dart';
 import '../notebook/notebook_store.dart';
+import 'recovery_retry.dart';
 
 class RecentlyDeletedItem {
   RecentlyDeletedItem.notebook(DeletedNotebookBatch batch)
@@ -12,7 +13,7 @@ class RecentlyDeletedItem {
         kind = switch (batch.kind) {'notebook' => 'Notebook', 'place' => 'Saved place', _ => 'Entry'},
         title = batch.private
             ? (batch.kind == 'notebook' ? 'Private notebook' : 'Private entry')
-            : batch.title,
+            : batch.title ?? '',
         private = batch.private,
         parent = batch.parentTitle,
         entryCount = batch.kind == 'notebook' ? batch.entryCount : null,
@@ -79,9 +80,13 @@ class RecentlyDeleted extends ChangeNotifier {
   bool _active = false;
   bool _disposed = false;
   Timer? _timer;
+  static const _retryInterval = Duration(minutes: 1);
+  final _retry = RecoveryRetry();
+  DateTime? _lastExpiryAttempt;
   Future<void> _tail = Future.value();
 
   bool get hasDue => _filesPending || items.any((item) => !item.expiresAt.isAfter(now()));
+  bool get _notebooksDue => items.any((item) => item.notebookBatch != null && !item.expiresAt.isAfter(now()));
   int get heldBytes => items.fold(0, (bytes, item) => bytes + item.bytes);
 
   Future<T> _serial<T>(Future<T> Function() run) {
@@ -140,29 +145,45 @@ class RecentlyDeleted extends ChangeNotifier {
 
   Future<void> _sweep() => _serial(() async {
     if (_disposed || !_active) return;
+    final wasPending = _filesPending;
     await _read();
-    var retry = unavailable;
-    if (!hosted && hasDue) {
-      try {
-        await _purge(expired: true);
-      } catch (error) {
-        retry = true;
-        log?.call(error);
+    final current = now();
+    final freshDeadline = items.any((item) => !item.expiresAt.isAfter(current) &&
+        _lastExpiryAttempt?.isBefore(item.expiresAt) == true);
+    if (!hosted && (_retry.ready(current) || freshDeadline)) {
+      _lastExpiryAttempt = current;
+      var failed = unavailable;
+      if (hasDue) {
+        try {
+          await _purge(expired: true);
+        } catch (error) {
+          failed = true;
+          log?.call(error);
+        }
+        await _read();
       }
-      await _read();
+      _recordOutcome(failed || unavailable || hasDue);
     }
-    _schedule(retry: retry);
+    if (wasPending && !_filesPending && !_disposed) onPurged();
+    _schedule();
   });
 
-  void _schedule({bool retry = false}) {
+  void _recordOutcome(bool failed) {
+    if (failed) {
+      _retry.failed(now(), _retryInterval);
+    } else {
+      _retry.reset();
+    }
+  }
+
+  void _schedule() {
     _timer?.cancel();
     if (!_active || _disposed) return;
     final current = now();
-    Duration? delay = switch ((hosted, retry || unavailable || hasDue)) {
-      (true, _) => const Duration(seconds: 10),
-      (false, true) => const Duration(minutes: 1),
-      _ => null,
-    };
+    final retry = _retry.retryAt?.difference(current);
+    final waiting = !hosted && retry != null && retry > Duration.zero;
+    Duration? delay = hosted ? const Duration(seconds: 10) : (waiting ? retry : null);
+    if (!hosted && !waiting && (unavailable || hasDue)) delay = _retryInterval;
     for (final item in items) {
       final wait = item.expiresAt.difference(current);
       if (wait > Duration.zero && (delay == null || wait < delay)) delay = wait;
@@ -192,11 +213,17 @@ class RecentlyDeleted extends ChangeNotifier {
   });
 
   Future<int> purge({required bool expired}) => _serial(() async {
+    final wasPending = _filesPending;
+    var succeeded = false;
     int count;
     try {
+      if (expired) _lastExpiryAttempt = now();
       count = await _purge(expired: expired);
+      succeeded = true;
     } finally {
       await _read();
+      if (!hosted) _recordOutcome(!succeeded || unavailable || hasDue);
+      if (wasPending && !_filesPending && !_disposed) onPurged();
       _schedule();
     }
     if (_filesPending) {
@@ -209,7 +236,7 @@ class RecentlyDeleted extends ChangeNotifier {
     final store = history();
     final counts = await Future.wait([
       () async {
-        if (expired) await beforeExpiry?.call();
+        if (expired && _notebooksDue) await beforeExpiry?.call();
         return expired ? notebooks.purgeExpiredDeletedBatches() : notebooks.purgeAllDeletedBatches();
       }(),
       () async {
@@ -218,7 +245,7 @@ class RecentlyDeleted extends ChangeNotifier {
       }(),
     ]);
     final count = counts[0] + counts[1];
-    if ((count > 0 || _filesPending) && !_disposed) onPurged();
+    if (count > 0 && !_disposed) onPurged();
     return count;
   }
 

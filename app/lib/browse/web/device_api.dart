@@ -328,11 +328,17 @@ Future<ServerCleanup?> readServerCleanupDetails({http.Client? client}) async {
 /// Clean up on the server (`POST /api/library/cleanup`): the bytes it freed; null when it would not (a download is running) or
 /// could not be reached.
 Future<int?> runServerCleanup({http.Client? client, bool throwOnFailure = false}) async {
+  return (await runServerCleanupDetails(client: client, throwOnFailure: throwOnFailure))?.freed;
+}
+
+typedef ServerCleanupResult = ({int freed, bool recoveryWarning});
+
+Future<ServerCleanupResult?> runServerCleanupDetails({http.Client? client, bool throwOnFailure = false}) async {
   final api = HttpDeviceApi(client: client);
   try {
     final result = await api._result('POST', '/api/library/cleanup');
-    final b = result is Map ? result['freed'] : null;
-    return b is num ? b.toInt() : null;
+    if (result is! Map || result['freed'] is! num) return null;
+    return (freed: (result['freed'] as num).toInt(), recoveryWarning: result['recovery_warning'] == true);
   } catch (_) {
     if (throwOnFailure) rethrow;
     return null;

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import '../../../packages/cache_search/lib/src/errors.dart';
+import '../../../app/lib/settings/recovery_retry.dart';
 import 'history_ops.dart';
 import 'line_protocol.dart';
 
@@ -23,22 +23,24 @@ class RecoveryExpiry implements OpHandler {
   final DateTime Function() _now;
   Timer? _timer;
   Duration? _interval;
-  Future<void>? _sweeping;
+  final _retry = RecoveryRetry();
+  Future<Map<String, bool>>? _sweeping;
 
-  ({bool due, DateTime? next}) _notebookStatus() {
+  ({bool expired, bool pending, DateTime? next}) _notebookStatus() {
     final status = notebook('recovery_list', const {});
     final now = _now().millisecondsSinceEpoch;
-    var due = (status['files_pending'] as int? ?? 0) > 0;
+    final pending = (status['files_pending'] as int? ?? 0) > 0;
+    var expired = false;
     int? next;
     for (final batch in (status['batches'] as List).cast<Map>()) {
       final end = batch['expires_at'] as int;
       if (end <= now) {
-        due = true;
+        expired = true;
       } else if (next == null || end < next) {
         next = end;
       }
     }
-    return (due: due, next: next == null ? null : DateTime.fromMillisecondsSinceEpoch(next, isUtc: true));
+    return (expired: expired, pending: pending, next: next == null ? null : DateTime.fromMillisecondsSinceEpoch(next, isUtc: true));
   }
 
   void start({Duration interval = const Duration(minutes: 1)}) {
@@ -53,46 +55,73 @@ class RecoveryExpiry implements OpHandler {
     _interval = null;
   }
 
-  Future<void> _background() async {
-    try {
-      if (history.hasExpiryWork || _notebookStatus().due) await sweep();
-    } catch (e) {
-      log('recently deleted: expiry will retry: $e');
-    }
+  Future<void> _background({bool atDeadline = false}) async {
+    if ((atDeadline || _retry.ready(_now())) && status()['has_due'] == true) await sweep();
+    _schedule();
+  }
+
+  void _schedule() {
+    _timer?.cancel();
     final interval = _interval;
     if (interval == null) return;
-    var delay = interval;
+    final retry = _retry.retryAt?.difference(_now());
+    var delay = retry != null && retry > Duration.zero ? retry : interval;
+    var atDeadline = false;
     try {
       final now = _now();
       for (final end in [?_notebookStatus().next, ?history.nextExpiry]) {
         final left = end.difference(now);
-        if (left > Duration.zero && left < delay) delay = left;
+        if (left > Duration.zero && left <= delay) {
+          delay = left;
+          atDeadline = true;
+        }
       }
     } catch (_) {
       // Try again after the normal interval if either store is unavailable.
     }
-    _timer = Timer(delay, () => unawaited(_background()));
+    _timer = Timer(delay, () => unawaited(_background(atDeadline: atDeadline)));
   }
 
-  Future<void> sweep() => _sweeping ??= _sweep().whenComplete(() => _sweeping = null);
+  Future<Map<String, bool>> sweep() => _sweeping ??= _sweep().whenComplete(() => _sweeping = null);
 
-  Future<void> _sweep() async {
-    // Run chat expiry even if a notebook pass or its store cannot finish.
+  Map<String, bool> status({bool failed = false}) {
     try {
-      if (_notebookStatus().due) {
-        await applySharedChanges();
+      final notebook = _notebookStatus();
+      return {
+        'has_due': failed || notebook.expired || notebook.pending || history.hasExpiryWork,
+        if (failed) 'recovery_warning': true,
+      };
+    } catch (_) {
+      return {'has_due': true, 'recovery_warning': true};
+    }
+  }
+
+  Future<Map<String, bool>> _sweep() async {
+    var failed = false;
+    try {
+      final due = _notebookStatus();
+      if (due.expired) await applySharedChanges();
+      if (due.expired || due.pending) {
         final result = notebook('recovery_purge_expired', const {});
         if ((result['purged'] as int? ?? 0) > 0) notebookPurged?.call();
-        if ((result['files_pending'] as int? ?? 0) > 0) {
-          throw const CacheSearchException('io_error', 'Some retained files could not be removed. Clean up will retry.');
-        }
       }
-    } finally {
+    } catch (_) {
+      failed = true;
+    }
+    // Chat expiry can still make progress when the notebook pass cannot.
+    try {
       history.purgeExpired();
+    } catch (_) {
+      failed = true;
     }
-    if (history.hasExpiryWork) {
-      throw const CacheSearchException('io_error', 'Some retained chats could not be removed. Clean up will retry.');
+    final result = status(failed: failed);
+    if (result['has_due'] == true) {
+      _retry.failed(_now(), _interval ?? const Duration(minutes: 1));
+      log('recently deleted: some expired items still need cleanup');
+      return {...result, 'recovery_warning': true};
     }
+    _retry.reset();
+    return result;
   }
 
   @override
@@ -100,7 +129,9 @@ class RecoveryExpiry implements OpHandler {
 
   @override
   Future<Object?> handle(String op, Map<String, dynamic> args) async {
-    if (op == 'recovery.sweep') await sweep();
-    return {'has_due': _notebookStatus().due || history.hasExpiryWork};
+    if (op != 'recovery.sweep') return status();
+    final result = await sweep();
+    _schedule();
+    return result;
   }
 }

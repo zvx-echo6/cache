@@ -63,6 +63,7 @@ class FolderTarget {
 ///   nbfolders.connect {kind, path} -> {error?}      `error` is the phone's words when the folder cannot be used
 ///   nbfolders.disconnect {id} -> null                nbfolders.pause {id, paused} -> null
 ///   nbfolders.sync {} -> null                        a pass; answered when it is done
+///   nbfolders.imported_from {id} -> the folder kind for this entry, or null
 ///   nbfolders.set_tag {id, tag} -> null              nbfolders.resolve {id, entry, kind, path, keep_cache} -> null
 class FolderConnections implements OpHandler {
   FolderConnections({
@@ -349,6 +350,13 @@ class FolderConnections implements OpHandler {
     switch (op) {
       case 'nbfolders.state':
         return stateJson();
+      case 'nbfolders.imported_from':
+        final entry = id();
+        for (final t in _targets.where((target) => target.kind != SyncKind.logseqExport)) {
+          final links = await NotebookSyncCore.links(File('${_dir.path}/${t.id}.json'));
+          if (links.imported.contains(entry)) return t.kind.name;
+        }
+        return null;
       case 'nbfolders.connect':
         final kind = const [SyncKind.obsidian, SyncKind.logseq, SyncKind.logseqExport].where((k) => k.name == a['kind']).firstOrNull;
         final path = a['path'];

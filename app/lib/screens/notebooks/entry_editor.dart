@@ -21,7 +21,7 @@ import '../delete_feedback.dart';
 /// formatted as it is typed; a checklist is `- [ ]` lines in it); then only what applies: the notebook's fields when it has
 /// some, photos, the documents once something is attached, the place, Private. Saves as you type: a new entry is an unfinished draft until Done; [x] keeps it.
 class EntryEditor extends StatefulWidget {
-  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.onShowOnMap, this.dropListener});
+  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.deviceImportSource, this.onShowOnMap, this.dropListener});
 
   /// The tests' stand-in for the browser's drop listener; null listens to the page.
   final DropListenerMaker? dropListener;
@@ -29,6 +29,7 @@ class EntryEditor extends StatefulWidget {
   /// Obsidian and Logseq: an entry imported from a note by its tag offers "Stop syncing this note"; one that stopped shows the
   /// sync-off icon. Null leaves both out.
   final NotebookConnections? connections;
+  final FutureOr<String?> Function(String)? deviceImportSource;
 
   /// "Show on map" in the entry's menu (a repeater's page); null leaves it out. Called with the entry's place.
   final void Function(NbPlace place)? onShowOnMap;
@@ -164,26 +165,11 @@ class _EntryEditorState extends State<EntryEditor> {
   Future<void> _delete() async {
     if (_deleting) return;
     final id = _id;
-    final from = id == null ? null : widget.connections?.importedFrom(id);
-    if (from != null) {
-      // A note imported from Obsidian or Logseq: what happens to the note is said first.
-      final yes = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          key: const ValueKey('delete-imported'),
-          title: const Text('Delete this entry?'),
-          content: Text('You can restore the entry in Settings → Storage. The note in $from stays and loses its Cache ID. '
-              'Cache does not add it again unless you delete the line "cachesync: off" from it.'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            TextButton(key: const ValueKey('delete-imported-confirm'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
-          ],
-        ),
-      );
-      if (yes != true || !mounted) return;
-    }
-    if (_deleting || !mounted) return;
     _deleting = true;
+    if (!await confirmImportedEntryDelete(context, id == null ? null : _importSource(id)) || !mounted) {
+      _deleting = false;
+      return;
+    }
     _debounce?.cancel();
     final messenger = ScaffoldMessenger.of(context);
     await _saving;
@@ -207,6 +193,9 @@ class _EntryEditorState extends State<EntryEditor> {
     if (deleted) await discardUnsaved(notebook, photos: _addedPhotos, files: _addedFiles);
     _deleting = false;
   }
+
+  Future<String?> _importSource(String id) async =>
+      widget.connections?.importedFrom(id) ?? await widget.deviceImportSource?.call(id);
 
   Future<void> _stopSyncing() async {
     final id = _id;

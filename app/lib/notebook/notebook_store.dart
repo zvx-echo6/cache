@@ -10,7 +10,7 @@ class DeletedNotebookBatch {
         kind = json['kind'] as String,
         objectId = json['object_id'] as String,
         parentId = json['parent_id'] as String?,
-        title = json['title'] as String,
+        title = json['title'] as String?,
         parentTitle = json['parent_title'] as String?,
         private = json['private'] as bool,
         withLaterEdit = json['with_later_edit'] == true,
@@ -19,8 +19,8 @@ class DeletedNotebookBatch {
         entryCount = json['entry_count'] as int,
         bytes = json['bytes'] as int;
 
-  final String id, kind, objectId, title;
-  final String? parentId, parentTitle;
+  final String id, kind, objectId;
+  final String? title, parentId, parentTitle;
   final bool private;
   final bool withLaterEdit;
   final DateTime deletedAt, expiresAt;

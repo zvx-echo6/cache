@@ -19,6 +19,7 @@ Future<void> showQuickAdd(
   required PlaceChoices places,
   NbEntry? entry,
   DateTime Function()? now,
+  Future<String?> Function(String)? importSource,
 }) {
   final messenger = ScaffoldMessenger.of(context);
   return showModalBottomSheet<void>(
@@ -26,18 +27,20 @@ Future<void> showQuickAdd(
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (ctx) => QuickAddSheet(notebook: notebook, log: log, places: places, entry: entry, now: now ?? DateTime.now, messenger: messenger),
+    builder: (ctx) => QuickAddSheet(notebook: notebook, log: log, places: places, entry: entry,
+        now: now ?? DateTime.now, messenger: messenger, importSource: importSource),
   );
 }
 
 class QuickAddSheet extends StatefulWidget {
-  const QuickAddSheet({super.key, required this.notebook, required this.log, required this.places, this.entry, required this.now, this.messenger});
+  const QuickAddSheet({super.key, required this.notebook, required this.log, required this.places, this.entry, required this.now, this.messenger, this.importSource});
 
   final NotebookState notebook;
   final Notebook log;
   final PlaceChoices places;
   final NbEntry? entry;
   final DateTime Function() now;
+  final Future<String?> Function(String)? importSource;
 
   /// Where "Saved to ... · Undo" shows once the sheet is closed.
   final ScaffoldMessengerState? messenger;
@@ -134,6 +137,10 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
     final e = widget.entry;
     if (e == null || _saving) return;
     setState(() => _saving = true);
+    if (!await confirmImportedEntryDelete(context, widget.importSource?.call(e.id)) || !mounted) {
+      if (mounted) setState(() => _saving = false);
+      return;
+    }
     final notebook = widget.notebook;
     final deleted = await deleteWithUndo(
       widget.messenger,

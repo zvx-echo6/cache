@@ -95,10 +95,12 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     AppFs? fs,
     this.retention,
     this.refreshRetention,
+    this.hostedRecovery = false,
     this.captureRecoveryEffects,
     this.capturePendingRecoveryEffect,
     this.applyRecoveryEffect,
     this.reloadRecoveryPreferences,
+    this.reloadRecoveryLayers,
     this.sharedDelete,
   }) : _fsOverride = fs;
 
@@ -110,11 +112,13 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   final NotebookBackend backend;
   final DeletedItemRetention Function()? retention;
   final Future<void> Function()? refreshRetention;
+  final bool hostedRecovery;
   final bool Function(Notebook, NbEntry?)? sharedDelete;
   final Future<Map<String, dynamic>?> Function(String op, String id)? captureRecoveryEffects;
   final Future<Map<String, dynamic>> Function(String notebookId)? capturePendingRecoveryEffect;
   final Future<void> Function(Map payload, bool restore)? applyRecoveryEffect;
   final Future<void> Function()? reloadRecoveryPreferences;
+  final Future<void> Function()? reloadRecoveryLayers;
 
   bool get managesRecoveryEffects => applyRecoveryEffect != null || reloadRecoveryPreferences != null;
 
@@ -150,16 +154,19 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
           await backend.call('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
         } catch (e) {
           failed.add(target);
-          logError('Notebook recovery preferences will retry', error: e);
+          logError('Notebook recovery preferences will retry', error: e.runtimeType);
         }
       }
     } catch (e) {
-      logError('Notebook recovery preferences could not be read', error: e);
+      logError('Notebook recovery preferences could not be read', error: e.runtimeType);
     }
   }
 
   @override
   Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args) {
+    if (op == 'recovery_purge' || op == 'recovery_purge_all' || op == 'recovery_purge_expired') {
+      return _serializeRecovery(() => backend.call(op, args));
+    }
     if (op == 'recovery_sync_ids') {
       return backend.call(op, args).onError<CacheSearchException>((e, _) {
         if (e.code == 'unsupported') return {};
@@ -168,33 +175,42 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     }
     const deletes = {'entry_delete', 'notebook_delete', 'place_delete'};
     if (!deletes.contains(op) && op != 'recovery_restore') return backend.call(op, args);
-    return _serializeRecovery(() => _change(() async {
-      await _replayRecoveryEffects();
-      Map<String, dynamic>? effects;
-      if (deletes.contains(op)) {
+    return _serializeRecovery(() async {
+      final result = await _change(() async {
+        await _replayRecoveryEffects();
+        Map<String, dynamic>? effects;
+        if (deletes.contains(op)) {
+          try {
+            effects = await captureRecoveryEffects?.call(op, args['id'] as String);
+          } catch (e) {
+            logError('Notebook recovery could not capture preferences', error: e.runtimeType);
+          }
+        }
+        final choice = deletes.contains(op) && !hostedRecovery ? retention?.call() : null;
+        final result = await backend.call(op, {
+          ...args,
+          'effects': ?effects,
+          if (choice != null) 'retention_days': choice.days,
+        });
+        final kind = ((result['batch'] ?? result['restored']) as Map?)?['kind'];
         try {
-          effects = await captureRecoveryEffects?.call(op, args['id'] as String);
+          await _replayRecoveryEffects();
+          if (kind == 'notebook' || kind == 'place') await reloadRecoveryPreferences?.call();
         } catch (e) {
-          logError('Notebook recovery could not capture preferences', error: e);
+          // The recovery operation committed. The preferences can retry.
+          logError('Notebook recovery preferences could not be applied', error: e.runtimeType);
+        }
+        return result;
+      });
+      if ((result['restored'] as Map?)?['kind'] == 'notebook') {
+        try {
+          await reloadRecoveryLayers?.call();
+        } catch (error) {
+          logError('Notebook recovery could not refresh map layers', error: error.runtimeType);
         }
       }
-      final choice = deletes.contains(op) ? retention?.call() : null;
-      final result = await backend.call(op, {
-        ...args,
-        'effects': ?effects,
-        if (choice != null) 'retention_days': choice.days,
-      });
-      final kind = ((result['batch'] ?? result['restored']) as Map?)?['kind'];
-      try {
-        await _replayRecoveryEffects();
-        if (kind == 'notebook' || kind == 'place') await reloadRecoveryPreferences?.call();
-      } catch (e) {
-        // The native deletion or restore committed. Leave its unacknowledged
-        // preferences queued for the next operation or startup.
-        logError('Notebook recovery preferences could not be applied', error: e);
-      }
       return result;
-    }));
+    });
   }
 
   /// The folder of `photos/`, `thumbs/` and `files/` (the core's `media_dir`).

@@ -258,8 +258,24 @@ void main() {
     expect(host.handle('placeDelete', {'key': 'cabin'}), {'deleted': 'cabin'});
     expect(host.call('notebook_delete', {'id': 'book'}), {'deleted': 'book'});
     expect(ops, containsAll(['place_delete', 'notebook_delete']));
-    expect(log.any((line) => line.contains('replay is unavailable')), isTrue);
+    expect(log.any((line) => line.contains('preferences will retry (FileSystemException)')), isTrue);
+    expect(log.any((line) => line.contains('replay is unavailable')), isFalse);
     expect(log.any((line) => line.contains('place_alerts.json')), isTrue);
+  });
+
+  test('the browser request hook reads current host retention for each notebook delete', () {
+    final prefs = File('${support.path}/preferences.json');
+    final host = NotebookRecoveryHost(support: support, dispatch: (_, _) => {'effects': []});
+    final hook = NotebookWriteHook(() {}, recovery: host);
+    Map prepared(String op) => hook.before('notebook', {
+      'op': op,
+      'args': {'id': 'target', 'retention_days': 30},
+    })['args'] as Map;
+    prefs.writeAsStringSync('{"deletedItemRetentionDays":7}');
+    expect(prepared('notebook_delete')['retention_days'], 7);
+    prefs.writeAsStringSync('{"deletedItemRetentionDays":90}');
+    expect(prepared('notebook_delete')['retention_days'], 90);
+    expect(prepared('place_delete')['retention_days'], 90);
   });
 
   test('recovery adapters reload after live changes and only those changes trigger sharing', () async {

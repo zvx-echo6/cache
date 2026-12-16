@@ -86,11 +86,26 @@ pub fn open(path: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS recovery_retired(
             id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, purged_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS recovery_shared_photos(
-            id TEXT PRIMARY KEY, entry_id TEXT NOT NULL);
+            id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, purged_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS recovery_copy_media(
             batch_id TEXT NOT NULL, original_id TEXT NOT NULL, copy_id TEXT NOT NULL, kind TEXT NOT NULL,
             PRIMARY KEY(batch_id,original_id));",
     )?;
+    let tx = c.unchecked_transaction()?;
+    let photo_dates: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('recovery_shared_photos') WHERE name='purged_at')", [], |r| r.get(0),
+    )?;
+    if !photo_dates {
+        tx.execute_batch("ALTER TABLE recovery_shared_photos ADD COLUMN purged_at INTEGER NOT NULL DEFAULT 0;")?;
+        // Records from the first release have no age. Give them a full window.
+        tx.execute("UPDATE recovery_shared_photos SET purged_at=?1", [now_ms()])?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS recovery_shared_photo_age ON recovery_shared_photos(purged_at);
+         CREATE INDEX IF NOT EXISTS recovery_retired_age ON recovery_retired(purged_at);",
+    )?;
+    recovery::prune_retired(&tx)?;
+    tx.commit()?;
     // The Journal exists by default: made once, so a user who deletes it keeps it deleted.
     let made: Option<String> = c.query_row("SELECT value FROM meta WHERE key='journal_made'", [], |r| r.get(0)).optional()?;
     if made.is_none() {

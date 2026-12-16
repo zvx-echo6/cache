@@ -484,11 +484,10 @@ class HistoryOps implements OpHandler {
         if (c is! Map) throw const CacheSearchException('bad_args', 'history.create needs a "conversation"');
         final id = _id(c['id'], 'conversation.id');
         final existing = _convs[id];
-        if (id <= _forgottenThrough || _purgedIds.contains(id) || _pendingUnlinks.contains(id) ||
-            existing?['deleted'] == true || existing?['generation'] != null) {
+        if (existing != null && existing['deleted'] != true) return null;
+        if (existing != null || id <= _forgottenThrough || _purgedIds.contains(id) || _pendingUnlinks.contains(id)) {
           throw _stale;
         }
-        if (existing != null) return null;
         final now = _now().millisecondsSinceEpoch;
         _save({
           'id': id,

@@ -41,6 +41,7 @@ class NotebookSyncHost {
     required this.shareOn,
     this.prepareShare,
     this.offChanged,
+    this.readShareVersions,
     this.templates,
     this.clock,
     this.debounce = const Duration(seconds: 2),
@@ -63,6 +64,7 @@ class NotebookSyncHost {
 
   /// Told when the private notebooks left out changed: the engine's off list and photo gate are given again.
   final Future<void> Function()? offChanged;
+  final Future<Map<String, dynamic>> Function()? readShareVersions;
 
   /// The built-in templates (see [serverTemplates]); none when null.
   final Future<Templates> Function()? templates;
@@ -230,6 +232,7 @@ class NotebookSyncHost {
         stateFile: File('${_dir.path}/share.json'),
         includePrivate: false,
         privateBooks: {..._included},
+        readShareVersions: readShareVersions,
         clock: clock,
         templates: templates ?? () async => const Templates([], []),
         onError: (what, {Object? error, String? detail}) => log?.call('$what${detail == null ? '' : ' ($detail)'}${error == null ? '' : ': $error'}'),
@@ -336,9 +339,9 @@ class NotebookRecoveryHost implements OpHandler {
           }
         } on CacheSearchException catch (e) {
           // A retry can find the original batch even after the entry is gone.
-          if (e.code != 'not_found') log?.call('notebook recovery: could not capture saved-place preferences: $e');
+          if (e.code != 'not_found') log?.call('notebook recovery: could not capture saved-place preferences (${e.code})');
         } catch (e) {
-          log?.call('notebook recovery: could not capture saved-place preferences: $e');
+          log?.call('notebook recovery: could not capture saved-place preferences (${e.runtimeType})');
         }
       }
       if (key != null) {
@@ -382,7 +385,7 @@ class NotebookRecoveryHost implements OpHandler {
         dispatch('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
       } catch (e) {
         failed.add(target);
-        log?.call('notebook recovery: preference write will retry: $e');
+        log?.call('notebook recovery: preference write will retry (${e.runtimeType})');
       }
     }
   }
@@ -396,7 +399,7 @@ class NotebookRecoveryHost implements OpHandler {
     try {
       replay();
     } catch (e) {
-      log?.call('notebook recovery: preferences will retry: $e');
+      log?.call('notebook recovery: preferences will retry (${e.runtimeType})');
     }
   }
 

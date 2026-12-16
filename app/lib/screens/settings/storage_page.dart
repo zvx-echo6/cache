@@ -82,7 +82,10 @@ class _StoragePageState extends State<StoragePage> {
     try {
       final freed = await u.cleanUp();
       if (!mounted) return;
-      say(context, freed > 0 ? 'Freed ${formatBytes(freed)}' : 'Clean up finished');
+      final result = freed > 0 ? 'Freed ${formatBytes(freed)}' : 'Clean up finished';
+      say(context, u.cleanupRecoveryWarning
+          ? '$result\nSome recently deleted items could not be removed. Clean up will retry.'
+          : result);
     } catch (error) {
       if (mounted) {
         say(context, error is DeviceException && error.status == 409

@@ -5358,6 +5358,24 @@ impl SyncEngine {
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
             }
+            "share_file_versions" => {
+                // Compare these times with the caller's current directory
+                // listing. A received file's local mtime is its arrival time.
+                let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                if !inner.saved.lock().unwrap().shares.iter().any(|share| share.id == id) {
+                    return Ok(json!({"files": {}}));
+                }
+                let seen = inner.load_seen(&id);
+                let writing = inner.load_writes(&id);
+                let files: BTreeMap<_, _> = inner.load_index(&id).files.into_iter().filter_map(|(path, entry)| {
+                    let (size, mtime) = *seen.get(&path)?;
+                    if entry.deleted || size != entry.size || writing.contains_key(&path) {
+                        return None;
+                    }
+                    Some((path, (entry.ver.at, mtime, size)))
+                }).collect();
+                Ok(json!({"files": files}))
+            }
             "share_items" => {
                 // A share's items: its paths grouped by their first `depth` segments (a library's folder, a ZIM, a map layer's
                 // file), with what this device holds of each and what each linked device offers, so the person can choose items

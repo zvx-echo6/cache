@@ -16,6 +16,7 @@ const Map<String, String> serverOnly = {
   'status': 'the host answers it from its cache for everyone',
   // Called only when the app is not talking to a server (SharingState.onFront returns early when onServer).
   'network_changed': 'a phone nudge after the app comes to the front; the server app never sends it (onServer returns first)',
+  'share_file_versions': 'notebook sync reads local version metadata through the native engine or the trusted Linux helper',
   // The phone's technical recording writes through the sync engine; the server records through its own recording.* ops.
   'diagnostics': 'phone technical recording only (main.dart: not built in a browser or on a server)',
   // Internal acceptance build only; its page is hidden on a server and in a browser (sharing_page.dart).

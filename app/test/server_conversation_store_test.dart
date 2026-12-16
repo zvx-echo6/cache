@@ -125,6 +125,24 @@ class FakeServer implements CoreTransport {
   }
 }
 
+class _RejectedCreateReply extends FakeServer {
+  final _refresh = Completer<void>();
+  bool _created = false;
+
+  void releaseRefresh() => _refresh.complete();
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    if (op == 'history.sync' && _created) await _refresh.future;
+    final result = await super.call(op, args);
+    if (op == 'history.create') {
+      _created = true;
+      throw const CacheSearchException('history_stale', 'stale create reply');
+    }
+    return result;
+  }
+}
+
 Future<ServerConversationStore> tab(FakeServer s, {void Function()? onChanged, void Function(int)? onInvalidated, List<String>? log, DateTime Function()? now}) =>
     ServerConversationStore.open(s, poll: null, now: now, onChanged: onChanged, onInvalidated: onInvalidated,
         log: log?.add ?? (_) {}, retryDelay: const Duration(milliseconds: 5));
@@ -336,6 +354,21 @@ void main() {
     await a.refresh();
     expect(told, 0);
     expect(a.messages(c.id).length, 1);
+  });
+
+  test('a stale create reply leaves the cached chat live until the host refresh arrives', () async {
+    final server = _RejectedCreateReply();
+    final invalidated = <int>[];
+    final a = await tab(server, onInvalidated: invalidated.add);
+    final c = a.create(title: 'Keep this host chat');
+    await a.flush();
+    expect(server.convs[c.id]?['title'], c.title);
+    final stillLive = a.get(c.id);
+    server.releaseRefresh();
+    await a.refresh();
+    expect(stillLive?.title, c.title);
+    expect(a.get(c.id)?.title, c.title);
+    expect(invalidated, isEmpty);
   });
 
   test('writes wait in order while the server is down and go when it is back; a refresh meanwhile keeps them', () async {

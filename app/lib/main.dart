@@ -999,7 +999,7 @@ class _CacheAppState extends State<CacheApp> {
       // In a browser: the figures come from the server (its Library and its disk), not from folders.
       device: device,
       deviceCleanupDetails: readServerCleanupDetails,
-      deviceCleanUp: () => runServerCleanup(throwOnFailure: true),
+      deviceCleanUpDetails: () => runServerCleanupDetails(throwOnFailure: true),
       recentlyDeleted: recentlyDeleted,
       freeIn: () => app.modelsDir ?? sources.zimsDir,
       // Unfinished downloads (ZIMs, libraries, models) and the temporary folder.
@@ -1113,6 +1113,7 @@ class _CacheAppState extends State<CacheApp> {
     mediaDir: () async => Directory('${await appSupportPath()}/notebook'),
     retention: () => settings.deletedItemRetention,
     refreshRetention: plat.isWeb ? settings.reload : null,
+    hostedRecovery: plat.isWeb,
     sharedDelete: _notebookDeleteIsShared,
     captureRecoveryEffects: plat.isWeb ? null : _captureNotebookRecoveryEffects,
     capturePendingRecoveryEffect: plat.isWeb ? null : (id) async {
@@ -1121,6 +1122,7 @@ class _CacheAppState extends State<CacheApp> {
     },
     applyRecoveryEffect: plat.isWeb ? null : _applyNotebookRecoveryEffect,
     reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
+    reloadRecoveryLayers: () => userLayers.reload(),
   );
   late final RecentlyDeleted recentlyDeleted = RecentlyDeleted(
     notebooks: notebooks,
@@ -1128,7 +1130,6 @@ class _CacheAppState extends State<CacheApp> {
     restoreChat: chat.restoreDeletedConversation,
     onNotebookRestored: (item) {
       if (item.kind == 'Saved place') unawaited(placeNotebookDeps.placesChanged?.call());
-      if (item.kind == 'Notebook') unawaited(userLayers.reload());
     },
     hosted: plat.isWeb,
     beforeExpiry: plat.isWeb ? null : connections.syncAllAndWait,
@@ -1141,7 +1142,7 @@ class _CacheAppState extends State<CacheApp> {
         hub.storage.readFree();
       }
     },
-    log: (error) => logError('Recently deleted could not be checked', error: error),
+    log: (error) => logError('Recently deleted could not be checked', error: error.runtimeType),
   );
   bool _recoveryReady = false;
 
@@ -1221,6 +1222,7 @@ class _CacheAppState extends State<CacheApp> {
     onActivity: (line) => sharing.addActivity(line),
     // Before notebook sync writes photos out, the engine is told which may go (nothing leaves for an entry not shared).
     prepareShare: () => sharing.refreshGate(),
+    readShareVersions: () => sharing.callQuiet('share_file_versions', {'id': 'notebooks'}),
     storePhoto: (id, bytes) async {
       await storePhoto(notebooks, bytes, id: id);
     },
@@ -1277,6 +1279,7 @@ class _CacheAppState extends State<CacheApp> {
   late final NavState nav = NavState(
     diagnostics: _diagnostics,
     placeRecovery: notebooks,
+    onPlaceRestored: () async { await placeNotebookDeps.placesChanged?.call(); },
     savedPlacesShared: () => notebooks.notebooks.any((book) => book.savedPlaces && _notebookDeleteIsShared(book, null)),
     supportsLiveNavigation: plat.isAndroid || plat.isIOS,
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty

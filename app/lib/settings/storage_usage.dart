@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import '../browse/web/device_api.dart' show ServerCleanup, readServerCleanup, readServerStorage, runServerCleanup;
+import '../browse/web/device_api.dart' show ServerCleanup, ServerCleanupResult, readServerCleanup, readServerStorage, runServerCleanup;
 import '../browse/web/device_library.dart' show DeviceLibrary;
 import '../browse/zim_download.dart' show FreeSpace, freeBytesOnDisk;
 import 'damaged_files.dart';
@@ -46,6 +46,7 @@ class StorageUsage extends ChangeNotifier {
     this.deviceCleanupBytes = readServerCleanup,
     this.deviceCleanupDetails,
     this.deviceCleanUp = runServerCleanup,
+    this.deviceCleanUpDetails,
     FreeSpace? freeSpace,
     TotalSpace? totalSpace,
     DamagedFiles? damaged,
@@ -63,6 +64,7 @@ class StorageUsage extends ChangeNotifier {
   /// In a browser: what Clean up would free on the server, and Clean up itself (the bytes freed; null when it did not run).
   final Future<int?> Function() deviceCleanupBytes;
   final Future<int?> Function() deviceCleanUp;
+  final Future<ServerCleanupResult?> Function()? deviceCleanUpDetails;
   final Future<ServerCleanup?> Function()? deviceCleanupDetails;
   final RecentlyDeleted? recentlyDeleted;
 
@@ -112,6 +114,7 @@ class StorageUsage extends ChangeNotifier {
 
   /// What Clean up would free.
   int cleanupBytes = 0;
+  bool cleanupRecoveryWarning = false;
   bool _deviceDue = false;
   bool get hasDue => _deviceDue || (recentlyDeleted?.hasDue ?? false);
   bool measured = false;
@@ -189,8 +192,8 @@ class StorageUsage extends ChangeNotifier {
           _bytes['library'] = device!.items.fold<int>(0, (a, i) => a + i.bytes);
         }
         final details = await deviceCleanupDetails?.call();
-        cleanupBytes = details?.bytes ?? (deviceCleanupDetails == null ? await deviceCleanupBytes() ?? 0 : 0);
-        _deviceDue = details?.hasDue ?? false;
+        cleanupBytes = details?.bytes ?? (deviceCleanupDetails == null ? await deviceCleanupBytes() ?? cleanupBytes : cleanupBytes);
+        _deviceDue = details?.hasDue ?? _deviceDue;
         measured = device!.loaded;
         return;
       }
@@ -256,12 +259,17 @@ class StorageUsage extends ChangeNotifier {
     await _measurement;
     await _summing;
     if (busy()) return 0;
+    cleanupRecoveryWarning = false;
     final before = cleanupBytes;
     readFree();
     final freeBefore = freeBytes;
     if (device != null) {
       try {
-        return await deviceCleanUp() ?? (throw StateError('Clean up could not finish.'));
+        final details = deviceCleanUpDetails;
+        if (details == null) return await deviceCleanUp() ?? (throw StateError('Clean up could not finish.'));
+        final result = await details() ?? (throw StateError('Clean up could not finish.'));
+        cleanupRecoveryWarning = result.recoveryWarning;
+        return result.freed;
       } finally {
         await recentlyDeleted?.refresh();
         await measure();

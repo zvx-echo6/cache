@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -26,8 +27,8 @@ Future<({double lat, double lon})?> _home() async => (lat: 43.615, lon: -116.202
 Future<List<NbPlace>> _saved() async => const [NbPlace(lat: 43.6151, lon: -116.2021, label: 'Home', key: 'home')];
 
 class _Rig {
-  _Rig() : store = FakeNotebookBackend() {
-    nb = fakeNotebook(store);
+  _Rig({FakeNotebookBackend? backend, Future<void> Function()? reloadRecoveryLayers}) : store = backend ?? FakeNotebookBackend() {
+    nb = fakeNotebook(store, reloadRecoveryLayers: reloadRecoveryLayers);
   }
 
   final FakeNotebookBackend store;
@@ -48,6 +49,20 @@ class _Rig {
     final log = await nb.saveNotebook(template: t.template, def: t.def, templateRef: t.ref, map: false);
     if (withEntry) await nb.saveEntry(notebookId: log.id, occurredAt: when, values: {'f1': 20, 'f2': true, 'f3': 'Half'});
     return nb.notebook(log.id)!;
+  }
+}
+
+class _DelayedDelete extends FakeNotebookBackend {
+  final deleting = Completer<void>();
+  final finish = Completer<void>();
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> a = const {}]) async {
+    if (op == 'entry_delete') {
+      deleting.complete();
+      await finish.future;
+    }
+    return super.call(op, a);
   }
 }
 
@@ -214,7 +229,7 @@ void main() {
     expect(r.store.recovery, hasLength(1));
   });
 
-  testWidgets('rapid swipes keep both exact recovery batches and a failed save keeps the row', (tester) async {
+  testWidgets('rapid swipes show Undo for the latest exact batch and keep older batches', (tester) async {
     final r = _Rig();
     await r.nb.start();
     final book = r.nb.journal!;
@@ -229,16 +244,28 @@ void main() {
     expect(r.store.recovery.values.map((item) => item.summary['title']).toSet(), {'First', 'Second'});
     await tester.tap(find.text('Undo'));
     await tester.pumpAndSettle();
-    expect(find.text('First'), findsOneWidget);
-    expect(find.text('Second'), findsNothing);
-    await tester.tap(find.text('Undo'));
-    await tester.pumpAndSettle();
+    expect(find.text('First'), findsNothing);
     expect(find.text('Second'), findsOneWidget);
+    expect(find.text('Undo'), findsNothing);
+    expect(r.store.recovery.values.single.summary['title'], 'First');
+  });
 
-    r.store.failNext = 'no_space';
-    await tester.drag(find.text('Failed'), const Offset(-600, 0));
+  testWidgets('swipe hides the row while recovery saves and brings it back after failure', (tester) async {
+    final backend = _DelayedDelete();
+    final r = _Rig(backend: backend);
+    await r.nb.start();
+    final book = r.nb.journal!;
+    await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-28T09:00:00-06:00', title: 'Pending');
+    await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+    await tester.drag(find.text('Pending'), const Offset(-600, 0));
     await tester.pumpAndSettle();
-    expect(find.text('Failed'), findsOneWidget);
+    expect(backend.deleting.isCompleted, isTrue);
+    expect(find.text('Pending'), findsNothing);
+    expect(find.text('Undo'), findsNothing);
+    backend.failNext = 'no_space';
+    backend.finish.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Pending'), findsOneWidget);
     expect(find.text('Could not delete entry (failed)'), findsOneWidget);
     expect(r.store.recovery, isEmpty);
   });
@@ -378,7 +405,8 @@ void main() {
   });
 
   testWidgets('deleting a notebook asks once, with its entry count', (tester) async {
-    final r = _Rig();
+    var layerReloads = 0;
+    final r = _Rig(reloadRecoveryLayers: () async { layerReloads++; });
     final g = await r.generator();
     final directory = Directory.systemTemp.createTempSync('notebook-restore-layout');
     addTearDown(() => directory.deleteSync(recursive: true));
@@ -408,6 +436,7 @@ void main() {
     expect(r.nb.notebook(g.id), isNotNull);
     expect(r.store.entries, hasLength(1));
     expect(layout.shortcutsJson, before);
+    expect(layerReloads, 1);
   });
 
   test('My layers are the notebooks with places, by their own names; pins carry their entry', () async {

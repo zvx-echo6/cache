@@ -64,6 +64,11 @@ fn main() {
             "fs.cleanupTemps" => json!({"id": id, "ok": true, "result": {"bytes": 0}}),
             "recovery.expiryStatus" | "recovery.sweep" => {
                 let due = std::env::var_os("CACHE_APP_SUPPORT").map(PathBuf::from).map(|p| p.join("fixture-expired"));
+                if due.as_ref().is_some_and(|p| p.with_file_name("fixture-recovery-failure").is_file()) {
+                    writeln!(out, "{}", json!({"id": id, "ok": false, "error": {"code": "io_error", "message": "recovery read failed"}})).unwrap();
+                    out.flush().unwrap();
+                    continue;
+                }
                 if op == "recovery.sweep" {
                     if let Some(path) = &due {
                         let _ = std::fs::remove_file(path);

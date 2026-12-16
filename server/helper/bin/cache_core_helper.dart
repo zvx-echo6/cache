@@ -180,6 +180,7 @@ Future<void> main() async {
       shareOn: () => host.running && host.shareOf('notebooks') != null,
       prepareShare: host.refreshGate,
       offChanged: host.refreshOff,
+      readShareVersions: () => host.call('share_file_versions', {'id': 'notebooks'}, trusted: true),
       templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
       lock: passLock,
       log: log,
