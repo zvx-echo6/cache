@@ -177,6 +177,10 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     guidance?.setGuidanceTemplateVisible(false)
   }
 
+  func templateDidDisappear(_ template: CPTemplate, animated: Bool) {
+    templates?.templateDidDisappear(template)
+  }
+
   func sceneDidBecomeActive(_ scene: UIScene) {
     sceneActive = true
     guidance?.setGuidanceTemplateVisible(mapTemplateAppeared)
