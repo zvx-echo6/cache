@@ -1085,9 +1085,10 @@ class NavState extends ChangeNotifier {
     final done = Completer<void>();
     _pendingRouterRelease = done;
 
-    // A preview can be opened synchronously as End returns. Defer enqueueing the core call one event turn, then recheck all
-    // guards so a route that becomes visible in the meantime keeps its router.
-    Timer.run(() async {
+    // A preview can be opened synchronously as End returns. Defer enqueueing the core call one microtask, then recheck all
+    // guards so a route that becomes visible in the meantime keeps its router. A microtask also leaves no pending Timer in
+    // fake-async widget tests when the state is disposed.
+    scheduleMicrotask(() async {
       if (guiding || routes.isNotEmpty || routing || _routeCallsInFlight > 0 || _disposed) {
         _routerReleaseInFlight = false;
         if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
