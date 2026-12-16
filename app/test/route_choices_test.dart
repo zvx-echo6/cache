@@ -386,14 +386,28 @@ void main() {
     final short = event('short', 1200, full: true, heading: null,
         geometry: [choicePoint(1180), choicePoint(1220)]);
     final point = event('point', 1200, full: true, heading: null, geometry: const []);
-    for (final unrelated in [crossStreet, overpass, shallowCrossing, short, point]) {
+    for (final unrelated in [crossStreet, overpass, shallowCrossing]) {
       choices.replaceEvents([unrelated]);
       final trigger = choices.beginAutomatic(active, position(), visible: true, simulated: false, powerLimited: false);
       expect(trigger, isNull, reason: unrelated.id);
       expect(evaluate(long, trigger: null), isEmpty, reason: unrelated.id);
     }
-    choices.replaceEvents([along]);
-    expect(evaluate(long, trigger: null).single.eventId, 'along');
+    for (final closure in [along, short, point]) {
+      choices.replaceEvents([closure]);
+      expect(evaluate(long, trigger: null).single.eventId, closure.id);
+    }
+  });
+
+  test('a closure split by a via is matched against the whole route', () {
+    active = choiceRoute(
+      shape: [choicePoint(0), choicePoint(600), choicePoint(1200), choicePoint(2200), choicePoint(4000)],
+      stops: {2: MapPlace(id: 'via', type: 'place', name: 'Stop', kind: '', address: '',
+        lat: choicePoint(1200).lat, lon: choicePoint(1200).lon, matched: 'name')},
+    );
+    choices.replaceEvents([event('via closure', 1200, full: true,
+      geometry: [choicePoint(1160), choicePoint(1240)])]);
+    final trigger = choices.beginAutomatic(active, position(), visible: true, simulated: false, powerLimited: false);
+    expect(trigger?.incidents.keys, ['via closure']);
   });
 
   test('manual admission, outstanding worker and the 15 second boundary', () {

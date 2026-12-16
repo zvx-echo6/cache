@@ -383,16 +383,21 @@ class RouteChoices {
     }
     final matches = <RouteHazard>[];
     if (eligible.isNotEmpty) {
-      // A road may be driven twice, with a stop in between. Match each leg
-      // before offsetting its results so the earlier pass can't hide the later one.
-      var from = 0;
-      for (final to in [...line.viaIndexes, line.route.points.length - 1]) {
-        final offset = line.meters[from];
-        for (final h in hazardsOnRoute(line.route.points.sublist(from, to + 1), eligible, now, requireClosureOverlap: true)) {
-          matches.add(RouteHazard(event: h.event, atM: h.atM + offset, endM: h.endM + offset));
+      final closures = eligible.where((e) => e.kind == RoadEventKind.closure || e.fullClosure).toList();
+      final other = eligible.where((e) => e.kind != RoadEventKind.closure && !e.fullClosure).toList();
+      matches.addAll(hazardsOnRoute(line.route.points, closures, now, requireClosureOverlap: true));
+      if (other.isNotEmpty) {
+        // Retain separate matches for other hazards when a road is driven twice, with a stop in between.
+        var from = 0;
+        for (final to in [...line.viaIndexes, line.route.points.length - 1]) {
+          final offset = line.meters[from];
+          for (final h in hazardsOnRoute(line.route.points.sublist(from, to + 1), other, now)) {
+            matches.add(RouteHazard(event: h.event, atM: h.atM + offset, endM: h.endM + offset));
+          }
+          from = to;
         }
-        from = to;
       }
+      matches.sort((a, b) => a.atM.compareTo(b.atM));
     }
     _hazards[line] = _HazardCache(_eventRevision, now, until, matches);
     return matches;

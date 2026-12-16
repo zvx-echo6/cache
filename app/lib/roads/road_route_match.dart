@@ -47,9 +47,6 @@ List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, D
   for (var i = 1; i < line.length; i++) {
     along[i] = along[i - 1] + distanceM(line[i - 1], line[i]);
   }
-  final bearings = requireClosureOverlap
-      ? [for (var i = 1; i < line.length; i++) _bearing(line[i - 1], line[i])]
-      : const <double>[];
   // ~0.0005 degrees is 55 m: a segment farther than that from a sample cannot be within 30 m of it.
   const box = 0.0006;
   final out = <RouteHazard>[];
@@ -60,7 +57,7 @@ List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, D
     final end = e.endUnix;
     if (end != null && end * 1000 < now.millisecondsSinceEpoch) continue;
     if (requireClosureOverlap && (e.kind == RoadEventKind.closure || e.fullClosure)) {
-      out.addAll(_closureOverlaps(e, line, along, bearings));
+      out.addAll(_closureOverlaps(e, line, along));
       continue;
     }
     double? first, last;
@@ -103,65 +100,109 @@ double _projectAlong(LL sample, LL a, LL b, double start, double end) {
   return start + segM * t;
 }
 
-/// Route choices need continuous overlap. The feed may list the closure's points in either order.
-Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<double> along, List<double> bearings) sync* {
-  const stepM = 10.0;
+typedef _Projection = ({double atM, double lateralM, double offsetM, int segment});
+
+bool _directionMatches(Heading? heading, double bearing) {
+  if (heading == null) return true;
+  final cardinal = switch (heading) {
+    Heading.north => 0,
+    Heading.east => 90,
+    Heading.south => 180,
+    Heading.west => 270,
+  };
+  // Feed directions are cardinal. Allow five degrees at either edge for roads near the diagonal.
+  return ((bearing - cardinal + 180) % 360 - 180).abs() <= 50.01;
+}
+
+/// Find each pass through the closure's area, including those that span stops.
+Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<double> along) sync* {
+  final points = event.geometry;
+  final length = lengthM(points);
+  final buffer = length == 0 ? 15.0 : kHazardBufferM;
+  if (length == 0) {
+    for (final hit in _closureProjections(points.first, buffer, line, along)) {
+      if (_directionMatches(event.heading, _bearing(line[hit.segment - 1], line[hit.segment]))) {
+        yield RouteHazard(event: event, atM: hit.atM, endM: hit.atM);
+      }
+    }
+    return;
+  }
+
+  final visits = <List<_Projection>>[];
+  for (final point in points) {
+    final hits = _closureProjections(point, buffer, line, along).toList();
+    if (hits.isEmpty) return;
+    visits.add(hits);
+  }
   const minimumM = 50.0;
-  double? first, last;
-  var leftM = 0.0, rightM = 0.0;
-  (double, double)? match(LL sample, double bearing) {
-    var best = kHazardBufferM;
-    (double, double)? hit;
-    final latPad = kHazardBufferM / 110000;
-    final lonPad = latPad / math.max(0.00001, math.cos(sample.lat * math.pi / 180));
-    for (var i = 1; i < line.length; i++) {
-      final a = line[i - 1], b = line[i];
-      if (along[i] <= along[i - 1] ||
-          sample.lat < math.min(a.lat, b.lat) - latPad || sample.lat > math.max(a.lat, b.lat) + latPad ||
-          sample.lon < math.min(a.lon, b.lon) - lonPad || sample.lon > math.max(a.lon, b.lon) + lonPad) {
-        continue;
-      }
-      final axisDifference = ((bearings[i - 1] - bearing + 90) % 180 - 90).abs();
-      if (axisDifference > 30 || (event.heading != null && event.heading != headingOfBearing(bearings[i - 1]))) continue;
-      final offset = pointToSegmentM(sample, a, b);
-      if (offset > best) continue;
-      best = offset;
-      final side = (b.lon - a.lon) * (sample.lat - a.lat) - (b.lat - a.lat) * (sample.lon - a.lon);
-      hit = (_projectAlong(sample, a, b, along[i - 1], along[i]), side.sign * offset);
-    }
-    return hit;
-  }
+  final requiredM = length < minimumM ? length - math.min(0.5, length * 0.05) : minimumM;
+  // The feed can list the points in either direction.
+  yield* _matchClosurePasses(event, visits, requiredM, line, along);
+  yield* _matchClosurePasses(event, visits.reversed, requiredM, line, along);
+}
 
-  RouteHazard? overlap() {
-    final a = first, b = last;
-    if (a == null || b == null || (a - b).abs() < minimumM) return null;
-    // A shallow crossing can stay inside the buffer for over 50 m while going from one side to the other.
-    if (leftM > kHazardBufferM / 2 && rightM > kHazardBufferM / 2) return null;
-    return RouteHazard(event: event, atM: math.min(a, b), endM: math.max(a, b));
-  }
-
-  for (var i = 1; i < event.geometry.length; i++) {
-    final a = event.geometry[i - 1], b = event.geometry[i];
-    final n = (distanceM(a, b) / stepM).ceil();
-    if (n == 0) continue;
-    final bearing = _bearing(a, b);
-    for (var j = 0; j <= n; j++) {
-      final t = j / n;
-      final hit = match(LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t), bearing);
-      final at = hit?.$1;
-      // Don't combine samples that jumped onto another pass of the route.
-      if (at == null || (last != null && (at - last).abs() > 3 * stepM)) {
-        if (overlap() case final run?) yield run;
-        first = null;
-        leftM = rightM = 0;
-      }
-      if (hit != null) {
-        leftM = math.max(leftM, hit.$2);
-        rightM = math.max(rightM, -hit.$2);
-      }
-      first ??= at;
-      last = at;
+Iterable<_Projection> _closureProjections(LL point, double buffer, List<LL> line, List<double> along) sync* {
+  final latPad = buffer / 110000;
+  final lonPad = latPad / math.max(0.00001, math.cos(point.lat * math.pi / 180));
+  _Projection? closest;
+  for (var i = 1; i < line.length; i++) {
+    final a = line[i - 1], b = line[i];
+    // A later return to the same point is a separate pass.
+    if (closest != null && distanceM(point, a) > buffer) {
+      yield closest;
+      closest = null;
     }
+    if (along[i] <= along[i - 1] ||
+        point.lat < math.min(a.lat, b.lat) - latPad || point.lat > math.max(a.lat, b.lat) + latPad ||
+        point.lon < math.min(a.lon, b.lon) - lonPad || point.lon > math.max(a.lon, b.lon) + lonPad) {
+      continue;
+    }
+    final offset = pointToSegmentM(point, a, b);
+    if (offset > buffer || (closest != null && offset >= closest.offsetM)) continue;
+    final side = (b.lon - a.lon) * (point.lat - a.lat) - (b.lat - a.lat) * (point.lon - a.lon);
+    closest = (atM: _projectAlong(point, a, b, along[i - 1], along[i]),
+      lateralM: side.sign * offset, offsetM: offset, segment: i);
   }
-  if (overlap() case final run?) yield run;
+  if (closest != null) yield closest;
+}
+
+Iterable<RouteHazard> _matchClosurePasses(RoadEvent event, Iterable<List<_Projection>> visits,
+    double requiredM, List<LL> line, List<double> along) sync* {
+  final starts = visits.first;
+  for (var i = 0; i < starts.length; i++) {
+    final start = starts[i];
+    final nextPass = i + 1 < starts.length ? starts[i + 1].atM : double.infinity;
+    var last = start;
+    var furthest = start.atM;
+    var left = start.lateralM > kHazardBufferM / 2;
+    var right = start.lateralM < -kHazardBufferM / 2;
+    var complete = true;
+    for (final hits in visits.skip(1)) {
+      final hit = hits.where((hit) => hit.atM >= furthest - 2 && hit.atM < nextPass).firstOrNull;
+      if (hit == null) {
+        complete = false;
+        break;
+      }
+      last = hit;
+      furthest = math.max(furthest, hit.atM);
+      left |= hit.lateralM > kHazardBufferM / 2;
+      right |= hit.lateralM < -kHazardBufferM / 2;
+    }
+    // A shallow crossing can fit in the corridor while running from one side to the other.
+    if (!complete || (left && right) || last.atM - start.atM < requiredM) continue;
+    if (event.heading != null && !_directionMatches(event.heading, _spanBearing(start, last, line, along))) continue;
+    yield RouteHazard(event: event, atM: start.atM, endM: last.atM);
+  }
+}
+
+double _spanBearing(_Projection start, _Projection end, List<LL> line, List<double> along) {
+  var east = 0.0, north = 0.0;
+  for (var i = start.segment; i <= end.segment; i++) {
+    final length = math.min(end.atM, along[i]) - math.max(start.atM, along[i - 1]);
+    if (length <= 0) continue;
+    final rad = _bearing(line[i - 1], line[i]) * math.pi / 180;
+    east += length * math.sin(rad);
+    north += length * math.cos(rad);
+  }
+  return math.atan2(east, north) * 180 / math.pi;
 }
