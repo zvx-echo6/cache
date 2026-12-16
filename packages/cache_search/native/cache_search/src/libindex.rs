@@ -107,18 +107,28 @@ pub struct KwHit {
 
 /// BM25 over title (boosted 2x, as for ZIMs) and body. The query is built by `qbuild` (not Tantivy's `QueryParser`), so a
 /// word like "COVID-19" or "don't" matches the body too, which has no positions; the title, which has them, also asks for
-/// the exact phrase. Hits are best first with ties broken by point id (see `top_deterministic`). Returns the hits and the
-/// number of matching documents.
+/// the exact phrase. Reserve candidate slots for passages that cover every query token before filling from the broader
+/// BM25 results. A high-scoring partial match can otherwise displace a complete match before coverage is measured.
 pub fn keyword_hits(oi: &LibOpenIndex, query: &str, candidates: usize) -> Result<(Vec<KwHit>, usize)> {
     let searcher = oi.reader.searcher();
-    let plan = qbuild::build(&oi.index, &[(oi.fields.title, 2.0), (oi.fields.body, 1.0)], query)?;
+    let query_fields = [(oi.fields.title, 2.0), (oi.fields.body, 1.0)];
+    let plan = qbuild::build(&oi.index, &query_fields, query)?;
     let (top, count) = top_deterministic(&searcher, &*plan.query, candidates, oi.fields.point_id)
         .map_err(|e| Error::io(format!("tantivy: {e}")))?;
     let fields = [oi.fields.title, oi.fields.body];
-    let hits = top
+    let mut hits: Vec<_> = top
         .into_iter()
         .map(|(raw, addr, point_id)| KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields) })
         .collect();
+    if count > hits.len() && hits.iter().any(|hit| hit.coverage < 1.0) {
+        if let Some(full_query) = plan.full_coverage_query(&query_fields) {
+            let (complete, _) = top_deterministic(&searcher, &full_query, candidates, oi.fields.point_id)
+                .map_err(|e| Error::io(format!("tantivy: {e}")))?;
+            hits.retain(|hit| hit.coverage < 1.0);
+            hits = complete.into_iter().map(|(raw, _, point_id)| KwHit { point_id, raw, coverage: 1.0 })
+                .chain(hits).take(candidates).collect();
+        }
+    }
     Ok((hits, count))
 }
 
@@ -544,6 +554,21 @@ mod tests {
     /// The point ids `query` finds, best first.
     fn ranked(oi: &LibOpenIndex, query: &str) -> Vec<String> {
         keyword_hits(oi, query, 20).unwrap().0.into_iter().map(|h| h.point_id).collect()
+    }
+
+    #[test]
+    fn short_query_keeps_a_full_match_in_the_candidate_window() {
+        let body = format!("{} Use a signal mirror to aim reflected sunlight at a distant aircraft.", "Preparation involves checking all your equipment. ".repeat(30));
+        let (dir, oi) = index_of("short-query-window", &[
+            ("electronics", "Signal", "Signal gain and signal loss in a signal amplifier."),
+            ("optics", "Mirror", "Mirror finishes and decorative mirror mounting."),
+            (TARGET, "Field Handbook", &body),
+        ]);
+        let best = |query| keyword_hits(&oi, query, 1).unwrap().0.into_iter().next().unwrap().point_id;
+        assert_eq!(best("Use a signal mirror to aim reflected sunlight at a distant aircraft"), TARGET);
+        assert_eq!(best("signal mirror"), TARGET);
+        drop(oi);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The queries of `queries` that do not return the target point.

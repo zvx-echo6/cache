@@ -235,6 +235,9 @@ impl LibrarySettings {
         for r in &self.leave_out {
             v.push(r.field().to_string());
         }
+        if f.page.as_deref() == Some("page") {
+            v.push("page_end".to_string());
+        }
         v.push(PIECE_FIELD.to_string());
         v.sort();
         v.dedup();
@@ -878,7 +881,8 @@ pub struct LibKwHit {
     pub address: String,
     pub point_id: String,
     pub raw: f32,
-    pub coverage: f32,
+    /// Coverage measured by the device index. The shard's own BM25 index does not provide it.
+    pub coverage: Option<f32>,
     pub hit: Option<LibHit>,
 }
 
@@ -951,13 +955,20 @@ impl LibSlot {
         self.settings.base_title(p)
     }
 
-    /// The result title: the mapped title (else the fallback), with ", p. <page>" when a page is mapped and set.
+    /// Show the page of the passage, or the stored page range of a legacy Cache pack.
     fn hit_title(&self, p: &Map<String, Value>) -> String {
         let t = self.base_title(p);
-        match self.page_text(p) {
-            Some(pg) if t.is_empty() => format!("p. {pg}"),
-            Some(pg) => format!("{t}, p. {pg}"),
-            None => t,
+        let Some(start) = self.page_text(p) else { return t };
+        let end = p.get("page_end").and_then(scalar_text)
+            .filter(|end| self.settings.fields.page.as_deref() == Some("page") && *end != start);
+        let label = match end {
+            Some(end) => format!("pp. {start}–{end}"),
+            None => format!("p. {start}"),
+        };
+        if t.is_empty() {
+            label
+        } else {
+            format!("{t}, {label}")
         }
     }
 
@@ -1223,8 +1234,7 @@ impl LibSlot {
                     .into_iter()
                     .map(|h| {
                         let point_id = h.address.rsplit('/').next().unwrap_or("").to_string();
-                        // BM25 only: there is no term list to measure coverage with
-                        LibKwHit { address: h.address.clone(), point_id, raw: h.score, coverage: 1.0, hit: Some(h) }
+                        LibKwHit { address: h.address.clone(), point_id, raw: h.score, coverage: None, hit: Some(h) }
                     })
                     .collect();
                 Ok(Some((out, n)))
@@ -1241,7 +1251,7 @@ impl LibSlot {
                 let (hits, count) = libindex::keyword_hits(oi, query, candidates)?;
                 let out = hits
                     .into_iter()
-                    .map(|h| LibKwHit { address: addr(&h.point_id), point_id: h.point_id, raw: h.raw, coverage: h.coverage, hit: None })
+                    .map(|h| LibKwHit { address: addr(&h.point_id), point_id: h.point_id, raw: h.raw, coverage: Some(h.coverage), hit: None })
                     .collect();
                 Ok(Some((out, count)))
             }

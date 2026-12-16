@@ -242,8 +242,17 @@ struct Merged {
     score: f64,
     raw: f32,
     pass: bool,
-    /// The hit's title is the query itself ([`KwItem::exact_title`]): it is listed before the others.
-    exact_title: bool,
+    priority: LexicalMatch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum LexicalMatch {
+    #[default]
+    Other,
+    /// All analyzed query tokens are present in a Library passage's indexed title or body.
+    CompletePassage,
+    /// The existing exact title match in a ZIM's Xapian index.
+    ExactTitle,
 }
 
 /// Share of a hit's score factor that comes from its title coverage (the rest from its overall coverage).
@@ -256,18 +265,15 @@ struct KwItem {
     raw: f32,
     coverage: f32,
     title_cov: f32,
-    /// The title is the whole query (an article named exactly what was searched, such as "Ray Charles" for "Ray Charles"):
-    /// listed before every other hit and never dropped as weak. Only a ZIM's Xapian hits carry it (see `xapian_coverage`).
-    exact_title: bool,
+    priority: LexicalMatch,
 }
 
 /// Merge keyword hits across sources; `lists[source][rank]` (best first within a source). A hit's relevance `rel` is
 /// its raw score over the best raw score of its source (for a Xapian source the raw score is libzim's percentage, which
 /// is 100 for the source's best hit, so it is relative too). Its score is `rel * (coverage + title_cov) / 2`. A hit counts as good only when its coverage is at
 /// least `min_cov` and its `rel` at least `min_rel`; the others are dropped unless fewer than `need` good hits would
-/// remain, in which case the best of the dropped ones fill up to `need` (after all the good ones). A hit whose title is
-/// the query itself (`exact_title`) is always good and comes before the others. Ties on score go to the higher raw score,
-/// then the smaller address.
+/// remain, in which case the best of the dropped ones fill up to `need` (after all the good ones). Verified lexical
+/// matches remain eligible and come first. Ties on score go to the higher raw score, then the smaller address.
 #[cfg(test)]
 fn merge_keyword(lists: &[Vec<KwItem>], min_cov: f32, min_rel: f32, need: usize) -> Vec<Merged> {
     let own: Vec<usize> = (0..lists.len()).collect();
@@ -294,14 +300,14 @@ fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, m
                 addr: h.addr.clone(),
                 score: rel * factor,
                 raw: h.raw,
-                pass: h.exact_title || (h.coverage >= min_cov && rel >= min_rel as f64),
-                exact_title: h.exact_title,
+                pass: h.priority != LexicalMatch::Other || (h.coverage >= min_cov && rel >= min_rel as f64),
+                priority: h.priority,
             });
         }
     }
     let cmp = |a: &Merged, b: &Merged| {
-        b.exact_title
-            .cmp(&a.exact_title)
+        b.priority
+            .cmp(&a.priority)
             .then(b.score.total_cmp(&a.score))
             .then(b.raw.total_cmp(&a.raw))
             .then_with(|| a.addr.cmp(&b.addr))
@@ -719,7 +725,7 @@ impl Handle {
                         raw: h.raw,
                         coverage: h.coverage,
                         title_cov: h.title_cov,
-                        exact_title: h.exact_title,
+                        priority: if h.exact_title { LexicalMatch::ExactTitle } else { LexicalMatch::Other },
                     })
                     .collect()
             })
@@ -727,7 +733,11 @@ impl Handle {
         lists.extend(lib_kw.iter().map(|k| {
             k.hits
                 .iter()
-                .map(|h| KwItem { addr: h.address.clone(), raw: h.raw, coverage: h.coverage, title_cov: h.coverage, exact_title: false })
+                .map(|h| {
+                    let coverage = h.coverage.unwrap_or(1.0);
+                    let priority = if h.coverage == Some(1.0) { LexicalMatch::CompletePassage } else { LexicalMatch::Other };
+                    KwItem { addr: h.address.clone(), raw: h.raw, coverage, title_cov: coverage, priority }
+                })
                 .collect()
         }));
         lists.extend(pdf_kw.iter().map(|k| {
@@ -738,14 +748,14 @@ impl Handle {
                     raw: h.raw,
                     coverage: h.coverage,
                     title_cov: h.coverage,
-                    exact_title: false,
+                    priority: LexicalMatch::Other,
                 })
                 .collect()
         }));
         lists.extend(kw_kw.iter().map(|k| {
             k.hits
                 .iter()
-                .map(|h| KwItem { addr: kwindex::address_of(k.kind, &k.source_id, &h.piece.pid), raw: h.raw, coverage: h.coverage, title_cov: h.coverage, exact_title: false })
+                .map(|h| KwItem { addr: kwindex::address_of(k.kind, &k.source_id, &h.piece.pid), raw: h.raw, coverage: h.coverage, title_cov: h.coverage, priority: LexicalMatch::Other })
                 .collect()
         }));
         let need = opts.offset + opts.k;
@@ -807,9 +817,8 @@ impl Handle {
             }
         }
 
-        // Order: the keyword-merged list as it is; with library vector lists, reciprocal rank fusion (k=60) of
-        // the keyword list and each library's vector list, one entry per address (a point found by both is
-        // taken from the vector list, which carries its payload).
+        // Fuse by rank within each level of lexical evidence. A strong lexical match keeps its priority even when
+        // a partial match appears in both lists. A point found by both still uses the vector list's payload.
         let order: Vec<Entry> = if libs.is_empty() {
             merged.iter().map(entry_of).collect()
         } else {
@@ -829,7 +838,10 @@ impl Handle {
                 }
                 rank_lists.push(l);
             }
-            rrf(&rank_lists).into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
+            let priorities: HashMap<_, _> = merged.iter().map(|m| (m.addr.as_str(), m.priority)).collect();
+            let mut ranked = rrf(&rank_lists);
+            ranked.sort_by_key(|(addr, _)| std::cmp::Reverse(priorities.get(addr.as_str()).copied().unwrap_or_default()));
+            ranked.into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
         };
 
         // The guide gate: the app's guide is a library like any other, but a query that is not about the app should not
@@ -1409,7 +1421,7 @@ mod tests {
 
     /// Give each hit an address that sorts in (source, rank) order.
     fn item(raw: f32, coverage: f32, addr: String) -> KwItem {
-        KwItem { addr, raw, coverage, title_cov: coverage, exact_title: false }
+        KwItem { addr, raw, coverage, title_cov: coverage, priority: LexicalMatch::Other }
     }
 
     fn addr(lists: &[Vec<(f32, f32)>]) -> Vec<Vec<KwItem>> {
@@ -1543,7 +1555,7 @@ mod tests {
     }
 
     fn xitem(addr: &str, rel: f32, coverage: f32, title_cov: f32) -> KwItem {
-        KwItem { addr: addr.into(), raw: rel * 100.0, coverage, title_cov, exact_title: false }
+        KwItem { addr: addr.into(), raw: rel * 100.0, coverage, title_cov, priority: LexicalMatch::Other }
     }
 
     /// "Ray Charles": the article named exactly that ranked below its discography and an album (higher BM25 for the repeated
@@ -1551,7 +1563,7 @@ mod tests {
     #[test]
     fn merge_keyword_puts_an_exact_title_first() {
         let mut exact = xitem("wikipedia/A/Ray_Charles", 0.55, 1.0, 1.0);
-        exact.exact_title = true;
+        exact.priority = LexicalMatch::ExactTitle;
         let lists = vec![vec![
             xitem("wikipedia/A/Ray_Charles_discography", 1.0, 1.0, 1.0),
             xitem("wikipedia/A/Anthology_(Ray_Charles_album)", 0.9, 1.0, 1.0),
@@ -1559,14 +1571,15 @@ mod tests {
         ]];
         let m = merge_keyword(&lists, 0.5, 0.0, 3);
         assert_eq!(order(&m), vec![(0, 2), (0, 0), (0, 1)]);
-        assert!(m[0].exact_title && !m[1].exact_title);
+        assert_eq!(m[0].priority, LexicalMatch::ExactTitle);
+        assert_eq!(m[1].priority, LexicalMatch::Other);
     }
 
     /// An exact-title hit is never dropped as weak, even below the relevance and coverage bars the others must pass.
     #[test]
     fn merge_keyword_keeps_an_exact_title_below_the_bars() {
         let mut exact = xitem("z/A/Exact", 0.05, 0.2, 0.2);
-        exact.exact_title = true;
+        exact.priority = LexicalMatch::ExactTitle;
         let lists = vec![vec![xitem("z/A/Strong", 1.0, 1.0, 1.0), xitem("z/A/Weak", 0.05, 0.2, 0.2), exact]];
         let m = merge_keyword(&lists, 0.5, 0.3, 1);
         assert_eq!(order(&m), vec![(0, 2), (0, 0)], "the exact title first, the strong one kept, the weak one dropped");
@@ -1578,7 +1591,7 @@ mod tests {
         let lists = vec![vec![xitem("a", 1.0, 1.0, 1.0), xitem("b", 0.9, 1.0, 0.5)], vec![xitem("c", 0.95, 1.0, 1.0)]];
         let m = merge_keyword(&lists, 0.5, 0.0, 3);
         assert_eq!(order(&m), vec![(0, 0), (1, 0), (0, 1)]);
-        assert!(m.iter().all(|x| !x.exact_title));
+        assert!(m.iter().all(|x| x.priority == LexicalMatch::Other));
     }
 
     #[test]

@@ -1,22 +1,23 @@
 //! Cache's passage chunker, one implementation for the library builder (server/builder) and the core (cs_pdf_chunk).
 //!
-//! Pure Rust and std only: no PDF engine, no I/O. Two entry points:
+//! Pure Rust and std only: no PDF engine, no I/O.
 //!
 //! - [`chunk`] takes a document's [`Element`]s in reading order (what the builder's layout step produces) and returns
 //!   [`Piece`]s with 0-based page numbers.
+//! - [`chunk_with_page_boundaries`] takes the same elements and keeps each piece on a single PDF page for the library pack.
 //! - [`chunk_pages`] / [`chunk_pages_with_headings`] take plain page text (what a PDF viewer gives on a device, usually
 //!   without headings) and return [`PdfPiece`]s with the printed page label, the 1-based PDF page and the page the piece
 //!   ends on when it crosses a page break.
 //!
-//! The rule is [`CHUNKER_VERSION`] 1; any change to the output for the same input must bump it.
+//! Each chunking mode records its own version so existing indexes and packs can identify the rules that produced them.
 
 mod chunk;
 mod pages;
 pub mod text;
 
 pub use chunk::{
-    chunk, Piece, CHUNKER_VERSION, MAX_SENTENCE_WORDS, MAX_WORDS, MIN_WORDS, OVERLAP_SENTENCES, OVERLAP_WORDS, SMALL_PIECE_WORDS,
-    TAIL_WORDS, TARGET_WORDS,
+    chunk, chunk_with_page_boundaries, Piece, CHUNKER_VERSION, MAX_SENTENCE_WORDS, MAX_WORDS, MIN_WORDS, OVERLAP_SENTENCES,
+    OVERLAP_WORDS, PAGE_BOUNDED_CHUNKER_VERSION, SMALL_PIECE_WORDS, TAIL_WORDS, TARGET_WORDS,
 };
 pub use pages::{chunk_pages, chunk_pages_with_headings, PageHeading, PageInput, PagesChunked, PdfPiece};
 

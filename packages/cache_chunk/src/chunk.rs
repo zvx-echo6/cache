@@ -22,6 +22,8 @@ pub const MAX_SENTENCE_WORDS: usize = 250;
 pub const TAIL_WORDS: usize = 50;
 /// The chunker's version, recorded in packs.
 pub const CHUNKER_VERSION: u32 = 1;
+/// The PDF pack chunker, with each piece confined to one page.
+pub const PAGE_BOUNDED_CHUNKER_VERSION: u32 = 2;
 
 /// One piece of a document.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,7 +75,7 @@ fn flush_pending(pending: &mut Vec<(String, usize)>, sents: &mut Vec<Sent>) {
 }
 
 /// Chunk one section (paragraphs under the same heading path).
-fn chunk_section(paras: &[(String, usize, bool, bool)], path: &[String], out: &mut Vec<Piece>) {
+fn chunk_section(paras: &[(String, usize, bool, bool)], path: &[String], min_words: usize, out: &mut Vec<Piece>) {
     let mut sents: Vec<Sent> = Vec::new();
     // Asides (pull-quotes, captions, notes) wait while a sentence is open, so they never cut it in two across a page.
     let mut pending: Vec<(String, usize)> = Vec::new();
@@ -118,7 +120,7 @@ fn chunk_section(paras: &[(String, usize, bool, bool)], path: &[String], out: &m
     let sents = fixed;
     let n = sents.len();
     let total: usize = sents.iter().map(|s| s.words).sum();
-    if n == 0 || total < 3 {
+    if total < min_words {
         return;
     }
     // (first sentence incl. overlap, end exclusive, first new sentence)
@@ -188,15 +190,26 @@ struct Start {
 /// section when the two fit in 300 words and no major heading (H1/H2) lies between them. The merged piece keeps the first
 /// section's heading path, and the next section's heading text stays inline in its text.
 pub fn chunk(elements: &[Element]) -> Vec<Piece> {
+    chunk_elements(elements, false)
+}
+
+/// Chunk a PDF for the library, using its physical pages as passage boundaries. Heading paths carry across pages.
+pub fn chunk_with_page_boundaries(elements: &[Element]) -> Vec<Piece> {
+    chunk_elements(elements, true)
+}
+
+fn chunk_elements(elements: &[Element], page_bounded: bool) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     let mut starts: std::collections::HashMap<usize, Start> = std::collections::HashMap::new();
     let mut stack: Vec<(u8, String)> = Vec::new();
     let mut paras: Vec<(String, usize, bool, bool)> = Vec::new();
     let mut path: Vec<String> = Vec::new();
     let mut run = Start { major: false, inline: String::new() };
+    let mut previous_page = None;
+    let min_words = if page_bounded { 1 } else { 3 };
     let mut flush = |paras: &mut Vec<(String, usize, bool, bool)>, path: &[String], run: &mut Start, out: &mut Vec<Piece>| {
         let before = out.len();
-        chunk_section(paras, path, out);
+        chunk_section(paras, path, min_words, out);
         paras.clear();
         if out.len() > before {
             starts.insert(before, Start { major: run.major, inline: std::mem::take(&mut run.inline) });
@@ -204,6 +217,16 @@ pub fn chunk(elements: &[Element]) -> Vec<Piece> {
         }
     };
     for el in elements {
+        if page_bounded {
+            let page = match el {
+                Element::Heading { page, .. } | Element::Para { page, .. } => *page,
+            };
+            if previous_page.is_some_and(|prev| prev != page) {
+                flush(&mut paras, &path, &mut run, &mut out);
+                run = Start { major: false, inline: String::new() };
+            }
+            previous_page = Some(page);
+        }
         match el {
             Element::Heading { level, text, .. } => {
                 if !paras.is_empty() {
@@ -226,10 +249,10 @@ pub fn chunk(elements: &[Element]) -> Vec<Piece> {
         }
     }
     flush(&mut paras, &path, &mut run, &mut out);
-    merge_small(out, &starts)
+    merge_small(out, &starts, page_bounded)
 }
 
-fn merge_small(pieces: Vec<Piece>, starts: &std::collections::HashMap<usize, Start>) -> Vec<Piece> {
+fn merge_small(pieces: Vec<Piece>, starts: &std::collections::HashMap<usize, Start>, page_bounded: bool) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
     let mut i = 0;
     while i < pieces.len() {
@@ -237,10 +260,10 @@ fn merge_small(pieces: Vec<Piece>, starts: &std::collections::HashMap<usize, Sta
         let mut j = i + 1;
         while word_count(&cur.text) < SMALL_PIECE_WORDS && j < pieces.len() {
             let Some(s) = starts.get(&j) else { break };
-            if s.major {
+            let next = &pieces[j];
+            if s.major || (page_bounded && cur.page != next.page) {
                 break;
             }
-            let next = &pieces[j];
             let joined = if s.inline.is_empty() { next.text.clone() } else { format!("{} {}", s.inline, next.text) };
             if word_count(&cur.text) + word_count(&joined) > MAX_WORDS {
                 break;

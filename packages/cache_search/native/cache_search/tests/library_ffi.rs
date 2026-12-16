@@ -859,6 +859,60 @@ fn keyword_and_vector_together_put_the_point_found_by_both_first() {
     unsafe { cs_close(h) };
 }
 
+#[test]
+fn a_books_exact_line_outranks_a_partial_match_with_a_higher_vector_rank() {
+    let tmp = TempDir::new("line-fusion");
+    let dir = tmp.0.join("shard");
+    let idx = tmp.0.join("index");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&dir, cfg).unwrap();
+    let query = "alignment screws on the finder scope until its crosshairs rest on the same";
+    let point = |id, vector, title, content, page| PointStruct::new(id, vector, json!({
+        "title": title, "content": content, "doc_hash": title, "_start_page": page, "source_type": "book",
+    }));
+    let mut opposite = cluster_vec(0);
+    opposite.iter_mut().for_each(|x| *x = -*x);
+    upsert(&shard, vec![
+        point(1u64, opposite, "The telescope handbook", query, 2),
+        point(2u64, cluster_vec(0), "Workshop guide", "Check that the screws fit.", 1),
+        point(3u64, cluster_vec(1), "Stargazing notes", "Look at bright objects in the night sky.", 1),
+    ]);
+    shard.flush().unwrap();
+    drop(shard);
+    assert_eq!(build_index(&dir, &idx, 100)["state"], "done");
+    let h = open_idx(&dir, Some(settings(default_leave_out(), true)), idx.to_str().unwrap());
+    assert_eq!(addrs(&ksearch(h, query, 3))[0], "lib:t/1");
+    let opts = json!({"k":3, "query_vector":{"model": MODEL, "vector":cluster_vec(0)}});
+    let response: Value = serde_json::from_str(
+        &take(unsafe { cs_search(h, cstr(query).as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap(),
+    ).unwrap();
+    unsafe { cs_close(h) };
+    assert_eq!(response["results"][0]["address"], "lib:t/1", "{response}");
+    assert_eq!(response["results"][0]["page"], 2, "{response}");
+}
+
+#[test]
+fn an_older_passage_with_a_page_range_displays_both_labels() {
+    let tmp = TempDir::new("page-range");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&tmp.0, cfg).unwrap();
+    let vector = random_vec(1);
+    upsert(&shard, vec![PointStruct::new(1u64, vector.clone(), json!({
+        "title": "Scanned handbook", "content": "The passage spans two scanned pages.", "page": "iv", "page_end": "v",
+    }))]);
+    shard.flush().unwrap();
+    drop(shard);
+    let mut mapping = settings(json!([]), false);
+    mapping["fields"]["page"] = json!("page");
+    let h = open(&tmp.0, Some(mapping));
+    let response = search(h, &vector, MODEL, 1, 0);
+    assert_eq!(response["results"][0]["title"], "Scanned handbook, pp. iv–v");
+    assert_eq!(response["results"][0]["page"], "iv");
+    unsafe { cs_close(h) };
+}
+
 /// Home's search gives the meaning part of a library search a time limit (`meaning_ms`): a library whose vectors cannot be searched
 /// in time (an unindexed segment of gigabytes, read from disk on a phone or a small box) is searched by its keywords only for that
 /// query, and the response names it in `meaning_timed_out`. With no limit (Ask's tool calls) nothing changes.

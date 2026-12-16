@@ -162,7 +162,7 @@ fn plain_source() -> PagesSource {
 }
 
 #[test]
-fn one_body_block_per_page_is_the_simplest_input_and_chunks_like_the_phones_plain_text() {
+fn one_body_block_per_page_produces_single_page_pieces() {
     let texts: Vec<String> = (1..=4).map(sentence_page).collect();
     let pages: Vec<PageIn> = texts.iter().enumerate().map(|(i, t)| page(i + 1, t, TextSource::Ocr)).collect();
     let mut o = BuildOptions::new("scan.pdf", STAMP);
@@ -177,10 +177,14 @@ fn one_body_block_per_page_is_the_simplest_input_and_chunks_like_the_phones_plai
     assert_eq!((pack.header.extractor.name.as_str(), pack.header.extractor.layout_version), ("vision", None));
     // the shared chunker's plain-text path (what a phone uses) cuts the same passages
     let input: Vec<cache_chunk::PageInput> = texts.iter().enumerate().map(|(i, t)| cache_chunk::PageInput { index: i, label: (i + 1).to_string(), text: t.clone() }).collect();
-    let chunked = cache_chunk::chunk_pages(&input);
-    assert_eq!(chunked.pieces.len(), pack.pieces.len());
-    for (a, b) in chunked.pieces.iter().zip(&pack.pieces) {
-        assert_eq!((a.text.as_str(), a.page.as_str(), Some(a.pdf_page as u32)), (b.text.as_str(), b.page.as_str(), b.pdf_page));
+    for page in &input {
+        let chunked = cache_chunk::chunk_pages(std::slice::from_ref(page));
+        let pieces = pack.pieces.iter().filter(|p| p.pdf_page == Some((page.index + 1) as u32)).collect::<Vec<_>>();
+        assert_eq!(chunked.pieces.len(), pieces.len());
+        for (a, b) in chunked.pieces.iter().zip(pieces) {
+            assert_eq!((a.text.as_str(), a.page.as_str(), Some(a.pdf_page as u32)), (b.text.as_str(), b.page.as_str(), b.pdf_page));
+            assert_eq!(b.pdf_page_end, None);
+        }
     }
     // a written pack reads back equal, with text_source in the header (absent when every page is the text layer)
     let bytes = pack_bytes(&pack).unwrap();

@@ -63,6 +63,18 @@ impl Plan {
         let n = self.units.iter().filter(|u| present(&u.literal) || (!u.parts.is_empty() && u.parts.iter().all(|p| present(p)))).count();
         n as f32 / self.units.len() as f32
     }
+
+    /// Require coverage of every analyzed token while keeping the original query's BM25 score and eligibility.
+    /// A single-token query already requires its one token.
+    pub fn full_coverage_query(&self, fields: &[(Field, f32)]) -> Option<BooleanQuery> {
+        if self.units.len() < 2 {
+            return None;
+        }
+        let cx = Ctx { fields, positional: Vec::new() };
+        let mut clauses = vec![(Occur::Must, self.query.box_clone())];
+        clauses.extend(self.units.iter().map(|tok| (Occur::Must, boosted(tok_clause(&cx, tok), 0.0))));
+        Some(BooleanQuery::new(clauses))
+    }
 }
 
 /// The text typed, cut into units. Quoted: true for a `"..."` unit. An unclosed quote is plain words.

@@ -58,9 +58,10 @@ Every other line is a piece:
 ## Pieces
 
 Verbatim text only: whitespace is normalized, words hyphenated at a line end are made whole, ligatures are expanded and
-leader dots in tables of contents are dropped; nothing is rewritten. Pieces are whole sentences, with the last one or two
-sentences (at most 40 words) repeated at the start of the next piece of the same section. A piece never crosses a heading, and
-spans a page break only when a sentence does.
+leader dots in tables of contents are dropped. The library packer keeps every piece on one physical PDF page. It keeps heading
+paths across pages and can repeat the last one or two sentences (at most 40 words) within a page. Packs with chunker version 1
+may have pieces spanning multiple pages. When those pieces carry both labels, search shows the range. Getting a single,
+accurate page for those hits requires re-packing from the PDF or its page-separated text.
 
 ## Revision 2 (compatible)
 
@@ -195,12 +196,12 @@ made into these pages and calls the same writer.
 | `text_source` | `"layer"` (the PDF's text layer; the default when absent) or `"ocr"`. Anything else is refused. |
 | `blocks` | The page's blocks **in reading order**. A page with none has no text (the writer lists it in `ocr_pages` unless the caller says otherwise). |
 | `blocks[].text` | The text of one paragraph or heading, whitespace normalized. (`cache-build pack` normalizes it: runs of whitespace, no-break and zero-width spaces become one space, soft hyphens and control characters go.) |
-| `blocks[].kind` | `"body"` (running text), `"heading"`, or `"aside"` (a pull-quote, epigraph, caption or note: the chunker keeps it from interrupting a sentence that runs on to the next page). |
+| `blocks[].kind` | `"body"` (running text), `"heading"`, or `"aside"` (a pull-quote, epigraph, caption or note). |
 | `blocks[].level` | Heading level from 1 (outermost); 1 when a heading has none; 0 is refused. |
 | `blocks[].bullet` | Optional, `true` for a list item. |
 
-The simplest input, a phone with no layout of its own, is one `body` block per page. Passages never cross a heading, are cut at
-sentences, and are about 200 words, as for every pack (the chunker rule is `CHUNKER_VERSION`).
+The simplest input, a phone with no layout of its own, is one `body` block per page. Passages start and end on the same
+PDF page and are cut at sentences where possible. The chunker targets 200 words and keeps shorter pages searchable.
 
 `cache-build pack --pages pages.json --out <packs dir> --doc-id ID (--fake-embedder | --embed-url URL)` writes the pack. It also
 needs the file the pages came from (`--source FILE`, or `--source-blake3 HEX --source-size N --file-name NAME`) and takes the
