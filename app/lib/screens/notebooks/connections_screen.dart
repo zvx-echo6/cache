@@ -255,13 +255,15 @@ class ConnectionsScreen extends StatelessWidget {
   }
 
   Widget _conflict(BuildContext context, String id, SyncConflict c) {
+    if (c.kind == ConflictKind.heldNotebook) return _InformationalConflict(conflict: c);
     final k = context.t;
     final (title, keepLabel, otherLabel) = switch (c.kind) {
       ConflictKind.removedOutside => ('Removed in the folder: ${c.title}', 'Keep in Cache', 'Delete here too'),
       ConflictKind.unreadable => ("Couldn't read ${c.title}. Cache left it alone.", 'Ignore', null),
+      ConflictKind.heldNotebook => (c.title, '', null),
     };
     return Card(
-      key: ValueKey('conflict-${c.entryId}-${c.kind.name}'),
+      key: ValueKey('conflict-${c.entryId}-${c.kind.name}-${c.path}'),
       margin: const EdgeInsets.only(top: 8),
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -272,7 +274,8 @@ class ConnectionsScreen extends StatelessWidget {
             Wrap(
               spacing: 8,
               children: [
-                TextButton(key: const ValueKey('conflict-keep-cache'), onPressed: () => connections.resolve(id, c, keepCache: true), child: Text(keepLabel)),
+                if (keepLabel.isNotEmpty)
+                  TextButton(key: const ValueKey('conflict-keep-cache'), onPressed: () => connections.resolve(id, c, keepCache: true), child: Text(keepLabel)),
                 if (otherLabel != null)
                   TextButton(
                     key: const ValueKey('conflict-keep-file'),
@@ -285,6 +288,44 @@ class ConnectionsScreen extends StatelessWidget {
                     child: Text(otherLabel),
                   ),
               ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _InformationalConflict extends StatefulWidget {
+  const _InformationalConflict({required this.conflict});
+
+  final SyncConflict conflict;
+
+  @override
+  State<_InformationalConflict> createState() => _InformationalConflictState();
+}
+
+class _InformationalConflictState extends State<_InformationalConflict> {
+  bool _dismissed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (_dismissed) return const SizedBox.shrink();
+    final k = context.t;
+    final c = widget.conflict;
+    return Card(
+      key: ValueKey('conflict-${c.entryId}-${c.kind.name}-${c.path}'),
+      margin: const EdgeInsets.only(top: 8),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+        child: Row(
+          children: [
+            Expanded(child: Text(c.title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: k.text))),
+            IconButton(
+              key: ValueKey('conflict-dismiss-${c.path}'),
+              tooltip: 'Dismiss',
+              onPressed: () => setState(() => _dismissed = true),
+              icon: Icon(Icons.close, color: k.secondary),
             ),
           ],
         ),

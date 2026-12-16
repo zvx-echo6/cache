@@ -2,6 +2,7 @@
 // from then on Cache's id decides; deleting the entry or "Stop syncing this note" takes the id out and writes `cachesync: off`.
 // These notes are the person's own: every test also checks that nothing of theirs is lost.
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -705,6 +706,33 @@ void main() {
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
       expect(find.byType(EntryEditor), findsOneWidget, reason: 'cancel keeps the entry open');
+    });
+
+    testWidgets('EntryEditor times out checking an imported source and can be retried', (tester) async {
+      final store = FakeNotebookBackend();
+      final nb = fakeNotebook(store);
+      await tester.runAsync(nb.start);
+      final book = nb.journal!;
+      final entry = await tester.runAsync(() => nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T16:12:00-06:00', title: 'Retry delete'));
+      final pending = Completer<String?>();
+      var calls = 0;
+      await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: EntryEditor(
+        notebook: nb, book: book, places: PlaceChoices.none, entry: entry,
+        deviceImportSource: (_) { calls++; return calls == 1 ? pending.future : Future<String?>.value('Obsidian'); },
+      )));
+      await tester.tap(find.byKey(const ValueKey('editor-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 31));
+      expect(find.text('Could not check where this entry was imported from. Try again.'), findsOneWidget);
+      expect(find.byType(EntryEditor), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('editor-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      expect(calls, 2, reason: 'timeout clears the deleting guard so the user can retry');
+      expect(find.byKey(const ValueKey('delete-imported')), findsOneWidget);
     });
   });
 }

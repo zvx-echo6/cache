@@ -137,7 +137,9 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
     final e = widget.entry;
     if (e == null || _saving) return;
     setState(() => _saving = true);
-    if (!await confirmImportedEntryDelete(context, widget.importSource?.call(e.id)) || !mounted) {
+    final importSource = widget.importSource;
+    final source = importSource == null ? null : importSource(e.id).timeout(const Duration(seconds: 30));
+    if (!await confirmImportedEntryDelete(context, source) || !mounted) {
       if (mounted) setState(() => _saving = false);
       return;
     }

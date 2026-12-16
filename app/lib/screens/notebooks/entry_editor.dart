@@ -194,8 +194,13 @@ class _EntryEditorState extends State<EntryEditor> {
     _deleting = false;
   }
 
-  Future<String?> _importSource(String id) async =>
-      widget.connections?.importedFrom(id) ?? await widget.deviceImportSource?.call(id);
+  Future<String?> _importSource(String id) async {
+    final local = widget.connections?.importedFrom(id);
+    if (local != null) return Future<String?>.value(local).timeout(const Duration(seconds: 30));
+    final device = widget.deviceImportSource?.call(id);
+    if (device == null) return null;
+    return Future<String?>.value(device).timeout(const Duration(seconds: 30));
+  }
 
   Future<void> _stopSyncing() async {
     final id = _id;

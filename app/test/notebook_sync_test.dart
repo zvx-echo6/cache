@@ -68,6 +68,45 @@ class MemFolder implements SyncFolder {
   Future<bool> exists(String path) async => text.containsKey(path) || bytes.containsKey(path);
 }
 
+class _ScreenConnections extends ChangeNotifier implements SyncConnections {
+  final rows = <SyncConflict>[];
+  int syncCalls = 0;
+  int resolveCalls = 0;
+
+  @override
+  List<SyncTargetConfig> get targets => const [];
+  @override
+  SyncTargetConfig? target(SyncKind kind) => null;
+  @override
+  bool get syncing => false;
+  @override
+  String? status(String id) => null;
+  @override
+  List<SyncConflict> conflicts(String id) => id == 'share' ? rows : const [];
+  @override
+  List<String> merged(String id) => const [];
+  @override
+  List<String> keptAsTwo(String id) => const [];
+  @override
+  int notAdded(String id) => 0;
+  @override
+  Future<String?> connect(SyncKind kind, String path, {String? display}) async => null;
+  @override
+  Future<void> disconnect(String id) async {}
+  @override
+  Future<void> setPaused(String id, bool paused) async {}
+  @override
+  Future<void> setImportTag(String id, String tag) async {}
+  @override
+  Future<void> syncAll() async { syncCalls++; }
+  @override
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async { resolveCalls++; return null; }
+  @override
+  FutureOr<String?> importedFrom(String entryId) => null;
+  @override
+  Future<({String path, String display})?> Function(BuildContext context)? get ownPicker => null;
+}
+
 /// The templates and starter logs the app ships (the engine loads them from the asset bundle; a test reads the files).
 Templates builtInTemplates() => Templates.parse(File('assets/notebook/templates.json').readAsStringSync(), File('assets/notebook/starters.json').readAsStringSync());
 
@@ -310,6 +349,7 @@ void main() {
     final book = await r.journal();
     await r.engine.run();
     final bookDef = await backend.call('notebook', {'id': book.id});
+    if (callFails) bookDef['private'] = true;
     await r.nb.deleteNotebook(book.id);
     backend.heldBooks.add(book.id);
     backend.heldBookDefs.add(bookDef);
@@ -324,10 +364,33 @@ void main() {
     final report = await engine.run();
     expect(await r.nb.entry('peer-id'), isNull);
     expect(report.conflicts, 1);
-    expect(engine.conflicts.single.title,
-        'A notebook named Journal came from another device while a deleted notebook with that name is held');
+    expect(engine.conflicts.single.kind, ConflictKind.heldNotebook);
+    expect(engine.conflicts.single.title, callFails
+        ? 'A private notebook came from another device while a deleted notebook with that name is held'
+        : 'A notebook named Journal came from another device while a deleted notebook with that name is held');
   });
   }
+
+  test('unreadable peer versions do not block a different notebook name', () async {
+    final backend = _HeldBackend();
+    const path = 'Other/peer.md';
+    const text = '---\ncache_id: peer-id\nnotebook: Other\nwhen: 2026-10-27T16:12:00\n---\nOther book';
+    final r = _Rig(SyncKind.share, backend: backend, readShareVersions: () async => throw const FormatException('unavailable'));
+    addTearDown(() => r.state.parent.deleteSync(recursive: true));
+    final book = await r.journal();
+    await r.engine.run();
+    final bookDef = await backend.call('notebook', {'id': book.id});
+    await r.nb.deleteNotebook(book.id);
+    backend.heldBooks.add(book.id);
+    backend.heldBookDefs.add(bookDef);
+    r.folder.text.remove('.cache/notebooks.json');
+    r.folder.text['_deleted/notebook-${book.id}.json'] = jsonEncode({'notebook': book.id, 'name': book.name, 'at': 1});
+    r.folder.text[path] = text;
+    final engine = r.engine;
+    await engine.run();
+    expect(await r.nb.entry('peer-id'), isNotNull);
+    expect(engine.conflicts, isEmpty);
+  });
 
   for (final markerPresent in [true, false]) {
     test('a new same-name peer notebook survives with marker present: $markerPresent', () async {
@@ -2445,6 +2508,29 @@ void main() {
   });
 
   group('screens', () {
+    testWidgets('held notebook notices have path-specific cards and dismiss without syncing or ignoring', (tester) async {
+      final c = _ScreenConnections()
+        ..rows.addAll(const [
+          SyncConflict(entryId: '', kind: ConflictKind.heldNotebook, title: 'A notebook named Journal came from another device while a deleted notebook with that name is held', path: 'one/peer.md'),
+          SyncConflict(entryId: '', kind: ConflictKind.heldNotebook, title: 'A private notebook came from another device while a deleted notebook with that name is held', path: 'two/peer.md'),
+        ]);
+      await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(CacheThemeId.dark),
+        home: ConnectionsScreen(connections: c, folders: false),
+      ));
+      final first = const ValueKey('conflict--heldNotebook-one/peer.md');
+      final second = const ValueKey('conflict--heldNotebook-two/peer.md');
+      expect(find.byKey(first), findsOneWidget);
+      expect(find.byKey(second), findsOneWidget);
+      expect(find.text('Ignore'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('conflict-dismiss-one/peer.md')));
+      await tester.pump();
+      expect(find.byKey(first), findsNothing);
+      expect(find.byKey(second), findsOneWidget);
+      expect(c.resolveCalls, 0);
+      expect(c.syncCalls, 0);
+    });
+
     testWidgets('Connections: Obsidian and Logseq only where folders can be kept; a connected folder shows its status', (tester) async {
       final store = FakeNotebookBackend();
       final nb = fakeNotebook(store);

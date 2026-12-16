@@ -314,6 +314,31 @@ void main() {
     expect(await r.nb.entry(saved.id), isNotNull);
   });
 
+  testWidgets('Quick add times out checking an imported source and can be retried', (tester) async {
+    final r = _Rig();
+    await r.nb.start();
+    final log = await r.generator();
+    final saved = (await r.nb.entries(log.id)).single;
+    final pending = Completer<String?>();
+    var calls = 0;
+    await r.pump(tester, Builder(builder: (context) => Scaffold(body: TextButton(
+      onPressed: () => showQuickAdd(context, notebook: r.nb, log: log, places: _places, entry: saved,
+        importSource: (_) { calls++; return calls == 1 ? pending.future : Future<String?>.value('Obsidian'); }),
+      child: const Text('Edit imported log'),
+    ))));
+    await tester.tap(find.text('Edit imported log'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('quick-delete')));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 31));
+    expect(find.text('Could not check where this entry was imported from. Try again.'), findsOneWidget);
+    expect(find.byKey(const ValueKey('quick-delete')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('quick-delete')));
+    await tester.pumpAndSettle();
+    expect(calls, 2, reason: 'the failed check leaves quick add available for retry');
+    expect(find.byKey(const ValueKey('delete-imported')), findsOneWidget);
+  });
+
   testWidgets('a Notes entry shows its checklist (Markdown) and documents; the row counts them', (tester) async {
     final r = _Rig();
     await r.nb.start();

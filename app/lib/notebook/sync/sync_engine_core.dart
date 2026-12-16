@@ -25,8 +25,8 @@ void _noLog(String what, {Object? error, String? detail}) {}
 /// - [share]: Cache's own folder that notebook sync keeps the same on the linked devices, two-way, in the Obsidian format.
 enum SyncKind { obsidian, logseq, logseqExport, share }
 
-/// What needs a person's decision. (Both sides changing the same words is not one: the other version is kept as a new entry.)
-enum ConflictKind { removedOutside, unreadable }
+/// A sync report item that needs a decision or explains why an incoming file was left for another pass.
+enum ConflictKind { removedOutside, unreadable, heldNotebook }
 
 class SyncConflict {
   const SyncConflict({required this.entryId, required this.kind, required this.title, required this.path});
@@ -1135,16 +1135,16 @@ class NotebookSyncCore {
               [final int at, final int mtime, final int size] when listing?.mtime == mtime && listing?.size == size => at,
               _ => 0,
             };
-            if (kind == SyncKind.share && bookMarks.isNotEmpty &&
+            if (kind == SyncKind.share && book != null && bookMarks.isNotEmpty &&
                 (readShareVersions == null || shareVersions == null || switch (version) {
                   [final int _, final int mtime, final int size] => listing?.mtime != mtime || listing?.size != size,
                   _ => true,
                 })) {
-              if (book != null) {
-                final title = 'A notebook named ${book.name} came from another device while a deleted notebook with that name is held';
-                if (!conflicts.any((c) => c.entryId.isEmpty && c.title == title)) {
-                  conflicts.add(SyncConflict(entryId: '', kind: ConflictKind.unreadable, title: title, path: f.path));
-                }
+              final title = book.private
+                  ? 'A private notebook came from another device while a deleted notebook with that name is held'
+                  : 'A notebook named ${book.name} came from another device while a deleted notebook with that name is held';
+              if (!conflicts.any((c) => c.kind == ConflictKind.heldNotebook && c.title == title)) {
+                conflicts.add(SyncConflict(entryId: '', kind: ConflictKind.heldNotebook, title: title, path: f.path));
               }
               continue;
             }
@@ -1594,6 +1594,10 @@ class NotebookSyncCore {
     final book = e == null ? null : notebook.notebook(e.notebookId);
     String? deleted;
     switch (c.kind) {
+      case ConflictKind.heldNotebook:
+        _conflicts.removeWhere((item) => item.kind == c.kind && item.path == c.path);
+        await _save();
+        return null;
       case ConflictKind.unreadable:
         _ignored.add(c.path);
       case ConflictKind.removedOutside:
