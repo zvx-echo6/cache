@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from ipa import canonical
+from ipa import canonical, to_joe
 from pipeline import LOCALITIES_COMMON5, decisions, second_pass, select_second_pass
 
 
@@ -43,7 +43,28 @@ class CanonicalIpaTest(unittest.TestCase):
             with self.subTest(left=left, right=right):
                 self.assertNotEqual(canonical(left), canonical(right))
 
-    def test_pass_selection_and_candidates_keep_original_ipa(self):
+    def test_stored_form_equals_joe_form_for_all_symbol_equivalence_classes(self):
+        for expected, variants in (
+            ("ɹ", ("r",)),
+            ("ɡ", ("g",)),
+            ("tʃ", ("ʧ", "t͡ʃ", "t͜ʃ")),
+            ("dʒ", ("ʤ", "d͡ʒ", "d͜ʒ")),
+            ("aɪ", ("a͡ɪ", "a͜ɪ")),
+            ("aʊ", ("a͡ʊ", "a͜ʊ")),
+            ("eɪ", ("e͡ɪ", "e͜ɪ")),
+            ("ɔɪ", ("ɔ͡ɪ", "ɔ͜ɪ")),
+            ("oʊ", ("o͡ʊ", "o͜ʊ")),
+            ("ç", ("ç",)),
+        ):
+            for spelling in (expected, *variants):
+                with self.subTest(spelling=spelling):
+                    self.assertEqual(to_joe(spelling), expected)
+                    self.assertEqual(canonical(spelling), canonical(expected))
+
+        self.assertEqual(to_joe("ˈrː.  d͜ʒˌæɾa"), "ˈɹː.  dʒˌæɾa")
+        self.assertEqual(to_joe("t͡sa"), "t͡sa")
+
+    def test_pass_selection_and_candidates_store_joe_symbols(self):
         item = {
             "id": "example", "key": "example", "unit": "word", "target": "Example",
             "frequency": 1, "baseline": "ɡɹˈanɪt", "coverage": [[1, "road"]],
@@ -62,7 +83,13 @@ class CanonicalIpaTest(unittest.TestCase):
 
         candidate, = decisions(Replies(), [item])
         self.assertEqual(candidate["status"], "candidate")
-        self.assertEqual(candidate["ipa"], "grˈeɪ")
+        self.assertEqual(candidate["ipa"], "ɡɹˈeɪ")
+        self.assertEqual(Replies.attempts[1]["response"]["results"][0]["ipa"], "grˈeɪ")
+
+        tagged = dict(item, map_ipa="ˈgranɪt", map_coverage=item["coverage"])
+        protected, = decisions(Replies(), [tagged])
+        self.assertEqual(protected["status"], "protected")
+        self.assertEqual(protected["ipa"], "ˈɡɹanɪt")
 
     def test_approved_selection_uses_frequency_and_canonical_changes(self):
         word = {"id": "example", "unit": "word", "frequency": 1, "baseline": "ɡɹˈanɪt"}

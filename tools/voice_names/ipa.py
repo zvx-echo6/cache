@@ -12,18 +12,23 @@ TIED_JOE_PHONES = re.compile(r"t[͜͡]ʃ|d[͜͡]ʒ|a[͜͡][ɪʊ]|[eɔ][͜͡]ɪ|o
 TIE_BARS = str.maketrans("", "", "͜͡")
 
 
+def to_joe(ipa):
+    """Use Joe's phone symbols while retaining stress, length, and word breaks."""
+    ipa = unicodedata.normalize("NFD", ipa).translate(GLYPHS)
+    return TIED_JOE_PHONES.sub(lambda match: match[0].translate(TIE_BARS), ipa)
+
+
 def canonical(ipa):
     """Return each word's phones and stress marks anchored to their nuclei.
 
     Stress before an onset and stress directly before the same vowel are
     different placements of the same notation. Preserve which nucleus carries
     primary or secondary stress, any unattached mark, and spoken word breaks.
-    The result is solely for comparison. Callers retain the original IPA.
+    The result is solely for comparison.
     """
     if ipa is None:
         return None
-    ipa = unicodedata.normalize("NFD", ipa).translate(GLYPHS)
-    ipa = TIED_JOE_PHONES.sub(lambda match: match[0].translate(TIE_BARS), ipa)
+    ipa = to_joe(ipa)
     words = []
     for word in ipa.split():
         phones = []

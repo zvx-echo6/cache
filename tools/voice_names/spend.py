@@ -109,7 +109,7 @@ class Ledger:
             first = self.file.readline()
             if not first.endswith(b"\n"):
                 self.file.truncate(0)
-                self.append({"event": "run", "contract": self.contract})
+                self.append({"event": "run", "contract": self.contract, "cap_nusd": self.cap})
                 return self
             head = json.loads(first)
             if head.get("event") != "run" or not isinstance(head.get("contract"), dict):
@@ -210,6 +210,7 @@ class Ledger:
             attempt = len(self.attempts) + 1
             self.append({
                 "event": "start", "attempt": attempt, "job": job, "stage": stage, "ids": ids,
+                "cap_nusd": self.cap,
                 "reserve_nusd": reserve, "input_limit": input_limit, "output_limit": output_limit,
             })
             return self.attempts[attempt]

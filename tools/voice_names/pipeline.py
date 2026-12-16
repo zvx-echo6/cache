@@ -6,7 +6,7 @@ import os
 from collections import Counter, defaultdict
 from fractions import Fraction
 
-from ipa import canonical
+from ipa import canonical, to_joe
 from spend import Stop, encode, usd
 
 CALIBRATION_SIZE = 250
@@ -296,7 +296,7 @@ def decisions(ledger, items):
             row["status"] = "map_conflict"
         elif item.get("map_ipa"):
             row.update(status="protected" if canonical(item["map_ipa"]) == base else "candidate",
-                       ipa=item["map_ipa"], source="osm", coverage=item["map_coverage"])
+                       ipa=to_joe(item["map_ipa"]), source="osm", coverage=item["map_coverage"])
         elif base is not None and left is not None and canonical(left) == canonical(right) != base:
             if item["unit"] == "word":
                 # A word can match inside a hyphenated or punctuated protected
@@ -306,7 +306,7 @@ def decisions(ledger, items):
                     if not any(item["key"] in name for name in protected.get(tuple(pair), ()))
                 ]
             if coverage:
-                row.update(status="candidate", ipa=left, source="model", coverage=coverage)
+                row.update(status="candidate", ipa=to_joe(left), source="model", coverage=coverage)
         yield row
 
 

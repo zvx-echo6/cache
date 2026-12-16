@@ -332,6 +332,14 @@ fn main() {
                 .and_then(|geometry| cache_regions::geo::Shape::parse(&geometry))
                 .map(|shape| println!("{}", json!(shape.tiles(1))))
         }
+        [_, cmd] if cmd == "keys" => {
+            serde_json::from_reader::<_, Vec<String>>(std::io::stdin().lock())
+                .map_err(|e| e.to_string())
+                .map(|names| {
+                    let keys: Vec<_> = names.iter().map(|name| device_key(name)).collect();
+                    println!("{}", json!(keys));
+                })
+        }
         [_, cmd, roads, index, objects, revision, config_sha256, espeak_data] if cmd == "verify" => {
             verify(roads.as_ref(), index.as_ref(), objects.as_ref(), revision, Contract {
                 voice: "en_US-joe-medium".into(),
@@ -340,7 +348,7 @@ fn main() {
             }).map(|summary| println!("{summary:#}"))
         }
         _ => Err(concat!(
-            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | coverage <outline.geojson> | ",
+            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | coverage <outline.geojson> | keys | ",
             "pack <decisions.jsonl> <shards-dir> <index.tsv.gz> <road-build> <road-index-sha256> | ",
             "verify <road-current.json> <index.tsv.gz> <shards-dir> <revision> <joe-config-sha256> <espeak-data>",
         ).into()),
@@ -351,12 +359,28 @@ fn main() {
     }
 }
 
+fn device_key(name: &str) -> serde_json::Value {
+    let normalized = key(name);
+    json!({"key": normalized, "bytes": normalized.len(), "valid": valid_key(&normalized)})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const BUILD: &str = "roads-2026-12-15";
     const ROAD_SHA: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    #[test]
+    fn reports_utf8_length_after_device_key_normalization() {
+        assert_eq!(
+            device_key("  CŒUR D’Alene  "),
+            json!({"key": "cœur d'alene", "bytes": 13, "valid": true}),
+        );
+        let boundary = "é".repeat(MAX_KEY_BYTES / 2);
+        assert_eq!(device_key(&format!(" {boundary} "))["valid"], true);
+        assert_eq!(device_key(&format!("{boundary}a"))["valid"], false);
+    }
 
     struct PackFiles {
         root: std::path::PathBuf,

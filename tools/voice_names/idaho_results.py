@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import subprocess
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -10,9 +11,8 @@ from unittest.mock import patch
 
 import pipeline
 from generate import digest, request_body, strict_json, valid_ipa, validate
-from ipa import canonical
+from ipa import canonical, to_joe
 from pipeline import decisions, judge_candidates, reading, results_for
-from prepare_idaho import name_key
 from spend import Ledger, encode, priced_usage, usd
 
 
@@ -183,7 +183,14 @@ def judge_outcomes(ledger, items, output_per_item):
     return outcomes
 
 
-def packer_input(paid_decisions, items, path, coverage_cells):
+def device_keys(decision_rows, packer):
+    names = sorted({row["key"] for row in decision_rows if "ipa" in row})
+    result = subprocess.run([str(packer), "keys"], input=encode(names),
+                            encoding="utf-8", capture_output=True, check=True)
+    return dict(zip(names, json.loads(result.stdout), strict=True))
+
+
+def packer_input(decision_rows, items, path, coverage_cells, keys):
     by_kind = defaultdict(Counter)
     by_unit = defaultdict(Counter)
     all_counts = Counter()
@@ -191,7 +198,7 @@ def packer_input(paid_decisions, items, path, coverage_cells):
     rows = 0
     outside_rows = 0
     with path.open("w", encoding="utf-8") as stream:
-        for decision in paid_decisions:
+        for decision in decision_rows:
             item = items[decision["id"]]
             unit = "locality" if item.get("locality") else item["unit"]
             status = decision["status"]
@@ -204,10 +211,11 @@ def packer_input(paid_decisions, items, path, coverage_cells):
                     )
             if status not in ("candidate", "protected"):
                 continue
-            key = name_key(decision["key"])
-            if (len(key.encode()) > 256 or not any(char.isalnum() for char in key)
-                    or any(unicodedata.category(char) == "Cc" for char in key)):
-                skipped.append({"id": item["id"], "key": key, "reason": "device key limit"})
+            device = keys[decision["key"]]
+            key = device["key"]
+            if not device["valid"]:
+                skipped.append({"id": item["id"], "key": key, "key_bytes": device["bytes"],
+                                "reason": "invalid device key"})
                 continue
             if not valid_ipa(decision["ipa"]):
                 skipped.append({"id": item["id"], "key": key, "reason": "Joe symbol or IPA length limit"})
@@ -216,7 +224,8 @@ def packer_input(paid_decisions, items, path, coverage_cells):
                 if cell not in coverage_cells:
                     outside_rows += 1
                     continue
-                row = {"cell": cell, "scope": scope, "key": key, "ipa": decision["ipa"], "source": decision["source"]}
+                row = {"cell": cell, "scope": scope, "key": decision["key"],
+                       "ipa": decision["ipa"], "source": decision["source"]}
                 stream.write(encode(row) + "\n")
                 rows += 1
     return {"total": all_counts, "by_feature": dict(by_kind), "by_unit": dict(by_unit),
@@ -224,36 +233,77 @@ def packer_input(paid_decisions, items, path, coverage_cells):
             "coverage_cells": len(coverage_cells), "unpackable": skipped}
 
 
+def audit_ledger(path, items_sha256, cap_history=None):
+    events = read_jsonl(path)
+    run = next(events)
+    header = run["contract"]
+    assert header["items_sha256"] == items_sha256
+    ledger = Ledger(path, header, run.get("cap_nusd"))
+    for event in events:
+        ledger.apply(event)
+        if event["event"] == "start":
+            ledger.cap = event.get("cap_nusd")
+    if ledger.cap is None and cap_history is not None:
+        history = json.loads(cap_history.read_bytes())
+        if history["ledger_sha256"] != digest(path.read_bytes()):
+            raise ValueError("cap history belongs to a different ledger")
+        ledger.cap = history["approvals"][-1]["cap_nusd"]
+    if type(ledger.cap) is not int or ledger.cap <= 0:
+        raise ValueError("ledger is missing a final cap; historical runs require a bound cap history")
+    return ledger
+
+
+def corrected_decisions(paid, replayed, path):
+    counts = Counter()
+    with path.open("w", encoding="utf-8") as stream:
+        for original, corrected in zip(paid, replayed, strict=True):
+            expected = original.copy()
+            if "ipa" in original:
+                before = original["ipa"]
+                after = expected["ipa"] = to_joe(before)
+                assert canonical(before) == canonical(after)
+                counts["stored"] += 1
+                counts["rewritten"] += before != after
+                counts["ascii_r_or_g"] += "r" in before or "g" in before
+                counts["old_exact_baseline_matches"] += before == original["baseline"]
+                counts["new_exact_baseline_matches"] += after == original["baseline"]
+            assert corrected == expected, f"decision changed for {original['id']}"
+            stream.write(encode(corrected) + "\n")
+    return dict(counts)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("coverage_cells", type=Path)
+    parser.add_argument("--packer", type=Path, required=True)
+    parser.add_argument("--cap-history", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     feed = (args.run / "idaho-items.json").read_bytes()
     items = {item["id"]: item for item in json.loads(feed)}
-    events = read_jsonl(args.run / "ledger.jsonl")
-    header = next(events)["contract"]
-    assert header["items_sha256"] == digest(feed)
     # Use the ledger's accounting logic on a read-only stream. Never open an
     # append handle to the finished paid ledger.
-    ledger = Ledger(args.run / "ledger.jsonl", header, 30_000_000_000)
-    for event in events:
-        ledger.apply(event)
+    ledger = audit_ledger(args.run / "ledger.jsonl", digest(feed), args.cap_history)
     assert ledger.notes["complete"]["attempts"] == len(ledger.attempts)
     assert ledger.notes["complete"]["actual_usd"] == usd(ledger.actual)
     assert ledger.notes["complete"]["accounted_usd"] == usd(ledger.spent)
     paid_decisions = list(read_jsonl(args.run / "decisions.jsonl"))
-    assert paid_decisions == list(decisions(ledger, list(items.values())))
+    corrected = list(decisions(ledger, list(items.values())))
+    corrections = corrected_decisions(paid_decisions, corrected, args.output / "joe-decisions.jsonl")
+    keys = device_keys(corrected, args.packer)
+    (args.output / "device-keys.json").write_text(encode(keys) + "\n", encoding="utf-8")
     stage, models, outcomes, invalid, holds = summarize_attempts(ledger)
     summary = {
-        "decisions": packer_input(paid_decisions, items, args.output / "packer-input.jsonl",
-                                  set(json.loads(args.coverage_cells.read_bytes()))),
+        "decisions": packer_input(corrected, items, args.output / "packer-input.jsonl",
+                                  set(json.loads(args.coverage_cells.read_bytes())), keys),
+        "joe_symbol_corrections": corrections,
+        "final_cap_usd": usd(ledger.cap),
         "spent": ledger.summary(),
         "money_by_stage": stage, "money_by_model": models, "reply_counts": outcomes,
         "invalid_receipts": invalid, "unreceipted_attempts": holds,
-        "judge_choices": judge_outcomes(ledger, items, header["max_output_per_item"]),
+        "judge_choices": judge_outcomes(ledger, items, ledger.contract["max_output_per_item"]),
     }
     assert sum(hold["reservation_nusd"] for hold in holds) == ledger.spent - ledger.actual
     (args.output / "paid-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")

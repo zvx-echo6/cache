@@ -69,11 +69,12 @@ def pack_rows(evidence):
 
 def prepare(run, records, evidence):
     items = {row["id"]: row for row in json.loads((run / "idaho-items.json").read_bytes())}
+    keys = json.loads((evidence / "device-keys.json").read_bytes())
     packed = pack_rows(evidence)
     expansions = defaultdict(set)
     input_rows = 0
     for row in read_jsonl(evidence / "packer-input.jsonl"):
-        expansions[(row["cell"], row["scope"], row["key"])].add(row["ipa"])
+        expansions[(row["cell"], row["scope"], keys[row["key"]]["key"])].add(row["ipa"])
         input_rows += 1
     conflicts = {key: sorted(variations) for key, variations in expansions.items() if key not in packed}
     assert all(len(variants) > 1 for variants in conflicts.values())
@@ -85,15 +86,16 @@ def prepare(run, records, evidence):
     useful = {}
     paid_changed = set()
     by_key = defaultdict(list)
-    for row in read_jsonl(run / "decisions.jsonl"):
+    for row in read_jsonl(evidence / "joe-decisions.jsonl"):
         if row["status"] != "candidate" or row["baseline"] is None:
             continue
         if canonical(row["ipa"]) == canonical(row["baseline"]):
             continue
         item = items[row["id"]]
         paid_changed.add(row["id"])
+        device_key = keys[row["key"]]["key"]
         coverage = {tuple(pair) for pair in row["coverage"]
-                    if packed.get((*pair, row["key"])) == (row["ipa"], row["source"])}
+                    if packed.get((*pair, device_key)) == (row["ipa"], row["source"])}
         if coverage:
             useful[row["id"]] = (row, item, coverage)
             by_key[(row["unit"], row["key"])].append(row["id"])
@@ -166,7 +168,7 @@ def encode_witness(item_id, cell, label, begin, end):
     return json.dumps([item_id, cell, label, begin, end], ensure_ascii=False).encode()
 
 
-def choose(evidence):
+def choose(evidence, previous_key=None):
     metadata = json.loads((evidence / "listen-inventory.json").read_bytes())
     candidates = json.loads((evidence / "listen-probe-input.json").read_bytes())
     probes = {row["probe_id"]: row for row in read_jsonl(evidence / "listen-probe-output.jsonl")}
@@ -202,6 +204,18 @@ def choose(evidence):
         seen_keys.add(row["key"])
         return True
 
+    previous = {}
+    if previous_key is not None:
+        old = json.loads(previous_key.read_bytes())
+        assert old["seed"] == SEED
+        previous = {row["probe_id"]: row for row in old["pairs"]}
+        ready_by_id = {row["probe_id"]: row for row in ready}
+        for probe_id, old_row in previous.items():
+            if probe_id in ready_by_id:
+                row = ready_by_id[probe_id]
+                if row["category"] == old_row["category"]:
+                    add(row)
+
     for hard, allowed in HARD_NAMES.items():
         options = sorted(
             (row for row in ready if row["key"] in allowed and row["category"] in QUOTAS),
@@ -209,7 +223,7 @@ def choose(evidence):
                              row["unit"] != "phrase", stable("anchor", row["probe_id"])),
         )
         for row in options:
-            if add(row):
+            if row in chosen or add(row):
                 metadata["hard_names"][hard]["selected"] = row["name"]
                 break
 
@@ -223,11 +237,25 @@ def choose(evidence):
                 raise RuntimeError(f"only {counts[category]} verified changes for {category} of {quota}")
 
     rng = random.Random(SEED)
-    rng.shuffle(chosen)
-    named_first = [True] * 20 + [False] * 20
+    preserved = {}
+    replacements = []
+    unchanged_phones = 0
+    for row in chosen:
+        old_row = previous.get(row["probe_id"])
+        if old_row is None:
+            replacements.append(row)
+            continue
+        row.update(number=old_row["number"], a_is_named=old_row["a_is_named"])
+        preserved[row["number"]] = row
+        unchanged_phones += all(row[field] == old_row[field] for field in ("plain_phones", "named_phones"))
+    rng.shuffle(replacements)
+    retained_a = sum(row["a_is_named"] for row in preserved.values())
+    named_first = [True] * (20 - retained_a) + [False] * (20 - (len(preserved) - retained_a))
     rng.shuffle(named_first)
-    for number, (row, a_is_named) in enumerate(zip(chosen, named_first), 1):
+    open_numbers = (number for number in range(1, 41) if number not in preserved)
+    for number, row, a_is_named in zip(open_numbers, replacements, named_first, strict=True):
         row.update(number=number, a_is_named=a_is_named)
+    chosen.sort(key=lambda row: row["number"])
     assert len(chosen) == 40
     save(evidence / "listen-key.json", {"seed": SEED, "pairs": chosen})
     metadata.update({
@@ -237,6 +265,8 @@ def choose(evidence):
             for name, keys in sorted(outcome.items()) if name != "changed"
         },
         "listen_pair_counts": counts,
+        "retained_pair_slots_and_sides": len(preserved),
+        "retained_pairs_with_unchanged_phones": unchanged_phones,
         "listen_by_frequency": {
             category: dict(Counter(row["band"] for row in chosen if row["category"] == category))
             for category in QUOTAS
@@ -299,6 +329,8 @@ def main():
         sub = commands.add_parser(command)
         for field in fields:
             sub.add_argument(field, type=Path)
+        if command == "choose":
+            sub.add_argument("--previous-key", type=Path)
     args = vars(parser.parse_args())
     command = args.pop("command")
     {"prepare": prepare, "choose": choose, "finish": finish}[command](**args)

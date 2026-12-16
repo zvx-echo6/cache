@@ -533,6 +533,12 @@ SEQUENTIAL_SOURCE = {
     "spend.py": "f0772639e90b346256743699324f5f8dccc564535669cf5736d91226ec18ffe5",
     "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
 }
+PRE_JOE_STORAGE_SOURCE = {
+    "generate.py": "5245b96c916b75917fb34ee4167363fc20a2bfff081e2e2f3213dea12fc1159b",
+    "pipeline.py": "1eec5042a8011f295011e0a22fdb99a08ea03a2ecb8611eaeca2db5413da63b9",
+    "spend.py": "ea97dbc0e7535d3df944db93f132442cddfb91ad2f334d2ec30b96fc661c4e52",
+    "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
+}
 
 
 def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
@@ -581,7 +587,7 @@ def live(args):
         raise Stop("invalid or absent stdin key", 2)
     client = Responses(key, args.loopback_port)
     with Ledger(paths[1], contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS,
-                resume_sources=(SEQUENTIAL_SOURCE,)) as ledger:
+                resume_sources=(SEQUENTIAL_SOURCE, PRE_JOE_STORAGE_SOURCE)) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:
