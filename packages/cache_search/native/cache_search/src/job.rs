@@ -359,6 +359,13 @@ impl Job {
         })
     }
 
+    /// This work owns its resources. Freeing its result must not wait for a blocking router call.
+    pub(crate) fn spawn_detached_result(name: &str, work: impl FnOnce(&dyn Fn() -> bool) -> Result<Value> + Send + 'static) -> Result<Job> {
+        let mut job = Self::spawn_result(name, work)?;
+        drop(job.thread.take());
+        Ok(job)
+    }
+
     /// Start an `index_seal` job: `{"indexes_dir","kind":"zim"|"library","source_id","index_dir"?}`. Seals the index in its old
     /// folder into a snapshot by hard links (see idxsnap.rs), or adopts a usable snapshot that is already there. Progress phases
     /// "link", "verify", "manifest", "publish"; cancel is honoured until "publish"; the result is in the progress JSON.

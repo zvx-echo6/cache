@@ -955,6 +955,10 @@ char *cs_map_search(cs_handle *h, const char *request_json);
  * not_configured without a "places" section; bad_json for another key or a "packs" that is not a list of paths. */
 char *cs_places_refresh(cs_handle *h, const char *args_json);
 char *cs_map_route(cs_handle *h, const char *request_json);
+/* Runs a drive_choice request on a short-lived router, independently of map progress.
+ * Poll the route in the job's result. Freeing the job discards its result without waiting for the router.
+ * NULL on error, including busy until the preceding probe has released its router. */
+cs_job *cs_map_choice_start(cs_handle *h, const char *request_json);
 char *cs_map_progress(cs_handle *h, const char *request_json);
 /* cs_map_voice_notes: {"route": <a route object, as cs_map_route returns it>, "options": {"depart_epoch_s": <Unix seconds>, "travel"?:
  *   "drive"|"bike"|"walk"|"offroad_drive"|"offroad_foot", "hidden_place_ids"?: ["place:..."]}}

@@ -901,6 +901,15 @@ pub unsafe extern "C" fn cs_map_route(h: *mut Handle, request_json: *const c_cha
     with_handle(h, ptr::null_mut(), |h| out_string(h.map_route(arg_str(request_json, "request_json")?)?))
 }
 
+/// Start an independent drive-choice probe. The result is read with `cs_job_progress`.
+///
+/// # Safety
+/// `h` NULL or live; `request_json` NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn cs_map_choice_start(h: *mut Handle, request_json: *const c_char) -> *mut Job {
+    with_handle(h, ptr::null_mut(), |h| Ok(Box::into_raw(Box::new(h.map_choice_job(arg_str(request_json, "request_json")?)?))))
+}
+
 /// # Safety
 /// `h` NULL or live; `request_json` NULL or NUL-terminated.
 #[no_mangle]

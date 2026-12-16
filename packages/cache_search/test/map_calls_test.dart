@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -88,25 +89,44 @@ class _OlderMapFake extends MapFake {
   @override
   String? mapRoute(int handle, String requestJson) {
     final request = jsonDecode(requestJson) as Map;
-    if ((request['to'] as Map)['name'] == 'invalid') {
-      error = '{"code":"bad_json","message":"to: not found"}';
-      return null;
-    }
-    if (request.containsKey('base_route_id')) {
-      if (request['base_route_id'] != 'active' || request['drive_choice'] != true) {
-        throw StateError('Expected the active route ID in a choice probe only');
-      }
-      error = '{"code":"bad_json","message":"base_route_id: not allowed"}';
-      return null;
-    }
-    if (request.containsKey('drive_choice')) {
-      if (request['drive_choice'] != true) throw StateError('Expected the flag only when enabled');
-      error = '{"code":"bad_json","message":"drive_choice: not allowed"}';
-      return null;
+    if (request.containsKey('drive_choice') || request.containsKey('base_route_id')) {
+      throw StateError('A choice probe was sent to the synchronous router');
     }
     return fixture('route-drive-challis.json');
   }
 }
+
+class _SlowChoiceMap extends _OlderMapFake implements CsMapChoiceNative {
+  Stopwatch? _probe;
+
+  @override
+  int mapChoiceStart(int handle, String requestJson) {
+    final request = jsonDecode(requestJson) as Map;
+    if (request['drive_choice'] != true || request['base_route_id'] != 'active') {
+      throw StateError('The probe must carry the active route ID');
+    }
+    if ((request['to'] as Map)['name'] == 'invalid') {
+      error = '{"code":"bad_json","message":"to: not found"}';
+      return 0;
+    }
+    _probe = Stopwatch()..start();
+    return 22;
+  }
+
+  @override
+  String? jobProgress(int job) => jsonEncode({'state': 'running', 'done': 0, 'total': 1});
+
+  @override
+  void jobFree(int job) { _probe = null; }
+
+  @override
+  String? mapProgress(int handle, String requestJson) {
+    if (_probe == null) throw StateError('Progress must run while the probe is active');
+    return jsonEncode((jsonDecode(fixture('progress-walk.json')) as List).first);
+  }
+}
+
+CsNative _slowChoiceWorker() => _SlowChoiceMap();
 
 CsNative _olderWorkerFake() => _OlderMapFake();
 
@@ -350,7 +370,7 @@ void main() {
       await core.close();
     });
 
-    test('an older core rejecting drive_choice gives no choice without retrying as a normal route', () async {
+    test('an older core without a choice job gives no choice without calling the synchronous router', () async {
       final core = await SearchCore.open(const [], native: _olderWorkerFake);
       addTearDown(core.close);
       const to = {'lat': 44.2, 'lon': -114.9};
@@ -361,7 +381,19 @@ void main() {
       final basedChoice = await core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
       expect(basedChoice.errors.single.code, 'no_choice');
       expect((await core.mapRoute(to: to)).ok, isTrue);
-      await expectLater(core.mapRoute(to: {'name': 'invalid'}, driveChoice: true),
+    });
+
+    test('a slow choice job leaves progress responsive on the same worker', () async {
+      final core = await SearchCore.open(const [], native: _slowChoiceWorker);
+      addTearDown(core.close);
+      const to = {'lat': 44.2, 'lon': -114.9};
+      final route = await core.mapRoute(to: to);
+      final choice = core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
+      final timedOut = expectLater(choice, throwsA(isA<TimeoutException>()));
+      final p = await core.mapProgress(route, lat: 44.05, lon: -115.42).timeout(const Duration(milliseconds: 500));
+      expect(p.leg, isNotNull);
+      await timedOut;
+      await expectLater(core.mapRoute(to: {'name': 'invalid'}, driveChoice: true, baseRouteId: 'active'),
           throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', 'to: not found')));
     });
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import '../diagnostics.dart';
@@ -191,33 +192,40 @@ class SearchCore {
   /// is the core's last GPS fix. [avoidHighways] and [avoidTolls] are for `drive` only (avoided where there is a reasonable way round). A route that cannot be made is a [MapRoute] with `ok` false and its errors.
   /// [driveChoice] probes installed roads to the next stop of [baseRouteId]. Its snapshots need to be sent in full to start progress.
   Future<MapRoute> mapRoute({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false, String? baseRouteId}) async {
-    try {
-      final raw = await _call('mapRoute', {
-        'request': {
-          'from': ?from,
-          'to': to,
-          if (via.isNotEmpty) 'via': via,
-          'mode': mode,
-          'land_access': ?landAccess,
-          'alternatives': alternatives,
-          if (avoidHighways) 'avoid_highways': true,
-          if (avoidTolls) 'avoid_tolls': true,
-          if (driveChoice) 'drive_choice': true,
-          if (driveChoice && baseRouteId != null) 'base_route_id': baseRouteId,
-        },
-      });
+    final args = {
+      'request': {
+        'from': ?from,
+        'to': to,
+        if (via.isNotEmpty) 'via': via,
+        'mode': mode,
+        'land_access': ?landAccess,
+        'alternatives': alternatives,
+        if (avoidHighways) 'avoid_highways': true,
+        if (avoidTolls) 'avoid_tolls': true,
+        if (driveChoice) 'drive_choice': true,
+        if (driveChoice && baseRouteId != null) 'base_route_id': baseRouteId,
+      },
+    };
+    if (!driveChoice) {
+      final raw = await _call('mapRoute', args);
       return MapRoute.fromJson((raw as Map).cast<String, dynamic>());
-    } on CacheSearchException catch (e) {
-      // Older cores reject unknown keys. A retry as a normal route could fetch tiles and overwrite guidance progress.
-      if (driveChoice && e.code == 'bad_json' &&
-          (e.message == 'drive_choice: not allowed' || e.message == 'base_route_id: not allowed')) {
-        return MapRoute.fromJson({
-          'ok': false,
-          'errors': [{'code': 'no_choice', 'message': 'Route choices are unavailable in this core'}],
-        });
-      }
-      rethrow;
     }
+    final clock = Stopwatch()..start();
+    Object? id;
+    try {
+      id = await _call('mapChoiceStart', args);
+    } on CacheSearchException catch (e) {
+      if (!(e.code == 'internal' && e.message.startsWith('Unknown call'))) rethrow;
+    }
+    if (id is int) {
+      return MapRoute.fromJson(await _jobResult(id, 'The route choice',
+          limit: const Duration(milliseconds: 1500) - clock.elapsed));
+    }
+    // Older cores have only the synchronous route call, which would block progress.
+    return MapRoute.fromJson({
+      'ok': false,
+      'errors': [{'code': 'no_choice', 'message': 'Route choices are unavailable in this core'}],
+    });
   }
 
   /// Retrieves a retained exact route; never computes a replacement route.
@@ -370,16 +378,20 @@ class SearchCore {
   bool _noLiveJob = false;
 
   /// The "result" of a job that runs one of the handle's long calls on a thread of its own; [what] names it in an error.
-  Future<Map<String, dynamic>> _jobResult(int id, String what) async {
+  Future<Map<String, dynamic>> _jobResult(int id, String what, {Duration? limit}) async {
     final job = CoreJobHandle._(this, id);
+    final clock = Stopwatch()..start();
     try {
       var wait = const Duration(milliseconds: 40);
       while (true) {
-        final p = await job.progress();
+        final remaining = limit == null ? null : limit - clock.elapsed;
+        if (remaining != null && remaining <= Duration.zero) throw TimeoutException('$what timed out');
+        final query = job.progress();
+        final p = await (remaining == null ? query : query.timeout(remaining));
         switch (p.state) {
           case JobState.running:
-            await Future<void>.delayed(wait);
-            if (wait < const Duration(milliseconds: 320)) wait *= 2;
+            await Future<void>.delayed(remaining != null && remaining < wait ? remaining : wait);
+            if (limit == null && wait < const Duration(milliseconds: 320)) wait *= 2;
           case JobState.done:
             return p.result ?? (throw CacheSearchException('internal', '$what gave no answer'));
           case JobState.cancelled:

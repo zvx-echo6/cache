@@ -403,26 +403,27 @@ fn road_leg_ends(leg: &Directions) -> Option<[(f64, f64); 2]> {
     }
 }
 
-fn no_drive_choice(req: &MapRouteReq, message: &str) -> (Value, Vec<Arc<ActiveRoute>>) {
-    (json!({
+fn no_drive_choice(req: &MapRouteReq, message: &str) -> Value {
+    json!({
         "ok": false,
         "mode": req.mode.name(),
         "from": req.from.json(None),
         "to": req.to.json(None),
         "errors": [{"code": "no_choice", "message": message}],
-    }), vec![])
+    })
 }
 
 /// The complete route: `{"ok": true, ...route object..., "alternatives": [route objects]}`, or `{"ok": false, "errors": [...]}`.
 /// Also returns the routes (best first, then alternatives) in the form `cs_map_progress` follows. A drive-choice probe
 /// returns only snapshots. An accepted snapshot can later be loaded with a fresh ID using `cs_map_progress`.
 pub fn route(core: &NavCore, req: &MapRouteReq, store: &RouteStore) -> Result<(Value, Vec<Arc<ActiveRoute>>), ToolError> {
+    if req.drive_choice {
+        let base = req.base_route_id.as_deref().and_then(|id| store.get(id));
+        return drive_choice(core, req, base.as_deref(), &|| false).map(|out| (out, vec![]));
+    }
     let mut stops: Vec<&MapEnd> = vec![&req.from];
     stops.extend(req.via.iter());
     stops.push(&req.to);
-    if req.drive_choice {
-        return drive_choice(core, req, store, &stops);
-    }
     let prep = core.prepare_tiles(&stops.iter().map(|e| (e.lat, e.lon)).collect::<Vec<_>>());
     let mut legs: Vec<Directions> = Vec::new();
     let mut have_offroad = false;
@@ -466,22 +467,33 @@ fn route_reply(main: &mut Value, alternatives: Vec<Value>) -> Value {
     Value::Object(out)
 }
 
-fn drive_choice(core: &NavCore, req: &MapRouteReq, store: &RouteStore, stops: &[&MapEnd]) -> Result<(Value, Vec<Arc<ActiveRoute>>), ToolError> {
+/// Read-only probe using the retained route and the caller's router. Check for cancellation between router calls.
+pub fn drive_choice(core: &NavCore, req: &MapRouteReq, base: Option<&ActiveRoute>, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
     if req.mode != TravelMode::Drive {
         return Ok(no_drive_choice(req, "Route choices are available for driving on roads"));
     }
-    let Some(base) = req.base_route_id.as_deref().and_then(|id| store.get(id)) else {
+    let Some(base) = base else {
         return Ok(no_drive_choice(req, "The active route is no longer available"));
     };
     let reached = base.state.lock().unwrap_or_else(|e| e.into_inner()).reached;
     let Some(suffix) = base.choice_suffix(req, reached) else {
         return Ok(no_drive_choice(req, "The active route does not match the remaining stops and destination"));
     };
+    let cancelled_reply = || no_drive_choice(req, "The route choice was cancelled");
+    if cancelled() {
+        return Ok(cancelled_reply());
+    }
+    let mut stops: Vec<&MapEnd> = vec![&req.from];
+    stops.extend(req.via.iter());
+    stops.push(&req.to);
     let nr = leg_request(req, stops[0], stops[1], true);
     let (first, have_offroad) = core.navigate(nr.clone())?;
+    if cancelled() {
+        return Ok(cancelled_reply());
+    }
     if !first.ok {
         let prep = crate::TilePrep { state: crate::FetchState::Offline, ..Default::default() };
-        return Ok((failure(&first, req, &prep, (0, 1), stops.len() - 1), vec![]));
+        return Ok(failure(&first, req, &prep, (0, 1), stops.len() - 1));
     }
     let Some(ends) = road_leg_ends(&first) else {
         return Ok(no_drive_choice(req, "Route choices require a complete road route"));
@@ -491,12 +503,16 @@ fn drive_choice(core: &NavCore, req: &MapRouteReq, store: &RouteStore, stops: &[
     }
     let assemble = |leg: &Directions| {
         let legs = std::iter::once(leg).chain(suffix.legs.iter().map(|l| l.directions.as_ref())).collect::<Vec<_>>();
-        route_object(&legs, stops, req.mode, req.land_access, suffix.have_offroad.unwrap_or(have_offroad))
+        route_object(&legs, &stops, req.mode, req.land_access, suffix.have_offroad.unwrap_or(have_offroad))
     };
     let mut main = assemble(&first);
     let mut alternatives: Vec<Value> = Vec::new();
     if req.alternatives > 0 {
-        for mut d in core.alternatives(&nr, req.alternatives)? {
+        let alternatives_found = core.alternatives(&nr, req.alternatives)?;
+        if cancelled() {
+            return Ok(cancelled_reply());
+        }
+        for mut d in alternatives_found {
             if road_leg_ends(&d) != Some(ends) {
                 continue;
             }
@@ -516,7 +532,7 @@ fn drive_choice(core: &NavCore, req: &MapRouteReq, store: &RouteStore, stops: &[
             snapshot["base_route_id"] = json!(base.id);
         }
     }
-    Ok((route_reply(&mut main, alternatives), vec![]))
+    Ok(route_reply(&mut main, alternatives))
 }
 
 // ---- following the route ---------------------------------------------------------------------------------------------

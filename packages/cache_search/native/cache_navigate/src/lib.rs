@@ -417,6 +417,18 @@ impl NavCore {
         self.tiles_path().map(|t| Path::new(&t).is_dir()).unwrap_or(false)
     }
 
+    /// A probe owns its router. It can read the installed tiles, with no way to fetch more.
+    pub fn choice_router(&self) -> Self {
+        let mut cfg = self.cfg.clone();
+        if let Some(v) = &mut cfg.valhalla {
+            v.tiles = self.tiles_path().unwrap_or_default();
+        }
+        let core = Self::new(cfg, PlaceSlot::default());
+        let elevation = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone();
+        core.set_elevation(elevation);
+        core
+    }
+
     /// The desktop form: one pack and a local elevation file, both there.
     fn offroad_files(&self) -> bool {
         match &self.cfg.offroad {

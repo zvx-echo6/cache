@@ -8,6 +8,25 @@ use cache_user::UserStore;
 use cache_video::{Video, VideoCfg};
 use serde::Deserialize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Even a probe whose caller timed out holds the slot until its router is dropped.
+static CHOICE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct ChoiceSlot;
+
+impl ChoiceSlot {
+    fn acquire() -> Result<Self> {
+        CHOICE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self).map_err(|_| Error::busy("A route choice is still running"))
+    }
+}
+
+impl Drop for ChoiceSlot {
+    fn drop(&mut self) {
+        CHOICE_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 /// The app allows ten stops. `cache_navigate::map::route` routes each leg separately, so Valhalla receives two
 /// locations per request; its configured auto/taxi/truck limit of 20 is not the limiting factor here.
@@ -707,13 +726,36 @@ impl crate::handle::Handle {
             self.ext.routes.add(std::slice::from_ref(&active));
             return Ok(snapshot.to_string());
         }
+        let (nav, req) = self.map_route_request(&v, false)?;
+        let (out, active) = cache_navigate::map::route(nav, &req, &self.ext.routes).map_err(tool_err)?;
+        if !active.is_empty() {
+            self.ext.routes.add(&active);
+        }
+        Ok(out.to_string())
+    }
+
+    pub fn map_choice_job(&self, request_json: &str) -> Result<crate::job::Job> {
+        let v = parse_json(request_json, "request")?;
+        let (nav, req) = self.map_route_request(&v, true)?;
+        let nav = nav.clone();
+        let base = req.base_route_id.as_deref().and_then(|id| self.ext.routes.get(id));
+        let slot = ChoiceSlot::acquire()?;
+        crate::job::Job::spawn_detached_result("cs-map-choice", move |cancelled| {
+            let _slot = slot;
+            let router = nav.choice_router();
+            cache_navigate::map::drive_choice(&router, &req, base.as_deref(), cancelled).map_err(tool_err)
+        })
+    }
+
+    fn map_route_request(&self, v: &serde_json::Value, choice_only: bool) -> Result<(&Arc<cache_navigate::NavCore>, cache_navigate::map::MapRouteReq)> {
+        let o = v.as_object().ok_or_else(|| Error::bad_json("the request must be a JSON object"))?;
         for k in o.keys() {
             if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls", "drive_choice", "base_route_id"].contains(&k.as_str()) {
                 return Err(Error::bad_json(format!("{k}: not allowed")));
             }
         }
         let nav = self.ext.nav.as_ref().filter(|n| n.routing_installed()).ok_or_else(|| Error::new(ErrorCode::NotConfigured, "routing needs an installed map region (\"routing\": {\"valhalla\": ...} in the cs_open config)"))?;
-        let (mode, land_access, alternatives) = cache_navigate::map::parse_opts(&v).map_err(tool_err)?;
+        let (mode, land_access, alternatives) = cache_navigate::map::parse_opts(v).map_err(tool_err)?;
         let flag = |k: &str| -> Result<bool> {
             match o.get(k) {
                 None | Some(serde_json::Value::Null) => Ok(false),
@@ -722,6 +764,9 @@ impl crate::handle::Handle {
             }
         };
         let drive_choice = flag("drive_choice")?;
+        if choice_only && !drive_choice {
+            return Err(Error::bad_json("drive_choice: required for a route choice job"));
+        }
         let base_route_id = match o.get("base_route_id") {
             None => None,
             Some(_) if !drive_choice => return Err(Error::bad_json("base_route_id: requires drive_choice")),
@@ -736,12 +781,7 @@ impl crate::handle::Handle {
         };
         let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
         let (avoid_highways, avoid_tolls) = (flag("avoid_highways")?, flag("avoid_tolls")?);
-        let req = cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, base_route_id, from_heading_deg, avoid_highways, avoid_tolls };
-        let (out, active) = cache_navigate::map::route(nav, &req, &self.ext.routes).map_err(tool_err)?;
-        if !active.is_empty() {
-            self.ext.routes.add(&active);
-        }
-        Ok(out.to_string())
+        Ok((nav, cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, base_route_id, from_heading_deg, avoid_highways, avoid_tolls }))
     }
 
     /// `cs_map_progress`: where a GPS fix is on a route made by `cs_map_route` (by `route_id`), or on a route object sent
