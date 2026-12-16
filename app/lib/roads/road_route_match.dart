@@ -15,6 +15,9 @@ import 'road_geo.dart';
 
 const double kHazardBufferM = 30;
 const Duration kHazardMaxAge = Duration(hours: 6);
+const double _closureSampleStepM = 10;
+const double _minimumClosureOverlapM = 50;
+const double _alongBearingDeg = 50;
 
 /// A road event found on the route: where it starts and ends along it (metres from the route's start, in the direction of travel).
 class RouteHazard {
@@ -111,8 +114,10 @@ bool _directionMatches(Heading? heading, double bearing) {
     Heading.west => 270,
   };
   // Feed directions are cardinal. Allow five degrees at either edge for roads near the diagonal.
-  return ((bearing - cardinal + 180) % 360 - 180).abs() <= 50.01;
+  return _bearingDifference(bearing, cardinal.toDouble()) <= 50.01;
 }
+
+double _bearingDifference(double a, double b) => ((a - b + 180) % 360 - 180).abs();
 
 /// Find each pass through the closure's area, including those that span stops.
 Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<double> along) sync* {
@@ -128,17 +133,31 @@ Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<doub
     return;
   }
 
-  final visits = <List<_Projection>>[];
-  for (final point in points) {
-    final hits = _closureProjections(point, buffer, line, along).toList();
-    if (hits.isEmpty) return;
-    visits.add(hits);
-  }
-  const minimumM = 50.0;
-  final requiredM = length < minimumM ? length - math.min(0.5, length * 0.05) : minimumM;
+  final visits = [
+    for (final (point, alongM) in _sampleClosure(points))
+      (point: point, alongM: alongM,
+        projections: _closureProjections(point, buffer, line, along).toList()),
+  ];
   // The feed can list the points in either direction.
-  yield* _matchClosurePasses(event, visits, requiredM, line, along);
-  yield* _matchClosurePasses(event, visits.reversed, requiredM, line, along);
+  yield* _matchClosurePasses(event, visits, length, line, along);
+  yield* _matchClosurePasses(event, visits.reversed, length, line, along);
+}
+
+/// Include the feed's vertices so sampling carries the closure's direction around bends.
+Iterable<(LL, double)> _sampleClosure(List<LL> points) sync* {
+  var alongM = 0.0;
+  yield (points.first, alongM);
+  for (var i = 1; i < points.length; i++) {
+    final a = points[i - 1], b = points[i];
+    final length = distanceM(a, b);
+    final steps = (length / _closureSampleStepM).ceil();
+    for (var step = 1; step <= steps; step++) {
+      final t = step / steps;
+      final point = step == steps ? b : LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t);
+      yield (point, alongM + length * t);
+    }
+    alongM += length;
+  }
 }
 
 Iterable<_Projection> _closureProjections(LL point, double buffer, List<LL> line, List<double> along) sync* {
@@ -166,33 +185,99 @@ Iterable<_Projection> _closureProjections(LL point, double buffer, List<LL> line
   if (closest != null) yield closest;
 }
 
-Iterable<RouteHazard> _matchClosurePasses(RoadEvent event, Iterable<List<_Projection>> visits,
-    double requiredM, List<LL> line, List<double> along) sync* {
-  final starts = visits.first;
-  for (var i = 0; i < starts.length; i++) {
-    final start = starts[i];
-    final nextPass = i + 1 < starts.length ? starts[i + 1].atM : double.infinity;
-    var last = start;
-    var furthest = start.atM;
-    var left = start.lateralM > kHazardBufferM / 2;
-    var right = start.lateralM < -kHazardBufferM / 2;
-    var complete = true;
-    for (final hits in visits.skip(1)) {
-      final hit = hits.where((hit) => hit.atM >= furthest - 2 && hit.atM < nextPass).firstOrNull;
-      if (hit == null) {
-        complete = false;
-        break;
-      }
-      last = hit;
-      furthest = math.max(furthest, hit.atM);
-      left |= hit.lateralM > kHazardBufferM / 2;
-      right |= hit.lateralM < -kHazardBufferM / 2;
-    }
-    // A shallow crossing can fit in the corridor while running from one side to the other.
-    if (!complete || (left && right) || last.atM - start.atM < requiredM) continue;
-    if (event.heading != null && !_directionMatches(event.heading, _spanBearing(start, last, line, along))) continue;
-    yield RouteHazard(event: event, atM: start.atM, endM: last.atM);
+typedef _ClosureSample = ({LL point, double alongM, List<_Projection> projections});
+
+class _ClosureRun {
+  _ClosureRun(this.start, this.startM) : last = start, furthest = start, lastM = startM {
+    extend(start, startM);
   }
+
+  final _Projection start;
+  final double startM;
+  _Projection last;
+  _Projection furthest;
+  double lastM;
+  bool left = false, right = false;
+
+  void extend(_Projection hit, double sampleM) {
+    last = hit;
+    if (hit.atM > furthest.atM) furthest = hit;
+    lastM = sampleM;
+    left |= hit.lateralM > kHazardBufferM / 2;
+    right |= hit.lateralM < -kHazardBufferM / 2;
+  }
+}
+
+Iterable<RouteHazard> _matchClosurePasses(RoadEvent event, Iterable<_ClosureSample> visits,
+    double length, List<LL> line, List<double> along) sync* {
+  RouteHazard? match(_ClosureRun run) {
+    // A shallow crossing can fit in the corridor while running from one side to the other.
+    if (run.left && run.right) return null;
+    final requiredM = math.min(length, _minimumClosureOverlapM);
+    if ((run.lastM - run.startM).abs() < requiredM) return null;
+    final routeM = run.furthest.atM - run.start.atM;
+    final shortfallM = length < _minimumClosureOverlapM ? math.min(0.5, length * 0.05) : 0;
+    if (routeM < requiredM - shortfallM) return null;
+    if (event.heading != null && !_directionMatches(event.heading, _spanBearing(run.start, run.furthest, line, along))) return null;
+    return RouteHazard(event: event, atM: run.start.atM, endM: run.furthest.atM);
+  }
+
+  var active = <_ClosureRun>[];
+  _ClosureSample? previous;
+  for (final sample in visits) {
+    final prior = previous;
+    final next = <_ClosureRun>[];
+    for (final hit in sample.projections) {
+      _ClosureRun? best;
+      if (prior != null) {
+        final spacing = (sample.alongM - prior.alongM).abs();
+        var bestError = double.infinity;
+        for (final run in active) {
+          final error = (hit.atM - run.last.atM - spacing).abs();
+          if (error < bestError && _followsClosure(run, hit, prior.point, sample.point, spacing, line, along)) {
+            best = run;
+            bestError = error;
+          }
+        }
+      }
+      if (best == null) {
+        next.add(_ClosureRun(hit, sample.alongM));
+      } else {
+        active.remove(best);
+        best.extend(hit, sample.alongM);
+        next.add(best);
+      }
+    }
+    // Evaluate the maximal run when it can no longer extend. A later visit to the road starts a fresh run.
+    for (final run in active) {
+      final hazard = match(run);
+      if (hazard != null) yield hazard;
+    }
+    active = next;
+    previous = sample;
+  }
+  for (final run in active) {
+    final hazard = match(run);
+    if (hazard != null) yield hazard;
+  }
+}
+
+bool _followsClosure(_ClosureRun run, _Projection hit, LL from, LL to, double spacing,
+    List<LL> line, List<double> along) {
+  final jitter = 2 + spacing * 0.3;
+  final advance = hit.atM - run.last.atM;
+  if (hit.atM < run.furthest.atM - jitter || advance > spacing + 2 * kHazardBufferM) return false;
+  final bearing = _bearing(from, to);
+  if (advance <= jitter) {
+    final a = run.last.segment, b = hit.segment;
+    return _bearingDifference(bearing, _bearing(line[a - 1], line[a])) <= _alongBearingDeg ||
+        _bearingDifference(bearing, _bearing(line[b - 1], line[b])) <= _alongBearingDeg;
+  }
+  // Two samples can be near a bend even when the route between their projections leaves the closure.
+  for (var i = run.last.segment; i < hit.segment; i++) {
+    if (pointToSegmentM(line[i], from, to) > kHazardBufferM) return false;
+  }
+  return _bearingDifference(bearing, _spanBearing(run.last, hit, line, along)) <= _alongBearingDeg;
 }
 
 double _spanBearing(_Projection start, _Projection end, List<LL> line, List<double> along) {
