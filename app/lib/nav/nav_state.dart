@@ -1423,6 +1423,7 @@ class NavState extends ChangeNotifier {
         // ([_handleFix]); before, it was let go here and every map froze on the arrival point until End. The phase stays
         // guiding, so the arrived banner (and the car's) shows until it is dismissed.
         arrived = true;
+        clearInternalAcceptanceEvent();
         _invalidateChoice();
         _blend.reset();
         _pendingFix = null;
@@ -1437,7 +1438,10 @@ class NavState extends ChangeNotifier {
       if (p.offRoute) await _reroute(f, diagnostics: () => recorder);
       if (!_disposed && guiding && !_ending) {
         notifyListeners();
-        if (!p.offRoute) _maybeCheckChoices();
+        if (!p.offRoute) {
+          _checkInternalAcceptanceChoice();
+          _maybeCheckChoices();
+        }
       }
     } catch (e) {
       if (!current()) return;
@@ -1651,17 +1655,67 @@ class NavState extends ChangeNotifier {
   String? _voiceElevKey;
 
   List<RoadEvent> _storedRoadEvents = const [];
+  List<RoadEvent> _realRoadEvents = const [];
+  RoadEvent? _internalAcceptanceEvent;
+  Timer? _internalAcceptanceExpiry;
+  bool _internalAcceptanceChoicePending = false;
+
+  @visibleForTesting
+  List<RoadEvent> get roadEventsForTesting => List.unmodifiable(_storedRoadEvents);
+
+  /// Installs the in-memory acceptance event alongside events from the phone's road-event store.
+  void installInternalAcceptanceEvent(RoadEvent event, {required DateTime expiresAt}) {
+    clearInternalAcceptanceEvent();
+    _internalAcceptanceEvent = event;
+    _applyRoadEvents();
+    final remaining = expiresAt.difference(_clock());
+    _internalAcceptanceExpiry = Timer(remaining.isNegative ? Duration.zero : remaining, clearInternalAcceptanceEvent);
+  }
+
+  /// Runs one normal manual check when the first safe, eligible fix arrives. This skips cadence only;
+  /// _requestChoice and _choiceEligible retain their usual safety checks.
+  void requestInternalAcceptanceChoice() {
+    if (_internalAcceptanceEvent == null) return;
+    _internalAcceptanceChoicePending = true;
+    _checkInternalAcceptanceChoice();
+  }
+
+  void _checkInternalAcceptanceChoice() {
+    if (!_internalAcceptanceChoicePending || _internalAcceptanceEvent == null) return;
+    final r = route;
+    final p = _choice.position;
+    if (r == null || p == null || !identical(lastFix, p.fix) || !_choiceEligible(r, p)) return;
+    _internalAcceptanceChoicePending = false;
+    unawaited(_requestChoice(null));
+  }
+
+  void clearInternalAcceptanceEvent() {
+    _internalAcceptanceExpiry?.cancel();
+    _internalAcceptanceExpiry = null;
+    final hadEvent = _internalAcceptanceEvent != null || _internalAcceptanceChoicePending;
+    _internalAcceptanceEvent = null;
+    _internalAcceptanceChoicePending = false;
+    if (hadEvent) _applyRoadEvents();
+  }
+
+  void _applyRoadEvents() {
+    _storedRoadEvents = List.unmodifiable([
+      ..._realRoadEvents,
+      if (_internalAcceptanceEvent case final event?) event,
+    ]);
+    final r = route;
+    if (r != null && guiding) _matchHazards(r);
+    if (_choices.replaceEvents(_storedRoadEvents)) {
+      if (_invalidateChoice()) notifyListeners();
+      _maybeCheckChoices();
+    }
+  }
 
   /// The road events stored on the phone (the map draws them): the ones on the route are said as hazards (closures and crashes at
   /// every step, work zones from Landmarks up). Matching is roads/road_route_match.dart's.
   void setRoadEvents(List<RoadEvent> events) {
-    _storedRoadEvents = events;
-    final r = route;
-    if (r != null && guiding) _matchHazards(r);
-    if (_choices.replaceEvents(events)) {
-      if (_invalidateChoice()) notifyListeners();
-      _maybeCheckChoices();
-    }
+    _realRoadEvents = List.unmodifiable(events);
+    _applyRoadEvents();
   }
 
   void _matchHazards(MapRoute r) {
@@ -1818,6 +1872,7 @@ class NavState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _navSpan(recorder, DiagnosticSuboperation.navGuidanceStop);
     _cancelArrivalEnd();
+    clearInternalAcceptanceEvent();
     if (!guiding) {
       _endInFlight = null;
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
@@ -1884,6 +1939,10 @@ class NavState extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _internalAcceptanceExpiry?.cancel();
+    _internalAcceptanceExpiry = null;
+    _internalAcceptanceEvent = null;
+    _internalAcceptanceChoicePending = false;
     _rerouteGen++;
     _invalidateChoice();
     routeChoiceDataChanges?.removeListener(_onRouteChoiceData);

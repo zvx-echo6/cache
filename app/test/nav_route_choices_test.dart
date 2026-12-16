@@ -7,6 +7,7 @@ import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
 import 'package:cache/nav/nav_state.dart';
+import 'package:cache/nav/internal_acceptance_route.dart';
 import 'package:cache/nav/route_choices.dart';
 import 'package:cache/nav/speaker.dart';
 import 'package:cache/nav/units.dart';
@@ -250,6 +251,51 @@ void main() {
     expect(t.backend.driveChoices, [false, true]);
     expect(t.backend.baseRouteIds, [null, previousAlt.routeId]);
     expect(t.backend.alternativeCounts.last, 2);
+  });
+
+  test('internal acceptance closure follows the route at 2 km or half a shorter route', () async {
+    final t = await trip();
+    final startedAt = t.now;
+    final full = internalAcceptanceClosure(t.active, startedAt: startedAt)!;
+    expect(choiceDistance(t.active.points.first, GeoPoint(full.point.lat, full.point.lon)), closeTo(2000, 3));
+    expect(choiceDistance(GeoPoint(full.line.first.lat, full.line.first.lon), GeoPoint(full.line.last.lat, full.line.last.lon)), closeTo(200, 3));
+    expect(full.id, 'test-closure-${startedAt.millisecondsSinceEpoch ~/ 1000}');
+    expect(full.road, 'Test closure');
+    expect(full.fullClosure, isTrue);
+    expect(full.endUnix! - full.startUnix!, 15 * 60);
+
+    final short = choiceRoute(id: 'short', shape: [choicePoint(0), choicePoint(1000)]);
+    final halfway = internalAcceptanceClosure(short, startedAt: startedAt)!;
+    expect(choiceDistance(short.points.first, GeoPoint(halfway.point.lat, halfway.point.lon)), closeTo(500, 3));
+    expect(choiceDistance(GeoPoint(halfway.line.first.lat, halfway.line.first.lon), GeoPoint(halfway.line.last.lat, halfway.line.last.lon)), closeTo(200, 3));
+  });
+
+  test('internal acceptance trigger offers through the normal check and preserves real events', () async {
+    final t = await trip();
+    final real = t.closure(east: 12000, id: 'real-event');
+    t.nav.setRoadEvents([real]);
+    t.location.publish(t.fix(0));
+    await t.nav.openDirections(_place('destination', 4000));
+    await InternalAcceptanceRouteTrigger(enabled: true, clock: () => t.now).start(t.nav);
+    expect(t.nav.roadEventsForTesting.map((e) => e.id), ['real-event', startsWith('test-closure-')]);
+    await t.send(0);
+    await _flush();
+    expect(t.nav.routeOffers, hasLength(1));
+    expect(t.nav.routeChoice!.eventId, startsWith('test-closure-'));
+    expect(t.nav.routeChoice!.reason, RouteChoiceReason.fullClosure);
+    expect(t.backend.driveChoices.where((check) => check), hasLength(1));
+    await t.nav.end();
+    expect(t.nav.roadEventsForTesting.map((e) => e.id), ['real-event']);
+  });
+
+  testWidgets('internal acceptance closure expires after fifteen minutes', (tester) async {
+    final t = await trip();
+    t.location.publish(t.fix(0));
+    await t.nav.openDirections(_place('destination', 4000));
+    await InternalAcceptanceRouteTrigger(enabled: true, clock: () => t.now).start(t.nav);
+    expect(t.nav.roadEventsForTesting, hasLength(1));
+    await tester.pump(const Duration(minutes: 15));
+    expect(t.nav.roadEventsForTesting, isEmpty);
   });
 
   test('manual checks coalesce and reuse the same token and deadline', () async {
