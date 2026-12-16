@@ -127,9 +127,13 @@ fn five() -> usize {
 /// once, at its best rank). Returns addresses by fused score, best first. Equal fused scores (for example two
 /// sources whose best hits are both rank 1) are ordered by the higher raw engine score, then by address.
 pub fn rrf(lists: &[Vec<(String, f32)>]) -> Vec<(String, f64)> {
+    weighted_rrf(lists, |_, _| 1.0)
+}
+
+fn weighted_rrf(lists: &[Vec<(String, f32)>], weight: impl Fn(usize, &str) -> f64) -> Vec<(String, f64)> {
     let mut score: HashMap<&str, (f64, f32)> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
-    for l in lists {
+    for (list_index, l) in lists.iter().enumerate() {
         let mut seen: Vec<&str> = Vec::new();
         for (i, (a, raw)) in l.iter().enumerate() {
             if seen.contains(&a.as_str()) {
@@ -140,7 +144,7 @@ pub fn rrf(lists: &[Vec<(String, f32)>]) -> Vec<(String, f64)> {
                 order.push(a);
                 (0.0, f32::MIN)
             });
-            e.0 += 1.0 / (RRF_K + (i + 1) as f64);
+            e.0 += weight(list_index, a) / (RRF_K + (i + 1) as f64);
             e.1 = e.1.max(*raw);
         }
     }
@@ -253,6 +257,19 @@ enum LexicalMatch {
     CompletePassage,
     /// The existing exact title match in a ZIM's Xapian index.
     ExactTitle,
+}
+
+fn rank_hybrid(lists: &[Vec<(String, f32)>], priorities: &HashMap<&str, LexicalMatch>) -> Vec<(String, f64)> {
+    let priority = |addr: &str| priorities.get(addr).copied().unwrap_or_default();
+    // The first list is keyword. A complete Library match already earns its priority from keyword evidence.
+    // Give meaning rank more influence within that group, where frequency or a title match can favor a less relevant passage.
+    const COMPLETE_PASSAGE_VECTOR_WEIGHT: f64 = 2.0;
+    let mut ranked = weighted_rrf(lists, |list, addr| match (list, priority(addr)) {
+        (1.., LexicalMatch::CompletePassage) => COMPLETE_PASSAGE_VECTOR_WEIGHT,
+        _ => 1.0,
+    });
+    ranked.sort_by_key(|(addr, _)| std::cmp::Reverse(priority(addr)));
+    ranked
 }
 
 /// Share of a hit's score factor that comes from its title coverage (the rest from its overall coverage).
@@ -838,9 +855,7 @@ impl Handle {
                 rank_lists.push(l);
             }
             let priorities: HashMap<_, _> = merged.iter().map(|m| (m.addr.as_str(), m.priority)).collect();
-            let mut ranked = rrf(&rank_lists);
-            ranked.sort_by_key(|(addr, _)| std::cmp::Reverse(priorities.get(addr.as_str()).copied().unwrap_or_default()));
-            ranked.into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
+            rank_hybrid(&rank_lists, &priorities).into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
         };
 
         // The guide gate: the app's guide is a library like any other, but a query that is not about the app should not
@@ -1395,6 +1410,19 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!((r[0].1 - 1.0 / 61.0).abs() < 1e-12);
         assert!(rrf(&[]).is_empty());
+    }
+
+    #[test]
+    fn hybrid_ranking_favors_meaning_between_complete_passage_matches() {
+        let mut keyword = vec![("catalogue".to_string(), 20.0)];
+        keyword.extend((1..39).map(|n| (format!("keyword-{n}"), 15.0)));
+        keyword.push(("guide".into(), 10.0));
+        let mut vector = vec![("vector-0".to_string(), 1.0), ("guide".to_string(), 0.9)];
+        vector.extend((2..19).map(|n| (format!("vector-{n}"), 0.8)));
+        vector.push(("catalogue".into(), 0.7));
+        let priorities = HashMap::from([("guide", LexicalMatch::CompletePassage), ("catalogue", LexicalMatch::CompletePassage)]);
+        let results = rank_hybrid(&[keyword, vector], &priorities);
+        assert_eq!(results[0].0, "guide");
     }
 
     #[test]

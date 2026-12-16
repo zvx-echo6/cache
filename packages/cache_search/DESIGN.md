@@ -306,7 +306,8 @@ tagged with its embedding model id:
    keyword index, the same keyword query scores vector candidates outside the keyword window.
 3. Merge. The keyword lists of all sources (ZIMs and libraries) are scored hit by hit and merged into one list; where a
    vector list exists it joins that list in a reciprocal rank fusion (k=60), one entry per address. Verified lexical
-   matches retain their priority in the fused results. A source's best hit
+   matches retain their priority in the fused results. Within the group of Library passages covering the entire
+   query, the vector contribution receives twice the weight of the keyword contribution. A source's best hit
    is not worth the same everywhere (the earlier merge gave every source's best hit 1.0, so with 19 sources the weak
    matches of small ZIMs competed with the strong ones), so each hit gets a score of its own:
    - `rel`: the hit's raw score over the best raw score of its source (Tantivy BM25; for a Xapian source libzim's
