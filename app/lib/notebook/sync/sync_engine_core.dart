@@ -149,6 +149,17 @@ class _Unit {
   final String? origId;
 }
 
+class _BookRename {
+  const _BookRename(this.at, this.before, this.book);
+
+  final int at;
+  final List<String> before;
+  final Map book;
+
+  String get id => book['id'] as String;
+  String get name => (book['def'] as Map)['name'] as String;
+}
+
 /// The two-way sync of the notebooks with one folder, with the rules of the notebook spec (5.4, 6.3): what changed on one side
 /// since the last sync goes to the other; changed on both sides, the changes are merged word by word and the person is told;
 /// when both changed the same words, one version stays on the entry and the other is kept as a new entry in the same notebook
@@ -209,6 +220,7 @@ class NotebookSyncCore {
   Map<String, Map<String, String>> _props = {};
   List<SyncConflict> _conflicts = [];
   final Set<String> _ignored = {};
+  Map<String, ({int at, String? localId})> _seenBookRenames = {};
 
   /// Entries the person stopped syncing with this folder: kept in Cache, never written here again.
   final Set<String> _stopped = {};
@@ -231,6 +243,10 @@ class NotebookSyncCore {
       final j = jsonDecode(await stateFile.readAsString()) as Map;
       _items = {for (final e in (j['items'] as Map? ?? const {}).entries) '${e.key}': _Item.fromJson(e.value as Map)};
       _props = {for (final e in (j['props'] as Map? ?? const {}).entries) '${e.key}': (e.value as Map).cast<String, String>()};
+      _seenBookRenames = {
+        for (final e in (j['bookRenames'] as Map? ?? const {}).entries)
+          '${e.key}': (at: e.value['at'] as int, localId: e.value['local'] as String?),
+      };
       _conflicts = [for (final c in (j['conflicts'] as List? ?? const [])) ?SyncConflict.fromJson(c as Map)];
       _ignored
         ..clear()
@@ -250,6 +266,8 @@ class NotebookSyncCore {
       jsonEncode({
         'items': {for (final e in _items.entries) e.key: e.value.toJson()},
         'props': _props,
+        if (_seenBookRenames.isNotEmpty)
+          'bookRenames': {for (final e in _seenBookRenames.entries) e.key: {'at': e.value.at, 'local': e.value.localId}},
         'conflicts': [for (final c in _conflicts) c.toJson()],
         'ignored': [..._ignored],
         if (_stopped.isNotEmpty) 'stopped': [..._stopped],
@@ -343,6 +361,8 @@ class NotebookSyncCore {
   String get _nowWall => wallTime(_now().toIso8601String());
 
   bool _included(Notebook n, NbEntry e) => !e.draft && (includePrivate || !e.private || privateBooks.contains(n.id));
+
+  bool _bookIncluded(Notebook n) => includePrivate || !n.private || privateBooks.contains(n.id);
 
   // ---- the folder ----
 
@@ -537,6 +557,7 @@ class NotebookSyncCore {
   }
 
   static const _markerDir = '_deleted';
+  static const _booksFile = '.cache/notebooks.json';
 
   /// The ids of entries deleted in Cache on some device of the share (`_deleted/<id>.json`; a plain name, since hidden folders
   /// do not travel with the share). Markers are kept; one is removed only when its entry comes back.
@@ -550,19 +571,19 @@ class NotebookSyncCore {
   }
 
   /// A notebook deleted in Cache on some device of the share: `_deleted/notebook-<its id there>.json`, with its name and when.
-  /// A notebook travels only as its entries' files (its definition, `.cache/notebooks.json`, is a hidden file that stays on the
-  /// device, and notebook ids differ between devices), so the marker names it by name. Entry ids are UUIDs, so an older build
-  /// takes the file for the marker of an entry it never has and leaves it alone. Kept, as entry markers are.
+  /// Notebook ids can differ between devices, so the marker names it by name. Kept, as entry markers are.
   static const _bookMarkerPrefix = 'notebook-';
 
-  Future<List<({String name, int at})>> _bookMarkers() async {
-    final out = <({String name, int at})>[];
+  Future<List<({String id, String name, int at})>> _bookMarkers() async {
+    final out = <({String id, String name, int at})>[];
     for (final f in await folder.list(_markerDir)) {
       final n = f.path.substring(_markerDir.length + 1);
       if (!n.startsWith(_bookMarkerPrefix) || !n.endsWith('.json') || n.contains('/')) continue;
       try {
         final j = jsonDecode(await folder.readText(f.path) ?? '');
-        if (j is Map && j['name'] is String && j['at'] is num) out.add((name: j['name'] as String, at: (j['at'] as num).toInt()));
+        if (j is Map && j['name'] is String && j['at'] is num) {
+          out.add((id: n.substring(_bookMarkerPrefix.length, n.length - 5), name: j['name'] as String, at: (j['at'] as num).toInt()));
+        }
       } catch (_) {
         // Half-written or not one: read again next time.
       }
@@ -570,23 +591,26 @@ class NotebookSyncCore {
     return out;
   }
 
-  /// The notebooks this device sent at its last sync (its own `.cache/notebooks.json`) that its store no longer has: deleted
-  /// here since. Each gets its marker. A notebook not read is not deleted: each one is looked up in the store first, and none is
-  /// marked when the list could not be read.
-  Future<void> _markDeletedBooks(List<Notebook> books) async {
-    List? sent;
+  /// The notebook definitions this device wrote at the end of its last pass.
+  Future<List<Map>> _previousBooks() async {
     try {
-      final t = await folder.readText('.cache/notebooks.json');
+      final t = await folder.readText(_booksFile);
       final j = t == null ? null : jsonDecode(t);
-      sent = j is Map ? j['notebooks'] as List? : null;
+      final list = j is Map ? j['notebooks'] : null;
+      return list is List ? list.whereType<Map>().toList() : const [];
     } catch (_) {
-      return;
+      return const [];
     }
+  }
+
+  /// Mark notebooks sent on the last pass that are now gone, checking the store in case the list read missed one.
+  Future<void> _markDeletedBooks(List<Notebook> books, List<Map> sent) async {
     final have = {for (final n in books) n.id};
-    for (final n in sent ?? const []) {
-      if (n is! Map || n['id'] is! String || n['def'] is! Map || (n['def'] as Map)['name'] is! String) continue;
+    for (final n in sent) {
+      if (n['id'] is! String || n['def'] is! Map || (n['def'] as Map)['name'] is! String) continue;
       final id = n['id'] as String;
-      final path = '$_markerDir/$_bookMarkerPrefix$id.json';
+      final markerId = _bookMarkerId(id);
+      final path = '$_markerDir/$_bookMarkerPrefix$markerId.json';
       if (have.contains(id) || await folder.exists(path) || await notebook.storedNotebook(id) != null) continue;
       final name = (n['def'] as Map)['name'] as String;
       // A notebook of that name here now was made after the delete (names are unique): the delete is dated before it, so the
@@ -595,18 +619,18 @@ class NotebookSyncCore {
       for (final x in books) {
         if (x.name == name && x.created <= at) at = x.created - 1;
       }
-      await folder.writeText(path, jsonEncode({'notebook': id, 'name': name, 'at': at}));
+      await folder.writeText(path, jsonEncode({'notebook': markerId, 'name': name, 'at': at}));
     }
   }
 
   /// Notebook markers here: the notebook of that name, made before the delete and synced here, goes once it holds no entries
   /// (its entries' own markers empty it). An entry edited or added after the delete keeps it, and so the notebook, as an edit
   /// keeps an entry; a notebook made after the delete is never touched. Returns the ids of the notebooks deleted.
-  Future<Set<String>> _applyBookMarkers(List<({String name, int at})> marks) async {
+  Future<Set<String>> _applyBookMarkers(List<({String id, String name, int at})> marks) async {
     final gone = <String>{};
     for (final m in marks) {
       final n = notebook.notebooks.where((x) => x.name == m.name).firstOrNull;
-      if (n == null || n.savedPlaces || n.created > m.at || !(includePrivate || !n.private || privateBooks.contains(n.id))) continue;
+      if (n == null || n.savedPlaces || n.created > m.at || !_bookIncluded(n)) continue;
       if ((await notebook.entries(n.id)).isNotEmpty) continue;
       try {
         await notebook.deleteNotebook(n.id);
@@ -616,6 +640,81 @@ class NotebookSyncCore {
       }
     }
     return gone;
+  }
+
+  // Older readers skip nested marker paths. The local definitions file stays hidden and still records what this device sent.
+  static const _bookRenameDir = '$_markerDir/notebook-renames';
+
+  // Peers can have different local ids for the same notebook. Once a marker links them, they update the same file.
+  String _bookMarkerId(String localId) => _seenBookRenames.entries.where((e) => e.value.localId == localId).firstOrNull?.key ?? localId;
+
+  Future<_BookRename?> _readBookRename(String path) async {
+    try {
+      final j = jsonDecode(await folder.readText(path) ?? '');
+      if (j is! Map || j['at'] is! int || j['before'] is! List || j['book'] is! Map) return null;
+      final book = j['book'] as Map;
+      final id = book['id'];
+      final def = book['def'];
+      if (id is! String || path != '$_bookRenameDir/$id.json' || def is! Map || def['name'] is! String) return null;
+      return _BookRename(j['at'] as int, (j['before'] as List).whereType<String>().toList(), book);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<void> _writeBookRenames(List<Notebook> books, List<Map> sent, Set<String> populated) async {
+    final previousNames = {for (final n in sent) if (n['def'] is Map) n['id']: (n['def'] as Map)['name']};
+    for (final n in books) {
+      final before = previousNames[n.id];
+      final current = notebook.notebook(n.id);
+      if (before is! String || before == n.name || current == null || current.name != n.name || !_bookIncluded(current)) continue;
+      final id = _bookMarkerId(n.id);
+      final path = '$_bookRenameDir/$id.json';
+      final prior = await _readBookRename(path);
+      // Populated notebooks already send the name in their entries. Keep an existing marker current if it was shared empty.
+      if (prior == null && !_seenBookRenames.containsKey(id) && populated.contains(n.id)) continue;
+      // Keep earlier names so a device that missed an intermediate rename can still find its copy.
+      final names = {before, ...?prior?.before}..remove(n.name);
+      final at = max(_now().millisecondsSinceEpoch, max(prior?.at ?? 0, _seenBookRenames[id]?.at ?? 0) + 1);
+      await folder.writeText(path, jsonEncode({'at': at, 'before': names.toList(), 'book': {..._bookJson(current), 'id': id}}));
+      _seenBookRenames[id] = (at: at, localId: n.id);
+    }
+  }
+
+  Future<void> _applyBookRenames(Map<String, Notebook> byName, List<({String id, String name, int at})> deletes) async {
+    final changes = <_BookRename>[];
+    for (final f in await folder.list(_bookRenameDir)) {
+      final change = await _readBookRename(f.path);
+      if (change != null && change.at > (_seenBookRenames[change.id]?.at ?? 0)) changes.add(change);
+    }
+    changes.sort((a, b) => a.at == b.at ? a.id.compareTo(b.id) : a.at.compareTo(b.at));
+    for (final change in changes) {
+      final knownId = _seenBookRenames[change.id]?.localId;
+      final sameId = notebook.notebook(knownId ?? change.id);
+      final home = knownId != null || (sameId != null && change.before.contains(sameId.name))
+          ? sameId
+          : change.before.map((name) => byName[name]).nonNulls.firstOrNull;
+      final name = change.name;
+      if (home?.name == name) {
+        _seenBookRenames[change.id] = (at: change.at, localId: home!.id);
+        continue;
+      }
+      final deleted = deletes.any((d) => d.id == change.id || (d.name == name && d.at >= change.at));
+      if ((home == null && (deleted || sameId != null)) || notebook.nameTaken(name, exceptId: home?.id) ||
+          (home != null && (!_bookIncluded(home) || home.created > change.at))) {
+        // Entry files might have introduced or renamed this notebook earlier in the pass.
+        final target = byName[name];
+        final localId = home == null && (sameId == null || sameId.id == target?.id) ? target?.id : knownId;
+        _seenBookRenames[change.id] = (at: change.at, localId: localId);
+        continue;
+      }
+      try {
+        final local = home == null ? await _saveSharedBook(name, byName, change.book) : await _renameBook(home, name, byName);
+        _seenBookRenames[change.id] = (at: change.at, localId: local.id);
+      } catch (e) {
+        _logError('Notebook sync: could not follow a notebook renamed on another device', error: e, detail: name);
+      }
+    }
   }
 
   /// How far apart two devices' clocks may be. An edit recorded here less than this before a delete marker's `at` counts as
@@ -666,11 +765,6 @@ class NotebookSyncCore {
     final have = byName[d.notebook];
     if (have != null) return have;
     final shared = await _sharedBook(d.notebook);
-    // The notebook may be here under another name (this device's `.cache/notebooks.json` is from its last sync: renamed since).
-    // The name and the rest of the definition come from that file; the fields and their property names stay as they are here
-    // (saveNotebook keeps an existing notebook's fields), so every value stays in its field and every file keeps its keys.
-    final sharedId = shared?['id'];
-    final renamed = sharedId is String && notebook.notebook(sharedId) != null;
     // No definition from this device's last sync, and the files say which built-in template the notebook was made from: made from
     // that template, with its fields, so every value lands in its field (the property names come from the labels, the same on both
     // devices). A template this build does not have is made as before.
@@ -685,17 +779,27 @@ class NotebookSyncCore {
       byName[made.name] = made;
       return made;
     }
+    return _saveSharedBook(d.notebook, byName, shared);
+  }
+
+  Future<Notebook> _saveSharedBook(String name, Map<String, Notebook> byName, Map? shared) async {
+    final sharedId = shared?['id'] as String?;
+    final existing = sharedId == null ? null : notebook.notebook(sharedId);
+    final newBook = existing == null ? shared : null;
     final made = await notebook.saveNotebook(
-      id: shared?['id'] as String?,
+      id: sharedId,
       template: (shared?['template'] as String?) ?? 'notes',
-      def: shared?['def'] is Map ? NotebookDef.fromJson(_withoutFids(shared!['def'] as Map)) : NotebookDef(name: d.notebook, fields: const [], sort: NotebookSort.recent),
+      def: shared?['def'] is Map ? NotebookDef.fromJson(_withoutFids(shared!['def'] as Map)) : NotebookDef(name: name, fields: const [], sort: NotebookSort.recent),
       private: shared?['private'] == true,
+      map: newBook?['map'] as bool?,
+      templateRef: newBook?['template_ref'] as String?,
     );
+    if (existing != null) byName.remove(existing.name);
     byName[made.name] = made;
     // The other device's property names, by label, so both write the same ones.
     final sharedProps = shared?['props'];
     final sharedFields = shared?['def'] is Map ? (shared!['def'] as Map)['fields'] as List? ?? const [] : const [];
-    if (sharedProps is Map && !renamed) {
+    if (sharedProps is Map && existing == null) {
       final byLabel = {for (final f in sharedFields) '${(f as Map)['label']}': sharedProps['${f['fid']}']};
       _props[made.id] = {
         for (final f in made.def.fields)
@@ -716,13 +820,18 @@ class NotebookSyncCore {
     final home = had == null ? null : notebook.notebook(had.notebookId);
     if (home == null || home.name == name) return;
     try {
-      final renamed = await notebook.saveNotebook(id: home.id, def: home.def.copyWith(name: name));
-      byName.removeWhere((_, n) => n.id == home.id);
-      byName[renamed.name] = renamed;
+      await _renameBook(home, name, byName);
     } catch (e) {
       // Not renamed (the store refused the name): the entry is read as before this change.
       _logError('Notebook sync: could not follow a notebook renamed on another device', error: e, detail: name);
     }
+  }
+
+  Future<Notebook> _renameBook(Notebook home, String name, Map<String, Notebook> byName) async {
+    final renamed = await notebook.saveNotebook(id: home.id, def: home.def.copyWith(name: name));
+    byName.remove(home.name);
+    byName[renamed.name] = renamed;
+    return renamed;
   }
 
   static Map _withoutFids(Map def) => {
@@ -743,7 +852,7 @@ class NotebookSyncCore {
   Future<Map<String, dynamic>?> _sharedBook(String name) async {
     if (_sharedBooks == null) {
       try {
-        final t = await folder.readText('.cache/notebooks.json');
+        final t = await folder.readText(_booksFile);
         final j = t == null ? null : jsonDecode(t);
         _sharedBooks = {for (final n in (j is Map ? j['notebooks'] as List? ?? const [] : const [])) '${(n as Map)['def']?['name']}': n};
       } catch (_) {
@@ -888,7 +997,6 @@ class NotebookSyncCore {
     final outside = await _scan(byName, newOutside, unreadable, cache: cache, candidates: kind == SyncKind.share ? null : candidates);
     _stopped.removeWhere((id) => !cache.containsKey(id));
     final marks = kind == SyncKind.share ? await _markers() : <String>{};
-    final bookMarks = kind == SyncKind.share ? await _bookMarkers() : const <({String name, int at})>[];
     // A Cache file removed outside is written back now (Obsidian and Logseq); a question kept from an older build is dropped.
     if (_ownFilesOnly) _conflicts = [for (final c in _conflicts) if (c.kind != ConflictKind.removedOutside) c];
     final open = {for (final c in _conflicts) c.entryId};
@@ -1085,27 +1193,32 @@ class NotebookSyncCore {
     }
     _conflicts = conflicts;
     r.conflicts = conflicts.length;
-    var gone = const <String>{};
     if (kind == SyncKind.share) {
-      // Before `.cache/notebooks.json` is written again: it says what was here at the last sync.
-      await _markDeletedBooks(books);
-      gone = await _applyBookMarkers(bookMarks);
+      final sent = await _previousBooks();
+      await _markDeletedBooks(books, sent);
+      final deletes = await _bookMarkers();
+      await _writeBookRenames(books, sent, {for (final c in cache.values) c.$1.id});
+      await _applyBookRenames(byName, deletes);
+      final gone = await _applyBookMarkers(deletes);
+      byName.removeWhere((_, n) => gone.contains(n.id));
     }
-    if (!_logseq) await _writeBooks([for (final n in books) if (!gone.contains(n.id)) n]);
+    if (!_logseq) await _writeBooks(kind == SyncKind.share ? byName.values : books);
     await _save();
     return r;
   }
 
   /// `.cache/notebooks.json`: each notebook's definition, so a device that does not have it yet makes it the same way.
-  Future<void> _writeBooks(List<Notebook> books) async {
-    final list = [
-      for (final n in books)
-        if (includePrivate || !n.private || privateBooks.contains(n.id))
-          {'id': n.id, 'template': n.template, 'def': n.def.toJson(), 'private': n.private, 'map': n.map, if (n.savedPlaces) 'saved_places': true, 'props': _fieldProps(n)},
-    ];
+  Future<void> _writeBooks(Iterable<Notebook> books) async {
+    final list = [for (final n in books) if (_bookIncluded(n)) _bookJson(n)];
     final text = '${const JsonEncoder.withIndent(' ').convert({'format': 'cache-notebooks', 'version': 1, 'notebooks': list})}\n';
-    if (await folder.readText('.cache/notebooks.json') != text) await folder.writeText('.cache/notebooks.json', text);
+    if (await folder.readText(_booksFile) != text) await folder.writeText(_booksFile, text);
   }
+
+  Map<String, dynamic> _bookJson(Notebook n) => {
+        'id': n.id, 'template': n.template, 'def': n.def.toJson(), 'private': n.private, 'map': n.map,
+        if (n.templateRef != null) 'template_ref': n.templateRef,
+        if (n.savedPlaces) 'saved_places': true, 'props': _fieldProps(n),
+      };
 
   static String _sha(String s) => sha256.convert(utf8.encode(s)).toString();
 

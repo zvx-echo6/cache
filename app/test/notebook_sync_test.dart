@@ -1503,6 +1503,99 @@ void main() {
 
     Future<NbEntry> entryOf(_Rig r, String nb, String title) async => (await r.nb.entries(nb)).firstWhere((e) => e.title == title);
 
+    test('an empty notebook rename updates the peer copy in place without any Markdown', () async {
+      final a = _Rig(SyncKind.share), b = _Rig(SyncKind.share);
+      await a.journal();
+      await b.journal();
+      await b.nb.saveNotebook(template: 'log', def: hikes.copyWith(name: 'Local log'));
+      final origin = await a.nb.saveNotebook(template: 'log', def: hikes);
+      final peer = await b.nb.saveNotebook(template: 'log', def: hikes);
+      expect(origin.id, isNot(peer.id));
+      await syncTo(a, b);
+
+      await a.nb.saveNotebook(id: origin.id, def: origin.def.copyWith(name: 'Trail log'));
+      await syncTo(a, b);
+      expect(a.folder.text.keys.where((p) => p.endsWith('.md')), isEmpty);
+      expect(b.nb.notebook(peer.id)?.name, 'Trail log');
+      expect(await b.nb.entries(peer.id), isEmpty);
+      expect(b.nb.notebooks.map((n) => n.name), unorderedEquals(['Journal', 'Local log', 'Trail log']));
+
+      await b.nb.saveNotebook(id: peer.id, def: peer.def);
+      await syncTo(b, a);
+      await a.engine.run();
+      expect(a.nb.notebook(origin.id)?.name, 'Hikes');
+      expect(b.folder.text.keys.where((p) => p.startsWith('_deleted/notebook-renames/')), hasLength(1));
+    });
+
+    test('an empty notebook rename supplies its definition to a peer that never received an entry', () async {
+      final a = _Rig(SyncKind.share), b = _Rig(SyncKind.share);
+      await a.journal();
+      await b.journal();
+      final book = await a.nb.saveNotebook(template: 'log', def: hikes);
+      await a.engine.run();
+
+      await a.nb.saveNotebook(id: book.id, def: book.def.copyWith(name: 'Trail log'));
+      await syncTo(a, b);
+      final received = b.nb.notebooks.singleWhere((n) => n.name == 'Trail log');
+      expect(received.def.fields.map((f) => f.label), ['Trail', 'Distance']);
+      expect(await b.nb.entries(received.id), isEmpty);
+    });
+
+    test('the rename marker stays current when a peer adds entries and renames the notebook again', () async {
+      final a = _Rig(SyncKind.share), b = _Rig(SyncKind.share), c = _Rig(SyncKind.share);
+      await a.journal();
+      await b.journal();
+      await c.journal();
+      final origin = await a.nb.saveNotebook(template: 'log', def: hikes);
+      await b.nb.saveNotebook(template: 'log', def: hikes.copyWith(name: 'Local log'));
+      final peer = await b.nb.saveNotebook(template: 'log', def: hikes);
+      await a.engine.run();
+      await a.nb.saveNotebook(id: origin.id, def: origin.def.copyWith(name: 'Trail log'));
+      await syncTo(a, b);
+
+      await b.nb.saveEntry(notebookId: peer.id, occurredAt: '2026-10-20T09:00:00-06:00', title: 'Ridge', values: {'f1': 'Ridge loop'});
+      await b.engine.run();
+      await b.nb.saveNotebook(id: peer.id, def: peer.def.copyWith(name: 'Trips'));
+      await syncTo(b, c);
+
+      expect(c.nb.notebooks.map((n) => n.name), unorderedEquals(['Journal', 'Trips']));
+      final book = c.nb.notebooks.singleWhere((n) => n.name == 'Trips');
+      expect((await c.nb.entries(book.id)).single.title, 'Ridge');
+    });
+
+    test('an older rename marker does not bring back a deleted notebook on a newly linked peer', () async {
+      final a = _Rig(SyncKind.share), b = _Rig(SyncKind.share);
+      await a.journal();
+      await b.journal();
+      final book = await a.nb.saveNotebook(template: 'log', def: hikes);
+      await a.engine.run();
+      await a.nb.saveNotebook(id: book.id, def: book.def.copyWith(name: 'Trips'));
+      await a.engine.run();
+      await a.nb.saveNotebook(id: book.id, def: book.def.copyWith(name: 'Trail log'));
+      await a.engine.run();
+
+      await a.nb.deleteNotebook(book.id);
+      await syncTo(a, b);
+      expect(b.nb.notebooks.map((n) => n.name), ['Journal']);
+    });
+
+    test('an excluded private notebook rename stays out of the share files and the peer', () async {
+      final a = _Rig(SyncKind.share, includePrivate: false), b = _Rig(SyncKind.share, includePrivate: false);
+      await a.journal();
+      await b.journal();
+      final book = await a.nb.saveNotebook(template: 'log', def: hikes, private: true);
+      final publicBook = await a.nb.saveNotebook(template: 'log', def: hikes.copyWith(name: 'Public trail log'));
+      await syncTo(a, b);
+
+      await a.nb.saveNotebook(id: book.id, def: book.def.copyWith(name: 'Private trail log'));
+      await a.nb.saveNotebook(id: publicBook.id, def: publicBook.def.copyWith(name: 'Private trips'), private: true);
+      await syncTo(a, b);
+      for (final name in ['Private trail log', 'Private trips']) {
+        expect([...a.folder.text.keys, ...a.folder.text.values], everyElement(isNot(contains(name))));
+      }
+      expect(b.nb.notebooks.map((n) => n.name), ['Journal']);
+    });
+
     test('R1: a notebook renamed on one device is renamed on the other, which keeps its fields and every value in its field', () async {
       final (a, b, ida, idb) = await twoDevices();
       final notebooksOnB = b.nb.notebooks.length;
