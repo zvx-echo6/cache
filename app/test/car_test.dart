@@ -21,6 +21,7 @@ import 'package:cache/nav/nav_geojson.dart';
 import 'package:cache/notebook/pin_image.dart' show PinStyle;
 import 'package:cache/nav/nav_backend.dart' show CoreMapBackend;
 import 'package:cache/nav/nav_state.dart';
+import 'package:cache/nav/route_choices.dart' show RouteChoiceOrigin;
 import 'package:cache/nav/speaker.dart';
 import 'package:cache/nav/ui/lane_strip.dart';
 import 'package:cache/nav/units.dart';
@@ -173,7 +174,8 @@ void main() {
     await settle();
     final p = choicePoint(1200);
     nav.setRoadEvents([RoadEvent(id: 'closure-test', source: RoadEventSource.event511, sourceId: 'test',
-      kind: RoadEventKind.closure, fullClosure: true, road: 'Main Road', line: const [],
+      kind: RoadEventKind.closure, fullClosure: true, road: 'Main Road',
+      line: [for (final east in [1160.0, 1240.0]) LL(p.lat, choicePoint(east).lon)],
       point: LL(p.lat, p.lon), fetchedAt: now)]);
     return active;
   }
@@ -894,6 +896,18 @@ void main() {
       bridge.dispose();
       maps.dispose();
       messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    test('alert capability alone cannot trigger a choice until car guidance is shown', () async {
+      await startChoiceTrip();
+      await fromCar('connected', {'on': true, 'routeChoiceAlerts': true});
+      expect(nav.routeChoice, isNull);
+      await fromCar('routeChoiceVisibility', {'visible': true});
+      await settle();
+      final offer = nav.routeChoice;
+      expect(offer?.origin, RouteChoiceOrigin.automatic);
+      await fromCar('routeChoiceVisibility', {'visible': false});
+      expect(nav.routeChoice, same(offer));
     });
 
     test('the shared choice block captures one revision and reconnect keeps its deadline', () async {

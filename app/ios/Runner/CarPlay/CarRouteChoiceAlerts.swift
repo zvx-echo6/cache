@@ -13,6 +13,7 @@ final class CarRouteChoiceAlerts {
   private var expiry: Timer?
   private var canTake = false
   private var dismissing = false
+  private var visible = true
 
   init(
     now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
@@ -34,7 +35,7 @@ final class CarRouteChoiceAlerts {
   }
 
   func refresh() {
-    guard !dismissing else { return }
+    guard visible, !dismissing else { return }
     let time = now()
     if let shown = shown {
       if shown != offer || time >= deadline { dismissShown() }
@@ -52,6 +53,17 @@ final class CarRouteChoiceAlerts {
     }
     expiry = timer
     RunLoop.main.add(timer, forMode: .common)
+  }
+
+  func setVisible(_ visible: Bool) {
+    guard visible != self.visible else { return }
+    self.visible = visible
+    if visible {
+      refresh()
+    } else {
+      lastToken = nil
+      if shown != nil && !dismissing { dismissShown() }
+    }
   }
 
   /// CarPlay dismisses the alert when either action is pressed.

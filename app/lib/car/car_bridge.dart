@@ -188,7 +188,7 @@ class CarBridge {
         final r = await _channel.invokeMethod<Object?>('hello');
         if (r is Map && r['connected'] == true) {
           _setConnected(true, sendScope: source);
-          nav.setCarRouteChoiceVisible(r['routeChoiceAlerts'] == true);
+          nav.setCarRouteChoiceVisible(r['routeChoiceVisible'] == true);
         }
       } on MissingPluginException catch (e) {
         _carFailure(span, e);
@@ -480,7 +480,7 @@ class CarBridge {
       'start' => DiagnosticSuboperation.carRequestStart,
       'stop' => DiagnosticSuboperation.carRequestStop,
       'navigateTo' => DiagnosticSuboperation.carRequestNavigate,
-      'connected' || 'extras' || 'snapshot' || 'style' || 'saved' || 'search' || 'selectRoute' || 'cancel' || 'voice' || 'answer' || 'autoDrive' || 'requestRouteChoice' || 'acceptRouteChoice' => null,
+      'connected' || 'extras' || 'snapshot' || 'style' || 'saved' || 'search' || 'selectRoute' || 'cancel' || 'voice' || 'answer' || 'autoDrive' || 'requestRouteChoice' || 'acceptRouteChoice' || 'routeChoiceVisibility' => null,
       _ => DiagnosticSuboperation.carRequestUnknown,
     };
     final span = operation == null ? null : _carSpan(recorder, operation);
@@ -493,7 +493,10 @@ class CarBridge {
         case 'connected':
           final on = a['on'] == true;
           _setConnected(on, sendScope: source);
-          nav.setCarRouteChoiceVisible(on && a['routeChoiceAlerts'] == true);
+          nav.setCarRouteChoiceVisible(on && a['routeChoiceVisible'] == true);
+          return null;
+        case 'routeChoiceVisibility':
+          nav.setCarRouteChoiceVisible(connected.value && a['visible'] == true);
           return null;
         case 'extras':
           // Received and unused: the phone's drive screen always shows the mini map and the elevation, whatever the car carries. The
@@ -795,7 +798,7 @@ const String kPromptNone = 'none';
 ///
 /// On an iPhone with its car screen attached the car side says how iOS wants the prompt given. For a short one it has played
 /// a tone itself; for that and for none the phone's voice says nothing. Any other answer, or none, and the prompt is spoken.
-class CarAwareSpeaker implements GuardedSpeaker {
+class CarAwareSpeaker implements GuardedSpeaker, TrackedSpeaker {
   CarAwareSpeaker(this.inner, {required this.car, this.diagnostics}) {
     final idle = inner;
     if (idle is IdleSpeaker) {
@@ -816,12 +819,19 @@ class CarAwareSpeaker implements GuardedSpeaker {
   Future<void>? _stopInFlight;
 
   @override
-  Future<void> speak(String text) => _speak(text);
+  Future<void> speak(String text) async {
+    await _speak(text);
+  }
 
   @override
-  Future<void> speakWhile(String text, bool Function() isCurrent) => _speak(text, isCurrent: isCurrent);
+  Future<void> speakWhile(String text, bool Function() isCurrent) async {
+    await _speak(text, isCurrent: isCurrent);
+  }
 
-  Future<void> _speak(String text, {bool Function()? isCurrent}) async {
+  @override
+  Future<bool> speakTracked(String text, {bool Function()? isCurrent}) => _speak(text, isCurrent: isCurrent, tracked: true);
+
+  Future<bool> _speak(String text, {bool Function()? isCurrent, bool tracked = false}) async {
     final epoch = _speechEpoch;
     bool live() => epoch == _speechEpoch && isCurrent?.call() != false;
     final recorder = diagnosticRecorder(diagnostics);
@@ -829,15 +839,15 @@ class CarAwareSpeaker implements GuardedSpeaker {
     final span = _carSpan(recorder, DiagnosticSuboperation.carSpeak);
     try {
       // Nothing to say: the car side is not asked, so it neither makes the audio session active nor plays a tone for it.
-      if (text.trim().isEmpty) return;
+      if (text.trim().isEmpty) return false;
       if (_stopInFlight case final pending?) await pending;
-      if (!live()) return;
+      if (!live()) return false;
       final bridge = car();
       String? how;
       try {
         how = await bridge?.prompt(text, sendScope: source);
       } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _carReason(e)); }
-      if (!live()) return;
+      if (!live()) return false;
       final silent = how == kPromptShort || how == kPromptNone;
       // What the car side answered, and where the phone app was (no words of the prompt: roads, places). Only with a car
       // attached.
@@ -845,9 +855,14 @@ class CarAwareSpeaker implements GuardedSpeaker {
         logInfo("Car prompts: the car side answered ${how ?? 'nothing'} with the app ${WidgetsBinding.instance.lifecycleState?.name ?? 'not started'}; "
             "the phone's voice ${silent ? 'stays silent' : 'speaks'}");
       }
-      if (silent) return;
+      if (silent) return false;
       final out = inner;
+      if (tracked) {
+        final spoken = await playTrackedSpeech(out, text, isCurrent: isCurrent == null ? null : live);
+        return spoken && epoch == _speechEpoch;
+      }
       await (out is GuardedSpeaker ? out.speakWhile(text, live) : out.speak(text));
+      return true;
     } catch (e) { _carFailure(span, e); rethrow; }
     finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }

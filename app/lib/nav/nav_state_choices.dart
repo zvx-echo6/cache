@@ -21,6 +21,7 @@ class _NavChoiceSession {
   bool visible = false;
   bool carVisible = false;
   bool get visibleOnAnySurface => visible || carVisible;
+  String? speakingToken;
   bool powerLimited = false;
   final Set<RouteChoiceSurface?> overview = {};
 
@@ -33,6 +34,7 @@ class _NavChoiceSession {
     checking = null;
     overview.clear();
     offer = null;
+    speakingToken = null;
     comparison = const [];
     applying = null;
     expiry?.cancel();
@@ -75,10 +77,18 @@ class _ChoiceRequest {
   final int events;
   final RouteChoiceOrigin origin;
   final RouteChoiceTrigger? trigger;
+  Map<String, Object> get incidents => trigger?.incidents ?? const {};
 }
 
 extension _NavRouteChoices on NavState {
   bool _invalidateChoice() => _choice.clear();
+
+  void _choiceSurfaceChanged() {
+    if (_disposed || !_choice.visibleOnAnySurface) return;
+    _checkChoiceOnFix(lastFix);
+    if (routeChoice != null && progress != null) _sayCallout(progress!);
+    _maybeCheckChoices();
+  }
 
   Object? get _currentChoiceData => (routeChoiceData?.call(), placesBuild?.call());
 
@@ -114,7 +124,7 @@ extension _NavRouteChoices on NavState {
     }
     final ahead = _aheadIndexes();
     return listEquals(ahead, _routeStops.skip(reached).toList()) &&
-        _routeStops.take(reached).every(_proximityPassedStops.contains);
+        _routeStops.take(reached).every(_confirmedPassedStops.contains);
   }
 
   bool _requestCurrent(_ChoiceRequest request, {bool requireFreshFix = true}) {
@@ -212,7 +222,7 @@ extension _NavRouteChoices on NavState {
 
   Future<void> _probeChoice(_ChoiceRequest request) async {
     var candidates = const <RouteChoiceOffer>[];
-    var success = false;
+    bool? success;
     if (!_requestCurrent(request)) {
       _choices.workerBusy = false;
     } else {
@@ -238,35 +248,39 @@ extension _NavRouteChoices on NavState {
           ),
         ).whenComplete(() => _choices.workerBusy = false).timeout(routeChoiceJobLimit);
         if (_requestCurrent(request) && _clock().difference(started) <= routeChoiceJobLimit) {
-          success = reply.ok || reply.errors.any((e) => e.code == 'no_choice');
           final latest = _choice.position!;
           final hasOverview = _choice.overview.isNotEmpty;
           final origin = hasOverview ? RouteChoiceOrigin.overview : request.origin;
           if (hasOverview || (origin == RouteChoiceOrigin.automatic && _choice.visibleOnAnySurface)) {
-            candidates = _choices
-                .evaluate(
-                  active: request.route,
-                  reply: reply,
-                  originPosition: request.position,
-                  latest: latest,
-                  origin: origin,
-                  requestKey: '${_choice.owner}:${request.epoch}:${request.revision}:${request.seq}',
-                  trigger: origin == RouteChoiceOrigin.automatic ? request.trigger : null,
-                  comparisonLimit: _choiceCandidateLimit,
-                )
-                .where((o) => _choices.current(o, latest, newerFix: lastFix))
-                .toList();
+            final evaluated = _choices.evaluate(
+              active: request.route,
+              reply: reply,
+              originPosition: request.position,
+              latest: latest,
+              origin: origin,
+              requestKey: '${_choice.owner}:${request.epoch}:${request.revision}:${request.seq}',
+              trigger: origin == RouteChoiceOrigin.automatic ? request.trigger : null,
+              comparisonLimit: _choiceCandidateLimit,
+            );
+            candidates = evaluated.where((o) => _choices.current(o, latest, newerFix: lastFix)).toList();
+            // A newer fix can invalidate every candidate before its own progress reply arrives.
+            if (evaluated.isEmpty || candidates.isNotEmpty) {
+              success = reply.ok || reply.errors.any((e) => e.code == 'no_choice');
+            }
           }
+        } else if (_requestCurrent(request)) {
+          success = false;
         }
       } catch (_) {
         // A probe is optional. Keep guidance along the current route.
+        success = false;
       }
     }
 
     if (!identical(_choice.request, request)) return;
     final current = _requestCurrent(request);
-    if (_requestCurrent(request, requireFreshFix: false)) {
-      _choices.finishCheck(origin: request.origin, success: success);
+    if (success != null && (success ? current : _requestCurrent(request, requireFreshFix: false))) {
+      _choices.finishCheck(origin: request.origin, success: success, incidents: request.incidents);
     }
     if (!current || candidates.isEmpty) {
       _invalidateChoice();
@@ -430,11 +444,9 @@ extension _NavRouteChoices on NavState {
       engine.carrySpokenStage(oldEngine, from: oldProgress.next!.index, to: validated.next!.index);
     }
     final now = _clock();
-    final lines = engine.update(validated, now: now, speedMps: speed);
-    for (final line in lines) {
-      _say(line);
-    }
-    if (voiceOn && lines.isEmpty) {
+    final turnDue = engine.turnPromptDue(validated, speed);
+    final turnQueued = _sayTurns(engine, validated, now, speed);
+    if (voiceOn && !turnDue && !turnQueued) {
       final confirm = 'Now via ${offer.road}.';
       final untilTurn = engine.secondsToNextPrompt(validated, speed);
       if (untilTurn == null || untilTurn >= voice.spokenLength(confirm).inMilliseconds / 1000 + VoiceScheduler.protectBefore.inSeconds) {
@@ -447,15 +459,21 @@ extension _NavRouteChoices on NavState {
   }
 
   void _sayCallout(MapProgress progress) {
+    if (_choice.speakingToken != null) return;
     final offer = routeChoice;
     final now = _clock();
     final proposal = _choiceVoice(offer);
     final extra = _engine?.calloutLine(progress, now: now, speedMps: _speedMps, routeChoice: proposal);
     if (extra == null) return;
-    if (offer != null && extra == proposal?.text) {
+    if (offer != null && proposal != null && extra == proposal.text) {
       final length = voice.spokenLength(extra);
+      _choice.speakingToken = offer.token;
       _say(extra, isCurrent: () => !_disposed && _choice.visibleOnAnySurface && routeChoice?.token == offer.token &&
-          !_clock().add(length).isAfter(offer.expiresAt));
+          !_clock().add(length).isAfter(offer.expiresAt), onResult: (spoken) {
+        if (_choice.speakingToken != offer.token) return;
+        _choice.speakingToken = null;
+        if (spoken) voice.extraPlaybackCompleted(proposal, _clock());
+      });
     } else {
       _say(extra);
     }

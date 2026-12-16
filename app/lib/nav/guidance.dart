@@ -133,6 +133,16 @@ class GuidanceEngine {
     return gap <= 0 ? 0 : gap / speedMps;
   }
 
+  bool turnPromptDue(MapProgress p, double? speedMps) {
+    final next = p.next;
+    if (next == null || !p.onRoute || p.arrived) return false;
+    final st = stages;
+    final pending = (_stage[next.index] ?? -1) + 1;
+    if (pending >= st.length) return false;
+    final tail = next.distanceM <= st.first ? tailFor(next, p) : null;
+    return next.distanceM <= _timedStages(next, p, speedMps, tail)[pending];
+  }
+
   /// The one extra line of its own to say now (hazards and callouts: later phases), or null.
   String? extraLine(List<VoiceExtra> candidates, MapProgress p, {DateTime? now, double? speedMps}) {
     final v = voice;
@@ -152,7 +162,8 @@ class GuidanceEngine {
       ?routeChoice,
     ];
     if (candidates.isEmpty) return null;
-    return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: alongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
+    return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: alongM,
+        secondsToTurnPrompt: secondsToNextPrompt(p, speedMps), awaitPlayback: routeChoice);
   }
 
   /// The controller has verified that these two maneuver indexes refer to the same turn.
@@ -225,7 +236,7 @@ class GuidanceEngine {
   }
 
   /// The prompts due for this update, in the order to say them. [now] and [speedMps] are for the voice layer (spacing, budget).
-  List<String> update(MapProgress p, {DateTime? now, double? speedMps}) {
+  List<String> update(MapProgress p, {DateTime? now, double? speedMps, void Function(String, void Function())? onTurnPrompt}) {
     final out = <String>[];
     if (p.arrived) {
       if (!_arrivedSaid) {
@@ -277,7 +288,12 @@ class GuidanceEngine {
     if (v == null || next.isOffroad) {
       if (!_isRepeat(next.index, plain, atIt)) {
         out.add(plain);
-        _spokenStage[next.index] = due;
+        void markSpoken() => _confirmStage(next.index, due);
+        if (onTurnPrompt == null) {
+          markSpoken();
+        } else {
+          onTurnPrompt(plain, markSpoken);
+        }
       }
       return out;
     }
@@ -316,16 +332,26 @@ class GuidanceEngine {
     );
     if (_isRepeat(next.index, line, atIt)) return out;
     out.add(line);
-    _spokenStage[next.index] = due;
-    if (atIt && tail != null && tail.immediate && !next.isArrival) {
+    final chained = atIt && tail != null && tail.immediate && !next.isArrival ? tail.nextIndex : null;
+    if (chained != null) {
       // The next maneuver is within about 150 m: this line said both ("Keep left, then immediately, keep left again, using the four
       // left lanes"), so it has no prompts of its own, and nothing else is said inside the spacing after the line.
-      _stage[tail.nextIndex] = st.length - 1;
-      _spokenStage[tail.nextIndex] = st.length - 1;
+      _stage[chained] = st.length - 1;
       _quietUntil = clock.add(v.spokenLength(line)).add(VoiceScheduler.protectBefore);
+    }
+    void markSpoken() {
+      _confirmStage(next.index, due);
+      if (chained != null) _confirmStage(chained, st.length - 1);
+    }
+    if (onTurnPrompt == null) {
+      markSpoken();
+    } else {
+      onTurnPrompt(line, markSpoken);
     }
     return out;
   }
+
+  void _confirmStage(int index, int stage) => _spokenStage.update(index, (old) => math.max(old, stage), ifAbsent: () => stage);
 
   final Map<int, String> _lastLine = {};
   DateTime? _quietUntil;

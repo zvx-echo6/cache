@@ -148,7 +148,34 @@ class CarSessionTest {
         for (alert in host.shown) alert.actions.single().onClickDelegate!!.sendClick(object : OnDoneCallback {})
         main.idle()
         assertEquals(host.shown.map { it.id }, host.dismissed)
-        assertEquals(listOf("stop"), asked)
+        assertEquals(listOf("stop"), asked.filter { it != "routeChoiceVisibility" })
+    }
+
+    @Test
+    fun aLiveOfferReturnsWhenTheGuidanceTemplateIsShownAgain() {
+        val host = alertHost(7)
+        val visibility = mutableListOf<Boolean>()
+        CarLink.dartForTests = { method, args, done ->
+            if (method == "routeChoiceVisibility") visibility += (args as Map<*, *>)["visible"] as Boolean
+            done(null)
+        }
+        start()
+        assertTrue(visibility.isEmpty())
+        push("trip", trip("guiding", guiding + ("routeChoice" to routeChoice("first"))))
+        val screen = screens.top as NavigationScreen
+        val main = shadowOf(Looper.getMainLooper())
+        templateOf(screen)
+        main.idle()
+        assertEquals(listOf(true), visibility)
+        val first = host.shown.single()
+        screen.openOverview()
+        main.idle()
+        assertEquals(listOf(true, false), visibility)
+        assertEquals(listOf(first.id), host.dismissed)
+        screens.pop()
+        main.idle()
+        assertEquals(listOf(true, false, true), visibility)
+        assertEquals(listOf(first.id, first.id), host.shown.map { it.id })
     }
 
     @Test
@@ -177,8 +204,7 @@ class CarSessionTest {
             val offer = routeChoice(status)
             val accepted = mutableListOf<Any?>()
             CarLink.dartForTests = { method, args, done ->
-                assertEquals("acceptRouteChoice", method)
-                accepted += args
+                if (method == "acceptRouteChoice") accepted += args
                 done(mapOf("status" to status))
             }
             push("trip", trip("guiding", guiding + ("routeChoice" to offer)))

@@ -68,15 +68,18 @@ void main() {
     Duration fetchedAgo = Duration.zero,
     int? startUnix,
     int? endUnix,
+    List<GeoPoint>? geometry,
   }) {
     final point = choicePoint(east, north);
+    final line = geometry ?? (kind == RoadEventKind.closure || full
+        ? [choicePoint(east - 40, north), choicePoint(east + 40, north)] : const []);
     return RoadEvent(
       id: id,
       source: RoadEventSource.event511,
       sourceId: 'test',
       kind: kind,
       road: 'Main Road',
-      line: const [],
+      line: [for (final p in line) LL(p.lat, p.lon)],
       point: LL(point.lat, point.lon),
       heading: heading,
       fullClosure: full,
@@ -323,7 +326,7 @@ void main() {
     );
     now = now.add(const Duration(seconds: 1));
     current = position(east: 200);
-    final trigger = (incidents: {'future'}, periodic: false);
+    final trigger = (incidents: {'future': 'event'}, periodic: false);
     expect(
       evaluate(candidate, trigger: trigger, originPosition: current, latest: current).single.eventId,
       'future',
@@ -343,7 +346,7 @@ void main() {
   });
 
   test('closure and crash ranking and the detour time caps', () {
-    final trigger = (incidents: {'closed', 'partial', 'crash'}, periodic: false);
+    final trigger = (incidents: {'closed': 'event', 'partial': 'event', 'crash': 'event'}, periodic: false);
     final closure = event('closed', 1200, full: true);
     final partial = event('partial', 1500);
     final crash = event('crash', 1800, kind: RoadEventKind.crash);
@@ -368,6 +371,27 @@ void main() {
     final offered = evaluate(bypass(), trigger: trigger).single;
     choices.replaceEvents([]);
     expect(choices.current(offered, position()), isFalse);
+  });
+
+  test('only a closure that runs along the route justifies an unlimited detour', () {
+    final long = bypass(time: 10000);
+    final crossStreet = event('crossing', 1200, full: true, heading: null,
+        geometry: [choicePoint(1200, -80), choicePoint(1200, 80)]);
+    final overpass = event('underpass', 1200, full: true, heading: null,
+        geometry: [choicePoint(1160, -40), choicePoint(1240, 40)]);
+    final along = event('along', 1200, full: true, heading: Heading.east,
+        geometry: [choicePoint(1250, 15), choicePoint(1150, 15)]);
+    final short = event('short', 1200, full: true, heading: null,
+        geometry: [choicePoint(1180), choicePoint(1220)]);
+    final point = event('point', 1200, full: true, heading: null, geometry: const []);
+    for (final unrelated in [crossStreet, overpass, short, point]) {
+      choices.replaceEvents([unrelated]);
+      final trigger = choices.beginAutomatic(active, position(), visible: true, simulated: false, powerLimited: false);
+      expect(trigger, isNull, reason: unrelated.id);
+      expect(evaluate(long, trigger: null), isEmpty, reason: unrelated.id);
+    }
+    choices.replaceEvents([along]);
+    expect(evaluate(long, trigger: null).single.eventId, 'along');
   });
 
   test('manual admission, outstanding worker and the 15 second boundary', () {
@@ -398,7 +422,9 @@ void main() {
     expect(begin(p: position(heading: null)), isNull);
     expect(begin(p: position(speed: 0)), isNull);
     expect(begin(p: position(age: const Duration(seconds: 6))), isNull);
-    expect(begin()!.incidents, {'report'});
+    final checked = begin()!.incidents;
+    expect(checked.keys, ['report']);
+    choices.finishCheck(origin: RouteChoiceOrigin.automatic, success: true, incidents: checked);
     choices.workerBusy = false;
     now = now.add(const Duration(seconds: 59));
     choices.replaceEvents([event('report', 1300)]);
@@ -407,7 +433,7 @@ void main() {
     choices.replaceEvents([event('report', 1200)]);
     expect(begin(), isNull, reason: 'a new fetch alone does not change the incident');
     choices.replaceEvents([event('report', 1300)]);
-    expect(begin()!.incidents, {'report'});
+    expect(begin()!.incidents.keys, ['report']);
     choices.finishCheck(origin: RouteChoiceOrigin.automatic, success: false);
     choices.workerBusy = false;
     choices.replaceEvents([event('report', 1400)]);
@@ -451,7 +477,7 @@ void main() {
 
   test('an incident triggers as it comes within 10 km, even under power pressure', () {
     active = choiceRoute(shape: [choicePoint(0), choicePoint(5000), choicePoint(20000)], durationS: 1800);
-    choices.replaceEvents([event('far', 11000)]);
+    choices.replaceEvents([event('far', 11040)]);
     RouteChoiceTrigger? begin(double east) => choices.beginAutomatic(
       active,
       position(east: east),
@@ -460,7 +486,7 @@ void main() {
       powerLimited: true,
     );
     expect(begin(999), isNull);
-    expect(begin(1001)!.incidents, {'far'});
+    expect(begin(1001)!.incidents.keys, ['far']);
   });
 
   test('an imminent turn defers automatic checks', () {
@@ -479,8 +505,8 @@ void main() {
     expect(
       choices
           .beginAutomatic(active, position(east: 325), visible: true, simulated: false, powerLimited: false)!
-          .incidents,
-      {'on the detour'},
+          .incidents.keys,
+      ['on the detour'],
     );
   });
 

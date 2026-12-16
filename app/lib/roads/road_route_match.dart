@@ -40,13 +40,16 @@ double _bearing(LL a, LL b) {
 }
 
 /// The events of [events] that are on [route], in the order they come along it. [now] is the clock.
-List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, DateTime now) {
+List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, DateTime now, {bool requireClosureOverlap = false}) {
   if (route.length < 2 || events.isEmpty) return const [];
   final line = [for (final p in route) LL(p.lat, p.lon)];
   final along = List<double>.filled(line.length, 0);
   for (var i = 1; i < line.length; i++) {
     along[i] = along[i - 1] + distanceM(line[i - 1], line[i]);
   }
+  final bearings = requireClosureOverlap
+      ? [for (var i = 1; i < line.length; i++) _bearing(line[i - 1], line[i])]
+      : const <double>[];
   // ~0.0005 degrees is 55 m: a segment farther than that from a sample cannot be within 30 m of it.
   const box = 0.0006;
   final out = <RouteHazard>[];
@@ -56,6 +59,10 @@ List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, D
     if (f == null || now.difference(f) > kHazardMaxAge) continue;
     final end = e.endUnix;
     if (end != null && end * 1000 < now.millisecondsSinceEpoch) continue;
+    if (requireClosureOverlap && (e.kind == RoadEventKind.closure || e.fullClosure)) {
+      out.addAll(_closureOverlaps(e, line, along, bearings));
+      continue;
+    }
     double? first, last;
     Heading? heading;
     for (final s in sampleLine(e.geometry, 10)) {
@@ -73,10 +80,7 @@ List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, D
       if (at < 0 || best > kHazardBufferM) continue;
       // The metres along: the segment's start plus how far the sample projects onto it.
       final a = line[at - 1], b = line[at];
-      final segM = along[at] - along[at - 1];
-      final da = distanceM(a, s), db = distanceM(b, s);
-      final t = segM <= 0 ? 0.0 : ((da * da - db * db + segM * segM) / (2 * segM * segM)).clamp(0.0, 1.0);
-      final m = along[at - 1] + segM * t;
+      final m = _projectAlong(s, a, b, along[at - 1], along[at]);
       if (first == null || m < first) {
         first = m;
         heading = headingOfBearing(_bearing(a, b));
@@ -89,4 +93,65 @@ List<RouteHazard> hazardsOnRoute(List<GeoPoint> route, List<RoadEvent> events, D
   }
   out.sort((a, b) => a.atM.compareTo(b.atM));
   return out;
+}
+
+double _projectAlong(LL sample, LL a, LL b, double start, double end) {
+  final segM = end - start;
+  if (segM <= 0) return start;
+  final da = distanceM(a, sample), db = distanceM(b, sample);
+  final t = ((da * da - db * db + segM * segM) / (2 * segM * segM)).clamp(0.0, 1.0);
+  return start + segM * t;
+}
+
+/// Route choices need continuous overlap. The feed may list the closure's points in either order.
+Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<double> along, List<double> bearings) sync* {
+  const stepM = 10.0;
+  const minimumM = 50.0;
+  double? first, last;
+  double? match(LL sample, double bearing) {
+    var best = kHazardBufferM;
+    double? at;
+    final latPad = kHazardBufferM / 110000;
+    final lonPad = latPad / math.max(0.00001, math.cos(sample.lat * math.pi / 180));
+    for (var i = 1; i < line.length; i++) {
+      final a = line[i - 1], b = line[i];
+      if (along[i] <= along[i - 1] ||
+          sample.lat < math.min(a.lat, b.lat) - latPad || sample.lat > math.max(a.lat, b.lat) + latPad ||
+          sample.lon < math.min(a.lon, b.lon) - lonPad || sample.lon > math.max(a.lon, b.lon) + lonPad) {
+        continue;
+      }
+      final axisDifference = ((bearings[i - 1] - bearing + 90) % 180 - 90).abs();
+      if (axisDifference > 30 || (event.heading != null && event.heading != headingOfBearing(bearings[i - 1]))) continue;
+      final offset = pointToSegmentM(sample, a, b);
+      if (offset > best) continue;
+      best = offset;
+      at = _projectAlong(sample, a, b, along[i - 1], along[i]);
+    }
+    return at;
+  }
+
+  RouteHazard? overlap() {
+    final a = first, b = last;
+    if (a == null || b == null || (a - b).abs() < minimumM) return null;
+    return RouteHazard(event: event, atM: math.min(a, b), endM: math.max(a, b));
+  }
+
+  for (var i = 1; i < event.geometry.length; i++) {
+    final a = event.geometry[i - 1], b = event.geometry[i];
+    final n = (distanceM(a, b) / stepM).ceil();
+    if (n == 0) continue;
+    final bearing = _bearing(a, b);
+    for (var j = 0; j <= n; j++) {
+      final t = j / n;
+      final at = match(LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t), bearing);
+      // Don't combine samples that jumped onto another pass of the route.
+      if (at == null || (last != null && (at - last).abs() > 3 * stepM)) {
+        if (overlap() case final run?) yield run;
+        first = null;
+      }
+      first ??= at;
+      last = at;
+    }
+  }
+  if (overlap() case final run?) yield run;
 }

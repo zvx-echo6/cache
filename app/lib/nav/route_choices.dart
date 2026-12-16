@@ -18,7 +18,7 @@ enum RouteChoiceReason { fullClosure, closure, crash, faster, other }
 
 enum RouteChoiceAcceptance { applied, stale, unavailable, busy }
 
-typedef RouteChoiceTrigger = ({Set<String> incidents, bool periodic});
+typedef RouteChoiceTrigger = ({Map<String, Object> incidents, bool periodic});
 
 class RouteChoicePolicy {
   const RouteChoicePolicy({
@@ -286,13 +286,13 @@ class RouteChoices {
     if (incidents.isEmpty && !periodic) return null;
     _automaticAt = now;
     workerBusy = true;
-    _checkedEvents.addAll(incidents);
     if (periodic) resetTravel();
-    return (incidents: incidents.keys.toSet(), periodic: periodic);
+    return (incidents: Map.unmodifiable(incidents), periodic: periodic);
   }
 
-  void finishCheck({required RouteChoiceOrigin origin, required bool success}) {
+  void finishCheck({required RouteChoiceOrigin origin, required bool success, Map<String, Object> incidents = const {}}) {
     if (success) {
+      _checkedEvents.addAll(incidents);
       _failures = 0;
       _backoffUntil = null;
     } else if (origin == RouteChoiceOrigin.automatic) {
@@ -388,7 +388,7 @@ class RouteChoices {
       var from = 0;
       for (final to in [...line.viaIndexes, line.route.points.length - 1]) {
         final offset = line.meters[from];
-        for (final h in hazardsOnRoute(line.route.points.sublist(from, to + 1), eligible, now)) {
+        for (final h in hazardsOnRoute(line.route.points.sublist(from, to + 1), eligible, now, requireClosureOverlap: true)) {
           matches.add(RouteHazard(event: h.event, atM: h.atM + offset, endM: h.endM + offset));
         }
         from = to;
@@ -446,7 +446,7 @@ class RouteChoices {
       final delta = remainingS - p.remainingS;
       final saving = math.min(p.remainingS, latest.leftS) - remainingS;
       final savesEnough = _savesEnough(saving, p.remainingS);
-      final hazard = _bypassed(branch, p, at.$2, trigger?.incidents);
+      final hazard = _bypassed(branch, p, at.$2, trigger?.incidents.keys);
       if (hazard == null && _hazardsPreventChoice(branch, p, at.$2)) continue;
       final reason = hazard == null ? null : _reason(hazard.event);
       if (!_timeAllowed(hazard?.event, delta: delta, saving: saving)) continue;
@@ -579,7 +579,7 @@ class RouteChoices {
     _Branch branch,
     MapProgress p,
     double candidateM,
-    Set<String>? eligible, {
+    Iterable<String>? eligible, {
     double? activeAlongM,
   }) {
     final active = _matches(branch.active).where((h) => h.atM > (activeAlongM ?? p.distanceAlongM)).toList();

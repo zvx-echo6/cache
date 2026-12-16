@@ -186,14 +186,14 @@ class NavState extends ChangeNotifier {
     _choice.visible = visible;
     _choice.powerLimited = powerLimited;
     // A guidance widget can report visibility while Flutter is laying it out.
-    scheduleMicrotask(_maybeCheckChoices);
+    scheduleMicrotask(_choiceSurfaceChanged);
   }
 
   /// The car can report a guidance surface that can act on an automatic offer.
   void setCarRouteChoiceVisible(bool visible) {
     if (_choice.carVisible == visible) return;
     _choice.carVisible = visible;
-    _maybeCheckChoices();
+    _choiceSurfaceChanged();
   }
 
   void _notifyChoice() => notifyListeners();
@@ -350,7 +350,7 @@ class NavState extends ChangeNotifier {
   /// The most stops a route has.
   static const int maxStops = 10;
   final Set<int> _passedStops = {};
-  final Set<int> _proximityPassedStops = {};
+  final Set<int> _confirmedPassedStops = {};
   bool _addingStop = false;
 
   /// The stops the route being followed goes through, in its order, as places in [stops]: the route's first stop is
@@ -453,7 +453,7 @@ class NavState extends ChangeNotifier {
     }
     final before = stops;
     final beforePassed = {..._passedStops};
-    final beforeProximity = {..._proximityPassedStops};
+    final beforeConfirmed = {..._confirmedPassedStops};
     final passed = [
       for (final (i, s) in stops.indexed)
         if (_passedStops.contains(i)) s,
@@ -465,7 +465,7 @@ class NavState extends ChangeNotifier {
     _passedStops
       ..clear()
       ..addAll([for (var i = 0; i < passed.length; i++) i]);
-    _proximityPassedStops
+    _confirmedPassedStops
       ..clear()
       ..addAll(_passedStops);
     final gen = ++_rerouteGen;
@@ -517,9 +517,9 @@ class NavState extends ChangeNotifier {
           _passedStops
             ..clear()
             ..addAll(beforePassed);
-          _proximityPassedStops
+          _confirmedPassedStops
             ..clear()
-            ..addAll(beforeProximity);
+            ..addAll(beforeConfirmed);
         }
         _addingStop = false;
         rerouting = false;
@@ -1168,7 +1168,7 @@ class NavState extends ChangeNotifier {
       _quietOpening = quietOpening;
       _lastReroute = null;
       _passedStops.clear();
-      _proximityPassedStops.clear();
+      _confirmedPassedStops.clear();
       _routeStops = _aheadIndexes();
       voice.reset();
       _voiceElevKey = null;
@@ -1340,9 +1340,9 @@ class NavState extends ChangeNotifier {
         if (_invalidateChoice()) notifyListeners();
         logInfo('Guidance: stop ${nextStop + 1} of ${stops.length} is passed (a fix within 100 m of it)');
       }
-      final nearStop = _routeStops.where((i) => i < stops.length && !_proximityPassedStops.contains(i)).firstOrNull;
+      final nearStop = _routeStops.where((i) => i < stops.length && !_confirmedPassedStops.contains(i)).firstOrNull;
       if (nearStop != null && _haversineM(f.lat, f.lon, stops[nearStop].lat, stops[nearStop].lon) < 100) {
-        _proximityPassedStops.add(nearStop);
+        _confirmedPassedStops.add(nearStop);
       }
     }
     _checkChoiceOnFix(f);
@@ -1391,10 +1391,12 @@ class NavState extends ChangeNotifier {
       // The stops the core has seen reached along this route are passed, so the list of stops ahead (the route panel, the
       // car's overview) and the route being followed are one list.
       for (var k = 0; !_addingStop && k < p.stopsReached && k < _routeStops.length; k++) {
-        if (_passedStops.add(_routeStops[k])) {
+        final stop = _routeStops[k];
+        _confirmedPassedStops.add(stop);
+        if (_passedStops.add(stop)) {
           _choices.nextLeg();
           _invalidateChoice();
-          logInfo('Guidance: stop ${_routeStops[k] + 1} of ${stops.length} is passed (reached along the route)');
+          logInfo('Guidance: stop ${stop + 1} of ${stops.length} is passed (reached along the route)');
         }
       }
       if (!_routeStarted) {
@@ -1412,9 +1414,7 @@ class NavState extends ChangeNotifier {
       if (!current()) return;
       voice.voiceOn = voiceOn;
       voice.level = voiceLevel?.call(r.mode) ?? VoiceLevel.landmarks;
-      for (final line in _engine!.update(p, now: _clock(), speedMps: _speedMps)) {
-        _say(line);
-      }
+      _sayTurns(_engine!, p, _clock(), _speedMps);
       // Road notes and callouts: at most one line of its own, after the turn prompts (which hold it back by their spacing).
       _sayCallout(p);
       if (p.arrived) {
@@ -1689,9 +1689,11 @@ class NavState extends ChangeNotifier {
 
   Future<void>? _stoppingSpeech;
   int _speechSequence = 0;
+  int _speechEpoch = 0;
 
   Future<void> _stopSpeech() {
     _speechSequence++;
+    _speechEpoch++;
     final pending = _stoppingSpeech;
     if (pending != null) return pending;
     late final Future<void> stop;
@@ -1701,13 +1703,42 @@ class NavState extends ChangeNotifier {
     return _stoppingSpeech = stop;
   }
 
-  void _say(String text, {bool Function()? isCurrent}) {
-    if (!voiceOn) return;
+  bool _sayTurns(GuidanceEngine engine, MapProgress progress, DateTime now, double? speed) {
+    (String, void Function())? turn;
+    final lines = engine.update(progress, now: now, speedMps: speed, onTurnPrompt: (line, confirm) => turn = (line, confirm));
+    for (final line in lines) {
+      final prompt = turn;
+      if (prompt != null && prompt.$1 == line) {
+        _say(line, onResult: (spoken) {
+          if (spoken) prompt.$2();
+        });
+      } else {
+        _say(line);
+      }
+    }
+    return lines.isNotEmpty;
+  }
+
+  void _say(String text, {bool Function()? isCurrent, void Function(bool)? onResult}) {
+    if (!voiceOn) {
+      onResult?.call(false);
+      return;
+    }
     final sequence = ++_speechSequence;
+    final epoch = _speechEpoch;
     final out = speaker;
     bool stillCurrent() => voiceOn && sequence == _speechSequence && isCurrent?.call() == true;
     Future<void> speak() async {
-      if (isCurrent == null) {
+      if (onResult != null) {
+        var spoken = false;
+        try {
+          spoken = await playTrackedSpeech(out, text, isCurrent: isCurrent == null ? null : stillCurrent);
+        } catch (_) {
+          // The playback receipt distinguishes a failed prompt from a spoken one.
+        } finally {
+          onResult(spoken && epoch == _speechEpoch);
+        }
+      } else if (isCurrent == null) {
         await out.speak(text);
       } else if (stillCurrent()) {
         await (out is GuardedSpeaker ? out.speakWhile(text, stillCurrent) : out.speak(text));
@@ -1721,8 +1752,9 @@ class NavState extends ChangeNotifier {
     }
     final revision = routePlanRevision;
     unawaited(pending.then((_) {
-      if (!_disposed && !_ending && voiceOn && revision == routePlanRevision) return speak();
-    }, onError: (Object _) {}));
+      if (!_disposed && !_ending && voiceOn && revision == routePlanRevision && epoch == _speechEpoch) return speak();
+      onResult?.call(false);
+    }, onError: (Object _) => onResult?.call(false)));
   }
 
   void toggleVoice() {
@@ -1802,7 +1834,7 @@ class NavState extends ChangeNotifier {
       // What was passed belongs to the drive that is over: the next route's stops are all ahead (a stale mark hid the stop
       // added to the next route from the car's route screen).
       _passedStops.clear();
-      _proximityPassedStops.clear();
+      _confirmedPassedStops.clear();
       _routeStops = const [];
       if (_simulated) {
         // A simulated drive's fixes went to the location service as guidance fixes do ([_onFix]), so its last point was left

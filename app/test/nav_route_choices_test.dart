@@ -6,6 +6,7 @@ import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/route_choices.dart';
+import 'package:cache/nav/speaker.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/nav/voice_guidance/voice_level.dart';
 import 'package:cache/roads/road_event.dart';
@@ -33,8 +34,8 @@ class _NoSource implements PositionSource {
   Future<void> openLocationSettings() async {}
 }
 
-MapPlace _place(String id, double east) {
-  final point = choicePoint(east);
+MapPlace _place(String id, double east, {double north = 0}) {
+  final point = choicePoint(east, north);
   return MapPlace(
     id: id,
     type: 'place',
@@ -48,6 +49,19 @@ MapPlace _place(String id, double east) {
 }
 
 Future<void> _flush() => Future<void>.delayed(Duration.zero);
+
+class _TestSpeaker extends FakeSpeaker implements TrackedSpeaker {
+  Future<bool> Function(String, bool Function()?)? track;
+
+  @override
+  Future<bool> speakTracked(String text, {bool Function()? isCurrent}) async {
+    final override = track;
+    if (override != null) return override(text, isCurrent);
+    if (isCurrent?.call() == false) return false;
+    await speak(text);
+    return true;
+  }
+}
 
 class _Trip {
   _Trip({
@@ -84,7 +98,7 @@ class _Trip {
   late final NavState nav;
   final backend = FakeBackend();
   final gps = FakeNavPosition();
-  final speaker = FakeSpeaker();
+  final speaker = _TestSpeaker();
   VoiceLevel voiceDetail = VoiceLevel.landmarks;
   final follows = <FollowMode>[];
   final dataChanges = ChangeNotifier();
@@ -150,16 +164,16 @@ class _Trip {
     dataChanges.notifyListeners();
   }
 
-  RoadEvent closure({double east = 1200}) {
+  RoadEvent closure({double east = 1200, String id = 'closure'}) {
     final p = choicePoint(east);
     return RoadEvent(
-      id: 'closure',
+      id: id,
       source: RoadEventSource.event511,
       sourceId: 'test',
       kind: RoadEventKind.closure,
       fullClosure: true,
       road: 'Main Road',
-      line: const [],
+      line: [for (final e in [east - 40, east + 40]) LL(p.lat, choicePoint(e).lon)],
       point: LL(p.lat, p.lon),
       fetchedAt: now,
     );
@@ -492,16 +506,18 @@ void main() {
       await t.send(gpsFirst ? 2180 : 20);
       validation.complete(choiceProgress(offered.snapshot, choicePoint(0)));
       expect(await applying, RouteChoiceAcceptance.stale);
-      await t.send(gpsFirst ? 2180 : 20, step: const Duration(seconds: 16));
-      expect(await t.nav.requestRouteChoice(), isEmpty, reason: 'GPS and the core disagree on the next stop');
-      expect(t.backend.driveChoices.where((b) => b), hasLength(1));
+      if (gpsFirst) {
+        await t.send(2180, step: const Duration(seconds: 16));
+        expect(await t.nav.requestRouteChoice(), isEmpty, reason: 'the core still routes to the stop GPS marked passed');
+        expect(t.backend.driveChoices.where((b) => b), hasLength(1));
+      }
       expect(t.nav.route, same(t.active));
     }
   });
 
-  test('adoption keeps passed stops passed and maps the remaining vias to local numbers', () async {
+  test('the core can pass a stop pinned 150 m from its snap and adoption keeps it passed', () async {
     final t = await trip();
-    final a = _place('A', 200), b = _place('B', 2200), c = _place('C', 3100);
+    final a = _place('A', 200, north: 150), b = _place('B', 2200), c = _place('C', 3100);
     t.active = choiceRoute(
       id: 'shared-id',
       shape: [
@@ -534,6 +550,7 @@ void main() {
         choiceProgress(r, at, stopsReached: r.routeId == t.active.routeId && at.lon >= a.lon ? 1 : 0);
     await t.start(stops: [a, b, c]);
     await t.send(220, step: const Duration(seconds: 22));
+    expect(t.nav.stopsAhead, [b, c]);
     final offered = await t.offer();
     expect(t.backend.vias.last.map((v) => v['id']), ['B', 'C']);
     expect(await t.nav.acceptRouteChoice(offered.token), RouteChoiceAcceptance.applied);
@@ -674,6 +691,50 @@ void main() {
     expect(t.nav.route, same(t.active));
   });
 
+  for (final discardedBy in ['timeout', 'throw', 'event revision', 'invisible surfaces', 'stop change', 'reroute']) {
+    test('the same closure can be offered after $discardedBy discards the probe', () async {
+      final t = await trip(automatic: true);
+      await t.start();
+      final gate = Completer<MapRoute>();
+      t.probe = () => gate.future;
+      t.nav.setCarRouteChoiceVisible(true);
+      final closure = t.closure();
+      t.nav.setRoadEvents([closure]);
+      expect(t.nav.routeChoiceState, RouteChoiceState.checking);
+      var retryAfter = const Duration(minutes: 1, seconds: 1);
+      switch (discardedBy) {
+        case 'timeout':
+          await Future<void>.delayed(routeChoiceJobLimit + const Duration(milliseconds: 30));
+          retryAfter = const Duration(minutes: 10, seconds: 1);
+        case 'throw':
+          gate.completeError(StateError('probe failed'));
+          retryAfter = const Duration(minutes: 10, seconds: 1);
+        case 'event revision':
+          t.nav.setRoadEvents([closure, t.closure(east: 1900, id: 'other')]);
+        case 'invisible surfaces':
+          t.nav.setCarRouteChoiceVisible(false);
+        case 'stop change':
+          t.regular = () => MapRoute.fromJson({'ok': false, 'errors': [{'code': 'no_route'}]});
+          expect(await t.nav.addStopWhileGuiding(_place('new stop', 2200)), isFalse);
+        case 'reroute':
+          final replacement = choiceRoute(id: 'replacement');
+          t.regular = () => replacement;
+          t.progress = (r, at) => choiceProgress(r, at, offRoute: r == t.active);
+          await t.send(10);
+          expect(t.nav.route, same(replacement));
+      }
+      if (!gate.isCompleted) gate.complete(t.reply);
+      await _flush();
+      expect(t.nav.routeChoice, isNull);
+      t.probe = null;
+      t.nav.setCarRouteChoiceVisible(true);
+      await t.send(25, step: retryAfter);
+      await t.send(33);
+      expect(t.nav.routeChoice?.eventId, 'closure');
+      expect(t.backend.driveChoices.where((b) => b), hasLength(2));
+    });
+  }
+
   test('overview can join an automatic probe without making an unsolicited offer', () async {
     final t = await trip(automatic: true);
     await t.start();
@@ -740,24 +801,98 @@ void main() {
     }
   });
 
-  test('the shared upcoming turn keeps its spoken stage using the route geometry', () async {
-    final t = await trip();
-    final shared = [choicePoint(0), choicePoint(500), choicePoint(1600)];
-    t.active = choiceRoute(shape: [...shared, choicePoint(3200), choicePoint(4000)]);
-    final alternate = choiceRoute(id: 'probe', road: 'Bypass Road', durationS: 650, detour: true,
-      shape: [...shared, choicePoint(1600, 100), choicePoint(3200, 100), choicePoint(3200), choicePoint(4000)]);
-    final steps = List<Map<String, dynamic>>.from(alternate.raw['maneuvers'] as List);
-    steps[1] = {...steps[1],
-      'street_names': ['Main Road'], 'type': 'continue', 'instruction': 'Follow Main Road'};
-    steps[2] = {...steps[2], 'type': 'left'};
-    t.reply = MapRoute.fromJson({...alternate.raw, 'maneuvers': steps});
+  for (final interrupted in [false, true]) {
+    test('a shared turn ${interrupted ? 'repeats when interrupted' : 'keeps its completed stage'}', () async {
+      final t = await trip();
+      final playback = Completer<bool>();
+      if (interrupted) {
+        t.speaker.track = (text, _) {
+          t.speaker.said.add(text);
+          return playback.future;
+        };
+      }
+      final shared = [choicePoint(0), choicePoint(500), choicePoint(1600)];
+      t.active = choiceRoute(shape: [...shared, choicePoint(3200), choicePoint(4000)]);
+      final alternate = choiceRoute(id: 'probe', road: 'Bypass Road', durationS: 650, detour: true,
+        shape: [...shared, choicePoint(1600, 100), choicePoint(3200, 100), choicePoint(3200), choicePoint(4000)]);
+      final steps = List<Map<String, dynamic>>.from(alternate.raw['maneuvers'] as List);
+      steps[1] = {...steps[1],
+        'street_names': ['Main Road'], 'type': 'continue', 'instruction': 'Follow Main Road'};
+      steps[2] = {...steps[2], 'type': 'left'};
+      t.reply = MapRoute.fromJson({...alternate.raw, 'maneuvers': steps});
+      await t.start();
+      final offer = await t.offer();
+      expect(t.speaker.said, contains(contains('follow Main Road')));
+      t.speaker.said.clear();
+      t.speaker.track = null;
+      expect(await t.nav.acceptRouteChoice(offer.token), RouteChoiceAcceptance.applied);
+      if (interrupted) playback.complete(false);
+      await _flush();
+      expect(t.speaker.said, interrupted ? [contains('follow Main Road')] : ['Now via Bypass Road.']);
+    });
+  }
+
+  test('a car-hidden queued offer is dropped and retries when its guidance template returns', () async {
+    final t = await trip(automatic: true);
     await t.start();
-    final offer = await t.offer();
-    expect(t.speaker.said, contains(contains('follow Main Road')));
-    t.speaker.said.clear();
-    expect(await t.nav.acceptRouteChoice(offer.token), RouteChoiceAcceptance.applied);
+    await t.send(40, step: const Duration(seconds: 14));
+    t.nav.setRoadEvents([t.closure()]);
+    expect(t.nav.routeChoice, isNull);
+    final audio = Completer<void>();
+    var attempts = 0;
+    t.speaker.track = (text, isCurrent) async {
+      if (text.contains('Bypass Road') && ++attempts == 1) await audio.future;
+      if (isCurrent?.call() == false) return false;
+      await t.speaker.speak(text);
+      return true;
+    };
+    t.nav.setCarRouteChoiceVisible(true);
     await _flush();
-    expect(t.speaker.said, ['Now via Bypass Road.']);
+    final offer = t.nav.routeChoice;
+    expect(offer, isNotNull);
+    expect(attempts, 1);
+    t.nav.setCarRouteChoiceVisible(false);
+    audio.complete();
+    await _flush();
+    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), isEmpty);
+    t.nav.setCarRouteChoiceVisible(true);
+    await _flush();
+    expect(t.nav.routeChoice, same(offer));
+    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), hasLength(1));
+  });
+
+  test('a queued offer invalidated by a newer turn can still speak while it is live', () async {
+    final t = await trip(automatic: true);
+    await t.start();
+    await t.send(40, step: const Duration(seconds: 14));
+    final audio = Completer<void>();
+    bool? firstCouldPlay;
+    var attempts = 0;
+    t.speaker.track = (text, isCurrent) async {
+      if (text.contains('Bypass Road') && ++attempts == 1) {
+        await audio.future;
+        firstCouldPlay = isCurrent?.call();
+        if (firstCouldPlay == false) return false;
+      }
+      await t.speaker.speak(text);
+      return true;
+    };
+    t.nav.setRouteChoiceEnvironment(visible: true);
+    t.nav.setRoadEvents([t.closure()]);
+    await _flush();
+    expect(attempts, 1);
+    final offer = t.nav.routeChoice;
+    t.progress = (r, at) => choiceProgress(r, at, nextDistanceM: 280);
+    await t.send(43);
+    audio.complete();
+    await _flush();
+    expect(firstCouldPlay, isFalse);
+    t.progress = null;
+    await t.send(53, step: const Duration(seconds: 4));
+    await t.send(62, step: const Duration(seconds: 4));
+    expect(t.nav.routeChoice, same(offer));
+    expect(attempts, 2);
+    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), hasLength(1));
   });
 
   test('a visible automatic offer speaks once at Landmarks and remains visual at Directions only or muted', () async {

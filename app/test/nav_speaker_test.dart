@@ -74,6 +74,34 @@ void main() {
     expect(tts.events.where((e) => e.startsWith('speak:') || e == 'stop'), ['stop', 'speak:New turn']);
   });
 
+  test('tracked TTS reports playback completion and a stop separately', () async {
+    final tts = RecordingTts();
+    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
+    await speaker.speak('Opening');
+    final first = speaker.speakTracked('Left turn');
+    await Future<void>.delayed(Duration.zero);
+    tts.completionHandler!(); // Opening.
+    tts.completionHandler!(); // Left turn.
+    expect(await first, isTrue);
+    final second = speaker.speakTracked('Right turn');
+    await Future<void>.delayed(Duration.zero);
+    await speaker.stop();
+    expect(await second, isFalse);
+  });
+
+  test('a tracked offer is checked again before it enters the system TTS queue', () async {
+    final tts = RecordingTts();
+    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);
+    await speaker.speak('Opening');
+    var visible = true;
+    final offer = speaker.speakTracked('Route offer', isCurrent: () => visible);
+    await Future<void>.delayed(Duration.zero);
+    visible = false;
+    tts.completionHandler!();
+    expect(await offer, isFalse);
+    expect(tts.events, isNot(contains('speak:Route offer')));
+  });
+
   group('another app took the audio: the voice is cleared before the next prompt, only when it has stopped moving', () {
     late DateTime now;
     late RecordingTts tts;

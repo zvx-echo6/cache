@@ -356,6 +356,7 @@ MapProgress choiceProgress(
   bool offRoute = false,
   bool arrived = false,
   double? alongM,
+  double? nextDistanceM,
   DateTime? eta,
 }) {
   final points = route.points;
@@ -395,6 +396,6 @@ MapProgress choiceProgress(
       'eta': ?eta?.toIso8601String()},
     'current': raw[math.max(0, i)],
     if (i + 1 < raw.length)
-      'next': {...raw[i + 1], 'distance_m': meters[maneuvers[i + 1].beginIndex] - along},
+      'next': {...raw[i + 1], 'distance_m': nextDistanceM ?? meters[maneuvers[i + 1].beginIndex] - along},
   });
 }

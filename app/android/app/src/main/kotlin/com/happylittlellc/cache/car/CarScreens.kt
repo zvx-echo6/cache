@@ -403,6 +403,7 @@ class RoutePreviewScreen(carContext: CarContext, map: CarMapRenderer, private va
 /** Turn by turn: the phone's guidance, with End route, Route overview and the voice switch. */
 class NavigationScreen(carContext: CarContext, map: CarMapRenderer) : TripScreen(carContext, map) {
     internal var alerts: RouteChoiceAlerts? = null
+    private var templateBuilt = false
     private var alertTemplateReady = false
     private val main = Handler(Looper.getMainLooper())
 
@@ -447,16 +448,24 @@ class NavigationScreen(carContext: CarContext, map: CarMapRenderer) : TripScreen
             else -> b.setNavigationInfo(CarModels.routingInfo(t) { CarIcons.maneuver(it) })
         }
         if (!t.arrived) CarModels.travelEstimate(t)?.let { b.setDestinationTravelEstimate(it) }
-        if (!alertTemplateReady && alerts != null) {
-            // Let the host receive this NavigationTemplate before asking it to show an alert on it.
-            main.post {
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && screenManager.top === this) {
-                    alertTemplateReady = true
-                    alerts?.update(CarLink.trip.routeChoice)
-                }
+        return b.build().also {
+            templateBuilt = true
+            showAlertsOnTemplate()
+        }
+    }
+
+    override fun onShown() = showAlertsOnTemplate()
+
+    private fun showAlertsOnTemplate() {
+        if (!templateBuilt || alertTemplateReady || alerts == null) return
+        // Let the host receive the template before asking it to show an alert.
+        main.post {
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && screenManager.top === this) {
+                alertTemplateReady = true
+                alerts?.update(CarLink.trip.routeChoice)
+                CarLink.setRouteChoiceVisible(true)
             }
         }
-        return b.build()
     }
 
     override fun onTrip(trip: CarTrip) {
@@ -466,7 +475,8 @@ class NavigationScreen(carContext: CarContext, map: CarMapRenderer) : TripScreen
 
     override fun onHidden() {
         alertTemplateReady = false
-        alerts?.clear()
+        CarLink.setRouteChoiceVisible(false)
+        alerts?.hide()
     }
 
     // End route: over on the car at once, and the phone is asked to end its guidance.

@@ -51,6 +51,11 @@ internal class RouteChoiceAlerts(
         }
     }
 
+    fun hide() {
+        clear()
+        lastToken = null
+    }
+
     fun clear() {
         val choice = shown ?: return
         forget(choice)

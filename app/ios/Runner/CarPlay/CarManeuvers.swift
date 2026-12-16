@@ -59,6 +59,8 @@ final class CarGuidance: CarLinkListener {
   /// End route was pressed, or the car took guidance over: the phone's trip is not shown again until it has stopped guiding.
   private var stopping = false
   private var routeChoiceAlert: CPNavigationAlert?
+  private var guidanceTemplateVisible = false
+  private weak var blockingAlert: CPNavigationAlert?
   private lazy var routeChoiceAlerts = CarRouteChoiceAlerts(
     present: { [weak self] choice, duration in self?.presentRouteChoice(choice, duration: duration) ?? false },
     dismiss: { [weak self] in self?.dismissRouteChoice() },
@@ -79,7 +81,19 @@ final class CarGuidance: CarLinkListener {
 
   init(mapTemplate: CPMapTemplate) {
     self.mapTemplate = mapTemplate
+    routeChoiceAlerts.setVisible(false)
     CarLink.shared.addListener(self)
+  }
+
+  func setGuidanceTemplateVisible(_ visible: Bool) {
+    guidanceTemplateVisible = visible
+    updateRouteChoiceVisibility()
+  }
+
+  private func updateRouteChoiceVisibility() {
+    let visible = guiding && guidanceTemplateVisible
+    routeChoiceAlerts.setVisible(visible)
+    CarLink.shared.setRouteChoiceVisible(visible && blockingAlert == nil)
   }
 
   /// The car has gone. The phone keeps guiding.
@@ -211,6 +225,12 @@ final class CarGuidance: CarLinkListener {
     return true
   }
 
+  func routeChoiceAlertWillShow(_ alert: CPNavigationAlert) {
+    guard routeChoiceAlert !== alert else { return }
+    blockingAlert = alert
+    updateRouteChoiceVisibility()
+  }
+
   private func dismissRouteChoice() {
     guard let alert = routeChoiceAlert else { return }
     guard let map = mapTemplate, map.currentNavigationAlert === alert else {
@@ -224,7 +244,12 @@ final class CarGuidance: CarLinkListener {
 
   func routeChoiceAlertDidDismiss(_ alert: CPNavigationAlert) {
     guard routeChoiceAlert === alert else {
-      routeChoiceAlerts.refresh()
+      if blockingAlert === alert { blockingAlert = nil }
+      // Wait until the template clears currentNavigationAlert after the delegate call.
+      DispatchQueue.main.async { [weak self] in
+        self?.routeChoiceAlerts.refresh()
+        self?.updateRouteChoiceVisibility()
+      }
       return
     }
     routeChoiceAlert = nil
@@ -270,6 +295,7 @@ final class CarGuidance: CarLinkListener {
     wasArrived = false
     voiceOn = t.voiceOn
     guiding = true
+    updateRouteChoiceVisibility()
     Self.log.info("car guidance: began")
     onChanged?()
   }
@@ -300,6 +326,7 @@ final class CarGuidance: CarLinkListener {
     }
     if guiding {
       guiding = false
+      updateRouteChoiceVisibility()
       onChanged?()
     }
   }

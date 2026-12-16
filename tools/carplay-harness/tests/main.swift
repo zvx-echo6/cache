@@ -153,8 +153,7 @@ func checkRouteChoiceAlerts(_ fixture: [String: Any]) {
   alerts.update(first)
   check(shown.isEmpty, "an existing navigation alert blocks presentation")
   hostDismissed()
-  alerts.update(first)
-  check(shown == [first] && durations == [10], "the token is shown once and capped at ten seconds")
+  check(shown == [first] && durations == [10], "dismissal retries a blocked live offer, capped at ten seconds")
   alerts.update(replacement)
   alerts.choose(first, take: true)
   check(accepted.isEmpty && dismissals == 1 && shown == [first], "replacement blocks stale presses and waits for dismissal")
@@ -188,6 +187,14 @@ func checkRouteChoiceAlerts(_ fixture: [String: Any]) {
   if let ended = active { alerts.choose(ended, take: true) }
   hostDismissed()
   check(dismissals == 3 && shown.count == 5 && accepted == [replacement], "clearing guidance dismisses and invalidates the alert")
+
+  let returning = choice("returning", revision: 12, expiresAt: first.expiresAt + 15_000)
+  alerts.update(returning)
+  alerts.setVisible(false)
+  hostDismissed()
+  check(dismissals == 4 && shown.count == 6, "hiding guidance dismisses the alert and keeps it hidden")
+  alerts.setVisible(true)
+  check(shown.count == 7 && shown.last == returning, "returning to guidance presents the same live token")
 }
 
 checkRouteChoiceAlerts(choiceBlock)

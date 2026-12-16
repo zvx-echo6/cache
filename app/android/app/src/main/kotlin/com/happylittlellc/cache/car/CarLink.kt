@@ -48,6 +48,7 @@ object CarLink {
         private set
     internal var routeChoiceAlerts = false
         private set
+    private var routeChoiceVisible = false
 
     var trip: CarTrip = CarTrip.EMPTY
         private set
@@ -90,6 +91,7 @@ object CarLink {
     fun setCarConnected(on: Boolean, supportsRouteChoiceAlerts: Boolean = false) {
         carConnected = on
         routeChoiceAlerts = on && supportsRouteChoiceAlerts
+        if (!routeChoiceAlerts) routeChoiceVisible = false
         if (!on) {
             stopping = false
             trip = CarTrip.EMPTY
@@ -103,6 +105,14 @@ object CarLink {
     private fun connectionState(key: String) = buildMap {
         put(key, carConnected)
         if (routeChoiceAlerts) put("routeChoiceAlerts", true)
+        if (routeChoiceVisible) put("routeChoiceVisible", true)
+    }
+
+    internal fun setRouteChoiceVisible(shown: Boolean) {
+        val visible = shown && routeChoiceAlerts
+        if (visible == routeChoiceVisible) return
+        routeChoiceVisible = visible
+        call("routeChoiceVisibility", mapOf("visible" to visible))
     }
 
     /**
@@ -245,6 +255,7 @@ object CarLink {
         CarPins.clear()
         carConnected = false
         routeChoiceAlerts = false
+        routeChoiceVisible = false
         stopping = false
         dartReady = false
         channel = null

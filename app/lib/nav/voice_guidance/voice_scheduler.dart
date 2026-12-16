@@ -512,7 +512,7 @@ class VoiceScheduler {
   /// The one extra line to say now, or null. [secondsToTurnPrompt] is how long until the next turn prompt is due at this
   /// speed (null: not coming up). At most one line per call; a late note is dropped; a note over the pace budget waits (and is
   /// dropped when it gets late); hazards (rank 2 and above) are outside the budget.
-  String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt}) {
+  String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt, VoiceExtra? awaitPlayback}) {
     if (!voiceOn) return null;
     final live = <VoiceExtra>[];
     for (final c in candidates) {
@@ -545,21 +545,28 @@ class VoiceScheduler {
         }
       }
       if (c.rank > 2 && !c.exempt && d > left) continue;
-      _said.add('extra:${c.id}');
-      if (c.hazardId case final id?) _announcedHazards.add(id);
-      for (final o in c.covers) {
-        _said.add('extra:$o');
-      }
-      if (key != null) _lastByKey[key] = now;
-      if (c.card != null) {
-        _card = c.card;
-        _cardUntil = now.add(kCardShown);
-      }
-      if (!c.exempt) _spend(now, d);
-      _busyUntil = now.add(d).add(resumeAfter);
+      if (!identical(c, awaitPlayback)) _recordExtra(c, now, d, now.add(d));
       return c.text;
     }
     return null;
+  }
+
+  void extraPlaybackCompleted(VoiceExtra extra, DateTime now) => _recordExtra(extra, now, _duration(extra.text), now);
+
+  void _recordExtra(VoiceExtra c, DateTime now, Duration duration, DateTime finished) {
+    _said.add('extra:${c.id}');
+    if (c.hazardId case final id?) _announcedHazards.add(id);
+    for (final o in c.covers) {
+      _said.add('extra:$o');
+    }
+    if (c.cooldownKey case final key?) _lastByKey[key] = now;
+    if (c.card != null) {
+      _card = c.card;
+      _cardUntil = now.add(kCardShown);
+    }
+    if (!c.exempt) _spend(now, duration);
+    final until = finished.add(resumeAfter);
+    if (_busyUntil?.isAfter(until) != true) _busyUntil = until;
   }
 
   /// The gap between lines with the same key: scenery 5 minutes (decision 4), 10 on foot.

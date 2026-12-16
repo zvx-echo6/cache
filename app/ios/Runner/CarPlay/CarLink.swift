@@ -95,6 +95,7 @@ final class CarLink {
   /// A car scene is connected.
   private(set) var carConnected = false
   private var routeChoiceAlerts = false
+  private var routeChoiceVisible = false
   private(set) var trip = CarTrip.empty
   private(set) var routeGeoJson: String?
   private(set) var routeBounds: [Double]?
@@ -143,6 +144,7 @@ final class CarLink {
   func setCarConnected(_ on: Bool, supportsRouteChoiceAlerts: Bool = false) {
     carConnected = on
     routeChoiceAlerts = on && supportsRouteChoiceAlerts
+    if !routeChoiceAlerts { routeChoiceVisible = false }
     if !on {
       trip = CarTrip.empty
       routeGeoJson = nil
@@ -157,7 +159,15 @@ final class CarLink {
   private func connectionState(_ key: String) -> [String: Bool] {
     var state = [key: carConnected]
     if routeChoiceAlerts { state["routeChoiceAlerts"] = true }
+    if routeChoiceVisible { state["routeChoiceVisible"] = true }
     return state
+  }
+
+  func setRouteChoiceVisible(_ shown: Bool) {
+    let visible = shown && routeChoiceAlerts
+    guard routeChoiceVisible != visible else { return }
+    routeChoiceVisible = visible
+    call("routeChoiceVisibility", ["visible": visible])
   }
 
   /// Asks Dart; `done` gets the answer, or nil when Dart is not there yet or failed.

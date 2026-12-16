@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter_tts/flutter_tts.dart';
 import '../platform.dart' as plat;
@@ -18,6 +20,23 @@ abstract class GuardedSpeaker implements Speaker {
   Future<void> speakWhile(String text, bool Function() isCurrent);
 }
 
+/// Reports completed playback. A stopped, dropped or failed utterance resolves false.
+abstract class TrackedSpeaker implements Speaker {
+  Future<bool> speakTracked(String text, {bool Function()? isCurrent});
+}
+
+Future<bool> playTrackedSpeech(Speaker speaker, String text, {bool Function()? isCurrent}) async {
+  if (isCurrent?.call() == false) return false;
+  if (speaker is TrackedSpeaker) return speaker.speakTracked(text, isCurrent: isCurrent);
+  if (speaker is GuardedSpeaker && isCurrent != null) {
+    var allowed = true;
+    await speaker.speakWhile(text, () => allowed = allowed && isCurrent());
+    return allowed;
+  }
+  await speaker.speak(text);
+  return true;
+}
+
 /// A [Speaker] that says when it has said every prompt it was given ([onIdle]): the car side then lets the audio session or
 /// the navigation focus go at once, so the other apps' sound comes back as the prompt ends.
 abstract class IdleSpeaker implements Speaker {
@@ -32,7 +51,7 @@ abstract class IdleSpeaker implements Speaker {
 /// prompt: on iOS, speak() on a paused synthesizer only tries to resume the old one, and every new prompt waits behind the
 /// one held. So when the voice was paused, or prompts are waiting and nothing has started or finished for [stuckAfter], the
 /// voice is stopped (which empties it) and the new prompt is said on a clean voice.
-class FlutterTtsSpeaker implements GuardedSpeaker, IdleSpeaker {
+class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
   FlutterTtsSpeaker({FlutterTts? tts, bool? isIOS, DateTime Function()? clock, this.stuckAfter = const Duration(seconds: 30)})
       : _tts = tts ?? FlutterTts(),
         _isIOS = isIOS ?? plat.isIOS,
@@ -52,7 +71,8 @@ class FlutterTtsSpeaker implements GuardedSpeaker, IdleSpeaker {
   void Function()? onIdle;
 
   /// Prompts handed to the voice and not yet finished, cancelled or failed.
-  int _waiting = 0;
+  final _receipts = Queue<Completer<bool>>();
+  int get _waiting => _receipts.length;
   bool _paused = false;
   DateTime? _moved;
 
@@ -73,17 +93,8 @@ class FlutterTtsSpeaker implements GuardedSpeaker, IdleSpeaker {
           _paused = false;
           _moved = _clock();
         });
-        void done() {
-          final was = _waiting;
-          if (_waiting > 0) _waiting--;
-          _paused = false;
-          _moved = _clock();
-          // The last prompt given has been said: the car side lets the audio go now, not when its safety runs out.
-          if (was > 0 && _waiting == 0) onIdle?.call();
-        }
-
-        _tts.setCompletionHandler(done);
-        _tts.setErrorHandler((_) => done());
+        _tts.setCompletionHandler(() => _completeNext(true));
+        _tts.setErrorHandler((_) => _completeNext(false));
         // A cancel comes from [stop], which has already emptied the count (the prompts queued behind are dropped with it).
         _tts.setCancelHandler(() {
           _paused = false;
@@ -113,38 +124,72 @@ class FlutterTtsSpeaker implements GuardedSpeaker, IdleSpeaker {
     return _waiting > 0 && moved != null && _clock().difference(moved) >= stuckAfter;
   }
 
-  @override
-  Future<void> speak(String text) => _speak(text);
+  void _completeNext(bool spoken) {
+    if (_receipts.isEmpty) return;
+    _receipts.removeFirst().complete(spoken);
+    _paused = false;
+    _moved = _clock();
+    if (_receipts.isEmpty) onIdle?.call();
+  }
 
   @override
-  Future<void> speakWhile(String text, bool Function() isCurrent) => _speak(text, isCurrent: isCurrent);
+  Future<void> speak(String text) async {
+    await _submit(text);
+  }
 
-  Future<void> _speak(String text, {bool Function()? isCurrent}) async {
-    if (text.trim().isEmpty) return;
+  @override
+  Future<void> speakWhile(String text, bool Function() isCurrent) async {
+    await _submit(text, isCurrent: isCurrent);
+  }
+
+  @override
+  Future<bool> speakTracked(String text, {bool Function()? isCurrent}) async {
+    final receipt = await _submit(text, isCurrent: isCurrent);
+    return receipt == null ? false : receipt.future.timeout(stuckAfter, onTimeout: () => false);
+  }
+
+  Future<Completer<bool>?> _submit(String text, {bool Function()? isCurrent}) async {
+    if (text.trim().isEmpty) return null;
     var epoch = _speechEpoch;
     await _init();
-    if (epoch != _speechEpoch || isCurrent?.call() == false) return;
+    if (epoch != _speechEpoch || isCurrent?.call() == false) return null;
     if (_stuck) {
       logInfo('Guidance: the voice had stopped moving (${_paused ? 'paused' : '$_waiting prompts waiting, none started or finished for ${stuckAfter.inSeconds}s'}); it is cleared before this prompt');
       final stopped = stop();
       epoch = _speechEpoch;
       await stopped;
-      if (epoch != _speechEpoch || isCurrent?.call() == false) return;
+      if (epoch != _speechEpoch || isCurrent?.call() == false) return null;
     }
-    _waiting++;
+    if (isCurrent != null) {
+      // A timed utterance can go stale while the system is still playing an earlier prompt.
+      while (_receipts.isNotEmpty) {
+        try {
+          await _receipts.last.future.timeout(stuckAfter);
+        } on TimeoutException {
+          return null;
+        }
+        if (epoch != _speechEpoch || !isCurrent()) return null;
+      }
+    }
+    final receipt = Completer<bool>();
+    _receipts.addLast(receipt);
     // A voice that was idle starts its count of time now.
     if (_waiting == 1 || _moved == null) _moved = _clock();
     try {
-      await _tts.speak(text);
+      final accepted = await _tts.speak(text);
+      if (accepted == 0 && _receipts.remove(receipt)) receipt.complete(false);
     } catch (_) {
-      if (_waiting > 0) _waiting--;
+      if (_receipts.remove(receipt)) receipt.complete(false);
     }
+    return receipt;
   }
 
   @override
   Future<void> stop() async {
     _speechEpoch++;
-    _waiting = 0;
+    while (_receipts.isNotEmpty) {
+      _receipts.removeFirst().complete(false);
+    }
     _paused = false;
     _moved = _clock();
     try {

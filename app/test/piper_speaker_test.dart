@@ -121,14 +121,34 @@ void main() {
     final synthesis = Completer<void>();
     engine.synthGate = synthesis;
     var current = true;
-    await s.speakWhile('Take US 20', () => current);
+    final receipt = s.speakTracked('Take US 20', isCurrent: () => current);
     await pump();
     current = false;
     synthesis.complete();
+    expect(await receipt, isFalse);
     await s.settled;
     expect(engine.spoken, ['Take US 20']);
     expect(player.played, 0);
     expect(phone.said, isEmpty);
+  });
+
+  test('playback receipts distinguish a completed turn from interrupted and queued turns', () async {
+    final s = make();
+    await s.beginGuidance();
+    player.gate = Completer<bool>();
+    final first = s.speakTracked('First turn');
+    await pump();
+    player.gate!.complete(true);
+    expect(await first, isTrue);
+    player.gate = Completer<bool>();
+    final second = s.speakTracked('Second turn');
+    final third = s.speakTracked('Third turn');
+    await pump();
+    await s.stop();
+    expect(await second, isFalse);
+    expect(await third, isFalse);
+    await s.settled;
+    expect(engine.spoken, ['First turn', 'Second turn']);
   });
 
   test('without a downloaded voice the phone says the prompts, in order, and idle comes after them', () async {
