@@ -355,6 +355,28 @@ void main() {
       expect(v.nextExtra([candidate], now: t0.add(const Duration(seconds: 7)), alongM: 0), isNull);
     });
 
+    test('an offer holds the extra lane until delivery and retries at most twice, 20 seconds apart', () {
+      final v = VoiceScheduler(spokenDuration: (_) => const Duration(seconds: 2));
+      final offer = VoiceExtra(id: 'offer', rank: 3, text: 'Take US 20.',
+        startM: 0, latestM: 500, expiresAt: t0.add(const Duration(minutes: 2)));
+      final other = extra('other');
+      DateTime at(int seconds) => t0.add(Duration(seconds: seconds));
+      String? queue(int seconds) => v.nextExtra([offer], now: at(seconds), alongM: 0, awaitPlayback: offer);
+
+      expect(queue(0), offer.text);
+      expect(v.nextExtra([other], now: at(10), alongM: 0), isNull);
+      expect(v.spentIn(at(10)), Duration.zero);
+      v.extraPlaybackFinished(offer, at(10), delivered: false);
+      expect(queue(19), isNull);
+      expect(queue(20), offer.text);
+      v.extraPlaybackFinished(offer, at(20), delivered: false);
+      expect(queue(39), isNull);
+      expect(queue(40), offer.text);
+      v.extraPlaybackFinished(offer, at(40), delivered: false);
+      expect(queue(60), isNull);
+      expect(v.nextExtra([other], now: at(60), alongM: 0), other.text);
+    });
+
     test('changing routes clears the card and playback clock and retains speech history', () {
       final v = VoiceScheduler();
       const first = VoiceExtra(id: 'old', rank: 5, text: 'Main Road.', startM: 0, latestM: 100,

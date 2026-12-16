@@ -21,7 +21,6 @@ class _NavChoiceSession {
   bool visible = false;
   bool carVisible = false;
   bool get visibleOnAnySurface => visible || carVisible;
-  String? speakingToken;
   bool powerLimited = false;
   final Set<RouteChoiceSurface?> overview = {};
 
@@ -34,7 +33,6 @@ class _NavChoiceSession {
     checking = null;
     overview.clear();
     offer = null;
-    speakingToken = null;
     comparison = const [];
     applying = null;
     expiry?.cancel();
@@ -81,7 +79,10 @@ class _ChoiceRequest {
 }
 
 extension _NavRouteChoices on NavState {
-  bool _invalidateChoice() => _choice.clear();
+  bool _invalidateChoice() {
+    voice.cancelPendingExtra();
+    return _choice.clear();
+  }
 
   void _choiceSurfaceChanged() {
     if (_disposed || !_choice.visibleOnAnySurface) return;
@@ -271,9 +272,9 @@ extension _NavRouteChoices on NavState {
         } else if (_requestCurrent(request)) {
           success = false;
         }
-      } catch (_) {
-        // A probe is optional. Keep guidance along the current route.
-        success = false;
+      } catch (error) {
+        // The native slot may still be held by a different probe. Only routing failures affect backoff.
+        if (error is! CacheSearchException || error.code != 'busy') success = false;
       }
     }
 
@@ -441,7 +442,7 @@ extension _NavRouteChoices on NavState {
     voice.replaceRoute();
     final engine = _engine = _makeEngine(candidate);
     if (offer.sharesUpcomingTurn(oldProgress, validated)) {
-      engine.carrySpokenStage(oldEngine, from: oldProgress.next!.index, to: validated.next!.index);
+      engine.carryCompletedStage(oldEngine, from: oldProgress.next!.index, to: validated.next!.index);
     }
     final now = _clock();
     final turnDue = engine.turnPromptDue(validated, speed);
@@ -459,21 +460,16 @@ extension _NavRouteChoices on NavState {
   }
 
   void _sayCallout(MapProgress progress) {
-    if (_choice.speakingToken != null) return;
     final offer = routeChoice;
     final now = _clock();
     final proposal = _choiceVoice(offer);
     final extra = _engine?.calloutLine(progress, now: now, speedMps: _speedMps, routeChoice: proposal);
     if (extra == null) return;
-    if (offer != null && proposal != null && extra == proposal.text) {
+    if (offer != null && proposal != null && voice.awaitingExtra(proposal)) {
       final length = voice.spokenLength(extra);
-      _choice.speakingToken = offer.token;
       _say(extra, isCurrent: () => !_disposed && _choice.visibleOnAnySurface && routeChoice?.token == offer.token &&
-          !_clock().add(length).isAfter(offer.expiresAt), onResult: (spoken) {
-        if (_choice.speakingToken != offer.token) return;
-        _choice.speakingToken = null;
-        if (spoken) voice.extraPlaybackCompleted(proposal, _clock());
-      });
+          !_clock().add(length).isAfter(offer.expiresAt),
+          onResult: (delivered) => voice.extraPlaybackFinished(proposal, _clock(), delivered: delivered));
     } else {
       _say(extra);
     }

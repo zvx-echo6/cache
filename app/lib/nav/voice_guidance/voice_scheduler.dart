@@ -236,6 +236,8 @@ class VoiceScheduler {
   final Map<int, VoiceDisplay> _display = {};
   final List<(DateTime, Duration)> _spent = [];
   DateTime? _busyUntil;
+  VoiceExtra? _pendingExtra;
+  ({String id, DateTime at, int count})? _lastExtraAttempt;
 
   /// The lanes a spoken "then" named: by the maneuver being made (its at-turn prompt carried the tail), and by the maneuver they
   /// belong to. The banner and the car show them from the moment the tail is said.
@@ -358,6 +360,7 @@ class VoiceScheduler {
     _card = null;
     _cardUntil = null;
     _busyUntil = null;
+    cancelPendingExtra();
   }
 
   /// A new drive: everything forgotten.
@@ -376,6 +379,8 @@ class VoiceScheduler {
     _cardUntil = null;
     _spent.clear();
     _busyUntil = null;
+    cancelPendingExtra();
+    _lastExtraAttempt = null;
     spoken.clear();
     dropped = 0;
     _late.clear();
@@ -513,7 +518,7 @@ class VoiceScheduler {
   /// speed (null: not coming up). At most one line per call; a late note is dropped; a note over the pace budget waits (and is
   /// dropped when it gets late); hazards (rank 2 and above) are outside the budget.
   String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt, VoiceExtra? awaitPlayback}) {
-    if (!voiceOn) return null;
+    if (!voiceOn || _pendingExtra != null) return null;
     final live = <VoiceExtra>[];
     for (final c in candidates) {
       if (_said.contains('extra:${c.id}')) continue;
@@ -545,13 +550,33 @@ class VoiceScheduler {
         }
       }
       if (c.rank > 2 && !c.exempt && d > left) continue;
-      if (!identical(c, awaitPlayback)) _recordExtra(c, now, d, now.add(d));
+      if (identical(c, awaitPlayback)) {
+        final previous = _lastExtraAttempt;
+        var count = 0;
+        if (previous != null && previous.id == c.id) {
+          if (previous.count >= 3 || now.difference(previous.at) < const Duration(seconds: 20)) continue;
+          count = previous.count;
+        }
+        _lastExtraAttempt = (id: c.id, at: now, count: count + 1);
+        // Keep the extra lane busy until the speaker reports what happened. Turns can still supersede a queued offer.
+        _pendingExtra = c;
+      } else {
+        _recordExtra(c, now, d, now.add(d));
+      }
       return c.text;
     }
     return null;
   }
 
-  void extraPlaybackCompleted(VoiceExtra extra, DateTime now) => _recordExtra(extra, now, _duration(extra.text), now);
+  bool awaitingExtra(VoiceExtra extra) => identical(_pendingExtra, extra);
+
+  void cancelPendingExtra() => _pendingExtra = null;
+
+  void extraPlaybackFinished(VoiceExtra extra, DateTime now, {required bool delivered}) {
+    if (!awaitingExtra(extra)) return;
+    cancelPendingExtra();
+    if (delivered) _recordExtra(extra, now, _duration(extra.text), now);
+  }
 
   void _recordExtra(VoiceExtra c, DateTime now, Duration duration, DateTime finished) {
     _said.add('extra:${c.id}');

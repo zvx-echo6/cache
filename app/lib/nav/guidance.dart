@@ -79,7 +79,7 @@ class GuidanceEngine {
   final List<AheadStep> _steps;
 
   final Map<int, int> _stage = {};
-  final Map<int, int> _spokenStage = {};
+  final Map<int, int> _completedStage = {};
   double? _lastAlongM;
   double _fixTravelM = 0;
   int? _lastCurrent;
@@ -167,10 +167,10 @@ class GuidanceEngine {
   }
 
   /// The controller has verified that these two maneuver indexes refer to the same turn.
-  void carrySpokenStage(GuidanceEngine old, {required int from, required int to}) {
-    final stage = old._spokenStage[from];
+  void carryCompletedStage(GuidanceEngine old, {required int from, required int to}) {
+    final stage = old._completedStage[from];
     if (stage == null) return;
-    _stage[to] = _spokenStage[to] = stage;
+    _stage[to] = _completedStage[to] = stage;
   }
 
   /// The arrival's words as a clause a landmark can end. Valhalla's "Your destination is on the right." says the side, and is used
@@ -271,6 +271,11 @@ class GuidanceEngine {
     if (due < 0) return out;
     if (due <= said) return out;
     _stage[next.index] = due;
+    final v = voice;
+    if (v?.voiceOn == false) {
+      _confirmStage(next.index, due);
+      return out;
+    }
     final clock = now ?? DateTime.now();
     final atIt = due == st.length - 1;
     // Right after a merged pair line nothing but an at-turn prompt is said (the 8 s spacing): a far or near prompt in that gap is dropped.
@@ -284,7 +289,6 @@ class GuidanceEngine {
     } else {
       plain = _sentence('in ${fmt.spoken(d)}, $clause');
     }
-    final v = voice;
     if (v == null || next.isOffroad) {
       if (!_isRepeat(next.index, plain, atIt)) {
         out.add(plain);
@@ -297,8 +301,6 @@ class GuidanceEngine {
       }
       return out;
     }
-    // Voice off is silence: the stage is still counted as passed, nothing is said, shown or recorded.
-    if (!v.voiceOn) return out;
     final stage = due == 0 ? PromptStage.far : (atIt ? PromptStage.at : PromptStage.near);
     final words = next.isArrival ? _arrivalClause(next, atIt) : clause;
     final distance = fmt.spoken(d);
@@ -351,7 +353,7 @@ class GuidanceEngine {
     return out;
   }
 
-  void _confirmStage(int index, int stage) => _spokenStage.update(index, (old) => math.max(old, stage), ifAbsent: () => stage);
+  void _confirmStage(int index, int stage) => _completedStage.update(index, (old) => math.max(old, stage), ifAbsent: () => stage);
 
   final Map<int, String> _lastLine = {};
   DateTime? _quietUntil;

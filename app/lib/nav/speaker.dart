@@ -20,7 +20,7 @@ abstract class GuardedSpeaker implements Speaker {
   Future<void> speakWhile(String text, bool Function() isCurrent);
 }
 
-/// Reports completed playback. A stopped, dropped or failed utterance resolves false.
+/// Reports delivery by the selected prompt style. A stopped, dropped or failed utterance resolves false.
 abstract class TrackedSpeaker implements Speaker {
   Future<bool> speakTracked(String text, {bool Function()? isCurrent});
 }
@@ -95,11 +95,8 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
         });
         _tts.setCompletionHandler(() => _completeNext(true));
         _tts.setErrorHandler((_) => _completeNext(false));
-        // A cancel comes from [stop], which has already emptied the count (the prompts queued behind are dropped with it).
-        _tts.setCancelHandler(() {
-          _paused = false;
-          _moved = _clock();
-        });
+        // A system cancellation belongs to the current utterance. [stop] clears its own receipts before calling the platform.
+        _tts.setCancelHandler(() => _completeNext(false));
         _tts.setPauseHandler(() => _paused = true);
         await tryIt(() => _tts.setLanguage('en-US'));
         await tryIt(() => _tts.setSpeechRate(0.5));

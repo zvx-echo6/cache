@@ -847,7 +847,6 @@ class CarAwareSpeaker implements GuardedSpeaker, TrackedSpeaker {
       try {
         how = await bridge?.prompt(text, sendScope: source);
       } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _carReason(e)); }
-      if (!live()) return false;
       final silent = how == kPromptShort || how == kPromptNone;
       // What the car side answered, and where the phone app was (no words of the prompt: roads, places). Only with a car
       // attached.
@@ -855,7 +854,9 @@ class CarAwareSpeaker implements GuardedSpeaker, TrackedSpeaker {
         logInfo("Car prompts: the car side answered ${how ?? 'nothing'} with the app ${WidgetsBinding.instance.lifecycleState?.name ?? 'not started'}; "
             "the phone's voice ${silent ? 'stays silent' : 'speaks'}");
       }
-      if (silent) return false;
+      // The car has already handled a short or silent prompt by the time it replies.
+      if (silent) return epoch == _speechEpoch;
+      if (!live()) return false;
       final out = inner;
       if (tracked) {
         final spoken = await playTrackedSpeech(out, text, isCurrent: isCurrent == null ? null : live);

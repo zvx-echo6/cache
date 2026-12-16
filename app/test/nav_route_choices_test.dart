@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cache/car/car_bridge.dart';
+import 'package:cache/car/car_drive.dart';
 import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
@@ -13,9 +15,11 @@ import 'package:cache/roads/road_event.dart';
 import 'package:cache/roads/road_geo.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
+import 'support/test_layer_engine.dart';
 
 class _NoSource implements PositionSource {
   @override
@@ -70,11 +74,12 @@ class _Trip {
     required bool automatic,
     required Duration rerouteTimeout,
     required this.simulated,
+    String? carPromptStyle,
   }) {
     nav = NavState(
       backend: backend,
       location: location,
-      speaker: speaker,
+      speaker: carPromptStyle == null ? speaker : CarAwareSpeaker(speaker, car: () => _car),
       positionSource: gps,
       fmt: const Fmt(UnitSystem.metric),
       clock: () => now,
@@ -99,6 +104,10 @@ class _Trip {
   final backend = FakeBackend();
   final gps = FakeNavPosition();
   final speaker = _TestSpeaker();
+  CarBridge? _car;
+  MapsState? _carMaps;
+  final carPrompts = <String>[];
+  static const _carChannel = MethodChannel('test/route-choice-car');
   VoiceLevel voiceDetail = VoiceLevel.landmarks;
   final follows = <FollowMode>[];
   final dataChanges = ChangeNotifier();
@@ -114,17 +123,37 @@ class _Trip {
     bool automatic = false,
     bool simulated = false,
     Duration rerouteTimeout = const Duration(milliseconds: 30),
+    String? carPromptStyle,
   }) async {
     final dir = Directory.systemTemp.createTempSync('choice');
     final location = LocationService(source: _NoSource(), settingsDirOverride: dir);
     await location.init();
-    return _Trip(
+    final trip = _Trip(
       dir: dir,
       location: location,
       automatic: automatic,
       simulated: simulated,
       rerouteTimeout: rerouteTimeout,
+      carPromptStyle: carPromptStyle,
     );
+    if (carPromptStyle != null) await trip._attachCar(carPromptStyle);
+    return trip;
+  }
+
+  Future<void> _attachCar(String style) async {
+    _carMaps = MapsState(engine: TestLayerEngine(), settingsDirOverride: dir);
+    _car = CarBridge(nav: nav, maps: _carMaps!, drive: CarDriveSource(gps, route: () => nav.route), channel: _carChannel,
+      glyphs: () async => 'file:///test-glyphs');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_carChannel, (call) async {
+      if (call.method == 'hello') return {'connected': true, 'routeChoiceAlerts': true};
+      if (call.method == 'prompt') {
+        carPrompts.add((call.arguments as Map)['text'] as String);
+        return style;
+      }
+      return null;
+    });
+    await _car!.start();
   }
 
   Future<void> start({
@@ -182,6 +211,11 @@ class _Trip {
   Future<RouteChoiceOffer> offer() async => (await nav.requestRouteChoice()).single;
 
   Future<void> close() async {
+    if (_car != null) {
+      _car!.dispose();
+      _carMaps!.dispose();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(_carChannel, null);
+    }
     nav.dispose();
     await gps.controller.close();
     dataChanges.dispose();
@@ -193,8 +227,8 @@ class _Trip {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  Future<_Trip> trip({bool automatic = false, bool simulated = false}) async {
-    final t = await _Trip.open(automatic: automatic, simulated: simulated);
+  Future<_Trip> trip({bool automatic = false, bool simulated = false, String? carPromptStyle}) async {
+    final t = await _Trip.open(automatic: automatic, simulated: simulated, carPromptStyle: carPromptStyle);
     addTearDown(t.close);
     return t;
   }
@@ -691,7 +725,7 @@ void main() {
     expect(t.nav.route, same(t.active));
   });
 
-  for (final discardedBy in ['timeout', 'throw', 'event revision', 'invisible surfaces', 'stop change', 'reroute']) {
+  for (final discardedBy in ['timeout', 'throw', 'busy', 'event revision', 'invisible surfaces', 'stop change', 'reroute']) {
     test('the same closure can be offered after $discardedBy discards the probe', () async {
       final t = await trip(automatic: true);
       await t.start();
@@ -709,6 +743,8 @@ void main() {
         case 'throw':
           gate.completeError(StateError('probe failed'));
           retryAfter = const Duration(minutes: 10, seconds: 1);
+        case 'busy':
+          gate.completeError(const CacheSearchException('busy', 'The previous probe is still running'));
         case 'event revision':
           t.nav.setRoadEvents([closure, t.closure(east: 1900, id: 'other')]);
         case 'invisible surfaces':
@@ -801,9 +837,12 @@ void main() {
     }
   });
 
-  for (final interrupted in [false, true]) {
-    test('a shared turn ${interrupted ? 'repeats when interrupted' : 'keeps its completed stage'}', () async {
-      final t = await trip();
+  for (final delivery in ['played', 'interrupted', 'voice off', kPromptShort, kPromptNone]) {
+    test('a shared turn carries its stage on adoption after $delivery', () async {
+      final interrupted = delivery == 'interrupted';
+      final muted = delivery == 'voice off';
+      final carStyle = delivery == kPromptShort || delivery == kPromptNone ? delivery : null;
+      final t = await trip(carPromptStyle: carStyle);
       final playback = Completer<bool>();
       if (interrupted) {
         t.speaker.track = (text, _) {
@@ -820,19 +859,24 @@ void main() {
         'street_names': ['Main Road'], 'type': 'continue', 'instruction': 'Follow Main Road'};
       steps[2] = {...steps[2], 'type': 'left'};
       t.reply = MapRoute.fromJson({...alternate.raw, 'maneuvers': steps});
+      if (muted) t.nav.toggleVoice();
       await t.start();
       final offer = await t.offer();
-      expect(t.speaker.said, contains(contains('follow Main Road')));
+      final prompts = carStyle == null ? t.speaker.said : t.carPrompts;
+      expect(prompts.where((line) => line.contains('follow Main Road')), hasLength(muted ? 0 : 1));
+      if (muted) t.nav.toggleVoice();
       t.speaker.said.clear();
+      t.carPrompts.clear();
       t.speaker.track = null;
       expect(await t.nav.acceptRouteChoice(offer.token), RouteChoiceAcceptance.applied);
       if (interrupted) playback.complete(false);
       await _flush();
-      expect(t.speaker.said, interrupted ? [contains('follow Main Road')] : ['Now via Bypass Road.']);
+      expect(prompts, interrupted ? [contains('follow Main Road')] : ['Now via Bypass Road.']);
+      if (carStyle != null) expect(t.speaker.said, isEmpty);
     });
   }
 
-  test('a car-hidden queued offer is dropped and retries when its guidance template returns', () async {
+  test('a car-hidden queued offer is dropped without retrying inside the cooldown', () async {
     final t = await trip(automatic: true);
     await t.start();
     await t.send(40, step: const Duration(seconds: 14));
@@ -858,10 +902,11 @@ void main() {
     t.nav.setCarRouteChoiceVisible(true);
     await _flush();
     expect(t.nav.routeChoice, same(offer));
-    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), hasLength(1));
+    expect(attempts, 1);
+    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), isEmpty);
   });
 
-  test('a queued offer invalidated by a newer turn can still speak while it is live', () async {
+  test('a newer turn supersedes a queued offer without retrying inside the cooldown', () async {
     final t = await trip(automatic: true);
     await t.start();
     await t.send(40, step: const Duration(seconds: 14));
@@ -891,9 +936,29 @@ void main() {
     await t.send(53, step: const Duration(seconds: 4));
     await t.send(62, step: const Duration(seconds: 4));
     expect(t.nav.routeChoice, same(offer));
-    expect(attempts, 2);
-    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), hasLength(1));
+    expect(attempts, 1);
+    expect(t.speaker.said.where((line) => line.contains('Bypass Road')), isEmpty);
   });
+
+  for (final style in [kPromptShort, kPromptNone]) {
+    test('a car $style route offer is delivered once for its whole lifetime', () async {
+      final t = await trip(automatic: true, carPromptStyle: style);
+      await t.start();
+      await t.send(40, step: const Duration(seconds: 14));
+      t.carPrompts.clear();
+      t.nav.setCarRouteChoiceVisible(true);
+      t.nav.setRoadEvents([t.closure()]);
+      await _flush();
+      final offer = t.nav.routeChoice;
+      expect(offer, isNotNull);
+      for (final at in [44.0, 48.0, 52.0, 56.0, 60.0]) {
+        await t.send(at);
+        expect(t.nav.routeChoice, same(offer));
+      }
+      expect(t.carPrompts.where((line) => line.contains('Bypass Road')), hasLength(1));
+      expect(t.speaker.said, isEmpty);
+    });
+  }
 
   test('a visible automatic offer speaks once at Landmarks and remains visual at Directions only or muted', () async {
     for (final (level, muted) in [(VoiceLevel.landmarks, false), (VoiceLevel.directionsOnly, false), (VoiceLevel.landmarks, true)]) {

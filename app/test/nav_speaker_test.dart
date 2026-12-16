@@ -89,6 +89,24 @@ void main() {
     expect(await second, isFalse);
   });
 
+  test('a system cancellation completes only the cancelled utterance receipt', () async {
+    final tts = RecordingTts();
+    final speaker = FlutterTtsSpeaker(tts: tts, isIOS: true);
+    var idle = 0;
+    speaker.onIdle = () => idle++;
+    final cancelled = speaker.speakTracked('Left turn');
+    final completed = speaker.speakTracked('Right turn');
+    await Future<void>.delayed(Duration.zero);
+    tts.startHandler!();
+    tts.cancelHandler!();
+    expect(await cancelled.timeout(const Duration(milliseconds: 200)), isFalse);
+    expect(idle, 0);
+    tts.startHandler!();
+    tts.completionHandler!();
+    expect(await completed.timeout(const Duration(milliseconds: 200)), isTrue);
+    expect(idle, 1);
+  });
+
   test('a tracked offer is checked again before it enters the system TTS queue', () async {
     final tts = RecordingTts();
     final speaker = FlutterTtsSpeaker(tts: tts, isIOS: false);

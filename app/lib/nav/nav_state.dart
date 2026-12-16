@@ -1709,8 +1709,8 @@ class NavState extends ChangeNotifier {
     for (final line in lines) {
       final prompt = turn;
       if (prompt != null && prompt.$1 == line) {
-        _say(line, onResult: (spoken) {
-          if (spoken) prompt.$2();
+        _say(line, onResult: (delivered) {
+          if (delivered) prompt.$2();
         });
       } else {
         _say(line);
@@ -1730,13 +1730,13 @@ class NavState extends ChangeNotifier {
     bool stillCurrent() => voiceOn && sequence == _speechSequence && isCurrent?.call() == true;
     Future<void> speak() async {
       if (onResult != null) {
-        var spoken = false;
+        var delivered = false;
         try {
-          spoken = await playTrackedSpeech(out, text, isCurrent: isCurrent == null ? null : stillCurrent);
+          delivered = await playTrackedSpeech(out, text, isCurrent: isCurrent == null ? null : stillCurrent);
         } catch (_) {
-          // The playback receipt distinguishes a failed prompt from a spoken one.
+          // A failed prompt does not advance guidance.
         } finally {
-          onResult(spoken && epoch == _speechEpoch);
+          onResult(delivered && epoch == _speechEpoch);
         }
       } else if (isCurrent == null) {
         await out.speak(text);
