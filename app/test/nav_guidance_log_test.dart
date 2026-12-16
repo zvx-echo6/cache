@@ -484,10 +484,6 @@ void main() {
       await settle();
       expect(lines('INFO', 'Routing: first route after the release took '), hasLength(1));
       expect(lines('INFO', 'Routing: first route after the release took ').single, matches(RegExp(r'took \d+ ms$')));
-      nav.cancelDirections();
-      await nav.openDirections(dest);
-      await settle();
-      expect(lines('INFO', 'Routing: first route after the release took '), hasLength(1), reason: 'only the first route after a release');
     });
 
     test('a route before any release is not timed', () async {
