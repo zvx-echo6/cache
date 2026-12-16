@@ -497,6 +497,29 @@ fn same_build_changes_use_item_positions_and_keep_unchanged_objects() {
 }
 
 #[test]
+fn update_refreshes_current_when_a_names_only_offer_is_visible() {
+    let server = Server::new();
+    let roads = server.roads("roads-a");
+    server.baseline(&roads);
+    let tmp = Temp::new("road-discovery");
+    let r = server.open(&tmp.0, true);
+    add(&r, "wide", both());
+    names_ready(&r);
+
+    server.release(&roads, "names-only", &[(BOISE, BOISE_GZ)]);
+    assert_eq!(check(&r)["names_revision"], "names-only");
+    assert_eq!(status(&r)["names_update"]["names_revision"], "names-only");
+    let checks = server.hits("/current.json");
+
+    server.roads("roads-b");
+    let result = call(&r, "update", json!({"component":"routing"}));
+    assert_eq!(result["build"], "roads-b");
+    assert!(result["download_bytes"].as_u64().unwrap() > 0);
+    assert!(server.hits("/current.json") > checks);
+    eventually(&r, |s| s["build"] == "roads-b");
+}
+
+#[test]
 fn unavailable_bad_bindings_and_bad_shards_leave_the_active_release() {
     let server = Server::new();
     let roads = server.roads("roads-a");
@@ -510,12 +533,15 @@ fn unavailable_bad_bindings_and_bad_shards_leave_the_active_release() {
     let current = server.release(&roads, "missing", &[(COEUR, &changed)]);
     let ix = current["voice_names"]["index"].as_str().unwrap();
     server.feed.lock().unwrap().files.remove(&format!("/{ix}"));
-    assert!(check(&r)["download_bytes"].is_null());
+    assert!(check(&r).is_null());
+    assert!(status(&r)["names_update"].is_null());
+    assert_eq!(server.hits(&format!("/{ix}")), 1);
     assert_eq!(coeur(&r)["generation"], initial);
     assert_eq!(coeur(&r)["hits"][0]["ipa"], COEUR_IPA);
 
     server.release_rows(&roads, "wrong-parent", ROWS, &hash(b"other roads"));
-    assert!(check(&r)["download_bytes"].is_null());
+    assert!(check(&r).is_null());
+    assert!(status(&r)["names_update"].is_null());
     let mut malformed = current;
     malformed["voice_names"]["index"] = json!("voice-names/%2e%2e/index.tsv.gz");
     server.current(&malformed);

@@ -19,7 +19,8 @@ class AheadStep {
 
   factory AheadStep.fromManeuver(Maneuver m) => AheadStep(
         index: m.index, type: m.type, kind: m.kind, instruction: m.instruction, streets: m.streets, beginStreets: m.beginStreets, lanes: m.lanes,
-        lengthM: m.distanceM, durationS: m.durationS.toDouble(),
+        lengthM: m.distanceM, durationS: m.durationS.toDouble(), followName: m.followName,
+        followPrompt: m.followName == null ? null : followRoadPrompt(m.followName!, m.index, m.voicePoint).wrap('follow ', ''),
       );
 
   factory AheadStep.fromProgress(ProgressManeuver m, {required double lengthM}) => AheadStep(

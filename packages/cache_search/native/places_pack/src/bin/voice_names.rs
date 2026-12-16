@@ -1,9 +1,14 @@
 //! Idaho name inventory and deterministic cell packer.
+use cache_regions::voice_names::{
+    index_header, key, valid_ipa, valid_key, CELL_COUNT, FORMAT, MAX_INDEX_BYTES, MAX_INDEX_GZ,
+    MAX_KEY_BYTES, MAX_SHARD_BYTES, MAX_SHARD_GZ, MAX_SHARD_ROWS,
+};
 use flate2::{write::GzEncoder, Compression};
 use osmpbf::{Element, ElementReader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs::File, io::{BufRead, BufReader, BufWriter, Write}};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record { osm_type: String, id: i64, version: u32, label_key: String, label: String, kind: String, cells: Vec<u64>, tag_key: String, tag_value: String }
@@ -123,48 +128,153 @@ fn extract(pbf:&str,out:&str)->Result<(),String>{
     eprintln!("records={} distinct_names={} distinct_words={} named_objects={} tagged_objects={}",records.len(),names.len(),words.len(),objects.len(),tag_pairs.values().map(BTreeSet::len).sum::<usize>());
     Ok(())
 }
-#[derive(Deserialize)] struct Decision { cell:u64, scope:String, key:String, ipa:String, source:String }
-#[derive(Serialize)] struct Shard { format:u8, cell:u64, rows:Vec<(String,String,String,String)> }
-fn pack(input:&str,dir:&str,index:&str)->Result<(),String>{
-    std::fs::create_dir_all(dir).map_err(|e|e.to_string())?;let f=File::open(input).map_err(|e|e.to_string())?;let mut shards=BTreeMap::<u64,Vec<(String,String,String,String)>>::new();
-    for l in BufReader::new(f).lines(){
-        let d:Decision=serde_json::from_str(&l.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        if !matches!(d.scope.as_str(),"road"|"place"|"both") || !matches!(d.source.as_str(),"osm"|"model") || d.key.trim().is_empty() || !valid_ipa(&d.ipa) {
-            return Err(format!("invalid decision for cell {}",d.cell));
+#[derive(Deserialize)]
+struct Decision {
+    cell: u64,
+    scope: String,
+    key: String,
+    ipa: String,
+    source: String,
+}
+
+type Row = (String, String, String, String);
+
+#[derive(Serialize)]
+struct Shard {
+    format: u8,
+    cell: u64,
+    rows: Vec<Row>,
+}
+
+fn gzip(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw)?;
+    encoder.finish()
+}
+
+fn pack(input: &Path, dir: &Path, index: &Path, build: &str, road_sha: &str) -> Result<(), String> {
+    let header = index_header(build, road_sha)
+        .ok_or("expected a valid road build and a 64-digit road index SHA-256")?;
+    let input = File::open(input).map_err(|e| e.to_string())?;
+    let mut shards = BTreeMap::<u64, Vec<Row>>::new();
+    for (line, contents) in BufReader::new(input).lines().enumerate() {
+        let d: Decision = serde_json::from_str(&contents.map_err(|e| e.to_string())?)
+            .map_err(|e| format!("line {}: {e}", line + 1))?;
+        let name = key(&d.key);
+        if name.len() > MAX_KEY_BYTES {
+            return Err(format!(
+                "line {}: normalized key in cell {} exceeds {MAX_KEY_BYTES} bytes",
+                line + 1,
+                d.cell,
+            ));
         }
-        shards.entry(d.cell).or_default().push((d.scope,d.key,d.ipa,d.source));
+        if d.cell >= CELL_COUNT
+            || !matches!(d.scope.as_str(), "road" | "place" | "both")
+            || !matches!(d.source.as_str(), "osm" | "model")
+            || !valid_key(&name)
+            || !valid_ipa(&d.ipa)
+        {
+            return Err(format!("line {}: invalid decision for cell {}", line + 1, d.cell));
+        }
+        shards.entry(d.cell).or_default().push((d.scope, name, d.ipa, d.source));
     }
-    let mut ix=BufWriter::new(File::create(index).map_err(|e|e.to_string())?);
-    for (cell,mut input_rows) in shards {
+
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut ix = format!("{header}\n").into_bytes();
+    for (cell, mut input_rows) in shards {
         input_rows.sort();
-        let mut rows=Vec::new();let mut start=0;
-        while start<input_rows.len(){
-            let mut end=start+1;
-            while end<input_rows.len() && input_rows[end].0==input_rows[start].0 && input_rows[end].1==input_rows[start].1 {end+=1;}
-            let first=&input_rows[start];
-            if input_rows[start..end].iter().all(|row|row.2==first.2){
-                let source=if input_rows[start..end].iter().any(|row|row.3=="osm"){"osm"}else{"model"};
-                rows.push((first.0.clone(),first.1.clone(),first.2.clone(),source.to_string()));
+        let mut rows = Vec::new();
+        for group in input_rows.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+            let (scope, name, ipa, _) = &group[0];
+            if group.iter().all(|row| row.2 == *ipa) {
+                let source = if group.iter().any(|row| row.3 == "osm") { "osm" } else { "model" };
+                rows.push((scope.clone(), name.clone(), ipa.clone(), source.into()));
             }
-            start=end;
         }
-        if rows.is_empty(){continue;}
-        let raw=serde_json::to_vec(&Shard{format:1,cell,rows}).map_err(|e|e.to_string())?;let mut gz=GzEncoder::new(Vec::new(),Compression::default());gz.write_all(&raw).map_err(|e|e.to_string())?;let bytes=gz.finish().map_err(|e|e.to_string())?;let sha=hex(&Sha256::digest(&raw));let gzsha=hex(&Sha256::digest(&bytes));let path=format!("{dir}/{gzsha}.json.gz");std::fs::write(&path,&bytes).map_err(|e|e.to_string())?;writeln!(ix,"{cell}\t{}\t{sha}\t{}\t{gzsha}",raw.len(),bytes.len()).map_err(|e|e.to_string())?;
+        if rows.is_empty() {
+            continue;
+        }
+        // An index can address only one shard per cell.
+        if rows.len() > MAX_SHARD_ROWS {
+            return Err(format!("cell {cell} exceeds {MAX_SHARD_ROWS} shard rows"));
+        }
+        let raw = serde_json::to_vec(&Shard { format: FORMAT, cell, rows }).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MAX_SHARD_BYTES {
+            return Err(format!("cell {cell} exceeds {MAX_SHARD_BYTES} uncompressed shard bytes"));
+        }
+        let bytes = gzip(&raw).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_SHARD_GZ {
+            return Err(format!("cell {cell} exceeds {MAX_SHARD_GZ} gzip shard bytes"));
+        }
+        let sha = format!("{:x}", Sha256::digest(&raw));
+        let gz_sha = format!("{:x}", Sha256::digest(&bytes));
+        std::fs::write(dir.join(format!("{gz_sha}.json.gz")), &bytes).map_err(|e| e.to_string())?;
+        writeln!(ix, "{cell}\t{}\t{sha}\t{}\t{gz_sha}", raw.len(), bytes.len()).map_err(|e| e.to_string())?;
     }
-    ix.flush().map_err(|e|e.to_string())?;Ok(())
+    if ix.len() as u64 > MAX_INDEX_BYTES {
+        return Err(format!("index exceeds {MAX_INDEX_BYTES} uncompressed bytes"));
+    }
+    let ix_gz = gzip(&ix).map_err(|e| e.to_string())?;
+    if ix_gz.len() as u64 > MAX_INDEX_GZ {
+        return Err(format!("index exceeds {MAX_INDEX_GZ} gzip bytes"));
+    }
+    std::fs::write(index, ix_gz).map_err(|e| e.to_string())
 }
-fn valid_ipa(ipa:&str)->bool{
-    const SYMBOLS:&str="abcdefghijklmnopqrstuvwxyzɑɐɒæʌɔəɜɛɪʊʃʒθðŋɹɾɻɫɡˈˌː̩̃ˑ";
-    !ipa.is_empty() && ipa.len()<=256 && !ipa.chars().any(char::is_control) && ipa.split(' ').all(|unit|!unit.is_empty()&&unit.chars().all(|c|SYMBOLS.contains(c)))
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let result = match args.as_slice() {
+        [_, cmd, pbf, flag, out] if cmd == "extract" && flag == "--out" => extract(pbf, out),
+        [_, cmd, input, dir, index, build, road_sha] if cmd == "pack" => {
+            pack(input.as_ref(), dir.as_ref(), index.as_ref(), build, road_sha)
+        }
+        _ => Err(concat!(
+            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | ",
+            "pack <decisions.jsonl> <shards-dir> <index.tsv.gz> <road-build> <road-index-sha256>",
+        ).into()),
+    };
+    if let Err(error) = result {
+        eprintln!("voice_names: {error}");
+        std::process::exit(1);
+    }
 }
-fn hex(b:&[u8])->String{b.iter().map(|x|format!("{x:02x}")).collect()}
-fn main(){let a:Vec<String>=std::env::args().collect();let r=match a.get(1).map(String::as_str){Some("extract") if a.len()==5 && a[3]=="--out"=>extract(&a[2],&a[4]),Some("pack") if a.len()==5=>pack(&a[2],&a[3],&a[4]),_=>Err("usage: voice_names extract <idaho.pbf> --out <records.jsonl> | pack <decisions.jsonl> <shards-dir> <index.tsv>".into())};if let Err(e)=r{eprintln!("voice_names: {e}");std::process::exit(1)}}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cache_regions::{index::Current, voice_names::{Contract, Release, ReleaseId}};
     use flate2::read::GzDecoder;
+    use serde_json::json;
     use std::io::Read;
+
+    const BUILD: &str = "roads-2026-12-15";
+    const ROAD_SHA: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    struct PackFiles {
+        root: std::path::PathBuf,
+    }
+
+    impl PackFiles {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("voice-pack-{}-{name}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            Self { root }
+        }
+
+        fn pack(&self, decisions: &str, output: &str) -> Result<(), String> {
+            let input = self.root.join("decisions.jsonl");
+            let dir = self.root.join(output);
+            std::fs::write(&input, decisions).unwrap();
+            pack(&input, &dir, &dir.join("index.tsv.gz"), BUILD, &ROAD_SHA.to_ascii_uppercase())
+        }
+    }
+
+    impl Drop for PackFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     #[test]
     fn pronunciation_tags_pair_with_their_own_language_label() {
         let tags=[("name","Coeur d'Alene"),("name:pronunciation","kɔɹ dəlɛn"),("name:en","Coeur d'Alene"),("name:en:pronunciation","kɔɹ dəlɛn"),("name:en-fonipa","kɔɹ dəlɛn"),("name:fr","Cœur d’Alène"),("name:fr-fonipa","koer dalen")];
@@ -193,27 +303,109 @@ mod tests {
         assert_eq!(feature(&[("route","shuttle")]).as_deref(),Some("route_other"));
     }
     #[test]
-    fn pack_is_deterministic_and_sorted() {
-        let root=std::env::temp_dir().join(format!("voice-pack-{}",std::process::id()));
-        let _=std::fs::remove_dir_all(&root);std::fs::create_dir_all(&root).unwrap();
-        let input=root.join("decisions.jsonl");
-        std::fs::write(&input,"{\"cell\":2,\"scope\":\"place\",\"key\":\"boise\",\"ipa\":\"bˈɔɪsi\",\"source\":\"model\"}\n{\"cell\":1,\"scope\":\"place\",\"key\":\"coeur d'alene\",\"ipa\":\"kˈɔːɹ dəlˈeɪn\",\"source\":\"model\"}\n").unwrap();
-        let a=root.join("a");let b=root.join("b");pack(input.to_str().unwrap(),a.to_str().unwrap(),root.join("ia").to_str().unwrap()).unwrap();pack(input.to_str().unwrap(),b.to_str().unwrap(),root.join("ib").to_str().unwrap()).unwrap();
-        assert_eq!(std::fs::read(root.join("ia")).unwrap(),std::fs::read(root.join("ib")).unwrap());
-        let ha:Vec<_>=std::fs::read_dir(a).unwrap().map(|x|{let x=x.unwrap();(x.file_name(),std::fs::read(x.path()).unwrap())}).collect();
-        let hb:Vec<_>=std::fs::read_dir(b).unwrap().map(|x|{let x=x.unwrap();(x.file_name(),std::fs::read(x.path()).unwrap())}).collect();assert_eq!(ha,hb);let _=std::fs::remove_dir_all(root);
+    fn pack_is_deterministic_and_passes_the_device_verifiers() {
+        let files = PackFiles::new("release");
+        let decisions = concat!(
+            "{\"cell\":2,\"scope\":\"place\",\"key\":\"Boise\",\"ipa\":\"bˈɔɪsi\",\"source\":\"model\"}\n",
+            "{\"cell\":1,\"scope\":\"road\",\"key\":\"  Coeur D’Alene  \",\"ipa\":\"kˈɔːɹ dəlˈeɪn\",\"source\":\"model\"}\n",
+            "{\"cell\":1,\"scope\":\"road\",\"key\":\"coeur d'alene\",\"ipa\":\"kˈɔːɹ dəlˈeɪn\",\"source\":\"osm\"}\n",
+        );
+        files.pack(decisions, "a").unwrap();
+        let reversed = decisions.lines().rev().collect::<Vec<_>>().join("\n");
+        files.pack(&reversed, "b").unwrap();
+        let a = files.root.join("a");
+        let b = files.root.join("b");
+        let gz = std::fs::read(a.join("index.tsv.gz")).unwrap();
+        assert_eq!(gz, std::fs::read(b.join("index.tsv.gz")).unwrap());
+        let mut tsv = String::new();
+        GzDecoder::new(gz.as_slice()).read_to_string(&mut tsv).unwrap();
+        let contract = Contract {
+            voice: "en_US-joe-medium".into(),
+            config_sha256: "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56".into(),
+            espeak_data: "064bc504821f5721".into(),
+        };
+        let current: Current = serde_json::from_value(json!({
+            "format": 1, "build": BUILD, "index": format!("{BUILD}/index.tsv.gz"), "index_sha256": ROAD_SHA,
+            "voice_names": {
+                "format": 1, "revision": "id-001", "index": "voice-names/id-001/index.tsv.gz",
+                "voice": contract.voice, "config_sha256": contract.config_sha256, "espeak_data": contract.espeak_data,
+                "index_sha256": format!("{:x}", Sha256::digest(&gz)), "bytes": tsv.len(), "gz_bytes": gz.len(),
+            },
+        })).unwrap();
+        let release = Release::parse(ReleaseId::from_current(&current, &contract).unwrap(), current, gz).unwrap();
+        let mut cells = Vec::new();
+        for row in tsv.lines().skip(1) {
+            let cell = row.split('\t').next().unwrap().parse().unwrap();
+            let file = format!("{}.json.gz", row.rsplit('\t').next().unwrap());
+            let object = std::fs::read(a.join(&file)).unwrap();
+            assert_eq!(object, std::fs::read(b.join(file)).unwrap());
+            let raw = release.shard(cell).unwrap().verify(&object).unwrap();
+            let decoded: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if cell == 1 {
+                assert_eq!(decoded["rows"], json!([["road", "coeur d'alene", "kˈɔːɹ dəlˈeɪn", "osm"]]));
+            }
+            cells.push(cell);
+        }
+        assert_eq!(cells, [1, 2]);
     }
 
     #[test]
     fn pack_omits_conflicting_keys_and_rejects_invalid_phones() {
-        let root=std::env::temp_dir().join(format!("voice-conflict-{}",std::process::id()));
-        let _=std::fs::remove_dir_all(&root);std::fs::create_dir_all(&root).unwrap();
-        let input=root.join("decisions.jsonl");
-        std::fs::write(&input,"{\"cell\":1,\"scope\":\"place\",\"key\":\"boise\",\"ipa\":\"bˈɔɪzi\",\"source\":\"model\"}\n{\"cell\":1,\"scope\":\"place\",\"key\":\"boise\",\"ipa\":\"bˈoʊzi\",\"source\":\"model\"}\n{\"cell\":1,\"scope\":\"place\",\"key\":\"coeur d'alene\",\"ipa\":\"kˌɔːɹ dəlˈeɪn\",\"source\":\"model\"}\n").unwrap();
-        let shards=root.join("shards");pack(input.to_str().unwrap(),shards.to_str().unwrap(),root.join("index").to_str().unwrap()).unwrap();
-        let path=std::fs::read_dir(&shards).unwrap().next().unwrap().unwrap().path();let mut raw=Vec::new();GzDecoder::new(File::open(path).unwrap()).read_to_end(&mut raw).unwrap();
-        let parsed:serde_json::Value=serde_json::from_slice(&raw).unwrap();assert_eq!(parsed["rows"].as_array().unwrap().len(),1);assert_eq!(parsed["rows"][0][1],"coeur d'alene");
-        let bad=root.join("bad.jsonl");std::fs::write(&bad,"{\"cell\":1,\"scope\":\"place\",\"key\":\"boise\",\"ipa\":\"boi!\",\"source\":\"model\"}\n").unwrap();
-        assert!(pack(bad.to_str().unwrap(),root.join("bad").to_str().unwrap(),root.join("bad-index").to_str().unwrap()).is_err());let _=std::fs::remove_dir_all(root);
+        let files = PackFiles::new("conflicts");
+        let decisions = concat!(
+            "{\"cell\":1,\"scope\":\"place\",\"key\":\"Boise\",\"ipa\":\"bˈɔɪzi\",\"source\":\"model\"}\n",
+            "{\"cell\":1,\"scope\":\"place\",\"key\":\"boise\",\"ipa\":\"bˈoʊzi\",\"source\":\"model\"}\n",
+            "{\"cell\":1,\"scope\":\"place\",\"key\":\"coeur d'alene\",\"ipa\":\"kˌɔːɹ dəlˈeɪn\",\"source\":\"model\"}\n",
+        );
+        files.pack(decisions, "ok").unwrap();
+        let path = std::fs::read_dir(files.root.join("ok")).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap() != "index.tsv.gz")
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_reader(GzDecoder::new(File::open(path).unwrap())).unwrap();
+        assert_eq!(parsed["rows"], json!([["place", "coeur d'alene", "kˌɔːɹ dəlˈeɪn", "model"]]));
+        let bad = json!({"cell":1, "scope":"place", "key":"boise", "ipa":"ˈ", "source":"model"});
+        assert!(files.pack(&bad.to_string(), "bad").unwrap_err().contains("invalid decision"));
+    }
+
+    #[test]
+    fn pack_rejects_rows_and_shards_above_device_limits() {
+        let files = PackFiles::new("limits");
+        let make_row = |name: &str, ipa: &str| {
+            json!({"cell":1, "scope":"place", "key":name, "ipa":ipa, "source":"model"}).to_string()
+        };
+        let long_key = make_row(&"é".repeat(MAX_KEY_BYTES / 2 + 1), "a");
+        assert!(files.pack(&long_key, "key").unwrap_err().contains("normalized key"));
+        files.pack(&make_row(&"é".repeat(MAX_KEY_BYTES / 2), "a"), "key-boundary").unwrap();
+        let mut rows = (0..=MAX_SHARD_ROWS)
+            .map(|i| make_row(&format!("name {i}"), "a"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.pack(&rows.join("\n"), "rows").unwrap_err(), "cell 1 exceeds 16384 shard rows");
+        rows.pop();
+        files.pack(&rows.join("\n"), "rows-boundary").unwrap();
+        let long_ipa = "a".repeat(256);
+        let raw = (0..8_192)
+            .map(|i| make_row(&format!("name {i}"), &long_ipa))
+            .collect::<Vec<_>>().join("\n");
+        assert_eq!(files.pack(&raw, "raw").unwrap_err(), "cell 1 exceeds 2097152 uncompressed shard bytes");
+
+        // Vary the text and phones enough to exceed the gzip cap within the raw cap.
+        let mut state = 1u64;
+        let mut sample = |alphabet: &[u8], len| {
+            (0..len).map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                alphabet[(state % alphabet.len() as u64) as usize] as char
+            }).collect::<String>()
+        };
+        let gzip = (0..3_900).map(|_| {
+            let name = sample(b"abcdefghijklmnopqrstuvwxyz0123456789", 256);
+            make_row(&name, &sample(b"abcdefghijklmnopqrstuvwxyz", 220))
+        }).collect::<Vec<_>>().join("\n");
+        assert_eq!(files.pack(&gzip, "gzip").unwrap_err(), "cell 1 exceeds 1048576 gzip shard bytes");
+        for dir in ["key", "rows", "raw", "gzip"] {
+            assert!(!files.root.join(dir).join("index.tsv.gz").exists());
+        }
     }
 }

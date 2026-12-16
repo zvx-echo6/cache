@@ -1,10 +1,24 @@
 #!/usr/bin/env python3
 """Offline-first strict request builder/replayer for the Idaho name review."""
-import argparse, hashlib, json, pathlib, re, sys
+import argparse, hashlib, json, math, pathlib, sys
 
 SCHEMA = {"type":"object","additionalProperties":False,"required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","additionalProperties":False,"required":["id","decision","ipa","context_dependent"],"properties":{"id":{"type":"string"},"decision":{"enum":["read","uncertain"]},"ipa":{"type":["string","null"]},"context_dependent":{"type":"boolean"}}}}}}
 PROMPT = "For each public place or road name, give the ordinary local English reading a driver would recognize. Use only the supplied name and coarse context; do not use tools or web lookup. Return one result for every supplied id and no other keys. Use Joe-compatible eSpeak IPA with stress. If evidence is weak or context changes the reading, abstain with decision=uncertain and ipa=null."
-PHONE = re.compile(r"^[a-zɑ-ʒɐ-ɻˈˌː̩̃ɚɝəɪʊæɔɛɒʌʃʒθðŋɹɾɫɡɨɜɞʔʰʲˑˤ]+(?: [a-zɑ-ʒɐ-ɻˈˌː̩̃ɚɝəɪʊæɔɛɒʌʃʒθðŋɹɾɫɡɨɜɞʔʰʲˑˤ]+)*$")
+SYMBOLS_PATH = (
+    pathlib.Path(__file__).resolve().parents[2]
+    / "packages/cache_search/native/cache_regions/src/voice_names/joe_symbols.txt"
+)
+LETTERS, MODIFIERS = SYMBOLS_PATH.read_text(encoding="utf-8").splitlines()
+PHONE = frozenset(LETTERS + MODIFIERS)
+SPEECH_SYMBOLS = frozenset(LETTERS)
+
+def valid_ipa(ipa):
+    return (
+        isinstance(ipa, str)
+        and all(SPEECH_SYMBOLS.intersection(unit) and PHONE.issuperset(unit)
+                for unit in ipa.split(" "))
+        and len(ipa.encode("utf-8")) <= 256
+    )
 
 def batches(items, size=50):
     if not 1 <= size <= 50: raise ValueError("batch size must be 1..50")
@@ -24,13 +38,19 @@ def validate(reply, ids):
         got.append(item["id"])
         if item["decision"] not in ("read","uncertain"): raise ValueError("invalid decision")
         if item["decision"]=="uncertain" and item["ipa"] is not None: raise ValueError("abstention must have null ipa")
-        if item["decision"]=="read" and (not isinstance(item["ipa"],str) or not PHONE.fullmatch(item["ipa"])): raise ValueError("invalid phone string")
+        if item["decision"]=="read" and not valid_ipa(item["ipa"]): raise ValueError("invalid phone string")
         if not isinstance(item["context_dependent"],bool): raise ValueError("invalid context flag")
     if len(got)!=len(set(got)) or set(got)!=set(ids): raise ValueError("missing, repeated, or foreign ids")
     return reply["items"]
 
-def guard_cost(items, cap_usd, input_per_million=0.0, output_per_million=0.0, output_tokens_per_item=128):
-    if cap_usd is None or cap_usd <= 0: raise ValueError("a positive cost cap is required")
+def guard_cost(items, cap_usd, input_per_million, output_per_million, output_tokens_per_item=128):
+    if cap_usd is None or not math.isfinite(cap_usd) or cap_usd <= 0:
+        raise ValueError("a positive finite cost cap is required")
+    for flag, price in (("--input-price", input_per_million), ("--output-price", output_per_million)):
+        if price is None or not math.isfinite(price) or price <= 0:
+            raise ValueError(f"{flag} must be a positive finite price per million tokens")
+    if output_tokens_per_item <= 0:
+        raise ValueError("--max-output-tokens must be positive")
     input_tokens=sum((len(json.dumps(row,ensure_ascii=False))+3)//4 for row in items)
     output_tokens=len(items)*output_tokens_per_item
     worst=input_tokens*input_per_million/1_000_000+output_tokens*output_per_million/1_000_000
@@ -62,7 +82,7 @@ def run(args):
     return 0
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument("--items",required=True);p.add_argument("--responses");p.add_argument("--out",required=True);p.add_argument("--requests-out");p.add_argument("--mode",choices=("replay","live"),default="replay");p.add_argument("--cap-usd",type=float);p.add_argument("--input-price",type=float,default=0);p.add_argument("--output-price",type=float,default=0);p.add_argument("--max-output-tokens",type=int,default=128);p.add_argument("--batch-size",type=int,default=50)
+    p=argparse.ArgumentParser();p.add_argument("--items",required=True);p.add_argument("--responses");p.add_argument("--out",required=True);p.add_argument("--requests-out");p.add_argument("--mode",choices=("replay","live"),default="replay");p.add_argument("--cap-usd",type=float);p.add_argument("--input-price",type=float);p.add_argument("--output-price",type=float);p.add_argument("--max-output-tokens",type=int,default=128);p.add_argument("--batch-size",type=int,default=50)
     try:return run(p.parse_args())
     except (OSError,ValueError,json.JSONDecodeError) as e:print(e,file=sys.stderr);return 2
 if __name__=="__main__":sys.exit(main())

@@ -51,12 +51,16 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(raw).unwrap();
         let phones = cfg["phoneme_id_map"].as_object().unwrap();
         let clusters = cfg["vowel_clusters"].as_array().unwrap();
-        assert!(JOE_PHONES.chars().all(|c| phones.contains_key(&c.to_string())));
+        let (letters, modifiers) = joe_symbols();
+        assert!(letters
+            .chars()
+            .chain(modifiers.chars())
+            .all(|c| phones.contains_key(&c.to_string())));
         let merged: Vec<String> = clusters
             .iter()
             .map(|cluster| cluster.as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect())
             .collect();
-        assert_eq!(merged, JOE_VOWELS);
+        assert_eq!(merged, ["aɪ", "aʊ", "eɪ", "oʊ", "ɔɪ"]);
         for merged in merged {
             assert!(valid_ipa(&merged) && phones.contains_key(&merged));
         }
@@ -77,13 +81,22 @@ use std::io::Read;
 use unicode_normalization::char::is_combining_mark;
 use unicode_segmentation::UnicodeSegmentation;
 
-const MAX_INDEX_BYTES: u64 = 12 * 1024 * 1024;
-const MAX_INDEX_GZ: u64 = 6 * 1024 * 1024;
-const MAX_SHARD_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SHARD_GZ: u64 = 1024 * 1024;
-const MAX_KEY_BYTES: usize = 256;
-const CELL_COUNT: u64 = 180 * 360;
-const FORMAT: u8 = 1;
+pub const MAX_INDEX_BYTES: u64 = 12 * 1024 * 1024;
+pub const MAX_INDEX_GZ: u64 = 6 * 1024 * 1024;
+pub const MAX_SHARD_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_SHARD_GZ: u64 = 1024 * 1024;
+pub const MAX_SHARD_ROWS: usize = 16_384;
+pub const MAX_KEY_BYTES: usize = 256;
+pub const CELL_COUNT: u64 = 180 * 360;
+pub const FORMAT: u8 = 1;
+
+/// Whether a dictionary key satisfies the on-device shard format.
+pub fn valid_key(name: &str) -> bool {
+    name.len() <= MAX_KEY_BYTES
+        && !name.chars().any(char::is_control)
+        && name.chars().any(char::is_alphanumeric)
+        && key(name) == name
+}
 
 /// The app's pinned voice contract. A core opened without this config never fetches names.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -117,15 +130,25 @@ fn digest(s: &str) -> Option<String> {
     (s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
 }
 
+/// The first line of a voice-names index, bound to the published road index.
+pub fn index_header(build: &str, road_sha: &str) -> Option<String> {
+    if !index::safe_build(build) {
+        return None;
+    }
+    let road_sha = digest(road_sha)?;
+    Some(format!("# voice_names\t{FORMAT}\t{build}\t{road_sha}"))
+}
+
+/// The road and pronunciation manifest binding checked before opening an index.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ReleaseId {
+pub struct ReleaseId {
     build: String,
     road_sha: String,
     manifest: Manifest,
 }
 
 impl ReleaseId {
-    fn from_current(current: &index::Current, contract: &Contract) -> Option<Self> {
+    pub fn from_current(current: &index::Current, contract: &Contract) -> Option<Self> {
         let mut manifest: Manifest = serde_json::from_value(current.voice_names.clone()?).ok()?;
         if manifest.format != FORMAT
             || &manifest.contract != contract
@@ -156,7 +179,7 @@ impl ReleaseId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ShardRef {
+pub struct ShardRef {
     cell: u64,
     bytes: u64,
     sha: String,
@@ -164,7 +187,8 @@ struct ShardRef {
     gz_sha: String,
 }
 
-struct Release {
+/// A verified pronunciation index for one road build.
+pub struct Release {
     id: ReleaseId,
     shards: BTreeMap<u64, ShardRef>,
     index_gz: Vec<u8>,
@@ -182,12 +206,12 @@ fn verified_gzip(gz: &[u8], gz_bytes: u64, sha: &str, bytes: u64) -> Option<Vec<
 }
 
 impl Release {
-    fn parse(id: ReleaseId, current: index::Current, gz: Vec<u8>) -> Option<Self> {
+    pub fn parse(id: ReleaseId, current: index::Current, gz: Vec<u8>) -> Option<Self> {
         let m = &id.manifest;
         let raw = verified_gzip(&gz, m.gz_bytes, &m.index_sha256, m.bytes)?;
         let mut lines = std::str::from_utf8(&raw).ok()?.lines();
         // The packer's sorted TSV rows follow this release header, including on an empty release.
-        let header = format!("# voice_names\t{FORMAT}\t{}\t{}", id.build, id.road_sha);
+        let header = index_header(&id.build, &id.road_sha)?;
         if lines.next()? != header {
             return None;
         }
@@ -228,34 +252,26 @@ impl Release {
             current,
         })
     }
+
+    pub fn shard(&self, cell: u64) -> Option<&ShardRef> {
+        self.shards.get(&cell)
+    }
 }
 
-// The positive speech alphabet and merged vowels of the pinned Joe config.
-const JOE_PHONES: &str =
-    "abcdefghijklmnopqrstuvwxyzæçðøħŋœǀǁǂǃɐɑɒɓɔɕɖɗɘəɚɛɜɝɞɟɠɡɢɣɤɥɦɧɨɪɫɬɭɮɯɰɱɲɳɴɵɶɸɹɺɻɽɾʀʁʂʃʄʈʉʊʋʌʍʎʏʐʑʒʔʕʘʙʛʜʝʟʡʢʦʰʲʷˈˌːˑ˞ˤ̧̝̩̪̯̺̻̃̊βεθχᵻⱱ";
-const JOE_VOWELS: [&str; 5] = ["aɪ", "aʊ", "eɪ", "oʊ", "ɔɪ"];
-
-fn joe_phones(mut unit: &str) -> bool {
-    while let Some(c) = unit.chars().next() {
-        // Joe's vowel clusters have length two in code points. Match a known pair
-        // first, as Piper does, before checking individual speech symbols.
-        if let Some(cluster) = JOE_VOWELS.iter().find(|v| unit.starts_with(**v)) {
-            unit = &unit[cluster.len()..];
-        } else if JOE_PHONES.contains(c) {
-            unit = &unit[c.len_utf8()..];
-        } else {
-            return false;
-        }
-    }
-    true
+fn joe_symbols() -> (&'static str, &'static str) {
+    // Line one is the speech alphabet. Line two is stress, length and other modifiers.
+    let mut lines = include_str!("voice_names/joe_symbols.txt").lines();
+    (lines.next().unwrap(), lines.next().unwrap())
 }
 
-fn valid_ipa(ipa: &str) -> bool {
-    if ipa.len() > 256 {
-        return false;
-    }
-    ipa.split(' ')
-        .all(|unit| !unit.is_empty() && unit.chars().any(|c| c.is_alphabetic() && !"ʰʲʷˈˌːˑ˞ˤ".contains(c)) && joe_phones(unit))
+/// Accept Joe-compatible phones, with a speech symbol in each space-separated unit.
+pub fn valid_ipa(ipa: &str) -> bool {
+    let (letters, modifiers) = joe_symbols();
+    ipa.len() <= 256
+        && ipa.split(' ').all(|unit| {
+            unit.chars().any(|c| letters.contains(c))
+                && unit.chars().all(|c| letters.contains(c) || modifiers.contains(c))
+        })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
@@ -283,7 +299,7 @@ struct Shard {
 type Dictionary = HashMap<String, Vec<(Kind, String, Source)>>;
 
 impl ShardRef {
-    fn verify(&self, gz: &[u8]) -> Option<Vec<u8>> {
+    pub fn verify(&self, gz: &[u8]) -> Option<Vec<u8>> {
         let raw = verified_gzip(gz, self.gz, &self.gz_sha, self.bytes)?;
         self.parse(&raw)?;
         Some(raw)
@@ -294,18 +310,12 @@ impl ShardRef {
             return None;
         }
         let shard: Shard = serde_json::from_slice(raw).ok()?;
-        if shard.format != FORMAT || shard.cell != self.cell || shard.rows.is_empty() || shard.rows.len() > 16_384 {
+        if shard.format != FORMAT || shard.cell != self.cell || shard.rows.is_empty() || shard.rows.len() > MAX_SHARD_ROWS {
             return None;
         }
         let mut dict = Dictionary::new();
         for (kind, name, ipa, source) in shard.rows {
-            if name.is_empty()
-                || name.len() > MAX_KEY_BYTES
-                || name.chars().any(char::is_control)
-                || !name.chars().any(char::is_alphanumeric)
-                || key(&name) != name
-                || !valid_ipa(&ipa)
-            {
+            if !valid_key(&name) || !valid_ipa(&ipa) {
                 return None;
             }
             let options = dict.entry(name).or_default();

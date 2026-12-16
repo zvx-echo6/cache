@@ -1702,9 +1702,7 @@ impl Inner {
         let target = match pending {
             Some((b, _)) => b,
             None => {
-                if self.names_update_status(&self.st()).is_null() {
-                    self.check_update()?;
-                }
+                self.check_update()?;
                 let road_update = self.st().update.clone();
                 if let Some((build, _)) = road_update {
                     build

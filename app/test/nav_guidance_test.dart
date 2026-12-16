@@ -1,6 +1,7 @@
 import 'package:cache/nav/guidance.dart';
 import 'package:cache/nav/ui/drive_screen.dart' show DriveRow;
 import 'package:cache/nav/units.dart';
+import 'package:cache/nav/voice_names.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -115,6 +116,43 @@ void main() {
       expect(g.clauseFor(m), 'follow Iron Creek Trail northwest for half a mile');
       const unnamed = ProgressManeuver(index: 3, kind: 'offroad_follow', type: 'offroad_follow', instruction: 'x', lat: 0, lon: 0, distanceM: 100, lengthM: 805, cardinal: 'N', trailKind: 'road');
       expect(g.clauseFor(unnamed), 'follow the road north for half a mile');
+    });
+
+    test('a route-backed follow tail gets phones without changing its text', () async {
+      const name = 'Coeur d’Alene River Road';
+      const ipa = 'kˌɔːɹ dəlˈeɪn';
+      const point = GeoPoint(47.7, -116.78);
+      final json = fakeRouteJson();
+      final steps = (json['maneuvers'] as List).cast<Map<String, dynamic>>();
+      steps[1]['distance_m'] = 400;
+      steps[2].addAll({
+        'kind': 'offroad_follow',
+        'type': 'offroad_follow',
+        'lat': point.lat,
+        'lon': point.lon,
+        'follow': {'name': name},
+      });
+      final route = MapRoute.fromJson(json);
+      final progress = at(json, 0.30);
+      final guidance = GuidanceEngine(fmt: fmt, mode: 'drive', destination: 'X', maneuvers: route.maneuvers);
+      final tail = guidance.tailFor(progress.next!, progress)!;
+      final names = RouteVoiceNames(route, 1, (items) async => (
+        generation: 1,
+        hits: [
+          for (var i = 0; i < items.length; i++)
+            if (items[i].text == name && items[i].point == point)
+              (id: i, start: 0, end: name.length, ipa: ipa),
+        ],
+      ));
+      await names.prefetch(routeNamePrompts(route));
+      expect(tail.forms.last.text, 'then follow $name');
+      for (final form in tail.forms) {
+        final prompt = form.prompt;
+        final phone = names.phonesFor(prompt).single;
+        expect(prompt.text, form.text);
+        expect(prompt.text.substring(phone.start16, phone.end16), name);
+        expect(phone.ipa, ipa);
+      }
     });
 
     test('the opening gives the destination, the trip, and the first instruction', () {

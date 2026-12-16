@@ -582,7 +582,8 @@ impl Inner {
             );
         }
         if let Some((_, id)) = self.names_current(st) {
-            if (st.names.checked.as_ref() == Some(&id) || st.names.refresh)
+            if st.names.error.is_none()
+                && (st.names.checked.as_ref() == Some(&id) || st.names.refresh)
                 && st.names.release(&id).is_none()
                 && st.regions.iter().any(|r| has_roads(r, &id.build))
             {
@@ -895,7 +896,7 @@ impl Inner {
                 break;
             }
             let cell = geo::tile_id(1, lon, lat);
-            let Some(shard) = active.release.shards.get(&cell) else {
+            let Some(shard) = active.release.shard(cell) else {
                 continue;
             };
             let covered = st.regions.iter().any(|r| {
