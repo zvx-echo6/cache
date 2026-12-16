@@ -9,6 +9,28 @@ use cache_video::{Video, VideoCfg};
 use serde::Deserialize;
 use std::sync::Arc;
 
+/// The app allows ten stops. `cache_navigate::map::route` routes each leg separately, so Valhalla receives two
+/// locations per request; its configured auto/taxi/truck limit of 20 is not the limiting factor here.
+const MAX_VIA_POINTS: usize = 10;
+
+fn via_count_is_supported(v: &serde_json::Value) -> bool {
+    matches!(v, serde_json::Value::Array(a) if a.len() <= MAX_VIA_POINTS)
+}
+
+#[cfg(test)]
+mod via_limit_tests {
+    use super::via_count_is_supported;
+    use serde_json::json;
+
+    #[test]
+    fn native_map_route_accepts_eight_nine_and_ten_via_points_but_rejects_eleven() {
+        for count in [8, 9, 10] {
+            assert!(via_count_is_supported(&json!(vec![{}; count])), "{count} via points");
+        }
+        assert!(!via_count_is_supported(&json!(vec![{}; 11])), "11 via points exceed the app limit");
+    }
+}
+
 /// Embeds a search query: the model id and the vector, or None when it cannot.
 type QueryEmbedder = dyn Fn(&str) -> Option<(String, Vec<f32>)>;
 
@@ -696,8 +718,8 @@ impl crate::handle::Handle {
         let from = self.map_end(o.get("from"), "from")?;
         let via = match o.get("via") {
             None | Some(serde_json::Value::Null) => vec![],
-            Some(serde_json::Value::Array(a)) if a.len() <= 8 => a.iter().enumerate().map(|(i, e)| self.map_end(Some(e), &format!("via[{i}]"))).collect::<Result<Vec<_>>>()?,
-            Some(_) => return Err(Error::bad_json("via: must be an array of at most 8 places")),
+            Some(v) if via_count_is_supported(v) => v.as_array().expect("validated array").iter().enumerate().map(|(i, e)| self.map_end(Some(e), &format!("via[{i}]"))).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(Error::bad_json("via: must be an array of at most 10 places")),
         };
         let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
         let flag = |k: &str| -> Result<bool> {

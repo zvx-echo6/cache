@@ -399,6 +399,12 @@ class SharingState extends ChangeNotifier {
     return k != null && kindOn(k) && peers.isNotEmpty;
   }
 
+  /// Whether deleting a saved video here also deletes it from linked devices sharing Videos.
+  bool get videosTakenByAnotherDevice {
+    final k = kinds.where((k) => k.id == 'videos').firstOrNull;
+    return k != null && kindOn(k) && peers.isNotEmpty;
+  }
+
   /// Switches one item on or off. Switching one on in a kind that is off shares the kind with that item alone.
   Future<void> setItem(DataKind k, ShareItem it, bool on) => _driver.setItem(k, it, on);
 

@@ -134,12 +134,12 @@ class Notice extends StatelessWidget {
 }
 
 /// The one question before a saved video is deleted, the same from every place that offers Delete.
-Future<bool> confirmDeleteVideo(BuildContext context, {required int bytes}) async {
+Future<bool> confirmDeleteVideo(BuildContext context, {required int bytes, bool synced = false}) async {
   final yes = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
       title: const Text('Delete this video?'),
-      content: Text('It is deleted from this device (${formatBytes(bytes)}). You can download it again later.'),
+      content: Text('It is deleted from this device${synced ? ' and your linked devices that share Videos' : ''} (${formatBytes(bytes)}). You can download it again later.'),
       actions: [
         TextButton(key: const ValueKey('video-delete-keep'), onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep')),
         TextButton(key: const ValueKey('video-delete-yes'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),

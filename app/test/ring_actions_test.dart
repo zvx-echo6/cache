@@ -86,6 +86,7 @@ void main() {
       await nav.addStop(pin('S$i', 42.0 + i / 10, -114.0));
     }
     expect(nav.stops.length, NavState.maxStops);
+    expect(backend.vias.last.length, NavState.maxStops, reason: 'the route request includes every allowed stop');
     expect(await nav.addStop(pin('One too many', 42.0, -114.0)), isFalse);
     expect(events.whereType<NavNotice>().last.text, 'A route has at most 10 stops');
     nav.cancelDirections();
