@@ -13,8 +13,8 @@ class VoicePlace {
         name: '${j['name'] ?? ''}',
         kindId: '${j['kind_id'] ?? ''}',
         brand: j['brand'] is String && (j['brand'] as String).isNotEmpty ? j['brand'] as String : null,
-        lat: (j['lat'] as num?)?.toDouble() ?? 0,
-        lon: (j['lon'] as num?)?.toDouble() ?? 0,
+        lat: j['lat'] is num && j['lon'] is num ? (j['lat'] as num).toDouble() : 0,
+        lon: j['lat'] is num && j['lon'] is num ? (j['lon'] as num).toDouble() : 0,
       );
 
   final String id;
@@ -52,6 +52,7 @@ class VoiceNote {
     required this.fromM,
     required this.toM,
     this.phrase = '',
+    this.spokenName,
     this.relation = VoiceRelation.after,
     this.side,
     this.daylight = true,
@@ -121,6 +122,10 @@ class VoiceNote {
     if (at == null || from == null || to == null) return null;
     final subtype = j['subtype'] is String ? j['subtype'] as String : null;
     final name = j['name'] is String ? (j['name'] as String).trim() : '';
+    final placeId = j['place_id'];
+    final place = placeId is String && placeId.isNotEmpty
+        ? VoicePlace.fromJson({'id': placeId, 'name': name, 'lat': j['lat'], 'lon': j['lon']})
+        : null;
     final direction = j['direction'] == 'left' || j['direction'] == 'right' ? j['direction'] as String : null;
     VoiceNote make({String? subtype, double? endM, int count = 0}) => VoiceNote(
           id: id,
@@ -137,7 +142,7 @@ class VoiceNote {
           toKph: _num(j['to_kph']),
           elevationM: _num(j['elevation_m']),
           side: j['side'] == 'left' || j['side'] == 'right' ? j['side'] as String : null,
-          place: j['place_id'] is String && (j['place_id'] as String).isNotEmpty ? VoicePlace(id: j['place_id'] as String, name: name) : null,
+          place: place,
           direction: direction,
           radiusM: _num(j['radius_m']),
           minRadiusM: _num(j['min_radius_m']),
@@ -185,10 +190,20 @@ class VoiceNote {
   }
 
   static VoiceNote? _landmark(Map j, String id, String kind, int priority) {
-    final phrase = j['phrase'];
+    final rawPhrase = j['phrase'];
     final rel = VoiceRelation.parse(j['relation']);
     final from = (j['from_m'] as num?)?.toDouble(), to = (j['to_m'] as num?)?.toDouble();
-    if (phrase is! String || phrase.trim().isEmpty || rel == null || from == null || to == null) return null;
+    if (rawPhrase is! String || rawPhrase.trim().isEmpty || rel == null || from == null || to == null) return null;
+    final phrase = rawPhrase.trim();
+    final trimStart = rawPhrase.length - rawPhrase.trimLeft().length;
+    final source = j['spoken_name'];
+    ({int start, int end})? spokenName;
+    if (source case [final int start, final int end]) {
+      bool boundary(int offset) => offset == rawPhrase.length || (rawPhrase.codeUnitAt(offset) & 0xfc00) != 0xdc00;
+      if (start >= trimStart && start < end && end <= trimStart + phrase.length && boundary(start) && boundary(end)) {
+        spokenName = (start: start - trimStart, end: end - trimStart);
+      }
+    }
     final side = j['side'];
     return VoiceNote(
       id: id,
@@ -197,7 +212,8 @@ class VoiceNote {
       priority: priority,
       fromM: from,
       toM: to,
-      phrase: phrase.trim(),
+      phrase: phrase,
+      spokenName: spokenName,
       relation: rel,
       side: side == 'left' || side == 'right' ? side as String : null,
       daylight: j['daylight'] != false,
@@ -228,6 +244,8 @@ class VoiceNote {
 
   /// The whole noun phrase to speak and show ("the Shell").
   final String phrase;
+  /// The name or brand selected by the core, in UTF-16 offsets in [phrase].
+  final ({int start, int end})? spokenName;
   final VoiceRelation relation;
 
   /// `left` or `right`: for a landmark, set only when the place is across the road from the turn side; for scenery, the side of

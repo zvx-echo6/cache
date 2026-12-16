@@ -10,6 +10,8 @@ library;
 
 import 'package:cache_search/cache_search.dart';
 
+import 'named_prompt.dart';
+
 StreetName? _first(List<StreetName> s, {required bool routeNumber}) {
   for (final n in s) {
     if (n.isRouteNumber == routeNumber) return n;
@@ -31,7 +33,14 @@ String? shownRoad(List<StreetName> s) {
 }
 
 /// The road as the voice says it, or null when it has no name or number.
-String? spokenRoad(List<StreetName> s) => _first(s, routeNumber: false)?.text ?? _numbers(s);
+String? spokenRoad(List<StreetName> s) => spokenRoadPrompt(s)?.text;
+
+NamedPrompt? spokenRoadPrompt(List<StreetName> streets, {String source = '', GeoPoint? point}) {
+  final name = _first(streets, routeNumber: false);
+  if (name != null) return NamedPrompt.name(name.text, source, VoiceNameKind.road, name.hasMapFlag ? point : null);
+  final numbers = _numbers(streets);
+  return numbers == null ? null : NamedPrompt.plain(numbers);
+}
 
 /// Valhalla's [instruction] with the road worded by [word] ([shownRoad] or [spokenRoad]); the rest stays as Valhalla wrote it.
 ///
@@ -40,22 +49,57 @@ String? spokenRoad(List<StreetName> s) => _first(s, routeNumber: false)?.text ??
 /// ([beginStreets], "Turn right onto A. Continue on B.") come first in Valhalla's text, so they are replaced first and the
 /// maneuver's own names after them. Names the text does not hold leave it as it is.
 String instructionWith(String instruction, List<StreetName> streets, List<StreetName> beginStreets, String? Function(List<StreetName>) word) {
-  final (afterBegin, from) = _replaceNames(instruction, 0, beginStreets, word);
-  return _replaceNames(afterBegin, from, streets, word).$1;
+  NamedPrompt? choose(List<StreetName> names) {
+    if (names.isEmpty) return null;
+    final text = word(names);
+    return text == null ? null : NamedPrompt.plain(text);
+  }
+  final begin = choose(beginStreets);
+  return _instruction(instruction, streets, beginStreets, choose(streets), begin).text;
 }
 
-/// [text] with the first stretch at or after [from] that is [names] as Valhalla joins them (all of them, else the longest
-/// leading run of them) replaced by [word]'s choice; and where the replacement ends (or [from] when nothing was replaced).
-(String, int) _replaceNames(String text, int from, List<StreetName> names, String? Function(List<StreetName>) word) {
-  if (names.isEmpty) return (text, from);
-  final chosen = word(names);
-  if (chosen == null) return (text, from);
+NamedPrompt _instruction(String text, List<StreetName> streets, List<StreetName> begin, NamedPrompt? road, NamedPrompt? first) {
+  final (afterBegin, from) = _replaceNames(NamedPrompt.plain(text), 0, begin, first);
+  return _replaceNames(afterBegin, from, streets, road).$1;
+}
+
+NamedPrompt _spokenInstruction(String text, List<StreetName> streets, List<StreetName> begin, int index, GeoPoint? point) {
+  return _instruction(text, streets, begin,
+    spokenRoadPrompt(streets, source: 'maneuver:$index:street', point: point),
+    spokenRoadPrompt(begin, source: 'maneuver:$index:begin', point: point));
+}
+
+final _wordCharacter = RegExp(r'[\p{L}\p{N}\p{M}]', unicode: true);
+final _sentenceEnd = RegExp(r'[.!?]');
+
+bool _certainNameSpan(String text, String joined, int start) {
+  if (joined.isEmpty) return false;
+  final end = start + joined.length;
+  if (start > 0 && _wordCharacter.hasMatch(text[start - 1]) ||
+      end < text.length && _wordCharacter.hasMatch(text[end])) {
+    return false;
+  }
+  final again = text.indexOf(joined, end);
+  // Two occurrences in the same clause can include a heading or a sign's
+  // wording. Keep the existing replacement but leave the uncertainty unmarked.
+  return again < 0 || _sentenceEnd.hasMatch(text.substring(end, again));
+}
+
+/// Replace the longest leading run of Valhalla's joined names at or after
+/// [from]. Continue looking for the second road after the replacement.
+(NamedPrompt, int) _replaceNames(NamedPrompt prompt, int from, List<StreetName> names, NamedPrompt? chosen) {
+  if (chosen == null) return (prompt, from);
   for (var k = names.length; k >= 1; k--) {
     final joined = names.take(k).map((n) => n.text).join('/');
-    final at = text.indexOf(joined, from);
-    if (at >= 0) return (text.replaceRange(at, at + joined.length, chosen), at + chosen.length);
+    final at = prompt.text.indexOf(joined, from);
+    if (at >= 0) {
+      final replacement = chosen.ranges.isEmpty || _certainNameSpan(prompt.text, joined, at)
+          ? chosen
+          : NamedPrompt.plain(chosen.text);
+      return (prompt.slice(0, at) + replacement + prompt.slice(at + joined.length), at + replacement.text.length);
+    }
   }
-  return (text, from);
+  return (prompt, from);
 }
 
 /// A route's main road as the screens show it: a `major_roads` entry (`name`, and `streets` from the core), or null.
@@ -71,16 +115,27 @@ extension ProgressManeuverWords on ProgressManeuver {
   String get shownInstruction => instructionWith(instruction, streets, beginStreets, shownRoad);
 
   /// The instruction as the voice says it.
-  String get spokenInstruction => instructionWith(instruction, streets, beginStreets, spokenRoad);
+  String get spokenInstruction => spokenPrompt.text;
+
+  NamedPrompt get spokenPrompt => _spokenInstruction(instruction, streets, beginStreets, index, voicePoint);
+
+  GeoPoint? get voicePoint => hasCoordinates ? voiceNamePoint(lat, lon) : null;
 
   /// The road the maneuver goes onto (or the one being driven, for `current`), as the screens show it.
   String? get shownRoadName => shownRoad(streets);
 }
 
 extension ManeuverWords on Maneuver {
+  NamedPrompt get spokenPrompt => _spokenInstruction(instruction, streets, beginStreets, index, voicePoint);
+
+  GeoPoint? get voicePoint => hasCoordinates ? voiceNamePoint(lat, lon) : null;
+
   /// The instruction as the turn list shows it.
   String get shownInstruction => instructionWith(instruction, streets, beginStreets, shownRoad);
 
   /// The road, as the screens show it.
   String? get shownRoadName => shownRoad(streets);
 }
+
+NamedPrompt followRoadPrompt(String name, int index, GeoPoint? point) =>
+    NamedPrompt.name(name, 'maneuver:$index:follow', VoiceNameKind.road, point);

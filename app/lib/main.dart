@@ -1200,6 +1200,8 @@ class _CacheAppState extends State<CacheApp> {
     voiceLevel: maps.voiceLevelForMode,
     hiddenPlaces: VoiceHiddenPlaces(),
     placesBuild: () => regions.placesBuild,
+    resolveVoiceNames: plat.isAndroid || plat.isIOS ? regions.lookupVoiceNames : null,
+    voiceNamesGeneration: plat.isAndroid || plat.isIOS ? regions.voiceNamesGeneration : null,
   );
   // Guidance's position: the phone's GPS, or the car's test drive along the route (Android Auto's onAutoDriveEnabled).
   // The elevation of the route shown: one for the phone's Maps screen and the car's climb card.

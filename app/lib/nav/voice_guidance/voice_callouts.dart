@@ -9,6 +9,9 @@ library;
 
 import 'dart:math' as math;
 
+import 'package:cache_search/cache_search.dart' show GeoPoint;
+
+import '../named_prompt.dart';
 import '../../roads/road_event.dart' show RoadEventKind;
 import '../../roads/road_route_match.dart';
 import '../units.dart';
@@ -47,7 +50,12 @@ String speedDropLine(VoiceNote n, Fmt fmt) {
   return 'Speed limit $r.';
 }
 
-String townLine(VoiceNote n) => 'Entering ${n.name}.';
+String townLine(VoiceNote n) => townPrompt(n, null).text;
+
+NamedPrompt calloutNamePrompt(VoiceNote n, GeoPoint? point) =>
+    NamedPrompt.name(n.name, 'callout:${n.id}', n.kind == VoiceNote.road ? VoiceNameKind.road : VoiceNameKind.place, point);
+
+NamedPrompt townPrompt(VoiceNote n, GeoPoint? point) => calloutNamePrompt(n, point).wrap('Entering ', '.');
 
 String _thousands(String s) => s.replaceAllMapped(RegExp(r'(\d)(?=(\d{3})+(?!\d))'), (m) => '${m[1]},');
 
@@ -55,11 +63,16 @@ String _thousands(String s) => s.replaceAllMapped(RegExp(r'(\d)(?=(\d{3})+(?!\d)
 String heightWords(Fmt fmt, double m) => _thousands(fmt.spokenHeight(m));
 
 /// The forms of a scenery line, longest first: "Mores Creek Summit ahead, 6,120 feet." then "Mores Creek Summit ahead."
-List<String> sceneryForms(VoiceNote n, Fmt fmt) {
+List<String> sceneryForms(VoiceNote n, Fmt fmt) => [for (final p in sceneryPrompts(n, fmt, null)) p.text];
+
+List<NamedPrompt> sceneryPrompts(VoiceNote n, Fmt fmt, GeoPoint? point) {
   final side = n.side == null ? '' : ' on your ${n.side}';
-  final short = '${n.name} ahead$side.';
-  final withHeight = n.elevationM != null && n.subtype != 'water' ? '${n.name} ahead$side, ${heightWords(fmt, n.elevationM!)}.' : null;
-  return [?withHeight, short, if (side.isNotEmpty) '${n.name} ahead.'];
+  final name = calloutNamePrompt(n, point);
+  return [
+    if (n.elevationM != null && n.subtype != 'water') name.wrap('', ' ahead$side, ${heightWords(fmt, n.elevationM!)}.'),
+    name.wrap('', ' ahead$side.'),
+    if (side.isNotEmpty) name.wrap('', ' ahead.'),
+  ];
 }
 
 /// The Co-pilot word for a curve (design 3.2).
@@ -160,6 +173,7 @@ String? linkBetween(VoiceNote a, VoiceNote b, Fmt fmt) {
 /// What the scheduler needs to know about the drive to decide: the ways of travel, the position and the speed.
 class CalloutContext {
   const CalloutContext({
+    this.namePoints = const {},
     required this.notes,
     required this.level,
     required this.group,
@@ -171,6 +185,8 @@ class CalloutContext {
     this.turnPromptPoints = const [],
     this.said = const {},
   });
+
+  final Map<VoiceNote, GeoPoint> namePoints;
 
   /// All notes of the route: from the core, and the crests and dips the app made from its elevation profile.
   final List<VoiceNote> notes;
@@ -288,17 +304,20 @@ List<VoiceExtra> calloutCandidates(CalloutContext c) {
         final f = _fit([speedDropLine(n, c.fmt)], at, c);
         out.add(VoiceExtra(id: key, rank: rankSpeedDrop, text: f.text, startM: start(n, f.text, 10), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'speed_drop', text: f.text)));
       case VoiceNote.town:
-        final f = _fit([townLine(n)], at, c);
-        out.add(VoiceExtra(id: key, rank: rankTown, text: f.text, startM: start(n, f.text, 8), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'town', text: f.text)));
+        final prompt = townPrompt(n, c.namePoints[n]);
+        final f = _fit([prompt.text], at, c);
+        out.add(VoiceExtra(id: key, rank: rankTown, text: f.text, prompt: prompt, startM: start(n, f.text, 8), latestM: math.min(f.latestM, n.toM), pointM: at, card: VoiceCard(kind: 'town', text: f.text)));
       case VoiceNote.scenery:
         if (tightSoon()) break;
-        final f = _fit(sceneryForms(n, c.fmt), at, c);
+        final forms = sceneryPrompts(n, c.fmt, c.namePoints[n]);
+        final f = _fit([for (final p in forms) p.text], at, c);
         final sub = switch (n.subtype) { 'pass' => 0, 'peak' => 1, _ => 2 };
         out.add(VoiceExtra(
           id: key,
           rank: rankScenery,
           sub: sub,
           text: f.text,
+          prompt: forms[f.index],
           startM: math.max(n.fromM, at - 1500),
           latestM: math.min(f.latestM, n.toM),
           pointM: at,

@@ -1,4 +1,5 @@
 
+import 'package:cache_voice/prepare.dart' show PhoneOverride;
 import 'package:flutter_tts/flutter_tts.dart';
 import '../platform.dart' as plat;
 import '../platform/app_log.dart';
@@ -11,6 +12,27 @@ abstract class Speaker {
 
   /// Stops speaking and drops what was waiting.
   Future<void> stop();
+}
+
+final class SpeechPrompt {
+  SpeechPrompt(this.text, Iterable<PhoneOverride> phones) : phones = List.unmodifiable(phones);
+  const SpeechPrompt.plain(this.text) : phones = const [];
+
+  final String text;
+  final List<PhoneOverride> phones;
+}
+
+abstract interface class NamedSpeaker implements Speaker {
+  Future<void> speakNamed(SpeechPrompt prompt);
+}
+
+extension SpeakPrompt on Speaker {
+  Future<void> speakPrompt(SpeechPrompt prompt) {
+    final speaker = this;
+    return prompt.phones.isNotEmpty && speaker is NamedSpeaker
+        ? speaker.speakNamed(prompt)
+        : speaker.speak(prompt.text);
+  }
 }
 
 /// A [Speaker] that says when it has said every prompt it was given ([onIdle]): the car side then lets the audio session or

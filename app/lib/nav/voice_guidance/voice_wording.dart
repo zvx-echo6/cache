@@ -7,6 +7,9 @@
 ///   arrival  "Your destination is on the right, just past the Shell."
 library;
 
+import 'package:cache_search/cache_search.dart' show GeoPoint;
+
+import '../named_prompt.dart';
 import 'voice_note.dart';
 
 /// The landmark phrase is at most this many words ("the church", "the McDonald's").
@@ -28,8 +31,13 @@ bool noteIsWordable(VoiceNote n) {
   return w >= 1 && w <= maxLandmarkWords;
 }
 
-/// "the church on your left": the phrase and, when the place is across the road, its side.
-String _placeWords(VoiceNote n) => n.side == null ? n.phrase : '${n.phrase} on your ${n.side}';
+/// Use the core's selected place or brand range inside the landmark phrase.
+NamedPrompt landmarkNamePrompt(VoiceNote n, GeoPoint? point) {
+  final span = n.spokenName;
+  if (span == null || point == null) return NamedPrompt.plain(n.phrase);
+  return NamedPrompt.name(n.phrase.substring(span.start, span.end), 'landmark:${n.id}', VoiceNameKind.place, point)
+      .wrap(n.phrase.substring(0, span.start), n.phrase.substring(span.end));
+}
 
 String _relationWord(VoiceNote n) {
   if (n.isArrivalLandmark) {
@@ -47,25 +55,32 @@ String _relationWord(VoiceNote n) {
 }
 
 /// The landmark as it ends a near prompt: "after the Shell", "just past the Shell".
-String landmarkTail(VoiceNote n) => '${_relationWord(n)} ${_placeWords(n)}';
+String landmarkTail(VoiceNote n) => landmarkTailPrompt(n, null).text;
+
+NamedPrompt landmarkTailPrompt(VoiceNote n, GeoPoint? point) =>
+    landmarkNamePrompt(n, point).wrap('${_relationWord(n)} ', n.side == null ? '' : ' on your ${n.side}');
 
 /// The landmark as it starts an at-turn prompt: "After the Shell".
-String landmarkLead(VoiceNote n) {
-  final t = landmarkTail(n);
-  return '${t[0].toUpperCase()}${t.substring(1)}';
-}
+String landmarkLead(VoiceNote n) => landmarkTailPrompt(n, null).capitalized().text;
 
 /// What the banner shows: the same words as the lead, led by the relation ("After the Shell", "At the church on your left").
 String landmarkBannerText(VoiceNote n) => landmarkLead(n);
 
-String _sentence(String clause) => clause.isEmpty ? clause : '${clause[0].toUpperCase()}${clause.substring(1)}.';
-
 /// The near prompt: "In 1000 feet, CLAUSE, TAIL." Null when the line would pass [maxNearWords].
-String? nearLine(String distance, String clause, VoiceNote n) {
-  final line = _sentence('in $distance, $clause, ${landmarkTail(n)}');
-  return wordCount(line) > maxNearWords ? null : line;
+String? nearLine(String distance, String clause, VoiceNote n) =>
+    nearLinePrompt(distance, NamedPrompt.plain(clause), n, null)?.text;
+
+NamedPrompt? nearLinePrompt(String distance, NamedPrompt clause, VoiceNote n, GeoPoint? point) {
+  final line = (clause.wrap('in $distance, ', ', ') + landmarkTailPrompt(n, point)).sentence();
+  return wordCount(line.text) > maxNearWords ? null : line;
 }
 
 /// The at-turn (or at-arrival) prompt: "LEAD, CLAUSE." The street stays (decision 1), and there is no cap beyond the
 /// phrase's four words.
-String atLine(String clause, VoiceNote n, {String? tail}) => tail == null ? '${landmarkLead(n)}, $clause.' : '${landmarkLead(n)}, $clause, $tail.';
+String atLine(String clause, VoiceNote n, {String? tail}) =>
+    atLinePrompt(NamedPrompt.plain(clause), n, null, tail: tail == null ? null : NamedPrompt.plain(tail)).text;
+
+NamedPrompt atLinePrompt(NamedPrompt clause, VoiceNote n, GeoPoint? point, {NamedPrompt? tail}) {
+  final lead = landmarkTailPrompt(n, point).capitalized();
+  return tail == null ? lead + clause.wrap(', ', '.') : lead + clause.wrap(', ', ', ') + tail.wrap('', '.');
+}

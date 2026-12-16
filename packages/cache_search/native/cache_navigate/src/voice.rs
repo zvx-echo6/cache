@@ -260,6 +260,8 @@ struct Cand<'a> {
     /// Seen from far (day score 3): looked for within [`BIG_RADIUS_M`].
     big: bool,
     phrase: String,
+    /// The selected name within the phrase, as half-open UTF-16 offsets.
+    spoken_name: Option<(usize, usize)>,
     branded: bool,
     /// The brand the per-place file filled in for a place that had none.
     brand_fill: Option<String>,
@@ -270,7 +272,7 @@ struct Cand<'a> {
 /// Words said for a name: "the Shell", not "the The Shell".
 fn the(name: &str) -> String {
     let n = name.trim();
-    let rest = if n.len() > 4 && n[..4].eq_ignore_ascii_case("the ") { n[4..].trim_start() } else { n };
+    let rest = if n.len() > 4 && n.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("the ")) { n[4..].trim_start() } else { n };
     format!("the {rest}")
 }
 
@@ -278,23 +280,54 @@ fn words(s: &str) -> usize {
     s.split_whitespace().count()
 }
 
+type Wording = (String, Option<(usize, usize)>);
+
+fn named_phrase(name: &str) -> Wording {
+    let phrase = the(name);
+    let end = phrase.encode_utf16().count();
+    (phrase, Some((4, end)))
+}
+
+/// An authored phrase can include an actual name or brand and ordinary words.
+/// Attribute only a unique, whole occurrence of a value supplied for this place.
+fn authored_name<'a>(phrase: &str, names: impl IntoIterator<Item = Option<&'a str>>) -> Option<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'' || c == '’';
+    let mut matches = Vec::new();
+    for name in names.into_iter().flatten() {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut occurrences = phrase.match_indices(name).filter(|(at, _)| {
+            !phrase[..*at].chars().next_back().is_some_and(word) && !phrase[*at + name.len()..].chars().next().is_some_and(word)
+        });
+        if let Some((at, _)) = occurrences.next() {
+            if occurrences.next().is_none() {
+                matches.push((at, name.len()));
+            }
+        }
+    }
+    let (start, len) = matches.into_iter().max_by_key(|&(_, len)| len)?;
+    Some((phrase[..start].encode_utf16().count(), phrase[..start + len].encode_utf16().count()))
+}
+
 /// What to say for a place: a chain by its name (up to 3 words), a kind that is known by its own name (up to 4 words) by
 /// the name, anything else by the kind's word. A one-off business name is never said. None: nothing to say.
-fn phrase_of(p: &NotePlace, k: &Kind) -> Option<String> {
+fn phrase_of(p: &NotePlace, k: &Kind) -> Option<Wording> {
     let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     if p.brand {
         if let Some(n) = name.filter(|n| words(n) <= 3) {
-            return Some(the(n));
+            return Some(named_phrase(n));
         }
     } else if k.own_name {
         if let Some(n) = name.filter(|n| words(n) <= 4) {
-            return Some(the(n));
+            return Some(named_phrase(n));
         }
     }
     if k.spoken.is_empty() {
         None
     } else {
-        Some(format!("the {}", k.spoken))
+        Some((format!("the {}", k.spoken), None))
     }
 }
 
@@ -312,7 +345,7 @@ impl Ctx<'_> {
     fn cand<'a>(&self, p: &'a NotePlace, local: &Local) -> Result<Cand<'a>, &'static str> {
         let kind = p.kind_id.as_deref().and_then(|k| self.places.kind(k));
         let ov = self.places.landmark(&p.id);
-        let (phrase, day, night, brand_fill) = match &ov {
+        let ((phrase, spoken_name), day, night, brand_fill) = match &ov {
             Some(o) => {
                 let (day, night) = (o.day.or(kind.map(|k| k.day)), o.night.or(kind.map(|k| k.night)));
                 let (Some(day), Some(night)) = (day, night) else { return Err("no kind") };
@@ -321,10 +354,11 @@ impl Ctx<'_> {
                 }
                 let fill = Some(o.brand.trim().to_string()).filter(|b| !b.is_empty() && !p.brand);
                 let phrase = if !o.phrase.trim().is_empty() {
-                    o.phrase.trim().to_string()
+                    let text = o.phrase.trim();
+                    (text.to_string(), authored_name(text, [p.name.as_deref(), fill.as_deref()]))
                 } else {
                     match fill.as_deref().filter(|b| words(b) <= 3) {
-                        Some(b) => the(b),
+                        Some(b) => named_phrase(b),
                         None => return Err("silenced by the per-place file"),
                     }
                 };
@@ -342,7 +376,7 @@ impl Ctx<'_> {
         if self.night && p.hours.as_deref().is_some_and(|h| self.places.open_at(h, p.lat, p.lon, self.t) == Some(false)) {
             score -= 1;
         }
-        Ok(Cand { place: p, big: day == 3, phrase, branded: p.brand || brand_fill.is_some(), brand_fill, score, xy: local.xy(p.lat, p.lon) })
+        Ok(Cand { place: p, big: day == 3, phrase, spoken_name, branded: p.brand || brand_fill.is_some(), brand_fill, score, xy: local.xy(p.lat, p.lon) })
     }
 }
 
@@ -639,6 +673,7 @@ impl Selector<'_> {
             "from_m": (at_m - WINDOW_BEFORE_M).max(0.0).round(),
             "to_m": at_m.round(),
             "phrase": c.phrase,
+            "spoken_name": c.spoken_name,
             "relation": rel.name(),
             "side": said(c.xy).map(|s| if s > 0 { "left" } else { "right" }),
             "daylight": !ctx.night,
@@ -687,6 +722,7 @@ impl Selector<'_> {
             "from_m": (at_m - WINDOW_BEFORE_M).max(0.0).round(),
             "to_m": at_m.round(),
             "phrase": c.phrase,
+            "spoken_name": c.spoken_name,
             "relation": Rel::Past.name(),
             "side": Value::Null,
             "daylight": !ctx.night,

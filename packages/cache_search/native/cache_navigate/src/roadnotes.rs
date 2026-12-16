@@ -887,7 +887,7 @@ fn town_notes(line: &Line, towns: &Towns, clock: &Timeline) -> Vec<Value> {
                         P_TOWN,
                         enter - TOWN_BEFORE_M,
                         enter + TOWN_AFTER_M,
-                        json!({"at_m": enter.round(), "name": town.name, "place_id": town.id, "rural_s": rural.map(f64::round)}),
+                        json!({"at_m": enter.round(), "name": town.name, "place_id": town.id, "lat": town.lat, "lon": town.lon, "rural_s": rural.map(f64::round)}),
                     ));
                 }
             }
@@ -1034,7 +1034,8 @@ fn scenery_notes(line: &Line, places: &dyn NotePlaces, towns: &Towns, on_foot: b
                 P_SCENERY,
                 from,
                 to,
-                json!({"subtype": subtype, "at_m": at.round(), "name": name, "elevation_m": elevation, "side": side, "place_id": p.id, "kind_id": kind, "offset_m": dist.round(), "order": rank}),
+                json!({"subtype": subtype, "at_m": at.round(), "name": name, "elevation_m": elevation, "side": side,
+                    "place_id": p.id, "lat": p.lat, "lon": p.lon, "kind_id": kind, "offset_m": dist.round(), "order": rank}),
             ),
         ));
     }

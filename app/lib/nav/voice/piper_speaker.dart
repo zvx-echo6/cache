@@ -18,7 +18,7 @@ import '../speaker.dart';
 /// preview closed without a start. It holds hundreds of MB while loaded.
 ///
 /// The first prompt of a guidance waits up to [openingWait] for a voice that is still loading; after that the phone's voice says it.
-class PiperSpeaker implements Speaker, IdleSpeaker {
+class PiperSpeaker implements NamedSpeaker, IdleSpeaker {
   PiperSpeaker({
     required this.fallback,
     required this.engine,
@@ -56,7 +56,7 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   @override
   void Function()? onIdle;
 
-  final Queue<String> _queue = Queue<String>();
+  final Queue<SpeechPrompt> _queue = Queue<SpeechPrompt>();
   Future<void>? _working;
 
   /// Bumped by [stop]: what was under way for an older number is dropped.
@@ -75,9 +75,12 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
   Future<void> get settled => _working ?? Future.value();
 
   @override
-  Future<void> speak(String text) async {
-    if (text.trim().isEmpty) return;
-    _queue.add(text);
+  Future<void> speak(String text) => speakNamed(SpeechPrompt.plain(text));
+
+  @override
+  Future<void> speakNamed(SpeechPrompt prompt) async {
+    if (prompt.text.trim().isEmpty) return;
+    _queue.add(prompt);
     _working ??= _work();
   }
 
@@ -175,9 +178,9 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     while (true) {
       while (_queue.isNotEmpty) {
         final epoch = _epoch;
-        final text = _queue.removeFirst();
+        final prompt = _queue.removeFirst();
         said = true;
-        await _say(text, epoch);
+        await _say(prompt, epoch);
       }
       if (!said) break;
       try {
@@ -189,7 +192,7 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
     if (said) onIdle?.call();
   }
 
-  Future<void> _say(String text, int epoch) async {
+  Future<void> _say(SpeechPrompt prompt, int epoch) async {
     if (epoch != _epoch) return;
     if (_openingPending) {
       // The opening prompt of a guidance: a voice that is still loading is waited for a moment, so the first words are Joe's.
@@ -208,7 +211,10 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
       if (_guiding) _maybeReload();
     } else {
       try {
-        final audio = await engine.synthesize(text);
+        final voiceEngine = engine;
+        final audio = await (prompt.phones.isNotEmpty && voiceEngine is NamedSpeechEngine
+            ? voiceEngine.synthesizeNamed(prompt.text, prompt.phones)
+            : voiceEngine.synthesize(prompt.text));
         if (epoch != _epoch) return;
         if (audio.isEmpty) return; // nothing to say (no words in it)
         await player.play(audio);
@@ -220,7 +226,7 @@ class PiperSpeaker implements Speaker, IdleSpeaker {
       }
     }
     log?.call("Voice: the phone's voice says this prompt: $reason");
-    await _viaFallback(text, epoch);
+    await _viaFallback(prompt.text, epoch);
   }
 
   /// A reload after a failure, at most once per [reloadEvery].

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:cache_search/cache_search.dart';
 
+import 'named_prompt.dart';
 import 'street_names.dart';
 import 'ui/lane_strip.dart' show spokenLaneClause;
 import 'units.dart';
@@ -34,20 +35,11 @@ TurnIcon turnIconFor(String type, {bool offroad = false}) {
   };
 }
 
-/// "Turn left onto Main Street." as the end of a sentence: first letter lower case, no full stop.
-String _asClause(String instruction) {
-  var t = instruction.trim();
-  if (t.endsWith('.')) t = t.substring(0, t.length - 1);
-  return t.isEmpty ? t : t[0].toLowerCase() + t.substring(1);
-}
-
-String _sentence(String clause) => clause.isEmpty ? clause : '${clause[0].toUpperCase()}${clause.substring(1)}.';
-
 /// What to say, and when. Fed every progress update, it returns the prompts that are due: each maneuver is announced as the
 /// distance to it falls through three stages (far, near, at it), a stage is never said twice, and a stage that was already
 /// passed when the first fix came is skipped. Off-road legs are announced when they begin, with the way to head.
 class GuidanceEngine {
-  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice, this.maneuvers = const []}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)] {
+  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.destinationPoint, this.voice, this.maneuvers = const []}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)] {
     final v = voice;
     if (v == null) return;
     // The road notes need to know the way of travel and where the maneuvers and their turn prompts fall along the route.
@@ -68,6 +60,9 @@ class GuidanceEngine {
   final Fmt fmt;
   final String mode;
   final String destination;
+  final GeoPoint? destinationPoint;
+
+  NamedPrompt get _destination => NamedPrompt.name(destination, 'destination', VoiceNameKind.place, destinationPoint);
 
   /// The voice layer (landmarks and, later, the other notes). Null: the prompts are exactly the plain ones. It outlives a
   /// re-route (a new engine is made, the same scheduler is kept), so what was said stays said.
@@ -92,15 +87,20 @@ class GuidanceEngine {
       };
 
   /// How to say what a maneuver asks, as a clause ("turn left onto Main Street"). [arriveAt] says it for an arrival.
-  String clauseFor(ProgressManeuver m) {
-    if (m.isArrival) return 'you reach your destination';
-    if (m.type == 'via') return _asClause(m.spokenInstruction);
+  String clauseFor(ProgressManeuver m) => _clausePrompt(m).text;
+
+  NamedPrompt _clausePrompt(ProgressManeuver m) {
+    if (m.isArrival) return const NamedPrompt.plain('you reach your destination');
+    if (m.type == 'via') return m.spokenPrompt.asClause();
     if (m.kind == 'offroad_follow') {
-      final what = m.followName ?? 'the ${m.trailKind == 'road' ? 'road' : m.trailKind == 'track' ? 'track' : 'trail'}';
-      return 'follow $what ${cardinalWord(m.cardinal)} for ${fmt.spoken(m.lengthM)}'.replaceAll('  ', ' ');
+      final name = m.followName;
+      final what = name == null
+          ? NamedPrompt.plain('the ${m.trailKind == 'road' ? 'road' : m.trailKind == 'track' ? 'track' : 'trail'}')
+          : followRoadPrompt(name, m.index, m.voicePoint);
+      return what.wrap('follow ', ' ${cardinalWord(m.cardinal)} for ${fmt.spoken(m.lengthM)}').collapseSpacePairs();
     }
-    if (m.kind == 'offroad') return 'leave the road and head ${cardinalWord(m.cardinal)} for ${fmt.spoken(m.lengthM)}${_climb(m)}'.replaceAll('  ', ' ');
-    return _asClause(m.spokenInstruction);
+    if (m.kind == 'offroad') return NamedPrompt.plain('leave the road and head ${cardinalWord(m.cardinal)} for ${fmt.spoken(m.lengthM)}${_climb(m)}'.replaceAll('  ', ' '));
+    return m.spokenPrompt.asClause();
   }
 
   String _climb(ProgressManeuver m) {
@@ -114,11 +114,12 @@ class GuidanceEngine {
   String summary(MapRoute route) => '${fmt.spokenDuration(route.durationS)}, ${fmt.spoken(route.distanceM)}.';
 
   /// The first thing said when guidance starts.
-  String opening(MapRoute route, ProgressManeuver first) {
-    final lead = 'Starting navigation to ${destination.isEmpty ? 'your destination' : destination}.';
-    final where = summary(route);
-    final firstStep = first.isOffroad ? _sentence(clauseFor(first)) : _sentence(_asClause(first.spokenInstruction));
-    return '$lead $where $firstStep';
+  String opening(MapRoute route, ProgressManeuver first) => openingPrompt(route, first).text;
+
+  NamedPrompt openingPrompt(MapRoute route, ProgressManeuver first) {
+    final name = destination.isEmpty ? const NamedPrompt.plain('your destination') : _destination;
+    final firstStep = first.isOffroad ? _clausePrompt(first).sentence() : first.spokenPrompt.asClause().sentence();
+    return name.wrap('Starting navigation to ', '. ${summary(route)} ') + firstStep;
   }
 
   /// Seconds until the next turn prompt is due at [speedMps] (null: none ahead or not moving), for the voice layer's spacing.
@@ -142,20 +143,23 @@ class GuidanceEngine {
   /// The road note or callout to say now (a section, a speed-limit drop, a town, scenery; at Co-pilot and Rally the curve calls and
   /// pace notes), or null. At most one line, spaced by the scheduler ([VoiceScheduler.nextExtra]); every line is fitted to finish
   /// before its point at [speedMps]. Nothing without a speed.
-  String? calloutLine(MapProgress p, {DateTime? now, double? speedMps}) {
+  String? calloutLine(MapProgress p, {DateTime? now, double? speedMps}) =>
+      calloutPrompt(p, now: now, speedMps: speedMps)?.text;
+
+  NamedPrompt? calloutPrompt(MapProgress p, {DateTime? now, double? speedMps}) {
     final v = voice;
     if (v == null || !p.onRoute || p.arrived || speedMps == null || speedMps < 0.5) return null;
     final alongM = p.distanceAlongM;
     final candidates = v.calloutsFor(fmt: fmt, alongM: alongM, speedMps: speedMps);
     if (candidates.isEmpty) return null;
-    return v.nextExtra(candidates, now: now ?? DateTime.now(), alongM: alongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
+    return v.nextNamedExtra(candidates, now: now ?? DateTime.now(), alongM: alongM, secondsToTurnPrompt: secondsToNextPrompt(p, speedMps));
   }
 
   /// The arrival's words as a clause a landmark can end. Valhalla's "Your destination is on the right." says the side, and is used
   /// at every stage; an arrival with no side keeps the near prompt's "you reach your destination".
-  String _arrivalClause(ProgressManeuver m, bool atIt) {
-    final said = _asClause(m.spokenInstruction);
-    return atIt || said.startsWith('your destination') ? said : clauseFor(m);
+  NamedPrompt _arrivalClause(ProgressManeuver m, bool atIt) {
+    final said = m.spokenPrompt.asClause();
+    return atIt || said.text.startsWith('your destination') ? said : _clausePrompt(m);
   }
 
   /// The "then" that ends the at-turn prompt of [next]: the next maneuver that needs action (see [nextAction]), worded by
@@ -179,7 +183,7 @@ class GuidanceEngine {
     final st = stages;
     final immediateM = st[1] / 2;
     final t = tailClause(n, fmt, nearM: st[0], immediateM: immediateM, from: from);
-    return Tail(text: t.text, nextIndex: n.step.index, lanes: t.lanes ? n.step.lanes : const [], shorter: t.shorter, immediate: !n.step.isArrival && n.distanceM <= immediateM);
+    return Tail(text: t.text, nextIndex: n.step.index, follow: n.step.followPrompt, lanes: t.lanes ? n.step.lanes : const [], shorter: t.shorter, immediate: !n.step.isArrival && n.distanceM <= immediateM);
   }
 
   /// The farthest out an at-turn prompt may start: just short of the near prompt.
@@ -198,7 +202,7 @@ class GuidanceEngine {
     if (v == null || !v.voiceOn || next.isOffroad || speedMps == null || speedMps < 0.5 || next.distanceM > st.first) return st;
     final latest = _atLatestM;
     final clause = clauseFor(next);
-    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: next.isArrival ? _arrivalClause(next, true) : clause,
+    final line = v.atLinePreview(next: next, alongM: p.distanceAlongM, clause: next.isArrival ? _arrivalClause(next, true).text : clause,
         tail: tail, speedMps: speedMps, latestM: latest);
     // At least one second of travel (the Android fix interval). A coarser
     // observed progress stream needs its own sampling distance.
@@ -207,19 +211,22 @@ class GuidanceEngine {
     final atM = need.clamp(st.last, latest).toDouble();
     if ((_stage[next.index] ?? -1) >= 1) return [st.first, st[1], atM];
     final distance = fmt.spoken(next.distanceM);
-    final near = v.nearPrompt(next: next, alongM: p.distanceAlongM, clause: next.isArrival ? _arrivalClause(next, false) : clause,
-        distance: distance, plain: _sentence('in $distance, $clause'), laneClause: next.isArrival ? null : spokenLaneClause(next.lanes));
+    final near = v.nearPrompt(next: next, alongM: p.distanceAlongM, clause: next.isArrival ? _arrivalClause(next, false).text : clause,
+        distance: distance, plain: NamedPrompt.plain('in $distance, $clause').sentence().text, laneClause: next.isArrival ? null : spokenLaneClause(next.lanes));
     final nearM = (atM + speedMps * v.spokenLength(near).inMicroseconds / 1e6).clamp(st[1], st.first - 50).toDouble();
     return [st.first, nearM, atM];
   }
 
   /// The prompts due for this update, in the order to say them. [now] and [speedMps] are for the voice layer (spacing, budget).
-  List<String> update(MapProgress p, {DateTime? now, double? speedMps}) {
-    final out = <String>[];
+  List<String> update(MapProgress p, {DateTime? now, double? speedMps}) =>
+      [for (final prompt in updatePrompts(p, now: now, speedMps: speedMps)) prompt.text];
+
+  List<NamedPrompt> updatePrompts(MapProgress p, {DateTime? now, double? speedMps}) {
+    final out = <NamedPrompt>[];
     if (p.arrived) {
       if (!_arrivedSaid) {
         _arrivedSaid = true;
-        out.add('You have arrived${destination.isEmpty ? '' : ' at $destination'}.');
+        out.add(destination.isEmpty ? const NamedPrompt.plain('You have arrived.') : _destination.wrap('You have arrived at ', '.'));
       }
       return out;
     }
@@ -232,7 +239,7 @@ class GuidanceEngine {
       final first = _lastCurrent == null;
       _lastCurrent = cur.index;
       // A leg off the roads begins: say where to head (the very first leg is part of the opening).
-      if (cur.isOffroad && !first) out.add(_sentence(clauseFor(cur)));
+      if (cur.isOffroad && !first) out.add(_clausePrompt(cur).sentence());
     }
     final next = p.next;
     if (next == null) return out;
@@ -253,18 +260,18 @@ class GuidanceEngine {
     final atIt = due == st.length - 1;
     // Right after a merged pair line nothing but an at-turn prompt is said (the 8 s spacing): a far or near prompt in that gap is dropped.
     if (!atIt && _quietUntil != null && clock.isBefore(_quietUntil!)) return out;
-    final clause = clauseFor(next);
-    final String plain;
+    final clause = _clausePrompt(next);
+    final NamedPrompt plain;
     if (atIt && !next.isArrival) {
-      plain = _sentence(clause);
+      plain = clause.sentence();
     } else if (next.isArrival && atIt) {
-      plain = _sentence(_asClause(next.spokenInstruction));
+      plain = next.spokenPrompt.asClause().sentence();
     } else {
-      plain = _sentence('in ${fmt.spoken(d)}, $clause');
+      plain = clause.wrap('in ${fmt.spoken(d)}, ', '').sentence();
     }
     final v = voice;
     if (v == null || next.isOffroad) {
-      if (!_isRepeat(next.index, plain, atIt)) out.add(plain);
+      if (!_isRepeat(next.index, plain.text, atIt)) out.add(plain);
       return out;
     }
     // Voice off is silence: the stage is still counted as passed, nothing is said, shown or recorded.
@@ -276,18 +283,18 @@ class GuidanceEngine {
     final speed = speedMps != null && speedMps >= 0.5 ? speedMps : null;
     final roomM = d - (speed ?? 0) * v.queuedSpeech(clock).inMicroseconds / 1e6;
     if (stage == PromptStage.near) {
-      final near = v.nearPrompt(next: next, alongM: along, clause: words, distance: distance, plain: plain, laneClause: lane);
+      final near = v.nearPrompt(next: next, alongM: along, clause: words.text, distance: distance, plain: plain.text, laneClause: lane);
       if (near == _lastLine[next.index]) return out;
       // A late fix may miss the planned near trigger. Queue it only if an
       // at-turn form can still finish afterwards, even without the usual reserve.
       if (speed != null) {
         final afterNearM = roomM - speed * v.spokenLength(near).inMicroseconds / 1e6;
-        final afterNear = v.atFitPreview(next: next, alongM: along, clause: next.isArrival ? _arrivalClause(next, true) : clause,
+        final afterNear = v.atFitPreview(next: next, alongM: along, clause: next.isArrival ? _arrivalClause(next, true).text : clause.text,
             tail: tail, speedMps: speed, latestM: afterNearM, marginM: 0);
         if (!afterNear.fits) return out;
       }
     }
-    final line = v.promptLine(
+    final line = v.namedPromptLine(
       next: next,
       stage: stage,
       alongM: p.distanceAlongM,
@@ -300,13 +307,13 @@ class GuidanceEngine {
       speedMps: speed,
       latestM: roomM,
     );
-    if (_isRepeat(next.index, line, atIt)) return out;
+    if (_isRepeat(next.index, line.text, atIt)) return out;
     out.add(line);
     if (atIt && tail != null && tail.immediate && !next.isArrival) {
       // The next maneuver is within about 150 m: this line said both ("Keep left, then immediately, keep left again, using the four
       // left lanes"), so it has no prompts of its own, and nothing else is said inside the spacing after the line.
       _stage[tail.nextIndex] = st.length - 1;
-      _quietUntil = clock.add(v.spokenLength(line)).add(VoiceScheduler.protectBefore);
+      _quietUntil = clock.add(v.spokenLength(line.text)).add(VoiceScheduler.protectBefore);
     }
     return out;
   }

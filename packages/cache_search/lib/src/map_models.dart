@@ -332,20 +332,23 @@ class RouteSegment {
 /// One name of a road as the map gives it: the text, and whether the map says it is a route number (a highway's number) rather
 /// than the road's name. The core passes Valhalla's own flag (`StreetName.is_route_number`); nothing here reads the text to decide.
 class StreetName {
-  const StreetName(this.text, {this.isRouteNumber = false});
+  const StreetName(this.text, {this.isRouteNumber = false, this.hasMapFlag = true});
 
   final String text;
   final bool isRouteNumber;
+  /// Older routes keep their wording but cannot distinguish a name from a shield.
+  final bool hasMapFlag;
 
   /// A maneuver's `streets` (`[{"text": ..., "is_route_number": ...}]`), or, when it has none (a core that does not send
   /// them), its plain `street_names` [fallback] taken as names in the map's order.
   static List<StreetName> listFrom(Object? v, {Object? fallback}) {
     final out = [
       for (final e in _l(v))
-        if (e is Map && e['text'] is String && (e['text'] as String).isNotEmpty) StreetName(e['text'] as String, isRouteNumber: e['is_route_number'] == true),
+        if (e is Map && e['text'] is String && (e['text'] as String).isNotEmpty)
+          StreetName(e['text'] as String, isRouteNumber: e['is_route_number'] == true, hasMapFlag: e['is_route_number'] is bool),
     ];
     if (out.isNotEmpty) return out;
-    return [for (final s in _l(fallback)) if (s.toString().isNotEmpty) StreetName(s.toString())];
+    return [for (final s in _l(fallback)) if (s.toString().isNotEmpty) StreetName(s.toString(), hasMapFlag: false)];
   }
 
   @override
@@ -381,6 +384,8 @@ class Maneuver {
     this.elevLossM,
     this.terrain,
     this.lanes = const [],
+    this.followName,
+    this.hasCoordinates = true,
   });
 
   factory Maneuver.fromJson(Map<String, dynamic> j) => Maneuver(
@@ -405,6 +410,8 @@ class Maneuver {
         elevLossM: _i(j['elev_loss_m']),
         terrain: _s(j['terrain']),
         lanes: Lane.listFrom(j['lanes']),
+        followName: _s(_m(j['follow'])['name']),
+        hasCoordinates: j['lat'] is num && j['lon'] is num,
       );
 
   final int index;
@@ -425,6 +432,7 @@ class Maneuver {
   final int durationS;
   final double lat;
   final double lon;
+  final bool hasCoordinates;
   final int beginIndex;
   final int endIndex;
   final int? bearingDeg;
@@ -434,6 +442,7 @@ class Maneuver {
   final int? elevGainM;
   final int? elevLossM;
   final String? terrain;
+  final String? followName;
 
   /// The lanes of the road at this maneuver, when the tiles gave them; empty means none (as [ProgressManeuver.lanes]).
   final List<Lane> lanes;
@@ -643,6 +652,7 @@ class ProgressManeuver {
     this.followName,
     this.trailKind,
     this.lanes = const [],
+    this.hasCoordinates = true,
   });
 
   factory ProgressManeuver.fromJson(Map<String, dynamic> j) => ProgressManeuver(
@@ -666,6 +676,7 @@ class ProgressManeuver {
         followName: _s(_m(j['follow'])['name']),
         trailKind: _s(_m(j['follow'])['trail_kind']),
         lanes: Lane.listFrom(j['lanes']),
+        hasCoordinates: j['lat'] is num && j['lon'] is num,
       );
 
   final int index;
@@ -680,6 +691,7 @@ class ProgressManeuver {
   final String? travel;
   final double lat;
   final double lon;
+  final bool hasCoordinates;
 
   /// To this maneuver from the fix (for `next`), or from `next` to it (for `then`).
   final double distanceM;

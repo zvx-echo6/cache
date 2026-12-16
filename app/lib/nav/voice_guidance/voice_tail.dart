@@ -7,6 +7,7 @@ library;
 
 import 'package:cache_search/cache_search.dart';
 
+import '../named_prompt.dart';
 import '../street_names.dart';
 import '../ui/lane_strip.dart' show laneAdvice, lanesMatter;
 import '../units.dart';
@@ -14,7 +15,7 @@ import '../units.dart';
 /// One maneuver as the tail needs it: the route's own [Maneuver] (with its lanes and times), or the progress answer's `then`
 /// when the engine was not given the route.
 class AheadStep {
-  const AheadStep({required this.index, required this.type, required this.kind, required this.instruction, this.streets = const [], this.beginStreets = const [], this.lanes = const [], required this.lengthM, this.durationS, this.followName});
+  const AheadStep({required this.index, required this.type, required this.kind, required this.instruction, this.streets = const [], this.beginStreets = const [], this.lanes = const [], required this.lengthM, this.durationS, this.followName, this.followPrompt});
 
   factory AheadStep.fromManeuver(Maneuver m) => AheadStep(
         index: m.index, type: m.type, kind: m.kind, instruction: m.instruction, streets: m.streets, beginStreets: m.beginStreets, lanes: m.lanes,
@@ -24,6 +25,7 @@ class AheadStep {
   factory AheadStep.fromProgress(ProgressManeuver m, {required double lengthM}) => AheadStep(
         index: m.index, type: m.type, kind: m.kind, instruction: m.instruction, streets: m.streets, beginStreets: m.beginStreets, lanes: m.lanes,
         lengthM: lengthM, followName: m.followName,
+        followPrompt: m.followName == null ? null : followRoadPrompt(m.followName!, m.index, m.voicePoint).wrap('follow ', ''),
       );
 
   final int index;
@@ -38,6 +40,7 @@ class AheadStep {
   final double lengthM;
   final double? durationS;
   final String? followName;
+  final NamedPrompt? followPrompt;
 
   bool get isOffroad => kind != 'road';
   bool get isArrival => type.startsWith('destination');
@@ -162,7 +165,7 @@ TailText tailClause(({AheadStep step, double distanceM, double? seconds}) n, Fmt
 /// [immediate] says the maneuver it names follows within about 150 m, so the two are said as one line and the second has no
 /// prompts of its own.
 class Tail {
-  const Tail({required this.text, required this.nextIndex, this.lanes = const [], this.shorter = const [], this.immediate = false});
+  const Tail({required this.text, required this.nextIndex, this.lanes = const [], this.shorter = const [], this.immediate = false, this.follow});
 
   /// "then, in 1 mile, keep left".
   final String text;
@@ -170,10 +173,19 @@ class Tail {
   final List<Lane> lanes;
   final List<TailForm> shorter;
   final bool immediate;
+  final NamedPrompt? follow;
+
+  NamedPrompt get prompt {
+    final f = follow;
+    if (f == null || f.ranges.isEmpty) return NamedPrompt.plain(text);
+    // The only name in a shortened tail is the explicitly supplied follow leg.
+    final at = text.indexOf(f.text);
+    return at < 0 ? NamedPrompt.plain(text) : f.wrap(text.substring(0, at), text.substring(at + f.text.length));
+  }
 
   /// The wordings, longest first, as tails of their own: the lanes are shown for a wording only when it speaks them.
   List<Tail> get forms => [
         this,
-        for (final f in shorter) Tail(text: f.text, nextIndex: nextIndex, lanes: f.lanes ? lanes : const [], immediate: immediate),
+        for (final f in shorter) Tail(text: f.text, nextIndex: nextIndex, lanes: f.lanes ? lanes : const [], immediate: immediate, follow: follow),
       ];
 }

@@ -738,7 +738,7 @@ const String kPromptNone = 'none';
 ///
 /// On an iPhone with its car screen attached the car side says how iOS wants the prompt given. For a short one it has played
 /// a tone itself; for that and for none the phone's voice says nothing. Any other answer, or none, and the prompt is spoken.
-class CarAwareSpeaker implements Speaker {
+class CarAwareSpeaker implements NamedSpeaker {
   CarAwareSpeaker(this.inner, {required this.car, this.diagnostics}) {
     final idle = inner;
     if (idle is IdleSpeaker) {
@@ -755,9 +755,15 @@ class CarAwareSpeaker implements Speaker {
   final DiagnosticRecorderGetter? diagnostics;
   final Speaker inner;
   final CarBridge? Function() car;
+  int _epoch = 0;
 
   @override
-  Future<void> speak(String text) async {
+  Future<void> speak(String text) => speakNamed(SpeechPrompt.plain(text));
+
+  @override
+  Future<void> speakNamed(SpeechPrompt prompt) async {
+    final text = prompt.text;
+    final epoch = _epoch;
     final recorder = diagnosticRecorder(diagnostics);
     final source = CarSendScope._(recorder, null);
     final span = _carSpan(recorder, DiagnosticSuboperation.carSpeak);
@@ -776,14 +782,15 @@ class CarAwareSpeaker implements Speaker {
         logInfo("Car prompts: the car side answered ${how ?? 'nothing'} with the app ${WidgetsBinding.instance.lifecycleState?.name ?? 'not started'}; "
             "the phone's voice ${silent ? 'stays silent' : 'speaks'}");
       }
-      if (silent) return;
-      await inner.speak(text);
+      if (silent || epoch != _epoch) return;
+      await inner.speakPrompt(prompt);
     } catch (e) { _carFailure(span, e); rethrow; }
     finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   @override
   Future<void> stop() async {
+    _epoch++;
     final recorder = diagnosticRecorder(diagnostics);
     final source = CarSendScope._(recorder, null);
     final span = _carSpan(recorder, DiagnosticSuboperation.carPromptStop);

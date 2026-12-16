@@ -14,7 +14,9 @@ import '../files.dart';
 import '../maps/geo.dart';
 import '../maps/layers/layer_def.dart';
 import '../maps/maps_state.dart';
+import '../nav/named_prompt.dart';
 import '../nav/voice/voice_manager.dart';
+import '../nav/voice_names.dart';
 import '../platform.dart' as plat;
 import '../screens/download_confirm.dart' show downloadSpace;
 import '../search/core_config.dart';
@@ -968,6 +970,13 @@ class RegionsState extends ChangeNotifier {
   int _refreshSequence = 0;
   int _appliedRefresh = 0;
   final _voiceNamesEstimates = <String, int>{};
+  final _voiceNamesGeneration = ValueNotifier<int?>(null);
+
+  /// Changes when the active regional pronunciation data changes or is removed.
+  ValueListenable<int?> get voiceNamesGeneration => _voiceNamesGeneration;
+
+  Future<VoiceNamesReply?> lookupVoiceNames(List<VoiceName> names) async =>
+      _disposed || names.isEmpty ? null : _core?.lookupVoiceNames(names);
 
   Future<void> _refreshObserved(DiagnosticSpan? span) async {
     final read = ++_refreshSequence;
@@ -988,6 +997,8 @@ class RegionsState extends ChangeNotifier {
         _voiceNamesEstimates.clear();
       }
       status = next;
+      final generation = next['names_generation'];
+      _voiceNamesGeneration.value = generation is int ? generation : null;
       // A concurrent refresh may already see this ready inventory. Register its
       // routing-file write before yielding to sharing or notifying a map widget.
       await _routingCheck();
@@ -2264,7 +2275,15 @@ class RegionsState extends ChangeNotifier {
     final peer = _peerFor(id);
     final k = _kept.remove(id);
     final mine = _kept.values;
-    if ((k?.routing ?? false) || (k?.places ?? false) || _statusOf(id) != null) await _core?.call('remove', {'id': id});
+    if ((k?.routing ?? false) || (k?.places ?? false) || _statusOf(id) != null) {
+      await _core?.call('remove', {'id': id});
+      if (!_disposed && _voiceNamesGeneration.value != null) {
+        // A status call started before removal cannot restore the retired
+        // data while the rest of the removal is finishing.
+        _appliedRefresh = ++_refreshSequence;
+        _voiceNamesGeneration.value = null;
+      }
+    }
     final areas = {...?k?.areas, ...?peer?.areas, ...?k?.terrain, ...?peer?.terrain,
       ...?k?.directionsTerrain, ...?peer?.directionsTerrain};
     for (final area in areas) {
@@ -2969,6 +2988,7 @@ class RegionsState extends ChangeNotifier {
     if (_core != null) policy.settings.removeListener(_onSettings);
     focus?.removeListener(_onAskFocus);
     _core?.close();
+    _voiceNamesGeneration.dispose();
     super.dispose();
   }
 }

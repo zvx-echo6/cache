@@ -10,6 +10,7 @@ library;
 
 import 'package:cache_search/cache_search.dart';
 
+import '../named_prompt.dart';
 import '../units.dart';
 import 'voice_callouts.dart';
 import 'voice_level.dart';
@@ -38,13 +39,12 @@ String firstSentence(String clause) {
   return m == null ? clause : clause.substring(0, m.start);
 }
 
-String _capital(String c) => c.isEmpty ? c : '${c[0].toUpperCase()}${c.substring(1)}.';
-
 /// The at-turn line that was chosen: [line] as it is said, the [tail] wording in it (null: no tail), whether its [landmark] is in
 /// it, whether it [fits] before the turn and whether it is the [shortest] form there is.
 class AtFit {
-  const AtFit({required this.line, required this.tail, required this.landmark, required this.fits, required this.shortest});
-  final String line;
+  const AtFit({required this.prompt, required this.tail, required this.landmark, required this.fits, required this.shortest});
+  final NamedPrompt prompt;
+  String get line => prompt.text;
   final Tail? tail;
   final bool landmark;
   final bool fits;
@@ -70,17 +70,36 @@ AtFit fitAtLine({
   double latestM = 250,
   double marginM = atTurnMarginM,
   required SpokenDuration duration,
+}) => _fitAtPrompt(
+  clause: NamedPrompt.plain(clause), landmark: landmark, tail: tail, arrival: arrival,
+  speedMps: speedMps, latestM: latestM, marginM: marginM, duration: duration,
+);
+
+AtFit _fitAtPrompt({
+  required NamedPrompt clause,
+  VoiceNote? landmark,
+  GeoPoint? landmarkPoint,
+  Tail? tail,
+  bool arrival = false,
+  double? speedMps,
+  double latestM = 250,
+  double marginM = atTurnMarginM,
+  required SpokenDuration duration,
 }) {
-  final c = tail == null ? clause : firstSentence(clause);
+  final c = tail == null ? clause : clause.slice(0, firstSentence(clause.text).length);
   final forms = tail == null ? <Tail?>[null] : <Tail?>[...tail.forms];
   // A landmark that would take the line with its full tail past maxAtWords is left out for good.
-  final lmOk = landmark != null && (tail == null || wordCount(atLine(c, landmark, tail: tail.text)) <= maxAtWords);
+  final lmOk = landmark != null && (tail == null || wordCount(atLine(c.text, landmark, tail: tail.text)) <= maxAtWords);
   final cands = <(Tail?, bool)>[
     if (lmOk) ...[for (final f in forms) (f, true), (forms.last, false)] else for (final f in forms) (f, false),
   ];
-  String build((Tail?, bool) k) {
-    if (k.$2) return arrival ? _capital('$c, ${landmarkTail(landmark!)}') : atLine(c, landmark!, tail: k.$1?.text);
-    return _capital(k.$1 == null ? c : '$c, ${k.$1!.text}');
+  NamedPrompt build((Tail?, bool) k) {
+    final tail = k.$1?.prompt;
+    if (k.$2) {
+      if (arrival) return (c.wrap('', ', ') + landmarkTailPrompt(landmark!, landmarkPoint)).sentence();
+      return atLinePrompt(c, landmark!, landmarkPoint, tail: tail);
+    }
+    return (tail == null ? c : c.wrap('', ', ') + tail).sentence();
   }
   var pick = cands.length - 1;
   var fits = speedMps == null;
@@ -89,7 +108,7 @@ AtFit fitAtLine({
       pick = 0;
       break;
     }
-    final travel = speedMps * duration(build(cands[i])).inMicroseconds / 1e6;
+    final travel = speedMps * duration(build(cands[i]).text).inMicroseconds / 1e6;
     if (travel < latestM && travel + marginM <= latestM) {
       pick = i;
       fits = true;
@@ -97,7 +116,7 @@ AtFit fitAtLine({
     }
   }
   final k = cands[pick];
-  return AtFit(line: build(k), tail: k.$1, landmark: k.$2, fits: fits, shortest: pick == cands.length - 1);
+  return AtFit(prompt: build(k), tail: k.$1, landmark: k.$2, fits: fits, shortest: pick == cands.length - 1);
 }
 
 
@@ -154,6 +173,7 @@ class VoiceExtra {
     required this.startM,
     required this.latestM,
     this.sub = 0,
+    this.prompt,
     this.pointM,
     this.minClearS,
     this.cooldownKey,
@@ -170,6 +190,7 @@ class VoiceExtra {
   /// Orders within a rank (scenery: passes, then peaks, then water).
   final int sub;
   final String text;
+  final NamedPrompt? prompt;
 
   /// Earliest and latest distance along the route at which it may start. Past the latest it is dropped, never said late.
   final double startM;
@@ -318,6 +339,7 @@ class VoiceScheduler {
     if (!voiceOn || speedMps == null) return const [];
     return calloutCandidates(CalloutContext(
       notes: roadNotes,
+      namePoints: _namePoints,
       level: level,
       group: group,
       fmt: fmt,
@@ -332,7 +354,12 @@ class VoiceScheduler {
 
   /// A new route's notes (the first route, or a re-route). What was said stays said: a place already named is not named again,
   /// and the choices made for the old route's turns are forgotten (the turns are numbered afresh).
-  void setNotes(List<VoiceNote> notes) {
+  Map<VoiceNote, GeoPoint> _namePoints = const {};
+
+  void clearNamePoints() => _namePoints = const {};
+
+  void setNotes(List<VoiceNote> notes, {Map<VoiceNote, GeoPoint> namePoints = const {}}) {
+    _namePoints = namePoints;
     _notes = [for (final n in notes) if (!_said.contains(_key(n))) n];
     _chosen.clear();
     _display.clear();
@@ -342,6 +369,7 @@ class VoiceScheduler {
 
   /// A new drive: everything forgotten.
   void reset() {
+    _namePoints = const {};
     _notes = const [];
     _said.clear();
     _chosen.clear();
@@ -414,12 +442,20 @@ class VoiceScheduler {
   /// Compose the near prompt for both timing and playback. A preview leaves
   /// [spokenAt] unset so it cannot consume a hazard or commit a landmark.
   String nearPrompt({required ProgressManeuver next, required double alongM, required String clause, required String distance,
-      required String plain, String? laneClause, DateTime? spokenAt}) {
+      required String plain, String? laneClause, DateTime? spokenAt}) =>
+    nearNamedPrompt(next: next, alongM: alongM, clause: NamedPrompt.plain(clause), distance: distance,
+      plain: NamedPrompt.plain(plain), laneClause: laneClause, spokenAt: spokenAt).text;
+
+  NamedPrompt nearNamedPrompt({required ProgressManeuver next, required double alongM, required NamedPrompt clause,
+      required String distance, required NamedPrompt plain, String? laneClause, DateTime? spokenAt}) {
     final extra = _hazardClauseFor(next, PromptStage.near, record: spokenAt != null) ?? laneClause;
-    if (extra != null) return _capital('in $distance, $clause, $extra');
+    if (extra != null) return clause.wrap('in $distance, ', ', $extra').sentence();
     final note = _landmarkFor(next, alongM, record: spokenAt != null);
     if (note == null) return plain;
-    final line = next.isArrival ? _capital('in $distance, $clause, ${landmarkTail(note)}') : nearLine(distance, clause, note);
+    final point = spokenAt == null ? null : _namePoints[note];
+    final line = next.isArrival
+        ? (clause.wrap('in $distance, ', ', ') + landmarkTailPrompt(note, point)).sentence()
+        : nearLinePrompt(distance, clause, note, point);
     if (line == null) return plain;
     if (spokenAt != null) _landmarkSaid(note, next, spokenAt);
     return line;
@@ -444,13 +480,18 @@ class VoiceScheduler {
   /// ahead of a landmark (the landmark then waits for the at-turn prompt). [tail] is the "then" of the at-turn prompt, on every
   /// at-turn prompt. Neither is charged to the pace budget; a hazard still outranks both. With [speedMps] the at-turn line is shortened
   /// until it would finish within [latestM] (see [fitAtLine]).
-  String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now, String? laneClause, Tail? tail, double? speedMps, double latestM = 250}) {
+  String promptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required String clause, required String distance, required String plain, required DateTime now, String? laneClause, Tail? tail, double? speedMps, double latestM = 250}) =>
+    namedPromptLine(next: next, stage: stage, alongM: alongM, clause: NamedPrompt.plain(clause),
+      distance: distance, plain: NamedPrompt.plain(plain), now: now,
+      laneClause: laneClause, tail: tail, speedMps: speedMps, latestM: latestM).text;
+
+  NamedPrompt namedPromptLine({required ProgressManeuver next, required PromptStage stage, required double alongM, required NamedPrompt clause, required String distance, required NamedPrompt plain, required DateTime now, String? laneClause, Tail? tail, double? speedMps, double latestM = 250}) {
     if (!voiceOn || stage == PromptStage.far) return _wrap(plain, now);
     if (stage == PromptStage.near) {
-      return _wrap(nearPrompt(next: next, alongM: alongM, clause: clause, distance: distance, plain: plain, laneClause: laneClause, spokenAt: now), now);
+      return _wrap(nearNamedPrompt(next: next, alongM: alongM, clause: clause, distance: distance, plain: plain, laneClause: laneClause, spokenAt: now), now);
     }
     final n = _landmarkFor(next, alongM, record: true);
-    final f = fitAtLine(clause: clause, landmark: n, tail: tail, arrival: next.isArrival,
+    final f = _fitAtPrompt(clause: clause, landmark: n, landmarkPoint: _namePoints[n], tail: tail, arrival: next.isArrival,
         speedMps: speedMps, latestM: latestM, duration: spokenLength);
     final used = f.tail;
     if (used != null) {
@@ -458,7 +499,7 @@ class VoiceScheduler {
       if (used.lanes.isNotEmpty) _tailLanes[used.nextIndex] = used.lanes;
     }
     if (f.landmark && n != null) _landmarkSaid(n, next, now);
-    return _wrap(used == null && !f.landmark ? plain : f.line, now);
+    return _wrap(used == null && !f.landmark ? plain : f.prompt, now);
   }
 
   void _landmarkSaid(VoiceNote n, ProgressManeuver next, DateTime now) {
@@ -469,8 +510,8 @@ class VoiceScheduler {
   }
 
   /// A turn prompt is going to be said: no extra line while it plays and for [resumeAfter] after.
-  String _wrap(String line, DateTime now) {
-    turnPromptSaid(line, now);
+  NamedPrompt _wrap(NamedPrompt line, DateTime now) {
+    turnPromptSaid(line.text, now);
     return line;
   }
 
@@ -491,7 +532,10 @@ class VoiceScheduler {
   /// The one extra line to say now, or null. [secondsToTurnPrompt] is how long until the next turn prompt is due at this
   /// speed (null: not coming up). At most one line per call; a late note is dropped; a note over the pace budget waits (and is
   /// dropped when it gets late); hazards (rank 2 and above) are outside the budget.
-  String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt}) {
+  String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt}) =>
+    nextNamedExtra(candidates, now: now, alongM: alongM, secondsToTurnPrompt: secondsToTurnPrompt)?.text;
+
+  NamedPrompt? nextNamedExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt}) {
     if (!voiceOn) return null;
     final live = <VoiceExtra>[];
     for (final c in candidates) {
@@ -528,7 +572,7 @@ class VoiceScheduler {
       }
       if (!c.exempt) _spend(now, d);
       _busyUntil = now.add(d).add(resumeAfter);
-      return c.text;
+      return c.prompt ?? NamedPrompt.plain(c.text);
     }
     return null;
   }

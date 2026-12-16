@@ -37,7 +37,8 @@ class RegionsCore {
   RegionsCore._(this._address);
 
   final int _address;
-  bool _closed = false;
+  final _calls = <Future<Map<String, dynamic>>>{};
+  Future<void>? _closing;
 
   /// Opens the engine with [config] (`dir`, and the optional `base_url`, `stream_cap_bytes`, `user_agent`, `reserve_bytes`).
   static Future<RegionsCore> open(Map<String, Object?> config) async {
@@ -57,7 +58,17 @@ class RegionsCore {
 
   /// One method with [args]; the answer, or a [CacheSearchException] with the engine's reason.
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
-    if (_closed) throw CacheSearchException('regions', 'Regions are closed');
+    if (_closing != null) throw CacheSearchException('regions', 'Regions are closed');
+    final pending = _call(method, args);
+    _calls.add(pending);
+    try {
+      return await pending;
+    } finally {
+      _calls.remove(pending);
+    }
+  }
+
+  Future<Map<String, dynamic>> _call(String method, Map<String, Object?> args) async {
     final address = _address;
     final a = jsonEncode(args);
     final out = await Isolate.run(() {
@@ -71,9 +82,12 @@ class RegionsCore {
     return j;
   }
 
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    await Future.wait([
+      for (final pending in _calls) pending.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+    ]);
     final address = _address;
     await Isolate.run(() {
       final lib = _openLib();

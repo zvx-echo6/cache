@@ -18,6 +18,7 @@ import '../roads/road_route_match.dart';
 import 'elevation/elevation_profile.dart';
 import 'eta_blend.dart';
 import 'guidance.dart';
+import 'named_prompt.dart';
 import 'nav_backend.dart';
 import 'nav_position.dart';
 import 'saved_first.dart';
@@ -29,6 +30,7 @@ import 'voice_guidance/voice_hidden_places.dart';
 import 'voice_guidance/voice_level.dart';
 import 'voice_guidance/voice_note.dart';
 import 'voice_guidance/voice_scheduler.dart';
+import 'voice_names.dart';
 import 'travel_prefs.dart';
 import 'units.dart';
 
@@ -125,8 +127,11 @@ class NavState extends ChangeNotifier {
     this.voiceLevel,
     this.hiddenPlaces,
     this.placesBuild,
+    this.resolveVoiceNames,
+    this.voiceNamesGeneration,
   }) : _clock = clock ?? DateTime.now {
     location.addListener(_onLocation);
+    voiceNamesGeneration?.addListener(_refreshVoiceNames);
     restored = _restore();
   }
 
@@ -142,6 +147,28 @@ class NavState extends ChangeNotifier {
 
   /// The name of the places build on the phone, so a hidden place is forgotten when the places are updated; null: not known.
   final String? Function()? placesBuild;
+
+  final VoiceNamesResolver? resolveVoiceNames;
+  final ValueListenable<int?>? voiceNamesGeneration;
+  RouteVoiceNames? _routeVoiceNames;
+  Map<VoiceNote, GeoPoint> _voiceNamePoints = const {};
+  int _voiceNoteRequest = 0;
+
+  void _refreshVoiceNames() {
+    final r = route;
+    final generation = voiceNamesGeneration?.value;
+    final resolve = resolveVoiceNames;
+    final current = _routeVoiceNames;
+    if (!supportsLiveNavigation || _disposed || r == null || generation == null || resolve == null) {
+      current?.close();
+      _routeVoiceNames = null;
+      return;
+    }
+    if (current != null && identical(current.route, r) && current.generation == generation) return;
+    current?.close();
+    final cache = _routeVoiceNames = RouteVoiceNames(r, generation, resolve);
+    unawaited(cache.prefetch(routeNamePrompts(r).followedBy(noteNamePrompts(_voiceNamePoints))));
+  }
 
   /// The voice layer: landmarks folded into the turn prompts. It lives for the drive, and a re-route keeps what it has said.
   final VoiceScheduler voice = VoiceScheduler();
@@ -826,6 +853,7 @@ class NavState extends ChangeNotifier {
     arrived = false;
     _sendRoute = true;
     phase = NavPhase.previewing;
+    _refreshVoiceNames();
     notifyListeners();
     return true;
   }
@@ -930,6 +958,7 @@ class NavState extends ChangeNotifier {
   void selectRoute(int i) {
     if (phase != NavPhase.previewing || i < 0 || i >= routes.length || i == routeIndex) return;
     routeIndex = i;
+    _refreshVoiceNames();
     notifyListeners();
   }
 
@@ -959,6 +988,7 @@ class NavState extends ChangeNotifier {
     final seq = ++_routeSeq;
     routes = const [];
     routeIndex = 0;
+    _refreshVoiceNames();
     routeError = null;
     offroadDataMissing = false;
     outsideMaps = false;
@@ -993,6 +1023,7 @@ class NavState extends ChangeNotifier {
         outsideMaps = r.errors.isNotEmpty && r.errors.first.code == 'out_of_coverage';
       } else {
         routes = [r, ...r.alternatives];
+        _refreshVoiceNames();
         final off = r.warnings.where((w) => w.code == 'offroad_unavailable').firstOrNull;
         if (off != null) _events.add(NavNotice(offroadNoticeText(off.reason)));
         // The off-road data has a hole along the way and the route goes around it (the core's offroad_data_gap warning).
@@ -1043,6 +1074,7 @@ class NavState extends ChangeNotifier {
     fromPlace = null;
     stops = const [];
     routes = const [];
+    _refreshVoiceNames();
     routeError = null;
     routing = false;
     notifyListeners();
@@ -1267,11 +1299,11 @@ class NavState extends ChangeNotifier {
     _diag.progressCalls++;
     try {
       final p = await backend.progress(r, lat: f.lat, lon: f.lon, accuracyM: f.accuracyM, now: _clock(), sendRoute: _sendRoute);
-      _sendRoute = false;
       _diag.lastProgress = p;
       _diag.lastProgressAt = _clock();
       if (p.offRoute) _diag.offRouteAnswers++;
-      if (!guiding || arrived || route?.routeId != r.routeId) return;
+      if (!guiding || arrived || !identical(route, r)) return;
+      _sendRoute = false;
       // A new plan (the first answer after Start, a re-route, an added stop: each clears the progress first) starts the
       // measured pace again.
       if (progress == null || progress!.routeId != p.routeId) _blend.reset();
@@ -1290,19 +1322,19 @@ class NavState extends ChangeNotifier {
         if (_quietOpening) {
           _quietOpening = false;
         } else if (voiceOn) {
-          final opening = _engine!.opening(r, p.current);
-          voice.turnPromptSaid(opening, _clock());
+          final opening = _engine!.openingPrompt(r, p.current);
+          voice.turnPromptSaid(opening.text, _clock());
           _say(opening);
         }
       }
       _trackSpeed(p);
       voice.voiceOn = voiceOn;
       voice.level = voiceLevel?.call(r.mode) ?? VoiceLevel.landmarks;
-      for (final line in _engine!.update(p, now: _clock(), speedMps: _speedMps)) {
+      for (final line in _engine!.updatePrompts(p, now: _clock(), speedMps: _speedMps)) {
         _say(line);
       }
       // Road notes and callouts: at most one line of its own, after the turn prompts (which hold it back by their spacing).
-      final extra = _engine!.calloutLine(p, now: _clock(), speedMps: _speedMps);
+      final extra = _engine!.calloutPrompt(p, now: _clock(), speedMps: _speedMps);
       if (extra != null) _say(extra);
       if (p.arrived) {
         // Arrival is final for this trip: no later fix goes to guidance, so nothing reroutes or speaks again. The position
@@ -1375,7 +1407,7 @@ class NavState extends ChangeNotifier {
     _reroutingSince = now;
     _lastReroute = now;
     notifyListeners();
-    _say('Rerouting.');
+    _say(const NamedPrompt.plain('Rerouting.'));
     try {
       // The core is one queue: a route can wait behind a slow call (opening the core, a model loading). The limit is long enough
       // for that; past it this request is given up, the next off-route fix asks again, and its answer, if it still comes, is
@@ -1444,16 +1476,23 @@ class NavState extends ChangeNotifier {
     voice.setDemNotes(const []);
     _voiceElevKey = null;
     _matchHazards(r);
-    unawaited(_loadVoiceNotes(r));
-    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: voice, maneuvers: r.maneuvers);
+    _voiceNamePoints = const {};
+    voice.clearNamePoints();
+    _refreshVoiceNames();
+    final request = ++_voiceNoteRequest;
+    unawaited(_loadVoiceNotes(r, request));
+    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName,
+      destinationPoint: voiceNamePoint(r.to['lat'], r.to['lon']), voice: voice, maneuvers: r.maneuvers);
   }
 
   /// The core's voice notes for the route (the first one, a re-route, an added stop). Until they come, and when none do, the
   /// prompts are the plain ones.
-  Future<void> _loadVoiceNotes(MapRoute r) async {
+  Future<void> _loadVoiceNotes(MapRoute r, int request) async {
+    bool current() => !_disposed && guiding && identical(route, r) && request == _voiceNoteRequest;
     try {
       final build = placesBuild?.call();
       final hidden = await hiddenPlaces?.idsFor(build) ?? <String>{};
+      if (!current()) return;
       if (hiddenPlaces != null) _wrongIds..clear()..addAll(hidden);
       final notes = await backend.voiceNotes(
         r,
@@ -1461,7 +1500,14 @@ class NavState extends ChangeNotifier {
         travel: _voiceTravel(r.mode),
         hiddenPlaceIds: hidden.toList()..sort(),
       );
-      if (route?.routeId == r.routeId) voice.setNotes(notes);
+      if (!current()) return;
+      final points = resolveVoiceNames == null ? const <VoiceNote, GeoPoint>{} : noteNamePoints(r, notes);
+      _voiceNamePoints = points;
+      voice.setNotes(notes, namePoints: points);
+      final cache = _routeVoiceNames;
+      if (cache != null && identical(cache.route, r)) {
+        unawaited(cache.prefetch(noteNamePrompts(points)));
+      }
     } catch (_) {
       // No notes is a plain route: the prompts are as they were.
     }
@@ -1554,8 +1600,15 @@ class NavState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _say(String text) {
-    if (voiceOn) unawaited(speaker.speak(text));
+  void _say(NamedPrompt prompt) {
+    if (!voiceOn) return;
+    final cache = _routeVoiceNames;
+    if (cache == null || prompt.ranges.isEmpty || !identical(cache.route, route) ||
+        cache.generation != voiceNamesGeneration?.value || speaker is! NamedSpeaker) {
+      unawaited(speaker.speak(prompt.text));
+      return;
+    }
+    unawaited(speaker.speakPrompt(SpeechPrompt(prompt.text, cache.phonesFor(prompt))));
   }
 
   void toggleVoice() {
@@ -1630,6 +1683,9 @@ class NavState extends ChangeNotifier {
       await speaker.stop();
       phase = NavPhase.browsing;
       routes = const [];
+      _voiceNamePoints = const {};
+      voice.clearNamePoints();
+      _refreshVoiceNames();
       fromPlace = null;
       stops = const [];
       progress = null;
@@ -1665,6 +1721,9 @@ class NavState extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    voiceNamesGeneration?.removeListener(_refreshVoiceNames);
+    _routeVoiceNames?.close();
+    _routeVoiceNames = null;
     location.removeListener(_onLocation);
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
