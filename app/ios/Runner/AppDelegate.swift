@@ -93,8 +93,8 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
       guard let self else { result(FlutterMethodNotImplemented); return }
       switch call.method {
       case "prepare":
-        try? self.audio.setActive(true)
         try? self.audio.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
+        try? self.audio.setActive(true)
         result(nil)
       case "speak":
         guard let args = call.arguments as? [String: String], let text = args["text"], let id = args["id"] else {
@@ -112,6 +112,7 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
           self.ids.removeAll()
           self.voice.stopSpeaking(at: .immediate)
         }
+        try? self.audio.setActive(false, options: .notifyOthersOnDeactivation)
         result(nil)
       default:
         result(FlutterMethodNotImplemented)
@@ -146,8 +147,12 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
   }
 
   func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-    guard let id = ids.removeValue(forKey: ObjectIdentifier(utterance)) else { return }
-    channel.invokeMethod("cancel", arguments: id)
+    if let id = ids.removeValue(forKey: ObjectIdentifier(utterance)) {
+      channel.invokeMethod("cancel", arguments: id)
+    }
+    if ids.isEmpty {
+      try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+    }
   }
 }
 

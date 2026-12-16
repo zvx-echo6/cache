@@ -151,6 +151,15 @@ void main() {
     expect(match.endM - match.atM, closeTo(424.8, 1));
   });
 
+  test('a sparse closure over 30 m off a bend is nearby but not on-route for choices', () {
+    const bend = [GeoPoint(0, 0), GeoPoint(0.0007, 0.0001), GeoPoint(0.0007, 0.0006),
+      GeoPoint(-0.0007, 0.0007), GeoPoint(-0.0007, 0.0012), GeoPoint(0, 0.0013)];
+    // Sparse closures with a middle vertex more than 30 m off a bendy road are deliberately not matched for route choices.
+    final event = closure('sparse S-curve', const [LL(0, 0), LL(0, 0.0013)]);
+    expect(hazardsOnRoute(bend, [event], now), hasLength(1));
+    expect(hazardsOnRoute(bend, [event], now, requireClosureOverlap: true), isEmpty);
+  });
+
   test('a 30 m bridge matches along its full span and an oblique short closure does not', () {
     final bridge = closure('bridge', const [LL(0.00003, 0.004), LL(0.00003, 0.00427)]);
     final oblique = closure('short crossing', const [LL(-0.0001, 0.0049), LL(0.0001, 0.0051)]);
