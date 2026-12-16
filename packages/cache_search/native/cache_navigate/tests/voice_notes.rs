@@ -112,6 +112,7 @@ fn after_a_place_beside_the_road_before_the_turn() {
     let notes = run("right", NOON, vec![chain("shell", "Shell", "fuel", 12.0, -40.0)], &[]);
     let n = turn_note(&notes).expect("a landmark");
     assert_eq!(n["phrase"], "the Shell");
+    assert_eq!(n["spoken_name"], json!([4, 9]));
     assert_eq!(n["relation"], "after");
     assert_eq!(n["side"], Value::Null);
     assert_eq!(n["daylight"], true);
@@ -133,9 +134,10 @@ fn at_the_corner() {
 #[test]
 fn before_needs_the_top_score() {
     // straight on past the junction, on the road being left: a church (3) qualifies, a park (2) does not
-    let church = run("right", NOON, vec![place("c", "St Mary", "place_of_worship", -8.0, 40.0)], &[]);
+    let church = run("right", NOON, vec![place("c", "church", "place_of_worship", -8.0, 40.0)], &[]);
     let n = turn_note(&church).unwrap();
     assert_eq!((n["relation"].as_str(), n["phrase"].as_str(), n["side"].as_str()), (Some("before"), Some("the church"), Some("left")));
+    assert_eq!(n["spoken_name"], Value::Null);
     assert!(turn_note(&run("right", NOON, vec![place("p", "Elm Park", "park", -8.0, 40.0)], &[])).is_none());
 }
 
@@ -462,6 +464,22 @@ fn an_override_raises_a_place() {
     let out = full(candidates(), vec![("place:art", ov(Some(3), Some(2), "the statue", ""))], &[]);
     let n = note_of(&out).expect("raised");
     assert_eq!((n["phrase"].as_str(), n["place"]["id"].as_str()), (Some("the statue"), Some("place:art")));
+    assert_eq!(n["spoken_name"], Value::Null);
+}
+
+#[test]
+fn named_landmark_spans_use_utf16_offsets() {
+    let name = "É🚗 Station";
+    let named = run("right", NOON, vec![chain("s", name, "fuel", 12.0, -40.0)], &[]);
+    let note = turn_note(&named).unwrap();
+    assert_eq!(note["phrase"], format!("the {name}"));
+    assert_eq!(note["spoken_name"], json!([4, 4 + name.encode_utf16().count()]));
+
+    let place = || vec![place("s", "Local shop", "fuel", 12.0, -40.0)];
+    let authored = full(place(), vec![("place:s", ov(Some(3), None, "the 🚗 Boise shop", "Boise"))], &[]);
+    assert_eq!(note_of(&authored).unwrap()["spoken_name"], json!([7, 12]));
+    let repeated = full(place(), vec![("place:s", ov(Some(3), None, "Boise near Boise", "Boise"))], &[]);
+    assert_eq!(note_of(&repeated).unwrap()["spoken_name"], Value::Null);
 }
 
 #[test]

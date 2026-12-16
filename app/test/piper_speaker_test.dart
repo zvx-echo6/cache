@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:cache/nav/speaker.dart';
 import 'package:cache/nav/voice/piper_speaker.dart';
 import 'package:cache_voice/prepare.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -42,6 +43,43 @@ void main() {
     expect(player.events, ['play', 'release']);
     expect(phone.said, isEmpty);
     expect(idles, 1);
+  });
+
+  test('only nonempty phone lists reach a named engine and fallback gets the original text', () async {
+    final named = FakeNamedEngine();
+    engine = named;
+    final s = make();
+    await s.beginGuidance();
+    await s.speakNamed(const SpeechPrompt.plain('Turn left.'));
+    await s.settled;
+    expect(named.named, isEmpty);
+
+    final overrides = [const PhoneOverride(5, 10, 'bˈɔɪzi')];
+    final prompt = SpeechPrompt('Pass Boise.', overrides);
+    overrides.clear();
+    engine.synthError = StateError('named synthesis failed');
+    await s.speakNamed(prompt);
+    await s.settled;
+    expect(named.named.single.phones.single.ipa, 'bˈɔɪzi');
+    expect(phone.said, ['Pass Boise.']);
+    expect(player.events.where((e) => e == 'play'), hasLength(1));
+  });
+
+  test('stop drops a named prompt being made and a named prompt in the queue', () async {
+    final named = FakeNamedEngine();
+    engine = named;
+    final gate = engine.synthGate = Completer<void>();
+    final s = make();
+    await s.beginGuidance();
+    final prompt = SpeechPrompt('Pass Boise.', [const PhoneOverride(5, 10, 'bˈɔɪzi')]);
+    await s.speakNamed(prompt);
+    await s.speakNamed(prompt);
+    await s.stop();
+    gate.complete();
+    await s.settled;
+    expect(named.named, hasLength(1));
+    expect(player.events, ['stop', 'release']);
+    expect(phone.said, isEmpty);
   });
 
   test('prompts are said one after the other, in the order given, and idle comes once, after the last', () async {

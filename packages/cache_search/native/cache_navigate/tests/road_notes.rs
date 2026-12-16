@@ -504,6 +504,7 @@ fn a_town_is_named_after_15_minutes_of_rural_driving_and_never_the_start_or_the_
     let t = of_kind(&n, "town");
     assert_eq!(t.len(), 1, "{t:?}");
     assert_eq!((t[0]["name"].as_str(), t[0]["place_id"].as_str()), (Some("Midway"), Some("loc:b")));
+    assert_eq!((f(t[0], "lat"), f(t[0], "lon")), ll(100.0, 30_000.0));
     assert_eq!(t[0]["kind"], "town");
     assert_eq!(t[0]["priority"], 5);
     // entering at about 30 km less the town's 800 m reach
@@ -558,6 +559,7 @@ fn a_pass_on_the_route_is_a_scenery_note_with_its_elevation() {
     assert_eq!((s[0]["subtype"].as_str(), s[0]["name"].as_str()), (Some("pass"), Some("Mores Creek Summit")));
     assert_eq!(s[0]["elevation_m"], 1864.0);
     assert_eq!(s[0]["place_id"], "place:p1");
+    assert_eq!((f(s[0], "lat"), f(s[0], "lon")), ll(30.0, 12_000.0));
     assert_eq!(s[0]["priority"], 6);
     assert!(s[0]["side"].is_null());
     approx(f(s[0], "at_m"), 12_000.0, 30.0);

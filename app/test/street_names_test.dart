@@ -40,6 +40,48 @@ void main() {
   });
 
   group('the instruction', () {
+    test('an ambiguous heading and an incomplete location keep their original speech', () {
+      final json = <String, dynamic>{
+        'instruction': 'Drive East on East.', 'streets': [{'text': 'East', 'is_route_number': false}],
+        'lat': 47.7, 'lon': -116.78,
+      };
+      final ambiguous = ProgressManeuver.fromJson(json).spokenPrompt;
+      expect(ambiguous.text, 'Drive East on East.');
+      expect(ambiguous.ranges, isEmpty);
+      final incomplete = ProgressManeuver.fromJson({...json, 'instruction': 'Turn onto East.', 'lon': null}).spokenPrompt;
+      expect(incomplete.text, 'Turn onto East.');
+      expect(incomplete.ranges, isEmpty);
+      final legacy = ProgressManeuver.fromJson({...json, 'instruction': 'Turn onto US 95.',
+        'streets': null, 'street_names': ['US 95']}).spokenPrompt;
+      expect(legacy.text, 'Turn onto US 95.');
+      expect(legacy.ranges, isEmpty);
+      final sign = ProgressManeuver.fromJson({...json, 'instruction': 'Keep right toward Boise.'}).spokenPrompt;
+      expect(sign.text, 'Keep right toward Boise.');
+      expect(sign.ranges, isEmpty);
+    });
+
+    test('captures both chosen spans in UTF-16 and keeps shield and display wording', () {
+      final maneuver = ProgressManeuver.fromJson({
+        'index': 7, 'lat': 47.7, 'lon': -116.78,
+        'instruction': "🚗 Turn onto US 95/Coeur d'Alene River Road. Continue on US 2/Bonner Road.",
+        'begin_streets': [
+          {'text': 'US 95', 'is_route_number': true},
+          {'text': "Coeur d'Alene River Road", 'is_route_number': false},
+        ],
+        'streets': [
+          {'text': 'US 2', 'is_route_number': true},
+          {'text': 'Bonner Road', 'is_route_number': false},
+        ],
+      });
+      final prompt = maneuver.spokenPrompt;
+      expect(prompt.text, "🚗 Turn onto Coeur d'Alene River Road. Continue on Bonner Road.");
+      expect(maneuver.shownInstruction, "🚗 Turn onto Coeur d'Alene River Road (US 95). Continue on Bonner Road (US 2).");
+      expect(prompt.ranges.map((r) => prompt.text.substring(r.start, r.end)), ["Coeur d'Alene River Road", 'Bonner Road']);
+      expect(prompt.ranges.map((r) => r.name.point), everyElement(const GeoPoint(47.7, -116.78)));
+      expect(prompt.ranges.map((r) => r.name.source).toSet(), hasLength(2));
+      expect(spokenRoadPrompt([highway], point: const GeoPoint(47.7, -116.78))!.ranges, isEmpty);
+    });
+
     test('the street part is chosen by the rule, the rest stays as the router wrote it', () {
       const turn = 'Turn left onto US 99 Bus/Lakeside Boulevard.';
       expect(instructionWith(turn, const [business, name], const [], shownRoad), 'Turn left onto Lakeside Boulevard (US 99 Bus).');

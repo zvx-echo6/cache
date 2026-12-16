@@ -129,6 +129,19 @@ void main() {
     final named = namedRoadsRouteJson();
     final total = (named['distance_m'] as num).toDouble();
 
+    test('opening spans use the destination and road coordinates independently', () {
+      final r = MapRoute.fromJson(named);
+      final g = GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, destinationPoint: r.destination);
+      final first = at(named, 0).current;
+      final opening = g.openingPrompt(r, first);
+      expect(opening.text, g.opening(r, first));
+      expect(opening.ranges.map((s) => opening.text.substring(s.start, s.end)), [r.destinationName, 'Lakeside Boulevard']);
+      expect(opening.ranges.map((s) => s.name.point), [r.destination, const GeoPoint(42.5, -113.8)]);
+      final arrival = g.updatePrompts(at(named, 1, arrived: true)).single;
+      expect(arrival.ranges.single.name, opening.ranges.first.name);
+      expect(arrival.text.substring(arrival.ranges.single.start, arrival.ranges.single.end), r.destinationName);
+    });
+
     test('the voice says the street\'s name when it has one, and the number only for a road with only a number', () {
       final g = GuidanceEngine(fmt: fmt, mode: 'drive', destination: 'X');
       double before(int cut, double m) => cut / 40 - m / total;

@@ -1,16 +1,23 @@
 // Voice search from the car, the phone's side: the one-time card on Home and the row in Settings, with the permission channel
 // faked (no iOS here). The words of the card and the row are the owner's; every place is made up.
 
+import 'dart:async';
+
+import 'package:cache/car/car_bridge.dart';
 import 'package:cache/car/car_voice_access.dart';
 import 'package:cache/car/car_voice_card.dart';
 import 'package:cache/layout/layout_state.dart';
+import 'package:cache/nav/speaker.dart';
 import 'package:cache/screens/home_screen.dart';
 import 'package:cache/screens/settings/maps_page.dart';
 import 'package:cache/settings/app_settings.dart';
+import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
+import 'package:cache_voice/prepare.dart' show PhoneOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'nav_fakes.dart';
 import 'support/settings_rig.dart';
 
 const _channel = MethodChannel('co.cache/car');
@@ -64,6 +71,30 @@ void main() {
     messenger.setMockMethodCallHandler(_channel, ios.handle);
   });
   tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+
+  test('car gets the original text, only a normal reply forwards names, and stop fences a late reply', () async {
+    final car = _PromptCar();
+    addTearDown(car.connected.dispose);
+    final joe = _NamedPhone();
+    final speaker = CarAwareSpeaker(joe, car: () => car);
+    final prompt = SpeechPrompt('Pass Boise.', [const PhoneOverride(5, 10, 'bˈɔɪzi')]);
+    for (final answer in [kPromptShort, kPromptNone, kPromptNormal]) {
+      car.answer = Future.value(answer);
+      await speaker.speakNamed(prompt);
+    }
+    expect(car.texts, ['Pass Boise.', 'Pass Boise.', 'Pass Boise.']);
+    expect(joe.prompts.single, same(prompt));
+
+    final late = Completer<String?>();
+    car.answer = late.future;
+    final speaking = speaker.speakNamed(prompt);
+    await speaker.stop();
+    late.complete(kPromptNormal);
+    await speaking;
+    expect(joe.prompts, hasLength(1));
+    expect(joe.stops, 1);
+    expect(car.stops, 1);
+  });
 
   Future<CarVoiceAccess> access(SettingsRig r, {bool isIos = true, bool built = true, Future<void> Function()? openSettings}) async {
     final v = CarVoiceAccess(settings: r.settings, ios: isIos, supported: () async => built, openSettings: openSettings);
@@ -243,4 +274,31 @@ void main() {
     expect(v.granted, isFalse);
     v.dispose();
   });
+}
+
+class _NamedPhone extends FakeSpeaker implements NamedSpeaker {
+  final prompts = <SpeechPrompt>[];
+
+  @override
+  Future<void> speakNamed(SpeechPrompt prompt) async => prompts.add(prompt);
+}
+
+class _PromptCar implements CarBridge {
+  @override
+  final connected = ValueNotifier(false);
+  final texts = <String>[];
+  Future<String?> answer = Future.value();
+  int stops = 0;
+
+  @override
+  Future<String?> prompt(String text, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) {
+    texts.add(text);
+    return answer;
+  }
+
+  @override
+  Future<void> promptStop({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async => stops++;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

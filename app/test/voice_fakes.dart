@@ -212,6 +212,16 @@ class FakeEngine implements SpeechEngine {
   }
 }
 
+class FakeNamedEngine extends FakeEngine implements NamedSpeechEngine {
+  final List<SpeechPrompt> named = [];
+
+  @override
+  Future<PcmAudio> synthesizeNamed(String text, List<PhoneOverride> overrides) {
+    named.add(SpeechPrompt(text, overrides));
+    return synthesize(text);
+  }
+}
+
 class FakePlayer implements PcmPlayer {
   final List<String> events = [];
   int played = 0;

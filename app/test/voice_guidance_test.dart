@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'package:cache/nav/guidance.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/nav/voice_guidance/voice_level.dart';
+import 'package:cache/nav/voice_guidance/voice_callouts.dart';
 import 'package:cache/nav/voice_guidance/voice_note.dart';
 import 'package:cache/nav/voice_guidance/voice_scheduler.dart';
 import 'package:cache/nav/voice_guidance/voice_wording.dart';
+import 'package:cache/nav/voice_names.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -68,6 +70,60 @@ void main() {
   GuidanceEngine engine(VoiceScheduler? v, {String mode = 'drive'}) => GuidanceEngine(fmt: fmt, mode: mode, destination: 'Cassia Regional Hospital', voice: v);
 
   group('VoiceNote', () {
+    test('selected town and scenery forms carry names at the correct locations', () {
+      final town = VoiceNote.tryParse({
+        'id': 'town', 'kind': 'town', 'from_m': 0, 'to_m': 600, 'at_m': 600,
+        'name': 'Boise', 'place_id': 'town:boise', 'lat': 43.61, 'lon': -116.2,
+      })!;
+      const scenery = VoiceNote(id: 'peak', kind: VoiceNote.scenery, fromM: 0, toM: 900, atM: 900,
+        name: 'Cœur Peak', subtype: 'peak', side: 'left', elevationM: 1800,
+        place: VoicePlace(id: 'peak:1'));
+      final points = noteNamePoints(MapRoute.fromJson(route), [town, scenery]);
+      final entry = townPrompt(town, points[town]);
+      expect(entry.text, 'Entering Boise.');
+      expect(entry.ranges.single.name.point, const GeoPoint(43.61, -116.2));
+      final scheduler = VoiceScheduler(level: VoiceLevel.callouts)
+        ..setNotes([town, scenery], namePoints: points);
+      final candidates = scheduler.calloutsFor(fmt: fmt, alongM: 520, speedMps: 10);
+      final selected = scheduler.nextNamedExtra(candidates, now: t0, alongM: 520)!;
+      expect(selected.text, entry.text);
+      expect(selected.ranges, entry.ranges);
+      expect(scheduler.cardAt(t0)?.text, entry.text);
+      expect(points[scenery]!.lat, closeTo(42.5, 1e-6));
+      expect(points[scenery]!.lon, closeTo(-113.789, .001));
+      final forms = sceneryPrompts(scenery, fmt, points[scenery]);
+      expect(forms.map((p) => p.text), sceneryForms(scenery, fmt));
+      expect(forms.last.text, 'Cœur Peak ahead.');
+      for (final prompt in forms) {
+        final span = prompt.ranges.single;
+        expect(prompt.text.substring(span.start, span.end), 'Cœur Peak');
+        expect(span.name.point, points[scenery]);
+      }
+    });
+
+    test('the winning landmark supplies only its brand span; generic wording stays plain', () {
+      final brand = VoiceNote.tryParse({
+        ...noteJson('lm:brand', phrase: 'the Boise shop', side: 'left'),
+        'spoken_name': [4, 9],
+        'place': {'id': 'brand', 'name': 'Local shop', 'brand': 'Boise', 'lat': 43.61, 'lon': -116.20},
+      })!;
+      final generic = VoiceNote.tryParse({
+        ...noteJson('lm:generic', phrase: 'the church'),
+        'place': {'id': 'church', 'name': 'church', 'lat': 43.62, 'lon': -116.20},
+      })!;
+      final points = noteNamePoints(MapRoute.fromJson(route), [brand, generic]);
+      expect(landmarkNamePrompt(generic, points[generic]).ranges, isEmpty);
+      final v = VoiceScheduler()..setNotes([brand], namePoints: points);
+      final g = engine(v);
+      final progress = at(route, turnAt(1) - 250);
+      final prompt = g.updatePrompts(progress, now: t0).single;
+      final range = prompt.ranges.last;
+      expect(prompt.text.substring(range.start, range.end), 'Boise');
+      expect(range.name.point, const GeoPoint(43.61, -116.20));
+      expect(v.displayFor(1)!.text, 'After the Boise shop on your left');
+      expect(prompt.text, engine(VoiceScheduler()..setNotes([brand])).update(progress, now: t0).single);
+    });
+
     test('parses the core reply and leaves out damaged notes', () {
       final notes = VoiceNote.listFromJson({
         'version': 1,
