@@ -72,10 +72,10 @@ def priced_usage(reply):
 class Ledger:
     """Append-only JSONL. A reservation survives loss of a reply or a process."""
 
-    def __init__(self, path, contract, cap_nusd, previous_source=None):
+    def __init__(self, path, contract, cap_nusd, previous_sources=()):
         self.path = path
         self.contract = contract
-        self.previous_source = previous_source
+        self.previous_sources = previous_sources
         self.active_contract = contract
         self.cap = cap_nusd
         self.spent = 0
@@ -141,7 +141,7 @@ class Ledger:
 
     def finished_calibration_update(self):
         previous = self.active_contract.get("source_sha256")
-        if (self.previous_source is None or previous != self.previous_source
+        if (previous not in self.previous_sources
                 or "calibration" not in self.notes or "complete" in self.notes or self.halted
                 or not self.attempts or any(
                     not attempt["stage"].startswith("cal/") or not attempt.get("response")

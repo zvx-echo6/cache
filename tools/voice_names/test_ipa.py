@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from ipa import canonical
-from pipeline import decisions, second_pass
+from pipeline import LOCALITIES_COMMON5, decisions, second_pass, select_second_pass
 
 
 def read(ipa):
@@ -63,3 +63,26 @@ class CanonicalIpaTest(unittest.TestCase):
         candidate, = decisions(Replies(), [item])
         self.assertEqual(candidate["status"], "candidate")
         self.assertEqual(candidate["ipa"], "grˈeɪ")
+
+    def test_approved_selection_uses_frequency_and_canonical_changes(self):
+        word = {"id": "example", "unit": "word", "frequency": 1, "baseline": "ɡɹˈanɪt"}
+        common = dict(word, unit="phrase", frequency=5)
+        rare = dict(common, frequency=4)
+        locality = dict(rare, locality=True)
+        changed = read("ɡɹˈeɪnɪt")
+        encoding_only = read("ˈgranɪt")
+        for item, luna, expected in (
+            (word, changed, True),
+            (common, changed, True),
+            (rare, changed, False),
+            (locality, None, True),
+            (locality, encoding_only, True),
+            (common, encoding_only, False),
+            (word, encoding_only, False),
+            (word, None, False),
+            (word, dict(changed, context_dependent=True), False),
+            (dict(word, baseline=None), changed, False),
+        ):
+            with self.subTest(item=item, luna=luna):
+                self.assertEqual(bool(select_second_pass([item], {"example": luna},
+                                                         LOCALITIES_COMMON5)), expected)

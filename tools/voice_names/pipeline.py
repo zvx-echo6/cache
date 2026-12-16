@@ -13,6 +13,8 @@ CALIBRATION_SIZE = 250
 HIGH_FREQUENCY = 25
 AGREEMENT_SAMPLE_PERCENT = 5
 COMPARISON = "joe-ipa-nuclei-v2"
+DEFAULT_SOL_SELECTION = "standard"
+LOCALITIES_COMMON5 = "localities-common5"
 
 
 def stable_order(value):
@@ -66,6 +68,18 @@ def second_pass(item, luna):
     )
 
 
+def localities_common5(item, luna):
+    if item["unit"] == "phrase" and item.get("locality", False):
+        return True
+    first = reading(luna)
+    baseline = item["baseline"]
+    return (
+        (item["unit"] == "word" or item["frequency"] >= 5)
+        and first is not None and baseline is not None
+        and canonical(first) != canonical(baseline)
+    )
+
+
 def judge_candidates(item, luna, sol):
     if not priority(item) or item["baseline"] is None:
         return None
@@ -84,6 +98,27 @@ def judge_candidates(item, luna, sol):
     return {f"c{i}": ipa for i, ipa in enumerate(ordered)}
 
 
+SOL_SELECTIONS = {
+    DEFAULT_SOL_SELECTION: (second_pass, judge_candidates),
+    LOCALITIES_COMMON5: (localities_common5, None),
+}
+
+
+def select_second_pass(items, luna, sol_selection):
+    select, _ = SOL_SELECTIONS[sol_selection]
+    return [row for row in items if select(row, luna.get(row["id"]))]
+
+
+def select_judges(items, luna, sol, sol_selection):
+    _, judge = SOL_SELECTIONS[sol_selection]
+    if judge is None:
+        return {}
+    return {
+        row["id"]: candidates for row in items
+        if (candidates := judge(row, luna.get(row["id"]), sol.get(row["id"])))
+    }
+
+
 def results_for(ledger, stage):
     return {
         result["id"]: result
@@ -95,8 +130,9 @@ def results_for(ledger, stage):
     }
 
 
-def summarize_stage(ledger, stage, count):
+def summarize_stage(ledger, stage):
     attempts = [row for row in ledger.attempts.values() if row["stage"] == stage]
+    item_ids = {item_id for attempt in attempts for item_id in attempt["ids"]}
     charged = 0
     totals = defaultdict(Counter)
     for attempt in attempts:
@@ -107,31 +143,22 @@ def summarize_stage(ledger, stage, count):
             tokens = {field: value for field, value in usage.items() if field != "model"}
             totals[usage["model"]].update(tokens)
     return {
-        "items": count, "requests": len(attempts), "usage_by_model": dict(totals),
+        "items": len(item_ids), "requests": len(attempts), "usage_by_model": dict(totals),
         "actual_nusd": sum(usage["cost_nusd"] for usage in totals.values()),
         "accounted_nusd": charged,
     }
 
 
-def project_calibration(ledger, items, sample, luna, sol,
-                        select_sol=second_pass, select_judge=judge_candidates):
-    judged_ids = {
-        item_id for attempt in ledger.attempts.values() if attempt["stage"] == "cal/judge"
-        for item_id in attempt["ids"]
-    }
+def project_calibration(ledger, items, sample, luna, sol, sol_selection=DEFAULT_SOL_SELECTION):
     stages = {
-        "luna": summarize_stage(ledger, "cal/luna", len(sample)),
-        "sol": summarize_stage(ledger, "cal/sol", len(sample)),
-        "judge": summarize_stage(ledger, "cal/judge", len(judged_ids)),
+        stage: summarize_stage(ledger, "cal/" + stage) for stage in ("luna", "sol", "judge")
     }
     population = Counter(stratum(row) for row in items)
     sizes = Counter(stratum(row) for row in sample)
-    selected_rows = [row for row in sample if select_sol(row, luna.get(row["id"]))]
+    selected_rows = select_second_pass(sample, luna, sol_selection)
+    judges = select_judges(selected_rows, luna, sol, sol_selection)
     selected = Counter(stratum(row) for row in selected_rows)
-    judged = Counter(
-        stratum(row) for row in selected_rows
-        if select_judge(row, luna.get(row["id"]), sol.get(row["id"]))
-    )
+    judged = Counter(stratum(row) for row in selected_rows if row["id"] in judges)
     breakdown = {}
     projected_counts = Counter()
     for name, total in sorted(population.items()):
@@ -164,7 +191,7 @@ def project_calibration(ledger, items, sample, luna, sol,
     remaining = sum(stats["cost_nusd"] for stats in planned.values())
     return {
         "event": "calibration", "ids": [item["id"] for item in sample], "stages": stages,
-        "comparison": COMPARISON,
+        "comparison": COMPARISON, "sol_selection": sol_selection,
         "strata": breakdown, "sample_items": len(sample), "both_read": comparable,
         "agree": same, "agree_changed": changed,
         "agree_fraction_all": same / len(sample) if sample else None,
@@ -179,59 +206,70 @@ def eligible_items(items):
     return [row for row in items if not row.get("map_ipa") and not row.get("map_conflict")]
 
 
-def calibration(ledger, eligible, fetch=None):
+def calibration(ledger, eligible, fetch=None, sol_selection=DEFAULT_SOL_SELECTION):
     sample = calibration_sample(eligible)
     previous = ledger.notes.get("calibration")
     if previous is None:
         if fetch is None:
             raise Stop("offline reforecast requires a completed calibration")
         luna = fetch("cal/luna", sample)
-        sol = fetch("cal/sol", sample)
-        judges = {
-            row["id"]: candidates for row in sample
-            if (candidates := judge_candidates(row, luna.get(row["id"]), sol.get(row["id"])))
-        }
-        fetch("cal/judge", [row for row in sample if row["id"] in judges], judges)
+        # The standard calibration includes blind reads of the whole sample.
+        # A new narrowed run applies its selection to its calibration too.
+        selected = sample if sol_selection == DEFAULT_SOL_SELECTION else select_second_pass(
+            sample, luna, sol_selection,
+        )
+        sol = fetch("cal/sol", selected)
+        judges = select_judges(selected, luna, sol, sol_selection)
+        if judges:
+            fetch("cal/judge", [row for row in selected if row["id"] in judges], judges)
     else:
         if previous["ids"] != [row["id"] for row in sample]:
             raise Stop("ledger finished calibration for a different sample")
-        if previous.get("comparison") == COMPARISON:
+        previous_selection = previous.get("sol_selection", DEFAULT_SOL_SELECTION)
+        if previous_selection != sol_selection and any(
+            attempt["stage"].startswith("full/") for attempt in ledger.attempts.values()
+        ):
+            raise Stop("the ledger has already started full requests with a different Sol selection")
+        if previous.get("comparison") == COMPARISON and previous_selection == sol_selection:
             return previous
         # A completed calibration is paid evidence. Recompute its projection
         # without reissuing any of its asks, including judges with old choices.
         luna = results_for(ledger, "cal/luna")
         sol = results_for(ledger, "cal/sol")
-    stats = project_calibration(ledger, eligible, sample, luna, sol)
+    stats = project_calibration(ledger, eligible, sample, luna, sol, sol_selection)
     ledger.append(stats)
     return stats
 
 
-def run_passes(ledger, items, fetch):
-    eligible = eligible_items(items)
-    stats = calibration(ledger, eligible, fetch)
-    calibration_ids = set(stats["ids"])
+def check_calibration(ledger, eligible, fetch=None, sol_selection=DEFAULT_SOL_SELECTION):
+    stats = calibration(ledger, eligible, fetch, sol_selection)
     print(f"Calibration: {stats['agree']}/{stats['sample_items']} agreed, "
           f"${usd(stats['accounted_nusd'])} accounted, "
-          f"${usd(stats['projected_total_nusd'])} projected total.", flush=True)
+          f"${usd(stats['projected_total_nusd'])} projected total "
+          f"({sol_selection}).", flush=True)
     if stats["projected_total_nusd"] > ledger.cap:
         ledger.append({
             "event": "stop", "reason": "calibration_projection", "cap_nusd": ledger.cap,
-            "projected_total_nusd": stats["projected_total_nusd"],
+            "projected_total_nusd": stats["projected_total_nusd"], "sol_selection": sol_selection,
         })
         raise Stop("Cap stop after calibration; projected total exceeds the cap.", 3)
+    return stats
 
+
+def run_passes(ledger, items, fetch, sol_selection=DEFAULT_SOL_SELECTION):
+    eligible = eligible_items(items)
+    stats = check_calibration(ledger, eligible, fetch, sol_selection)
+    calibration_ids = set(stats["ids"])
     remaining = sorted(
         (row for row in eligible if row["id"] not in calibration_ids),
         key=lambda row: (not priority(row), -row["frequency"], row["id"]),
     )
     luna = fetch("full/luna", remaining)
-    selected = [row for row in remaining if second_pass(row, luna.get(row["id"]))]
+    selected = select_second_pass(remaining, luna, sol_selection)
     sol = fetch("full/sol", selected)
-    judges = {
-        row["id"]: candidates for row in selected
-        if (candidates := judge_candidates(row, luna.get(row["id"]), sol.get(row["id"])))
-    }
-    fetch("full/judge", [row for row in selected if row["id"] in judges], judges)
+    judges = select_judges(selected, luna, sol, sol_selection)
+    if judges:
+        fetch("full/judge", [row for row in selected if row["id"] in judges], judges)
 
 
 def decisions(ledger, items):

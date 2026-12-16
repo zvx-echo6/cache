@@ -14,7 +14,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import generate
-from pipeline import calibration_sample, decisions, stable_order
+from pipeline import (
+    LOCALITIES_COMMON5, calibration_sample, check_calibration, decisions, eligible_items, run_passes,
+    stable_order,
+)
 from spend import FRAMING_TOKENS, LUNA, SOL, Ledger, encode, usd
 
 TEST_BEARER = uuid.uuid4().hex
@@ -112,7 +115,8 @@ class LiveTest(unittest.TestCase):
         self.out = self.path / "decisions.jsonl"
         self.logs = self.path / "cli.log"
 
-    def run_cli(self, items, port, cap="15", batch_size=50, stdin=None, key_flag=True):
+    def run_cli(self, items, port, cap="15", batch_size=50, stdin=None, key_flag=True,
+                sol_selection=None):
         feed = self.path / "items.json"
         feed.write_text(encode(items), encoding="utf-8")
         args = [
@@ -122,6 +126,8 @@ class LiveTest(unittest.TestCase):
         ]
         if key_flag:
             args.append("--key-stdin")
+        if sol_selection is not None:
+            args.extend(["--sol-selection", sol_selection])
         stdout = io.StringIO()
         stderr = io.StringIO()
         if stdin is None:
@@ -323,6 +329,79 @@ class LiveTest(unittest.TestCase):
             self.assertEqual(self.ledger.read_bytes(), before)
             self.assertEqual(len(server.calls), 2)
             self.assertEqual(server.errors, [])
+
+    def test_approved_selection_at_the_cli_keeps_luna_only_as_joe(self):
+        items = fixture_items(5)
+        items[0].update(unit="phrase", locality=True, frequency=1)
+        items[2].update(unit="phrase", frequency=5)
+        items[3].update(unit="phrase", frequency=4)
+        items[4].update(frequency=25)
+        by_id = {item["id"]: item for item in items}
+
+        def respond(request, _):
+            rows = []
+            for item in request_rows(request):
+                item_id = item["id"]
+                if item_id == items[0]["id"]:
+                    ipa = None if request["model"] == LUNA else "bˈʊsi"
+                elif item_id == items[4]["id"]:
+                    ipa = by_id[item_id]["baseline"]
+                else:
+                    ipa = "bˈɔɪsi"
+                rows.append({
+                    "id": item_id, "decision": "read" if ipa else "uncertain", "ipa": ipa,
+                    "context_dependent": False,
+                })
+            return 200, reply(request, rows)
+
+        with Loopback(respond) as server:
+            self.assertEqual(self.run_cli(items, server.port, sol_selection=LOCALITIES_COMMON5)[0], 0)
+            self.assertEqual([request["model"] for request in server.calls], [LUNA, SOL])
+            self.assertEqual({row["id"] for row in request_rows(server.calls[1])},
+                             {item["id"] for item in items[:3]})
+            self.assertEqual(server.errors, [])
+        output = {row["id"]: row for line in self.out.read_text().splitlines()
+                  if (row := json.loads(line))}
+        luna_only = output[items[3]["id"]]
+        self.assertEqual(luna_only["status"], "keep_joe")
+        self.assertNotIn("ipa", luna_only)
+        self.assertNotIn("source", luna_only)
+        self.assertEqual(output[items[2]["id"]]["ipa"], "bˈɔɪsi")
+        stats, = self.events("calibration")
+        self.assertEqual(stats["sol_selection"], LOCALITIES_COMMON5)
+        self.assertEqual(stats["projected_stages"]["judge"], {"items": 0, "cost_nusd": 0})
+        self.assertEqual(stats["stages"]["sol"]["items"], 3)
+
+    @unittest.skipUnless(os.environ.get("NAMES6C_PAID_LEDGER"), "paid calibration fixture not supplied")
+    def test_approved_gate_with_real_paid_calibration(self):
+        original = Path(os.environ["NAMES6C_PAID_LEDGER"]).read_bytes()
+        self.ledger.write_bytes(original)
+        raw_items = Path(os.environ["NAMES6C_IDAHO_ITEMS"]).read_bytes()
+        items = generate.live_items(raw_items)
+        contract = generate.live_contract(raw_items, 50, 128)
+        cap = 15_000_000_000
+
+        class ReachedFullPass(Exception):
+            pass
+
+        def stop_before_request(stage, rows, choices=None):
+            self.assertEqual(stage, "full/luna")
+            self.assertEqual(len(rows), 44_450)
+            self.assertIsNone(choices)
+            raise ReachedFullPass
+
+        with Ledger(self.ledger, contract, cap, generate.LEDGER_PREDECESSORS) as ledger:
+            stats = check_calibration(ledger, eligible_items(items), sol_selection=LOCALITIES_COMMON5)
+            self.assertEqual(stats["accounted_nusd"], 179_400_300)
+            self.assertEqual(stats["projected_total_nusd"], 11_391_959_262)
+            self.assertEqual(stats["projected_stages"]["sol"]["items"], 14_668)
+            self.assertEqual(stats["projected_stages"]["judge"], {"items": 0, "cost_nusd": 0})
+            with self.assertRaises(ReachedFullPass):
+                run_passes(ledger, items, stop_before_request, sol_selection=LOCALITIES_COMMON5)
+            self.assertEqual(len(ledger.attempts), 11)
+            self.assertEqual(ledger.spent, 179_400_300)
+        self.assertTrue(self.ledger.read_bytes().startswith(original))
+        self.assertEqual(len(self.events("response")), 11)
 
     def test_unbilled_500_retries_stop_at_three_and_keep_reservations(self):
         with Loopback(lambda request, _: (500, b"invalid JSON")) as server:

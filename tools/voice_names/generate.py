@@ -13,7 +13,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
-from pipeline import run_passes, save_decisions
+from pipeline import DEFAULT_SOL_SELECTION, SOL_SELECTIONS, run_passes, save_decisions
 from spend import LUNA, NANODOLLARS, RATES, SOL, Ledger, Stop, encode
 
 SCHEMA = {
@@ -409,6 +409,13 @@ PRE_CANONICAL_SOURCE = {
     "pipeline.py": "aa80ade333201e221793ea56739ff60ef24ba3cb14c12323183ccdd167dc4566",
     "spend.py": "61d8d479e3d8a78c4bb65b2af55cd522a50687c5adac32b55bd1c586479a6190",
 }
+PRE_SELECTION_SOURCE = {
+    "generate.py": "ac7a876d9556b210ef8c44243ae6ae6c0f9be2d4c4de784b73c6eaedfa14d012",
+    "pipeline.py": "cbba79dd6f90c09901c0b409a99e609069199955fc8aacf0d3ef97ffee783a7f",
+    "spend.py": "8f17a49879a59d364203d38212d9ad093ec248e112eb81dc968af1c7847ff450",
+    "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
+}
+LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE)
 
 
 def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
@@ -454,7 +461,7 @@ def live(args):
     if not re.fullmatch(r"[A-Za-z0-9._~+/-]{8,512}={0,2}", key):
         raise Stop("invalid or absent stdin key", 2)
     client = Responses(key, args.loopback_port)
-    with Ledger(paths[1], contract, int(cap * NANODOLLARS), PRE_CANONICAL_SOURCE) as ledger:
+    with Ledger(paths[1], contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:
@@ -465,6 +472,7 @@ def live(args):
                 lambda stage, rows, choices=None: fetch_stage(
                     ledger, client, stage, rows, args.batch_size, args.max_output_tokens, choices,
                 ),
+                sol_selection=args.sol_selection,
             )
             if "complete" not in ledger.notes:
                 ledger.append({"event": "complete", **ledger.summary()})
@@ -488,6 +496,8 @@ def main():
     parser.add_argument("--cap-usd", type=Decimal)
     parser.add_argument("--ledger")
     parser.add_argument("--key-stdin", action="store_true")
+    parser.add_argument("--sol-selection", choices=SOL_SELECTIONS, default=DEFAULT_SOL_SELECTION,
+                        help="live selection policy for the blind Sol pass")
     parser.add_argument("--loopback-port", type=int, help="test only, connects to 127.0.0.1")
     parser.add_argument("--max-output-tokens", type=int, default=128, help="output limit per item")
     parser.add_argument("--batch-size", type=int, default=50)

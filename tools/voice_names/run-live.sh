@@ -7,5 +7,6 @@ ulimit -c 0
 cd -- "$(dirname -- "$0")"
 # Forward the original stdin without storing the key in a shell variable.
 exec python3 -B generate.py --mode live --key-stdin --cap-usd 15 \
+    --sol-selection localities-common5 \
     --items idaho-items.json --ledger ledger.jsonl --out decisions.jsonl \
     >> run-live.log 2>&1
