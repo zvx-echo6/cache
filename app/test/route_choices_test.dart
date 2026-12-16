@@ -379,12 +379,14 @@ void main() {
         geometry: [choicePoint(1200, -80), choicePoint(1200, 80)]);
     final overpass = event('underpass', 1200, full: true, heading: null,
         geometry: [choicePoint(1160, -40), choicePoint(1240, 40)]);
+    final shallowCrossing = event('shallow crossing', 1200, full: true, heading: null,
+        geometry: [choicePoint(1080, -50), choicePoint(1320, 50)]);
     final along = event('along', 1200, full: true, heading: Heading.east,
         geometry: [choicePoint(1250, 15), choicePoint(1150, 15)]);
     final short = event('short', 1200, full: true, heading: null,
         geometry: [choicePoint(1180), choicePoint(1220)]);
     final point = event('point', 1200, full: true, heading: null, geometry: const []);
-    for (final unrelated in [crossStreet, overpass, short, point]) {
+    for (final unrelated in [crossStreet, overpass, shallowCrossing, short, point]) {
       choices.replaceEvents([unrelated]);
       final trigger = choices.beginAutomatic(active, position(), visible: true, simulated: false, powerLimited: false);
       expect(trigger, isNull, reason: unrelated.id);

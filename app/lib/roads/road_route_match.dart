@@ -108,9 +108,10 @@ Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<doub
   const stepM = 10.0;
   const minimumM = 50.0;
   double? first, last;
-  double? match(LL sample, double bearing) {
+  var leftM = 0.0, rightM = 0.0;
+  (double, double)? match(LL sample, double bearing) {
     var best = kHazardBufferM;
-    double? at;
+    (double, double)? hit;
     final latPad = kHazardBufferM / 110000;
     final lonPad = latPad / math.max(0.00001, math.cos(sample.lat * math.pi / 180));
     for (var i = 1; i < line.length; i++) {
@@ -125,14 +126,17 @@ Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<doub
       final offset = pointToSegmentM(sample, a, b);
       if (offset > best) continue;
       best = offset;
-      at = _projectAlong(sample, a, b, along[i - 1], along[i]);
+      final side = (b.lon - a.lon) * (sample.lat - a.lat) - (b.lat - a.lat) * (sample.lon - a.lon);
+      hit = (_projectAlong(sample, a, b, along[i - 1], along[i]), side.sign * offset);
     }
-    return at;
+    return hit;
   }
 
   RouteHazard? overlap() {
     final a = first, b = last;
     if (a == null || b == null || (a - b).abs() < minimumM) return null;
+    // A shallow crossing can stay inside the buffer for over 50 m while going from one side to the other.
+    if (leftM > kHazardBufferM / 2 && rightM > kHazardBufferM / 2) return null;
     return RouteHazard(event: event, atM: math.min(a, b), endM: math.max(a, b));
   }
 
@@ -143,11 +147,17 @@ Iterable<RouteHazard> _closureOverlaps(RoadEvent event, List<LL> line, List<doub
     final bearing = _bearing(a, b);
     for (var j = 0; j <= n; j++) {
       final t = j / n;
-      final at = match(LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t), bearing);
+      final hit = match(LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t), bearing);
+      final at = hit?.$1;
       // Don't combine samples that jumped onto another pass of the route.
       if (at == null || (last != null && (at - last).abs() > 3 * stepM)) {
         if (overlap() case final run?) yield run;
         first = null;
+        leftM = rightM = 0;
+      }
+      if (hit != null) {
+        leftM = math.max(leftM, hit.$2);
+        rightM = math.max(rightM, -hit.$2);
       }
       first ??= at;
       last = at;

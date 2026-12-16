@@ -24,8 +24,10 @@ void main() {
   test('intersections and grade-separated crossings can still warn without matching a detour', () {
     final crossStreet = closure('intersection', const [LL(-0.001, 0.004), LL(0.001, 0.004)]);
     final roadBelow = closure('overpass', const [LL(-0.0006, 0.0054), LL(0.0006, 0.0066)]);
-    expect(hazardsOnRoute(route, [crossStreet, roadBelow], now).map((h) => h.event.id), ['intersection', 'overpass']);
-    expect(hazardsOnRoute(route, [crossStreet, roadBelow], now, requireClosureOverlap: true), isEmpty);
+    final shallow = closure('shallow crossing', const [LL(-0.0005, 0.0068), LL(0.0005, 0.0092)]);
+    final events = [crossStreet, roadBelow, shallow];
+    expect(hazardsOnRoute(route, events, now).map((h) => h.event.id), ['intersection', 'overpass', 'shallow crossing']);
+    expect(hazardsOnRoute(route, events, now, requireClosureOverlap: true), isEmpty);
   });
 
   test('a continuous stretch within 30 m matches even with reversed geometry', () {
