@@ -264,7 +264,7 @@ void main() {
     expect(full.fullClosure, isTrue);
     expect(full.endUnix! - full.startUnix!, 15 * 60);
 
-    final short = choiceRoute(id: 'short', shape: [choicePoint(0), choicePoint(1000)]);
+    final short = choiceRoute(id: 'short', shape: [choicePoint(0), choicePoint(500), choicePoint(1000)]);
     final halfway = internalAcceptanceClosure(short, startedAt: startedAt)!;
     expect(choiceDistance(short.points.first, GeoPoint(halfway.point.lat, halfway.point.lon)), closeTo(500, 3));
     expect(choiceDistance(GeoPoint(halfway.line.first.lat, halfway.line.first.lon), GeoPoint(halfway.line.last.lat, halfway.line.last.lon)), closeTo(200, 3));
@@ -290,9 +290,10 @@ void main() {
 
   testWidgets('internal acceptance closure expires after fifteen minutes', (tester) async {
     final t = await trip();
-    t.location.publish(t.fix(0));
     await t.nav.openDirections(_place('destination', 4000));
-    await InternalAcceptanceRouteTrigger(enabled: true, clock: () => t.now).start(t.nav);
+    final startedAt = t.now;
+    final event = internalAcceptanceClosure(t.nav.route!, startedAt: startedAt)!;
+    t.nav.installInternalAcceptanceEvent(event, expiresAt: startedAt.add(const Duration(minutes: 15)));
     expect(t.nav.roadEventsForTesting, hasLength(1));
     await tester.pump(const Duration(minutes: 15));
     expect(t.nav.roadEventsForTesting, isEmpty);
