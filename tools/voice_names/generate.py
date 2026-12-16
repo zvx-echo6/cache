@@ -404,6 +404,30 @@ def live_items(raw):
     return items
 
 
+PRE_CANONICAL_SOURCE = {
+    "generate.py": "8f92802c6f391d2e5826a9883e3a7d384c57436420fc25dbf5dbebd33c00c7dc",
+    "pipeline.py": "aa80ade333201e221793ea56739ff60ef24ba3cb14c12323183ccdd167dc4566",
+    "spend.py": "61d8d479e3d8a78c4bb65b2af55cd522a50687c5adac32b55bd1c586479a6190",
+}
+
+
+def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
+    script_dir = pathlib.Path(__file__).parent
+    source_names = ("generate.py", "pipeline.py", "spend.py", "ipa.py")
+    return {
+        "format": 1, "items_sha256": digest(raw_items), "rates_nusd": {
+            model: list(prices) for model, prices in RATES.items()
+        },
+        "batch_size": batch_size, "max_output_per_item": max_output_per_item,
+        "prompt_sha256": digest(LIVE_PROMPT.encode()), "schema_sha256": digest(encode(SCHEMA).encode()),
+        "judge_prompt_sha256": digest(JUDGE_PROMPT.encode()),
+        "judge_schema_sha256": digest(encode(JUDGE_SCHEMA).encode()),
+        "voice": VOICE_CONTRACT | {"symbols_sha256": digest(SYMBOLS_PATH.read_bytes())},
+        "source_sha256": {name: digest((script_dir / name).read_bytes()) for name in source_names},
+        "transport": "loopback-test" if loopback else "responses",
+    }
+
+
 def live(args):
     if not args.key_stdin:
         raise Stop("live mode requires --key-stdin", 2)
@@ -419,20 +443,8 @@ def live(args):
         raise Stop("items, ledger and decisions must use separate paths", 2)
     raw_items = paths[0].read_bytes()
     items = live_items(raw_items)
-    source_paths = [pathlib.Path(__file__), pathlib.Path(__file__).with_name("pipeline.py"),
-                    pathlib.Path(__file__).with_name("spend.py")]
-    contract = {
-        "format": 1, "items_sha256": digest(raw_items), "rates_nusd": {
-            model: list(prices) for model, prices in RATES.items()
-        },
-        "batch_size": args.batch_size, "max_output_per_item": args.max_output_tokens,
-        "prompt_sha256": digest(LIVE_PROMPT.encode()), "schema_sha256": digest(encode(SCHEMA).encode()),
-        "judge_prompt_sha256": digest(JUDGE_PROMPT.encode()),
-        "judge_schema_sha256": digest(encode(JUDGE_SCHEMA).encode()),
-        "voice": VOICE_CONTRACT | {"symbols_sha256": digest(SYMBOLS_PATH.read_bytes())},
-        "source_sha256": {path.name: digest(path.read_bytes()) for path in source_paths},
-        "transport": "responses" if args.loopback_port is None else "loopback-test",
-    }
+    contract = live_contract(raw_items, args.batch_size, args.max_output_tokens,
+                             loopback=args.loopback_port is not None)
     # Accept only one line of Bearer-token characters. Keep it outside args and
     # outside the generic error handler, and don't read subsequent stdin data.
     try:
@@ -442,7 +454,7 @@ def live(args):
     if not re.fullmatch(r"[A-Za-z0-9._~+/-]{8,512}={0,2}", key):
         raise Stop("invalid or absent stdin key", 2)
     client = Responses(key, args.loopback_port)
-    with Ledger(paths[1], contract, int(cap * NANODOLLARS)) as ledger:
+    with Ledger(paths[1], contract, int(cap * NANODOLLARS), PRE_CANONICAL_SOURCE) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:

@@ -3,15 +3,16 @@
 import hashlib
 import math
 import os
-import unicodedata
 from collections import Counter, defaultdict
 from fractions import Fraction
 
+from ipa import canonical
 from spend import Stop, encode, usd
 
 CALIBRATION_SIZE = 250
 HIGH_FREQUENCY = 25
 AGREEMENT_SAMPLE_PERCENT = 5
+COMPARISON = "joe-ipa-nuclei-v2"
 
 
 def stable_order(value):
@@ -50,10 +51,6 @@ def reading(result):
     if result and result["decision"] == "read" and not result["context_dependent"]:
         return result["ipa"]
     return None
-
-
-def canonical(ipa):
-    return unicodedata.normalize("NFD", ipa) if ipa is not None else None
 
 
 def priority(item):
@@ -116,16 +113,25 @@ def summarize_stage(ledger, stage, count):
     }
 
 
-def record_calibration(ledger, items, sample, luna, sol, judges):
+def project_calibration(ledger, items, sample, luna, sol,
+                        select_sol=second_pass, select_judge=judge_candidates):
+    judged_ids = {
+        item_id for attempt in ledger.attempts.values() if attempt["stage"] == "cal/judge"
+        for item_id in attempt["ids"]
+    }
     stages = {
         "luna": summarize_stage(ledger, "cal/luna", len(sample)),
         "sol": summarize_stage(ledger, "cal/sol", len(sample)),
-        "judge": summarize_stage(ledger, "cal/judge", len(judges)),
+        "judge": summarize_stage(ledger, "cal/judge", len(judged_ids)),
     }
     population = Counter(stratum(row) for row in items)
     sizes = Counter(stratum(row) for row in sample)
-    selected = Counter(stratum(row) for row in sample if second_pass(row, luna.get(row["id"])))
-    judged = Counter(stratum(row) for row in sample if row["id"] in judges)
+    selected_rows = [row for row in sample if select_sol(row, luna.get(row["id"]))]
+    selected = Counter(stratum(row) for row in selected_rows)
+    judged = Counter(
+        stratum(row) for row in selected_rows
+        if select_judge(row, luna.get(row["id"]), sol.get(row["id"]))
+    )
     breakdown = {}
     projected_counts = Counter()
     for name, total in sorted(population.items()):
@@ -156,8 +162,9 @@ def record_calibration(ledger, items, sample, luna, sol, judges):
                 same += 1
                 changed += row["baseline"] is not None and first != canonical(row["baseline"])
     remaining = sum(stats["cost_nusd"] for stats in planned.values())
-    ledger.append({
+    return {
         "event": "calibration", "ids": [item["id"] for item in sample], "stages": stages,
+        "comparison": COMPARISON,
         "strata": breakdown, "sample_items": len(sample), "both_read": comparable,
         "agree": same, "agree_changed": changed,
         "agree_fraction_all": same / len(sample) if sample else None,
@@ -165,23 +172,44 @@ def record_calibration(ledger, items, sample, luna, sol, judges):
         "actual_nusd": ledger.actual, "accounted_nusd": ledger.spent,
         "projected_remaining_nusd": remaining, "projected_stages": planned,
         "projected_total_nusd": ledger.spent + remaining,
-    })
+    }
+
+
+def eligible_items(items):
+    return [row for row in items if not row.get("map_ipa") and not row.get("map_conflict")]
+
+
+def calibration(ledger, eligible, fetch=None):
+    sample = calibration_sample(eligible)
+    previous = ledger.notes.get("calibration")
+    if previous is None:
+        if fetch is None:
+            raise Stop("offline reforecast requires a completed calibration")
+        luna = fetch("cal/luna", sample)
+        sol = fetch("cal/sol", sample)
+        judges = {
+            row["id"]: candidates for row in sample
+            if (candidates := judge_candidates(row, luna.get(row["id"]), sol.get(row["id"])))
+        }
+        fetch("cal/judge", [row for row in sample if row["id"] in judges], judges)
+    else:
+        if previous["ids"] != [row["id"] for row in sample]:
+            raise Stop("ledger finished calibration for a different sample")
+        if previous.get("comparison") == COMPARISON:
+            return previous
+        # A completed calibration is paid evidence. Recompute its projection
+        # without reissuing any of its asks, including judges with old choices.
+        luna = results_for(ledger, "cal/luna")
+        sol = results_for(ledger, "cal/sol")
+    stats = project_calibration(ledger, eligible, sample, luna, sol)
+    ledger.append(stats)
+    return stats
 
 
 def run_passes(ledger, items, fetch):
-    eligible = [row for row in items if not row.get("map_ipa") and not row.get("map_conflict")]
-    sample = calibration_sample(eligible)
-    calibration_ids = {row["id"] for row in sample}
-    luna = fetch("cal/luna", sample)
-    sol = fetch("cal/sol", sample)
-    judges = {
-        row["id"]: candidates for row in sample
-        if (candidates := judge_candidates(row, luna.get(row["id"]), sol.get(row["id"])))
-    }
-    fetch("cal/judge", [row for row in sample if row["id"] in judges], judges)
-    if "calibration" not in ledger.notes:
-        record_calibration(ledger, eligible, sample, luna, sol, judges)
-    stats = ledger.notes["calibration"]
+    eligible = eligible_items(items)
+    stats = calibration(ledger, eligible, fetch)
+    calibration_ids = set(stats["ids"])
     print(f"Calibration: {stats['agree']}/{stats['sample_items']} agreed, "
           f"${usd(stats['accounted_nusd'])} accounted, "
           f"${usd(stats['projected_total_nusd'])} projected total.", flush=True)

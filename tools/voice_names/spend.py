@@ -72,9 +72,11 @@ def priced_usage(reply):
 class Ledger:
     """Append-only JSONL. A reservation survives loss of a reply or a process."""
 
-    def __init__(self, path, contract, cap_nusd):
+    def __init__(self, path, contract, cap_nusd, previous_source=None):
         self.path = path
         self.contract = contract
+        self.previous_source = previous_source
+        self.active_contract = contract
         self.cap = cap_nusd
         self.spent = 0
         self.actual = 0
@@ -106,14 +108,29 @@ class Ledger:
                 self.file.truncate(0)
                 self.append({"event": "run", "contract": self.contract})
                 return self
-            if json.loads(first) != {"event": "run", "contract": self.contract}:
+            head = json.loads(first)
+            if head.get("event") != "run" or not isinstance(head.get("contract"), dict):
                 raise Stop("ledger does not match this feed or request contract")
+            self.active_contract = head["contract"]
+            if self.active_contract.keys() != self.contract.keys() or any(
+                self.active_contract[key] != value for key, value in self.contract.items()
+                if key != "source_sha256"
+            ):
+                raise Stop("ledger does not match this feed or request contract")
+            torn_offset = None
             while line := self.file.readline():
                 if not line.endswith(b"\n"):
                     # Dispatch happens after fsync. A torn reservation was never sent.
-                    self.file.truncate(self.file.tell() - len(line))
+                    torn_offset = self.file.tell() - len(line)
                     break
                 self.apply(json.loads(line))
+            source_update = None
+            if self.active_contract != self.contract:
+                source_update = self.finished_calibration_update()
+            if torn_offset is not None:
+                self.file.truncate(torn_offset)
+            if source_update is not None:
+                self.append(source_update)
             return self
         except BaseException:
             self.file.close()
@@ -121,6 +138,20 @@ class Ledger:
 
     def __exit__(self, *_):
         self.file.close()
+
+    def finished_calibration_update(self):
+        previous = self.active_contract.get("source_sha256")
+        if (self.previous_source is None or previous != self.previous_source
+                or "calibration" not in self.notes or "complete" in self.notes or self.halted
+                or not self.attempts or any(
+                    not attempt["stage"].startswith("cal/") or not attempt.get("response")
+                    for attempt in self.attempts.values()
+                )):
+            raise Stop("ledger does not match this feed or request contract")
+        return {
+            "event": "source_update", "previous_source_sha256": previous,
+            "source_sha256": self.contract["source_sha256"],
+        }
 
     def append(self, event):
         self.file.write(encode(event).encode() + b"\n")
@@ -141,6 +172,10 @@ class Ledger:
             if event["usage"] is not None:
                 self.actual += event["usage"]["cost_nusd"]
             self.halted |= event["accounting_stop"]
+        elif kind == "source_update":
+            if self.active_contract.get("source_sha256") != event["previous_source_sha256"]:
+                raise Stop("ledger source update has a different predecessor")
+            self.active_contract = self.active_contract | {"source_sha256": event["source_sha256"]}
         elif kind not in ("run", "stop"):
             self.notes[kind] = event
 

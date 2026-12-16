@@ -274,6 +274,56 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.events("calibration")[0]["projected_stages"]["sol"]["items"], 2)
         self.evidence("projection-continues")
 
+    def test_signed_comparison_upgrade_resumes_a_finished_calibration(self):
+        items = fixture_items(252)
+        items[0]["frequency"] = 25
+        judge_id = items[0]["id"]
+
+        def respond(request, _):
+            if request["text"]["format"]["name"] == "idaho_judgments":
+                return 200, reply(request, [{"id": judge_id, "choice": "c0"}])
+            rows = [{
+                "id": row["id"], "decision": "read", "context_dependent": False,
+                "ipa": "bˈʊsi" if row["id"] == judge_id and request["model"] == SOL else "bˈɔɪsi",
+            } for row in request_rows(request)]
+            return 200, reply(request, rows)
+
+        with Loopback(respond) as server:
+            self.assertEqual(self.run_cli(items, server.port)[0], 0)
+            first_events = [json.loads(line) for line in self.ledger.read_text().splitlines()]
+            legacy = []
+            for event in first_events:
+                if event["event"] == "run":
+                    event["contract"]["source_sha256"] = generate.PRE_CANONICAL_SOURCE
+                if event["event"] == "calibration":
+                    event.pop("comparison")
+                    event["projected_total_nusd"] = 999 * 10**9
+                    legacy.append(event)
+                    break
+                legacy.append(event)
+            self.assertEqual(sum(event.get("stage") == "cal/judge" for event in legacy), 1)
+            original = "".join(encode(event) + "\n" for event in legacy).encode()
+            self.ledger.write_bytes(original)
+            server.calls.clear()
+
+            self.assertEqual(self.run_cli(items, server.port)[0], 0)
+            self.assertEqual([request["model"] for request in server.calls], [LUNA, SOL])
+            calibration_ids = set(legacy[-1]["ids"])
+            self.assertTrue(all(row["id"] not in calibration_ids for request in server.calls
+                                for row in request_rows(request)))
+            self.assertEqual(len(self.events("source_update")), 1)
+            self.assertEqual(len(self.events("calibration")), 2)
+            self.assertEqual(self.events("calibration")[-1]["accounted_nusd"],
+                             legacy[-1]["accounted_nusd"])
+            self.assertTrue(self.ledger.read_bytes().startswith(original))
+
+            before = self.ledger.read_bytes()
+            changed_feed = [dict(items[0], label="Changed item")] + items[1:]
+            self.assertEqual(self.run_cli(changed_feed, server.port)[0], 4)
+            self.assertEqual(self.ledger.read_bytes(), before)
+            self.assertEqual(len(server.calls), 2)
+            self.assertEqual(server.errors, [])
+
     def test_unbilled_500_retries_stop_at_three_and_keep_reservations(self):
         with Loopback(lambda request, _: (500, b"invalid JSON")) as server:
             self.assertEqual(self.run_cli(fixture_items(1), server.port), (4, [1, 2, 4]))
