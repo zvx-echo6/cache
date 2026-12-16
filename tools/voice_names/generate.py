@@ -6,9 +6,11 @@ import json
 import pathlib
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -277,15 +279,15 @@ class Responses:
         self.loopback = loopback_port is not None
         self.url = (f"http://127.0.0.1:{loopback_port}/v1/responses"
                     if self.loopback else RESPONSE_URL)
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def post(self, body):
         request = urllib.request.Request(self.url, body, method="POST", headers={
             "Authorization": "Bearer " + self.key, "Content-Type": "application/json",
         })
         try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
             try:
-                response = self.opener.open(request, timeout=180)
+                response = opener.open(request, timeout=180)
             except urllib.error.HTTPError as error:
                 response = error
             with response:
@@ -313,39 +315,120 @@ class Responses:
             return None, {"body_error": "transport failure"}
 
 
-def attempt_batch(ledger, client, stage, group, output_per_item, variant, choices):
+class Dispatch:
+    """Coordinate budget, rate-limit pauses and cancellation for a stage."""
+
+    def __init__(self, ledger, client):
+        self.ledger = ledger
+        self.client = client
+        self.changed = threading.Condition(ledger.lock)
+        self.in_flight = 0
+        self.pause_until = 0
+        self.failure = None
+
+    def stop(self, error):
+        with self.changed:
+            if self.failure is None:
+                self.failure = (str(error), error.code) if isinstance(error, Stop) else (
+                    "Stage interrupted while processing requests.", 4,
+                )
+            self.changed.notify_all()
+
+    def reserve(self, job, stage, ids, body, max_output):
+        with self.changed:
+            while True:
+                if self.failure is not None:
+                    raise Stop(*self.failure)
+                remaining_pause = self.pause_until - time.monotonic()
+                if remaining_pause > 0:
+                    self.changed.wait(remaining_pause)
+                    continue
+                if not self.client.loopback:
+                    now = datetime.now(ZoneInfo("America/Boise"))
+                    if 1 <= now.hour < 8 or (now.hour == 0 and now.minute >= 57):
+                        error = Stop("Mountain Time quiet hours; run can resume after 08:00")
+                        self.stop(error)
+                        raise error
+                try:
+                    attempt = self.ledger.reserve(
+                        job, stage, ids, body, max_output, defer_for_settlement=self.in_flight > 0,
+                    )
+                except Stop as error:
+                    self.stop(error)
+                    raise
+                if attempt is not None:
+                    self.in_flight += 1
+                    return attempt
+                # A locally active request may release some of its allowance.
+                # Holds left behind by an earlier process still count, but
+                # never leave this process waiting for a receipt it cannot get.
+                self.changed.wait()
+
+    def post(self, job, stage, ids, body, max_output, retry, accept):
+        attempt = self.reserve(job, stage, ids, body, max_output)
+        try:
+            status, reply = self.client.post(body)
+            with self.changed:
+                if status == 429:
+                    self.pause_until = max(self.pause_until, time.monotonic() + 2 ** retry)
+                success = status is not None and 200 <= status < 300
+                accepted = accept(reply) if success else []
+                self.ledger.settle(attempt, status, reply, accepted)
+                if not success and not retryable(status):
+                    error = Stop(f"Responses request stopped (HTTP {status or 'unavailable'}).")
+                    self.stop(error)
+                    raise error
+                if not success and retry + 1 == HTTP_ATTEMPTS:
+                    error = Stop(f"Retry limit reached for {stage} after {HTTP_ATTEMPTS} attempts.")
+                    self.stop(error)
+                    raise error
+            return status, accepted
+        except BaseException as error:
+            self.stop(error)
+            raise
+        finally:
+            with self.changed:
+                self.in_flight -= 1
+                self.changed.notify_all()
+
+
+def batch_checkpoint(ledger, job):
+    with ledger.lock:
+        previous = tuple(ledger.jobs.get(job, ()))
+    if previous:
+        result = previous[-1].get("response")
+        if result and result["http_status"] is not None:
+            if 200 <= result["http_status"] < 300:
+                return previous, result["results"]
+            if not retryable(result["http_status"]):
+                raise Stop("previous attempt stopped on a non-retryable HTTP or transport error")
+    return previous, None
+
+
+def attempt_batch(dispatch, stage, group, output_per_item, variant, choices):
     ids = [item["id"] for item in group]
     model = LUNA if stage.endswith("/luna") else SOL
     body = request_body(model, group, output_per_item, choices)
     job = digest(encode([stage, variant, digest(body)]).encode())
-    previous = ledger.jobs.get(job, [])
-    if previous:
-        result = previous[-1].get("response")
-        if result and result["http_status"] is not None and 200 <= result["http_status"] < 300:
-            return result["results"]
-        if result and result["http_status"] is not None and not retryable(result["http_status"]):
-            raise Stop("previous attempt stopped on a non-retryable HTTP or transport error")
-    for retry in range(len(previous), HTTP_ATTEMPTS):
-        if retry:
-            time.sleep(2 ** (retry - 1))
-        if not client.loopback:
-            now = datetime.now(ZoneInfo("America/Boise"))
-            if 1 <= now.hour < 8 or (now.hour == 0 and now.minute >= 57):
-                raise Stop("Mountain Time quiet hours; run can resume after 08:00")
-        max_output = max(16, len(group) * output_per_item)
-        attempt = ledger.reserve(job, stage, ids, body, max_output)
-        status, reply = client.post(body)
-        accepted = []
-        success = status is not None and 200 <= status < 300
-        if (success and isinstance(reply, dict) and reply.get("usage") is not None
+    previous, cached = batch_checkpoint(dispatch.ledger, job)
+    if cached is not None:
+        return cached
+
+    def accept(reply):
+        if (isinstance(reply, dict) and reply.get("usage") is not None
                 and isinstance(reply.get("model"), str)):
             if re.sub(r"-\d{4}-\d{2}-\d{2}$", "", reply["model"]) == model:
-                accepted = output_items(reply, ids, choices)
-        ledger.settle(attempt, status, reply, accepted)
-        if success:
+                return output_items(reply, ids, choices)
+        return []
+
+    status = None
+    max_output = max(16, len(group) * output_per_item)
+    for retry in range(len(previous), HTTP_ATTEMPTS):
+        if retry and status != 429:
+            time.sleep(2 ** (retry - 1))
+        status, accepted = dispatch.post(job, stage, ids, body, max_output, retry, accept)
+        if 200 <= status < 300:
             return accepted
-        if not retryable(status):
-            raise Stop(f"Responses request stopped (HTTP {status or 'unavailable'}).")
     raise Stop(f"Retry limit reached for {stage} after {HTTP_ATTEMPTS} attempts.")
 
 
@@ -353,21 +436,49 @@ def retryable(status):
     return status == 429 or (status is not None and 500 <= status < 600)
 
 
-def fetch_stage(ledger, client, stage, items, batch_size, output_per_item, choices=None):
-    results = {}
-    for start in range(0, len(items), batch_size):
-        group = items[start:start + batch_size]
-        accepted = attempt_batch(ledger, client, stage, group, output_per_item, "initial", choices)
-        results.update((item["id"], item) for item in accepted)
-        missing = [item for item in group if item["id"] not in results]
-        if missing:
-            repaired = attempt_batch(ledger, client, stage, missing, output_per_item, "repair", choices)
-            results.update((item["id"], item) for item in repaired)
-        if ((start // batch_size + 1) % 25 == 0) or start + len(group) == len(items):
-            print(f"{stage}: {start + len(group)}/{len(items)} handled, "
-                  f"{len(results)} valid results; {ledger.summary()['accounted_usd']} USD accounted.",
-                  flush=True)
-    return results
+def fetch_stage(ledger, client, stage, items, batch_size, output_per_item, choices=None, workers=1):
+    dispatch = Dispatch(ledger, client)
+    groups = [items[start:start + batch_size] for start in range(0, len(items), batch_size)]
+
+    def fetch_group(group):
+        try:
+            accepted = attempt_batch(dispatch, stage, group, output_per_item, "initial", choices)
+            valid = {item["id"] for item in accepted}
+            missing = [item for item in group if item["id"] not in valid]
+            if missing:
+                accepted = accepted + attempt_batch(
+                    dispatch, stage, missing, output_per_item, "repair", choices,
+                )
+            return accepted
+        except BaseException as error:
+            dispatch.stop(error)
+            raise
+
+    def collect(completed):
+        results = {}
+        for batch_number, accepted in enumerate(completed, 1):
+            results.update((item["id"], item) for item in accepted)
+            if batch_number % 25 == 0 or batch_number == len(groups):
+                handled = min(batch_number * batch_size, len(items))
+                print(f"{stage}: {handled}/{len(items)} handled, "
+                      f"{len(results)} valid results; {ledger.summary()['accounted_usd']} USD accounted.",
+                      flush=True)
+        return results
+
+    if workers == 1 or len(groups) < 2:
+        return collect(map(fetch_group, groups))
+    pool = ThreadPoolExecutor(max_workers=min(workers, len(groups)))
+    try:
+        # Map returns each batch in input order while workers keep taking new
+        # batches as they finish. The ledger records actual receipt order.
+        return collect(pool.map(fetch_group, groups))
+    except BaseException as error:
+        dispatch.stop(error)
+        raise
+    finally:
+        # Drain any already dispatched calls before closing the ledger or
+        # writing decisions. Unstarted batches never reserve spend.
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def live_items(raw):
@@ -416,6 +527,12 @@ PRE_SELECTION_SOURCE = {
     "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
 }
 LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE)
+SEQUENTIAL_SOURCE = {
+    "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
+    "pipeline.py": "1eec5042a8011f295011e0a22fdb99a08ea03a2ecb8611eaeca2db5413da63b9",
+    "spend.py": "f0772639e90b346256743699324f5f8dccc564535669cf5736d91226ec18ffe5",
+    "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
+}
 
 
 def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
@@ -443,6 +560,8 @@ def live(args):
     cap = args.cap_usd
     if cap is None or not cap.is_finite() or cap <= 0:
         raise Stop("live mode requires a positive finite --cap-usd", 2)
+    if args.workers < 1:
+        raise Stop("worker count must be positive", 2)
     if not 1 <= args.batch_size <= 50 or not 16 <= args.max_output_tokens <= 2048:
         raise Stop("batch size must be 1..50 and output tokens per item 16..2048", 2)
     paths = [pathlib.Path(value).resolve() for value in (args.items, args.ledger, args.out)]
@@ -461,7 +580,8 @@ def live(args):
     if not re.fullmatch(r"[A-Za-z0-9._~+/-]{8,512}={0,2}", key):
         raise Stop("invalid or absent stdin key", 2)
     client = Responses(key, args.loopback_port)
-    with Ledger(paths[1], contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS) as ledger:
+    with Ledger(paths[1], contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS,
+                resume_sources=(SEQUENTIAL_SOURCE,)) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:
@@ -471,6 +591,7 @@ def live(args):
                 ledger, items,
                 lambda stage, rows, choices=None: fetch_stage(
                     ledger, client, stage, rows, args.batch_size, args.max_output_tokens, choices,
+                    workers=args.workers,
                 ),
                 sol_selection=args.sol_selection,
             )
@@ -501,6 +622,7 @@ def main():
     parser.add_argument("--loopback-port", type=int, help="test only, connects to 127.0.0.1")
     parser.add_argument("--max-output-tokens", type=int, default=128, help="output limit per item")
     parser.add_argument("--batch-size", type=int, default=50)
+    parser.add_argument("--workers", type=int, default=1, help="maximum in-flight live requests")
     args = parser.parse_args()
     try:
         if args.loopback_port is not None and not 1 <= args.loopback_port <= 65535:

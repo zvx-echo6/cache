@@ -116,7 +116,7 @@ class LiveTest(unittest.TestCase):
         self.logs = self.path / "cli.log"
 
     def run_cli(self, items, port, cap="15", batch_size=50, stdin=None, key_flag=True,
-                sol_selection=None):
+                sol_selection=None, workers=None):
         feed = self.path / "items.json"
         feed.write_text(encode(items), encoding="utf-8")
         args = [
@@ -128,6 +128,8 @@ class LiveTest(unittest.TestCase):
             args.append("--key-stdin")
         if sol_selection is not None:
             args.extend(["--sol-selection", sol_selection])
+        if workers is not None:
+            args.extend(["--workers", str(workers)])
         stdout = io.StringIO()
         stderr = io.StringIO()
         if stdin is None:
@@ -229,7 +231,8 @@ class LiveTest(unittest.TestCase):
         with Loopback(respond) as server:
             rc, backoffs = self.run_cli(items, server.port, stdin=OneLine(TEST_BEARER + "\nignored\n"))
             self.assertEqual(rc, 0)
-            self.assertEqual(backoffs, [1, 2])
+            # 429 uses the shared dispatch pause. Only the 500 sleeps locally.
+            self.assertEqual(backoffs, [2])
             self.assertEqual(len(server.calls), 6)
             self.assertEqual(len(request_rows(server.calls[3])), 1)
             self.assertEqual(request_rows(server.calls[3])[0]["id"], request_rows(server.calls[2])[1]["id"])
@@ -279,6 +282,19 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(len(self.out.read_text().splitlines()), 252)
         self.assertEqual(self.events("calibration")[0]["projected_stages"]["sol"]["items"], 2)
         self.evidence("projection-continues")
+
+    def test_cli_sends_six_loopback_requests_per_stage(self):
+        simultaneous = threading.Barrier(6)
+
+        def respond(request, _):
+            simultaneous.wait(timeout=5)
+            return 200, reply(request)
+
+        with Loopback(respond) as server:
+            self.assertEqual(self.run_cli(fixture_items(6), server.port, batch_size=1, workers=6)[0], 0)
+            self.assertEqual([request["model"] for request in server.calls], [LUNA] * 6 + [SOL] * 6)
+            self.assertEqual(server.errors, [])
+        self.assertEqual(len(self.events("response")), 12)
 
     def test_signed_comparison_upgrade_resumes_a_finished_calibration(self):
         items = fixture_items(252)

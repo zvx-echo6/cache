@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import threading
 from decimal import Decimal
 
 LUNA = "gpt-6-luna"
@@ -72,10 +73,11 @@ def priced_usage(reply):
 class Ledger:
     """Append-only JSONL. A reservation survives loss of a reply or a process."""
 
-    def __init__(self, path, contract, cap_nusd, previous_sources=()):
+    def __init__(self, path, contract, cap_nusd, previous_sources=(), resume_sources=()):
         self.path = path
         self.contract = contract
         self.previous_sources = previous_sources
+        self.resume_sources = resume_sources
         self.active_contract = contract
         self.cap = cap_nusd
         self.spent = 0
@@ -84,6 +86,7 @@ class Ledger:
         self.jobs = {}
         self.notes = {}
         self.halted = False
+        self.lock = threading.RLock()
 
     def __enter__(self):
         # Live jobs run on Sherman. Import the POSIX lock only for live ledgers
@@ -126,7 +129,7 @@ class Ledger:
                 self.apply(json.loads(line))
             source_update = None
             if self.active_contract != self.contract:
-                source_update = self.finished_calibration_update()
+                source_update = self.compatible_source_update()
             if torn_offset is not None:
                 self.file.truncate(torn_offset)
             if source_update is not None:
@@ -139,14 +142,16 @@ class Ledger:
     def __exit__(self, *_):
         self.file.close()
 
-    def finished_calibration_update(self):
+    def compatible_source_update(self):
         previous = self.active_contract.get("source_sha256")
-        if (previous not in self.previous_sources
-                or "calibration" not in self.notes or "complete" in self.notes or self.halted
-                or not self.attempts or any(
-                    not attempt["stage"].startswith("cal/") or not attempt.get("response")
-                    for attempt in self.attempts.values()
-                )):
+        finished_calibration_only = "complete" not in self.notes and all(
+            attempt["stage"].startswith("cal/") and attempt.get("response")
+            for attempt in self.attempts.values()
+        )
+        compatible = previous in self.resume_sources or (
+            previous in self.previous_sources and finished_calibration_only
+        )
+        if not compatible or "calibration" not in self.notes or self.halted or not self.attempts:
             raise Stop("ledger does not match this feed or request contract")
         return {
             "event": "source_update", "previous_source_sha256": previous,
@@ -154,10 +159,11 @@ class Ledger:
         }
 
     def append(self, event):
-        self.file.write(encode(event).encode() + b"\n")
-        self.file.flush()
-        os.fsync(self.file.fileno())
-        self.apply(event)
+        with self.lock:
+            self.file.write(encode(event).encode() + b"\n")
+            self.file.flush()
+            os.fsync(self.file.fileno())
+            self.apply(event)
 
     def apply(self, event):
         kind = event["event"]
@@ -167,6 +173,8 @@ class Ledger:
             self.spent += event["reserve_nusd"]
         elif kind == "response":
             request = self.attempts[event["attempt"]]
+            if "response" in request:
+                raise Stop("ledger contains a duplicate receipt")
             request["response"] = event
             self.spent += event["charged_nusd"] - request["reserve_nusd"]
             if event["usage"] is not None:
@@ -179,27 +187,32 @@ class Ledger:
         elif kind not in ("run", "stop"):
             self.notes[kind] = event
 
-    def reserve(self, job, stage, ids, body, output_limit):
+    def reserve(self, job, stage, ids, body, output_limit, *, defer_for_settlement=False):
         input_limit = len(body) + FRAMING_TOKENS
         # Reserve at the highest approved standard-tier rates until we know the
         # resolved model, even for an uncached Luna request.
         reserve = (input_limit * max(rate[0] for rate in RATES.values())
                    + output_limit * max(rate[2] for rate in RATES.values()))
-        if self.spent + reserve > self.cap:
+        with self.lock:
+            if self.halted:
+                raise Stop("ledger halted because previous response accounting failed")
+            if self.spent + reserve > self.cap:
+                if defer_for_settlement:
+                    return None
+                self.append({
+                    "event": "stop", "reason": "request_cap", "stage": stage, "ids": ids,
+                    "spent_nusd": self.spent, "cap_nusd": self.cap, "next_reserve_nusd": reserve,
+                })
+                raise Stop(
+                    f"Cap stop before {stage}: ${usd(self.spent)} accounted plus "
+                    f"${usd(reserve)} reserved would exceed ${usd(self.cap)}.", 3,
+                )
+            attempt = len(self.attempts) + 1
             self.append({
-                "event": "stop", "reason": "request_cap", "stage": stage, "ids": ids,
-                "spent_nusd": self.spent, "cap_nusd": self.cap, "next_reserve_nusd": reserve,
+                "event": "start", "attempt": attempt, "job": job, "stage": stage, "ids": ids,
+                "reserve_nusd": reserve, "input_limit": input_limit, "output_limit": output_limit,
             })
-            raise Stop(
-                f"Cap stop before {stage}: ${usd(self.spent)} accounted plus "
-                f"${usd(reserve)} reserved would exceed ${usd(self.cap)}.", 3,
-            )
-        attempt = len(self.attempts) + 1
-        self.append({
-            "event": "start", "attempt": attempt, "job": job, "stage": stage, "ids": ids,
-            "reserve_nusd": reserve, "input_limit": input_limit, "output_limit": output_limit,
-        })
-        return self.attempts[attempt]
+            return self.attempts[attempt]
 
     def settle(self, request, status, raw, results):
         usage = None
@@ -212,20 +225,24 @@ class Ledger:
             except (ValueError, KeyError, TypeError, AttributeError):
                 accounting_stop = True
         charged = request["reserve_nusd"] if usage is None else usage["cost_nusd"]
-        accounting_stop |= self.spent - request["reserve_nusd"] + charged > self.cap
-        response = {
-            "event": "response", "attempt": request["attempt"], "http_status": status,
-            "usage": usage, "charged_nusd": charged, "accounting_stop": accounting_stop,
-            "raw": raw, "results": results,
-        }
-        self.append(response)
-        if accounting_stop:
-            raise Stop("response exceeded its token bound or could not be priced; ledger halted")
-        return response
+        with self.lock:
+            if "response" in self.attempts[request["attempt"]]:
+                raise Stop("request already has a receipt")
+            accounting_stop |= self.spent - request["reserve_nusd"] + charged > self.cap
+            response = {
+                "event": "response", "attempt": request["attempt"], "http_status": status,
+                "usage": usage, "charged_nusd": charged, "accounting_stop": accounting_stop,
+                "raw": raw, "results": results,
+            }
+            self.append(response)
+            if accounting_stop:
+                raise Stop("response exceeded its token bound or could not be priced; ledger halted")
+            return response
 
     def summary(self):
-        return {
-            "actual_usd": usd(self.actual), "accounted_usd": usd(self.spent),
-            "unresolved_reservations_usd": usd(self.spent - self.actual),
-            "attempts": len(self.attempts),
-        }
+        with self.lock:
+            return {
+                "actual_usd": usd(self.actual), "accounted_usd": usd(self.spent),
+                "unresolved_reservations_usd": usd(self.spent - self.actual),
+                "attempts": len(self.attempts),
+            }
