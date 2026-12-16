@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 
-use cache_store::keys::PublicKey;
+use cache_store::{keys::PublicKey, Hash};
 use cache_sync::{
-    circles::{Circle, Kind, Selection},
+    circles::{Circle, Folder, GroupPublication, ItemId, Kind, Manifest, ManifestFile, Selection},
     group_serving::{PageOptions, Query, Record, Reply, ViewRevision, WindowRequest},
     group_sync::{Compatibility, Request},
-    Config, SyncEngine,
+    index::{Entry, Ver}, Config, SyncEngine,
 };
 use serde_json::{json, Value};
 use std::{path::Path, time::{Duration, SystemTime}};
@@ -133,6 +133,30 @@ pub fn put(path: &Path, contents: &[u8]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
     std::fs::File::open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+}
+
+pub fn admit_model(provider: &SyncEngine, circle: Circle, publisher: PublicKey, name: &str, bytes: &[u8]) -> ItemId {
+    let stage = provider.circles().begin_import().unwrap();
+    put(&stage.path().join("models").join(name), bytes);
+    provider.circles().admit_group_item(
+        stage,
+        GroupPublication { circle, publisher: publisher.to_string(), item: name.into() },
+        Manifest {
+            files: vec![ManifestFile {
+                folder: Folder::Models,
+                path: name.into(),
+                entry: Entry {
+                    hash: Hash::from(blake3::hash(bytes)).to_hex(),
+                    size: bytes.len() as u64,
+                    deleted: false,
+                    ver: Ver { at: 1, by: publisher.to_string() },
+                    hist: Vec::new(),
+                    ctr: 0,
+                },
+            }],
+            ..Default::default()
+        },
+    ).unwrap()
 }
 
 pub fn raw_scope(request: Request) -> Value {

@@ -29,6 +29,8 @@ mod internal_fault;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(test)]
+mod linked_offer_tests;
+#[cfg(test)]
 mod route_health_tests;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod test_round_trace;
@@ -174,11 +176,15 @@ struct ViewInputs {
 }
 
 impl ViewInputs {
+    fn holds_delete(&self, path: &str) -> bool {
+        self.again.contains(path) || excluded(&self.local_deletes, path)
+    }
+
     fn admits(&self, path: &str, e: &Entry) -> bool {
         !excluded(&self.skip, path)
             && !excluded(&self.off, path)
             && !self.gate.as_ref().is_some_and(|g| g.holds_back(path))
-            && !(e.deleted && (self.again.contains(path) || excluded(&self.local_deletes, path)))
+            && !(e.deleted && self.holds_delete(path))
             && !(!e.deleted && self.unreadable.contains(&e.hash))
     }
 
@@ -213,6 +219,25 @@ impl ViewInputs {
         }
         delta::fingerprint(&parts)
     }
+}
+
+// Keep every admitted path for a hash so an excluded copy cannot shadow one
+// that is offered.
+type OffersByHash = HashMap<String, Vec<(String, Entry)>>;
+
+struct LinkedOffers {
+    files: OffersByHash,
+    modes: Option<Vec<String>>,
+}
+
+fn linked_offers(index: &Index, inputs: &ViewInputs) -> OffersByHash {
+    let mut offers = OffersByHash::new();
+    for (path, entry) in &index.files {
+        if !entry.deleted && inputs.admits(path, entry) {
+            offers.entry(entry.hash.clone()).or_default().push((path.clone(), entry.clone()));
+        }
+    }
+    offers
 }
 
 /// A send-only allow list for one folder of a share ([`Config::send_gate`]).
@@ -594,8 +619,8 @@ fn link_replaces(mine: &Link, theirs: &Link, peer: &str, me: &str) -> bool {
 
 /// A link's kind for [`Config::with`]: its `mode`, or `"match"` while it has none (a link only an older version of the other
 /// device knows about; every link here has one, see [`new_link`] and [`migrate_links`]).
-fn link_mode(link: Option<&Link>) -> String {
-    link.and_then(|l| l.v.get("mode")).and_then(|m| m.as_str()).unwrap_or("match").to_string()
+fn link_mode(link: Option<&Link>) -> &str {
+    link.and_then(|l| l.v.get("mode")).and_then(|m| m.as_str()).unwrap_or("match")
 }
 
 /// Names a set of secrets for one device without saying what they are (blake3 of their JSON), so it can tell when they change.
@@ -987,6 +1012,11 @@ struct Inner {
     net: Arc<dyn Transport>,
     store: Blobs,
     saved: Mutex<Saved>,
+    /// Live hash offers per share. The peer and share modes are checked at lookup time.
+    linked_offers: Mutex<HashMap<String, LinkedOffers>>,
+    /// Serializes index and offer-policy writers without making window requests
+    /// wait for index I/O or for a map to be built.
+    linked_offer_updates: Mutex<()>,
     /// Devices whose Gate refused the last check-in with 403 "not linked", and when the first of those was (see
     /// [`Inner::refused_by`]). In memory only: a restart starts the count again, which can only keep a link longer.
     refused: Mutex<HashMap<String, Instant>>,
@@ -1709,6 +1739,7 @@ impl Inner {
     /// The same folder under another id is refused. Returns whether the share was already there.
     fn upsert_share(&self, id: &str, name: String, path: PathBuf) -> Result<bool> {
         self.circles.protect_root(&path)?;
+        let update = self.linked_offer_updates.lock().unwrap();
         let existed;
         let moved;
         let share_name;
@@ -1737,6 +1768,10 @@ impl Inner {
                 sv.shares.push(Share { id: id.to_string(), name, path: path.clone() });
             }
         }
+        if !existed {
+            self.refresh_linked_offers(id);
+        }
+        drop(update);
         if moved {
             self.save()?;
             self.note(format!("{share_name}: folder moved after an update; checking files"));
@@ -1838,6 +1873,14 @@ impl Inner {
         read_json(&self.index_path(share)).unwrap_or_default()
     }
 
+    fn refresh_linked_offers(&self, share: &str) {
+        let index = self.load_index(share);
+        let files = linked_offers(&index, &self.view_inputs(share));
+        let modes = self.with.lock().unwrap().get(share).cloned();
+        let previous = self.linked_offers.lock().unwrap().insert(share.to_owned(), LinkedOffers { files, modes });
+        drop(previous);
+    }
+
     fn load_seen(&self, share: &str) -> Seen {
         read_json(&self.seen_path(share)).unwrap_or_default()
     }
@@ -1845,11 +1888,27 @@ impl Inner {
     /// The only writer of the index, and so the one place that counts changes: every entry that differs from the saved one
     /// takes the folder's next counter, and an entry gone from the index starts a new epoch ([`delta::stamp`]).
     fn store_index(&self, share: &str, idx: &Index, seen: &Seen) -> Result<()> {
+        let _update = self.linked_offer_updates.lock().unwrap();
         let old = self.load_index(share);
         let stamped = delta::stamp(&old, idx);
-        write_json(&self.index_path(share), &stamped)?;
+        let changed = (stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter);
+        let active = self.linked_offers.lock().unwrap().contains_key(share);
+        let files = (changed && active).then(|| linked_offers(&stamped, &self.view_inputs(share)));
+        let path = self.index_path(share);
+        let tmp = stage_json(&path, &stamped)?;
+        let previous = if let Some(files) = files {
+            let mut offers = self.linked_offers.lock().unwrap();
+            // Commit the index and the lookup together. The serialization
+            // and write to the temporary file have already finished.
+            std::fs::rename(tmp, path)?;
+            offers.get_mut(share).map(|view| std::mem::replace(&mut view.files, files))
+        } else {
+            std::fs::rename(tmp, path)?;
+            None
+        };
+        drop(previous);
         write_json(&self.seen_path(share), seen)?;
-        if (stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter) {
+        if changed {
             // Never blocks or fails the write: the linked devices are told by a task of their own.
             self.notice_dirty.lock().unwrap().insert(share.to_string());
             self.notice_wake.notify_one();
@@ -2378,11 +2437,11 @@ impl Inner {
             Some(bytes)
         };
         let index = self.load_index(&ask.share);
-        // A locally kept delete can drop a live row out of the view under the
+        // A held-back delete can drop a live row out of the view under the
         // same fingerprint. Rebuild the mirror without naming the deleted path.
-        if !inputs.local_deletes.is_empty() && index.files.iter().any(|(path, entry)| {
+        if (!inputs.local_deletes.is_empty() || !inputs.again.is_empty()) && index.files.iter().any(|(path, entry)| {
             if !entry.deleted || !delta::after_cursor(path, entry.ctr, ask.c, ask.p.as_deref())
-                || !excluded(&inputs.local_deletes, path)
+                || !inputs.holds_delete(path)
             {
                 return false;
             }
@@ -2999,24 +3058,23 @@ impl Inner {
     /// `share` is kept with the linked device `peer` ([`Config::with`]).
     fn shares_with(&self, share: &str, peer: &str) -> bool {
         let Some(modes) = self.with.lock().unwrap().get(share).cloned() else { return true };
-        let mode = link_mode(self.saved.lock().unwrap().peers.iter().find(|p| p.id == peer).and_then(|p| p.link.as_ref()));
-        modes.contains(&mode)
+        let saved = self.saved.lock().unwrap();
+        let mode = link_mode(saved.peers.iter().find(|p| p.id == peer).and_then(|p| p.link.as_ref()));
+        modes.iter().any(|m| m == mode)
     }
 
     /// The linked view used for file access and the serving status.
-    fn linked_blob_offer(&self, peer: &str, hash: &str, mut accepts: impl FnMut(&str, u64) -> bool) -> Option<(String, u64)> {
+    fn linked_blob_offer<T>(&self, peer: &str, hash: &str, mut take: impl FnMut(&str, u64) -> Option<T>) -> Option<T> {
         let saved = self.saved.lock().unwrap();
         let mode = link_mode(saved.peers.iter().find(|p| p.id == peer)?.link.as_ref());
-        let shares = saved.shares.clone();
-        drop(saved);
-        let with = self.with.lock().unwrap().clone();
-        for share in shares.into_iter().filter(|sh| with.get(&sh.id).is_none_or(|modes| modes.contains(&mode))) {
-            let inputs = self.view_inputs(&share.id);
-            let index = self.load_index(&share.id);
-            if let Some((_, entry)) = index.files.iter().find(|(path, entry)| {
-                !entry.deleted && entry.hash == hash && inputs.admits(path, entry) && accepts(&share.id, entry.size)
-            }) {
-                return Some((share.id, entry.size));
+        let offers = self.linked_offers.lock().unwrap();
+        for share in &saved.shares {
+            if let Some(result) = offers.get(&share.id)
+                .filter(|view| view.modes.as_ref().is_none_or(|modes| modes.iter().any(|m| m == mode)))
+                .and_then(|view| view.files.get(hash))
+                .and_then(|entries| entries.iter().find_map(|(_, entry)| take(&share.id, entry.size)))
+            {
+                return Some(result);
             }
         }
         None
@@ -3648,7 +3706,18 @@ impl Inner {
                 }
             }
         }
-        if self.unreadable.lock().unwrap().insert(hash.to_string()) {
+        let hidden = {
+            let _update = self.linked_offer_updates.lock().unwrap();
+            let mut offers = self.linked_offers.lock().unwrap();
+            let hidden = self.unreadable.lock().unwrap().insert(hash.to_string());
+            if hidden {
+                for share in offers.values_mut() {
+                    share.files.remove(hash);
+                }
+            }
+            hidden
+        };
+        if hidden {
             for (sh, _) in &listed {
                 self.notice_dirty.lock().unwrap().insert(sh.id.clone());
             }
@@ -3670,24 +3739,33 @@ impl Inner {
         for sh in &shares {
             listed.extend(self.load_index(&sh.id).files.values().filter(|e| !e.deleted).map(|e| e.hash.clone()));
         }
-        let mut back = false;
+        let mut back = Vec::new();
         for hash in hashes {
             let ok = match hash.parse::<Hash>() {
                 Ok(h) => !listed.contains(&hash) || self.store.readable(h).await,
                 Err(_) => true,
             };
             if ok {
-                self.unreadable.lock().unwrap().remove(&hash);
-                back = true;
+                back.push(hash);
             }
         }
-        if back {
-            for sh in &shares {
-                self.notice_dirty.lock().unwrap().insert(sh.id.clone());
-            }
-            self.notice_wake.notify_one();
+        if back.is_empty() {
+            return false;
         }
-        back
+        let _update = self.linked_offer_updates.lock().unwrap();
+        {
+            let mut unreadable = self.unreadable.lock().unwrap();
+            for hash in back {
+                unreadable.remove(&hash);
+            }
+        }
+        let shares = self.saved.lock().unwrap().shares.clone();
+        for sh in &shares {
+            self.refresh_linked_offers(&sh.id);
+            self.notice_dirty.lock().unwrap().insert(sh.id.clone());
+        }
+        self.notice_wake.notify_one();
+        true
     }
 
     /// Takes from `from` what is newer there. A file that cannot be fetched or deleted is noted and the rest goes on, so one
@@ -4171,13 +4249,17 @@ fn read_json<T: for<'de> Deserialize<'de>>(p: &Path) -> Option<T> {
 }
 
 fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
+    std::fs::rename(stage_json(p, v)?, p)?;
+    Ok(())
+}
+
+fn stage_json<T: Serialize>(p: &Path, v: &T) -> Result<PathBuf> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec(v)?)?;
-    std::fs::rename(&tmp, p)?;
-    Ok(())
+    Ok(tmp)
 }
 
 /// Reads the links and shares (`sync.json`), and what to say in the activity if they were not simply read. A missing file is a
@@ -4431,7 +4513,7 @@ impl Serve for Inner {
         let mut has_offer = false;
         let matching = self.linked_blob_offer(peer, hash, |share, size| {
             has_offer = true;
-            class_carries(speed, &self.bulk, share, size)
+            class_carries(speed, &self.bulk, share, size).then_some(())
         });
         if matching.is_some() {
             Access::Offered
@@ -4520,7 +4602,7 @@ impl Serve for Inner {
             }
         }
         // The first window of a file: which folder of ours lists it, and its size there (our own index).
-        let Some((share, size)) = self.linked_blob_offer(peer, hash, |_, _| true) else { return };
+        let Some((share, size)) = self.linked_blob_offer(peer, hash, |share, size| Some((share.to_owned(), size))) else { return };
         let high = if size > 0 { end.min(size) } else { end };
         self.serving.lock().unwrap().insert(peer.to_string(), Serving { hash: hash.to_string(), share: Some(share), size, high, at: now });
     }
@@ -4793,6 +4875,8 @@ impl SyncEngine {
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
+            linked_offers: Mutex::new(HashMap::new()),
+            linked_offer_updates: Mutex::new(()),
             refused: Mutex::new(HashMap::new()),
             refused_removals: Mutex::new(Default::default()),
             short: Mutex::new(None),
@@ -4883,6 +4967,10 @@ impl SyncEngine {
             store_ready: AtomicBool::new(false),
             store_move: Mutex::new(None),
         });
+        let shares = inner.saved.lock().unwrap().shares.clone();
+        for share in &shares {
+            inner.refresh_linked_offers(&share.id);
+        }
         inner.save()?;
         if let Some(n) = groups_note {
             inner.note(n);
@@ -5280,15 +5368,22 @@ impl SyncEngine {
             "set_share_with" => {
                 // Which link kinds a share is kept with from now on (null: every linked device). See Config::with.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
-                match args.get("with") {
-                    None | Some(Value::Null) => {
-                        inner.with.lock().unwrap().remove(&id);
-                    }
-                    Some(Value::Array(a)) => {
-                        let list: Vec<String> = a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
-                        inner.with.lock().unwrap().insert(id, list);
-                    }
+                let modes = match args.get("with") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(a)) => Some(a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>()),
                     Some(_) => bail!("with must be a list of link kinds or null"),
+                };
+                let _update = inner.linked_offer_updates.lock().unwrap();
+                {
+                    let mut offers = inner.linked_offers.lock().unwrap();
+                    let mut with = inner.with.lock().unwrap();
+                    match &modes {
+                        Some(modes) => { with.insert(id.clone(), modes.clone()); }
+                        None => { with.remove(&id); }
+                    }
+                    if let Some(view) = offers.get_mut(&id) {
+                        view.modes = modes;
+                    }
                 }
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
@@ -5424,6 +5519,7 @@ impl SyncEngine {
                 // for good) all of that is deleted.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let keep = args.get("keep_history").and_then(|v| v.as_bool()).unwrap_or(false);
+                let update = inner.linked_offer_updates.lock().unwrap();
                 let detached = {
                     let mut saved = inner.saved.lock().unwrap();
                     saved.shares.retain(|x| x.id != id);
@@ -5432,12 +5528,14 @@ impl SyncEngine {
                 if let Some(Err(e)) = detached {
                     inner.note(format!("Could not turn off the linked catalogue view of {id}: {e:#}"));
                 }
+                inner.linked_offers.lock().unwrap().remove(&id);
                 inner.save()?;
                 if keep {
                     return Ok(json!({"ok": true}));
                 }
                 let _ = std::fs::remove_file(inner.index_path(&id));
                 let _ = std::fs::remove_file(inner.seen_path(&id));
+                drop(update);
                 let store = inner.store.clone();
                 let prefix = format!("f/{id}/");
                 self.rt.block_on(async move {
@@ -5492,25 +5590,30 @@ impl SyncEngine {
                     Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
                     Some(_) => bail!("off must be a list of patterns or null"),
                 };
-                let was = inner.off.lock().unwrap().get(&id).cloned().unwrap_or_default();
-                let back: Vec<String> = inner
-                    .load_index(&id)
-                    .files
+                let _update = inner.linked_offer_updates.lock().unwrap();
+                let mut inputs = inner.view_inputs(&id);
+                let index = inner.load_index(&id);
+                let back: Vec<String> = index.files
                     .iter()
-                    .filter(|(p, e)| e.deleted && excluded(&was, p) && !excluded(&list, p))
+                    .filter(|(p, e)| e.deleted && excluded(&inputs.off, p) && !excluded(&list, p))
                     .map(|(p, _)| p.clone())
                     .collect();
                 if !back.is_empty() {
                     inner.refetch.lock().unwrap().entry(id.clone()).or_default().extend(back.iter().cloned());
                 }
-                {
+                inputs.off = list;
+                let rebuilt = linked_offers(&index, &inputs);
+                let previous = {
+                    let mut offers = inner.linked_offers.lock().unwrap();
                     let mut off = inner.off.lock().unwrap();
-                    if list.is_empty() {
+                    if inputs.off.is_empty() {
                         off.remove(&id);
                     } else {
-                        off.insert(id.clone(), list);
+                        off.insert(id.clone(), inputs.off);
                     }
-                }
+                    offers.get_mut(&id).map(|view| std::mem::replace(&mut view.files, rebuilt))
+                };
+                drop(previous);
                 inner.wake.notify_one();
                 Ok(json!({"ok": true, "fetchable_again": back.len()}))
             }
@@ -5524,14 +5627,20 @@ impl SyncEngine {
                     Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
                     Some(_) => bail!("allow must be a list of paths or null"),
                 };
-                {
+                let _update = inner.linked_offer_updates.lock().unwrap();
+                let mut inputs = inner.view_inputs(&id);
+                inputs.gate = (!dir.is_empty()).then_some(SendGate { dir, allow });
+                let rebuilt = linked_offers(&inner.load_index(&id), &inputs);
+                let previous = {
+                    let mut offers = inner.linked_offers.lock().unwrap();
                     let mut g = inner.send_gate.lock().unwrap();
-                    if dir.is_empty() {
-                        g.remove(&id);
-                    } else {
-                        g.insert(id, SendGate { dir, allow });
+                    match inputs.gate {
+                        Some(gate) => { g.insert(id.clone(), gate); }
+                        None => { g.remove(&id); }
                     }
-                }
+                    offers.get_mut(&id).map(|view| std::mem::replace(&mut view.files, rebuilt))
+                };
+                drop(previous);
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
             }

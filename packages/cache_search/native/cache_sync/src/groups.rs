@@ -652,6 +652,18 @@ struct Rosters {
     through: Option<RosterCursor>,
     #[serde(default, deserialize_with = "sync_offer", skip_serializing_if = "Option::is_none")]
     group_sync_versions: Option<Box<RawValue>>,
+    #[serde(default, rename = "ov", deserialize_with = "sync_offer", skip_serializing_if = "Option::is_none")]
+    offer_omitted: Option<Box<RawValue>>,
+}
+
+impl Rosters {
+    fn observed_versions(&self) -> Option<Vec<u16>> {
+        match self.group_sync_versions.as_deref() {
+            Some(value) => sync_versions(value),
+            None if self.offer_omitted.is_some() => None,
+            None => Some(Vec::new()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -726,7 +738,8 @@ struct RosterPage<'a> {
     group: Option<&'a str>,
     rosters: &'a [Roster],
     proofs: Proofs,
-    removed: &'a HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<&'a HashMap<String, String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     names: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -735,6 +748,8 @@ struct RosterPage<'a> {
     through: Option<&'a RosterCursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group_sync_versions: Option<&'a RawValue>,
+    #[serde(rename = "ov", skip_serializing_if = "std::ops::Not::not")]
+    offer_omitted: bool,
 }
 
 impl Query {
@@ -807,11 +822,16 @@ impl Query {
             let rows = if newest { &missing[missing.len() - count..] } else { &missing[..count] };
             let proofs = proofs_for(rows);
             let more = !newest && count < missing.len();
+            let offer = self.group_sync_versions.as_deref().filter(|_| !former);
+            let offer_omitted = !include_offer && offer.is_some();
             let page = RosterPage {
                 group, rosters: rows, proofs, more, through: more.then_some(&end),
                 names: if more { &no_names } else { names },
-                removed: if more { &no_removed } else { removed },
-                group_sync_versions: if former || !include_offer { None } else { self.group_sync_versions.as_deref() },
+                // At the transfer limit, the compact omission marker takes
+                // less space than even an empty advisory removals field.
+                removed: (!offer_omitted).then_some(if more { &no_removed } else { removed }),
+                group_sync_versions: offer.filter(|_| include_offer),
+                offer_omitted,
             };
             let mut output = std::io::Cursor::new(buffer);
             match serde_json::to_writer(&mut output, &page) {
@@ -1167,7 +1187,8 @@ fn notice_page(q: &mut Query, bases: &[RosterCursor], legacy_tip: Option<&Roster
         let n = missing.iter().position(|r| wins(r, other)).ok_or_else(|| anyhow!("no winning roster for this notice"))?;
         let rows = &missing[..=n];
         let first = RosterPage { group: Some(&q.group), rosters: rows, proofs: proofs(rows),
-            removed: &HashMap::new(), names: &BTreeMap::new(), more: false, through: None, group_sync_versions: None };
+            removed: Some(&HashMap::new()), names: &BTreeMap::new(), more: false, through: None,
+            group_sync_versions: None, offer_omitted: false };
         let mut bytes = vec![0; SINGLE_ROSTER_BYTES];
         let mut output = std::io::Cursor::new(bytes.as_mut_slice());
         serde_json::to_writer(&mut output, &first).context("winning legacy roster prefix exceeds the transfer limit")?;
@@ -1697,11 +1718,7 @@ impl Inner {
         let fetched = self.reconcile_roster(group, from, linked).await;
         if let Some((peer, scope)) = probe {
             match &fetched {
-                Ok((_, observed, offer)) if scope.matches(observed) => {
-                    let versions = match offer {
-                        None => Some(Vec::new()),
-                        Some(value) => sync_versions(value),
-                    };
+                Ok((_, observed, versions)) if scope.matches(observed) => {
                     self.observe_sync(group, peer, scope, started, versions.as_deref());
                 }
                 Err(err) if explicit_probe && cache_rns::is_no_response(err) => {
@@ -1713,7 +1730,7 @@ impl Inner {
         fetched.map(|(changed, _, _)| Some(changed))
     }
 
-    async fn reconcile_roster(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(bool, RosterCursor, Option<Box<RawValue>>)> {
+    async fn reconcile_roster(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(bool, RosterCursor, Option<Vec<u16>>)> {
         let (got, earlier_adopted, observed) = self.fetch_roster_pages(group, from, linked).await?;
         // What the member says about who removed whom (advisory, for the log): only from a member this device lists.
         let from_member = from.parse::<PublicKey>().ok().is_some_and(|f| self.groups.saved.lock().unwrap().get(&group).is_some_and(|g| g.chain.head().member(&f).is_some()));
@@ -1730,7 +1747,7 @@ impl Inner {
         if from_member {
             self.learn_names(group, from.parse::<PublicKey>().ok().as_ref(), &got.names);
         }
-        Ok((earlier_adopted || adopted, observed, got.group_sync_versions))
+        Ok((earlier_adopted || adopted, observed, got.observed_versions()))
     }
 
     async fn fetch_roster_pages(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(Rosters, bool, RosterCursor)> {

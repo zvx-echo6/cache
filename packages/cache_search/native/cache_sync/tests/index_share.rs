@@ -163,7 +163,9 @@ fn a_snapshot_the_core_removed_is_not_fetched_back() {
     call(&a, "share_add", json!({"id": "indexes", "name": "Search indexes", "path": ia}));
     call(&b, "share_add", json!({"id": "indexes", "name": "Search indexes", "path": ib}));
     std::thread::sleep(Duration::from_secs(6));
-    until("Z1's snapshot on B", 60, &a, &b, || ib.join("zim/Z1/snap/bad/manifest.json").exists());
+    let manifest = ib.join("zim/Z1/snap/bad/manifest.json");
+    let writing = db.join("index/indexes.writing.json");
+    until("B has committed Z1's snapshot", 60, &a, &b, || manifest.exists() && !writing.exists());
     assert!(!ib.join(".local").exists(), ".local never travels");
 
     // B's sync stops (the app is closed); its core finds the snapshot unusable and removes it; B starts again.

@@ -177,6 +177,46 @@ fn capability_offer_fits_paged_rosters_without_changing_signed_rows() {
 }
 
 #[test]
+fn a_capability_offer_at_the_single_roster_limit_is_not_legacy() {
+    let signer = SecretKey::generate();
+    let base = Roster::create([12; 16], "Boundary", &signer, [0; 64], 1);
+    let sample = Member::new(&SecretKey::generate(), [1; 64], false, 2, 10_000);
+    let member_bytes = serde_json::to_vec(&sample).unwrap().len() + 1;
+    // Leave room to reach the exact byte limit with the final advisory names.
+    let count = (SINGLE_ROSTER_BYTES - 8192) / member_bytes;
+    let mut members = base.members.clone();
+    members.extend((0..count).map(|i| {
+        Member::new(&SecretKey::generate(), [1; 64], false, 2, 10_000 + i as u32)
+    }));
+    let head = base.next("Boundary", 0, members, &signer, 2);
+    let rows = [base.clone(), head.clone()];
+    let mut query = Query {
+        group: hex(&base.group), have: Some(RosterCursor::of(&base)), page: true,
+        oldest: None, through: None, group_sync_versions: None,
+    };
+    let removed = HashMap::new();
+    let mut names = BTreeMap::from([(signer.public().to_string(), String::new())]);
+    let reply = |query: &Query, names: &BTreeMap<String, String>| {
+        query.reply_with(&rows, false, &removed, names, None, |_| Proofs::default()).unwrap()
+    };
+    let padding = SINGLE_ROSTER_BYTES - reply(&query, &names).len();
+    assert!(padding > 0 && padding < ROSTER_PAGE_BYTES / 4 - 128);
+    *names.values_mut().next().unwrap() = "x".repeat(padding);
+    let legacy = reply(&query, &names);
+    assert_eq!(legacy.len(), SINGLE_ROSTER_BYTES);
+
+    query.group_sync_versions = Some(to_raw_value(sync::VERSIONS).unwrap());
+    let bytes = reply(&query, &names);
+    assert!(bytes.len() <= SINGLE_ROSTER_BYTES);
+    let wire: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["ov"], true, "a v1 responder must signal an omitted offer");
+    let received: Rosters = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(received.rosters, [head]);
+    assert!(!received.more);
+    assert_eq!(received.observed_versions(), None);
+}
+
+#[test]
 fn roster_probe_distinguishes_legacy_no_overlap_and_timeout_and_sees_an_upgrade() {
     use crate::group_sync::Compatibility;
 

@@ -124,8 +124,9 @@ impl Record {
         (self.revision, &self.publication, self.file.as_ref().map(|f| f.component), self.file.as_ref().map(|f| f.relative_path.as_str()))
     }
 
-    fn cursor(&self) -> Cursor {
+    fn cursor(&self, epoch: Hash) -> Cursor {
         Cursor {
+            epoch: Some(epoch),
             c: self.revision,
             p: Some(Position {
                 publication: self.publication.clone(),
@@ -161,12 +162,22 @@ pub struct Position {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
+    /// The history that issued this cursor. Only the initial cursor has no epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Hash>,
     pub c: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<Position>,
 }
 
 impl Cursor {
+    fn matches(&self, view: ViewRevision) -> bool {
+        self.c <= view.revision && match self.epoch {
+            Some(epoch) => epoch == view.epoch,
+            None => self.c == 0 && self.p.is_none(),
+        }
+    }
+
     fn precedes(&self, record: &Record) -> bool {
         let (_, source, component, path) = record.order();
         record.revision > self.c || (record.revision == self.c && self.p.as_ref().is_some_and(|p| {
@@ -184,6 +195,11 @@ pub struct ViewRevision {
 }
 
 impl ViewRevision {
+    /// Continue changes after consuming this entire view.
+    pub fn cursor(self) -> Cursor {
+        Cursor { epoch: Some(self.epoch), c: self.revision, p: None }
+    }
+
     fn new(generation: ScopeGeneration, stamp: ServingStamp) -> Self {
         let binding = serde_json::to_vec(&generation).expect("serializable group generation");
         let fp = Hash::from(blake3::derive_key("Cache group sync v1 scope", &binding));
@@ -265,6 +281,8 @@ struct WireRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_epoch: Option<Hash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     c: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     p: Option<Position>,
@@ -282,7 +300,7 @@ impl WireRequest {
         let mut wire = Self {
             version: request.version, group_id: HEXLOWER.encode(&id), kind: request.circle.kind,
             roster_version: request.head.version, roster_hash: Hash::from_bytes(request.head.hash), key_epoch: request.head.key_epoch,
-            epoch: None, fp: None, view_revision: None, c: None, p: None, max: None, inl: false, window: None,
+            epoch: None, fp: None, view_revision: None, cursor_epoch: None, c: None, p: None, max: None, inl: false, window: None,
         };
         let (path, view, page) = match query {
             Query::Summary => (SUMMARY, None, None),
@@ -302,6 +320,7 @@ impl WireRequest {
             wire.view_revision = Some(view.revision);
         }
         if let Some(page) = page {
+            wire.cursor_epoch = page.cursor.epoch;
             wire.c = Some(page.cursor.c);
             wire.p = page.cursor.p.clone();
             wire.max = page.max;
@@ -328,14 +347,14 @@ impl WireRequest {
         if matches!(path, LIST | CHANGES) {
             let c = self.c.ok_or(Refused)?;
             if self.window.is_some() || self.p.as_ref().is_some_and(|p| p.component.is_some() != p.relative_path.is_some())
-                || (view.is_none() && (self.p.is_some() || c != 0))
+                || (view.is_none() && (self.cursor_epoch.is_some() || self.p.is_some() || c != 0))
             {
                 return Err(Refused);
             }
-            let page = PageOptions { cursor: Cursor { c, p: self.p }, max: self.max, inline: self.inl };
+            let page = PageOptions { cursor: Cursor { epoch: self.cursor_epoch, c, p: self.p }, max: self.max, inline: self.inl };
             return if path == LIST { Ok(Query::List { view, page }) } else { Ok(Query::Changes { view: view.ok_or(Refused)?, page }) };
         }
-        if self.c.is_some() || self.p.is_some() || self.max.is_some() || self.inl {
+        if self.cursor_epoch.is_some() || self.c.is_some() || self.p.is_some() || self.max.is_some() || self.inl {
             return Err(Refused);
         }
         match (path, view, self.window) {
@@ -441,7 +460,7 @@ impl ServingView {
 
     fn page(&self, list: bool, options: PageOptions) -> Result<Page> {
         self.check(Resource::View)?;
-        ensure!(options.cursor.c <= self.stamp.revision, VIEW_CHANGED);
+        ensure!(options.cursor.matches(self.view), VIEW_CHANGED);
         let engine = &self.admission.engine;
         let mut records = engine.circles.serving_records(self.admission.request.circle, list, options.cursor.c, self.stamp)?;
         records.retain(|(_, record)| options.cursor.precedes(record));
@@ -460,7 +479,7 @@ impl ServingView {
             }
             let len = serde_json::to_vec(&record)?.len() + 1;
             if bytes.saturating_add(len) > cap && !page.records.is_empty() {
-                page.next = page.records.last().map(Record::cursor);
+                page.next = page.records.last().map(|record| record.cursor(self.view.epoch));
                 break;
             }
             bytes += len;
@@ -680,6 +699,7 @@ mod tests {
 }
 
 fn validate_page(options: &PageOptions, view: ViewRevision, page: &Page, kind: Kind, list: bool) -> Result<()> {
+    ensure!(options.cursor.matches(view), VIEW_CHANGED);
     let mut cursor = options.cursor.clone();
     for record in &page.records {
         ensure!(record.revision <= view.revision && cursor.precedes(record), Refused);
@@ -693,7 +713,7 @@ fn validate_page(options: &PageOptions, view: ViewRevision, page: &Page, kind: K
                 ensure!(!list && record.file.is_none() && record.dependencies.is_empty() && record.inline.is_none(), Refused);
             }
         }
-        cursor = record.cursor();
+        cursor = record.cursor(view.epoch);
     }
     ensure!(page.next.as_ref().is_none_or(|next| !page.records.is_empty() && next == &cursor), Refused);
     Ok(())

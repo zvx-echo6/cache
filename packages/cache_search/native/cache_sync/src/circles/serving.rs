@@ -153,6 +153,7 @@ impl Catalogue {
         let scope = state.get(circle).ok_or(Refused)?;
         let (id, item) = if source.publisher == self.me {
             state.items.get_key_value(&ItemId(source.item_id.clone()))
+                .filter(|(id, item)| publication(id, item, circle, &self.me) == *source)
         } else {
             state.items.iter().find(|(id, item)| {
                 scope.serving.records.contains_key(*id) && publication(id, item, circle, &self.me) == *source
