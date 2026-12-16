@@ -109,10 +109,11 @@ pub fn valhalla_config(tiles: &Path) -> String {
 }
 
 fn router_config(tiles: &Path, check_tile_connectivity: bool) -> String {
-    if tiles.is_dir() {
-        return config_for_tile_dir(tiles);
-    }
-    let config = config_for_tiles(tiles);
+    let config = if tiles.is_dir() {
+        config_for_tile_dir(tiles)
+    } else {
+        config_for_tiles(tiles)
+    };
     if check_tile_connectivity {
         return config;
     }
@@ -428,7 +429,7 @@ impl NavCore {
             v.tiles = self.tiles_path().unwrap_or_default();
         }
         let mut core = Self::new(cfg, PlaceSlot::default());
-        // The optional short-lived actor searches the installed graph without rebuilding the extract's connectivity map.
+        // The optional short-lived actor searches the installed graph without building a connectivity map.
         core.check_tile_connectivity = false;
         let elevation = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone();
         core.set_elevation(elevation);
@@ -801,6 +802,18 @@ mod region_pack_tests {
         assert_eq!(regular["loki"]["use_connectivity"], true);
         assert_eq!(probe["loki"]["use_connectivity"], false);
         assert_eq!(probe["mjolnir"]["tile_extract"], "idaho-tiles.tar");
+    }
+
+    #[test]
+    fn short_lived_choice_actor_omits_tile_directory_connectivity() {
+        let core = NavCore::new(NavigateCfg::default(), PlaceSlot::default());
+        let path = std::env::temp_dir();
+        let regular: Value = serde_json::from_str(&core.router_config(&path)).unwrap();
+        let probe: Value = serde_json::from_str(&core.choice_router().router_config(&path)).unwrap();
+        assert_eq!(regular["loki"]["use_connectivity"], false);
+        assert_eq!(probe["loki"]["use_connectivity"], false);
+        assert_eq!(probe["mjolnir"]["tile_dir"], path.to_string_lossy().as_ref());
+        assert!(probe["mjolnir"].get("tile_extract").is_none());
     }
 
     struct Flat;
