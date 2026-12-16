@@ -94,6 +94,86 @@ fn drain(svc: &Arc<BuildService>) {
 }
 
 #[test]
+fn publication_catalogue_excludes_pack_from_failed_filing() {
+    let d = TempDir::new("publication-failed-filing");
+    let (svc, _) = rig(&d);
+    let id = new_lib(&svc, "Catalogued books");
+    let source = svc.sources_root(&id);
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    if source.is_dir() {
+        std::fs::remove_dir(&source).unwrap();
+    }
+    std::fs::write(&source, b"block PDF filing after pack creation").unwrap();
+    let failed = add(&svc, &id, "stranded.pdf", &book("stranded compass", 3, Some("Stranded")));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert_eq!(state(&svc, &failed), S::Failed);
+    assert_eq!(std::fs::read_dir(svc.packs_dir(&id)).unwrap().count(), 1);
+    std::fs::remove_file(&source).unwrap();
+
+    let good = add(&svc, &id, "good.pdf", &book("good mountain weather", 3, Some("Good")));
+    drain(&svc);
+    let good = item(&svc, &good);
+    assert_eq!(good.state, S::Done);
+    let catalogue = std::fs::read_to_string(svc.live_dir(&id).join("documents.tsv")).unwrap();
+    let rows: Vec<_> = catalogue.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{catalogue}");
+    assert_eq!(rows[0].split('\t').next(), good.doc_id.as_deref());
+    assert_eq!(live_docs(&svc, &id), good.pieces_done as usize);
+}
+
+#[test]
+fn publication_catalogue_excludes_deleted_pack_after_restart() {
+    let d = TempDir::new("publication-delete-intent");
+    let (svc, _) = rig(&d);
+    let id = new_lib(&svc, "Catalogued books");
+    let deleted = add(&svc, &id, "deleted.pdf", &book("old mountain shelter", 3, Some("Gone")));
+    let kept = add(&svc, &id, "kept.pdf", &book("rivers in valley", 4, Some("Keep")));
+    drain(&svc);
+    let deleted = item(&svc, &deleted).doc_id.unwrap();
+    let kept = item(&svc, &kept);
+    let mut m = lock(&svc.st).libs[0].clone();
+    let position = m.books.iter().position(|book| book.doc_id == deleted).unwrap();
+    let old = m.books.remove(position);
+    m.pending_deletes.push(PendingDelete { doc_id: deleted, doc_version: old.doc_version, pieces: old.pieces });
+    m.dirty = true;
+    svc.save_meta(&m).unwrap();
+    // The process stops after saving delete intent, before unlinking the pack.
+    drop(svc);
+
+    let (svc, _) = rig(&d);
+    svc.publish(&id).unwrap();
+    assert_eq!(live_docs(&svc, &id), kept.pieces_done as usize);
+    let catalogue = std::fs::read_to_string(svc.live_dir(&id).join("documents.tsv")).unwrap();
+    let rows: Vec<_> = catalogue.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{catalogue}");
+    assert_eq!(rows[0].split('\t').next(), kept.doc_id.as_deref());
+}
+
+#[test]
+fn publication_rejects_same_passage_count_with_the_wrong_version() {
+    let d = TempDir::new("publication-wrong-version");
+    let (svc, _) = rig(&d);
+    let id = new_lib(&svc, "Versioned books");
+    let item_id = add(&svc, &id, "weather.pdf", &book("mountain weather", 3, Some("Weather")));
+    drain(&svc);
+    let old = item(&svc, &item_id);
+    let doc = old.doc_id.unwrap();
+    let mut pack = cache_builder::pack::read_pack(&svc.packs_dir(&id).join(cache_builder::pack::pack_file_name(&doc, 1))).unwrap();
+    let work = svc.open_work(&id).unwrap();
+    work.delete_doc(&doc, 1, pack.pieces.len()).unwrap();
+    pack.header.doc_version = 2;
+    work.upsert_pack(&pack).unwrap();
+    work.flush().unwrap();
+    drop(work);
+    let before = std::fs::read(svc.live_dir(&id).join("documents.tsv")).unwrap();
+
+    let error = svc.publish(&id).unwrap_err();
+    assert!(error.contains("staged shard disagrees"), "{error}");
+    assert_eq!(std::fs::read(svc.live_dir(&id).join("documents.tsv")).unwrap(), before);
+    assert_eq!(live_docs(&svc, &id), old.pieces_done as usize);
+}
+
+#[test]
 fn books_are_built_one_at_a_time_into_a_library_the_core_can_open() {
     let d = TempDir::new("b1");
     let (svc, _) = rig(&d);
@@ -647,16 +727,16 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     add(&svc, &other, "small.pdf", &book("small", 2, None));
     add(&svc, &other, "small-next.pdf", &book("small next", 2, None));
     assert!(matches!(svc.run_one(), Run::Ran));
-    let first = {
+    let (first, actual_pieces) = {
         let mut st = lock(&svc.st);
         let m = st.libs.iter_mut().find(|m| m.id == id).unwrap();
-        m.books[0].pieces = LARGE_LIBRARY_PASSAGES as u32;
+        let actual_pieces = std::mem::replace(&mut m.books[0].pieces, LARGE_LIBRARY_PASSAGES as u32);
         // Write a controlled first-add timestamp to the same metadata file as a normal store.
         m.first_unpublished_addition = Some(1_000_000);
         let first = m.first_unpublished_addition.unwrap();
         svc.save_meta(m).unwrap();
         st.last_publish.insert(id.clone(), Instant::now() - Duration::from_secs(8 * 3600));
-        first
+        (first, actual_pieces)
     };
     let now = Instant::now();
     assert_eq!(schedule(&svc, &id, now, first), None, "an old idle interval does not count toward the checkpoint");
@@ -690,6 +770,7 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     assert_eq!(meta.first_unpublished_addition, Some(first), "arrivals do not slide the checkpoint");
     assert!(meta.dirty && meta.publish_seq == 0);
     assert!(!svc.live_dir(&id).join("shard").exists(), "book five can start without a timer copy");
+    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
     svc.pause();
     svc.run_one();
     assert_eq!(lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().publish_seq, 1);
@@ -713,7 +794,7 @@ fn edits_deletes_and_model_blocked_builds_use_the_short_schedule() {
     let old = item(&svc, &first).doc_id.unwrap();
     let next = add(&svc, &id, "next.pdf", &book("addition", 2, None));
     add(&svc, &id, "queued.pdf", &book("yet another topic", 2, None));
-    lock(&svc.st).libs[0].books[0].pieces = LARGE_LIBRARY_PASSAGES as u32;
+    let actual_pieces = std::mem::replace(&mut lock(&svc.st).libs[0].books[0].pieces, LARGE_LIBRARY_PASSAGES as u32);
     assert!(matches!(svc.run_one(), Run::Ran));
     let now = Instant::now();
     let wall = epoch();
@@ -728,10 +809,12 @@ fn edits_deletes_and_model_blocked_builds_use_the_short_schedule() {
     assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
     // Start a new addition-only interval, then remove a book. The work shard
     // deletes immediately, but their cleared list must not re-enable batching.
+    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
     svc.publish(&id).unwrap();
     lock(&svc.st).libs[0].first_unpublished_addition = Some(wall);
     svc.delete_book(&id, &item(&svc, &next).doc_id.unwrap()).unwrap();
     assert!(lock(&svc.st).libs[0].pending_deletes.is_empty());
+    lock(&svc.st).libs[0].books[0].pieces = LARGE_LIBRARY_PASSAGES as u32;
     assert_eq!(schedule(&svc, &id, Instant::now() + Duration::from_secs(301), wall), Some("interval"));
     assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
 }
@@ -747,6 +830,7 @@ fn missing_or_malformed_addition_time_and_retry_backoff_are_independent() {
     let path = svc.meta_path(&id);
     let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     raw["first_unpublished_addition"] = json!("bad time");
+    let actual_pieces = raw["books"][0]["pieces"].as_u64().unwrap() as u32;
     raw["books"][0]["pieces"] = json!(LARGE_LIBRARY_PASSAGES);
     std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
     drop(svc);
@@ -768,6 +852,7 @@ fn missing_or_malformed_addition_time_and_retry_backoff_are_independent() {
     std::fs::remove_file(obstruction).unwrap();
     assert_eq!(schedule(&svc, &id, deadline - Duration::from_secs(1), wall), None);
     assert_eq!(schedule(&svc, &id, deadline, wall), Some("pause"));
+    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
     svc.publish_due_at(deadline, wall);
     let st = lock(&svc.st);
     assert_eq!(st.libs[0].publish_seq, 1);

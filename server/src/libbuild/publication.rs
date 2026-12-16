@@ -4,6 +4,7 @@ use super::{lock, write_bytes_atomic, write_json, BuildService, LibMeta};
 use crate::library::{dir_bytes, now_rfc3339};
 use cache_builder::{incremental, library::SETTINGS_FILE};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,42 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     fs::File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
+}
+
+fn checked_pack(packs: &Path, doc: &str, version: u32, pieces: usize) -> Result<cache_builder::pack::Header, String> {
+    if !cache_builder::pack::valid_doc_id(doc) {
+        return Err(format!("invalid document ID in the published shard: {doc}"));
+    }
+    let path = packs.join(cache_builder::pack::pack_file_name(doc, version));
+    let header = cache_builder::pack::read_header(&path).map_err(|e| format!("reading pack for {doc}@{version}: {e}"))?;
+    if header.doc_id != doc || header.doc_version != version || header.pieces != pieces {
+        return Err(format!("pack for {doc}@{version} disagrees with its published passages"));
+    }
+    Ok(header)
+}
+
+pub(super) fn published_headers(live: &Path, packs: &Path) -> Result<BTreeMap<String, cache_builder::pack::Header>, String> {
+    incremental::published_documents(&live.join("shard")).map_err(|e| e.to_string())?.into_iter()
+        .map(|(doc, (version, pieces))| checked_pack(packs, &doc, version, pieces).map(|header| (doc, header)))
+        .collect()
+}
+
+fn check_publication_documents(shard: &Path, packs: &Path, meta: &LibMeta) -> Result<(), String> {
+    let documents = incremental::published_documents(shard).map_err(|e| e.to_string())?;
+    for book in &meta.books {
+        let (doc, version, pieces) = (&book.doc_id, book.doc_version, book.pieces as usize);
+        if documents.get(doc) != Some(&(version, pieces)) {
+            return Err(format!("staged shard disagrees with managed book {doc}@{version} ({pieces} passages)"));
+        }
+        let header = checked_pack(packs, doc, version, pieces)?;
+        if header.source.blake3 != book.blake3 || header.page_count != book.pages as usize {
+            return Err(format!("pack for {doc}@{version} disagrees with its managed source or page count"));
+        }
+    }
+    if documents.len() != meta.books.len() {
+        return Err(format!("staged shard has {} document IDs, expected {}", documents.len(), meta.books.len()));
+    }
     Ok(())
 }
 
@@ -272,6 +309,10 @@ impl BuildService {
             let copy = Instant::now();
             let dst = swap.live.join(COPYING);
             let points = incremental::publish_copy(&self.work_dir(id), &dst).map_err(|e| e.to_string())?;
+            if let Err(error) = check_publication_documents(&dst, &self.packs_dir(id), meta) {
+                fs::remove_dir_all(&dst).map_err(|e| format!("{error}; discarding invalid staged shard: {e}"))?;
+                return Err(error);
+            }
             eprintln!("cache: checked publication copy {id}: {points} points, {} bytes in {:.3} s", dir_bytes(&dst), copy.elapsed().as_secs_f64());
             Some(incremental::library_settings_json(id, &meta.title, &seq.to_string()))
         };

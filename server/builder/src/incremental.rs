@@ -9,7 +9,8 @@ use crate::embed::DIMS;
 use crate::error::{Error, Result};
 use crate::library::{payload_of, point_uuid};
 use crate::pack::Pack;
-use edge::{Distance, EdgeConfig, EdgeShard, EdgeVectorParamsBuilder, PointId, PointInsertOperations, PointOperations, PointStruct, UpdateOperation};
+use edge::{Distance, EdgeConfig, EdgeShard, EdgeShardRead, EdgeVectorParamsBuilder, PointId, PointInsertOperations, PointOperations, PointStruct, ScrollRequest, UpdateOperation, WithPayloadInterface, WithVector};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// The text of a library's `cache-library.json` (pretty JSON and a final newline).
@@ -107,6 +108,45 @@ pub fn publish_copy(src: &Path, dst: &Path) -> Result<usize> {
         let _ = std::fs::remove_dir_all(dst);
     }
     r
+}
+
+/// The document versions actually present in a published shard and their passage counts.
+/// A managed library contains at most one version of each document.
+pub fn published_documents(dir: &Path) -> Result<BTreeMap<String, (u32, usize)>> {
+    let mut documents = BTreeMap::new();
+    if !dir.try_exists().map_err(|e| Error::ctx("locating the published shard", e))? {
+        return Ok(documents);
+    }
+    let shard = cache_search::library::open_shard_for_scroll(dir).map_err(|e| Error::ctx("opening the published shard", e.message))?;
+    let fields = WithPayloadInterface::Fields(vec!["doc_id".parse().expect("doc_id field"), "doc_version".parse().expect("doc_version field")]);
+    let mut offset = None;
+    loop {
+        let mut request = ScrollRequest::new();
+        request.limit = Some(1024);
+        request.offset = offset;
+        request.with_payload = Some(fields.clone());
+        request.with_vector = WithVector::Bool(false);
+        let (points, next) = EdgeShardRead::scroll(&shard, request).map_err(|e| Error::ctx("reading published documents", e))?;
+        for point in points {
+            let payload = point.payload.ok_or_else(|| Error::new("published passage is missing its document payload"))?.0;
+            let id = payload.get("doc_id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty())
+                .ok_or_else(|| Error::new("published passage is missing its document ID"))?;
+            let version = payload.get("doc_version").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| Error::new(format!("published passage of {id} is missing its document version")))?;
+            if let Some((current, count)) = documents.get_mut(id) {
+                if *current != version {
+                    return Err(Error::new(format!("published shard contains more than one version of {id}")));
+                }
+                *count += 1;
+            } else {
+                documents.insert(id.to_string(), (version, 1));
+            }
+        }
+        if next.is_none() {
+            return Ok(documents);
+        }
+        offset = next;
+    }
 }
 
 /// A folder copied with every file synced to disk.

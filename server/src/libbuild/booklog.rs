@@ -198,12 +198,11 @@ impl BuildService {
         write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&input.copies).as_bytes()).map_err(|e| format!("writing {COPIES_FILE}: {e}"))
     }
 
-    /// The library's catalogue and local view, made from its packs the way the one-shot builder makes them: `documents.tsv` (what a
-    /// browser or a phone lists a library's books from; without it the library shows no books) and `.local/docs.json`, format 2
-    /// (the book facts, compression and OCR among them).
+    /// The catalogue and local view use the versions in the published shard.
+    /// A pack may already exist for pending work or a failed upload.
     fn write_catalogue(&self, lib: &str) -> Result<(), String> {
         let (live, packs) = (self.live_dir(lib), self.packs_dir(lib));
-        let headers = if packs.is_dir() { cache_builder::view::live_headers(&packs).map_err(|e| e.to_string())? } else { Default::default() };
+        let headers = super::publication::published_headers(&live, &packs)?;
         let mut tsv = String::from("doc_id\tversion\ttitle\tsource_blake3\tpieces\tpages\n");
         for h in headers.values() {
             let title: String = h.title.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }).collect();
@@ -211,7 +210,7 @@ impl BuildService {
         }
         write_bytes_atomic(&live.join(cache_builder::library::DOCUMENTS_FILE), tsv.as_bytes()).map_err(|e| format!("writing documents.tsv: {e}"))?;
         if packs.is_dir() {
-            cache_builder::view::rebuild_view(&live, &packs).map_err(|e| format!("writing .local/docs.json: {e}"))?;
+            cache_builder::view::rebuild_view_from_headers(&live, &headers).map_err(|e| format!("writing .local/docs.json: {e}"))?;
         }
         Ok(())
     }

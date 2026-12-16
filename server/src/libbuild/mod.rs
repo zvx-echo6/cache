@@ -1398,19 +1398,30 @@ impl BuildService {
         {
             let mut st = lock(&self.st);
             let Some(m) = st.libs.iter_mut().find(|l| l.id == item.library_id) else { return Err("That library no longer exists.".into()) };
+            let mut updated = m.clone();
             if let Some(o) = replacing {
-                m.books.retain(|b| b.doc_id != o.doc_id);
-                m.pending_deletes.push(PendingDelete { doc_id: o.doc_id.clone(), doc_version: o.doc_version, pieces: o.pieces });
-                m.first_unpublished_addition = None;
-            } else if !m.dirty && m.pending_deletes.is_empty() {
+                updated.books.retain(|b| b.doc_id != o.doc_id);
+                updated.pending_deletes.push(PendingDelete { doc_id: o.doc_id.clone(), doc_version: o.doc_version, pieces: o.pieces });
+                updated.first_unpublished_addition = None;
+            } else if !updated.dirty && updated.pending_deletes.is_empty() {
                 let started = epoch();
-                m.first_unpublished_addition = (started != 0).then_some(started);
+                updated.first_unpublished_addition = (started != 0).then_some(started);
             }
-            m.books.retain(|b| b.doc_id != book.doc_id);
-            m.books.push(book);
-            m.dirty = true;
-            let m = m.clone();
-            self.save_meta(&m).map_err(|e| io("saving the library", e))?;
+            updated.books.retain(|b| b.doc_id != book.doc_id);
+            updated.books.push(book);
+            updated.dirty = true;
+            if let Err(e) = self.save_meta(&updated) {
+                drop(st);
+                let error = io("saving the library", e);
+                let rollback = self.open_work(&item.library_id).and_then(|work| {
+                    work.delete_doc(&h.doc_id, h.doc_version, h.pieces).and_then(|()| work.flush()).map_err(|e| e.to_string())
+                });
+                return match rollback {
+                    Ok(()) => Err(error),
+                    Err(e) => Err(format!("{error}; removing the uncommitted passages: {e}")),
+                };
+            }
+            *m = updated;
         }
         if let Some(p) = old_pack {
             let _ = std::fs::remove_file(p);
