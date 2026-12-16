@@ -40,6 +40,7 @@ class _MapsPageState extends State<MapsPage> {
   void initState() {
     super.initState();
     _regions?.addListener(_note);
+    unawaited(_regions?.init());
     WidgetsBinding.instance.addPostFrameCallback((_) => _note());
   }
 

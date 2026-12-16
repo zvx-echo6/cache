@@ -11,7 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/settings_rig.dart';
 
 class _Regions extends RegionsState {
-  _Regions(SettingsRig rig, {required this.ready, this.rows = const []})
+  _Regions(SettingsRig rig, {required this.ready, this.rows = const [], this.initializeOnInit = false})
       : super(
           policy: rig.policy,
           supportDir: () async => rig.dir,
@@ -20,6 +20,8 @@ class _Regions extends RegionsState {
         );
 
   bool ready;
+  final bool initializeOnInit;
+  int initCalls = 0;
   final List<LocalRegion> rows;
 
   @override
@@ -32,7 +34,13 @@ class _Regions extends RegionsState {
   int? totalBytesOf(LocalRegion region) => region.bytes;
 
   @override
-  Future<void> init() async {}
+  Future<void> init() async {
+    initCalls++;
+    if (initializeOnInit && !ready) {
+      ready = true;
+      notifyListeners();
+    }
+  }
 }
 
 void _attach(SettingsRig rig, _Regions regions) {
@@ -64,6 +72,25 @@ void main() {
     regions.ready = true;
     regions.notifyListeners();
     await tester.pump();
+    expect(find.byKey(const ValueKey('regions-loading')), findsNothing);
+    expect(find.text('Download a region'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    regions.dispose();
+    await rig.dispose(tester);
+  });
+
+  testWidgets('Maps settings starts a never-initialized region inventory when opened', (tester) async {
+    final rig = await SettingsRig.create(tester);
+    final regions = _Regions(rig, ready: false, initializeOnInit: true);
+    _attach(rig, regions);
+    expect(regions.initialized, isFalse);
+
+    await _show(tester, rig);
+    await tester.pump();
+
+    expect(regions.initCalls, 1);
+    expect(regions.initialized, isTrue);
     expect(find.byKey(const ValueKey('regions-loading')), findsNothing);
     expect(find.text('Download a region'), findsOneWidget);
 
