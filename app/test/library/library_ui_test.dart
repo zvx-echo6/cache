@@ -5,6 +5,7 @@ import 'package:cache/browse/browse_state.dart';
 import 'package:cache/layout/adaptive.dart' show PanePrefs;
 import 'package:cache/library/catalog_page.dart';
 import 'package:cache/library/cds_shelf_source.dart';
+import 'package:cache/library/book_pages.dart' show DeleteBookSheet, kDeletedPdfCopyNotRemoved;
 import 'package:cache/library/library_pages.dart';
 import 'package:cache/library/library_panes.dart';
 import 'package:cache/library/library_prefs.dart';
@@ -29,6 +30,14 @@ const _seed = '''
 {"v":1,"at":1000,"dev":"builder-field","ev":"place","doc":"surgery","div":"210","by":"auto"}
 {"v":1,"at":1000,"dev":"builder-field","ev":"assign","doc":"surgery","div":"210","seq":2}
 ''';
+
+class _PdfCopyNotRemovedFiles extends FakeBookFiles {
+  @override
+  Future<void> deleteEverywhere(ShelfBook book) async {
+    deleted.add(book.id);
+    throw PdfCopyNotRemoved(['/device/bookshelf/${book.id}.pdf']);
+  }
+}
 
 class _Run implements IndexRun {
   final Completer<bool> _done = Completer<bool>();
@@ -545,6 +554,45 @@ void main() {
       await tapKey(tester, 'delete-confirm-button');
       expect(find.text("Couldn't delete the book. Try again."), findsOneWidget);
       expect(find.byKey(const ValueKey('book-delete')), findsOneWidget);
+    });
+
+    testWidgets('the delete dialog reports a retained PDF as deleted with a PDF warning', (tester) async {
+      final files = _PdfCopyNotRemovedFiles();
+      await openBook(tester, files);
+      await tapKey(tester, 'book-delete');
+      await tapKey(tester, 'delete-confirm-button');
+      expect(find.text(kDeletedPdfCopyNotRemoved), findsOneWidget);
+      expect(find.byKey(const ValueKey('delete-failed')), findsNothing);
+    });
+
+    testWidgets('the delete sheet closes and reports a retained PDF as deleted', (tester) async {
+      size(tester, const Size(390, 1000));
+      await tester.runAsync(() => setUpAll0(pdfs: {'aid'}));
+      final files = _PdfCopyNotRemovedFiles();
+      await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(CacheThemeId.light),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              key: const ValueKey('open-pdf-delete-sheet'),
+              onPressed: () {
+                showModalBottomSheet<void>(
+                  context: context,
+                  builder: (_) => DeleteBookSheet(files: files, book: shelves.book('aid')!),
+                );
+              },
+              child: const Text('Open delete sheet'),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.byKey(const ValueKey('open-pdf-delete-sheet')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const ValueKey('delete-all-button')));
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'delete-all-button');
+      expect(find.text(kDeletedPdfCopyNotRemoved), findsOneWidget);
+      expect(find.byType(DeleteBookSheet), findsNothing);
     });
   });
 

@@ -19,6 +19,7 @@ import 'library_panes.dart';
 import 'same_book_pages.dart';
 import 'shelf_source.dart';
 import 'shelves_pages.dart' show shelfColor, showOnBookshelves;
+import 'cds_shelf_source.dart' show PdfCopyNotRemoved;
 
 /// "CDS 350 · Beekeeping".
 String _shelfWords(LibraryDeps d, String id) {
@@ -1067,6 +1068,7 @@ const String kDeletedEverywhere = 'Deleted. Your other devices remove it when th
 const String kNotYoursToDelete = "This book isn't in a library you made, so you can't delete it here.";
 // WORDING QUESTION: the delete failed (a file could not be removed).
 const String kDeleteFailed = "Couldn't delete the book. Try again.";
+const String kDeletedPdfCopyNotRemoved = 'The book was deleted, but its PDF copy could not be removed from this device.';
 
 // WORDING (for cache-pm): the confirmation, owner's design 2026-11-15: the question, and under it, only when the book is synced
 // with another device, the line.
@@ -1109,8 +1111,11 @@ Future<void> showDeleteBook(BuildContext context, LibraryDeps d, ShelfBook b) as
     ),
   );
   if (yes != true) return;
+  var pdfCopyNotRemoved = false;
   try {
     await d.files.deleteEverywhere(b);
+  } on PdfCopyNotRemoved {
+    pdfCopyNotRemoved = true;
   } catch (_) {
     messenger
       ?..hideCurrentSnackBar()
@@ -1119,7 +1124,9 @@ Future<void> showDeleteBook(BuildContext context, LibraryDeps d, ShelfBook b) as
   }
   messenger
     ?..hideCurrentSnackBar()
-    ..showSnackBar(synced
+    ..showSnackBar(pdfCopyNotRemoved
+        ? const SnackBar(key: ValueKey('deleted-pdf-not-removed'), content: Text(kDeletedPdfCopyNotRemoved))
+        : synced
         ? const SnackBar(key: ValueKey('deleted-everywhere'), content: Text(kDeletedEverywhere))
         : const SnackBar(key: ValueKey('deleted'), content: Text(kDeleted)));
   if (!context.mounted) return;
@@ -1168,8 +1175,11 @@ class _DeleteBookSheetState extends State<DeleteBookSheet> {
       _deleting = true;
       _failed = null;
     });
+    var pdfCopyNotRemoved = false;
     try {
       await widget.files.deleteEverywhere(widget.book);
+    } on PdfCopyNotRemoved {
+      pdfCopyNotRemoved = true;
     } catch (_) {
       if (mounted) {
         setState(() {
@@ -1180,8 +1190,14 @@ class _DeleteBookSheetState extends State<DeleteBookSheet> {
       return;
     }
     if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
     widget.onDeleted?.call(true);
+    if (pdfCopyNotRemoved) {
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(key: ValueKey('deleted-pdf-not-removed'), content: Text(kDeletedPdfCopyNotRemoved)));
+    }
   }
 
   @override
