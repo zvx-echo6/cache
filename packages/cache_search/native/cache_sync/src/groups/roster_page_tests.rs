@@ -5,16 +5,33 @@ use super::*;
 struct LegacyAtHead {
     chain: Chain,
     traffic: Mutex<(usize, usize, usize)>, // cursor discoveries, signed roster pushes, accepted key grants
+    versions: Mutex<Option<Vec<u16>>>,
+    offered: Mutex<Option<Value>>,
+    silent: AtomicBool,
+}
+
+impl LegacyAtHead {
+    fn new(chain: Chain) -> Self {
+        Self { chain, traffic: Default::default(), versions: Default::default(), offered: Default::default(), silent: AtomicBool::new(false) }
+    }
 }
 
 impl cache_rns::Handler for LegacyAtHead {
     fn request(&self, _: cache_rns::Asker, path: &str, bytes: Vec<u8>) -> cache_rns::BoxFut<Result<Vec<u8>>> {
+        if path == PATH_GROUP_ROSTER && self.silent.load(Ordering::Relaxed) {
+            return Box::pin(std::future::pending());
+        }
         let reply = (|| -> Result<Vec<u8>> {
             match path {
                 PATH_GROUP_ROSTER => {
                     let q: Value = serde_json::from_slice(&bytes)?;
                     if q.pointer("/have/version").and_then(Value::as_u64) == Some(u64::MAX) { self.traffic.lock().unwrap().0 += 1; }
-                    Ok(serde_json::to_vec(&json!({"rosters":self.chain.rosters(), "removed":{}}))?)
+                    *self.offered.lock().unwrap() = q.get("group_sync_versions").cloned();
+                    let mut reply = json!({"rosters":self.chain.rosters(), "removed":{}});
+                    if let Some(versions) = self.versions.lock().unwrap().as_ref() {
+                        reply["group_sync_versions"] = json!(versions);
+                    }
+                    Ok(serde_json::to_vec(&reply)?)
                 }
                 PATH_GROUP_GONE => {
                     self.traffic.lock().unwrap().1 += 1;
@@ -50,7 +67,7 @@ fn repeated_cursorless_roster_and_key_pulls_at_head_send_no_reverse_updates() {
     let mut chain = host.inner.groups.saved.lock().unwrap().get(&id).unwrap().chain.clone();
     chain.trim(16);
     let tip = chain.head().clone();
-    let recorder = Arc::new(LegacyAtHead { chain, traffic: Default::default() });
+    let recorder = Arc::new(LegacyAtHead::new(chain));
     let cfg = cache_rns::Config {
         device: old.clone(), interfaces: vec![cache_rns::Iface::TcpConnect(common::hub())], peers: vec![],
         wifi_group: None, paths: [PATH_GROUP_ROSTER, PATH_GROUP_KEY, PATH_GROUP_GONE, PATH_GROUP_NOTICE].map(str::to_owned).to_vec(),
@@ -100,6 +117,92 @@ fn repeated_cursorless_roster_and_key_pulls_at_head_send_no_reverse_updates() {
     assert_eq!(run.rosters.len(), 16);
     assert_eq!(run.rosters.last(), Some(&head(&host, id)));
     assert!(pending(&host), "sixteen rows cannot bridge seventeen changes from the confirmed base");
+    host.close();
+}
+
+#[test]
+fn capability_offer_fits_paged_rosters_without_changing_signed_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = engine(tmp.path());
+    let id = create(&host);
+    let member = SecretKey::generate();
+    admit(&host, id, &member, [3; 64], None);
+    let base = head(&host, id);
+    rename_many(&host, id, 160, Some(&member));
+    let current = head(&host, id);
+    let expected = host.inner.groups.saved.lock().unwrap().get(&id).unwrap().chain.rosters().to_vec();
+    let mut query = cursor(id, &base);
+    query["page"] = json!(true);
+    let legacy: Value = serde_json::from_slice(&reply(&host, &member.public(), query.clone())).unwrap();
+    assert!(legacy.get("group_sync_versions").is_none());
+
+    let mut pages = 0;
+    let mut received = Vec::new();
+    loop {
+        query["group_sync_versions"] = json!([1]);
+        let bytes = reply(&host, &member.public(), query);
+        assert!(bytes.len() <= ROSTER_PAGE_BYTES);
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["group_sync_versions"], json!([1]));
+        let rows: Vec<Roster> = serde_json::from_value(page["rosters"].clone()).unwrap();
+        assert!(!rows.is_empty());
+        query = cursor(id, rows.last().unwrap());
+        query["page"] = json!(true);
+        query["through"] = page["through"].clone();
+        received.extend(rows);
+        pages += 1;
+        if page["more"] != true { break; }
+    }
+    assert!(pages > 1);
+    assert_eq!(received, expected[base.version as usize..]);
+    assert_eq!(received.last(), Some(&current));
+
+    depart(&host, id, &member);
+    let mut recovery = cursor(id, &current);
+    recovery["page"] = json!(true);
+    recovery["group_sync_versions"] = json!([1]);
+    let farewell: Value = serde_json::from_slice(&reply(&host, &member.public(), recovery)).unwrap();
+    assert!(farewell.get("group_sync_versions").is_none());
+    assert_eq!(farewell["rosters"], json!([head(&host, id)]));
+    host.close();
+}
+
+#[test]
+fn roster_probe_distinguishes_legacy_no_overlap_and_timeout_and_sees_an_upgrade() {
+    use crate::group_sync::Compatibility;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host = engine(tmp.path());
+    let id = create(&host);
+    let peer = SecretKey::generate();
+    let dev = peer.public();
+    admit(&host, id, &peer, cache_rns::rid_for(&peer), None);
+    let chain = host.inner.groups.saved.lock().unwrap().get(&id).unwrap().chain.clone();
+    let responder = Arc::new(LegacyAtHead::new(chain));
+    let cfg = cache_rns::Config {
+        device: peer, interfaces: vec![cache_rns::Iface::TcpConnect(common::hub())], peers: vec![],
+        wifi_group: None, paths: vec![PATH_GROUP_ROSTER.into()], open_paths: vec![],
+        max_bytes: SINGLE_ROSTER_BYTES as u64, blobs: None, pair_local_tcp: false,
+        members: vec![(host.inner.device.public(), host.inner.group_rid().unwrap(), vec![id])],
+        transport: false, entry_mode_roaming: false, ingress_control: false, route_dir: None, route_bluetooth: false,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let node = runtime.block_on(cache_rns::RnsNode::start(cfg, responder.clone())).unwrap();
+    runtime.block_on(node.announce()).unwrap();
+    let status = || host.group_sync_status(id).unwrap().1[0].compatibility;
+    assert_eq!(status(), Compatibility::Unknown);
+    common::wait("legacy device answers its roster probe", 120, || host.probe_group_sync(id, dev) == Compatibility::UpdateRequired);
+    assert_eq!(*responder.offered.lock().unwrap(), Some(json!([1])));
+    assert_eq!(status(), Compatibility::UpdateRequired);
+    *responder.versions.lock().unwrap() = Some(vec![9]);
+    assert_eq!(host.probe_group_sync(id, dev), Compatibility::UpdateRequired);
+    *responder.versions.lock().unwrap() = Some(vec![1, 9]);
+    assert_eq!(host.probe_group_sync(id, dev), Compatibility::Compatible { version: 1 });
+    assert_eq!(status(), Compatibility::Compatible { version: 1 });
+    responder.silent.store(true, Ordering::Relaxed);
+    assert_eq!(host.probe_group_sync(id, dev), Compatibility::Unknown);
+    assert_eq!(status(), Compatibility::Unknown);
+    node.stop();
     host.close();
 }
 

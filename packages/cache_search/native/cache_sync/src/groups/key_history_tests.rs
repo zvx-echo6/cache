@@ -15,6 +15,9 @@ mod join_suffix_tests;
 #[path = "rotation_suffix_tests.rs"]
 mod rotation_suffix_tests;
 
+#[path = "group_sync_tests.rs"]
+mod group_sync_tests;
+
 fn engine(dir: &Path) -> SyncEngine {
     let cfg = serde_json::from_value(json!({
         "dir": dir, "name": dir.file_name().unwrap().to_str().unwrap(), "reticulum": true,

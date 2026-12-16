@@ -141,7 +141,7 @@ impl Inner {
         if !same_member(g.chain.head()) || end.is_none() { bail!("the admission or its roster branch changed"); }
         let rs = g.chain.rosters();
         if page.have.version >= page.through.version { bail!("invalid admission proof cursor"); }
-        let query = Query { group: hex(&page.group), have: Some(page.have.clone()), page: true, oldest: page.oldest, through: Some(page.through.clone()) };
+        let query = Query { group: hex(&page.group), have: Some(page.have.clone()), page: true, oldest: page.oldest, through: Some(page.through.clone()), group_sync_versions: None };
         query.reply(g, rs, false, &HashMap::new(), &BTreeMap::new())
     }
 

@@ -22,14 +22,21 @@ fn engine(dir: &Path, name: &str) -> SyncEngine {
 
 /// An engine on the stand-in rnsd at `hub`.
 fn engine_on(dir: &Path, name: &str, hub: String) -> SyncEngine {
+    engine_with_exchange(dir, name, hub, false)
+}
+
+fn engine_with_exchange(dir: &Path, name: &str, hub: String, group_exchange: bool) -> SyncEngine {
     lax(dir);
     let cfg: Config = serde_json::from_value(json!({
         "dir": dir, "name": name, "reticulum": true, "rns_interfaces": { "tcp_connect": hub, "ingress_control": false },
-        "interval_secs": 5, "reserve_bytes": 0,
+        "interval_secs": 5, "reserve_bytes": 0, "group_exchange": group_exchange,
     }))
     .unwrap();
     SyncEngine::open(cfg).unwrap()
 }
+
+#[path = "support/groups_sync.rs"]
+mod groups_sync;
 
 #[test]
 fn conditional_resume_preserves_a_stop_written_after_listing() {

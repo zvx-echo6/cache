@@ -32,6 +32,7 @@ mod route_health_tests;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod test_round_trace;
 mod groups;
+pub use groups::sync as group_sync;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
 #[cfg(target_os = "android")]
@@ -4633,6 +4634,10 @@ impl SyncEngine {
         });
         let groups_start = inner.clone();
         rt.spawn(async move { groups_start.groups_fetch_all().await });
+        if inner.group_exchange {
+            let discovery = inner.clone();
+            rt.spawn(async move { discovery.sync_discovery_loop().await });
+        }
         inner.resume_joining();
         let beat_start = inner.clone();
         rt.spawn(async move { beat_start.beat_loop().await });
@@ -5027,7 +5032,7 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
-            "group_create" | "groups" | "groups_set_enabled" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_make_admin" | "group_join_requests" | "group_join_answer" | "group_join_status" | "group_activity" | "group_joining" | "group_join_dismiss" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_clear_position" | "group_positions" | "group_place_events" | "group_place_settings" => groups::call(self, method, args),
+            "group_create" | "groups" | "groups_set_enabled" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_make_admin" | "group_join_requests" | "group_join_answer" | "group_join_status" | "group_activity" | "group_joining" | "group_join_dismiss" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_clear_position" | "group_positions" | "group_place_events" | "group_place_settings" | "group_sync_status" | "group_sync_probe" => groups::call(self, method, args),
             #[cfg(feature = "test-hooks")]
             "test_group_add_plain" | "test_group_signed_record" | "test_group_farewell" | "test_group_dest" | "test_group_join_poll" | "test_group_add_linked_now" | "test_group_remove_now" | "test_group_rename_now" | "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_notices" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {

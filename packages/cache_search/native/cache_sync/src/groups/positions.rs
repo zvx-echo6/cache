@@ -791,11 +791,10 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
             return Ok(json!({"ok": true, "off": s.off}));
         }
         // Saved first: the flag changes here only once it is on disk, so a save that fails leaves it as it was and a retry writes it.
-        s.off = !on;
-        if let Err(e) = inner.groups.save(&s) {
-            s.off = on;
-            return Err(e);
-        }
+        let mut next = s.clone();
+        next.set_off(!on);
+        inner.groups.save(&next)?;
+        *s = next;
         if !on {
             inner.groups.pos.off_generation.fetch_add(1, Ordering::Relaxed);
             *inner.groups.pos.fix.lock().unwrap() = None;

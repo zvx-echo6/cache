@@ -4,6 +4,7 @@
 
 use crate::{
     delta::Mirror,
+    group_sync::{Operation as GroupOperation, Refused, Resource},
     hash_file,
     index::{Entry, Index, Ver},
     mtime_ms, now_ms, safe_join_with, token, walk, Seen, ViewInputs, SETTLE,
@@ -313,6 +314,8 @@ pub struct View {
 struct CircleState {
     circle: Circle,
     selection: Selection,
+    #[serde(default, skip_serializing_if = "no_generation")]
+    selection_generation: [u8; 16],
     counter: u64,
     revisions: BTreeMap<ItemId, Revision>,
     mirrors: BTreeMap<String, BTreeMap<Folder, Mirror>>,
@@ -323,6 +326,7 @@ impl CircleState {
         Self {
             circle,
             selection: Selection::default(),
+            selection_generation: [0; 16],
             counter: 0,
             revisions: BTreeMap::new(),
             mirrors: BTreeMap::new(),
@@ -406,6 +410,10 @@ impl CircleState {
             self.counter = next;
         }
     }
+}
+
+fn no_generation(generation: &[u8; 16]) -> bool {
+    *generation == [0; 16]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -505,10 +513,13 @@ fn load_catalogue(private: &Path, path: &Path) -> Result<(State, Option<String>)
         }
     };
     match read_catalogue(&path.with_extension("json.bak")) {
-        Ok(Some((state, bytes))) => {
+        Ok(Some((mut state, _))) => {
             // Restore the primary atomically, including after a stop that
             // happened just after moving a damaged copy aside.
-            replace_catalogue(path, &bytes)?;
+            for circle in state.circles.iter_mut().filter(|s| s.circle.is_group()) {
+                circle.selection_generation = rand::random();
+            }
+            replace_catalogue(path, &serde_json::to_vec(&state)?)?;
             Ok((
                 state,
                 Some("The circle catalogue was restored from the last good copy".into()),
@@ -678,13 +689,83 @@ impl Catalogue {
                     .all(|id| state.items.get(id).is_some_and(|i| i.kind == circle.kind)),
                 "selection contains an unknown item or a different kind"
             );
-            let choices = &mut state.get_or_insert(circle).selection;
-            if *choices != selection {
-                *choices = selection;
-                state.refresh(Some(circle));
+            let scope = state.get_or_insert(circle);
+            if scope.selection == selection {
+                return Ok(());
             }
+            let settings_direction_changed = circle.kind == Kind::Settings
+                && (scope.selection.enabled, scope.selection.settings_mode)
+                    != (selection.enabled, selection.settings_mode);
+            scope.selection = selection;
+            scope.selection_generation = rand::random();
+            if let (true, Audience::Group(group)) = (settings_direction_changed, circle.audience) {
+                // API key direction is controlled by this group's Settings.
+                state
+                    .get_or_insert(Circle::group(group, Kind::ApiKeys))
+                    .selection_generation = rand::random();
+            }
+            state.refresh(Some(circle));
             Ok(())
         })
+    }
+
+    /// Evaluate policy and its generation together before any item data is used.
+    pub(crate) fn check_group_policy(
+        &self,
+        circle: Circle,
+        operation: GroupOperation<'_>,
+        bound: Option<[u8; 16]>,
+    ) -> std::result::Result<[u8; 16], Refused> {
+        let Audience::Group(group) = circle.audience else {
+            return Err(Refused);
+        };
+        let state = self.state.lock().unwrap();
+        let scope = state.get(circle).ok_or(Refused)?;
+        let selection = &scope.selection;
+        if !selection.enabled || bound.is_some_and(|generation| generation != scope.selection_generation) {
+            return Err(Refused);
+        }
+        let mode = match circle.kind {
+            Kind::Settings => selection.settings_mode,
+            Kind::ApiKeys => state
+                .get(Circle::group(group, Kind::Settings))
+                .filter(|settings| settings.selection.enabled)
+                .map_or(SettingsMode::Off, |settings| settings.selection.settings_mode),
+            _ => SettingsMode::Match,
+        };
+        let (resource, send) = match operation {
+            GroupOperation::Discover if mode != SettingsMode::Off => return Ok(scope.selection_generation),
+            GroupOperation::Send(resource) if matches!(mode, SettingsMode::Match | SettingsMode::SendMine) => {
+                (resource, true)
+            }
+            GroupOperation::Receive(resource) if matches!(mode, SettingsMode::Match | SettingsMode::TakeTheirs) => {
+                (resource, false)
+            }
+            _ => return Err(Refused),
+        };
+        let item_kind = !matches!(circle.kind, Kind::Settings | Kind::ApiKeys);
+        let permitted = match resource {
+            Resource::View => true,
+            Resource::Setting(name) => circle.kind == Kind::Settings && selection.settings.contains(name),
+            Resource::Key(name) => circle.kind == Kind::ApiKeys && selection.key_names.contains(name),
+            Resource::NewItem => item_kind && !send,
+            Resource::Item(id) | Resource::Tombstone(id) => {
+                item_kind
+                    && state.items.get(id).is_some_and(|item| {
+                        item.kind == circle.kind
+                            && scope.selected(id, item)
+                            && (!send
+                                || match resource {
+                                    Resource::Tombstone(_) => scope
+                                        .revisions
+                                        .get(id)
+                                        .is_some_and(|r| r.operation == Operation::Delete),
+                                    _ => item.available,
+                                })
+                    })
+            }
+        };
+        permitted.then_some(scope.selection_generation).ok_or(Refused)
     }
 
     /// Admit a notebook to the automatic default when the inventory can establish
@@ -692,7 +773,20 @@ impl Catalogue {
     pub fn set_automatic(&self, id: &ItemId, on: bool) -> Result<()> {
         self.change(|state| {
             let item = state.items.get_mut(id).context("unknown item")?;
+            if item.automatic == on {
+                return Ok(());
+            }
+            let before = item.clone();
             item.automatic = on;
+            for scope in state
+                .circles
+                .iter_mut()
+                .filter(|s| s.circle.is_group() && s.circle.kind == item.kind)
+            {
+                if scope.selected(id, &before) != scope.selected(id, item) {
+                    scope.selection_generation = rand::random();
+                }
+            }
             state.refresh(None);
             Ok(())
         })

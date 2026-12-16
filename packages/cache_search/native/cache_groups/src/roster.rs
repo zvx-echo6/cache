@@ -514,6 +514,26 @@ mod tests {
         assert!(m.adopted);
         assert_eq!(cb.head(), ca.head());
         assert_eq!(m.lost_ops.len(), 1);
+
+        let mut group = crate::GroupState::new(chain.rosters()[0].clone()).unwrap();
+        group.push_roster(head.clone()).unwrap();
+        group.push_roster(rb.clone()).unwrap();
+        let losing_generation = group.sync_generation();
+        let (merged, _) = group.merge_rosters(std::slice::from_ref(&ra), &crate::Proofs::default(), false).unwrap();
+        assert!(merged.adopted);
+        assert_eq!(group.chain.head().version, rb.version);
+        assert_eq!(group.chain.head().epoch, rb.epoch);
+        assert_ne!(group.sync_generation(), losing_generation);
+        let winning_generation = group.sync_generation();
+        let (merged, _) = group.merge_rosters(&[rb], &crate::Proofs::default(), false).unwrap();
+        assert!(!merged.adopted);
+        assert_eq!(group.sync_generation(), winning_generation);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("groups.json");
+        let id = group.id();
+        crate::Saved { groups: vec![group], ..Default::default() }.save(&path).unwrap();
+        let saved = crate::Saved::load(&path).unwrap();
+        assert_eq!(saved.get(&id).unwrap().sync_generation(), winning_generation);
     }
 
     #[test]

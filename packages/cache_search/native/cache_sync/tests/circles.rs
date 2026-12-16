@@ -404,7 +404,24 @@ fn a_bad_catalogue_is_kept_and_the_last_good_copy_is_restored() {
         let engine = open(&dir);
         assert!(engine.circles().selection(first).enabled);
         assert!(!engine.circles().selection(second).enabled);
-        assert_eq!(fs::read(&path).unwrap(), good);
+        let mut restored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut expected: Value = serde_json::from_slice(&good).unwrap();
+        for (recovered, old) in restored["circles"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(expected["circles"].as_array_mut().unwrap())
+        {
+            if let Some(old_generation) = old.as_object_mut().unwrap().remove("selection_generation") {
+                let new_generation = recovered
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("selection_generation")
+                    .unwrap();
+                assert_ne!(new_generation, old_generation);
+            }
+        }
+        assert_eq!(restored, expected);
         assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), good);
         assert!(activity(&engine)
             .iter()
