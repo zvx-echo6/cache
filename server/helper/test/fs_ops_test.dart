@@ -70,6 +70,39 @@ void main() {
     expect((top.single as Map)['name'], 'bin.dat');
   });
 
+  test('a stale tab saves its changes without undoing recovery in any settings file', () {
+    Map<String, dynamic> save(String file, Map before, Map host, Map tab) {
+      File('${support.path}/$file').writeAsStringSync(jsonEncode(host));
+      fs.handle('fs.write', {
+        'root': 'support', 'path': file, 'string': jsonEncode(tab),
+        'settingsBase': jsonEncode(before),
+      });
+      return (jsonDecode(File('${support.path}/$file').readAsStringSync()) as Map).cast<String, dynamic>();
+    }
+
+    Map<String, dynamic> prefs(List<String> places, {bool web = false}) => {
+      'weatherWatch': {'format': 1, 'here': true, 'places': places},
+      'watchedPlaces': ['here', for (final p in places) 'place:$p'],
+      'webSearchOn': web,
+    };
+    expect(
+      save('preferences.json', prefs(['cabin', 'home']), prefs(['home']), prefs(['cabin', 'home', 'lake'], web: true)),
+      prefs(['home', 'lake'], web: true),
+    );
+
+    final book = {'kind': 'notebook', 'data': {'id': 'book'}, 'title': 'Journal'};
+    final maps = {'kind': 'module', 'data': {'module': 'maps'}, 'title': 'Maps'};
+    final ask = {'kind': 'module', 'data': {'module': 'ask'}, 'title': 'Ask'};
+    expect(save('layout.json', {'shortcuts': [book, maps]}, {'shortcuts': [maps]},
+      {'shortcuts': [book, maps, ask]}), {'shortcuts': [maps, ask]});
+    expect(save('layout.json', {'shortcuts': [maps]}, {'shortcuts': [book, maps]},
+      {'shortcuts': [maps, ask]}), {'shortcuts': [book, maps, ask]});
+
+    const off = {'mode': 'off'};
+    expect(save('place_alerts.json', {'place:cabin': off}, {}, {'place:cabin': off, 'place:lake': off}), {'place:lake': off});
+    expect(save('place_alerts.json', {}, {'place:cabin': off}, {'place:lake': off}), {'place:cabin': off, 'place:lake': off});
+  });
+
   test('opening the helper reclaims aged browser exports, preserving active descendants and uploaded archives', () {
     final incoming = Directory('${docs.path}/incoming')..createSync();
     final settings = File('${incoming.path}/.settings-123.json')..writeAsStringSync('left over');

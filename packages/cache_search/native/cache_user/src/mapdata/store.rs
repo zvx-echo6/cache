@@ -576,23 +576,38 @@ impl MapStore {
         let action = if restore { "restore_layer" } else { "delete_layer" };
         if crate::begin_recovery(&tx, batch, action)? {
             if restore {
+                let current: Option<i64> = tx.query_row(
+                    "SELECT id FROM map_lists WHERE notebook_id=?1", [&list.notebook_id], |r| r.get(0),
+                ).optional()?;
                 let taken: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM map_lists WHERE id=?1 OR notebook_id=?2)",
+                    "SELECT EXISTS(SELECT 1 FROM map_lists WHERE id=?1 AND notebook_id IS NOT ?2)",
                     params![list.id, list.notebook_id], |r| r.get(0),
                 )?;
                 if taken {
                     return Err(Error { code: "conflict", message: "the original notebook map layer is already in use".into() });
                 }
-                tx.execute(
-                    "INSERT INTO map_lists(id,kind,name,files,private,visible,used_at,created_at,notebook_id)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![list.id, list.kind, list.name, list.files, list.private, list.visible, list.used_at, list.created_at, list.notebook_id],
-                )?;
-                for item in &list.items {
+                if let Some(current) = current {
+                    // Pins are regenerated from the merged notebook. Keep
+                    // any shapes added since the layer was recreated.
+                    for item in list.items.iter().filter(|i| i.lat.is_none()) {
+                        tx.execute(
+                            "INSERT INTO map_items(list_id,ord,name,notes,geom,data)
+                             VALUES(?1,(SELECT COALESCE(MAX(ord),0)+1 FROM map_items WHERE list_id=?1),?2,?3,?4,?5)",
+                            params![current, item.name, item.notes, item.geom, item.data],
+                        )?;
+                    }
+                } else {
                     tx.execute(
-                        "INSERT INTO map_items(list_id,ord,name,notes,geom,lat,lon,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                        params![list.id, item.ord, item.name, item.notes, item.geom, item.lat, item.lon, item.data],
+                        "INSERT INTO map_lists(id,kind,name,files,private,visible,used_at,created_at,notebook_id)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![list.id, list.kind, list.name, list.files, list.private, list.visible, list.used_at, list.created_at, list.notebook_id],
                     )?;
+                    for item in &list.items {
+                        tx.execute(
+                            "INSERT INTO map_items(list_id,ord,name,notes,geom,lat,lon,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                            params![list.id, item.ord, item.name, item.notes, item.geom, item.lat, item.lon, item.data],
+                        )?;
+                    }
                 }
             } else {
                 tx.execute("DELETE FROM map_items WHERE list_id IN (SELECT id FROM map_lists WHERE id=?1 AND notebook_id=?2)",
@@ -613,10 +628,14 @@ impl MapStore {
     /// counts as used (offered first) only when something changed, so running this again changes nothing. Lines and areas
     /// kept for a notebook (`add_notebook_shapes`) stay.
     pub fn sync_notebook_layers(&self, books: &[NotebookLayer]) -> Result<()> {
+        self.sync_notebook_layers_with_pending(books, &[])
+    }
+
+    pub fn sync_notebook_layers_with_pending(&self, books: &[NotebookLayer], pending: &[String]) -> Result<()> {
         let mut c = self.db()?;
         let tx = c.transaction()?;
         let lists = Self::lists(&tx)?;
-        for l in lists.iter().filter(|l| l.notebook.as_ref().is_some_and(|n| !books.iter().any(|b| &b.notebook_id == n))) {
+        for l in lists.iter().filter(|l| l.notebook.as_ref().is_some_and(|n| !pending.contains(n) && !books.iter().any(|b| &b.notebook_id == n))) {
             tx.execute("DELETE FROM map_items WHERE list_id=?1", [l.id])?;
             tx.execute("DELETE FROM map_lists WHERE id=?1", [l.id])?;
         }

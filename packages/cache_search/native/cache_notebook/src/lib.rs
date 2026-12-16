@@ -46,6 +46,9 @@ impl Error {
 
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
+        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            return Error { code: "no_space", message: "Not enough free space to save the notebook change".into() };
+        }
         Error { code: "io", message: format!("sqlite: {e}") }
     }
 }
@@ -128,8 +131,12 @@ impl Notebook {
         self.with_conn(|c| store::recovery::delete(c, &self.media_dir(), op, args, external))
     }
 
-    pub fn pending_recovery(&self) -> Result<Vec<(String, String, Value)>> {
+    pub fn pending_recovery(&self) -> Result<Vec<(String, String, String)>> {
         self.with_conn(|c| store::recovery::pending(c))
+    }
+
+    pub fn pending_layer_deletes(&self) -> Result<Vec<String>> {
+        self.with_conn(|c| store::recovery::pending_layer_deletes(c))
     }
 
     pub fn previous_delete(&self, kind: &str, object_id: &str) -> Result<Option<Value>> {
@@ -179,6 +186,8 @@ impl Notebook {
             "entry_delete_permanent" => store::entry_delete(c, &media, &args)?,
             "recovery_list" => store::recovery::list(c)?,
             "recovery_place_keys" => store::recovery::place_keys(c)?,
+            "recovery_sync_ids" => store::recovery::sync_ids(c)?,
+            "recovery_sync_entry" => store::recovery::sync_entry(c, &args)?,
             "recovery_restore" => {
                 let id = args["id"].as_str().ok_or_else(|| Error::bad("id is missing"))?;
                 store::recovery::restore(c, &media, id, || Ok(()))?

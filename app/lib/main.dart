@@ -89,7 +89,6 @@ import 'notebook/pin_image.dart' show PinStyle;
 import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
 import 'sharing/groups_models.dart' show FixedLocation;
 import 'notebook/notebook_state.dart';
-import 'notebook/recovery_preferences.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
 import 'notebook/media.dart' show storePhoto;
@@ -409,8 +408,7 @@ class _CacheAppState extends State<CacheApp> {
   /// The app's files on Cache Server (a browser only; a phone reaches its own folders directly).
   late final AppFs _appFs = createAppFs();
   /// Each place's own alert rule (Places notebook, the place's gear).
-  late final PlaceAlerts placeAlerts =
-      plat.isWeb ? PlaceAlerts.appFs(_appFs) : PlaceAlerts(() async => File('${await appSupportPath()}/$kPlaceAlertsFile'));
+  late final PlaceAlerts placeAlerts = PlaceAlerts.appFs(_appFs);
   /// The app's support folder, read at start (the alert memory and the last place live there).
   String? _supportPath;
 
@@ -1105,15 +1103,9 @@ class _CacheAppState extends State<CacheApp> {
     reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
   );
 
-  Future<Map<String, dynamic>> _readRecoveryPreferences(String file) async {
-    final text = await _appFs.readString(AppRoot.support, file);
-    if (text == null) return {};
-    return (jsonDecode(text) as Map).cast<String, dynamic>();
-  }
-
   Future<Map<String, dynamic>?> _captureNotebookRecoveryEffects(String op, String id) async {
     if (op == 'notebook_delete') {
-      return captureNotebookShortcuts(await _readRecoveryPreferences('layout.json'), id);
+      return layout.recoveryShortcuts(id);
     }
     String? key = op == 'place_delete' ? id : null;
     if (op == 'entry_delete') {
@@ -1124,30 +1116,18 @@ class _CacheAppState extends State<CacheApp> {
       }
     }
     if (key == null) return null;
-    return capturePlacePreferences(
-      await _readRecoveryPreferences('preferences.json'),
-      await _readRecoveryPreferences(kPlaceAlertsFile),
-      key,
-    );
+    final watched = settings.recoveryWatch(key);
+    if (watched == null) logError('Notebook recovery could not capture the watch from preferences.json');
+    return {'place_key': key, 'watched': watched, 'alert_rule': await placeAlerts.recoveryRule(key)};
   }
 
   Future<void> _applyNotebookRecoveryEffect(Map payload, bool restore) async {
-    Future<void> update(String file, bool Function(Map<String, dynamic>) edit) async {
-      final json = await _readRecoveryPreferences(file);
-      if (edit(json)) await _appFs.writeStringAtomic(AppRoot.support, file, jsonEncode(json));
-    }
     if (payload['notebook_id'] is String) {
-      await update('layout.json', (json) => applyNotebookShortcuts(json, payload, restore));
-      await layout.reload();
+      layout.applyRecoveryShortcuts(payload, restore: restore);
     }
-    if (payload['place_key'] is String) {
-      await update('preferences.json', (json) {
-        applyPlaceWatch(json, payload, restore);
-        return true;
-      });
-      await update(kPlaceAlertsFile, (json) => applyPlaceAlert(json, payload, restore));
-      await settings.reload();
-      await placeAlerts.reload();
+    if (payload['place_key'] case final String key) {
+      settings.applyRecoveryWatch(key, watched: restore && payload['watched'] == true);
+      await placeAlerts.applyRecoveryRule(key, restore ? PlaceAlertRule.fromJson(payload['alert_rule']) : PlaceAlertRule.same);
     }
   }
 
@@ -1562,6 +1542,10 @@ class _CacheAppState extends State<CacheApp> {
       }
       // A place removed from its card is no longer watched; the core deleted its entry in the Places notebook.
       if (e is PlaceRemoved) {
+        if (!e.recoveryManaged) {
+          settings.forgetWatched(['place:${e.key}']);
+          unawaited(placeAlerts.forget('place:${e.key}'));
+        }
         appActions.publishWatch();
         unawaited(notebooks.reload());
       }

@@ -104,7 +104,7 @@ impl Ext {
     pub fn notebook(&self, op: &str, args_json: Option<&str>) -> Result<String> {
         let nb = self.nb()?;
         let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        self.ready_places()?;
+        self.ready_places();
         self.migrate_repeaters_once();
         let out = match op {
             "entry_save" | "entry_delete" | "entry_delete_permanent" | "notebook_delete" | "place_delete"
@@ -148,18 +148,21 @@ impl Ext {
     pub(crate) fn with_places<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
         if self.notebook.is_some() {
-            self.ready_places()?;
+            self.ready_places();
         }
         f()
     }
 
-    fn ready_places(&self) -> Result<()> {
-        self.replay_recovery()?;
-        if !self.places_synced.load(Ordering::SeqCst) {
-            self.sync_places()?;
-            self.places_synced.store(true, Ordering::SeqCst);
+    fn ready_places(&self) {
+        if let Err(e) = self.replay_recovery() {
+            eprintln!("cache_search: could not read pending recovery: {}", e.message);
         }
-        Ok(())
+        if !self.places_synced.load(Ordering::SeqCst) {
+            match self.sync_places() {
+                Ok(()) => self.places_synced.store(true, Ordering::SeqCst),
+                Err(e) => eprintln!("cache_search: saved places and notebooks not in step: {}", e.message),
+            }
+        }
     }
 
     fn saved_id(&self) -> Result<String> {
@@ -189,11 +192,13 @@ impl Ext {
             Some(id) => self.nb_call("entry", &json!({"id": id})).ok(),
             None => None,
         };
+        let requested_key = old.as_ref().and_then(|e| e["place"]["key"].as_str())
+            .or_else(|| place.get("key").and_then(Value::as_str));
+        if let Some(k) = requested_key {
+            user.require_place_ready(k).map_err(user_err)?;
+        }
         let known: Vec<String> = user.all().map_err(user_err)?.into_iter().map(|p| p.key).collect();
-        let key = old
-            .as_ref()
-            .and_then(|e| e["place"]["key"].as_str())
-            .or_else(|| place.get("key").and_then(Value::as_str))
+        let key = requested_key
             .filter(|k| known.iter().any(|x| x.as_str() == *k))
             .map(str::to_string);
         let mut save = json!({"name": place_name(args.get("title").and_then(Value::as_str), label), "lat": lat, "lon": lon});
@@ -228,6 +233,7 @@ impl Ext {
         if let Some(user) = &self.user {
             if entry["notebook_id"].as_str() == Some(self.saved_id()?.as_str()) && entry["draft"] != true {
                 if let Some(key) = entry["place"]["key"].as_str() {
+                    user.require_place_ready(key).map_err(user_err)?;
                     let place = match user.recovery_snapshot(key).map_err(user_err)? {
                         Some(place) => place,
                         None => PlaceSnapshot::from_entry(
@@ -262,6 +268,7 @@ impl Ext {
     pub(crate) fn delete_place(&self, args: &Value) -> Result<Value> {
         let key = args["id"].as_str().ok_or_else(|| Error::bad_json("id is missing"))?;
         let user = self.user.as_ref().ok_or_else(|| Error::new(ErrorCode::NotConfigured, "saved places need a user database"))?;
+        user.require_place_ready(key).map_err(user_err)?;
         if self.notebook.is_none() {
             let out = parse(&user.delete(key).map_err(user_err)?)?;
             if let Some(live) = &self.live {
@@ -289,7 +296,11 @@ impl Ext {
     }
 
     fn previous_delete(&self, kind: &str, id: &str, missing: Error) -> Result<Value> {
-        self.nb()?.previous_delete(kind, id).map_err(nb_err)?.ok_or(missing)
+        let old = self.nb()?.previous_delete(kind, id).map_err(nb_err)?.ok_or(missing)?;
+        if self.nb()?.pending_recovery().map_err(nb_err)?.iter().any(|(id, _, _)| old["batch"]["id"] == *id) {
+            return Err(Error::busy("this recovery operation is still pending"));
+        }
+        Ok(old)
     }
 
     fn delete_with_external(&self, op: &str, args: &Value, external: ExternalPart) -> Result<Value> {
@@ -374,13 +385,18 @@ impl Ext {
 
     fn replay_recovery(&self) -> Result<()> {
         for (id, op, payload) in self.nb()?.pending_recovery().map_err(nb_err)? {
-            let external = serde_json::from_value(payload)?;
-            if op == "delete" {
-                self.complete_delete(&id, &external)?;
-            } else if let Err(e) = self.complete_restore(&id, &external) {
-                if e.code != ErrorCode::Conflict {
-                    return Err(e);
+            let result = (|| {
+                let external = serde_json::from_str(&payload)?;
+                match op.as_str() {
+                    "delete" => self.complete_delete(&id, &external),
+                    "restore" => self.complete_restore(&id, &external).map(|_| ()),
+                    _ => Err(Error::internal("unknown pending recovery action")),
                 }
+            })();
+            if let Err(e) = result {
+                eprintln!("cache_search: recovery batch {id}: {}", e.message);
+            } else {
+                self.places_synced.store(false, Ordering::SeqCst);
             }
         }
         Ok(())
@@ -407,11 +423,15 @@ impl Ext {
     /// then the map layers.
     pub(crate) fn sync_places(&self) -> Result<()> {
         if let Some(user) = &self.user {
+            let pending = user.pending_place_keys().map_err(user_err)?;
             let id = self.saved_id()?;
             let books = self.nb()?.places_books().map_err(nb_err)?;
             let saved: Vec<_> = books.into_iter().find(|b| b.id == id).map(|b| b.points).unwrap_or_default();
             let places = user.all().map_err(user_err)?;
             for p in &saved {
+                if p.key.as_ref().is_some_and(|k| pending.contains(k)) {
+                    continue;
+                }
                 let row = p.key.as_ref().and_then(|k| places.iter().find(|x| &x.key == k));
                 let name = place_name(p.title.as_deref(), p.label.as_deref());
                 let label = p.label.clone().filter(|l| !l.trim().is_empty());
@@ -496,7 +516,8 @@ impl Ext {
                     .collect(),
             })
             .collect();
-        map.sync_notebook_layers(&layers).map_err(user_err)
+        let pending = nb.pending_layer_deletes().map_err(nb_err)?;
+        map.sync_notebook_layers_with_pending(&layers, &pending).map_err(user_err)
     }
 
     /// `import`: `{"path", "notebook_id"?, "name"?, "now"?}`. Reads a map layer file into a Places notebook (`notebook_id`, else a

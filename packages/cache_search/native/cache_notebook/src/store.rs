@@ -613,12 +613,14 @@ pub fn notebook_delete(c: &mut Connection, media: &Path, args: &Value) -> Result
 const ENTRY_COLS: &str = "e.id, e.notebook_id, e.occurred_at, e.draft, e.private OR n.private, e.title, e.body, e.values_json, e.lat, e.lon,
     e.place_label, e.place_key, e.created, e.updated, e.rev, e.app_props";
 
-fn attached_list(c: &Connection, entry_id: &str, kind: &str) -> Result<Vec<Attached>> {
-    let mut st = c.prepare(
-        "SELECT id, name, mime, width, height, bytes FROM attachments WHERE entry_id=?1 AND kind=?2 AND field_id IS NULL ORDER BY ord",
-    )?;
+fn attached_list(c: &Connection, entry_id: &str, kind: &str, batch: Option<&str>) -> Result<Vec<Attached>> {
+    let mut st = c.prepare(if batch.is_some() {
+        "SELECT id,name,mime,width,height,bytes FROM recovery_attachments WHERE entry_id=?1 AND kind=?2 AND field_id IS NULL AND batch_id=?3 ORDER BY ord"
+    } else {
+        "SELECT id,name,mime,width,height,bytes FROM attachments WHERE entry_id=?1 AND kind=?2 AND field_id IS NULL AND ?3 IS NULL ORDER BY ord"
+    })?;
     let r = st
-        .query_map(params![entry_id, kind], |r| {
+        .query_map(params![entry_id, kind, batch], |r| {
             Ok(Attached { id: r.get(0)?, name: r.get(1)?, mime: r.get(2)?, width: r.get(3)?, height: r.get(4)?, bytes: r.get(5)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -626,8 +628,17 @@ fn attached_list(c: &Connection, entry_id: &str, kind: &str) -> Result<Vec<Attac
 }
 
 fn entry_json(c: &Connection, id: &str) -> Result<Option<Value>> {
+    entry_json_for_batch(c, id, None)
+}
+
+fn entry_json_for_batch(c: &Connection, id: &str, batch: Option<&str>) -> Result<Option<Value>> {
+    let tables = if batch.is_some() {
+        "recovery_entries e JOIN recovery_notebooks n ON n.id=e.notebook_id AND n.batch_id=e.batch_id WHERE e.id=?1 AND e.batch_id=?2"
+    } else {
+        "entries e JOIN notebooks n ON n.id=e.notebook_id WHERE e.id=?1 AND ?2 IS NULL"
+    };
     let row = c
-        .query_row(&format!("SELECT {ENTRY_COLS} FROM entries e JOIN notebooks n ON n.id = e.notebook_id WHERE e.id=?1"), [id], |r| {
+        .query_row(&format!("SELECT {ENTRY_COLS} FROM {tables}"), params![id, batch], |r| {
             let mut m = Map::new();
             m.insert("id".into(), json!(r.get::<_, String>(0)?));
             m.insert("notebook_id".into(), json!(r.get::<_, String>(1)?));
@@ -655,8 +666,8 @@ fn entry_json(c: &Connection, id: &str) -> Result<Option<Value>> {
         })
         .optional()?;
     let Some((mut m, tail, props)) = row else { return Ok(None) };
-    m.insert("photos".into(), Value::Array(attached_list(c, id, "photo")?.iter().map(Attached::to_json).collect()));
-    m.insert("files".into(), Value::Array(attached_list(c, id, "file")?.iter().map(Attached::to_json).collect()));
+    m.insert("photos".into(), Value::Array(attached_list(c, id, "photo", batch)?.iter().map(Attached::to_json).collect()));
+    m.insert("files".into(), Value::Array(attached_list(c, id, "file", batch)?.iter().map(Attached::to_json).collect()));
     if let Some(p) = props.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
         m.insert("props".into(), p);
     }

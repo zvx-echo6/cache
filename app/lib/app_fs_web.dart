@@ -1,9 +1,11 @@
+import 'dart:convert';
 import 'dart:io' show Directory;
 import 'dart:typed_data';
 
 import 'package:cache_search/cache_search.dart' show CacheSearchException, CoreTransport, HttpTransport;
 
 import 'app_fs_base.dart';
+import 'notebook/recovery_preferences.dart' show recoveryPreferencesFiles;
 
 AppFs createAppFs({Directory? supportOverride, Directory? docsOverride}) => WebAppFs();
 
@@ -24,6 +26,9 @@ class WebAppFs implements AppFs {
   WebAppFs();
 
   Future<void> _queue = Future.value();
+  final Map<String, String?> _settingsBase = {};
+
+  bool _settingsFile(AppRoot root, String path) => root == AppRoot.support && recoveryPreferencesFiles.contains(path);
 
   Future<dynamic> _call(String op, AppRoot root, String path, [Map<String, dynamic> more = const {}]) =>
       _transport.call(op, {'root': root.name, 'path': path, ...more});
@@ -32,28 +37,53 @@ class WebAppFs implements AppFs {
 
   @override
   Future<String?> readString(AppRoot root, String path) async {
+    final settings = _settingsFile(root, path);
+    if (settings) await _queue;
     try {
-      return (await _call('fs.readString', root, path)) as String?;
+      final text = (await _call('fs.readString', root, path)) as String?;
+      if (settings) _settingsBase[path] = text;
+      return text;
     } catch (e) {
-      if (_missing(e)) return null;
+      if (_missing(e)) {
+        if (settings) _settingsBase[path] = null;
+        return null;
+      }
       rethrow;
     }
   }
 
   @override
   Future<Uint8List?> readBytes(AppRoot root, String path) async {
+    final settings = _settingsFile(root, path);
+    if (settings) await _queue;
     try {
       final v = await _call('fs.read', root, path);
-      return v is Uint8List ? v : (v is List ? Uint8List.fromList(v.cast<int>()) : null);
+      final bytes = v is Uint8List ? v : (v is List ? Uint8List.fromList(v.cast<int>()) : null);
+      if (settings) _settingsBase[path] = bytes == null ? null : utf8.decode(bytes, allowMalformed: true);
+      return bytes;
     } catch (e) {
-      if (_missing(e)) return null;
+      if (_missing(e)) {
+        if (settings) _settingsBase[path] = null;
+        return null;
+      }
       rethrow;
     }
   }
 
   @override
   Future<void> writeStringAtomic(AppRoot root, String path, String text) async {
-    await _call('fs.write', root, path, {'string': text});
+    if (!_settingsFile(root, path)) {
+      await _call('fs.write', root, path, {'string': text});
+      return;
+    }
+    final saved = _queue.then((_) async {
+      await _call('fs.write', root, path, {'string': text, 'settingsBase': _settingsBase[path]});
+      // The tab's next save starts from its own state. A reload replaces
+      // this baseline with the merged host state.
+      _settingsBase[path] = text;
+    });
+    _queue = saved.catchError((Object _) {});
+    await saved;
   }
 
   @override
@@ -75,6 +105,10 @@ class WebAppFs implements AppFs {
 
   @override
   void writeStringAtomicSync(AppRoot root, String path, String text) {
+    if (_settingsFile(root, path)) {
+      writeStringAtomic(root, path, text).catchError((Object _) {});
+      return;
+    }
     _queue = _queue.then((_) => writeStringAtomic(root, path, text)).catchError((Object _) {});
   }
 

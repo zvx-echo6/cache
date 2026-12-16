@@ -214,6 +214,8 @@ class NotebookSyncCore {
   final Set<String> _stopped = {};
 
   List<SyncConflict> get conflicts => List.unmodifiable(_conflicts);
+  Set<String> _heldPhotoIds = {};
+
 
   bool get _logseq => kind == SyncKind.logseq || kind == SyncKind.logseqExport;
 
@@ -761,10 +763,10 @@ class NotebookSyncCore {
 
   /// [d] into Cache as entry [id] (made or replaced); returns the entry as stored. Values that do not fit their field stay in
   /// the file as the person's own properties.
-  Future<NbEntry> _apply(String id, EntryDoc d, Map<String, Notebook> byName, {String? text}) async {
+  Future<NbEntry> _apply(String id, EntryDoc d, Map<String, Notebook> byName, {String? text, Notebook? draftIn}) async {
     final known = byName.containsKey(d.notebook);
-    if (!known) await _followRename(id, d.notebook, byName);
-    var book = await _bookFor(d, byName);
+    if (!known && draftIn == null) await _followRename(id, d.notebook, byName);
+    var book = draftIn ?? await _bookFor(d, byName);
     if (text != null) {
       // Read the fields again with the notebook's field names: the file was read before the notebook was here (the first entry of a
       // notebook that arrives made it just now; the entries after it in the same round were read before it existed, with no field
@@ -772,7 +774,7 @@ class NotebookSyncCore {
       final again = _parseAs(id, text, book, when: d.when);
       if (again != null) d = again;
     }
-    if (book.savedPlaces == false && kind == SyncKind.share) {
+    if (draftIn == null && book.savedPlaces == false && kind == SyncKind.share) {
       final shared = await _sharedBook(d.notebook);
       if (shared?['saved_places'] == true) book = await notebook.ensureSavedPlaces();
     }
@@ -800,13 +802,25 @@ class NotebookSyncCore {
         extra.add('${e.key}: ${yamlText('$v')}');
       }
     }
-    final photoIds = [...d.photos, for (final v in values.values) if (v is List) ...v.whereType<String>()];
+    final photoIds = {...d.photos, for (final v in values.values) if (v is List) ...v.whereType<String>()};
+    final replacements = <String, String?>{};
     for (final pid in photoIds) {
+      if (_heldPhotoIds.contains(pid)) {
+        final to = _derivedId(pid, id, variant: '8');
+        replacements[pid] = await _copyIncomingPhoto(pid, to, preferIncoming: true) ? to : null;
+        continue;
+      }
       final f = await notebook.photoFile(pid);
       if (await f.exists()) continue;
       final bytes = await folder.readBytes('$_attachments/cache-$pid.jpg');
       if (bytes != null) await storePhotoBytes(pid, bytes);
     }
+    String? photoId(String id) => replacements.containsKey(id) ? replacements[id] : id;
+    for (final field in values.keys.toList()) {
+      final value = values[field];
+      if (value is List) values[field] = [for (final pid in value.whereType<String>()) ?photoId(pid)];
+    }
+    final incomingPhotos = [for (final pid in d.photos) ?photoId(pid)];
     final had = {for (final p in existing?.photos ?? const <NbPhoto>[]) p.id: p};
     final offset = offsetOf(existing?.occurredAt, now: _now());
     final place = d.place == null
@@ -828,11 +842,12 @@ class NotebookSyncCore {
       photos: keep && d.photos.isEmpty
           ? existing.photos
           : [
-              for (final pid in d.photos)
+              for (final pid in incomingPhotos)
                 if (had[pid] != null) had[pid]! else if (await (await notebook.photoFile(pid)).exists()) NbPhoto(id: pid),
             ],
       files: existing?.files ?? const [],
-      private: kind == SyncKind.share ? d.private : (existing?.private ?? d.private),
+      draft: draftIn != null,
+      private: draftIn != null || (kind == SyncKind.share ? d.private : (existing?.private ?? d.private)),
       props: (kind == SyncKind.share ? d.props : null) ?? existing?.props ?? const {},
     );
     _rec(id, _items[id]?.path ?? '', '', saved.rev, extra: extra);
@@ -879,6 +894,16 @@ class NotebookSyncCore {
     _sharedBooks = null;
     if (!await folder.reachable()) throw const FileSystemException("Can't reach the folder");
     await notebook.reload();
+    final recovery = notebook is NotebookRecovery ? notebook as NotebookRecovery : null;
+    var reservations = (entries: <String>{}, notebooks: <String>{}, attachments: <String>{});
+    if (recovery != null) {
+      try {
+        reservations = await recovery.heldSyncIds();
+      } on Exception catch (e) {
+        _logError('Notebook sync: could not read held IDs', error: e);
+      }
+    }
+    _heldPhotoIds = reservations.attachments;
     final books = notebook.notebooks;
     final byName = {for (final n in books) n.name: n};
     final cache = <String, (Notebook, NbEntry)>{};
@@ -908,190 +933,225 @@ class NotebookSyncCore {
     // Notes whose id the person took out by hand in this run: never imported as new (see below).
     final held = <String>{};
     for (final id in ids) {
-      if (_stopped.contains(id)) continue;
-      if (open.contains(id)) {
-        conflicts.addAll(_conflicts.where((c) => c.entryId == id));
-        continue;
-      }
-      if (unreadableIds.contains(id) && !outside.containsKey(id)) continue;
-      final c = cache[id];
-      final s = _items[id];
-      final f = outside[id];
-      if (s != null && s.imp != null) {
-        // An imported note moved or renamed outside: it is followed there.
-        if (f != null && f.path != s.path) s.path = f.path;
-        if (c == null) {
-          // Its entry was deleted in Cache: the note stays, without Cache's id, and says `cachesync: off`.
-          if (await notebook.entry(id) != null) continue;
-          await _release(id, s);
-          _items.remove(id);
-          r.released++;
+      try {
+        if (_stopped.contains(id)) continue;
+        if (open.contains(id)) {
+          conflicts.addAll(_conflicts.where((c) => c.entryId == id));
           continue;
         }
-        if (f == null && await _takenOver(id, s)) {
-          // The note is there but the person took Cache's id out of it by hand: the same as Stop syncing. The note says
-          // `cachesync: off` (so it is not imported again, tag or not), the entry stays in Cache, unsynced. When the note
-          // cannot be written, nothing changes and the note is not imported either (no duplicate); the next sync tries again.
-          held.add(s.imp == 'block' ? '${s.path}\u0000${lsBlockKey(s.base.split('\n').first)}' : s.path);
-          try {
-            await _markOff(s);
-          } catch (e) {
-            _logError('Notebook sync: could not mark a note', error: e, detail: s.path);
+        if (unreadableIds.contains(id) && !outside.containsKey(id)) continue;
+        final c = cache[id];
+        final s = _items[id];
+        final f = outside[id];
+        if (c == null && f != null && recovery != null) {
+          if (reservations.entries.contains(id)) {
+            final snapshot = await recovery.heldSyncEntry(id);
+            if (snapshot != null) {
+              final before = _docOf(snapshot.book, snapshot.entry);
+              final incoming = _parseAs(id, f.text, snapshot.book, when: before.when) ?? f.doc;
+              if (s?.base != f.text && _render(incoming) != _render(before)) {
+                await _keepHeldEdit(f, incoming, snapshot.book, byName, r);
+                continue;
+              }
+              // The ordinary delete still publishes its marker on the first
+              // pass. An echo that arrives after that pass stays out of Cache.
+              if (s == null || s.base != f.text) continue;
+            }
+          } else if (reservations.notebooks.isNotEmpty && !byName.containsKey(f.doc.notebook)) {
+            final shared = await _sharedBook(f.doc.notebook);
+            if (shared != null && reservations.notebooks.contains(shared['id'])) {
+              final book = Notebook.fromJson(shared);
+              await _keepHeldEdit(f, _parseAs(id, f.text, book, when: f.doc.when) ?? f.doc, book, byName, r);
+              continue;
+            }
+          }
+        }
+        if (s != null && s.imp != null) {
+          // An imported note moved or renamed outside: it is followed there.
+          if (f != null && f.path != s.path) s.path = f.path;
+          if (c == null) {
+            // Its entry was deleted in Cache: the note stays, without Cache's id, and says `cachesync: off`.
+            if (await notebook.entry(id) != null) continue;
+            await _release(id, s);
+            _items.remove(id);
+            r.released++;
             continue;
           }
-          _items.remove(id);
-          _stopped.add(id);
-          continue;
-        }
-      }
-      final cacheChanged = c != null && (s == null || c.$2.rev != s.rev);
-      final fileChanged = kind != SyncKind.logseqExport && f != null && s != null && f.text != s.base;
-      final missing = kind != SyncKind.logseqExport && f == null && s != null;
-      if (marks.contains(id)) {
-        // A delete marker is a delete made in Cache on some device. The marker and the file's removal are separate files and
-        // can arrive in either order, so a marker with the entry here and nothing changed is the pending delete, file there or not.
-        // Only an edit that raced the delete (here or in the file) keeps the entry; the marker is then removed (the file wins).
-        // An edit already written out here (a phone's own pass runs right after the save, offline too) looks unchanged since the
-        // last sync: the later action wins, by this device's change time against the marker's (near-ties keep the entry). A kept
-        // entry is written out again below (its file is missing, or it is there and travels back) and its notebook stays.
-        if (c != null && !cacheChanged && !fileChanged && await _deleteIsLater(id, s)) {
-          final store = notebook;
-          if (store is PermanentNotebookDeletion) {
-            await (store as PermanentNotebookDeletion).deleteEntryPermanently(id);
-          } else {
-            await store.deleteEntry(id);
+          if (f == null && await _takenOver(id, s)) {
+            // The note is there but the person took Cache's id out of it by hand: the same as Stop syncing. The note says
+            // `cachesync: off` (so it is not imported again, tag or not), the entry stays in Cache, unsynced. When the note
+            // cannot be written, nothing changes and the note is not imported either (no duplicate); the next sync tries again.
+            held.add(s.imp == 'block' ? '${s.path}\u0000${lsBlockKey(s.base.split('\n').first)}' : s.path);
+            try {
+              await _markOff(s);
+            } catch (e) {
+              _logError('Notebook sync: could not mark a note', error: e, detail: s.path);
+              continue;
+            }
+            _items.remove(id);
+            _stopped.add(id);
+            continue;
           }
-          if (f != null) await folder.delete(f.path);
-          _items.remove(id);
-          r.deleted++;
-          r.removedHere++;
-          continue;
         }
-        // Not in the store and the file is there: written again after the delete (no record, or changed against it): read back.
-        if (c != null || (f != null && (s == null || fileChanged) && await notebook.entry(id) == null)) {
-          await _removeMarker(id);
-          marks.remove(id);
+        final cacheChanged = c != null && (s == null || c.$2.rev != s.rev);
+        final fileChanged = kind != SyncKind.logseqExport && f != null && s != null && f.text != s.base;
+        final missing = kind != SyncKind.logseqExport && f == null && s != null;
+        if (marks.contains(id)) {
+          // A delete marker is a delete made in Cache on some device. The marker and the file's removal are separate files and
+          // can arrive in either order, so a marker with the entry here and nothing changed is the pending delete, file there or not.
+          // Only an edit that raced the delete (here or in the file) keeps the entry; the marker is then removed (the file wins).
+          // An edit already written out here (a phone's own pass runs right after the save, offline too) looks unchanged since the
+          // last sync: the later action wins, by this device's change time against the marker's (near-ties keep the entry). A kept
+          // entry is written out again below (its file is missing, or it is there and travels back) and its notebook stays.
+          if (c != null && !cacheChanged && !fileChanged && await _deleteIsLater(id, s)) {
+            final store = notebook;
+            if (store is PermanentNotebookDeletion) {
+              await (store as PermanentNotebookDeletion).deleteEntryPermanently(id);
+            } else {
+              await store.deleteEntry(id);
+            }
+            if (f != null) await folder.delete(f.path);
+            _items.remove(id);
+            r.deleted++;
+            r.removedHere++;
+            continue;
+          }
+          // Not in the store and the file is there: written again after the delete (no record, or changed against it): read back.
+          if (c != null || (f != null && (s == null || fileChanged) && await notebook.entry(id) == null)) {
+            await _removeMarker(id);
+            marks.remove(id);
+          }
         }
-      }
-      if (c != null) {
-        final doc = _docOf(c.$1, c.$2);
-        final text = _renderFor(id, doc);
-        if (s == null && f == null) {
-          _items[id] = _Item(await _write(id, doc, c.$1, text), text, c.$2.rev, ch: _now().millisecondsSinceEpoch);
-          r.written++;
-        } else if (s == null && f != null) {
-          // Both have it and Cache has no record (a folder connected again, or a second device joining).
-          if (f.text != text) {
-            final m = merge3('', text, f.text);
+        if (c != null) {
+          final doc = _docOf(c.$1, c.$2);
+          final text = _renderFor(id, doc);
+          if (s == null && f == null) {
+            _items[id] = _Item(await _write(id, doc, c.$1, text), text, c.$2.rev, ch: _now().millisecondsSinceEpoch);
+            r.written++;
+          } else if (s == null && f != null) {
+            // Both have it and Cache has no record (a folder connected again, or a second device joining).
+            if (f.text != text) {
+              final m = merge3('', text, f.text);
+              if (m.clean) {
+                _items[id] = _Item(await _write(id, doc, c.$1, text), text, c.$2.rev);
+                r.written++;
+              } else {
+                await _keepBoth(id, doc, text, f, c.$1, c.$2.rev, byName, r);
+              }
+            } else {
+              _items[id] = _Item(f.path, f.text, c.$2.rev);
+            }
+          } else if (missing) {
+            // Cache is the source of truth, so its file or block is written back and the entry stays (a share: a file missing
+            // never deletes; only a marker does, above).
+            _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s.extra, local: cacheChanged);
+            r.written++;
+          } else if (cacheChanged && !fileChanged) {
+            _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s?.extra ?? const [], local: true);
+            r.written++;
+          } else if (!cacheChanged && fileChanged) {
+            final saved = await _apply(id, f.doc, byName, text: f.text);
+            _rec(id, f.path, f.text, saved.rev);
+            r.read++;
+          } else if (kind == SyncKind.share && !cacheChanged && !fileChanged && f != null && f.doc.notebook != c.$1.name) {
+            // The notebook was renamed here: its entries' files say so too, so the rename travels with the notebook's synced data.
+            _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s?.extra ?? const []);
+            r.written++;
+          } else if (kind == SyncKind.share && !cacheChanged && !fileChanged && f != null && await _photoArrived(f.doc, c.$2)) {
+            // The text came first and a photo file arrived after it (a share folder fills file by file): the entry's text has not
+            // changed, so it is read again here for the photo. Recorded at the rev it now has, so it is not sent back as an edit.
+            final saved = await _apply(id, f.doc, byName, text: f.text);
+            _rec(id, f.path, f.text, saved.rev);
+            r.read++;
+          } else if (cacheChanged && fileChanged) {
+            final m = merge3(s.base, text, f.text);
             if (m.clean) {
-              _items[id] = _Item(await _write(id, doc, c.$1, text), text, c.$2.rev);
-              r.written++;
+              final mergedDoc = _parseAs(id, m.text, c.$1, when: doc.when);
+              if (mergedDoc == null) {
+                await _keepBoth(id, doc, text, f, c.$1, c.$2.rev, byName, r);
+                continue;
+              }
+              final saved = await _apply(id, mergedDoc, byName);
+              final path = await _write(id, mergedDoc, c.$1, m.text);
+              _rec(id, path, m.text, saved.rev, local: true);
+              r.merged.add(doc.title ?? doc.when);
             } else {
               await _keepBoth(id, doc, text, f, c.$1, c.$2.rev, byName, r);
             }
-          } else {
-            _items[id] = _Item(f.path, f.text, c.$2.rev);
           }
-        } else if (missing) {
-          // Cache is the source of truth, so its file or block is written back and the entry stays (a share: a file missing
-          // never deletes; only a marker does, above).
-          _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s.extra, local: cacheChanged);
-          r.written++;
-        } else if (cacheChanged && !fileChanged) {
-          _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s?.extra ?? const [], local: true);
-          r.written++;
-        } else if (!cacheChanged && fileChanged) {
-          final saved = await _apply(id, f.doc, byName, text: f.text);
-          _rec(id, f.path, f.text, saved.rev);
-          r.read++;
-        } else if (kind == SyncKind.share && !cacheChanged && !fileChanged && f != null && f.doc.notebook != c.$1.name) {
-          // The notebook was renamed here: its entries' files say so too, so the rename travels with the notebook's synced data.
-          _rec(id, await _write(id, doc, c.$1, text), text, c.$2.rev, extra: s?.extra ?? const []);
-          r.written++;
-        } else if (kind == SyncKind.share && !cacheChanged && !fileChanged && f != null && await _photoArrived(f.doc, c.$2)) {
-          // The text came first and a photo file arrived after it (a share folder fills file by file): the entry's text has not
-          // changed, so it is read again here for the photo. Recorded at the rev it now has, so it is not sent back as an edit.
-          final saved = await _apply(id, f.doc, byName, text: f.text);
-          _rec(id, f.path, f.text, saved.rev);
-          r.read++;
-        } else if (cacheChanged && fileChanged) {
-          final m = merge3(s.base, text, f.text);
-          if (m.clean) {
-            final mergedDoc = _parseAs(id, m.text, c.$1, when: doc.when);
-            if (mergedDoc == null) {
-              await _keepBoth(id, doc, text, f, c.$1, c.$2.rev, byName, r);
-              continue;
+        } else if (s != null) {
+          // Not read is not deleted, and not included here is not deleted: an entry that is still in the store was left out of the
+          // read, or is one this device does not send (a draft, or private and not switched on here: another device may have it
+          // switched on), so nothing is removed or written for it this round. Only an entry gone from the store is deleted.
+          final stored = await notebook.entry(id);
+          final home = stored == null ? null : notebook.notebook(stored.notebookId);
+          if (stored != null && home != null) continue;
+          if (f == null || kind == SyncKind.logseqExport) {
+            // Gone from Cache: gone from the folder too (unless only the folder had it, already gone).
+            if (f == null && kind != SyncKind.logseqExport) {
+              _items.remove(id);
+            } else {
+              await _deleteOutside(id);
+              _items.remove(id);
+              r.deleted++;
             }
-            final saved = await _apply(id, mergedDoc, byName);
-            final path = await _write(id, mergedDoc, c.$1, m.text);
-            _rec(id, path, m.text, saved.rev, local: true);
-            r.merged.add(doc.title ?? doc.when);
-          } else {
-            await _keepBoth(id, doc, text, f, c.$1, c.$2.rev, byName, r);
-          }
-        }
-      } else if (s != null) {
-        // Not read is not deleted, and not included here is not deleted: an entry that is still in the store was left out of the
-        // read, or is one this device does not send (a draft, or private and not switched on here: another device may have it
-        // switched on), so nothing is removed or written for it this round. Only an entry gone from the store is deleted.
-        final stored = await notebook.entry(id);
-        final home = stored == null ? null : notebook.notebook(stored.notebookId);
-        if (stored != null && home != null) continue;
-        if (f == null || kind == SyncKind.logseqExport) {
-          // Gone from Cache: gone from the folder too (unless only the folder had it, already gone).
-          if (f == null && kind != SyncKind.logseqExport) {
-            _items.remove(id);
-          } else {
+          } else if (!fileChanged) {
             await _deleteOutside(id);
             _items.remove(id);
             r.deleted++;
+          } else {
+            // Deleted in Cache but changed in the folder: the file wins (an edit outside is newer intent).
+            final saved = await _apply(id, f.doc, byName, text: f.text);
+            _rec(id, f.path, f.text, saved.rev);
+            r.read++;
           }
-        } else if (!fileChanged) {
-          await _deleteOutside(id);
-          _items.remove(id);
-          r.deleted++;
-        } else {
-          // Deleted in Cache but changed in the folder: the file wins (an edit outside is newer intent).
+        } else if (f != null && !_ownFilesOnly) {
+          // A file or block with an id Cache does not know: read as that entry (notebook sync only; in Obsidian and Logseq a
+          // file Cache has no record of is not Cache's).
           final saved = await _apply(id, f.doc, byName, text: f.text);
           _rec(id, f.path, f.text, saved.rev);
           r.read++;
+          r.arrived++;
         }
-      } else if (f != null && !_ownFilesOnly) {
-        // A file or block with an id Cache does not know: read as that entry (notebook sync only; in Obsidian and Logseq a
-        // file Cache has no record of is not Cache's).
-        final saved = await _apply(id, f.doc, byName, text: f.text);
-        _rec(id, f.path, f.text, saved.rev);
-        r.read++;
-        r.arrived++;
+      } on Exception catch (e) {
+        _logError('Notebook sync: could not process an entry', error: e, detail: outside[id]?.path);
       }
     }
     // Notes the person made with the import tag and no id: imported once, and Cache's id written into them.
     for (final u in candidates) {
       if (held.contains(u.kind == 'block' ? '${u.path}\u0000${lsBlockKey(u.text.split('\n').first)}' : u.path)) continue;
-      await _import(u, byName, r);
+      try {
+        await _import(u, byName, r);
+      } on Exception catch (e) {
+        _logError('Notebook sync: could not import a tagged note', error: e, detail: u.path);
+      }
     }
     // New notes and blocks written outside (no id yet): read as new entries, and the id written into them (notebook sync only;
     // Obsidian and Logseq notes the person made are left alone).
     for (final u in _ownFilesOnly ? const <_Unit>[] : newOutside) {
-      if (u.origId != null) {
-        await _conflictCopy(u, byName, r);
-        continue;
+      try {
+        if (u.origId != null) {
+          await _conflictCopy(u, byName, r);
+          continue;
+        }
+        final id = _newId();
+        final saved = await _apply(id, u.doc, byName, text: u.text);
+        final book = notebook.notebook(saved.notebookId) ?? byName[u.doc.notebook]!;
+        final doc = _docOf(book, saved);
+        final text = _render(doc);
+        if (_logseq) {
+          final cur = await folder.readText(u.path) ?? '';
+          final i = cur.indexOf(u.text);
+          if (i >= 0) await folder.writeText(u.path, cur.replaceRange(i, i + u.text.length, text));
+          _items[id] = _Item(u.path, text, saved.rev, extra: doc.extra);
+        } else {
+          _items[id] = _Item(u.path, text, saved.rev, extra: doc.extra);
+          await folder.writeText(u.path, text);
+        }
+        r.read++;
+      } on Exception catch (e) {
+        _logError('Notebook sync: could not import a file', error: e, detail: u.path);
       }
-      final id = _newId();
-      final saved = await _apply(id, u.doc, byName, text: u.text);
-      final book = notebook.notebook(saved.notebookId) ?? byName[u.doc.notebook]!;
-      final doc = _docOf(book, saved);
-      final text = _render(doc);
-      if (_logseq) {
-        final cur = await folder.readText(u.path) ?? '';
-        final i = cur.indexOf(u.text);
-        if (i >= 0) await folder.writeText(u.path, cur.replaceRange(i, i + u.text.length, text));
-        _items[id] = _Item(u.path, text, saved.rev, extra: doc.extra);
-      } else {
-        _items[id] = _Item(u.path, text, saved.rev, extra: doc.extra);
-        await folder.writeText(u.path, text);
-      }
-      r.read++;
     }
     _conflicts = conflicts;
     r.conflicts = conflicts.length;
@@ -1123,6 +1183,39 @@ class NotebookSyncCore {
   static String _derivedId(String a, String b, {String variant = 'a'}) {
     final h = _sha('$a\n$b');
     return '${h.substring(0, 8)}-${h.substring(8, 12)}-4${h.substring(13, 16)}-$variant${h.substring(17, 20)}-${h.substring(20, 32)}';
+  }
+
+  Future<void> _keepHeldEdit(_Unit file, EntryDoc doc, Notebook original, Map<String, Notebook> byName, SyncReport report) async {
+    final copyId = _derivedId(doc.id, file.text, variant: '9');
+    if (await notebook.entry(copyId) != null) return;
+    var book = notebook.notebook(original.id);
+    if (book == null) {
+      final base = '${String.fromCharCodes(original.name.runes.take(50))} (sync edits)';
+      var name = base;
+      var suffix = 2;
+      while (byName[name]?.private != true && notebook.nameTaken(name)) {
+        name = '$base ${suffix++}';
+      }
+      book = byName[name] ?? await notebook.saveNotebook(
+        template: original.template,
+        def: original.def.copyWith(name: name),
+        private: true,
+        map: false,
+      );
+      byName[book.name] = book;
+    }
+    await _makeCopy(copyId, doc, byName, report, draftIn: book, sourceText: file.text);
+    _logError('Notebook sync: kept an incoming edit to a deleted entry as a local draft');
+  }
+
+  Future<bool> _copyIncomingPhoto(String from, String to, {bool preferIncoming = false}) async {
+    if (!preferIncoming && await notebook.copyPhoto(from, to)) return true;
+    final bytes = await folder.readBytes('$_attachments/cache-$from.jpg');
+    if (bytes != null) {
+      await storePhotoBytes(to, bytes);
+      if (await notebook.photoBytes(to) != null) return true;
+    }
+    return preferIncoming && await notebook.copyPhoto(from, to);
   }
 
   /// Both sides changed entry [id] in the same words ([doc] and [text] are this device's, [f] the folder's). The version whose
@@ -1183,17 +1276,12 @@ class NotebookSyncCore {
   }
 
   /// [d] as a new entry [copyId] in its notebook: titled "<title> (other version)", with its own copies of its photos.
-  Future<void> _makeCopy(String copyId, EntryDoc d, Map<String, Notebook> byName, SyncReport r, {String? at}) async {
+  Future<void> _makeCopy(String copyId, EntryDoc d, Map<String, Notebook> byName, SyncReport r, {String? at, Notebook? draftIn, String? sourceText}) async {
     if (_items.containsKey(copyId) || await notebook.entry(copyId) != null) return;
     // A photo belongs to one entry (deleting an entry deletes its photos' files), so the copy gets its own under a new id.
     Future<String?> own(String pid) async {
       final to = _derivedId(pid, copyId, variant: '8');
-      if (await notebook.copyPhoto(pid, to)) return to;
-      final bytes = await folder.readBytes('$_attachments/cache-$pid.jpg');
-      if (bytes != null) {
-        await storePhotoBytes(to, bytes);
-        if (await notebook.photoBytes(to) != null) return to;
-      }
+      if (await _copyIncomingPhoto(pid, to, preferIncoming: draftIn != null)) return to;
       r.photosLeftOut++;
       return null;
     }
@@ -1209,7 +1297,7 @@ class NotebookSyncCore {
       notebook: d.notebook,
       when: d.when,
       title: named,
-      body: d.body,
+      body: draftIn != null && sourceText != null && sourceText.runes.length <= 100000 ? sourceText : d.body,
       place: d.place,
       photos: [for (final p in d.photos) ?await own(p)],
       fields: fields,
@@ -1218,7 +1306,11 @@ class NotebookSyncCore {
       props: d.props,
       template: d.template,
     );
-    final saved = await _apply(copyId, copy, byName);
+    final saved = await _apply(copyId, copy, byName, draftIn: draftIn);
+    if (draftIn != null) {
+      _items.remove(copyId);
+      return;
+    }
     final book = notebook.notebook(saved.notebookId) ?? byName[d.notebook]!;
     final out = _docOf(book, saved);
     final text = _render(out);

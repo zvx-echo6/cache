@@ -6,7 +6,7 @@ pub mod mapdata;
 use cache_tool::{SavedPlace, SavedPlaces};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{collections::HashSet, path::{Path, PathBuf}};
 
 /// An error with one of the core's stable codes (`bad_json`, `not_found`, `io`).
 #[derive(Debug, Clone)]
@@ -42,8 +42,10 @@ pub fn check_coords(lat: f64, lon: f64) -> Result<()> {
 }
 
 /// The saved places of one user.sqlite.
+#[derive(Clone)]
 pub struct UserStore {
     path: PathBuf,
+    notebook_db: Option<PathBuf>,
     /// Opened read-only ([UserStore::read_only]): no table is made, nothing is written, and a missing file or table reads as no
     /// places.
     read_only: bool,
@@ -114,13 +116,41 @@ fn now() -> i64 {
 
 impl UserStore {
     pub fn new(db_path: impl AsRef<Path>) -> UserStore {
-        UserStore { path: db_path.as_ref().to_path_buf(), read_only: false }
+        UserStore { path: db_path.as_ref().to_path_buf(), notebook_db: None, read_only: false }
     }
 
     /// A store that only reads (a second handle that lists the places, such as the car's): its connections are opened
     /// read-only, so it never takes the file's write lock; save and delete answer `unsupported`.
     pub fn read_only(db_path: impl AsRef<Path>) -> UserStore {
-        UserStore { path: db_path.as_ref().to_path_buf(), read_only: true }
+        UserStore { path: db_path.as_ref().to_path_buf(), notebook_db: None, read_only: true }
+    }
+
+    pub fn set_notebook_db(&mut self, db_path: Option<&str>) {
+        self.notebook_db = db_path.map(PathBuf::from);
+    }
+
+    /// Filter an in-flight delete or restore even when this reader cannot replay it (for example a car handle).
+    pub fn pending_place_keys(&self) -> Result<HashSet<String>> {
+        let Some(path) = self.notebook_db.as_ref().filter(|p| p.exists()) else { return Ok(HashSet::new()) };
+        let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        let ready: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='recovery_batches' AND type='table')", [], |r| r.get(0))?;
+        if !ready {
+            return Ok(HashSet::new());
+        }
+        let mut st = c.prepare(
+            "SELECT CASE WHEN json_valid(external) THEN json_extract(external,'$.place.key') END
+             FROM recovery_batches WHERE pending IS NOT NULL AND kind='place'",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+
+    pub fn require_place_ready(&self, key: &str) -> Result<()> {
+        if self.pending_place_keys()?.contains(key) {
+            return Err(Error { code: "busy", message: format!("recovery for saved place {key:?} is still pending") });
+        }
+        Ok(())
     }
 
     fn writable(&self) -> Result<()> {
@@ -155,6 +185,13 @@ impl UserStore {
         if self.read_only && !self.path.exists() {
             return Ok(Vec::new());
         }
+        let pending = match self.pending_place_keys() {
+            Ok(keys) => keys,
+            Err(e) => {
+                eprintln!("cache_user: could not read pending place operations: {}", e.message);
+                HashSet::new()
+            }
+        };
         let c = self.db()?;
         if self.read_only {
             let has: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'places')", [], |r| r.get(0))?;
@@ -164,7 +201,7 @@ impl UserStore {
         }
         let mut st = c.prepare("SELECT key,name,lat,lon,label FROM places ORDER BY created_at, rowid")?;
         let rows = st.query_map([], |r| Ok(SavedPlace { key: r.get(0)?, name: r.get(1)?, lat: r.get(2)?, lon: r.get(3)?, label: r.get(4)? }))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter(|p| !pending.contains(&p.key)).collect())
     }
 
     /// `cs_places_list`: `{"places":[{"key","name","lat","lon","label"?}]}`, oldest first.
@@ -233,17 +270,21 @@ impl UserStore {
         }
         let label = p.label.map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty());
         let c = self.db()?;
+        let pending = self.pending_place_keys()?;
         let key = match p.key {
             Some(k) => {
                 if !valid_key(&k) {
                     return Err(Error::bad(format!("invalid key {k:?}: letters, digits and _ - . : , + only")));
+                }
+                if pending.contains(&k) {
+                    return Err(Error { code: "busy", message: format!("recovery for saved place {k:?} is still pending") });
                 }
                 k
             }
             None => {
                 let base = slug(&name);
                 let (mut k, mut n) = (base.clone(), 2);
-                while c.query_row("SELECT 1 FROM places WHERE key=?1", [&k], |_| Ok(())).optional()?.is_some() {
+                while pending.contains(&k) || c.query_row("SELECT 1 FROM places WHERE key=?1", [&k], |_| Ok(())).optional()?.is_some() {
                     k = format!("{base}-{n}");
                     n += 1;
                 }

@@ -21,6 +21,7 @@ import 'package:cache/settings/app_pin.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:cache/video/token_store.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/notebook_fake.dart';
@@ -69,7 +70,9 @@ class MemFolder implements SyncFolder {
 Templates builtInTemplates() => Templates.parse(File('assets/notebook/templates.json').readAsStringSync(), File('assets/notebook/starters.json').readAsStringSync());
 
 class _Rig {
-  _Rig(this.kind, {this.includePrivate = true, bool ownMedia = false}) : media = ownMedia ? Directory.systemTemp.createTempSync('cache-nbsync-media-') : null {
+  _Rig(this.kind, {this.includePrivate = true, bool ownMedia = false, FakeNotebookBackend? backend})
+      : store = backend ?? FakeNotebookBackend(),
+        media = ownMedia ? Directory.systemTemp.createTempSync('cache-nbsync-media-') : null {
     nb = fakeNotebook(store, media: media);
   }
 
@@ -78,7 +81,7 @@ class _Rig {
 
   final SyncKind kind;
   final bool includePrivate;
-  final FakeNotebookBackend store = FakeNotebookBackend();
+  final FakeNotebookBackend store;
   late final NotebookState nb;
   final MemFolder folder = MemFolder();
   final File state = File('${Directory.systemTemp.createTempSync('cache-nbsync-').path}/state.json');
@@ -92,7 +95,82 @@ class _Rig {
   }
 }
 
+class _HeldBackend extends FakeNotebookBackend {
+  final held = <String, Map<String, dynamic>>{};
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    final id = args['id'];
+    switch (op) {
+      case 'entry_delete':
+        final entry = await super.call('entry', args);
+        final book = await super.call('notebook', {'id': entry['notebook_id']});
+        held[id as String] = {'entry': entry, 'notebook': book};
+      case 'recovery_sync_ids':
+        return {'entries': held.keys.toList(), 'notebooks': [], 'attachments': []};
+      case 'recovery_sync_entry':
+        return held[id] ?? {};
+      case 'entry_save':
+        if (held.containsKey(id)) throw const CacheSearchException('conflict', 'This entry ID is held for recovery');
+    }
+    return super.call(op, args);
+  }
+}
+
 void main() {
+  for (final kind in [SyncKind.share, SyncKind.obsidian, SyncKind.logseq]) {
+    test('${kind.name} skips a held echo and saves a changed version locally while other entries sync', () async {
+      final backend = _HeldBackend();
+      final r = _Rig(kind, backend: backend);
+      addTearDown(() => r.state.parent.deleteSync(recursive: true));
+      final book = await r.journal();
+      const when = '2026-10-27T16:12:00-06:00';
+      final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: when, title: 'Original', body: 'Before edit');
+      await r.engine.run();
+      final path = r.folder.text.entries.singleWhere((e) => e.value.contains('Before edit')).key;
+      final original = r.folder.text[path]!;
+      await r.nb.deleteEntry(entry.id);
+      await r.engine.run();
+
+      r.folder.text[path] = original;
+      await r.engine.run();
+      expect(await r.nb.entries(book.id), isEmpty, reason: 'the unchanged file is an echo of the held entry');
+
+      final edited = original.replaceFirst('Before edit', 'Outside edit');
+      r.folder.text[path] = edited;
+      await r.nb.saveEntry(notebookId: book.id, occurredAt: when, title: 'Other', body: 'Other body');
+      await r.engine.run();
+      await r.engine.run();
+
+      final current = await r.nb.entries(book.id);
+      final draft = current.singleWhere((e) => e.draft);
+      expect(draft.body, contains('Outside edit'));
+      expect(draft.private, isTrue);
+      expect(draft.id, isNot(entry.id));
+      expect(backend.held[entry.id]?['entry']['body'], 'Before edit');
+      expect(r.folder.text[path], contains('Outside edit'));
+      expect(r.folder.text.values.any((t) => t.contains('Other body')), isTrue);
+      expect(r.folder.text.values.where((t) => t.contains('Outside edit')), hasLength(1));
+    });
+  }
+
+  test('an effects read or capture failure does not stop a recovery delete', () async {
+    final backend = _HeldBackend();
+    final media = Directory.systemTemp.createTempSync('nb-effects-failure');
+    addTearDown(() => media.deleteSync(recursive: true));
+    final nb = NotebookState(
+      backend: backend,
+      mediaDir: () async => media,
+      captureRecoveryEffects: (_, _) async => throw const FormatException('Unreadable preference'),
+      applyRecoveryEffect: (_, _) async {},
+    );
+    await nb.start();
+    final entry = await nb.saveEntry(notebookId: nb.journal!.id, occurredAt: '2026-10-27T16:12:00-06:00', title: 'Delete');
+    await nb.deleteEntry(entry.id);
+    expect(await nb.entry(entry.id), isNull);
+    expect(backend.held, contains(entry.id));
+  });
+
   group('three-way merge, word by word', () {
     test('changes to different words are both kept; the same words changed on both sides are a conflict', () {
       const base = 'Swapped six jugs at the shed. Next rotation in April.';

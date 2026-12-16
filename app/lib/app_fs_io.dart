@@ -1,11 +1,13 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 
 import 'app_fs_base.dart';
 import 'files.dart' as files;
+import 'notebook/recovery_preferences.dart';
 import 'platform/app_log.dart';
 import 'platform/backup_scope.dart';
 import 'platform.dart' as plat;
@@ -21,7 +23,7 @@ Future<String> appTempPath() async => (await getTemporaryDirectory()).path;
 
 /// The phone (and desktop) side: today's dart:io code. The roots are found the way the app always found them (the application
 /// support folder; the external-storage folder on Android, else the documents folder), and files are written with files.dart.
-class IoAppFs implements AppFs {
+class IoAppFs implements AppFs, RecoveryPreferenceWriter {
   /// [flagger] and [onIOS] are the tests' stand-ins: the iPhone backup flag (see backup_scope.dart) and whether this is an iPhone.
   IoAppFs({this.supportOverride, this.docsOverride, BackupFlagger? flagger, bool? onIOS})
       : _flagger = (onIOS ?? plat.isIOS) ? (flagger ?? const ChannelBackupFlagger()) : null;
@@ -32,6 +34,36 @@ class IoAppFs implements AppFs {
   /// iPhone only: a write that replaces a file drops its backup-exclusion flag, so a file that is not on the backup allow-list is
   /// flagged again after the write. A flag that fails is logged and never fails the write.
   final BackupFlagger? _flagger;
+  final Map<String, String?> _settingsBase = {};
+
+  bool _settingsFile(AppRoot root, String path) => root == AppRoot.support && recoveryPreferencesFiles.contains(path);
+
+  void _writeText(AppRoot root, String path, String full, String text) {
+    final file = File(full);
+    if (_settingsFile(root, path) && _settingsBase.containsKey(path)) {
+      final before = decodeRecoveryPreferences(_settingsBase[path]);
+      final next = decodeRecoveryPreferences(text);
+      files.updateStringAtomicSync(file, (current) => jsonEncode(mergeRecoveryPreferences(
+        path, before, next, decodeRecoveryPreferences(current),
+      )));
+      _settingsBase[path] = text;
+    } else {
+      files.writeStringAtomicSync(file, text);
+    }
+  }
+
+  @override
+  void writeRecoveryEffect(String path, Map<String, dynamic> inMemory, void Function(Map<String, dynamic>) edit) {
+    final root = _support ?? (throw StateError('The support folder has not been opened'));
+    final file = File(_join(root, path));
+    files.updateStringAtomicSync(file, (current) {
+      final json = current == null ? <String, dynamic>{} : (jsonDecode(current) as Map).cast<String, dynamic>();
+      edit(json);
+      return jsonEncode(json);
+    });
+    _settingsBase[path] = jsonEncode(inMemory);
+    if (_flagger != null) unawaited(_flagAfter(AppRoot.support, path, file.path));
+  }
 
   Future<void> _flagAfter(AppRoot root, String path, String full) async {
     final f = _flagger;
@@ -67,8 +99,11 @@ class IoAppFs implements AppFs {
   Future<String?> readString(AppRoot root, String path) async {
     final f = File(await _path(root, path));
     try {
-      return f.readAsStringSync();
+      final text = f.readAsStringSync();
+      if (_settingsFile(root, path)) _settingsBase[path] = text;
+      return text;
     } on PathNotFoundException {
+      if (_settingsFile(root, path)) _settingsBase[path] = null;
       return null;
     }
   }
@@ -76,13 +111,19 @@ class IoAppFs implements AppFs {
   @override
   Future<Uint8List?> readBytes(AppRoot root, String path) async {
     final f = File(await _path(root, path));
-    return f.existsSync() ? f.readAsBytesSync() : null;
+    final data = f.existsSync() ? f.readAsBytesSync() : null;
+    if (_settingsFile(root, path)) _settingsBase[path] = data == null ? null : utf8.decode(data, allowMalformed: true);
+    return data;
   }
 
   @override
   Future<void> writeStringAtomic(AppRoot root, String path, String text) async {
     final full = await _path(root, path);
-    await files.writeStringAtomic(File(full), text);
+    if (_settingsFile(root, path)) {
+      _writeText(root, path, full, text);
+    } else {
+      await files.writeStringAtomic(File(full), text);
+    }
     await _flagAfter(root, path, full);
   }
 
@@ -123,7 +164,7 @@ class IoAppFs implements AppFs {
     final dir = _resolved(root);
     if (dir == null) throw StateError('The ${root.name} folder has not been used yet');
     final full = _join(dir, path);
-    files.writeStringAtomicSync(File(full), text);
+    _writeText(root, path, full, text);
     if (_flagger != null) unawaited(_flagAfter(root, path, full));
   }
 

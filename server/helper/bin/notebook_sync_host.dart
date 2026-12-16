@@ -267,6 +267,7 @@ class NotebookSyncHost {
 const Set<String> kNotebookReadOps = {
   'notebooks', 'notebook', 'entries', 'entry', 'search', 'pins', 'source_rows',
   'recovery_list', 'recovery_place_keys', 'recovery_effects', 'recovery_ack_effect',
+  'recovery_sync_ids', 'recovery_sync_entry',
   'recovery_purge', 'recovery_purge_expired', 'recovery_purge_all',
 };
 
@@ -296,6 +297,15 @@ class NotebookRecoveryHost implements OpHandler {
     return (jsonDecode(file.readAsStringSync()) as Map).cast<String, dynamic>();
   }
 
+  Map<String, dynamic>? _readForCapture(String name) {
+    try {
+      return _read(name);
+    } catch (e) {
+      log?.call('notebook recovery: could not read $name (${e.runtimeType})');
+      return null;
+    }
+  }
+
   void _write(String name, Map<String, dynamic> json) {
     writeStringAtomicSync(File('${support.path}/$name'), jsonEncode(json));
     fileChanged?.call(name);
@@ -303,14 +313,15 @@ class NotebookRecoveryHost implements OpHandler {
 
   Map<String, dynamic> prepare(String op, Map<String, dynamic> args) {
     if (!_recoveryDeletes.contains(op)) return args;
-    replay();
+    replayAfterCommit();
     final id = args['id'];
     if (id is! String) return args;
-    final prefs = _read('preferences.json');
-    final retention = DeletedItemRetention.read(prefs[DeletedItemRetention.preferenceKey]);
+    final prefs = _readForCapture('preferences.json');
+    final retention = DeletedItemRetention.read(prefs?[DeletedItemRetention.preferenceKey]);
     Map<String, dynamic>? effects;
     if (op == 'notebook_delete') {
-      effects = captureNotebookShortcuts(_read('layout.json'), id);
+      final layout = _readForCapture('layout.json');
+      if (layout != null) effects = captureNotebookShortcuts(layout, id);
     } else {
       String? key = op == 'place_delete' ? id : null;
       if (op == 'entry_delete') {
@@ -323,10 +334,15 @@ class NotebookRecoveryHost implements OpHandler {
           }
         } on CacheSearchException catch (e) {
           // A retry can find the original batch even after the entry is gone.
-          if (e.code != 'not_found') rethrow;
+          if (e.code != 'not_found') log?.call('notebook recovery: could not capture saved-place preferences: $e');
+        } catch (e) {
+          log?.call('notebook recovery: could not capture saved-place preferences: $e');
         }
       }
-      if (key != null) effects = capturePlacePreferences(prefs, _read(kPlaceAlertsFile), key);
+      if (key != null) {
+        effects = capturePlacePreferences(prefs ?? {}, _readForCapture(kPlaceAlertsFile) ?? {}, key);
+        if (prefs == null) effects['watched'] = null;
+      }
     }
     return {
       ...args,
@@ -337,22 +353,30 @@ class NotebookRecoveryHost implements OpHandler {
 
   void replay() {
     final result = dispatch('recovery_effects', const {});
+    final failed = <(Object?, Object?)>{};
     for (final effect in result['effects'] as List) {
       final row = effect as Map;
       final payload = row['payload'] as Map;
       final restore = row['action'] == 'restore';
-      if (payload['notebook_id'] is String) {
-        final layout = _read('layout.json');
-        if (applyNotebookShortcuts(layout, payload, restore)) _write('layout.json', layout);
+      final target = (payload['place_key'], payload['notebook_id']);
+      if (failed.contains(target)) continue;
+      try {
+        if (payload['notebook_id'] is String) {
+          final layout = _read('layout.json');
+          if (applyNotebookShortcuts(layout, payload, restore)) _write('layout.json', layout);
+        }
+        if (payload['place_key'] is String) {
+          final prefs = _read('preferences.json');
+          applyPlaceWatch(prefs, payload, restore);
+          _write('preferences.json', prefs);
+          final alerts = _read(kPlaceAlertsFile);
+          if (applyPlaceAlert(alerts, payload, restore)) _write(kPlaceAlertsFile, alerts);
+        }
+        dispatch('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
+      } catch (e) {
+        failed.add(target);
+        log?.call('notebook recovery: preference write will retry: $e');
       }
-      if (payload['place_key'] is String) {
-        final prefs = _read('preferences.json');
-        final alerts = _read(kPlaceAlertsFile);
-        applyPlaceWatch(prefs, payload, restore);
-        _write('preferences.json', prefs);
-        if (applyPlaceAlert(alerts, payload, restore)) _write(kPlaceAlertsFile, alerts);
-      }
-      dispatch('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
     }
   }
 

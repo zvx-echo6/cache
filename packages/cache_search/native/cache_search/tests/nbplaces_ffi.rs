@@ -323,12 +323,33 @@ fn recovery_replays_a_pending_saved_place_delete_before_reconciliation() {
     let place = h.nb_ok("entry_save", json!({"notebook_id":book, "occurred_at":NOW,
         "title":"Workshop", "body":"Keep the notes", "place":{"lat":42.1,"lon":-115.2}}));
     let user = rusqlite::Connection::open(h.t.0.join("user.sqlite")).unwrap();
-    user.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON places BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    user.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON places WHEN OLD.key='workshop' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
     assert_eq!(h.nb("entry_delete", json!({"id":place["id"],"effects":{"place_key":"workshop","watched":true}})).unwrap_err()["code"], "io");
     let notebook = rusqlite::Connection::open(h.t.0.join("notebook/notebook.sqlite")).unwrap();
     let (batch, pending): (String, String) = notebook.query_row("SELECT id,pending FROM recovery_batches", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(pending, "delete");
     assert_eq!(user.query_row("SELECT count(*) FROM places", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    h.reopen();
+    assert_eq!(h.places()["places"], json!([]));
+    assert_eq!(h.nb_ok("entries", json!({"notebook_id":book}))["entries"], json!([]));
+    assert_eq!(h.nb_ok("recovery_list", json!({}))["batches"][0]["id"], batch);
+    assert_eq!(h.nb("place_delete", json!({"id":"workshop"})).unwrap_err()["code"], "busy");
+    let car_cfg = json!({"sources":[],"user":{
+        "db_path":h.t.0.join("user.sqlite"),"read_only":true,
+        "notebook_db_path":h.t.0.join("notebook/notebook.sqlite"),
+    }});
+    let car = unsafe { cs_open(cstr(&car_cfg.to_string()).as_ptr()) };
+    assert!(!car.is_null());
+    let car_places = take(unsafe { cs_places_list(car) });
+    unsafe { cs_close(car) };
+    assert_eq!(serde_json::from_str::<Value>(&car_places.unwrap()).unwrap()["places"], json!([]));
+    let mut ask = cache_user::UserStore::new(h.t.0.join("user.sqlite"));
+    ask.set_notebook_db(Some(h.t.0.join("notebook/notebook.sqlite").to_str().unwrap()));
+    assert!(cache_tool::SavedPlaces::resolve(&ask, "workshop").is_none());
+    h.place_save(json!({"key":"home","name":"Home","lat":42.3,"lon":-115.3}));
+    assert_eq!(h.places()["places"][0]["key"], "home");
+    let other = h.nb_ok("place_delete", json!({"id":"home"}));
+    h.nb_ok("recovery_purge", json!({"id":other["batch"]["id"]}));
     user.execute_batch("DROP TRIGGER interrupt;").unwrap();
     h.reopen();
     assert_eq!(h.places()["places"], json!([]));
@@ -341,6 +362,42 @@ fn recovery_replays_a_pending_saved_place_delete_before_reconciliation() {
     assert_eq!(h.nb_ok("entry", json!({"id":place["id"]})), place);
     assert_eq!(h.places()["places"][0]["key"], "workshop");
     assert_eq!(h.nb_ok("recovery_list", json!({}))["batches"], json!([]));
+}
+
+#[test]
+fn reconciliation_failure_does_not_block_notebook_calls() {
+    let mut h = H::open("failed-reconciliation");
+    h.place_save(json!({"key":"home","name":"Home","lat":42.3,"lon":-115.3}));
+    let user = rusqlite::Connection::open(h.t.0.join("user.sqlite")).unwrap();
+    user.execute_batch("UPDATE places SET name='Stale'; CREATE TRIGGER interrupt BEFORE UPDATE ON places
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    h.reopen();
+    let book = h.nb_ok("notebook_save", json!({"template":"notes","def":{"name":"Independent notes","fields":[]}}));
+    let entry = h.nb_ok("entry_save", json!({"notebook_id":book["id"],"occurred_at":NOW,"title":"Independent"}));
+    h.nb_ok("entry_delete", json!({"id":entry["id"]}));
+    assert_eq!(h.places()["places"][0]["name"], "Stale");
+    user.execute_batch("DROP TRIGGER interrupt;").unwrap();
+    assert_eq!(h.places()["places"][0]["name"], "Home");
+}
+
+#[test]
+fn places_notebook_with_a_recreated_layer_merges_held_shapes_and_remaining_entries() {
+    let h = H::open("recovery-merge-layer");
+    let imported = h.nb_ok("import", json!({"path":fixture("rally-points.geojson"),"now":NOW}));
+    let book = &imported["notebook"]["id"];
+    let entries = h.nb_ok("entries", json!({"notebook_id":book}));
+    let first = h.nb_ok("entry_delete", json!({"id":entries["entries"][0]["id"]}));
+    let whole = h.nb_ok("notebook_delete", json!({"id":book}));
+    h.nb_ok("recovery_restore", json!({"id":first["batch"]["id"]}));
+    let layers = || h.ok(unsafe { cs_userlayers_list(h.h) });
+    assert_eq!(layers()["layers"][0]["points"], 1);
+    assert_eq!(layers()["layers"][0]["lines"], 0);
+    h.nb_ok("recovery_restore", json!({"id":whole["batch"]["id"]}));
+    let merged = layers();
+    assert_eq!(merged["layers"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["layers"][0]["points"], 2);
+    assert_eq!(merged["layers"][0]["lines"], 1);
+    assert_eq!(merged["layers"][0]["areas"], 1);
 }
 
 #[test]

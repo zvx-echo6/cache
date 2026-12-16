@@ -116,7 +116,7 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
           duration: const Duration(seconds: 6),
           persist: false, // a snack bar with an action would otherwise stay until dismissed
           content: Text('Saved to ${widget.log.name}'),
-          action: SnackBarAction(label: 'Undo', onPressed: () => widget.notebook.deleteEntry(saved.id)),
+          action: SnackBarAction(label: 'Undo', onPressed: () => widget.notebook.deleteEntryPermanently(saved.id)),
         ));
       }
     } catch (e) {

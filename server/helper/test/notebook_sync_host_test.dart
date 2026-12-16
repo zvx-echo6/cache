@@ -196,6 +196,7 @@ void main() {
       ..writeAsStringSync(jsonEncode({
         'deletedItemRetentionDays': 7,
         'weatherWatch': {'format': 1, 'here': false, 'regions': ['Idaho'], 'places': ['cabin', 'home']},
+        'seenSavedPlaces': [],
       }));
     final alerts = File('${support.path}/place_alerts.json')
       ..writeAsStringSync(jsonEncode({'place:cabin': {'mode': 'off'}}));
@@ -235,6 +236,30 @@ void main() {
     expect(jsonDecode(prefs.readAsStringSync()), containsPair('seenSavedPlaces', ['place:cabin']));
     expect((jsonDecode(prefs.readAsStringSync()) as Map)['weatherWatch']['places'], ['cabin', 'home']);
     expect(jsonDecode(alerts.readAsStringSync()), {'place:cabin': {'mode': 'off'}});
+  });
+
+  test('invalid files and a failed replay do not prevent a host delete', () {
+    for (final file in ['layout.json', 'preferences.json', 'place_alerts.json']) {
+      File('${support.path}/$file').writeAsStringSync('invalid JSON');
+    }
+    final log = <String>[];
+    final ops = <String>[];
+    final host = NotebookRecoveryHost(support: support, log: log.add, dispatch: (op, args) {
+      ops.add(op);
+      if (op == 'recovery_effects') throw const FileSystemException('replay is unavailable');
+      expect(args['retention_days'], 30);
+      if (op == 'place_delete') {
+        expect(args['effects'], {'place_key': 'cabin', 'watched': null, 'alert_rule': null});
+      } else {
+        expect(args['effects'], isNull);
+      }
+      return {'deleted': args['id']};
+    });
+    expect(host.handle('placeDelete', {'key': 'cabin'}), {'deleted': 'cabin'});
+    expect(host.call('notebook_delete', {'id': 'book'}), {'deleted': 'book'});
+    expect(ops, containsAll(['place_delete', 'notebook_delete']));
+    expect(log.any((line) => line.contains('replay is unavailable')), isTrue);
+    expect(log.any((line) => line.contains('place_alerts.json')), isTrue);
   });
 
   test('recovery adapters reload after live changes and only those changes trigger sharing', () async {

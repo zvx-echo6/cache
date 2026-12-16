@@ -6,6 +6,7 @@ import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
 
 import '../app_fs.dart';
+import '../notebook/recovery_preferences.dart';
 import '../weather/alert_preferences.dart';
 import 'retention.dart';
 
@@ -77,24 +78,20 @@ class AppSettings extends ChangeNotifier {
   bool get carVoiceCardDone => _carVoiceCardDone;
 
   DeletedItemRetention get deletedItemRetention => _deletedItemRetention;
+  bool _preferencesReadable = false;
 
   /// Confirm the write before exposing a new deletion policy to callers.
   Future<void> setDeletedItemRetention(DeletedItemRetention value) async {
     if (value == _deletedItemRetention) return;
     final fs = _fs ?? (throw StateError('Preferences have not been opened'));
-    final text = await fs.readString(AppRoot.support, _name);
-    Map<String, dynamic> current = _json();
-    if (text != null) {
-      try {
-        final decoded = jsonDecode(text);
-        if (decoded is Map<String, dynamic>) current = decoded;
-      } on FormatException {
-        // _read preserved the unreadable file.
-      }
+    final text = jsonEncode(_json(retention: value));
+    if (kIsWeb) {
+      await fs.writeStringAtomic(AppRoot.support, _name, text);
+    } else {
+      fs.writeStringAtomicSync(AppRoot.support, _name, text);
     }
-    current[DeletedItemRetention.preferenceKey] = value.days;
-    await fs.writeStringAtomic(AppRoot.support, _name, jsonEncode(current));
     _deletedItemRetention = value;
+    _preferencesReadable = true;
     notifyListeners();
   }
 
@@ -186,6 +183,7 @@ class AppSettings extends ChangeNotifier {
       final fs = _fs!;
       final bytes = await fs.readBytes(AppRoot.support, _name);
       if (bytes == null) {
+        _preferencesReadable = true;
         _deletedItemRetention = DeletedItemRetention.defaultValue;
         _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
         return;
@@ -196,6 +194,7 @@ class AppSettings extends ChangeNotifier {
         j = (jsonDecode(utf8.decode(bytes)) as Map).cast<String, dynamic>();
         _settingsEnd(parsing, DiagnosticOutcome.succeeded);
       } catch (e) {
+        _preferencesReadable = false;
         _deletedItemRetention = DeletedItemRetention.defaultValue;
         _settingsFailure(parsing, e);
         _settingsFailure(span, e);
@@ -206,6 +205,7 @@ class AppSettings extends ChangeNotifier {
         } catch (e) { _settingsFailure(preservation, e); }
         return;
       }
+      _preferencesReadable = true;
       var parseFailures = 0;
       void each(void Function() read) {
         try {
@@ -268,7 +268,7 @@ class AppSettings extends ChangeNotifier {
 
   static List<String> _strings(Object? v) => v is List ? [for (final e in v) if (e is String && e.isNotEmpty) e] : <String>[];
 
-  Map<String, dynamic> _json() => {
+  Map<String, dynamic> _json({DeletedItemRetention? retention}) => {
         ..._other,
         'popUpFor': _popUpFor.name,
         if (_toldNoPopUps) 'toldNoPopUps': true,
@@ -278,7 +278,7 @@ class AppSettings extends ChangeNotifier {
         'webSearchOn': _webSearchOn,
         if (_carSeen) 'carSeen': true,
         if (_carVoiceCardDone) 'carVoiceCardDone': true,
-        DeletedItemRetention.preferenceKey: _deletedItemRetention.days,
+        DeletedItemRetention.preferenceKey: (retention ?? _deletedItemRetention).days,
         'liveSourcesOn': _liveOn.toList()..sort(),
         'watchedPlaces': _watched.toList()..sort(),
         'weatherWatch': {
@@ -303,6 +303,7 @@ class AppSettings extends ChangeNotifier {
         final fs = _fs;
         if (fs == null) { _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
         fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode(_json()));
+        _preferencesReadable = true;
       } catch (e) { _settingsFailure(span, e); }
       _settingsEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
@@ -438,6 +439,26 @@ class AppSettings extends ChangeNotifier {
     if (next.length == _watched.length) return;
     _watched = next;
     _save();
+  }
+
+  bool? recoveryWatch(String key) => _preferencesReadable ? _watched.contains('place:$key') : null;
+
+  /// The device replays this through the same state used by its other saves.
+  /// A failed write propagates so the recovery effect stays in the queue.
+  void applyRecoveryWatch(String key, {required bool watched}) {
+    final fs = _fs ?? (throw StateError('Preferences have not been opened'));
+    if (!_preferencesReadable) throw StateError('Preferences could not be read');
+    final id = 'place:$key';
+    _watched = watched ? {..._watched, id} : ({..._watched}..remove(id));
+    _seenPlaces?.add(id);
+    if (fs is RecoveryPreferenceWriter) {
+      (fs as RecoveryPreferenceWriter).writeRecoveryEffect(_name, _json(),
+        (json) => applyPlaceWatch(json, {'place_key': key, 'watched': watched}, true));
+    } else {
+      fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode(_json()));
+    }
+    _preferencesReadable = true;
+    notifyListeners();
   }
 
   /// The catalogue address from Advanced; null or empty puts the default back.

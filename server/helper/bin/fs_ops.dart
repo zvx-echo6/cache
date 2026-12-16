@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/temporary_file.dart';
+import '../../../app/lib/notebook/recovery_preferences.dart';
 import 'package:cache_files/temporary_cleanup.dart';
 import 'line_protocol.dart';
 
@@ -82,6 +83,8 @@ class FsOps implements OpHandler {
           throw const CacheSearchException('bad_path', 'fs.write needs "bytes" or "string"');
         }
         final dest = _target(root, rel, mustExist: false);
+        final mergeSettings = identical(root, support) && rel.length == 1 &&
+            recoveryPreferencesFiles.contains(rel.single) && a.containsKey('settingsBase');
         _io(() {
           dest.parent.createSync(recursive: true);
           _checkInside(root, dest.parent.path); // the parents just made are confined too
@@ -91,10 +94,16 @@ class FsOps implements OpHandler {
           final writer = TemporaryFile.acquireSync(dest);
           final tmp = writer.file;
           try {
+            final saved = mergeSettings
+                ? utf8.encode(jsonEncode(mergeRecoveryPreferences(rel.single,
+                    decodeRecoveryPreferences(a['settingsBase'] as String?),
+                    decodeRecoveryPreferences(utf8.decode(bytes)),
+                    decodeRecoveryPreferences(dest.existsSync() ? dest.readAsStringSync() : null))))
+                : bytes;
             writer.recoverLegacy('.${dest.uri.pathSegments.last}.', '.tmp', pidToken: true);
             final h = tmp.openSync(mode: FileMode.write);
             try {
-              h.writeFromSync(bytes);
+              h.writeFromSync(saved);
               h.flushSync();
             } finally {
               h.closeSync();
@@ -171,6 +180,7 @@ class FsOps implements OpHandler {
         throw CacheSearchException('internal', 'Unknown call $op');
     }
   }
+
 
   Object? _rename(Directory root, Map<String, dynamic> a) {
     final from = _segments(a['from']);

@@ -30,6 +30,18 @@ class DeletedNotebookBatch {
 mixin NotebookRecovery {
   Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args);
 
+  Future<({Set<String> entries, Set<String> notebooks, Set<String> attachments})> heldSyncIds() async {
+    final ids = await recoveryCall('recovery_sync_ids', const {});
+    Set<String> getIds(String key) => (ids[key] as List? ?? const []).cast<String>().toSet();
+    return (entries: getIds('entries'), notebooks: getIds('notebooks'), attachments: getIds('attachments'));
+  }
+
+  Future<({Notebook book, NbEntry entry})?> heldSyncEntry(String id) async {
+    final row = await recoveryCall('recovery_sync_entry', {'id': id});
+    if (row['entry'] is! Map) return null;
+    return (book: Notebook.fromJson(row['notebook'] as Map), entry: NbEntry.fromJson(row['entry'] as Map));
+  }
+
   Future<DeletedNotebookBatch> deleteEntryToBatch(String id) => _deleteToBatch('entry_delete', id);
   Future<DeletedNotebookBatch> deleteNotebookToBatch(String id) => _deleteToBatch('notebook_delete', id);
   Future<DeletedNotebookBatch> deleteSavedPlaceToBatch(String key) => _deleteToBatch('place_delete', key);

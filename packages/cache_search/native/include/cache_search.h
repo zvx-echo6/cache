@@ -646,6 +646,11 @@ char *cs_place_delete(cs_handle *h, const char *key);
  *   "entry_delete"    {"id","retention_days"?,"effects"?}   {"deleted":"<id>","entries":1,"batch":batch}
  *   "place_delete"    {"id":place_key,"retention_days"?,"effects"?}   {"deleted":place_key,"entries":n,"batch":batch}
  *   "recovery_list"   {}                                 {"batches":[batch...]} newest first
+ *   "recovery_place_keys" {}                            {"keys":[place_key...]} for held saved places
+ *   "recovery_effects" {}                               {"effects":[{"id":batch_id,"action":"delete"|"restore","payload":object}...]}
+ *   "recovery_ack_effect" {"id":batch_id,"action"}         {"acknowledged":bool}, after the caller durably saves the effect
+ *   "recovery_sync_ids" {}                              IDs reserved by recovery in the entries, notebooks and attachments lists
+ *   "recovery_sync_entry" {"id":entry_id}                {entry,notebook} snapshot for comparing an incoming file, or {}
  *   "recovery_restore" {"id":batch_id}                   {"restored":batch,"effects":object|null}
  *   "recovery_purge"  {"id":batch_id}                    {"purged":n,"files_pending":n}
  *   "recovery_purge_all" / "recovery_purge_expired" {}     same result, for all held or all due

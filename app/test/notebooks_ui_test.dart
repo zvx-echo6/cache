@@ -141,6 +141,8 @@ void main() {
     await tester.tap(find.text('Undo'));
     await tester.pumpAndSettle();
     expect(r.store.entries.length, 1);
+    expect(r.store.calls, contains('entry_delete_permanent'));
+    expect(r.store.calls, isNot(contains('entry_delete')));
   });
 
   testWidgets('a log\'s screen: Last done, Due again, entries by month; overdue on the shelf in words', (tester) async {

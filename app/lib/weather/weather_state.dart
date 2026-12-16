@@ -1696,7 +1696,10 @@ class WeatherState extends ChangeNotifier {
     final key = p.key;
     if (p.kind != PlaceKind.saved || key == null) return;
     await (deleteSavedPlace ?? core.deleteSavedPlace)(key);
-    if (deleteSavedPlace == null) settings.forgetWatched([p.id]);
+    if (deleteSavedPlace == null) {
+      settings.forgetWatched([p.id]);
+      await placeAlerts?.forget(p.id);
+    }
     notifyListeners();
     onPlacesChanged?.call();
   }

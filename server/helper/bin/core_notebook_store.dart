@@ -170,6 +170,13 @@ class CoreNotebookStore with NotebookRecovery implements NotebookStore, Permanen
   @override
   Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args) async {
     switch (op) {
+      case 'recovery_sync_ids':
+        try {
+          return await call(op, args);
+        } on CacheSearchException catch (e) {
+          if (e.code == 'unsupported') return {};
+          rethrow;
+        }
       case 'entry_delete':
       case 'notebook_delete':
       case 'place_delete':

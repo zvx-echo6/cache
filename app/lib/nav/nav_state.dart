@@ -77,8 +77,9 @@ class PlaceSaved extends NavEvent {
 
 /// A saved place was removed from its place card (the app stops watching it).
 class PlaceRemoved extends NavEvent {
-  const PlaceRemoved(this.key);
+  const PlaceRemoved(this.key, {this.recoveryManaged = false});
   final String key;
+  final bool recoveryManaged;
 }
 
 /// Something outside the map (the assistant's navigation.start) wants the Maps tab on screen.
@@ -745,7 +746,7 @@ class NavState extends ChangeNotifier {
   Future<void> removePlace(SavedPlaceRecord s) async {
     try {
       await (deleteSavedPlace ?? backend.deletePlace)(s.key);
-      _events.add(PlaceRemoved(s.key));
+      _events.add(PlaceRemoved(s.key, recoveryManaged: deleteSavedPlace != null));
     } catch (_) {
       _events.add(const NavNotice('Could not remove the place'));
     }

@@ -223,6 +223,39 @@ pub(crate) fn list(c: &Connection) -> Result<Value> {
     Ok(json!({"batches": batches}))
 }
 
+pub(crate) fn sync_ids(c: &Connection) -> Result<Value> {
+    Ok(json!({
+        "entries": ids_of(c, "SELECT DISTINCT id FROM recovery_entries", &[])?,
+        "notebooks": ids_of(c, "SELECT DISTINCT n.id FROM recovery_notebooks n JOIN recovery_batches b ON n.batch_id=b.id WHERE b.kind='notebook'", &[])?,
+        "attachments": ids_of(c, "SELECT DISTINCT id FROM recovery_attachments", &[])?,
+    }))
+}
+
+/// Only sync calls this, to distinguish a stale echo from a changed version.
+pub(crate) fn sync_entry(c: &Connection, args: &Value) -> Result<Value> {
+    check_keys(args, &["id"])?;
+    let id = str_arg(args, "id")?;
+    let batch: Option<String> = c.query_row(
+        "SELECT batch_id FROM recovery_entries WHERE id=?1 ORDER BY rowid DESC LIMIT 1", [id], |r| r.get(0),
+    ).optional()?;
+    let Some(batch) = batch else { return Ok(json!({})) };
+    let notebook = c.query_row(
+        "SELECT id,template,def_json,private,map,template_ref,created FROM recovery_notebooks WHERE batch_id=?1",
+        [&batch], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?,
+        )),
+    )?;
+    let entry = entry_json_for_batch(c, id, Some(&batch))?;
+    let def: Value = serde_json::from_str(&notebook.2)?;
+    Ok(json!({
+        "entry": entry, "notebook": {
+            "id":notebook.0, "template":notebook.1, "def":def, "private":notebook.3, "map":notebook.4,
+            "template_ref":notebook.5, "created":notebook.6, "saved_places":saved_places_id(c)?.as_deref() == Some(notebook.0.as_str()),
+        },
+    }))
+}
+
 pub(crate) fn place_keys(c: &Connection) -> Result<Value> {
     let keys = ids_of(c,
         "SELECT DISTINCT json_extract(external,'$.place.key') FROM recovery_batches WHERE kind='place'",
@@ -231,13 +264,14 @@ pub(crate) fn place_keys(c: &Connection) -> Result<Value> {
     Ok(json!({"keys": keys}))
 }
 
-pub(crate) fn pending(c: &Connection) -> Result<Vec<(String, String, Value)>> {
+pub(crate) fn pending(c: &Connection) -> Result<Vec<(String, String, String)>> {
     let mut stmt = c.prepare("SELECT id,pending,external FROM recovery_batches WHERE pending IS NOT NULL ORDER BY rowid")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
-    rows.map(|row| {
-        let (id, op, payload) = row?;
-        Ok((id, op, serde_json::from_str(&payload)?))
-    }).collect()
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn pending_layer_deletes(c: &Connection) -> Result<Vec<String>> {
+    ids_of(c, "SELECT object_id FROM recovery_batches WHERE kind='notebook' AND pending='delete'", &[])
 }
 
 pub(crate) fn deleted_external(c: &Connection, id: &str) -> Result<()> {
@@ -257,7 +291,7 @@ pub(crate) fn prepare_restore(c: &mut Connection, media: &Path, id: &str) -> Res
     if pending.is_some() {
         return Err(Error { code: "busy", message: "this recovery operation is still being completed".into() });
     }
-    check_restore(&tx, media, id, &batch)?;
+    check_restore(&tx, media, id)?;
     if external.is_some() {
         tx.execute("UPDATE recovery_batches SET pending='restore' WHERE id=?1", [id])?;
     }
@@ -269,12 +303,12 @@ fn parent(c: &Connection, id: &str) -> Result<Option<(String, String)>> {
     Ok(c.query_row("SELECT id,def_json FROM recovery_notebooks WHERE batch_id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
-fn check_restore(c: &Connection, media: &Path, id: &str, batch: &Value) -> Result<()> {
+fn check_restore(c: &Connection, media: &Path, id: &str) -> Result<()> {
     if let Some((book, def)) = parent(c, id)? {
         let current = load_notebook(c, &book)?;
         if let Some(current) = current {
             let original_created: i64 = c.query_row("SELECT created FROM recovery_notebooks WHERE batch_id=?1", [id], |r| r.get(0))?;
-            if batch["kind"] == "notebook" || current.created != original_created {
+            if current.created != original_created {
                 return Err(Error::conflict("the original notebook ID is already in use"));
             }
         } else {
@@ -328,21 +362,22 @@ pub(crate) fn restore(
     if pending.as_deref() != Some("restore") && batch["expires_at"].as_i64().unwrap_or_default() <= now_ms() {
         return Err(Error { code: "expired", message: "the recovery deadline has passed".into() });
     }
-    check_restore(&tx, media, id, &batch)?;
+    check_restore(&tx, media, id)?;
     if let Some((book, _)) = parent(&tx, id)? {
         if load_notebook(&tx, &book)?.is_none() {
             tx.execute(&format!("INSERT INTO notebooks({BOOK}) SELECT {BOOK} FROM recovery_notebooks WHERE batch_id=?1"), [id])?;
-            tx.execute("INSERT OR IGNORE INTO meta(key,value) SELECT key,value FROM recovery_migrations WHERE batch_id=?1", [id])?;
         }
+        tx.execute("INSERT OR IGNORE INTO meta(key,value) SELECT key,value FROM recovery_migrations WHERE batch_id=?1", [id])?;
     }
     tx.execute(&format!("INSERT INTO entries({ENTRY}) SELECT {ENTRY} FROM recovery_entries WHERE batch_id=?1"), [id])?;
-    if batch["kind"] != "notebook" && batch["private"] == true {
-        tx.execute("UPDATE entries SET private=1 WHERE id IN (SELECT id FROM recovery_entries WHERE batch_id=?1)
-                    AND notebook_id IN (SELECT id FROM notebooks WHERE private=0)", [id])?;
-    }
     tx.execute(&format!("INSERT INTO attachments({ATTACHMENT}) SELECT {ATTACHMENT} FROM recovery_attachments WHERE batch_id=?1"), [id])?;
     if batch["kind"] == "notebook" {
-        tx.execute(&format!("INSERT INTO source_rows({SOURCE}) SELECT {SOURCE} FROM recovery_sources WHERE batch_id=?1"), [id])?;
+        tx.execute(
+            &format!("INSERT INTO source_rows({SOURCE}) SELECT {SOURCE} FROM recovery_sources WHERE batch_id=?1
+                ON CONFLICT(notebook_id,key) DO UPDATE SET state=excluded.state,base=excluded.base
+                WHERE source_rows.state='deleted' AND EXISTS(SELECT 1 FROM entries WHERE id=excluded.entry_id)"),
+            [id],
+        )?;
     } else {
         tx.execute(
             &format!("INSERT INTO source_rows({SOURCE}) SELECT {SOURCE} FROM recovery_sources WHERE batch_id=?1
@@ -354,10 +389,10 @@ pub(crate) fn restore(
         index_entry(&tx, &entry)?;
     }
     let effects: Option<String> = tx.query_row("SELECT effects FROM recovery_batches WHERE id=?1", [id], |r| r.get(0))?;
+    erase(&tx, id)?;
     if let Some(effects) = &effects {
         tx.execute("INSERT INTO recovery_effects VALUES(?1,'restore',?2)", params![id, effects])?;
     }
-    erase(&tx, id)?;
     finish_external()?;
     tx.commit()?;
     let effects = effects.map(|s| serde_json::from_str::<Value>(&s)).transpose()?;
@@ -365,7 +400,7 @@ pub(crate) fn restore(
 }
 
 fn erase(c: &Connection, id: &str) -> Result<()> {
-    for table in ["recovery_notebooks", "recovery_entries", "recovery_attachments", "recovery_sources", "recovery_migrations", "recovery_files"] {
+    for table in ["recovery_notebooks", "recovery_entries", "recovery_attachments", "recovery_sources", "recovery_migrations", "recovery_files", "recovery_effects"] {
         c.execute(&format!("DELETE FROM {table} WHERE batch_id=?1"), [id])?;
     }
     c.execute("DELETE FROM recovery_batches WHERE id=?1", [id])?;

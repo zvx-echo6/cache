@@ -126,21 +126,47 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   Future<void> _replayRecoveryEffects() async {
     final apply = applyRecoveryEffect;
     if (apply == null) return;
-    final result = await backend.call('recovery_effects');
-    for (final effect in result['effects'] as List) {
-      final row = effect as Map;
-      await apply(row['payload'] as Map, row['action'] == 'restore');
-      await backend.call('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
+    try {
+      final result = await backend.call('recovery_effects');
+      final failed = <(Object?, Object?)>{};
+      for (final effect in result['effects'] as List) {
+        final row = effect as Map;
+        final payload = row['payload'] as Map;
+        final target = (payload['place_key'], payload['notebook_id']);
+        if (failed.contains(target)) continue;
+        try {
+          await apply(payload, row['action'] == 'restore');
+          await backend.call('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
+        } catch (e) {
+          failed.add(target);
+          logError('Notebook recovery preferences will retry', error: e);
+        }
+      }
+    } catch (e) {
+      logError('Notebook recovery preferences could not be read', error: e);
     }
   }
 
   @override
   Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args) {
+    if (op == 'recovery_sync_ids') {
+      return backend.call(op, args).onError<CacheSearchException>((e, _) {
+        if (e.code == 'unsupported') return {};
+        throw e;
+      });
+    }
     const deletes = {'entry_delete', 'notebook_delete', 'place_delete'};
     if (!deletes.contains(op) && op != 'recovery_restore') return backend.call(op, args);
     return _serializeRecovery(() => _change(() async {
       await _replayRecoveryEffects();
-      final effects = deletes.contains(op) ? await captureRecoveryEffects?.call(op, args['id'] as String) : null;
+      Map<String, dynamic>? effects;
+      if (deletes.contains(op)) {
+        try {
+          effects = await captureRecoveryEffects?.call(op, args['id'] as String);
+        } catch (e) {
+          logError('Notebook recovery could not capture preferences', error: e);
+        }
+      }
       final choice = deletes.contains(op) ? retention?.call() : null;
       final result = await backend.call(op, {
         ...args,

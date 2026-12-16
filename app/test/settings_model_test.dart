@@ -95,6 +95,49 @@ void main() {
     expect(again.watchedSavedPlaces, {'new'});
   });
 
+  test('saving other settings carries the recovered watch state and retention', () async {
+    final s = await open();
+    s.setWatched('place:cabin', true);
+    s.applyRecoveryWatch('cabin', watched: false);
+    final retention = s.setDeletedItemRetention(DeletedItemRetention.week);
+    s.setWebSearchOn(true);
+    await retention;
+    expect((await open()).watchedSavedPlaces, isEmpty);
+    s.applyRecoveryWatch('cabin', watched: true);
+    s.setRegionWatched('Idaho', true);
+    final restarted = await open();
+    expect(restarted.watchedSavedPlaces, {'cabin'});
+    expect(restarted.watchedRegions, {'Idaho'});
+    expect(restarted.webSearchOn, isTrue);
+    expect(restarted.deletedItemRetention, DeletedItemRetention.week);
+  });
+
+  test('a foreground recovery and a stale background save preserve both changes', () async {
+    final foreground = await open();
+    foreground.setWatched('place:cabin', true);
+    final staleBackground = await open();
+    foreground.applyRecoveryWatch('cabin', watched: false);
+    staleBackground.setWebSearchOn(true);
+
+    final restarted = await open();
+    expect(restarted.webSearchOn, isTrue);
+    expect(restarted.watchedSavedPlaces, isEmpty);
+
+    foreground.applyRecoveryWatch('cabin', watched: true);
+    restarted.setRegionWatched('Idaho', true);
+    final afterRestore = await open();
+    expect(afterRestore.watchedSavedPlaces, {'cabin'});
+    expect(afterRestore.watchedRegions, {'Idaho'});
+    expect(afterRestore.webSearchOn, isTrue);
+
+    final unaware = await open();
+    final otherDeviceState = await open();
+    unaware.setWatched('place:cabin', false);
+    otherDeviceState.applyRecoveryWatch('cabin', watched: true);
+    unaware.applyRecoveryWatch('cabin', watched: false);
+    expect((await open()).watchedSavedPlaces, isEmpty, reason: 'replay explicitly updates the key even when the local value matches');
+  });
+
   test('the defaults: serious alerts pop up, quiet 10 PM to 6 AM, updates always on mobile data, downloads off, web search off', () async {
     final s = await open();
     expect(s.popUpFor, PopUpFor.serious);

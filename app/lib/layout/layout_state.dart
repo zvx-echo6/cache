@@ -5,6 +5,8 @@ import 'package:cache_search/cache_search.dart' show MapPlace;
 import 'package:flutter/foundation.dart';
 
 import '../app_fs.dart';
+import '../notebook/recovery_preferences.dart';
+import '../platform/app_log.dart';
 import 'modules.dart';
 
 /// The blocks Home can show.
@@ -294,16 +296,21 @@ class LayoutState extends ChangeNotifier {
   void _save() {
     notifyListeners();
     try {
-      final fs = _fs;
-      if (fs == null) return;
-      fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode({
+      if (_fs != null) _writeLayout();
+    } catch (_) {}
+  }
+
+  Map<String, dynamic> _layoutJson() => {
         'pinned': [for (final m in _pinned) m.name],
         if (_modulesOn != null) 'modulesOn': [for (final o in _modulesOn!) o.name],
         'blocks': [for (final b in _order) b.name],
         'off': [for (final b in _off) b.name],
         'shortcuts': [for (final s in _shortcuts) s.toJson()],
-      }));
-    } catch (_) {}
+      };
+
+  void _writeLayout() {
+    final fs = _fs ?? (throw StateError('Layout has not been opened'));
+    fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode(_layoutJson()));
   }
 
   // ---- settings from a linked device ---------------------------------------------------------------------
@@ -312,6 +319,32 @@ class LayoutState extends ChangeNotifier {
   List<String> get pinnedNames => [for (final m in _pinned) m.name];
   Map<String, Object?> get blocksJson => {'order': [for (final b in _order) b.name], 'off': [for (final b in _off) b.name]..sort()};
   List<Map<String, dynamic>> get shortcutsJson => [for (final s in _shortcuts) s.toJson()];
+
+  Map<String, dynamic>? recoveryShortcuts(String notebookId) {
+    if (_groupsReadFailed != false) {
+      logError('Notebook recovery could not capture Home shortcuts from layout.json');
+      return null;
+    }
+    return captureNotebookShortcuts({'shortcuts': shortcutsJson}, notebookId);
+  }
+
+  void applyRecoveryShortcuts(Map payload, {required bool restore}) {
+    if (_groupsReadFailed != false) throw StateError('Home shortcuts could not be read');
+    final json = <String, dynamic>{'shortcuts': shortcutsJson};
+    if (applyNotebookShortcuts(json, payload, restore)) {
+      _shortcuts
+        ..clear()
+        ..addAll([for (final row in json['shortcuts'] as List) ?Shortcut.fromJson(row)]);
+    }
+    final fs = _fs;
+    if (fs is RecoveryPreferenceWriter) {
+      (fs as RecoveryPreferenceWriter).writeRecoveryEffect(_name, _layoutJson(),
+        (current) => applyNotebookShortcuts(current, payload, restore));
+    } else {
+      _writeLayout();
+    }
+    notifyListeners();
+  }
 
   /// The bar as a linked device has it; modules this version does not know are left out.
   void applyPinned(Object? names) {

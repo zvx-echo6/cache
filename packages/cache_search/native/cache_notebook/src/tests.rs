@@ -368,8 +368,47 @@ fn recovery_restores_one_entry_into_a_missing_parent_without_its_siblings() {
     call(&nb, "recovery_restore", json!({"id":first["id"]}));
     assert_eq!(call(&nb, "entry", json!({"id":one["id"]})), one);
     assert_eq!(err(&nb, "entry", json!({"id":two["id"]})).code, "not_found");
-    assert_eq!(err(&nb, "recovery_restore", json!({"id":whole["id"]})).code, "conflict");
-    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([whole]));
+    add(&nb, book["id"].as_str().unwrap(), when, json!({}));
+    call(&nb, "recovery_restore", json!({"id":whole["id"]}));
+    assert_eq!(call(&nb, "entry", json!({"id":one["id"]})), one);
+    assert_eq!(call(&nb, "entry", json!({"id":two["id"]})), two);
+    assert_eq!(call(&nb, "entries", json!({"notebook_id":book["id"]}))["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+}
+
+#[test]
+fn restore_keeps_the_entries_own_private_flag_and_its_latest_effect() {
+    let (nb, _tmp) = notebook("recovery-own-private");
+    let book = call(&nb, "notebook_save", json!({"template":"notes","private":true,"def":{"name":"Private notes","fields":[]}}));
+    let entry = add(&nb, book["id"].as_str().unwrap(), "2026-10-27T16:12:00-06:00", json!({}));
+    assert_eq!(entry["private"], true);
+    let deleted = call(&nb, "entry_delete", json!({"id":entry["id"],"effects":{"place_key":"home","watched":false}}));
+    call(&nb, "notebook_save", json!({"id":book["id"],"private":false,"def":book["def"]}));
+    call(&nb, "recovery_restore", json!({"id":deleted["batch"]["id"]}));
+    assert_eq!(call(&nb, "entry", json!({"id":entry["id"]}))["private"], false);
+    assert_eq!(call(&nb, "recovery_effects", json!({}))["effects"], json!([
+        {"id":deleted["batch"]["id"],"action":"restore","payload":{"place_key":"home","watched":false}}
+    ]));
+    call(&nb, "recovery_ack_effect", json!({"id":deleted["batch"]["id"],"action":"restore"}));
+    let again = call(&nb, "entry_delete", json!({"id":entry["id"],"effects":{"place_key":"home","watched":false}}));
+    call(&nb, "recovery_purge", json!({"id":again["batch"]["id"]}));
+    assert_eq!(call(&nb, "recovery_effects", json!({}))["effects"], json!([]));
+}
+
+#[test]
+fn sqlite_full_during_delete_preserves_the_entry_and_its_search_row() {
+    let (nb, _tmp) = notebook("recovery-disk-full");
+    let book = journal_id(&nb);
+    let original = call(&nb, "entry_save", json!({"id":"large","notebook_id":book,
+        "occurred_at":"2026-10-27T16:12:00-06:00","title":"Important record","body":"Record ".repeat(13000)}));
+    nb.with_conn(|c| {
+        let pages: i64 = c.pragma_query_value(None, "page_count", |r| r.get(0))?;
+        c.pragma_update(None, "max_page_count", pages)?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(err(&nb, "entry_delete", json!({"id":"large"})).code, "no_space");
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([]));
+    assert_eq!(call(&nb, "search", json!({"query":"important"}))["hits"][0]["entry"], original);
 }
 
 #[test]
@@ -384,6 +423,9 @@ fn recovery_preserves_media_and_refuses_missing_files_and_expired_batches() {
     let original = call(&nb, "entry_save", args.clone());
     let batch = call(&nb, "entry_delete", json!({"id":"original"}))["batch"].clone();
     assert!(batch["bytes"].as_u64().unwrap() >= 13);
+    assert_eq!(call(&nb, "recovery_sync_ids", json!({}))["attachments"], json!(["attachment"]));
+    assert_eq!(call(&nb, "recovery_sync_entry", json!({"id":"original"}))["entry"], original);
+    assert_eq!(err(&nb, "entry", json!({"id":"original"})).code, "not_found");
     assert_eq!(err(&nb, "entry_save", args).code, "conflict");
     std::fs::remove_file(&file).unwrap();
     assert_eq!(err(&nb, "recovery_restore", json!({"id":batch["id"]})).code, "conflict");
