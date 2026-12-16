@@ -26,7 +26,7 @@ class AssistantPage extends StatelessWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Delete all conversations?'),
-        content: const Text('Every saved chat is removed from this device. This cannot be undone.'),
+        content: const Text('This permanently deletes every saved chat on this device, including recently deleted chats.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           TextButton(
@@ -37,8 +37,12 @@ class AssistantPage extends StatelessWidget {
       ),
     );
     if (ok != true || !context.mounted) return;
-    deps.chat.deleteAllConversations();
-    say(context, 'All conversations deleted');
+    try {
+      await deps.chat.deleteAllConversations();
+      if (context.mounted) say(context, 'All conversations deleted');
+    } catch (_) {
+      if (context.mounted) say(context, 'Could not delete conversations');
+    }
   }
 
   /// A reported answer's row: the chat it came from, shown in Ask (a chat that was deleted since says so).

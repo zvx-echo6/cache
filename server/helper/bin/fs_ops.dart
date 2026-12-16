@@ -58,6 +58,7 @@ class FsOps implements OpHandler {
     final root = _root(a['root']);
     if (op == 'fs.rename') return _rename(root, a);
     final rel = _segments(a['path']);
+    _checkHistoryPath(root, rel);
     switch (op) {
       case 'fs.read':
         final f = _target(root, rel, needFile: true);
@@ -125,6 +126,7 @@ class FsOps implements OpHandler {
           final out = <Map<String, Object?>>[];
           for (final e in d.listSync(followLinks: false)) {
             final name = e.uri.pathSegments.where((s) => s.isNotEmpty).last;
+            if (identical(root, support) && rel.isEmpty && _isHistoryName(name)) continue;
             if (name.endsWith('.cache-write-lock') || name.endsWith('.cache-pending')) continue;
             var isDir = e is Directory;
             if (e is Link) {
@@ -185,6 +187,8 @@ class FsOps implements OpHandler {
   Object? _rename(Directory root, Map<String, dynamic> a) {
     final from = _segments(a['from']);
     final to = _segments(a['to']);
+    _checkHistoryPath(root, from);
+    _checkHistoryPath(root, to);
     if (from.isEmpty || to.isEmpty) throw const CacheSearchException('bad_path', 'The root itself cannot be renamed');
     final src = _join(root, from);
     final dst = _join(root, to);
@@ -230,6 +234,14 @@ class FsOps implements OpHandler {
 
   String _join(Directory root, List<String> rel) => rel.isEmpty ? root.path : '${root.path}/${rel.join('/')}';
 
+  static bool _isHistoryName(String name) => (Platform.isWindows ? name.toLowerCase() : name) == 'history';
+
+  void _checkHistoryPath(Directory root, List<String> rel) {
+    if (identical(root, support) && rel.isNotEmpty && _isHistoryName(rel.first)) {
+      throw const CacheSearchException('bad_path', 'Conversation files are accessible through Ask history');
+    }
+  }
+
   /// The real location must be inside the real root (symlinks resolved): for the target if it exists, else for its nearest
   /// existing ancestor.
   void _checkInside(Directory root, String path) {
@@ -250,6 +262,17 @@ class FsOps implements OpHandler {
     final prefix = realRoot.endsWith(sep) ? realRoot : '$realRoot$sep';
     final inside = same(real, realRoot) || (Platform.isWindows ? real.toLowerCase().startsWith(prefix.toLowerCase()) : real.startsWith(prefix));
     if (!inside) throw const CacheSearchException('bad_path', 'The path is outside the folder');
+    // Generic file operations must not bypass history visibility through an alias.
+    final history = Directory('${support.path}/history');
+    if (history.existsSync()) {
+      final privatePath = _io(history.resolveSymbolicLinksSync);
+      final privatePrefix = '$privatePath$sep';
+      final insideHistory = same(real, privatePath) ||
+          (Platform.isWindows ? real.toLowerCase().startsWith(privatePrefix.toLowerCase()) : real.startsWith(privatePrefix));
+      if (insideHistory) {
+        throw const CacheSearchException('bad_path', 'Conversation files are accessible through Ask history');
+      }
+    }
   }
 
   FileSystemEntity _entity(Directory root, List<String> rel) {

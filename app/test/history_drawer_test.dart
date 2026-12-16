@@ -192,7 +192,7 @@ void main() {
       expect(store.list().length, 1);
     });
 
-    testWidgets('delete without undo removes the chat for good', (tester) async {
+    testWidgets('the six-second Undo closes while the chat stays held', (tester) async {
       final id = seed('Snake bite', DateTime(2026, 10, 26, 8), text: 'bite?');
       await openDrawer(tester);
       await tester.longPress(find.text('Snake bite'));
@@ -203,7 +203,12 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 10)); // the snack bar times out
       await tester.pumpAndSettle();
+      expect(find.text('Chat deleted'), findsNothing);
       expect(store.messages(id), isEmpty);
+      final held = store.listDeletedConversations().single;
+      expect(held.id, id);
+      expect(await chat.restoreDeletedConversation(id, held.operationId), isTrue);
+      expect(store.messages(id).single.content, 'bite?');
     });
 
     // Owner-approved (build 53): every chat delete asks "Delete this chat?" first. Chats never sync (no chats kind in Sharing), so no synced line.

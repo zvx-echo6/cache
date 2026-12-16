@@ -70,6 +70,23 @@ void main() {
     expect((top.single as Map)['name'], 'bin.dat');
   });
 
+  test('history files are accessible only through the history operations', () {
+    final history = Directory('${support.path}/history')..createSync();
+    final chat = File('${history.path}/c1.json')..writeAsStringSync('held transcript');
+    expect(codeOf(() => fs.handle('fs.readString', {'root': 'support', 'path': './history/c1.json'})), 'bad_path');
+    expect(codeOf(() => fs.handle('fs.list', {'root': 'support', 'path': 'history'})), 'bad_path');
+    expect(fs.handle('fs.list', {'root': 'support', 'path': ''}), isEmpty);
+    expect(codeOf(() => fs.handle('fs.rename', {'root': 'support', 'from': 'history', 'to': 'moved'})), 'bad_path');
+    expect(codeOf(() => fs.handle('fs.delete', {'root': 'support', 'path': 'history', 'recursive': true})), 'bad_path');
+    if (!Platform.isWindows) {
+      Link('${support.path}/alias').createSync(history.path);
+      expect(codeOf(() => fs.handle('fs.read', {'root': 'support', 'path': 'alias/c1.json'})), 'bad_path');
+      expect(codeOf(() => fs.handle('fs.write', {'root': 'support', 'path': 'alias/c2.json', 'string': 'new'})), 'bad_path');
+      expect(fs.handle('fs.list', {'root': 'support', 'path': ''}), isEmpty);
+    }
+    expect(chat.readAsStringSync(), 'held transcript');
+  });
+
   test('a stale tab saves its changes without undoing recovery in any settings file', () {
     Map<String, dynamic> save(String file, Map before, Map host, Map tab) {
       File('${support.path}/$file').writeAsStringSync(jsonEncode(host));

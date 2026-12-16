@@ -11,7 +11,11 @@ class FakeServer implements CoreTransport {
   final List<int> gone = [];
   final List<String> calls = [];
   int rev = 0;
+  int floor = 0;
   bool down = false;
+  bool blockSync = false;
+  Completer<void>? syncGate;
+  static const _stale = CacheSearchException('history_stale', 'stale chat');
 
   /// An error to throw for an op (by name) instead of doing it, and the `since` of the last sync.
   final Map<String, Object> fails = {};
@@ -32,47 +36,96 @@ class FakeServer implements CoreTransport {
       return c;
     }
 
+    Map<String, dynamic> live() {
+      final c = convs[a['id']];
+      if (c == null || c['deleted'] == true || c['generation'] != a['generation']) throw _stale;
+      return c;
+    }
+
     switch (op) {
+      case 'history.ping':
+        return null;
       case 'history.sync':
         final since = a['since'] as int;
-        return {
+        final full = since == 0 || since < floor;
+        final reply = {
           'rev': rev,
-          'conversations': [for (final c in convs.values) if ((c['rev'] as int) > since) c],
-          'gone': gone,
+          'full': full,
+          'conversations': [
+            for (final c in convs.values)
+              if ((full || (c['rev'] as int) > since) && c['deleted'] != true) Map.of(c),
+          ],
+          'held': [
+            for (final c in convs.values)
+              if ((full || (c['rev'] as int) > since) && c['deleted'] == true) Map.of(c['summary'] as Map),
+          ],
+          'gone': List.of(gone),
         };
+        if (blockSync) await (syncGate = Completer<void>()).future;
+        return reply;
       case 'history.create':
         final c = Map<String, dynamic>.from(a['conversation'] as Map);
-        convs.putIfAbsent(c['id'] as int, () => save({...c, 'deleted': false, 'numbering': null, 'messages': <Map<String, dynamic>>[]}));
+        final id = c['id'] as int;
+        if (gone.contains(id) || convs[id]?['deleted'] == true || convs[id]?['generation'] != null) throw _stale;
+        convs.putIfAbsent(id, () => save({...c, 'deleted': false, 'numbering': null, 'messages': <Map<String, dynamic>>[]}));
         return null;
       case 'history.update':
-        final c = convs[a['id']];
-        if (c == null) return false;
+        final c = live();
         c.addAll((a['fields'] as Map).cast<String, dynamic>());
         save(c);
         return true;
       case 'history.addMessage':
-        final c = convs[a['id']];
-        if (c == null) return false;
+        final c = live();
         (c['messages'] as List).add(Map<String, dynamic>.from(a['message'] as Map));
         c['updated'] = a['updated'];
         if (a['model'] != null) c['model'] = a['model'];
         save(c);
         return true;
+      case 'history.delete':
+        final c = live();
+        const now = 1000;
+        final summary = {
+          'id': c['id'],
+          'title': c['title'],
+          'operationId': a['operationId'],
+          'deletedAt': now,
+          'expiresAt': now + Duration.millisecondsPerDay * 7,
+          'bytes': 128,
+        };
+        save(c..addAll({'deleted': true, 'summary': summary}));
+        return summary;
+      case 'history.restore':
+        final c = convs[a['id']];
+        if (c == null || c['deleted'] != true || (c['summary'] as Map)['operationId'] != a['operationId']) return null;
+        return Map.of(save(c..addAll({'deleted': false, 'generation': a['operationId']})..remove('summary')));
       case 'history.purge':
         final c = convs[a['id']];
-        if (c == null || c['deleted'] != true) return false;
+        if (c == null || c['deleted'] != true || (c['summary'] as Map)['operationId'] != a['operationId']) return false;
         convs.remove(a['id']);
         gone.add(a['id'] as int);
         rev++;
         return true;
+      case 'history.deleteAll':
+      case 'history.purgeAll':
+        final ids = [
+          for (final entry in convs.entries)
+            if (op == 'history.deleteAll' || entry.value['deleted'] == true) entry.key,
+        ];
+        for (final id in ids) {
+          convs.remove(id);
+          gone.add(id);
+          rev++;
+        }
+        return ids.length;
       default:
         return null;
     }
   }
 }
 
-Future<ServerConversationStore> tab(FakeServer s, {void Function()? onChanged, List<String>? log}) =>
-    ServerConversationStore.open(s, poll: null, onChanged: onChanged, log: log?.add ?? (_) {}, retryDelay: const Duration(milliseconds: 5));
+Future<ServerConversationStore> tab(FakeServer s, {void Function()? onChanged, void Function(int)? onInvalidated, List<String>? log}) =>
+    ServerConversationStore.open(s, poll: null, onChanged: onChanged, onInvalidated: onInvalidated,
+        log: log?.add ?? (_) {}, retryDelay: const Duration(milliseconds: 5));
 
 Future<void> say(ServerConversationStore st, int id, String q) async {
   st.addMessage(id, role: 'user', content: q, message: {'role': 'user', 'content': q});
@@ -122,24 +175,139 @@ void main() {
     expect(b.get(c.id)!.pinned, isTrue);
     expect(told, 2);
 
-    a.delete(c.id);
-    await a.flush();
+    final first = (await a.delete(c.id))!;
     await b.refresh();
     expect(b.list(), isEmpty);
-    a.undelete(c.id);
-    await a.flush();
+    expect(b.listDeletedConversations().single.title, 'Mine');
+    expect(b.conversationCountForWipe, 1);
+    expect(await a.restoreDeletedConversation(c.id, first.operationId), isTrue);
     await b.refresh();
     expect(b.list().single.id, c.id);
 
     await b.refresh();
     expect(told, 4, reason: 'a refresh that finds nothing new tells nobody');
 
-    a.delete(c.id);
-    a.purge(c.id);
-    await a.flush();
+    final second = (await a.delete(c.id))!;
+    expect(await a.purgeDeletedConversation(c.id, first.operationId), isFalse);
+    expect(await a.purgeDeletedConversation(c.id, second.operationId), isTrue);
     await b.refresh();
     expect(b.get(c.id), isNull);
     expect(b.list(), isEmpty);
+  });
+
+  test('a stale tab loses its transcript and generation, even if it missed the deletion', () async {
+    final server = FakeServer();
+    final a = await tab(server);
+    final invalidated = <int>[];
+    final b = await tab(server, onInvalidated: invalidated.add);
+    final c = a.create(title: 'Retained', voice: true);
+    await say(a, c.id, 'stored transcript');
+    await a.flush();
+    await b.refresh();
+    expect(b.messages(c.id).single.content, 'stored transcript');
+    final held = (await a.delete(c.id))!;
+    expect(await a.restoreDeletedConversation(c.id, held.operationId), isTrue);
+    b.rename(c.id, 'Stale rename');
+    await b.flush();
+    await b.refresh();
+    expect(invalidated, [c.id]);
+    expect(b.get(c.id)!.title, 'Retained');
+    expect(b.get(c.id)!.voice, isTrue);
+    expect(b.messages(c.id).single.content, 'stored transcript');
+    b.rename(c.id, 'Fresh rename');
+    await b.flush();
+    expect(server.convs[c.id]!['title'], 'Fresh rename');
+  });
+
+  test('full refresh clears old absent chats when their tombstones roll off', () async {
+    final server = FakeServer();
+    final a = await tab(server);
+    final invalidated = <int>[];
+    final b = await tab(server, onInvalidated: invalidated.add);
+    final removed = a.create(title: 'Removed');
+    await say(a, removed.id, 'hidden transcript');
+    final kept = a.create(title: 'Kept');
+    await a.flush();
+    await b.refresh();
+    final held = (await a.delete(removed.id))!;
+    await a.purgeDeletedConversation(removed.id, held.operationId);
+    server.gone.clear();
+    server.floor = ++server.rev;
+    await b.refresh();
+    expect(invalidated, [removed.id]);
+    expect(b.list().single.id, kept.id);
+    expect(b.messages(removed.id), isEmpty);
+    expect(b.search('hidden'), isEmpty);
+  });
+
+  test('a delayed sync cannot put a just-deleted transcript back into the tab', () async {
+    final server = FakeServer();
+    final a = await tab(server);
+    final c = a.create(title: 'Held');
+    await say(a, c.id, 'transcript');
+    await a.flush();
+    server.blockSync = true;
+    final refreshing = a.refresh();
+    final held = (await a.delete(c.id))!;
+    server.blockSync = false;
+    server.syncGate!.complete();
+    await refreshing;
+    expect(a.messages(c.id), isEmpty);
+    expect(a.listDeletedConversations().single.operationId, held.operationId);
+    await a.refresh();
+    expect(a.listDeletedConversations().single.operationId, held.operationId);
+  });
+
+  test('a delayed live snapshot cannot undo invalidation after a stale write', () async {
+    final server = FakeServer();
+    final a = await tab(server);
+    final c = a.create(title: 'Live');
+    await a.flush();
+    final b = await tab(server);
+    final visible = <bool>[];
+    b.onChanged = () => visible.add(b.get(c.id) != null);
+    a.rename(c.id, 'Older snapshot');
+    await a.flush();
+    server.blockSync = true;
+    final refreshing = b.refresh();
+    await a.delete(c.id);
+    b.rename(c.id, 'Stale write');
+    await b.flush();
+    expect(b.get(c.id), isNull);
+    server.blockSync = false;
+    server.syncGate!.complete();
+    await refreshing;
+    await b.refresh();
+    expect(visible, isNotEmpty);
+    expect(visible, everyElement(isFalse));
+    expect(b.listDeletedConversations().single.id, c.id);
+  });
+
+  test('a failed host delete keeps the original visible', () async {
+    final server = FakeServer();
+    final a = await tab(server);
+    final c = a.create(title: 'Kept');
+    await a.flush();
+    server.fails['history.delete'] = const CacheSearchException('io_error', 'disk full');
+    await expectLater(a.delete(c.id), throwsA(isA<CacheSearchException>()));
+    expect(a.list().single.id, c.id);
+    expect(a.listDeletedConversations(), isEmpty);
+  });
+
+  test('permanent wipe removes held-only history and refreshes both tabs', () async {
+    final server = FakeServer();
+    final a = await tab(server);
+    final b = await tab(server);
+    final c = a.create(title: 'Held');
+    await a.flush();
+    final held = (await a.delete(c.id))!;
+    await b.refresh();
+    expect(b.conversationCountForWipe, 1);
+    await b.deleteAll();
+    expect(b.conversationCountForWipe, 0);
+    await a.refresh();
+    expect(a.conversationCountForWipe, 0);
+    expect(await a.restoreDeletedConversation(c.id, held.operationId), isFalse);
   });
 
   test('a tab does not hear its own writes back as news', () async {

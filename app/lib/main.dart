@@ -1661,7 +1661,7 @@ class _CacheAppState extends State<CacheApp> {
       // The phone's maps rest while the phone's window is not on its screen (platform/phone_window.dart).
       unawaited(phoneWindow.start());
     }
-    _openHistory();
+    unawaited(_openHistory(settingsRead));
   }
 
   /// The car screen's link to the phone's guidance (Android Auto; CarPlay in an iPhone build made with it).
@@ -1814,10 +1814,31 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   /// The conversations live in the app's private storage.
-  Future<void> _openHistory() async {
+  Future<void> _openHistory(Future<void> settingsRead) async {
+    if (!plat.isWeb) {
+      try {
+        await settingsRead;
+      } catch (e) {
+        logError('Chat history could not load the retention preference', error: e);
+      }
+    }
+    if (!mounted) return;
     try {
-      _store = await openHistoryStore(onChanged: () => chat.historyRevision.value++);
-      chat.attachStore(_store!);
+      final store = await openHistoryStore(
+        onChanged: () {
+          if (mounted) chat.historyRevision.value++;
+        },
+        onInvalidated: (id) {
+          if (mounted) chat.historyInvalidated(id);
+        },
+        retention: () => settings.deletedItemRetention,
+      );
+      if (!mounted) {
+        store.close();
+        return;
+      }
+      _store = store;
+      chat.attachStore(store);
     } catch (_) {
       // Without the database the app still answers; it just keeps no history.
     }

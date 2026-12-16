@@ -222,6 +222,7 @@ Future<void> main() async {
     unawaited(sharing.init().then((_) => notebookSync?.start()));
   }
   final nbSync = notebookSync;
+  final history = HistoryOps(Directory('${dirs.support.path}/history'), log: log)..startExpiry();
   await serveLines(
     stdin,
     (line) async {
@@ -249,7 +250,7 @@ Future<void> main() async {
       FsOps(support: dirs.support, docs: dirs.docs, onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
       regionsOps,
       videoOps,
-      HistoryOps(Directory('${dirs.support.path}/history'), log: log),
+      history,
       notebookRecovery,
       keys,
       FolderPickOps(),
@@ -262,6 +263,7 @@ Future<void> main() async {
       folders.changed();
     }, then: keys, recovery: notebookRecovery),
     onEnd: () async {
+      history.stopExpiry();
       await technicalRecording.close();
       settingsSync?.stop();
       notebookSync?.stop();

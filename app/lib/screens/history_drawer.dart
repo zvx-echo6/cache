@@ -138,20 +138,34 @@ class _HistoryDrawerState extends State<HistoryDrawer> {
         );
         if (yes != true || !mounted) return;
         final messenger = ScaffoldMessenger.of(context);
-        widget.chat.deleteConversation(c.id);
+        final chat = widget.chat;
+        final DeletedConversation? deleted;
+        try {
+          deleted = await chat.deleteConversation(c.id);
+        } catch (_) {
+          if (messenger.mounted) messenger.showSnackBar(const SnackBar(content: Text('Could not delete chat')));
+          return;
+        }
+        final held = deleted;
+        if (held == null || !mounted) return;
         if (!widget.docked) Navigator.of(context).pop();
         messenger.hideCurrentSnackBar();
-        messenger
-            .showSnackBar(SnackBar(
-              content: const Text('Chat deleted'),
-              persist: false, // a snack bar with an action would otherwise stay until dismissed
-              duration: const Duration(seconds: 6),
-              action: SnackBarAction(label: 'Undo', onPressed: () => widget.chat.undoDelete(c.id)),
-            ))
-            .closed
-            .then((reason) {
-          if (reason != SnackBarClosedReason.action) widget.chat.purgeConversation(c.id);
-        });
+        messenger.showSnackBar(SnackBar(
+          content: const Text('Chat deleted'),
+          persist: false, // a snack bar with an action would otherwise stay until dismissed
+          duration: const Duration(seconds: 6),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () async {
+              try {
+                if (await chat.restoreDeletedConversation(held.id, held.operationId)) return;
+              } catch (_) {
+                // A store failure and an unavailable deletion both leave the chat hidden.
+              }
+              if (messenger.mounted) messenger.showSnackBar(const SnackBar(content: Text('Could not restore chat')));
+            },
+          ),
+        ));
     }
   }
 

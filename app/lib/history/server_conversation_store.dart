@@ -14,16 +14,11 @@ import 'memory_conversation_store.dart';
 /// history_ops.dart) so every tab and browser lists, reopens, renames and deletes the same ones.
 ///
 /// [ConversationStore] is synchronous, so this keeps the conversations in a [MemoryConversationStore] and answers from it. Every
-/// write is made there at once and also queued as an op for the server; the queue is sent in order and retried when the server
-/// cannot be reached. Ids are made here (time based), so `create` stays synchronous. Every few seconds [refresh] asks the server
-/// what changed and takes in what other tabs did, except for a conversation this tab has unsent or just-sent writes for.
-
-/// A position later than any change, for asking the server whether it answers without being sent anything. 2^52 written out:
-/// `1 << 52` is 0 in a browser, where shifts work on 32 bits, and asked for the whole history instead.
-const int kSinceFarFuture = 4503599627370496;
+/// Ordinary chat writes are cached and queued. Recovery operations wait for the
+/// helper's reply. Held chats are cached as summaries without their messages.
 
 class ServerConversationStore implements ConversationStore {
-  ServerConversationStore(this._t, {DateTime Function()? now, Random? random, this.onChanged, void Function(String message)? log, Duration? retryDelay})
+  ServerConversationStore(this._t, {DateTime Function()? now, Random? random, this.onChanged, this.onInvalidated, void Function(String message)? log, Duration? retryDelay})
       : _now = now ?? DateTime.now,
         _log = log ?? ((m) => debugPrint('history: $m')),
         _retryDelay = retryDelay ?? const Duration(seconds: 3),
@@ -38,13 +33,14 @@ class ServerConversationStore implements ConversationStore {
     DateTime Function()? now,
     Random? random,
     void Function()? onChanged,
+    void Function(int)? onInvalidated,
     void Function(String message)? log,
     Duration? retryDelay,
     int attempts = 1,
     Duration backoff = const Duration(milliseconds: 500),
     bool keepOnFailure = false,
   }) async {
-    final s = ServerConversationStore(transport, now: now, random: random, onChanged: onChanged, log: log, retryDelay: retryDelay);
+    final s = ServerConversationStore(transport, now: now, random: random, onChanged: onChanged, onInvalidated: onInvalidated, log: log, retryDelay: retryDelay);
     // The first sync is tried [attempts] times, waiting [backoff], 2x, 4x... between. If it still fails: throw, unless [keepOnFailure]
     // (then the store goes on with what this session writes: the writes queue, the poll keeps asking, and the first sync that works
     // brings the server's history in and sends the queue, so nothing of the session is lost).
@@ -82,16 +78,22 @@ class ServerConversationStore implements ConversationStore {
   /// Called when a refresh changed what the list or an open conversation shows.
   void Function()? onChanged;
 
+  /// A formerly live chat was deleted or went through a delete and restore in another tab.
+  final void Function(int)? onInvalidated;
+
   Timer? _timer;
   Timer? _retry;
   int _since = 0;
   int _lastId = 0;
   bool _forceFull = false;
-  bool _refreshing = false;
+  Future<void>? _refreshJob;
+  bool _closed = false;
   final List<_Op> _queue = [];
   bool _pumping = false;
   final Set<int> _touched = {};
   final Map<int, int> _messageConversation = {};
+  final Map<int, DeletedConversation> _held = {};
+  final Map<int, String> _generations = {};
 
   int _newId() {
     var id = _now().millisecondsSinceEpoch * 1024 + _random.nextInt(1024);
@@ -103,13 +105,28 @@ class ServerConversationStore implements ConversationStore {
 
   // ---- the queue to the server
 
-  void _send(String op, Map<String, dynamic> args, int? conversation) {
-    if (conversation != null) _touched.add(conversation);
-    _queue.add(_Op(op, args, conversation));
+  void _send(String op, Map<String, dynamic> args, int conversation) {
+    _touched.add(conversation);
+    final generation = _generations[conversation];
+    _queue.add(_Op(op, {
+      ...args,
+      'generation': ?generation,
+    }, conversation));
     unawaited(_pump());
   }
 
-  bool _unsent(int id) => _queue.any((o) => o.conversation == id || o.conversation == null);
+  bool _unsent(int id) => _queue.any((o) => o.conversation == id);
+
+  Future<dynamic> _request(String op, Map<String, dynamic> args, {int? id}) async {
+    if (_closed) {
+      throw const CacheSearchException('core_unavailable', 'Could not reach conversation storage');
+    }
+    final result = Completer<dynamic>();
+    if (id != null) _touched.add(id);
+    _queue.add(_Op(op, args, id, result: result));
+    unawaited(_pump());
+    return result.future;
+  }
 
   /// One look for changes from the timer: an error (the server is away) is logged, never left uncaught.
   Future<void> _poll() async {
@@ -121,23 +138,30 @@ class ServerConversationStore implements ConversationStore {
   }
 
   Future<void> _pump() async {
-    if (_pumping) return;
+    if (_pumping || _closed) return;
     _pumping = true;
+    var refreshNeeded = false;
     try {
-      while (_queue.isNotEmpty) {
+      while (!_closed && _queue.isNotEmpty) {
         final o = _queue.first;
+        final cid = o.conversation;
         try {
-          await _t.call(o.op, o.args);
+          final result = await _t.call(o.op, o.args);
+          if (_closed) return;
           _internalFails = 0;
+          if (cid != null) _touched.add(cid);
+          o.result?.complete(result);
         } on CacheSearchException catch (e) {
-          var retry = e.code == 'unauthorized' || e.code == 'core_unavailable';
-          if (e.code == 'internal') {
+          if (_closed) return;
+          final explicit = o.result != null;
+          var retry = !explicit && (e.code == 'unauthorized' || e.code == 'core_unavailable');
+          if (!explicit && e.code == 'internal') {
             retry = true;
             // `internal` is also what an unreachable server looks like: ask once whether it answers. If it does, this write is what fails.
             if (++_internalFails >= maxInternalRetries) {
               var reachable = true;
               try {
-                await _t.call('history.sync', {'since': kSinceFarFuture});
+                await _t.call('history.ping', {});
               } catch (_) {
                 reachable = false;
               }
@@ -149,6 +173,14 @@ class ServerConversationStore implements ConversationStore {
             }
           }
           if (retry) {
+            // Preserve queued chat edits offline. A visible recovery action
+            // needs a definite error so the caller can keep the row in place.
+            _queue.removeWhere((queued) {
+              final reply = queued.result;
+              if (reply == null) return false;
+              reply.completeError(e);
+              return true;
+            });
             _log('${o.op} will be tried again: ${e.code}: ${e.message}');
             _retry ??= Timer(_retryDelay, () {
               _retry = null;
@@ -158,16 +190,29 @@ class ServerConversationStore implements ConversationStore {
           }
           // The server refused this op (it would be refused again), or kept failing on it: drop it, and say so.
           _log('${o.op} was dropped: ${e.code}: ${e.message}');
+          if (e.code == 'history_stale') {
+            if (cid != null) {
+              // An older poll may still have a snapshot from before this rejection.
+              _touched.add(cid);
+              if (_generations[cid] == o.args['generation'] && _forgetLive(cid)) onChanged?.call();
+            }
+            _forceFull = true;
+            refreshNeeded = true;
+          }
+          o.result?.completeError(e);
           _internalFails = 0;
-        } catch (e) {
+        } catch (e, stack) {
+          if (_closed) return;
           // Anything else would fail the same way again: drop it rather than block the ones behind it.
           _log('${o.op} was dropped: $e');
+          o.result?.completeError(e, stack);
         }
+        if (_closed) return;
         _queue.removeAt(0);
-        if (o.conversation != null) _touched.add(o.conversation!);
       }
     } finally {
       _pumping = false;
+      if (refreshNeeded && !_closed) unawaited(_refreshAfterWrite());
     }
   }
 
@@ -181,55 +226,118 @@ class ServerConversationStore implements ConversationStore {
 
   // ---- taking in what the server has
 
-  /// Asks the server what changed since the last look and takes it in. Does nothing if a refresh is already running.
-  Future<void> refresh() async {
-    if (_refreshing) return;
-    _refreshing = true;
+  /// Applies a server delta or a full snapshot when the revision is too old.
+  Future<void> refresh() => _refreshJob ??= _refresh().whenComplete(() => _refreshJob = null);
+
+  Future<void> _refresh() async {
+    if (_closed) return;
+    _touched.clear();
+    final forceFull = _forceFull;
+    _forceFull = false;
     try {
-      _touched.clear();
-      final since = _forceFull ? 0 : _since;
-      _forceFull = false;
-      final r = await _t.call('history.sync', {'since': since});
-      if (r is! Map) return;
+      final r = await _t.call('history.sync', {'since': forceFull ? 0 : _since, 'retention': true});
+      if (_closed || r is! Map) return;
       var skipped = false;
       var changed = false;
+      final present = <int>{};
       // One bad row is logged and skipped; the rest are taken in and `_since` still moves on.
       for (final raw in (r['conversations'] as List? ?? const [])) {
         try {
           final c = (raw as Map).cast<String, dynamic>();
           final id = (c['id'] as num).toInt();
-          if (_unsent(id) || _touched.contains(id)) {
+          present.add(id);
+          final sameGeneration = _generations[id] == c['generation'];
+          if (_touched.contains(id) || (sameGeneration && _unsent(id))) {
             skipped = true;
             continue;
           }
           final before = _sig(id);
+          final wasHeld = _held.remove(id) != null;
           _apply(c);
-          if (_sig(id) != before) changed = true;
+          if (wasHeld || !sameGeneration || _sig(id) != before) changed = true;
         } catch (e) {
           _log('skipped a conversation the server sent: $e');
+        }
+      }
+      for (final raw in (r['held'] as List? ?? const [])) {
+        try {
+          final held = _summary(raw as Map);
+          present.add(held.id);
+          if (_touched.contains(held.id)) {
+            skipped = true;
+            continue;
+          }
+          if (_hold(held)) changed = true;
+        } catch (e) {
+          _log('skipped a held conversation the server sent: $e');
         }
       }
       for (final raw in (r['gone'] as List? ?? const [])) {
         try {
           final id = (raw as num).toInt();
-          if (_unsent(id) || _touched.contains(id)) {
+          if (_touched.contains(id)) {
             skipped = true;
             continue;
           }
-          if (_mem.has(id)) {
-            _mem.forget(id);
-            changed = true;
-          }
+          if (_forget(id)) changed = true;
         } catch (e) {
           _log('skipped a removed id the server sent: $e');
         }
       }
+      if (r['full'] == true) {
+        final cached = {for (final c in _mem.list()) c.id, ..._held.keys};
+        for (final id in cached.difference(present)) {
+          final creating = _queue.any((o) => o.op == 'history.create' && o.conversation == id);
+          if (_touched.contains(id) || creating) {
+            skipped = true;
+          } else if (_forget(id)) {
+            changed = true;
+          }
+        }
+      }
       // A skipped conversation is looked at again next time: its rev is not passed over.
-      if (!skipped) _since = (r['rev'] as num?)?.toInt() ?? _since;
+      if (!skipped) {
+        _since = (r['rev'] as num?)?.toInt() ?? _since;
+      } else if (r['full'] == true) {
+        _forceFull = true;
+      }
       if (changed) onChanged?.call();
-    } finally {
-      _refreshing = false;
+    } catch (_) {
+      if (forceFull) _forceFull = true;
+      rethrow;
     }
+  }
+
+  DeletedConversation _summary(Map row) => DeletedConversation(
+    id: row['id'] as int,
+    operationId: row['operationId'] as String,
+    title: row['title'] as String,
+    deletedAt: DateTime.fromMillisecondsSinceEpoch(row['deletedAt'] as int, isUtc: true),
+    expiresAt: DateTime.fromMillisecondsSinceEpoch(row['expiresAt'] as int, isUtc: true),
+    bytes: row['bytes'] as int,
+  );
+
+  bool _hold(DeletedConversation summary) {
+    final before = _held[summary.id];
+    final lostLive = _forgetLive(summary.id);
+    _held[summary.id] = summary;
+    return lostLive || before?.operationId != summary.operationId;
+  }
+
+  bool _forget(int id) {
+    final wasHeld = _held.remove(id) != null;
+    return _forgetLive(id) || wasHeld;
+  }
+
+  bool _forgetLive(int id) {
+    _generations.remove(id);
+    if (_mem.get(id) == null) return false;
+    for (final message in _mem.messages(id)) {
+      _messageConversation.remove(message.id);
+    }
+    _mem.forget(id);
+    onInvalidated?.call(id);
+    return true;
   }
 
   String _sig(int id) {
@@ -253,7 +361,13 @@ class ServerConversationStore implements ConversationStore {
       voice: c['voice'] == true,
     );
     final n = c['numbering'];
-    _mem.restore(conversation, deleted: c['deleted'] == true, numbering: n is String ? base64Decode(n) : null, messages: messages);
+    final numbering = n is String ? base64Decode(n) : null;
+    if (c['generation'] != _generations[id]) _forgetLive(id);
+    if (c['generation'] case final String generation) _generations[id] = generation;
+    for (final message in _mem.messages(id)) {
+      _messageConversation.remove(message.id);
+    }
+    _mem.replace(conversation, numbering: numbering, messages: messages);
     for (final m in messages) {
       _messageConversation[m.id] = id;
     }
@@ -297,8 +411,13 @@ class ServerConversationStore implements ConversationStore {
 
   @override
   void close() {
+    _closed = true;
     _timer?.cancel();
     _retry?.cancel();
+    for (final op in _queue) {
+      op.result?.completeError(const CacheSearchException('core_unavailable', 'Conversation storage closed'));
+    }
+    _queue.clear();
     _mem.close();
   }
 
@@ -329,6 +448,9 @@ class ServerConversationStore implements ConversationStore {
 
   @override
   Conversation? get(int id) => _mem.get(id);
+
+  @override
+  String? writeGeneration(int id) => _mem.get(id) == null ? null : (_generations[id] ?? '');
 
   @override
   List<Conversation> list() => _mem.list();
@@ -396,7 +518,7 @@ class ServerConversationStore implements ConversationStore {
 
   @override
   void removeActionDraft(int messageId) {
-    final cid = _messageConversation[messageId];
+    final cid = _messageConversation.remove(messageId);
     _mem.removeActionDraft(messageId);
     if (cid != null) _send('history.removeMessage', {'id': cid, 'messageId': messageId}, cid);
   }
@@ -418,35 +540,86 @@ class ServerConversationStore implements ConversationStore {
   }
 
   @override
-  void delete(int id) {
-    _mem.delete(id);
-    _update(id, {'deleted': true});
+  Future<DeletedConversation?> delete(int id) async {
+    if (_mem.get(id) == null) return null;
+    final result = await _request('history.delete', {
+      'id': id,
+      'operationId': newConversationDeletionId(),
+      'generation': _generations[id],
+    }, id: id);
+    final held = _summary(result as Map);
+    if (_hold(held)) onChanged?.call();
+    return held;
   }
 
   @override
-  void undelete(int id) {
-    _mem.undelete(id);
-    _update(id, {'deleted': false});
+  List<DeletedConversation> listDeletedConversations() => _held.values.toList()
+    ..sort((a, b) {
+      final byTime = b.deletedAt.compareTo(a.deletedAt);
+      return byTime != 0 ? byTime : b.id.compareTo(a.id);
+    });
+
+  @override
+  Future<bool> restoreDeletedConversation(int id, String operationId) async {
+    final result = await _request('history.restore', {'id': id, 'operationId': operationId}, id: id);
+    if (result == null) return false;
+    _held.remove(id);
+    _apply((result as Map).cast<String, dynamic>());
+    onChanged?.call();
+    return true;
   }
 
   @override
-  void purge(int id) {
-    _mem.purge(id);
-    _send('history.purge', {'id': id}, id);
-  }
-
-  /// Removes what was deleted and not undone, at the server: only what was deleted over a minute ago, so another tab's Undo
-  /// still works. (The list never shows a deleted conversation, so nothing is dropped here.)
-  @override
-  void purgeDeleted() {
-    _forceFull = true;
-    _send('history.purgeDeleted', {'olderThanMs': 60000}, null);
+  Future<bool> purgeDeletedConversation(int id, String operationId) async {
+    final purged = await _request('history.purge', {'id': id, 'operationId': operationId}, id: id) == true;
+    if (purged && _held[id]?.operationId == operationId && _forget(id)) onChanged?.call();
+    return purged;
   }
 
   @override
-  void deleteAll() {
-    _mem.deleteAll();
-    _send('history.deleteAll', {}, null);
+  Future<int> purgeAllDeletedConversations() => _purgeBatch('history.purgeAll');
+
+  @override
+  Future<int> purgeExpiredDeletedConversations() => _purgeBatch('history.purgeExpired');
+
+  @override
+  int get conversationCountForWipe => _mem.conversationCountForWipe + _held.length;
+
+  Future<int> _purgeBatch(String op) async {
+    final held = op == 'history.purgeExpired' ? const <int, DeletedConversation>{} : Map.of(_held);
+    final live = op == 'history.deleteAll' ? _mem.list() : const <Conversation>[];
+    final purged = await _request(op, {
+      if (op != 'history.purgeExpired') 'requestId': newConversationDeletionId(),
+    }) as int;
+    var changed = false;
+    for (final c in live) {
+      if (_forget(c.id)) changed = true;
+      _touched.add(c.id);
+    }
+    for (final entry in held.entries) {
+      if (_held[entry.key]?.operationId == entry.value.operationId) {
+        if (_forget(entry.key)) changed = true;
+        _touched.add(entry.key);
+      }
+    }
+    if (changed) onChanged?.call();
+    await _refreshAfterWrite();
+    return purged;
+  }
+
+  Future<void> _refreshAfterWrite() async {
+    // Apply a fresh delta after any earlier refresh has finished.
+    try {
+      await _refreshJob;
+    } catch (_) {
+      // The command succeeded. Try a fresh sync even if the earlier poll failed.
+    }
+    await _poll();
+  }
+
+  @override
+  Future<void> deleteAll() async {
+    await _purgeBatch('history.deleteAll');
   }
 
   @override
@@ -454,11 +627,11 @@ class ServerConversationStore implements ConversationStore {
 }
 
 class _Op {
-  _Op(this.op, this.args, this.conversation);
+  _Op(this.op, this.args, this.conversation, {this.result});
 
   final String op;
   final Map<String, dynamic> args;
 
-  /// The conversation it changes; null for ops that touch all of them.
   final int? conversation;
+  final Completer<dynamic>? result;
 }
