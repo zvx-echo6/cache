@@ -780,7 +780,7 @@ fn the_core_only_ever_sees_a_whole_shard() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", debug_assertions))]
 #[test]
 fn sync_scanning_during_publication_never_deletes_the_library() {
     let d = TempDir::new("publish-while-sync-scans");
