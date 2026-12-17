@@ -172,7 +172,47 @@ class _Unit {
   final String? origId;
 }
 
-typedef _BookMarker = ({String id, String name, int at, String text, FolderFile file, Set<String>? entries});
+class _BookRename {
+  const _BookRename(this.at, this.before, this.book);
+
+  final int at;
+  final List<String> before;
+  final Map book;
+
+  String get id => book['id'] as String;
+  String get name => (book['def'] as Map)['name'] as String;
+
+  bool hasDeleteIdentity(_BookMarker delete) => delete.id == id || delete.renameId == id;
+
+  bool isDeletedBy(_BookMarker delete) {
+    if (hasDeleteIdentity(delete)) return true;
+    final created = book['created'];
+    return at <= delete.at && (created is! int || created <= delete.at) &&
+        (name == delete.name || before.contains(delete.name));
+  }
+
+  int compareTo(_BookRenameState state, String localName) {
+    final time = at.compareTo(state.at);
+    if (time != 0) return time;
+    final marker = id.compareTo(state.id);
+    return marker == 0 ? name.compareTo(state.name ?? localName) : marker;
+  }
+}
+
+/// The last rename of a local notebook, including all current marker ids that identify it.
+class _BookRenameState {
+  _BookRenameState(this.id, this.at, this.name, {this.written = false, Set<String>? aliases}) : aliases = {...?aliases, id};
+
+  final String id;
+  final int at;
+  final String? name;
+  final bool written;
+  final Set<String> aliases;
+
+  Map<String, dynamic> toJson() => {'id': id, 'at': at, 'name': name, 'written': written, 'aliases': aliases.toList()};
+}
+
+typedef _BookMarker = ({String id, String? renameId, String name, int at, String text, FolderFile file, Set<String>? entries});
 typedef _BookDelete = ({String localId, String text, bool pending, int? retiredAt});
 typedef _BookLink = ({String id, String version});
 typedef _BookRestore = ({_BookLink link, Set<String> entries});
@@ -244,6 +284,8 @@ class NotebookSyncCore {
   Map<String, Map<String, String>> _props = {};
   List<SyncConflict> _conflicts = [];
   final Set<String> _ignored = {};
+  final Map<String, _BookRenameState> _bookRenames = {};
+  final Map<String, Set<String>> _bookAliasNames = {};
 
   /// Entries the person stopped syncing with this folder: kept in Cache, never written here again.
   final Set<String> _stopped = {};
@@ -299,6 +341,19 @@ class NotebookSyncCore {
             if (link case [final String id, final String version]) (id: id, version: version),
         ]);
       _props = {for (final e in (j['props'] as Map? ?? const {}).entries) '${e.key}': (e.value as Map).cast<String, String>()};
+      _bookRenames.clear();
+      for (final e in (j['bookRenames'] as Map? ?? const {}).entries) {
+        final saved = e.value;
+        if (saved is! Map || saved['at'] is! int) continue;
+        final id = saved['id'];
+        if (id is String) {
+          _bookRenames['${e.key}'] = _BookRenameState(id, saved['at'] as int, saved['name'] as String?,
+              written: saved['written'] == true, aliases: (saved['aliases'] as List?)?.whereType<String>().toSet());
+        } else if (saved['local'] case final String local) {
+          // The original marker ledger was keyed by marker id.
+          _bookRenames[local] = _BookRenameState('${e.key}', saved['at'] as int, null);
+        }
+      }
       _conflicts = [for (final c in (j['conflicts'] as List? ?? const [])) ?SyncConflict.fromJson(c as Map)];
       _ignored
         ..clear()
@@ -321,6 +376,7 @@ class NotebookSyncCore {
       jsonEncode({
         'items': {for (final e in _items.entries) e.key: e.value.toJson()},
         'props': _props,
+        if (_bookRenames.isNotEmpty) 'bookRenames': {for (final e in _bookRenames.entries) e.key: e.value.toJson()},
         'conflicts': [for (final c in _conflicts) c.toJson()],
         'ignored': [..._ignored],
         if (_stopped.isNotEmpty) 'stopped': [..._stopped],
@@ -423,6 +479,8 @@ class NotebookSyncCore {
   String get _nowWall => wallTime(_now().toIso8601String());
 
   bool _included(Notebook n, NbEntry e) => !e.draft && (includePrivate || !e.private || privateBooks.contains(n.id));
+
+  bool _bookIncluded(Notebook n) => includePrivate || !n.private || privateBooks.contains(n.id);
 
   // ---- the folder ----
 
@@ -617,6 +675,7 @@ class NotebookSyncCore {
   }
 
   static const _markerDir = '_deleted';
+  static const _booksFile = '.cache/notebooks.json';
 
   /// The ids of entries deleted in Cache on some device of the share (`_deleted/<id>.json`; a plain name, since hidden folders
   /// do not travel with the share). Markers are kept; one is removed only when its entry comes back.
@@ -630,9 +689,7 @@ class NotebookSyncCore {
   }
 
   /// A notebook deleted in Cache on some device of the share: `_deleted/notebook-<its id there>.json`, with its name and when.
-  /// A notebook travels only as its entries' files (its definition, `.cache/notebooks.json`, is a hidden file that stays on the
-  /// device, and notebook ids differ between devices), so the marker names it by name. Entry ids are UUIDs, so an older build
-  /// takes the file for the marker of an entry it never has and leaves it alone. Kept, as entry markers are.
+  /// Notebook ids can differ between devices, so the marker names it by name. Kept, as entry markers are.
   static const _bookMarkerPrefix = 'notebook-';
 
   String _bookMarkerPath(String id) => '$_markerDir/$_bookMarkerPrefix$id.json';
@@ -649,7 +706,7 @@ class NotebookSyncCore {
         if (text == null) continue;
         final j = jsonDecode(text);
         if (j is Map && j['name'] is String && j['at'] is num) {
-          deleted.add((id: id, name: j['name'] as String,
+          deleted.add((id: id, renameId: j['rename'] is String ? j['rename'] as String : null, name: j['name'] as String,
             at: (j['at'] as num).toInt(), text: text, file: f, entries: (j['entries'] as List?)?.whereType<String>().toSet()));
         } else if (j case {'restored': final String version, 'book': Map _, 'entries': final List entries}) {
           restored.add((link: (id: id, version: version), entries: entries.whereType<String>().toSet()));
@@ -682,23 +739,25 @@ class NotebookSyncCore {
     }
   }
 
-  /// The notebooks this device sent at its last sync (its own `.cache/notebooks.json`) that its store no longer has: deleted
-  /// here since. Each gets its marker. A notebook not read is not deleted: each one is looked up in the store first, and none is
-  /// marked when the list could not be read.
-  Future<void> _markDeletedBooks(List<Notebook> books, NotebookRecovery? recovery, Set<String> held) async {
-    List? sent;
+  /// The notebook definitions this device wrote at the end of its last pass.
+  Future<List<Map>> _previousBooks() async {
     try {
-      final t = await folder.readText('.cache/notebooks.json');
+      final t = await folder.readText(_booksFile);
       final j = t == null ? null : jsonDecode(t);
-      sent = j is Map ? j['notebooks'] as List? : null;
+      final list = j is Map ? j['notebooks'] : null;
+      return list is List ? list.whereType<Map>().toList() : const [];
     } catch (_) {
-      return;
+      return const [];
     }
+  }
+
+  /// Mark notebooks sent on the last pass that are now gone, checking the store in case the list read missed one.
+  Future<void> _markDeletedBooks(List<Notebook> books, List<Map> sent, NotebookRecovery? recovery, Set<String> held) async {
     final have = {for (final n in books) n.id};
     final alreadyMarked = {for (final deletion in _bookDeletes.values) deletion.localId};
     Map<String, int>? deletedAt;
-    for (final n in sent ?? const []) {
-      if (n is! Map || n['id'] is! String || n['def'] is! Map || (n['def'] as Map)['name'] is! String) continue;
+    for (final n in sent) {
+      if (n['id'] is! String || n['def'] is! Map || (n['def'] as Map)['name'] is! String) continue;
       final id = n['id'] as String;
       final path = _bookMarkerPath(id);
       if (have.contains(id) || alreadyMarked.contains(id) || await notebook.storedNotebook(id) != null) continue;
@@ -719,10 +778,29 @@ class NotebookSyncCore {
         if (x.name == name && x.created <= at) at = x.created - 1;
       }
       final entries = [for (final item in _items.entries) if (item.value.path.startsWith('${folderName(name)}/')) item.key];
-      final text = jsonEncode({'notebook': id, 'name': name, 'at': at, 'entries': entries, 'event': _newId()});
+      final renameId = _bookMarkerId(id);
+      final text = jsonEncode({
+        'notebook': id, if (renameId != id) 'rename': renameId, 'name': name, 'at': at, 'entries': entries, 'event': _newId(),
+      });
       await folder.writeText(path, text);
       _bookDeletes[id] = (localId: id, text: text, pending: false, retiredAt: null);
     }
+  }
+
+  Notebook? _homeOfBookDelete(_BookMarker marker, Map<String, String> previous, Iterable<Notebook> books) {
+    final mapped = _bookDeletes[marker.id];
+    if (mapped?.text == marker.text) return notebook.notebook(mapped!.localId);
+    final identified = books.where((n) =>
+        _bookRenames[n.id]?.aliases.any((id) => id == marker.id || id == marker.renameId) == true).firstOrNull;
+    final eligible = books.where((n) {
+      final rename = _bookRenames[n.id];
+      return n.created <= marker.at && !(rename != null && rename.name == marker.name && rename.at > marker.at);
+    });
+    // An unlinked marker's raw ID belongs to the sending store. Confirm its name before preferring it.
+    return identified ?? eligible.where((n) => (n.id == marker.id || n.id == marker.renameId) &&
+        (previous[n.id] == marker.name || n.name == marker.name)).firstOrNull ??
+        eligible.where((n) => previous[n.id] == marker.name).firstOrNull ??
+        eligible.where((n) => n.name == marker.name).firstOrNull;
   }
 
   Map? _decodeMarker(String text) {
@@ -740,6 +818,226 @@ class NotebookSyncCore {
     final json = _decodeMarker(text);
     return (text: text, at: switch (json?['at']) {final num n => n.toInt(), _ => 0},
       book: switch (json?['book']) {[final String id, final String version] => (id: id, version: version), _ => null});
+  }
+
+  // Older readers skip nested marker paths. The local definitions file stays hidden and still records what this device sent.
+  static const _bookRenameDir = '$_markerDir/notebook-renames';
+  static const _bookRenameHistory = 4;
+
+  String _bookMarkerId(String localId) => _bookRenames[localId]?.id ?? localId;
+
+  static String _bookRenamePath(String id) => '$_bookRenameDir/$id.json';
+
+  Future<_BookRename?> _readBookRename(String path) async {
+    try {
+      final j = jsonDecode(await folder.readText(path) ?? '');
+      if (j is! Map || j['at'] is! int || j['before'] is! List || j['book'] is! Map) return null;
+      final book = j['book'] as Map;
+      final id = book['id'];
+      final def = book['def'];
+      if (id is! String || id.isEmpty || id.contains('/') || def is! Map || def['name'] is! String) return null;
+      final filename = path.substring(_bookRenameDir.length + 1);
+      final conflict = filename.startsWith('$id (conflict, ') && filename.endsWith(').json') && !filename.contains('/');
+      if (path != _bookRenamePath(id) && !conflict) return null;
+      return _BookRename(j['at'] as int, (j['before'] as List).whereType<String>().take(_bookRenameHistory).toList(), book);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<Map<String, _BookRename>> _bookRenameFiles() async {
+    final files = <String, _BookRename>{};
+    for (final file in await folder.list(_bookRenameDir)) {
+      final change = await _readBookRename(file.path);
+      if (change != null) files[file.path] = change;
+    }
+    return files;
+  }
+
+  Map<String, _BookRename> _planBookRenames(List<Notebook> books, Map<String, String> previous, Map<String, _BookRename> files) {
+    final pending = <String, _BookRename>{};
+    for (final n in books) {
+      final before = previous[n.id];
+      if (before == null || before == n.name || !_bookIncluded(n)) continue;
+      final id = _bookMarkerId(n.id);
+      final prior = _bookRenames[n.id];
+      final names = {before, ...?files[_bookRenamePath(id)]?.before}..remove(n.name);
+      final at = max(_now().millisecondsSinceEpoch, (prior?.at ?? 0) + 1);
+      pending[n.id] = _BookRename(at, names.take(_bookRenameHistory).toList(), {..._bookJson(n), 'id': id, 'created': n.created});
+      _bookRenames[n.id] = _BookRenameState(id, at, n.name, written: true, aliases: prior?.aliases);
+    }
+    return pending;
+  }
+
+  void _rememberBookNames(String localId, _BookRename change) {
+    _bookAliasNames.putIfAbsent(localId, () => {}).addAll([change.name, ...change.before]);
+  }
+
+  void _rememberLinkedBookNames(Iterable<_BookRename> changes) {
+    for (final change in changes) {
+      for (final e in _bookRenames.entries) {
+        final localName = notebook.notebook(e.key)?.name;
+        if (localName == change.name && change.compareTo(e.value, localName!) == 0) _rememberBookNames(e.key, change);
+      }
+    }
+  }
+
+  /// Two devices can both make their first proposal for a notebook before receiving its peer's marker.
+  /// Only a locally authored first proposal from the same name can give way to a competing marker id.
+  bool _competingBookRenames(Notebook home, _BookRename change, _BookRename? local) {
+    final state = _bookRenames[home.id];
+    return state != null && state.written && state.id == home.id && state.aliases.length == 1 &&
+        local != null && local.name == home.name && local.before.length == 1 &&
+        change.before.length == 1 && local.before.single == change.before.single;
+  }
+
+  Future<Set<_BookRename>> _applyBookRenames(Map<String, Notebook> byName, Map<String, String> previous,
+      List<_BookMarker> deletes, Map<String, _BookRename> files, Map<String, _BookRename> pending, Set<String> retired,
+      Map<String, Notebook> heldBooks) async {
+    final retry = <_BookRename>{};
+    final previouslyNamed = {for (final e in previous.entries) e.value: e.key};
+    final liveMarkerIds = {for (final change in files.values) change.id};
+    final ordered = files.values.toList()..sort((a, b) {
+      final time = b.at.compareTo(a.at);
+      if (time != 0) return time;
+      final marker = b.id.compareTo(a.id);
+      return marker == 0 ? b.name.compareTo(a.name) : marker;
+    });
+    for (final change in ordered) {
+      if (retired.contains(change.id)) continue;
+      final name = change.name;
+      final linked = _bookRenames.entries.where((e) => e.value.aliases.contains(change.id)).firstOrNull?.key;
+      final sameId = notebook.notebook(change.id);
+      final heldId = (_heldNotebookIds.contains(linked) ? linked : null) ??
+          (_heldNotebookIds.contains(change.id) ? change.id : null) ??
+          deletes.where(change.hasDeleteIdentity).map((d) {
+            final relation = _bookDeletes[d.id];
+            return relation?.text == d.text && _heldNotebookIds.contains(relation?.localId) ? relation?.localId : null;
+          }).nonNulls.firstOrNull ??
+          (sameId == null && linked == null ? heldBooks.values.where((n) =>
+            change.before.contains(n.name) && !byName.containsKey(n.name) && !byName.containsKey(name)).firstOrNull?.id : null);
+      if (heldId != null) {
+        // Keep a later marker available for restore. Its Markdown still belongs to the held notebook.
+        _rememberBookNames(heldId, change);
+        retry.add(change);
+        continue;
+      }
+      String? previousHome;
+      Notebook? home;
+      var competing = false;
+      if (linked != null) {
+        home = notebook.notebook(linked);
+      } else if (sameId != null && (sameId.name == name || change.before.contains(sameId.name))) {
+        home = sameId;
+      } else {
+        for (final alias in change.before) {
+          previousHome = previouslyNamed[alias];
+          home = previousHome == null ? byName[alias] : notebook.notebook(previousHome);
+          if (home != null || previousHome != null) break;
+        }
+        if (previousHome == null && home == null) {
+          home = notebook.notebooks.where((n) => _competingBookRenames(n, change, pending[n.id] ?? files[_bookRenamePath(n.id)])).firstOrNull;
+          competing = home != null;
+          home ??= byName[name];
+        }
+      }
+      final state = home == null ? null : _bookRenames[home.id];
+      final deleted = deletes.any((d) => state?.aliases.any((id) => id == d.id || id == d.renameId) == true || change.isDeletedBy(d));
+      if (deleted || (home == null && (linked != null || previousHome != null || sameId != null))) continue;
+      if (home != null && (!_bookIncluded(home) || (linked == null && home.created > change.at && home.name != name))) continue;
+      final otherLiveMarker = state != null && linked == null && state.aliases.any(liveMarkerIds.contains);
+      if (otherLiveMarker && !competing) continue;
+      if (state != null && change.compareTo(state, home!.name) <= 0) continue;
+      if (notebook.nameTaken(name, exceptId: home?.id)) continue;
+      try {
+        final local = home == null ? await _saveSharedBook(name, byName, change.book) : (home.name == name ? home : await _renameBook(home, name, byName));
+        if (otherLiveMarker) retired.add(state.id);
+        _rememberBookNames(local.id, change);
+        _bookRenames[local.id] = _BookRenameState(change.id, change.at, name, aliases: linked == null ? null : state?.aliases);
+      } catch (e) {
+        retry.add(change);
+        _logError('Notebook sync: could not follow a notebook renamed on another device', error: e, detail: name);
+      }
+    }
+    return retry;
+  }
+
+  /// A previously shared entry can carry the rename if its file actually made it out with the new name this pass.
+  Future<bool> _entryCarriesRename(Notebook book, Iterable<String> sharedEntries) async {
+    for (final id in sharedEntries) {
+      final item = _items[id];
+      if (item == null) continue;
+      final doc = parseObsidian(item.base, fallbackId: '', fallbackNotebook: '', fieldProps: const {});
+      if (doc?.notebook == book.name && await folder.readText(item.path) == item.base) return true;
+    }
+    return false;
+  }
+
+  Future<void> _writeBookRenames(Map<String, _BookRename> pending, Map<String, _BookRename> files,
+      Set<String> linked, Map<String, List<String>> sharedEntries, List<_BookMarker> deletes, Set<_BookRename> retry, Set<String> retired) async {
+    final liveIds = <String>{
+      for (final book in notebook.notebooks) book.id,
+    };
+    final gone = <String>{};
+    for (final e in _bookRenames.entries) {
+      if (notebook.notebook(e.key) != null || await notebook.storedNotebook(e.key) != null) {
+        liveIds.addAll(e.value.aliases);
+      } else {
+        gone.add(e.key);
+      }
+    }
+    bool superseded(_BookRename change) => deletes.any((d) {
+      final relation = _bookDeletes[d.id];
+      final state = relation?.text == d.text ? _bookRenames[relation?.localId] : null;
+      // A version the held snapshot already reflects is also superseded. Leave later unseen versions for restore.
+      final knownAt = state?.aliases.contains(change.id) == true ? state!.at : 0;
+      return change.at <= max(d.at, knownAt) && change.isDeletedBy(d);
+    });
+    final stalePaths = {for (final e in files.entries)
+      if (!liveIds.contains(e.value.id) && superseded(e.value)) e.key};
+    final laterIds = {for (final e in files.entries)
+      if (!stalePaths.contains(e.key) && deletes.any(e.value.hasDeleteIdentity)) e.value.id};
+    final discard = {...retired};
+    for (final e in _bookRenames.entries.toList()) {
+      final book = notebook.notebook(e.key);
+      final state = e.value;
+      if (gone.contains(e.key) && !_heldNotebookIds.contains(e.key)) {
+        discard.addAll(state.aliases.difference(laterIds));
+        _bookRenames.remove(e.key);
+      }
+      if (book == null || !_bookIncluded(book) || book.name != state.name) continue;
+      final path = _bookRenamePath(state.id);
+      final canonical = files[path];
+      final local = pending[e.key];
+      final isPending = local != null && state.written && local.compareTo(state, book.name) == 0;
+      final overwritten = !isPending && state.written && canonical != null && canonical.name != book.name && canonical.compareTo(state, book.name) < 0;
+      final winnerCopy = files.entries.where((f) => f.key != path && f.value.compareTo(state, book.name) == 0).firstOrNull?.value;
+      if (discard.contains(state.id)) continue;
+      if (isPending && !linked.contains(e.key) && canonical == null && state.aliases.length == 1 &&
+          await _entryCarriesRename(book, sharedEntries[book.id] ?? const [])) {
+        _bookRenames.remove(e.key);
+        continue;
+      }
+      if (!isPending && !overwritten && (winnerCopy == null || canonical?.compareTo(state, book.name) == 0)) continue;
+      final at = overwritten ? max(_now().millisecondsSinceEpoch, state.at + 1) : state.at;
+      final before = {...?local?.before, ...?winnerCopy?.before, ?canonical?.name, ...?canonical?.before}..remove(book.name);
+      await folder.writeText(path, jsonEncode({
+        'at': at, 'before': before.take(_bookRenameHistory).toList(), 'book': {..._bookJson(book), 'id': state.id, 'created': book.created},
+      }));
+      _bookRenames[e.key] = _BookRenameState(state.id, at, book.name, written: state.written, aliases: state.aliases);
+    }
+    for (final e in files.entries) {
+      if (discard.contains(e.value.id) || stalePaths.contains(e.key) ||
+          (e.key != _bookRenamePath(e.value.id) && !retry.contains(e.value))) {
+        await folder.delete(e.key);
+      }
+    }
+    final liveFileIds = {for (final f in files.values) if (!discard.contains(f.id)) f.id};
+    for (final e in _bookRenames.entries) {
+      if (!_heldNotebookIds.contains(e.key)) {
+        e.value.aliases.removeWhere((id) => id != e.value.id && !liveFileIds.contains(id));
+      }
+    }
   }
 
   /// How far apart two devices' clocks may be. An edit recorded here less than this before a delete marker's `at` counts as
@@ -841,11 +1139,21 @@ class NotebookSyncCore {
     onHeldDelete?.call(batch);
   }
 
+  // Shared Markdown starts with these two properties. Compare the remaining bytes so an entry edit still wins.
+  static final _sharedNotebookHeader = RegExp(r'^---\n(cache_id: [^\n]+)\nnotebook: [^\n]+\n');
+
+  bool _onlyNotebookNameChanged(String before, String after) {
+    final old = _sharedNotebookHeader.firstMatch(before);
+    final incoming = _sharedNotebookHeader.firstMatch(after);
+    return old != null && incoming != null && old[1] == incoming[1] &&
+        before.substring(old.end) == after.substring(incoming.end);
+  }
+
   /// Apply a whole-book marker only when every live entry would take its
   /// delete. Waiting for related markers keeps a whole delete in one batch
   /// even if the share delivered the entries and the book out of order.
   Future<({Set<String> gone, Set<String> deferred})> _holdWholeBooks({
-    required List<_BookMarker> bookMarks, required Map<String, Notebook> byName,
+    required List<_BookMarker> bookMarks, required Map<String, Notebook?> homes,
     required Map<String, List<NbEntry>> bookEntries, required Map<String, _Unit> outside,
     required Map<String, _EntryMarker> entryMarks, required Set<String> marks, required Set<String> blockedEntries,
     required NotebookRecovery? recovery, required Set<String> heldBooks, required Map? versions,
@@ -854,10 +1162,9 @@ class NotebookSyncCore {
     final gone = <String>{};
     final deferred = <String>{};
     for (final m in [...bookMarks]..sort((a, b) => b.at.compareTo(a.at))) {
-      final n = byName[m.name];
+      final n = homes[m.id];
       if (n == null || n.savedPlaces || n.created > m.at || gone.contains(n.id) || heldBooks.contains(n.id) ||
-          (_bookDeletes[m.id]?.localId == n.id && _bookDeletes[m.id]?.text == m.text) ||
-          !(includePrivate || !n.private || privateBooks.contains(n.id))) {
+          _bookDeletes[m.id]?.text == m.text || !_bookIncluded(n)) {
         continue;
       }
       final entries = bookEntries[n.id] ?? const <NbEntry>[];
@@ -872,7 +1179,8 @@ class NotebookSyncCore {
         final file = outside[e.id];
         final marker = markerFor(e);
         return !blockedEntries.contains(e.id) && _included(n, e) && previous != null && previous.rev == e.rev &&
-            (file == null || file.text == previous.base) &&
+            (file == null || file.text == previous.base ||
+                ((file.doc.notebook == m.name || file.doc.notebook == n.name) && _onlyNotebookNameChanged(previous.base, file.text))) &&
             (m.entries?.contains(e.id) ?? true) &&
             (marker != null ? _deleteIsLater(marker, previous) : m.entries != null);
       });
@@ -937,9 +1245,8 @@ class NotebookSyncCore {
       await _clearBookEntryMarkers((id: marker.id, version: restoredVersion), marker.entries ?? const {}, marks);
       if (await folder.readText(marker.file.path) != marker.text) continue;
       await folder.writeText(marker.file.path, jsonEncode({
-        'restored': restoredVersion, 'entries': entries,
-        'book': {'id': book.id, 'def': book.def.toJson(), 'template': book.template,
-          'private': book.private, 'map': book.map, 'template_ref': book.templateRef},
+        'restored': restoredVersion, 'entries': entries, 'book': _bookJson(book),
+        if (_bookRenames[book.id] case final rename? when rename.name == book.name) 'rename_at': rename.at,
       }));
       _bookDeletes.remove(marker.id);
     }
@@ -979,6 +1286,14 @@ class NotebookSyncCore {
         }
         if (book == null) continue;
         changed = true;
+        final rename = _bookRenames[originalId];
+        final receiptRenameAt = receipt['rename_at'];
+        final receiptDeleteAt = _decodeMarker(relation.value.text)?['at'];
+        final receiptAt = receiptRenameAt is num ? receiptRenameAt : (receiptDeleteAt is num ? receiptDeleteAt : 0);
+        if (book.name != definition.name && (rename == null || rename.name != book.name || rename.at <= receiptAt) &&
+            !notebook.nameTaken(definition.name, exceptId: originalId)) {
+          book = await notebook.saveNotebook(id: originalId, def: book.def.copyWith(name: definition.name));
+        }
         for (final id in ids) {
           _liveFromPeer.remove(id);
           if (live.contains(id)) continue;
@@ -1005,13 +1320,11 @@ class NotebookSyncCore {
   Future<Notebook> _bookFor(EntryDoc d, Map<String, Notebook> byName) async {
     final have = byName[d.notebook];
     if (have != null) return have;
-    final definition = await _sharedBook(d.notebook);
-    final shared = _heldNotebookIds.contains(definition?['id']) ? null : definition;
-    // The notebook may be here under another name (this device's `.cache/notebooks.json` is from its last sync: renamed since).
-    // The name and the rest of the definition come from that file; the fields and their property names stay as they are here
-    // (saveNotebook keeps an existing notebook's fields), so every value stays in its field and every file keeps its keys.
-    final sharedId = shared?['id'];
-    final renamed = sharedId is String && notebook.notebook(sharedId) != null;
+    var shared = await _sharedBook(d.notebook);
+    final oldId = shared?['id'];
+    // With a marker, the old name is free for a new notebook. Don't use its previous owner's definition.
+    if (oldId is String && _bookAliasNames.containsKey(oldId) && notebook.notebook(oldId)?.name != d.notebook) shared = null;
+    if (_heldNotebookIds.contains(oldId)) shared = null;
     // No definition from this device's last sync, and the files say which built-in template the notebook was made from: made from
     // that template, with its fields, so every value lands in its field (the property names come from the labels, the same on both
     // devices). A template this build does not have is made as before.
@@ -1026,17 +1339,27 @@ class NotebookSyncCore {
       byName[made.name] = made;
       return made;
     }
+    return _saveSharedBook(d.notebook, byName, shared);
+  }
+
+  Future<Notebook> _saveSharedBook(String name, Map<String, Notebook> byName, Map? shared) async {
+    final sharedId = shared?['id'] as String?;
+    final existing = sharedId == null ? null : notebook.notebook(sharedId);
+    final newBook = existing == null ? shared : null;
     final made = await notebook.saveNotebook(
-      id: shared?['id'] as String?,
+      id: sharedId,
       template: (shared?['template'] as String?) ?? 'notes',
-      def: shared?['def'] is Map ? NotebookDef.fromJson(_withoutFids(shared!['def'] as Map)) : NotebookDef(name: d.notebook, fields: const [], sort: NotebookSort.recent),
+      def: shared?['def'] is Map ? NotebookDef.fromJson(_withoutFids(shared!['def'] as Map)) : NotebookDef(name: name, fields: const [], sort: NotebookSort.recent),
       private: shared?['private'] == true,
+      map: newBook?['map'] as bool?,
+      templateRef: newBook?['template_ref'] as String?,
     );
+    if (existing != null) byName.remove(existing.name);
     byName[made.name] = made;
     // The other device's property names, by label, so both write the same ones.
     final sharedProps = shared?['props'];
     final sharedFields = shared?['def'] is Map ? (shared!['def'] as Map)['fields'] as List? ?? const [] : const [];
-    if (sharedProps is Map && !renamed) {
+    if (sharedProps is Map && existing == null) {
       final byLabel = {for (final f in sharedFields) '${(f as Map)['label']}': sharedProps['${f['fid']}']};
       _props[made.id] = {
         for (final f in made.def.fields)
@@ -1057,13 +1380,18 @@ class NotebookSyncCore {
     final home = had == null ? null : notebook.notebook(had.notebookId);
     if (home == null || home.name == name) return;
     try {
-      final renamed = await notebook.saveNotebook(id: home.id, def: home.def.copyWith(name: name));
-      byName.removeWhere((_, n) => n.id == home.id);
-      byName[renamed.name] = renamed;
+      await _renameBook(home, name, byName);
     } catch (e) {
       // Not renamed (the store refused the name): the entry is read as before this change.
       _logError('Notebook sync: could not follow a notebook renamed on another device', error: e, detail: name);
     }
+  }
+
+  Future<Notebook> _renameBook(Notebook home, String name, Map<String, Notebook> byName) async {
+    final renamed = await notebook.saveNotebook(id: home.id, def: home.def.copyWith(name: name));
+    byName.remove(home.name);
+    byName[renamed.name] = renamed;
+    return renamed;
   }
 
   static Map _withoutFids(Map def) => {
@@ -1084,7 +1412,7 @@ class NotebookSyncCore {
   Future<Map<String, dynamic>?> _sharedBook(String name) async {
     if (_sharedBooks == null) {
       try {
-        final t = await folder.readText('.cache/notebooks.json');
+        final t = await folder.readText(_booksFile);
         final j = t == null ? null : jsonDecode(t);
         _sharedBooks = {for (final n in (j is Map ? j['notebooks'] as List? ?? const [] : const [])) '${(n as Map)['def']?['name']}': n};
       } catch (_) {
@@ -1098,9 +1426,12 @@ class NotebookSyncCore {
   /// [d] into Cache as entry [id] (made or replaced); returns the entry as stored. Values that do not fit their field stay in
   /// the file as the person's own properties.
   Future<NbEntry> _apply(String id, EntryDoc d, Map<String, Notebook> byName, {String? text, Notebook? draftIn, HeldSyncEdit? syncEdit}) async {
-    final known = byName.containsKey(d.notebook);
-    if (!known && draftIn == null) await _followRename(id, d.notebook, byName);
-    var book = draftIn ?? await _bookFor(d, byName);
+    final existing = await notebook.entry(id);
+    final ownId = existing?.notebookId;
+    // Known entries stay with their notebook if Markdown under a former name arrives after its marker.
+    final renamedHome = _bookAliasNames[ownId]?.contains(d.notebook) == true ? notebook.notebook(ownId!) : null;
+    if (draftIn == null && renamedHome == null && !byName.containsKey(d.notebook)) await _followRename(id, d.notebook, byName);
+    var book = draftIn ?? renamedHome ?? await _bookFor(d, byName);
     if (text != null) {
       // Read the fields again with the notebook's field names: the file was read before the notebook was here (the first entry of a
       // notebook that arrives made it just now; the entries after it in the same round were read before it existed, with no field
@@ -1112,7 +1443,6 @@ class NotebookSyncCore {
       final shared = await _sharedBook(d.notebook);
       if (shared?['saved_places'] == true) book = await notebook.ensureSavedPlaces();
     }
-    final existing = await notebook.entry(id);
     // An imported note keeps in Cache what its file does not hold (a Logseq page or block holds only its title and text).
     final keep = _items[id]?.imp != null && existing != null;
     final propToFid = {for (final e in _fieldProps(book).entries) e.value: e.key};
@@ -1229,6 +1559,7 @@ class NotebookSyncCore {
   Future<SyncReport> run() async {
     final r = SyncReport();
     await _load();
+    _bookAliasNames.clear();
     _sharedBooks = null;
     if (!await folder.reachable()) throw const FileSystemException("Can't reach the folder");
     await notebook.reload();
@@ -1277,7 +1608,12 @@ class NotebookSyncCore {
     final candidates = <_Cand>[];
     final outside = await _scan(byName, newOutside, unreadable, cache: cache, candidates: kind == SyncKind.share ? null : candidates);
     _stopped.removeWhere((id) => !cache.containsKey(id));
-    if (kind == SyncKind.share) await _markDeletedBooks(books, recovery, reservations.notebooks);
+    final sent = kind == SyncKind.share ? await _previousBooks() : const <Map>[];
+    final previous = <String, String>{
+      for (final n in sent)
+        if (n['id'] is String && n['def'] is Map && n['def']['name'] is String) n['id'] as String: n['def']['name'] as String,
+    };
+    if (kind == SyncKind.share) await _markDeletedBooks(books, sent, recovery, reservations.notebooks);
     final markerFiles = kind == SyncKind.share ? await folder.list(_markerDir) : const <FolderFile>[];
     final listedEntryMarks = _markers(markerFiles);
     final marks = listedEntryMarks.keys.toSet();
@@ -1294,8 +1630,7 @@ class NotebookSyncCore {
           for (final id in m.entries ?? const <String>{}) id: (id: m.id, version: bookMarkerVersions[m.id]!),
     };
     Map? shareVersions, markerWriters;
-    if ((marks.any(cache.containsKey) || (bookMarks.isNotEmpty &&
-        (reservations.notebooks.isNotEmpty || bookMarks.any((marker) => byName.containsKey(marker.name))))) && readShareVersions != null) {
+    if ((marks.any(cache.containsKey) || bookMarks.isNotEmpty) && readShareVersions != null) {
       try {
         final metadata = await readShareVersions!();
         shareVersions = metadata['files'] as Map?;
@@ -1359,11 +1694,40 @@ class NotebookSyncCore {
       for (final c in unreadable) if (c.entryId.isNotEmpty) c.entryId,
       for (final e in _items.entries) if (_ignored.contains(e.value.path)) e.key,
     };
-    final whole = await _holdWholeBooks(bookMarks: bookMarks, byName: byName, bookEntries: bookEntries,
+    final renameFiles = kind == SyncKind.share ? await _bookRenameFiles() : const <String, _BookRename>{};
+    final linked = _bookRenames.keys.toSet();
+    final pending = _planBookRenames(books, previous, renameFiles);
+    final sharedEntries = <String, List<String>>{};
+    for (final id in outside.keys) {
+      final local = cache[id];
+      if (local != null) sharedEntries.putIfAbsent(local.$1.id, () => []).add(id);
+    }
+    final homes = {for (final marker in bookMarks) marker.id: _homeOfBookDelete(marker, previous, books)};
+    final whole = await _holdWholeBooks(bookMarks: bookMarks, homes: homes, bookEntries: bookEntries,
       outside: outside, entryMarks: entryMarks, marks: marks, recovery: recovery, heldBooks: reservations.notebooks,
       blockedEntries: {...open, ..._stopped, ...unreadableIds.where((id) => !outside.containsKey(id))},
       versions: shareVersions, writers: markerWriters, report: r);
     _heldNotebookIds.addAll(whole.gone);
+    final heldBooks = {
+      for (final book in reservations.heldBooks.values) book.id: book,
+      for (final book in books) if (whole.gone.contains(book.id)) book.id: book,
+    };
+    final retiredRenames = <String>{};
+    var retryBookRenames = const <_BookRename>{};
+    if (kind == SyncKind.share) {
+      byName.removeWhere((_, book) => whole.gone.contains(book.id));
+      _rememberLinkedBookNames([...renameFiles.values, ...pending.values]);
+      final applicableDeletes = bookMarks.where((marker) {
+        final deletion = _bookDeletes[marker.id];
+        // A locally restored notebook is live before its receipt can be published at the end of the pass.
+        return deletion?.text != marker.text || _heldNotebookIds.contains(deletion?.localId) ||
+            notebook.notebook(deletion!.localId) == null;
+      }).toList();
+      retryBookRenames = await _applyBookRenames(byName, previous, applicableDeletes, renameFiles, pending, retiredRenames, heldBooks);
+      final byId = {for (final book in byName.values) book.id: book};
+      cache.updateAll((_, c) => (byId[c.$1.id] ?? c.$1, c.$2));
+    }
+    final survivingBooks = <String>{};
     final ids = {...cache.keys, ..._items.keys, ...outside.keys};
     // Notes whose id the person took out by hand in this run: never imported as new (see below).
     final held = <String>{};
@@ -1453,10 +1817,14 @@ class NotebookSyncCore {
               }
               if (s?.imp == null && (s == null || s.base != f.text)) continue;
             }
-          } else if (reservations.notebooks.isNotEmpty && !byName.containsKey(f.doc.notebook)) {
+          } else if (heldBooks.isNotEmpty && !byName.containsKey(f.doc.notebook)) {
             final shared = await _sharedBook(f.doc.notebook);
-            final book = shared == null ? (kind == SyncKind.share ? reservations.heldBooks[f.doc.notebook] : null)
-                : (reservations.notebooks.contains(shared['id']) ? Notebook.fromJson(shared) : null);
+            final name = f.doc.notebook;
+            final mapped = bookMarks.where((m) => m.name == name && _bookDeletes[m.id]?.text == m.text)
+                .map((m) => heldBooks[_bookDeletes[m.id]?.localId]).nonNulls.firstOrNull;
+            final book = shared == null ? (kind == SyncKind.share ? mapped ?? heldBooks.values.where((n) =>
+                n.name == name || _bookAliasNames[n.id]?.contains(name) == true).firstOrNull : null)
+                : heldBooks[shared['id']];
             final listing = f.listing;
             final version = shareVersions?[f.path];
             final entryModified = switch (version) {
@@ -1480,7 +1848,8 @@ class NotebookSyncCore {
             // written under the old notebook's own marker can be consumed.
             if (book != null && entryModified > 0 && bookMarks.any((m) =>
                 (m.id == book.id || (_bookDeletes[m.id]?.localId == book.id && _bookDeletes[m.id]?.text == m.text)) &&
-                m.name == book.name && entryModified <= m.at + deleteSkew.inMilliseconds)) {
+                (m.name == book.name || _bookDeletes[m.id]?.text == m.text || _bookAliasNames[book.id]?.contains(m.name) == true) &&
+                entryModified <= m.at + deleteSkew.inMilliseconds)) {
               await _keepHeldEdit(f, _parseAs(id, f.text, book, when: f.doc.when) ?? f.doc, book, byName, r);
               if (kind == SyncKind.share) await _consumeSharedDelete(id, f, s, marks, r);
               continue;
@@ -1549,6 +1918,7 @@ class NotebookSyncCore {
           if (c != null || (f != null && (s == null || fileChanged) && await notebook.entry(id) == null)) {
             await _removeMarker(id);
             marks.remove(id);
+            if (c != null) survivingBooks.add(c.$1.id);
           }
         }
         if (c != null) {
@@ -1695,10 +2065,22 @@ class NotebookSyncCore {
     _conflicts = conflicts;
     r.conflicts = conflicts.where((c) => c.kind != ConflictKind.heldNotebook).length;
     if (kind == SyncKind.share) {
-      await _publishBookRestores(bookMarks, books.where((n) => !whole.gone.contains(n.id)).toList(), reservations.notebooks, marks);
-      if (reservationsRead) _pruneBookDeletes(notebook.notebooks.map((n) => n.id).toSet(), reservations.notebooks);
+      final activeDeletes = [...bookMarks];
+      for (final marker in bookMarks) {
+        final home = homes[marker.id];
+        if (home == null || whole.gone.contains(home.id) || _bookDeletes[marker.id]?.text == marker.text) continue;
+        final entries = await notebook.entries(home.id);
+        if (entries.isEmpty || (!survivingBooks.contains(home.id) && !entries.any((entry) => (_items[entry.id]?.ch ?? 0) > marker.at))) continue;
+        // A surviving entry edit supersedes the whole delete and lets later renames travel.
+        if (await folder.readText(marker.file.path) != marker.text) continue;
+        await folder.delete(marker.file.path);
+        activeDeletes.remove(marker);
+      }
+      await _publishBookRestores(activeDeletes, byName.values.toList(), _heldNotebookIds, marks);
+      await _writeBookRenames(pending, renameFiles, linked, sharedEntries, activeDeletes, retryBookRenames, retiredRenames);
+      if (reservationsRead) _pruneBookDeletes(notebook.notebooks.map((n) => n.id).toSet(), _heldNotebookIds);
     }
-    if (!_logseq) await _writeBooks([for (final n in books) if (!whole.gone.contains(n.id)) n]);
+    if (!_logseq) await _writeBooks(kind == SyncKind.share ? byName.values : books);
     if (kind == SyncKind.share && recovery != null && reservations.sharedPhotos.isNotEmpty) {
       await _purgeSharedPhotos(recovery, reservations.sharedPhotos, {...localPhotos, ...reservations.attachments}, r);
     }
@@ -1733,15 +2115,17 @@ class NotebookSyncCore {
   }
 
   /// `.cache/notebooks.json`: each notebook's definition, so a device that does not have it yet makes it the same way.
-  Future<void> _writeBooks(List<Notebook> books) async {
-    final list = [
-      for (final n in books)
-        if (includePrivate || !n.private || privateBooks.contains(n.id))
-          {'id': n.id, 'template': n.template, 'def': n.def.toJson(), 'private': n.private, 'map': n.map, if (n.savedPlaces) 'saved_places': true, 'props': _fieldProps(n)},
-    ];
+  Future<void> _writeBooks(Iterable<Notebook> books) async {
+    final list = [for (final n in books) if (_bookIncluded(n)) _bookJson(n)];
     final text = '${const JsonEncoder.withIndent(' ').convert({'format': 'cache-notebooks', 'version': 1, 'notebooks': list})}\n';
-    if (await folder.readText('.cache/notebooks.json') != text) await folder.writeText('.cache/notebooks.json', text);
+    if (await folder.readText(_booksFile) != text) await folder.writeText(_booksFile, text);
   }
+
+  Map<String, dynamic> _bookJson(Notebook n) => {
+        'id': n.id, 'template': n.template, 'def': n.def.toJson(), 'private': n.private, 'map': n.map,
+        if (n.templateRef != null) 'template_ref': n.templateRef,
+        if (n.savedPlaces) 'saved_places': true, 'props': _fieldProps(n),
+      };
 
   static String _sha(String s) => sha256.convert(utf8.encode(s)).toString();
 

@@ -511,6 +511,29 @@ void main() {
       expect(r.server.core.ops, isNot(contains('entries')), reason: 'the notebooks are not even read');
     });
 
+    test('a share change renames an empty notebook in the headless store', () async {
+      final r = rig(shareOnAlways: true);
+      final serverBook = await r.server.book('Trail log');
+      final phone = Device(tmp, name: 'phone');
+      final phoneBook = await phone.book('Trail log');
+      final phoneShare = await Directory('${tmp.path}/phone-share').create();
+      await r.nb.run();
+      await phone.run(phoneShare);
+
+      await phone.store.saveNotebook(id: phoneBook.id, def: phoneBook.def.copyWith(name: 'Trips'));
+      await phone.run(phoneShare);
+      final received = IoFolder(shareDir().path);
+      final sent = IoFolder(phoneShare.path);
+      for (final file in await sent.list('')) {
+        if (!file.path.startsWith('.')) await received.writeText(file.path, (await sent.readText(file.path))!);
+      }
+      await r.nb.shareChanged({'notebooks'});
+
+      expect(r.server.store.notebooks.single.id, serverBook.id);
+      expect(r.server.store.notebooks.single.name, 'Trips');
+      expect(await r.server.store.entries(serverBook.id), isEmpty);
+    });
+
     test('a share that settled with other contents for notebooks imports; another share does not', () async {
       final r = rig(shareOnAlways: true);
       final phone = Device(tmp, name: 'phone');
