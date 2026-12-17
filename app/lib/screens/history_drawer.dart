@@ -10,13 +10,10 @@ import '../layout/modules_screen.dart' show addToHome;
 import '../theme.dart';
 import '../layout/adaptive.dart' show showFittedSheet;
 import '../platform/share_or_copy.dart' show shareTextOrCopy;
+import 'delete_feedback.dart';
 
 /// The docked chat list's width (a drawer's).
 const double kDockedChatListWidth = 304;
-
-// WORDING (owner-approved, build 53): the confirmation before a chat is deleted; same dialog as "Delete this book?". Chats never sync
-// to linked devices (Sharing has no chats kind), so the "synced devices" line is not shown.
-const String kDeleteChatQuestion = 'Delete this chat?';
 
 /// The list of past conversations, opened from the Ask top bar: New chat, a search box, then Pinned and
 /// the conversations grouped by date.
@@ -120,38 +117,20 @@ class _HistoryDrawerState extends State<HistoryDrawer> {
         final md = widget.chat.exportMarkdown(c.id);
         if (md != null && mounted) await shareTextOrCopy(context, c.title, md, widget.share);
       case 'delete':
-        final yes = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            key: const ValueKey('delete-confirm'),
-            title: const Text(kDeleteChatQuestion),
-            actions: [
-              TextButton(key: const ValueKey('delete-cancel'), onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
-              TextButton(
-                key: const ValueKey('delete-confirm-button'),
-                style: TextButton.styleFrom(foregroundColor: ctx.t.emergency),
-                onPressed: () => Navigator.of(ctx).pop(true),
-                child: const Text('Delete'),
-              ),
-            ],
-          ),
+        final chat = widget.chat;
+        await deleteWithUndo(
+          ScaffoldMessenger.of(context),
+          kind: 'Chat',
+          delete: () => chat.deleteConversation(c.id),
+          restore: (held) async {
+            if (!await chat.restoreDeletedConversation(held.id, held.operationId)) {
+              throw StateError('The chat is no longer available');
+            }
+          },
+          onDeleted: () {
+            if (mounted && Scaffold.maybeOf(context)?.isDrawerOpen == true) Navigator.of(context).pop();
+          },
         );
-        if (yes != true || !mounted) return;
-        final messenger = ScaffoldMessenger.of(context);
-        widget.chat.deleteConversation(c.id);
-        if (!widget.docked) Navigator.of(context).pop();
-        messenger.hideCurrentSnackBar();
-        messenger
-            .showSnackBar(SnackBar(
-              content: const Text('Chat deleted'),
-              persist: false, // a snack bar with an action would otherwise stay until dismissed
-              duration: const Duration(seconds: 6),
-              action: SnackBarAction(label: 'Undo', onPressed: () => widget.chat.undoDelete(c.id)),
-            ))
-            .closed
-            .then((reason) {
-          if (reason != SnackBarClosedReason.action) widget.chat.purgeConversation(c.id);
-        });
     }
   }
 

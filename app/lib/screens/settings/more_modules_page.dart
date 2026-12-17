@@ -211,7 +211,7 @@ class AskModule {
   }
 
   int get _modelBytes => _app.models.fold<int>(0, (s, m) => s + m.size);
-  int get _chats => deps.chat.store?.list().length ?? 0;
+  int get _chats => deps.chat.store?.conversationCountForWipe ?? 0;
   bool get _hasData => _app.models.isNotEmpty || _chats > 0;
 
   /// "Model and 14 conversations".
@@ -378,8 +378,10 @@ class AskModule {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'This deletes ${_app.models.isEmpty ? '' : 'the model${chats > 0 ? ' and ' : ''}'}'
-              '${chats > 0 ? '$chats saved ${chats == 1 ? 'conversation' : 'conversations'}' : ''} from this device. Ask stays off. This cannot be undone.',
+              'This permanently deletes ${_app.models.isEmpty ? '' : 'the model${chats > 0 ? ' and ' : ''}'}'
+              '${chats > 0 ? '$chats saved ${chats == 1 ? 'conversation' : 'conversations'}' : ''}'
+              ' from ${plat.isWeb ? 'this computer' : 'this device'}. '
+              '${chats > 0 ? 'Recently deleted chats are deleted too. ' : ''}Ask stays off.',
               key: const ValueKey('ask-delete-confirm'),
             ),
             if (bytes > 0) ...[
@@ -415,7 +417,11 @@ class AskModule {
         failures.add("Couldn't delete $name: its file couldn't be removed.");
       }
     }
-    deps.chat.deleteAllConversations();
+    try {
+      await deps.chat.deleteAllConversations();
+    } catch (_) {
+      failures.add("Couldn't delete conversations.");
+    }
     if (failures.isNotEmpty && context.mounted) {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()

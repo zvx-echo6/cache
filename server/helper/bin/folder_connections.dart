@@ -63,6 +63,7 @@ class FolderTarget {
 ///   nbfolders.connect {kind, path} -> {error?}      `error` is the phone's words when the folder cannot be used
 ///   nbfolders.disconnect {id} -> null                nbfolders.pause {id, paused} -> null
 ///   nbfolders.sync {} -> null                        a pass; answered when it is done
+///   nbfolders.imported_from {id} -> the folder kind for this entry, or null
 ///   nbfolders.set_tag {id, tag} -> null              nbfolders.resolve {id, entry, kind, path, keep_cache} -> null
 class FolderConnections implements OpHandler {
   FolderConnections({
@@ -211,11 +212,11 @@ class FolderConnections implements OpHandler {
         if (r.imported.isNotEmpty) log?.call('notebook folders: ${r.imported.length} notes added from ${t.kind == SyncKind.obsidian ? 'Obsidian' : 'Logseq'}');
         if (r.merged.isNotEmpty) log?.call('notebook folders: ${r.merged.length} combined with changes in ${t.kind == SyncKind.obsidian ? 'Obsidian' : 'Logseq'}');
         if (r.keptAsTwo.isNotEmpty) log?.call('notebook folders: ${r.keptAsTwo.length} changed in the same words in both places; the other version is kept as a new entry');
-        if (r.read > 0 || r.removedHere > 0 || r.imported.isNotEmpty || r.merged.isNotEmpty || r.keptAsTwo.isNotEmpty || r.deleted > 0) changedNotebooks?.call();
-        final n = e.conflicts.length;
+        if (r.read > 0 || r.removedHere > 0 || r.imported.isNotEmpty || r.merged.isNotEmpty || r.keptAsTwo.isNotEmpty ||
+            r.keptDeletedEdits.isNotEmpty || r.deleted > 0) changedNotebooks?.call();
         final at = _now();
         _syncedAt[t.id] = at.millisecondsSinceEpoch;
-        _status[t.id] = n > 0 ? (n == 1 ? '1 change needs a decision' : '$n changes need a decision') : 'Synced ${_clock(at)}';
+        _status[t.id] = r.status('Synced ${_clock(at)}');
       } on FileSystemException catch (x) {
         _status[t.id] = (x.osError?.errorCode == 28) ? "Can't write: storage is full." : "Can't reach the folder.";
       } catch (x) {
@@ -310,14 +311,15 @@ class FolderConnections implements OpHandler {
     unawaited(syncAll());
   }
 
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache}) async {
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async {
     final t = target(id);
-    if (t == null) return;
+    if (t == null) return null;
     await store.reload();
     final e = await _engine(t);
-    await e.resolve(c, keepCache: keepCache);
+    final batch = await e.resolve(c, keepCache: keepCache);
     _conflicts[id] = [for (final x in conflicts(id)) if (!(x.entryId == c.entryId && x.kind == c.kind && x.path == c.path)) x];
     unawaited(syncAll());
+    return batch;
   }
 
   // ---- the ops ----
@@ -348,6 +350,13 @@ class FolderConnections implements OpHandler {
     switch (op) {
       case 'nbfolders.state':
         return stateJson();
+      case 'nbfolders.imported_from':
+        final entry = id();
+        for (final t in _targets.where((target) => target.kind != SyncKind.logseqExport)) {
+          final links = await NotebookSyncCore.links(File('${_dir.path}/${t.id}.json'));
+          if (links.imported.contains(entry)) return t.kind.name;
+        }
+        return null;
       case 'nbfolders.connect':
         final kind = const [SyncKind.obsidian, SyncKind.logseq, SyncKind.logseqExport].where((k) => k.name == a['kind']).firstOrNull;
         final path = a['path'];
@@ -369,8 +378,7 @@ class FolderConnections implements OpHandler {
       case 'nbfolders.resolve':
         final kind = ConflictKind.values.where((k) => k.name == a['kind']).firstOrNull;
         if (kind == null) throw const CacheSearchException('bad_args', 'kind is needed');
-        await resolve(id(), SyncConflict(entryId: '${a['entry']}', kind: kind, title: '${a['title'] ?? ''}', path: '${a['path'] ?? ''}'), keepCache: a['keep_cache'] == true);
-        return null;
+        return resolve(id(), SyncConflict(entryId: '${a['entry']}', kind: kind, title: '${a['title'] ?? ''}', path: '${a['path'] ?? ''}'), keepCache: a['keep_cache'] == true);
     }
     throw CacheSearchException('unsupported', 'unknown op $op');
   }

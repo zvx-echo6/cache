@@ -24,7 +24,14 @@ abstract interface class CarPlaces {
 /// ignores it and opens the file as before.)
 Map<String, dynamic> carPlacesConfig(Map<String, dynamic> extra) => {
       for (final k in const ['user', 'places', 'regions'])
-        if (extra[k] != null) k: k == 'user' && extra[k] is Map ? {...(extra[k] as Map).cast<String, dynamic>(), 'read_only': true} : extra[k],
+        if (extra[k] != null)
+          k: k == 'user' && extra[k] is Map
+              ? {
+                  ...(extra[k] as Map).cast<String, dynamic>(),
+                  'read_only': true,
+                  if (extra['notebook'] case {'db_path': final String path}) 'notebook_db_path': path,
+                }
+              : extra[k],
     };
 
 /// [CarPlaces] on a core handle of its own, opened at the car's first call with [config] (the main core's config, built

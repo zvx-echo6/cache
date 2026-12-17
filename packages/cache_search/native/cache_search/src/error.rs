@@ -6,6 +6,8 @@ use serde_json::json;
 pub enum ErrorCode {
     BadJson,
     NotFound,
+    Conflict,
+    Expired,
     IndexMissing,
     IndexStale,
     Busy,
@@ -36,6 +38,8 @@ impl ErrorCode {
         match self {
             ErrorCode::BadJson => "bad_json",
             ErrorCode::NotFound => "not_found",
+            ErrorCode::Conflict => "conflict",
+            ErrorCode::Expired => "expired",
             ErrorCode::IndexMissing => "index_missing",
             ErrorCode::IndexStale => "index_stale",
             ErrorCode::Busy => "busy",
@@ -157,7 +161,10 @@ impl ErrorCode {
         match s {
             "bad_json" => ErrorCode::BadJson,
             "not_found" => ErrorCode::NotFound,
+            "conflict" => ErrorCode::Conflict,
+            "expired" => ErrorCode::Expired,
             "io" => ErrorCode::Io,
+            "busy" => ErrorCode::Busy,
             "not_configured" => ErrorCode::NotConfigured,
             "fetch_failed" => ErrorCode::FetchFailed,
             "quota" => ErrorCode::Quota,

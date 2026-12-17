@@ -114,6 +114,8 @@ class MemStore implements NotebookStore {
     bool draft = false,
     bool private = false,
     Map<String, dynamic> props = const {},
+    HeldSyncEdit? syncEdit,
+    ({String format, List<String> lines})? syncExtra,
   }) async {
     final eid = id ?? 'e${++_n}';
     return _entries[eid] = NbEntry(

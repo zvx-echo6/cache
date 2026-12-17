@@ -302,6 +302,8 @@ void main() {
       final r = await SettingsRig.create(tester);
       r.store.create(title: 'Treating burns');
       r.store.create(title: 'Water purification');
+      final held = r.store.create(title: 'Held');
+      await r.store.delete(held.id);
       r.chat.historyRevision.value++;
       await r.show(tester, AssistantPage(deps: r.deps));
       expect(find.text('2 on this device'), findsOneWidget);
@@ -315,6 +317,7 @@ void main() {
       await tester.tap(find.text('Delete all conversations'));
       await tester.pumpAndSettle();
       expect(find.text('Delete all conversations?'), findsOneWidget);
+      expect(find.textContaining('including recently deleted chats'), findsOneWidget);
       expect(r.store.list(), hasLength(2), reason: 'nothing deleted yet');
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
@@ -324,6 +327,7 @@ void main() {
       await tester.tap(find.text('Delete all'));
       await tester.pumpAndSettle();
       expect(r.store.list(), isEmpty);
+      expect(r.store.conversationCountForWipe, 0);
       await r.dispose(tester);
     });
   });

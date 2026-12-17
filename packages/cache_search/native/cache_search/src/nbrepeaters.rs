@@ -346,6 +346,9 @@ impl Ext {
         };
         for l in lists {
             let found = self.nbr_call("source_migrated", &json!({"from": l.id}))?;
+            if found["held"] == true {
+                continue;
+            }
             let existing = match found["notebook_id"].as_str() {
                 Some(id) => Some(self.nbr_call("notebook", &json!({"id": id}))?),
                 None => None,
