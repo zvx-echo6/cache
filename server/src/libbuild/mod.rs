@@ -1576,11 +1576,15 @@ impl BuildService {
 
     /// Delete the points listed in the library's `pending_deletes` from the work shard. Holds `ops` (the caller does).
     fn apply_pending_deletes(&self, lib: &str) -> Result<(), String> {
-        let pending = lock(&self.st).libs.iter().find(|l| l.id == lib).map(|l| l.pending_deletes.clone()).unwrap_or_default();
+        let (pending, empty) = lock(&self.st).libs.iter().find(|l| l.id == lib)
+            .map(|l| (l.pending_deletes.clone(), l.books.is_empty())).unwrap_or_default();
         if pending.is_empty() {
             return Ok(());
         }
-        {
+        if empty {
+            publication::if_missing(std::fs::remove_dir_all(self.work_dir(lib)))
+                .map_err(|e| format!("clearing the empty library’s work shard: {e}"))?;
+        } else {
             let w = self.open_work(lib)?;
             for p in &pending {
                 w.delete_doc(&p.doc_id, p.doc_version, p.pieces as usize).map_err(|e| e.to_string())?;
@@ -2220,7 +2224,8 @@ impl BuildService {
     pub fn delete_book(&self, id: &str, doc: &str) -> Result<Value, ApiErr> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
-        if self.book_of(id, doc).is_some() {
+        let has_surviving_books = lock(&self.st).libs.iter().find(|l| l.id == id).is_some_and(|l| l.books.len() > 1);
+        if has_surviving_books && self.book_of(id, doc).is_some() {
             self.ensure_work_packs(id).map_err(|e| err(500, "server_error", e))?;
         }
         let mut deleted_hashes: Vec<String> = vec![];

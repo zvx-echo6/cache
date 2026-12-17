@@ -84,6 +84,19 @@ fn require_space(phase: &str, path: &Path, bytes: u64, measure: &dyn Fn(&Path) -
     Ok(())
 }
 
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(a).ok().zip(fs::metadata(b).ok()).is_some_and(|(a, b)| a.dev() == b.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 impl Bundle {
     pub(super) fn new(live: PathBuf) -> Self {
         let id = live.file_name().expect("library directory has a name").to_string_lossy();
@@ -237,7 +250,9 @@ impl Bundle {
         let version = seq.to_string();
         let commit = Commit { seq, published_at: crate::library::now_rfc3339(), rejection: None };
         let io = |error: io::Error| format!("staging publication of {id}: {error}");
-        self.require_stage_space(shard_bytes, source_packs, measure)?;
+        if !meta.books.is_empty() {
+            self.require_stage_space(shard_bytes, source_packs, measure)?;
+        }
         fs::create_dir(&self.stage).map_err(io)?;
         let staging = (|| -> Result<(), String> {
             self.copy_library_files().map_err(io)?;
@@ -246,7 +261,13 @@ impl Bundle {
             fs::create_dir(&packs).map_err(io)?;
             for book in &meta.books {
                 let name = pack_file_name(&book.doc_id, book.doc_version);
-                write_pack_link(&source_packs.join(&name), &packs.join(name)).map_err(io)?;
+                let from = source_packs.join(&name);
+                let to = packs.join(name);
+                if fs::hard_link(&from, &to).is_err() {
+                    require_space("copying a pack", &packs, fs::metadata(&from).map_err(io)?.len(), measure)?;
+                    fs::copy(&from, &to).map_err(io)?;
+                    fs::File::open(&to).and_then(|f| f.sync_all()).map_err(io)?;
+                }
             }
             sync_dir(&packs).map_err(io)?;
             if !meta.books.is_empty() {
@@ -275,23 +296,26 @@ impl Bundle {
     }
 
     fn keyword_bytes(&self, shard_bytes: u64) -> u64 {
-        // The keyword writer can hold the working index and the sealed copy.
+        // Sealing moves the Tantivy files. The prior snapshot is the best
+        // estimate of a whole index; allow for a first build or large growth.
         let previous = dir_bytes(&self.live.join(incremental::PUBLISHED_KEYWORDS));
-        shard_bytes.max(previous.saturating_mul(2))
+        (shard_bytes / 8).max(previous)
     }
 
     fn require_stage_space(&self, shard_bytes: u64, source_packs: &Path, measure: &dyn Fn(&Path) -> Result<u64, String>) -> Result<(), String> {
-        let other = dir_bytes(&self.live).saturating_sub(dir_bytes(&self.live.join("shard")))
-            .saturating_sub(dir_bytes(&self.live.join("packs")));
-        // Include the ancillary files and existing pack sizes even when they
-        // can be hard-linked. The first check also covers small metadata files.
-        let bytes = shard_bytes.saturating_add(self.keyword_bytes(shard_bytes)).saturating_add(other)
-            .saturating_add(dir_bytes(source_packs));
+        let ancillary = self.preserved_files().map_err(|e| e.to_string())?.into_iter()
+            .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| dir_bytes(&entry.path()))
+            .sum::<u64>();
+        let pack_bytes = if same_volume(source_packs, self.parent()) { 0 } else { dir_bytes(source_packs) };
+        let bytes = shard_bytes.saturating_add(self.keyword_bytes(shard_bytes)).saturating_add(ancillary)
+            .saturating_add(pack_bytes);
         require_space("staging", self.parent(), bytes, measure)
     }
 
-    fn copy_library_files(&self) -> io::Result<()> {
-        let Some(entries) = absent(fs::read_dir(&self.live))? else { return Ok(()) };
+    fn preserved_files(&self) -> io::Result<Vec<fs::DirEntry>> {
+        let Some(entries) = absent(fs::read_dir(&self.live))? else { return Ok(Vec::new()) };
+        let mut preserved = Vec::new();
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -302,7 +326,14 @@ impl Bundle {
             ) {
                 continue;
             }
-            let to = self.stage.join(&name);
+            preserved.push(entry);
+        }
+        Ok(preserved)
+    }
+
+    fn copy_library_files(&self) -> io::Result<()> {
+        for entry in self.preserved_files()? {
+            let to = self.stage.join(entry.file_name());
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 incremental::copy_dir_synced(&entry.path(), &to).map_err(io::Error::other)?;
@@ -443,14 +474,17 @@ impl BuildService {
         } else {
             dir_bytes(&bundle.live.join("shard")).max(dir_bytes(&packs).saturating_mul(2))
         };
-        require_space("work-shard optimization", &self.work_root(id), work_bytes, &measure)?;
+        if !meta.books.is_empty() {
+            require_space("work-shard optimization", &self.work_root(id), work_bytes, &measure)?;
+        }
         self.discard_uncommitted_packs(meta, &packs)?;
         bundle.prepare(meta, &packs, work_bytes, |shard| {
             {
                 let work = self.open_work(id)?;
                 work.optimize().and_then(|()| work.flush()).map_err(|e| e.to_string())?;
             }
-            bundle.require_stage_space(dir_bytes(&work), &packs, &measure)?;
+            let optimized = dir_bytes(&work);
+            require_space("staging search", bundle.parent(), optimized.saturating_add(bundle.keyword_bytes(optimized)), &measure)?;
             incremental::publish_copy(&work, shard).map_err(|e| e.to_string())
         }, &|| self.is_stopping(), &measure)
     }
@@ -473,9 +507,10 @@ impl BuildService {
             return Ok(());
         }
         let versions = meta.books.iter().map(|book| (book.doc_id.as_str(), book.doc_version)).collect();
-        let work = self.open_work(&meta.id)?;
-        work.retain_document_versions(&versions).map_err(|e| e.to_string())?;
-        drop(work);
+        if !meta.books.is_empty() {
+            let work = self.open_work(&meta.id)?;
+            work.retain_document_versions(&versions).map_err(|e| e.to_string())?;
+        }
         self.refresh_working_copies(&meta.id)?;
         for path in abandoned {
             fs::remove_file(path).map_err(io)?;
@@ -735,6 +770,40 @@ mod tests {
         assert!(live_docs(&svc, &id) > old);
     }
 
+    #[test]
+    fn deleting_the_last_book_publishes_even_below_the_build_reserve() {
+        let d = TempDir::new("empty-publication-low-space");
+        let (svc, _) = rig_with(&d, Default::default());
+        let id = new_lib(&svc, "Remove final book");
+        add(&svc, &id, "only.pdf", &book("alpine bearings", 3, Some("Old")));
+        svc.run_one();
+        let doc = super::super::lock(&svc.st).libs[0].books[0].doc_id.clone();
+        *super::super::lock(&svc.publish_available) = Some(1);
+        svc.delete_book(&id, &doc).unwrap();
+        svc.publish(&id).unwrap();
+        let live = svc.live_dir(&id);
+        assert!(live.is_dir());
+        assert!(!live.join("shard").exists());
+        assert_eq!(fs::read_dir(live.join("packs")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_budgets_linked_packs_and_a_moved_keyword_snapshot_once() {
+        const MIB: u64 = 1024 * 1024;
+        let d = TempDir::new("estimate-linked-packs");
+        let live = d.0.join("library");
+        let snapshot = live.join(incremental::PUBLISHED_KEYWORDS);
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::File::create(snapshot.join("index")).unwrap().set_len(96 * MIB).unwrap();
+        let packs = d.0.join("work-packs");
+        fs::create_dir(&packs).unwrap();
+        fs::File::create(packs.join("book@1.cdoc")).unwrap().set_len(2048 * MIB).unwrap();
+        let bundle = Bundle::new(live);
+        // 256 MiB of vectors, 96 MiB of keywords and the 256 MiB reserve.
+        bundle.require_stage_space(256 * MIB, &packs, &|_| Ok(608 * MIB)).unwrap();
+        assert!(bundle.require_stage_space(256 * MIB, &packs, &|_| Ok(608 * MIB - 1)).is_err());
+    }
     #[test]
     fn corrupt_installed_pack_recovers_without_exposing_its_shard() {
         for cut in ["switched-missing", "switched-damaged", "old-cleaned-damaged"] {
