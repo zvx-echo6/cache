@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::circles::{Audience, Circle, ItemId};
+use anyhow::ensure;
 pub use cache_rns::Asker;
 use std::time::{Duration, Instant};
 
@@ -383,6 +384,15 @@ impl Inner {
             .collect();
         self.circles.reconcile_group_members(&members)?;
         Ok(members)
+    }
+
+    pub(crate) fn record_local_group_delete(&self, id: &crate::circles::ItemId) -> Result<()> {
+        let saved = self.groups.saved.lock().unwrap();
+        ensure!(self.group_exchange && !saved.off, Refused);
+        let me = self.device.public();
+        let current = saved.groups.iter().filter(|group| group.chain.head().member(&me).is_some())
+            .map(|group| group.id()).collect();
+        self.circles.record_shared_delete(id, &current)
     }
 
     pub(crate) fn group_sync_status(&self, group: GroupId) -> Option<(RosterHead, Vec<MemberStatus>)> {

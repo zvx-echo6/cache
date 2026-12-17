@@ -342,23 +342,26 @@ fn group_updates_leave_the_formerly_shared_folder_intact() {
 #[test]
 fn an_active_replica_can_delete_the_version_it_received() {
     use cache_sync::circles::{Folder, Kind};
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{symlink, MetadataExt};
     let tmp = tempfile::tempdir().unwrap();
     let hub = common::hub();
     let a_dir = tmp.path().join("a");
     let b_dir = tmp.path().join("b");
+    let c_dir = tmp.path().join("c");
     let a = scoped::auto_engine(&a_dir, "Publisher", &hub);
     let b = scoped::auto_engine(&b_dir, "Receiver", &hub);
-    let c = scoped::auto_engine(&tmp.path().join("c"), "Third device", &hub);
+    let c = scoped::auto_engine(&c_dir, "Third device", &hub);
     let group = scoped::group(&a, "Shared deletion");
     scoped::join(&a, &b, group, false);
     scoped::join(&a, &c, group, false);
     let request = scoped::scope(&a, group, Kind::Models);
     let root = tmp.path().join("models");
+    let alias = tmp.path().join("shared-storage");
     let file = root.join("shared.gguf");
     scoped::put(&file, b"active group version");
+    symlink(&root, &alias).unwrap();
     let inode = std::fs::metadata(&file).unwrap().ino();
-    a.register_circle_root(Folder::Models, &root).unwrap();
+    call(&a, "share_add", json!({"id":"models","path":alias}));
     scoped::enable(&a, request);
     scoped::enable(&b, request);
     scoped::enable(&c, request);
@@ -367,8 +370,10 @@ fn an_active_replica_can_delete_the_version_it_received() {
     let copies = |engine: &SyncEngine| scoped::installed(engine, Kind::Models, Folder::Models, "shared.gguf");
     common::wait("two active group replicas", 90, || copies(&b).len() == 1 && copies(&c).len() == 1);
     let id = copies(&b).remove(0).0;
-    scoped::put(&b_dir.join("preferences.json"), br#"{"deletedItemRetentionDays":7}"#);
-    b.circles().record_delete(&id).unwrap();
+    scoped::put(&a_dir.join("preferences.json"), br#"{"deletedItemRetentionDays":7}"#);
+    scoped::put(&b_dir.join("preferences.json"), br#"{"deletedItemRetentionDays":30}"#);
+    scoped::put(&c_dir.join("preferences.json"), br#"{"deletedItemRetentionDays":90}"#);
+    assert_eq!(call(&b, "group_delete_item", json!({"id":id})), json!({"ok":true}));
     common::wait_dbg("the publisher and third member to hold the deletion", 90, || {
         !file.exists() && copies(&a).is_empty() && copies(&c).is_empty()
             && held(&a)["items"].as_array().unwrap().len() == 1
@@ -378,14 +383,18 @@ fn an_active_replica_can_delete_the_version_it_received() {
     assert_eq!(held(&b)["items"], json!([]), "the local delete does not enter recovery");
 
     let row = held(&a)["items"][0].clone();
+    assert_eq!(row["device"], scoped::key(&b).to_string());
     let op = row["id"].as_str().unwrap();
     assert_eq!(held(&c)["items"][0]["id"], op);
     assert_eq!(row["kind"], "Model");
     assert_eq!(row["bytes"], b"active group version".len());
     assert_eq!(row["key"], format!("group:{op}"));
     let expires = row["expiresAt"].as_u64().unwrap();
-    assert_eq!(expires - row["deletedAt"].as_u64().unwrap(), 7 * 86_400_000);
-    assert_eq!(held(&c)["items"][0]["expiresAt"], expires);
+    let third_row = held(&c)["items"][0].clone();
+    let third_expiry = third_row["expiresAt"].as_u64().unwrap();
+    assert_eq!(expires - row["heldAt"].as_u64().unwrap(), 7 * 86_400_000);
+    assert_eq!(third_expiry - third_row["heldAt"].as_u64().unwrap(), 90 * 86_400_000);
+    assert!(row["heldAt"].as_u64().unwrap() >= row["deletedAt"].as_u64().unwrap());
     let held_file = a_dir.join(".group-recently-deleted").join(op).join("models/shared.gguf");
     assert_eq!(std::fs::metadata(&held_file).unwrap().ino(), inode);
     assert_eq!(std::fs::read(&held_file).unwrap(), b"active group version");
@@ -406,15 +415,16 @@ fn an_active_replica_can_delete_the_version_it_received() {
     scoped::put(&a_dir.join("preferences.json"), br#"{"deletedItemRetentionDays":90}"#);
     assert_eq!(held(&a)["items"][0]["expiresAt"], expires);
     assert_eq!(call(&a, "group_recovery_purge_expired", json!({"now":expires - 1}))["count"], 0);
-    assert_eq!(call(&a, "group_recovery_restore", json!({"id":op}))["ok"], true);
+    assert_eq!(call(&a, "group_recovery_list", json!({"key":row["key"]}))["items"][0]["id"], op);
+    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"]}))["ok"], true);
     common::wait_dbg("the re-add reaches the deleter and the third member", 90, || {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).iter().any(|(_, data)| data == b"active group version"))
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
     assert_eq!(call(&c, "group_recovery_restore", json!({"id":op}))["reason"], "conflict");
-    assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":expires})), json!({"count":1,"files_pending":false}));
+    assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":third_expiry})), json!({"count":1,"files_pending":false}));
     assert_eq!(held(&c)["held_bytes"], 0);
     let id = copies(&b).remove(0).0;
-    b.circles().record_delete(&id).unwrap();
+    assert_eq!(call(&b, "group_delete_item", json!({"id":id})), json!({"ok":true}));
     common::wait("the later version can also be held", 90, || {
         [&a, &c].into_iter().all(|engine| held(engine)["items"].as_array().unwrap().len() == 1)
     });
@@ -440,8 +450,38 @@ fn held(engine: &SyncEngine) -> serde_json::Value {
 }
 
 #[test]
+fn local_group_delete_requires_an_enabled_publication() {
+    use cache_sync::circles::{Folder, Kind, Selection};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let engine = scoped::auto_engine(&tmp.path().join("engine"), "Publisher", &hub);
+    let root = tmp.path().join("models");
+    let file = root.join("manual.gguf");
+    scoped::put(&file, b"manual deletion");
+    engine.register_circle_root(Folder::Models, &root).unwrap();
+    engine.rescan_circle_items().unwrap();
+    let id = scoped::installed(&engine, Kind::Models, Folder::Models, "manual.gguf").remove(0).0;
+    let delete = || engine.call("group_delete_item", &json!({"id":id}));
+    let refused = |result: anyhow::Result<Value>| assert_eq!(result.unwrap_err().to_string(), "group sync refused");
+    refused(delete());
+    let group = scoped::group(&engine, "Publication");
+    let request = scoped::scope(&engine, group, Kind::Models);
+    scoped::enable(&engine, request);
+    let mut selection = Selection { enabled: true, ..Default::default() };
+    selection.items.insert(id.clone(), false);
+    engine.circles().set_selection(request.circle, selection).unwrap();
+    refused(delete());
+    assert_eq!(std::fs::read(&file).unwrap(), b"manual deletion");
+    scoped::enable(&engine, request);
+    assert_eq!(delete().unwrap(), json!({"ok":true}));
+    assert!(scoped::installed(&engine, Kind::Models, Folder::Models, "manual.gguf").is_empty());
+    engine.close();
+}
+
+#[test]
 fn linked_delete_defaults_to_the_held_store_and_can_still_use_the_switch() {
     use cache_sync::circles::{Folder, Kind};
+    use std::os::unix::fs::symlink;
     let tmp = tempfile::tempdir().unwrap();
     let hub = common::hub();
     let source = scoped::auto_engine(&tmp.path().join("source"), "Linked sender", &hub);
@@ -449,11 +489,14 @@ fn linked_delete_defaults_to_the_held_store_and_can_still_use_the_switch() {
     let receiver = scoped::auto_engine(&receiver_dir, "Linked receiver", &hub);
     let root = tmp.path().join("models");
     let copy = tmp.path().join("copy");
+    let alias = tmp.path().join("shared-storage");
     scoped::put(&root.join("hard.gguf"), b"old hard delete");
     scoped::put(&root.join("held.gguf"), b"held linked delete");
+    std::fs::create_dir(&copy).unwrap();
+    symlink(&copy, &alias).unwrap();
     scoped::link(&source, &receiver);
     call(&source, "share_add", json!({"id":"models","path":root}));
-    call(&receiver, "share_join", json!({"id":"models","path":copy}));
+    call(&receiver, "share_join", json!({"id":"models","path":alias}));
     common::wait("both linked files", 90, || ["hard.gguf", "held.gguf"].into_iter().all(|name| {
         scoped::installed(&receiver, Kind::Models, Folder::Models, name).len() == 1
     }));

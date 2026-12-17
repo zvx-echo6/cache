@@ -105,6 +105,8 @@ pub struct Deletion {
 impl Deletion {
     pub(crate) fn fits(&self, record: &Record, sender: &str, circle: Circle) -> bool {
         let Some(change) = &record.change else { return false; };
+        // Validate the legacy authored interval. Recovery retention is local
+        // to the receiver and never participates in wire admission.
         let elapsed = self.expires_at.checked_sub(change.at);
         change.author == sender && record.publication.publisher == sender
             && record.publication.item_id == self.id && self.circle == circle

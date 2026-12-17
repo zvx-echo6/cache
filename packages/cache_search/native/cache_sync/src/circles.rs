@@ -1142,11 +1142,21 @@ impl Catalogue {
     /// Mark an explicit deletion in the circles where the item was active.
     /// Filesystem absence alone does not call this method.
     pub fn record_delete(&self, id: &ItemId) -> Result<()> {
+        self.record_item_delete(id, None)
+    }
+
+    pub(crate) fn record_shared_delete(&self, id: &ItemId, current_groups: &BTreeSet<GroupId>) -> Result<()> {
+        self.record_item_delete(id, Some(current_groups))
+    }
+
+    fn record_item_delete(&self, id: &ItemId, current_groups: Option<&BTreeSet<GroupId>>) -> Result<()> {
         let now = crate::now_ms();
-        let expires_at = self.delete_deadline(now);
+        // The legacy group record still carries an authored wire deadline.
+        let expires_at = recovery::fixed_deadline(now, None);
         let garbage = self.change(|state| {
             let active = state.active_group_routes(id);
-            state.record_group_delete(id, &active, &self.me, now, expires_at);
+            let recorded = state.record_group_delete(id, &active, &self.me, now, expires_at, current_groups);
+            ensure!(current_groups.is_none() || recorded, Refused);
             let item = state.items.get_mut(id).context("unknown item")?;
             let mut garbage = None;
             if !item.deleted {
@@ -1233,6 +1243,7 @@ impl Catalogue {
     fn observe_root(&self, folder: Folder, path: &Path, scan: RootScan<'_>) -> Result<()> {
         let Some(kind) = folder.kind() else { return Ok(()) };
         let path = fs::canonicalize(path)?;
+        let pending = if folder == Folder::Libraries { crate::publishing_libraries(&path, scan.files)? } else { BTreeSet::new() };
         let garbage = self.change(|state| {
             let root = state.roots.entry(folder).or_insert_with(|| Root {
                 path: path.clone(),
@@ -1261,6 +1272,7 @@ impl Catalogue {
             for (rel, entry) in scan.files {
                 if !entry.deleted && folder.valid(rel) {
                     if let Some(unit) = folder.unit(rel) {
+                        if pending.contains(unit) { continue; }
                         let mut entry = entry.clone();
                         entry.ctr = 0;
                         candidates.entry(unit).or_default().push(ManifestFile {
@@ -1353,6 +1365,23 @@ impl Catalogue {
         Ok(())
     }
 
+    pub(crate) fn mark_libraries_publishing(&self, root: &Path, pending: &BTreeSet<String>) -> Result<()> {
+        if pending.is_empty() || !self.available { return Ok(()); }
+        let root = fs::canonicalize(root)?;
+        self.change(|state| {
+            if state.roots.get(&Folder::Libraries).is_some_and(|current| current.path == root) {
+                for item in state.items.values_mut() {
+                    if matches!(&item.location, Location::Root { folder: Folder::Libraries, unit } if pending.contains(unit)) {
+                        item.available = false;
+                        item.linked.clear();
+                    }
+                }
+                state.refresh(None);
+            }
+            Ok(())
+        })
+    }
+
     /// Register an inventory root independently of linked sharing. It is scanned
     /// only when the legacy scanner does not own that root.
     pub(crate) fn register_root(&self, folder: Folder, path: &Path) -> Result<()> {
@@ -1423,9 +1452,18 @@ impl Catalogue {
         }
         let mut files = Vec::new();
         let mut complete = true;
+        let libraries = (folder == Folder::Libraries).then(|| crate::library_roots(root)).transpose()?;
         let mut skip: Vec<_> = folder.skip().iter().map(|s| s.to_string()).collect();
         skip.extend_from_slice(extra);
-        walk(root, root, &skip, &[], &mut files, &mut complete);
+        if let Some(libraries) = &libraries {
+            for unit in libraries.keys() {
+                if !crate::excluded(&skip, unit) {
+                    walk(root, &root.join(unit), &skip, &[], &mut files, &mut complete);
+                }
+            }
+        } else {
+            walk(root, root, &skip, &[], &mut files, &mut complete);
+        }
         ensure!(complete, "could not list the complete inventory at {}", root.display());
         // An upgraded root can keep its linked history after its linked switch
         // was turned off. Use that history when classifying its first scan.
@@ -1454,6 +1492,7 @@ impl Catalogue {
         let mut errors = Vec::new();
         for (rel, path, metadata) in files {
             let Some(unit) = folder.unit(&rel) else { continue };
+            if libraries.as_ref().is_some_and(|roots| !roots.contains_key(unit)) { continue; }
             let key = (metadata.len(), mtime_ms(&metadata));
             if seen.get(&rel) != Some(&key) && (now_ms() as i64).saturating_sub(key.1) < SETTLE.as_millis() as i64 {
                 held.insert(unit.to_owned());
@@ -1472,6 +1511,9 @@ impl Catalogue {
                     errors.push(format!("{rel}: {error:#}"));
                 }
             }
+        }
+        if let Some(before) = libraries {
+            ensure!(before == crate::library_roots(root)?, "library directories changed during the inventory scan");
         }
         if let Err(error) = self.observe_root(
             folder,

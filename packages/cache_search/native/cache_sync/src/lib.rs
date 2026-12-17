@@ -174,6 +174,7 @@ struct ViewInputs {
     /// Hashes whose file this device cannot read (a reference whose source moved, changed or is out of reach): not advertised,
     /// so no device asks for what this one cannot send ([`Inner::check_unreadable`]).
     unreadable: HashSet<String>,
+    publishing_libraries: BTreeSet<String>,
 }
 
 impl ViewInputs {
@@ -187,6 +188,8 @@ impl ViewInputs {
             && !self.gate.as_ref().is_some_and(|g| g.holds_back(path))
             && !(e.deleted && self.holds_delete(path))
             && !(!e.deleted && self.unreadable.contains(&e.hash))
+            && (self.publishing_libraries.is_empty()
+                || !path.split_once('/').is_some_and(|(library, _)| self.publishing_libraries.contains(library)))
     }
 
     /// A hash of the inputs, each part sorted so the same inputs always give the same fingerprint.
@@ -217,6 +220,9 @@ impl ViewInputs {
         // Only when there are some, so a device with nothing unreadable keeps the fingerprint it always had.
         if !unreadable.is_empty() {
             parts.push(("unreadable", sorted(&unreadable)));
+        }
+        if !self.publishing_libraries.is_empty() {
+            parts.push(("publishing_libraries", self.publishing_libraries.iter().cloned().collect()));
         }
         delta::fingerprint(&parts)
     }
@@ -1139,6 +1145,7 @@ struct Inner {
     missing: Mutex<missing::Memo>,
     /// Hashes of files whose source this device cannot read: left out of the list it gives out ([`ViewInputs::unreadable`]).
     unreadable: Mutex<HashSet<String>>,
+    publishing_libraries: Mutex<BTreeSet<String>>,
     /// Hashes being re-checked now, so a burst of asks for one file is one check.
     unreadable_checking: Mutex<HashSet<String>>,
     /// How many "not found" answers this device took from other devices (the tests count asks by it).
@@ -1435,6 +1442,20 @@ fn library_unavailable(root: &Path, name: &str) -> std::io::Result<bool> {
     Ok(root.join(format!(".{name}.publish-pending.json")).try_exists()?
         || library.join(".publish.pending.json").try_exists()?
         || library.join(".local/publish-unavailable").try_exists()?)
+}
+
+fn library_units(files: &BTreeMap<String, Entry>) -> BTreeSet<&str> {
+    files.keys().filter_map(|path| path.split_once('/').map(|(library, _)| library)).collect()
+}
+
+fn publishing_libraries(root: &Path, files: &BTreeMap<String, Entry>) -> std::io::Result<BTreeSet<String>> {
+    let mut pending = BTreeSet::new();
+    for name in library_units(files) {
+        if library_unavailable(root, name)? {
+            pending.insert(name.to_owned());
+        }
+    }
+    Ok(pending)
 }
 
 fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> {
@@ -1804,6 +1825,7 @@ impl Inner {
     fn upsert_share(&self, id: &str, name: String, path: PathBuf) -> Result<bool> {
         self.circles.protect_root(&path)?;
         let update = self.linked_offer_updates.lock().unwrap();
+        let pending = (id == "libraries").then(|| publishing_libraries(&path, &self.load_index(id).files)).transpose()?;
         let existed;
         let moved;
         let share_name;
@@ -1832,7 +1854,10 @@ impl Inner {
                 sv.shares.push(Share { id: id.to_string(), name, path: path.clone() });
             }
         }
-        if !existed {
+        if let Some(pending) = pending {
+            *self.publishing_libraries.lock().unwrap() = pending;
+        }
+        if !existed || id == "libraries" {
             self.refresh_linked_offers(id);
         }
         drop(update);
@@ -1917,6 +1942,7 @@ impl Inner {
             again: self.refetch.lock().unwrap().get(share).map(|v| v.iter().cloned().collect()).unwrap_or_default(),
             local_deletes: self.local_deletes.get(share).cloned().unwrap_or_default(),
             unreadable: self.unreadable.lock().unwrap().clone(),
+            publishing_libraries: if share == "libraries" { self.publishing_libraries.lock().unwrap().clone() } else { BTreeSet::new() },
         }
     }
 
@@ -1943,6 +1969,20 @@ impl Inner {
         let modes = self.with.lock().unwrap().get(share).cloned();
         let previous = self.linked_offers.lock().unwrap().insert(share.to_owned(), LinkedOffers { files, modes });
         drop(previous);
+    }
+
+    fn update_linked_library_availability(&self, pending: &BTreeSet<String>, complete: bool) {
+        let _update = self.linked_offer_updates.lock().unwrap();
+        let mut old = self.publishing_libraries.lock().unwrap();
+        let next = if complete { pending.clone() } else { old.union(pending).cloned().collect() };
+        if *old == next { return; }
+        *old = next;
+        drop(old);
+        if self.linked_offers.lock().unwrap().contains_key("libraries") {
+            self.refresh_linked_offers("libraries");
+            self.notice_dirty.lock().unwrap().insert("libraries".into());
+            self.notice_wake.notify_one();
+        }
     }
 
     fn load_seen(&self, share: &str) -> Seen {
@@ -2243,6 +2283,13 @@ impl Inner {
         }
         let root = share.path.clone();
         let roots = (share.id == "libraries").then(|| library_roots(&root)).transpose()?;
+        let pending = roots.as_ref().map(|_| publishing_libraries(&root, &idx.files)).transpose()?;
+        if let Some(pending) = &pending {
+            // Hide a publication as soon as it is fenced. Only a settled scan
+            // may offer the new generation after the journal clears.
+            self.update_linked_library_availability(pending, false);
+            self.circles.mark_libraries_publishing(&root, pending)?;
+        }
         let skip = self.skip(&share.id).to_vec();
         let hidden = self.hidden_ok(&share.id).to_vec();
         let (files, complete) = tokio::task::spawn_blocking(move || {
@@ -2411,6 +2458,9 @@ impl Inner {
             changed = true;
         }
         self.store_index(&share.id, &idx, &seen)?;
+        if let Some(pending) = pending.as_ref().filter(|_| complete && !unsettled) {
+            self.update_linked_library_availability(pending, true);
+        }
         if !unsettled {
             for marker in removal_markers {
                 let _ = std::fs::remove_file(marker);
@@ -4087,8 +4137,9 @@ impl Inner {
         let previous = index.files.get(path).filter(|file| !file.deleted).context("linked file version is unavailable")?;
         let actor = circles::DeleteActor { member: self.peer_name(&delete.ver.by), group: sh.name.clone() };
         let file = circles::ManifestFile { folder, path: path.to_owned(), entry: previous.clone() };
-        let shares = self.saved.lock().unwrap().shares.iter().map(|share| (share.id.clone(), share.path.clone())).collect();
-        self.circles.hold_linked_file((&sh.id, &sh.path), file, delete, actor, &shares, self.quiet.contains(&sh.id))
+        let shares = self.canonical_shares();
+        let root = shares.get(&sh.id).context("linked share root is unavailable")?;
+        self.circles.hold_linked_file((&sh.id, root), file, delete, actor, &shares, self.quiet.contains(&sh.id))
     }
 
     /// Resume after a hold moved the file but the linked index and activity still need the original operation.
@@ -4097,7 +4148,7 @@ impl Inner {
             let result = (|| -> Result<()> {
                 if let Some((share, root, path, delete)) = held.linked_target() {
                     let update = self.linked_offer_updates.lock().unwrap();
-                    let attached = self.saved.lock().unwrap().shares.iter().any(|sh| sh.id == share && sh.path == root);
+                    let attached = self.canonical_shares().get(share).is_some_and(|path| path == root);
                     if attached && safe_join_with(root, path, self.hidden_ok(share)).is_some_and(|full| !full.exists()) {
                         let mut index = self.load_index(share);
                         if index.files.get(path).is_some_and(|old| old.ver < delete.ver) {
@@ -5147,6 +5198,7 @@ impl SyncEngine {
             notice_dirty: Mutex::new(HashSet::new()),
             missing: Mutex::new(missing::Memo::default()),
             unreadable: Mutex::new(HashSet::new()),
+            publishing_libraries: Mutex::new(BTreeSet::new()),
             unreadable_checking: Mutex::new(HashSet::new()),
             not_found_taken: AtomicU64::new(0),
             notice_wake: Notify::new(),
@@ -5180,6 +5232,14 @@ impl SyncEngine {
         });
         let shares = inner.saved.lock().unwrap().shares.clone();
         for share in &shares {
+            if share.id == "libraries" {
+                // An unreadable marker is unavailable until a successful scan can check it.
+                let index = inner.load_index(&share.id);
+                let units = library_units(&index.files);
+                let pending = units.into_iter().filter(|name| library_unavailable(&share.path, name).unwrap_or(true))
+                    .map(str::to_owned).collect();
+                *inner.publishing_libraries.lock().unwrap() = pending;
+            }
             inner.refresh_linked_offers(&share.id);
         }
         inner.save()?;
@@ -5374,14 +5434,24 @@ impl SyncEngine {
                 let linked = inner.active_linked_folders();
                 Ok(inner.circles.group_item_status(&linked))
             }
-            "group_recovery_list" => Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms())),
+            "group_delete_item" => {
+                let id = serde_json::from_value(args["id"].clone()).context("item id is required")?;
+                self.rt.block_on(async {
+                    let _one = inner.round.lock().await;
+                    inner.record_local_group_delete(&id)?;
+                    Ok(json!({"ok":true}))
+                })
+            }
+            "group_recovery_list" => {
+                let key = s("id").or_else(|| s("key"));
+                Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms(), key.as_deref()))
+            }
             "group_recovery_restore" => {
-                let id = s("id").context("id is required")?;
+                let id = s("id").or_else(|| s("key")).context("id is required")?;
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let _update = inner.linked_offer_updates.lock().unwrap();
-                    let attached = inner.saved.lock().unwrap().shares.iter()
-                        .map(|share| (share.id.clone(), share.path.clone())).collect();
+                    let attached = inner.canonical_shares();
                     let result = inner.circles.restore_held(&id, now_ms(), &attached)?;
                     if result["ok"] == true {
                         inner.circles.group_wake.notify_one();
@@ -5391,7 +5461,7 @@ impl SyncEngine {
                 })
             }
             "group_recovery_purge" | "group_recovery_purge_expired" | "group_recovery_purge_all" => {
-                let id = if method == "group_recovery_purge" { Some(s("id").context("id is required")?) } else { None };
+                let id = if method == "group_recovery_purge" { Some(s("id").or_else(|| s("key")).context("id is required")?) } else { None };
                 let expired = method == "group_recovery_purge_expired";
                 let now = if expired { args["now"].as_u64().unwrap_or_else(now_ms) } else { now_ms() };
                 self.rt.block_on(async {

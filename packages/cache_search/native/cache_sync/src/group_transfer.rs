@@ -314,8 +314,7 @@ impl Inner {
             engine.with_group_sync(Asker::Member(target.peer), target.request, Operation::Receive(Resource::View), Some(generation), |_| {
                 ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
                 let _update = engine.linked_offer_updates.lock().unwrap();
-                let attached = engine.saved.lock().unwrap().shares.iter()
-                    .filter_map(|share| Some((Folder::from_share(&share.id)?, share.path.clone()))).collect();
+                let attached = engine.attached_roots();
                 engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)
             })
         }).await?
@@ -403,14 +402,15 @@ impl Inner {
             .filter_map(|share| Folder::from_share(&share.id)).collect()
     }
 
-    pub(crate) fn attached_roots(&self) -> BTreeMap<Folder, PathBuf> {
-        self.saved.lock().unwrap().shares.iter().filter_map(|share| {
-            Some((Folder::from_share(&share.id)?, share.path.clone()))
+    fn attached_roots(&self) -> BTreeMap<Folder, PathBuf> {
+        self.canonical_shares().into_iter().filter_map(|(id, path)| {
+            Some((Folder::from_share(&id)?, path))
         }).collect()
     }
 
-    pub(crate) fn share_roots(&self) -> Vec<PathBuf> {
-        self.saved.lock().unwrap().shares.iter().map(|share| share.path.clone()).collect()
+    pub(crate) fn canonical_shares(&self) -> BTreeMap<String, PathBuf> {
+        let shares = self.saved.lock().unwrap().shares.clone();
+        shares.into_iter().filter_map(|share| Some((share.id, std::fs::canonicalize(share.path).ok()?))).collect()
     }
 
     async fn finish_group_deletes(self: &Arc<Self>) {
@@ -421,13 +421,26 @@ impl Inner {
             for (id, author, binding) in pending {
                 let Ok(peer) = author.parse::<PublicKey>() else { continue };
                 let request = binding.request();
-                let result: Result<_> = engine.with_group_sync(Asker::Member(peer), request, Operation::Receive(Resource::View), Some(binding), |_| {
-                    let _update = engine.linked_offer_updates.lock().unwrap();
-                    engine.circles.finish_held_delete(&id, binding, &engine.attached_roots(), &engine.share_roots())
-                });
+                let result: Result<_> = (|| {
+                    let operation = Operation::Receive(Resource::View);
+                    engine.with_group_sync(Asker::Member(peer), request, operation, Some(binding), |_| Ok::<_, anyhow::Error>(()))?;
+                    let shares = engine.canonical_shares();
+                    let attached = shares.iter().filter_map(|(id, path)| Some((Folder::from_share(id)?, path.clone()))).collect();
+                    let roots = shares.into_values().collect::<Vec<_>>();
+                    let Some(verified) = engine.circles.verify_group_hold(&id, binding, &attached, &roots)? else { return Ok(()) };
+                    engine.with_group_sync(Asker::Member(peer), request, operation, Some(binding), |_| {
+                        let _update = engine.linked_offer_updates.lock().unwrap();
+                        engine.circles.commit_group_hold(verified, &engine.attached_roots())
+                    })
+                })();
                 match result {
                     Ok(_) => (),
-                    Err(error) if error.downcast_ref::<Refused>().is_some() => (),
+                    Err(error) if error.downcast_ref::<Refused>().is_some() => {
+                        let _update = engine.linked_offer_updates.lock().unwrap();
+                        if let Err(error) = engine.circles.settle_disallowed_hold(&id, &engine.attached_roots()) {
+                            engine.note(format!("Could not settle a stopped synced deletion: {error:#}"));
+                        }
+                    }
                     Err(error) => engine.note(format!("Could not safely hold a synced deletion: {error:#}")),
                 }
             }

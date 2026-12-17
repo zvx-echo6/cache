@@ -116,7 +116,10 @@ async fn forwards_ops_and_answers_open_and_close_itself() {
     assert_eq!(rig.core(r#"{"args":{}}"#).await.0, 400);
     let log = rig.log();
     // the server's own open, with the server's sources, was the first thing the helper saw and the only open/close
-    assert_eq!(open_args(&log[0]), json!({"sources": [{"kind": "zim", "path": "/z/a.zim", "index_dir": "/i/a"}]}));
+    assert_eq!(open_args(&log[0]), json!({
+        "sources": [{"kind": "zim", "path": "/z/a.zim", "index_dir": "/i/a"}],
+        "unavailable_libraries": [],
+    }));
     assert_eq!(log.iter().filter(|l| l.starts_with("open ") || l.starts_with("close ")).count(), 1, "{log:?}");
     assert!(log.iter().all(|l| !l.starts_with("setSources")), "setSources is not forwarded: {log:?}");
     assert_eq!(log.len(), 1 + 6, "{log:?}");
@@ -127,7 +130,7 @@ async fn forwards_ops_and_answers_open_and_close_itself() {
 async fn no_sources_file_opens_with_null_sources_and_the_helper_gets_the_app_folders() {
     let _g = LOCK.lock().await;
     let rig = rig("nosrc", None).await;
-    assert_eq!(open_args(&rig.log()[0]), json!({"sources": null}));
+    assert_eq!(open_args(&rig.log()[0]), json!({"sources": null, "unavailable_libraries": []}));
     assert_eq!(
         rig.core(r#"{"op":"env","args":{}}"#).await,
         (200, json!({"ok": true, "result": {"support": "/app/support", "docs": "/app/docs", "shim": "/opt/cache/lib/libvalhalla_shim.so", "data": "/var/lib/cache-app"}}))
@@ -290,7 +293,7 @@ mod headless_supervision {
         let log = rig.log();
         assert_eq!(log.len(), 3, "only automatic open requests are permitted during headless recovery: {log:?}");
         for line in log {
-            assert_eq!(open_args(&line), json!({"sources": [{"kind": "zim", "path": "/saved.zim"}]}));
+            assert_eq!(open_args(&line), json!({"sources": [{"kind": "zim", "path": "/saved.zim"}], "unavailable_libraries": []}));
         }
         // Only after both automatic restarts were proved do we send a user request.
         assert_eq!(rig.helper.call("version", json!({})).await.unwrap()["result"], "fake-1");

@@ -529,6 +529,8 @@ pub struct BuildService {
     #[cfg(test)]
     publish_available: Mutex<Option<u64>>,
     #[cfg(test)]
+    publish_test_threshold: Mutex<Option<(String, u64)>>,
+    #[cfg(test)]
     queue_sync_fails: AtomicBool,
     #[cfg(test)]
     meta_sync_fails: AtomicBool,
@@ -774,6 +776,8 @@ impl BuildService {
             work_repair: Mutex::new(work_repair),
             #[cfg(test)]
             publish_available: Mutex::new(None),
+            #[cfg(test)]
+            publish_test_threshold: Mutex::new(None),
             #[cfg(test)]
             queue_sync_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -1839,7 +1843,11 @@ impl BuildService {
         }
         if st.blocked.is_none() && l.pending_deletes.is_empty() {
             if let Some(age) = l.first_unpublished_addition.and_then(|first| wall.checked_sub(first)) {
-                if l.books.iter().map(|b| u64::from(b.pieces)).sum::<u64>() >= LARGE_LIBRARY_PASSAGES {
+                let threshold = LARGE_LIBRARY_PASSAGES;
+                #[cfg(test)]
+                let threshold = lock(&self.publish_test_threshold).as_ref()
+                    .filter(|(id, _)| id == &l.id).map_or(threshold, |(_, passages)| *passages);
+                if l.books.iter().map(|b| u64::from(b.pieces)).sum::<u64>() >= threshold {
                     return (age >= ADDITION_CHECKPOINT.as_secs()).then_some("checkpoint");
                 }
             }
