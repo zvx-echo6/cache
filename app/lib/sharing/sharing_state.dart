@@ -22,7 +22,7 @@ import 'groups_models.dart';
 import 'identity_keep.dart';
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
-import 'share_rules.dart' show kSettingsShareId;
+import 'share_rules.dart' show kLibraryHidden, kLibraryLast, kSettingsShareId;
 
 /// Whether sync and Reticulum may use IP on this connection: any connection but none. The mobile data setting for downloads
 /// ([AppSettings.mobileForDownloads]) gates the large downloads only.
@@ -1029,8 +1029,8 @@ class _PhoneDriver implements SharingDriver {
         'reserve_bytes': s._reserveBytes((await s.supportDir()).path),
         'exclude': {for (final k in kinds) ...k.notShared, for (final a in always) a.id: a.exclude},
         'local_deletes': {for (final a in always) a.id: a.localDeletes},
-        'last': {for (final a in always) a.id: a.last},
-        'hidden': {for (final a in always) a.id: a.hidden},
+        'last': {'libraries': kLibraryLast, for (final a in always) a.id: a.last},
+        'hidden': {'libraries': kLibraryHidden, for (final a in always) a.id: a.hidden},
         // An always-shared folder fetches nothing until the app says what it may fetch (setOnly).
         'only': {for (final a in always) a.id: _only[a.id] ?? const <String>[]},
         'never_fetch': {for (final e in _neverFetch.entries) e.key: e.value},

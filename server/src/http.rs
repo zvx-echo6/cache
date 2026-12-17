@@ -2219,6 +2219,8 @@ mod tests {
         assert_eq!(b["result"][0]["title"], json!("Well book"));
         let (_, v) = json_call(&a, "PATCH", &format!("/api/build/libraries/{lib}/books/{doc}"), &c, r#"{"title":"Wells, 2nd"}"#).await;
         assert_eq!(v["result"]["title"], json!("Wells, 2nd"));
+        let (_, renamed) = json_call(&a, "GET", &format!("/api/build/libraries/{lib}/books"), &c, "").await;
+        assert_eq!(renamed["result"][0]["doc_version"], json!(2));
         // a new edition goes through the replace upload
         let v2 = book("pump", 4, None);
         let r = route(&a, "POST", &format!("/api/build/libraries/{lib}/books/{doc}/replace?name=well%20v2.pdf"), Some(&c), &v2).await;
@@ -2227,7 +2229,7 @@ mod tests {
         assert_eq!(route(&a, "POST", &format!("/api/build/libraries/{lib}/books/nope/replace?name=x.pdf"), Some(&c), &v2).await.status, 404);
         assert!(matches!(a.build.run_one(), crate::libbuild::Run::Ran));
         let (_, b) = json_call(&a, "GET", &format!("/api/build/libraries/{lib}/books"), &c, "").await;
-        assert_eq!((b["result"][0]["doc_version"].clone(), b["result"][0]["title"].clone()), (json!(2), json!("Wells, 2nd")));
+        assert_eq!((b["result"][0]["doc_version"].clone(), b["result"][0]["title"].clone()), (json!(3), json!("Wells, 2nd")));
         // stop takes the waiting books off the list
         let _ = route(&a, "POST", &up, Some(&c), &book("river", 2, None)).await;
         let (_, v) = json_call(&a, "POST", "/api/build/queue/stop", &c, "").await;
