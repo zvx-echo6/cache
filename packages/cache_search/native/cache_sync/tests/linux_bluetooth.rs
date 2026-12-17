@@ -21,6 +21,7 @@ fn linux_capability_reports_bluez_without_opening_a_radio() {
     assert!(status["handle"].is_null());
     assert!(status["ready"].is_null());
     assert_eq!(status["peers"], 0);
+    assert!(status.get("error").is_none());
     e.close();
 }
 
@@ -47,7 +48,8 @@ fn linux_adapter_startup_is_bounded_and_does_not_disable_ip() {
     let began = Instant::now();
     loop {
         let status = e.call("bluetooth_status", &json!({})).unwrap();
-        if status["ready"] == true || status["error"].is_string() { break; }
+        assert!(status.get("error").is_none());
+        if status["ready"] == true || status["terminal"] == true { break; }
         assert!(began.elapsed() < Duration::from_secs(30), "startup must report ready or unavailable");
         std::thread::sleep(Duration::from_millis(20));
     }

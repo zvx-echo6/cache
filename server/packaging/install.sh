@@ -32,8 +32,8 @@
 # the data folder to the person (same place, only the owner changes) and starts it again. One Cache per computer: an update run
 # by another account is refused unless --user hands it over.
 #
-# The paths can be moved with CACHE_INSTALL_OPT, _DATA, _UNIT, _ETC, _LOGIN_DEFS and _APPLICATIONS, for the tests only:
-# the service file names the real ones.
+# The paths can be moved with CACHE_INSTALL_OPT, _DATA, _UNIT, _ETC, _LOGIN_DEFS, _APPLICATIONS, _BLUETOOTH_DROPIN and
+# _BLUETOOTH_ROOT, for tests only: the service files name the real ones.
 #
 # TODO: downloading the tarball from GitHub Releases comes later; for now it is a local file.
 
@@ -45,6 +45,9 @@ UNIT=${CACHE_INSTALL_UNIT:-/etc/systemd/system/cache.service}
 ETC=${CACHE_INSTALL_ETC:-/etc/cache-app}
 LOGIN_DEFS=${CACHE_INSTALL_LOGIN_DEFS:-/etc/login.defs}
 APPLICATIONS=${CACHE_INSTALL_APPLICATIONS:-/usr/local/share/applications}
+BLUETOOTH_DROPIN=${CACHE_INSTALL_BLUETOOTH_DROPIN:-/etc/systemd/system/bluetooth.service.d/50-cache-no-battery.conf}
+BLUETOOTH_ROOT=${CACHE_INSTALL_BLUETOOTH_ROOT:-}
+BLUETOOTH_MARKER='# Written by Cache to keep phone connections stable by disabling BlueZ battery reads. To undo, delete this file, run sudo systemctl daemon-reload, then run sudo systemctl restart bluetooth.'
 DROPIN=$UNIT.d/person.conf
 RECORD=$ETC/person
 PORT=8443
@@ -112,6 +115,193 @@ write_atomic() {
     printf '%s\n' "$2" >"$1.new"
     chmod 644 "$1.new"
     mv -f "$1.new" "$1"
+}
+
+# Read a live ExecStart record or a command from the vendor unit. Merge plugin exclusions at the first such option.
+# An empty result means the system already excludes battery. A failed parse leaves the service alone.
+bluetooth_exec_start() {
+    LC_ALL=C awk -v source="$1" -v owned="$2" '
+        function add_plugins(list,   names, count, i, name) {
+            if (list ~ /^"[^"]*"$/ || list ~ /^\047[^\047]*\047$/)
+                list = substr(list, 2, length(list) - 2)
+            count = split(list, names, ",")
+            for (i = 1; i <= count; i++) {
+                name = names[i]
+                if (name != "" && !seen[name]++)
+                    plugins = plugins (plugins == "" ? "" : ",") name
+            }
+        }
+        END {
+            if (NR != 1) exit 1
+            if (source == "live") {
+                if (!sub(/^[[:blank:]]*\{ path=/, "")) exit 1
+                field = " ; argv[]="
+                separator = index($0, field)
+                if (!separator) exit 1
+                path = substr($0, 1, separator - 1)
+                argv = substr($0, separator + length(field))
+                if (path !~ /^\/[^[:space:]]+$/ || index(argv, field) || !sub(/ ; ignore_errors=.*/, "", argv)) exit 1
+                if (substr(argv, 1, length(path)) != path) exit 1
+            } else {
+                argv = $0
+                if (!match(argv, /^\/[^[:blank:]]+/)) exit 1
+                path = substr(argv, 1, RLENGTH)
+            }
+            args = substr(argv, length(path) + 1)
+            if (args ~ /^[^[:blank:]]/) exit 1
+
+            # Keep quoted or escaped words together when they are present in the displayed argv.
+            while (sub(/^[[:blank:]]+/, "", args) && args != "") {
+                if (!match(args, /^([^[:blank:]"\047\\]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) exit 1
+                words[++count] = substr(args, 1, RLENGTH)
+                args = substr(args, RLENGTH + 1)
+            }
+            if (args != "") exit 1
+
+            insert = count + 1
+            for (i = 1; i <= count; i++) {
+                arg = words[i]
+                if (arg == "--") {
+                    if (!found) insert = i
+                    break
+                }
+                if (arg ~ /^--noplugin=/) {
+                    add_plugins(substr(arg, length("--noplugin=") + 1))
+                } else if (arg == "-P" || arg == "--noplugin") {
+                    if (i == count || words[i + 1] ~ /^-/) exit 1
+                    add_plugins(words[i + 1])
+                    words[i + 1] = ""
+                } else {
+                    continue
+                }
+                if (!found++) insert = i
+                words[i] = ""
+            }
+            if (seen["battery"] && (source != "live" || !owned)) exit 0
+            add_plugins("battery")
+            command = path
+            for (i = 1; i <= count + 1; i++) {
+                if (i == insert) command = command " --noplugin=" plugins
+                if (words[i] != "") command = command " " words[i]
+            }
+            print command
+        }
+    '
+}
+
+# Read ExecStart in [Service], honoring a final empty assignment and joining continued lines.
+bluetooth_unit_exec_start() {
+    LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        /^[[:blank:]]*[#;]/ { next }
+        sub(/\\$/, " ") { continued = continued $0; next }
+        { $0 = continued $0; continued = "" }
+        /^[[:blank:]]*\[/ { service = /^[[:blank:]]*\[Service\][[:blank:]]*$/ }
+        service && sub(/^[[:blank:]]*ExecStart[[:blank:]]*=[[:blank:]]*/, "") { command = $0 }
+        END { print command }
+    ' "$1"
+}
+
+bluetooth_vendor_exec_start() {
+    bluetooth_fragment=$(systemctl show -p FragmentPath --value bluetooth.service 2>/dev/null) || return 1
+    case "$bluetooth_fragment" in /*) ;; *) return 1 ;; esac
+    [ -f "$bluetooth_fragment" ] && bluetooth_unit_exec_start "$bluetooth_fragment" 2>/dev/null
+}
+
+bluetooth_daemon_is_executable() {
+    # Trim the arguments, then prefix the absolute daemon path with the test root when set.
+    bluetooth_path=${1%%[[:blank:]]*}
+    case "$bluetooth_path" in /*) ;; *) return 1 ;; esac
+    [ -f "$BLUETOOTH_ROOT$bluetooth_path" ] && [ -x "$BLUETOOTH_ROOT$bluetooth_path" ]
+}
+
+cache_bluetooth_dropin() {
+    [ ! -L "$BLUETOOTH_DROPIN" ] && [ -f "$BLUETOOTH_DROPIN" ] &&
+        grep -Fqx "$BLUETOOTH_MARKER" "$BLUETOOTH_DROPIN"
+}
+
+restart_bluetooth() {
+    if ! systemctl daemon-reload >/dev/null 2>&1; then
+        echo 'Cache Bluetooth: warning: could not reload systemd for the Bluetooth change.' >&2
+        return 0
+    fi
+    printf '%s\n' 'Restarting Bluetooth; connected Bluetooth devices will reconnect.'
+    if ! systemctl restart bluetooth.service >/dev/null 2>&1; then
+        echo 'Cache Bluetooth: warning: could not restart bluetooth.service.' >&2
+    fi
+}
+
+bluetooth_dropin_is_stale() {
+    # Check the stored daemon only when no vendor replacement is available.
+    bluetooth_installed=$(bluetooth_unit_exec_start "$BLUETOOTH_DROPIN" 2>/dev/null) || return 1
+    [ -n "$bluetooth_installed" ] && ! bluetooth_daemon_is_executable "$bluetooth_installed"
+}
+
+remove_stale_bluetooth_dropin() {
+    if ! rm -f "$BLUETOOTH_DROPIN" 2>/dev/null; then
+        echo 'Cache Bluetooth: warning: could not remove the stale Cache drop-in.' >&2
+        return 0
+    fi
+    echo 'Cache Bluetooth: warning: removed the stale Cache drop-in because its daemon is unavailable.' >&2
+    restart_bluetooth
+}
+
+sync_bluetooth_dropin() {
+    bluetooth_load_state=$(systemctl show -p LoadState --value bluetooth.service 2>/dev/null) || bluetooth_load_state=
+    [ "$bluetooth_load_state" = not-found ] && return 0
+
+    bluetooth_owned=0
+    bluetooth_source=live
+    if cache_bluetooth_dropin; then
+        bluetooth_owned=1
+        if bluetooth_input=$(bluetooth_vendor_exec_start); then
+            bluetooth_source=vendor
+        elif bluetooth_dropin_is_stale; then
+            remove_stale_bluetooth_dropin
+            return 0
+        fi
+    elif [ -e "$BLUETOOTH_DROPIN" ] || [ -L "$BLUETOOTH_DROPIN" ]; then
+        echo 'Cache Bluetooth: an existing drop-in was left unchanged.'
+        return 0
+    fi
+    if [ "$bluetooth_source" = live ]; then
+        bluetooth_input=$(systemctl show -p ExecStart --value bluetooth.service 2>/dev/null) || bluetooth_input=
+    fi
+    bluetooth_problem=
+    if ! bluetooth_command=$(printf '%s\n' "$bluetooth_input" | bluetooth_exec_start "$bluetooth_source" "$bluetooth_owned"); then
+        bluetooth_problem='bluetooth.service has no readable ExecStart. Skipping the battery setting.'
+    elif [ -n "$bluetooth_command" ] && ! bluetooth_daemon_is_executable "$bluetooth_command"; then
+        bluetooth_problem="warning: $bluetooth_path is missing or not executable. Skipping the battery setting."
+    fi
+    if [ -z "$bluetooth_command" ] || [ -n "$bluetooth_problem" ]; then
+        if [ "$bluetooth_owned" -eq 1 ] && bluetooth_dropin_is_stale; then
+            remove_stale_bluetooth_dropin
+        elif [ -n "$bluetooth_problem" ]; then
+            printf 'Cache Bluetooth: %s\n' "$bluetooth_problem" >&2
+        fi
+        return 0
+    fi
+
+    bluetooth_config=$(printf '%s\n' "$BLUETOOTH_MARKER" '[Service]' 'ExecStart=' "ExecStart=$bluetooth_command")
+    if [ "$bluetooth_owned" -eq 1 ] && printf '%s\n' "$bluetooth_config" | cmp -s - "$BLUETOOTH_DROPIN"; then
+        return 0
+    fi
+    bluetooth_dir=${BLUETOOTH_DROPIN%/*}
+    bluetooth_temp=
+    if ! {
+        { [ -d "$bluetooth_dir" ] || install -d -m 755 "$bluetooth_dir"; } &&
+        bluetooth_temp=$(mktemp "$bluetooth_dir/.cache-no-battery.XXXXXX") &&
+        printf '%s\n' "$bluetooth_config" >"$bluetooth_temp" &&
+        chmod 644 "$bluetooth_temp" &&
+        mv -fT "$bluetooth_temp" "$BLUETOOTH_DROPIN"
+    } 2>/dev/null; then
+        if [ -n "$bluetooth_temp" ]; then
+            rm -f "$bluetooth_temp" 2>/dev/null || true
+        fi
+        echo 'Cache Bluetooth: warning: the Cache Bluetooth drop-in could not be installed.' >&2
+        return 0
+    fi
+    restart_bluetooth
 }
 
 # the drop-in that makes the service run as $PERSON
@@ -384,6 +574,7 @@ if [ "$REPAIR" -eq 1 ]; then
     fi
     guard_after
     sync_desktop_entry
+    sync_bluetooth_dropin
     echo "Cache $(basename "$CUR") is running again. Cache runs as $PERSON. It can open the folders you can open."
     echo "Reload Cache in the browser."
     exit 0
@@ -556,6 +747,7 @@ if data_not_owned_by "$PUID"; then
 fi
 guard_after
 sync_desktop_entry
+sync_bluetooth_dropin
 
 HOST=$(hostname -f 2>/dev/null || hostname)
 echo "Cache $VERSION is running. Open https://$HOST:$PORT/"

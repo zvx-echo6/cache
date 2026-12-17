@@ -202,7 +202,7 @@ class _AreaRow extends StatelessWidget {
                 IconButton(
                   tooltip: 'Delete',
                   icon: Icon(Icons.delete_outline, color: k.secondary),
-                  onPressed: () => askDeleteArea(context, engine, area),
+                  onPressed: () => askDeleteArea(context, engine, area, synced: maps.deleteReachesOtherDevices?.call() ?? false),
                 ),
               ],
             ],
@@ -392,12 +392,14 @@ class _DefinitionEditorState extends State<DefinitionEditor> {
 
 /// Asks before deleting a downloaded map area ("Delete Home?", Keep or Delete) and deletes it on Delete; true when it was deleted.
 /// The layers screen's area rows and the area's page both ask this way.
-Future<bool> askDeleteArea(BuildContext context, LayerEngine engine, DownloadedArea area) async {
+Future<bool> askDeleteArea(BuildContext context, LayerEngine engine, DownloadedArea area, {bool synced = false}) async {
   final yes = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
       title: Text('Delete ${area.label}?'),
-      content: const Text('The downloaded tiles are removed from this device.'),
+      content: Text(synced
+          ? 'The downloaded tiles are removed from this device and your linked devices that share Maps.'
+          : 'The downloaded tiles are removed from this device.'),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep')),
         TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),

@@ -21,6 +21,16 @@ import 'shelves_calls.dart';
 /// `title`, `source_blake3`, `pieces`, `pages`.
 const String kDocumentsFile = 'documents.tsv';
 
+/// The book's packs and lists were deleted, but at least one local PDF could not be unlinked.
+class PdfCopyNotRemoved implements Exception {
+  PdfCopyNotRemoved(Iterable<String> paths) : paths = List.unmodifiable(paths);
+
+  final List<String> paths;
+
+  @override
+  String toString() => 'One or more PDF copies could not be removed: ${paths.join(', ')}';
+}
+
 /// A library's folder of old per-device logs and its seed log (`log/*.jsonl`).
 const String kLogDir = 'log';
 
@@ -144,12 +154,13 @@ String? readPackHeaderLine(File pack) {
 }
 
 /// A pack's facts (its first line).
-PackFacts? readPackFacts(File pack) {
+PackFacts? readPackFacts(File pack, {String? docId, int? version}) {
   final line = readPackHeaderLine(pack);
   if (line == null) return null;
   try {
     final h = jsonDecode(line);
-    return h is Map ? PackFacts.fromHeader(h.cast<String, dynamic>()) : null;
+    if (h is! Map || (docId != null && h['doc_id'] != docId) || (version != null && h['doc_version'] != version)) return null;
+    return PackFacts.fromHeader(h.cast<String, dynamic>());
   } catch (_) {
     return null;
   }
@@ -170,8 +181,6 @@ class _LibraryBooks {
   /// doc id -> the catalogue's row, in catalogue order.
   final Map<String, _Doc> docs = {};
 
-  /// doc id -> the newest pack's file.
-  final Map<String, File> packs = {};
   final Map<String, PackFacts> facts = {};
 
 
@@ -608,21 +617,16 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         ids.add(id);
       }
       lb.id = id;
-      // The pack of each book, the newest version, when the packs came with the library (sync); not in a downloaded archive.
+      // The catalogue and its packs may arrive in either order during sync.
       final packs = Directory('${l.path}${sep}packs');
       if (packs.existsSync()) {
-        final newest = <String, (int, File)>{};
-        for (final e in packs.listSync()) {
-          if (e is! File) continue;
-          final m = RegExp(r'^(.+)@(\d+)\.cdoc$').firstMatch(e.uri.pathSegments.last);
-          if (m == null || !lb.docs.containsKey(m.group(1))) continue;
-          final v = int.parse(m.group(2)!);
-          final cur = newest[m.group(1)!];
-          if (cur == null || cur.$1 < v) newest[m.group(1)!] = (v, e);
-        }
-        for (final e in newest.entries) {
-          lb.packs[e.key] = e.value.$2;
-          final f = readPackFacts(e.value.$2);
+        for (final e in lb.docs.entries) {
+          final doc = e.key;
+          if (doc.contains('/') || doc.contains('\\')) continue;
+          final version = e.value.version;
+          final file = File('${packs.path}$sep$doc@$version.cdoc');
+          if (!file.existsSync()) continue;
+          final f = readPackFacts(file, docId: doc, version: version);
           if (f != null) lb.facts[e.key] = f;
         }
       }
@@ -632,7 +636,12 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
   }
 
   List<Map<String, dynamic>> _refs(List<_LibraryBooks> libs) => [
-        for (final lb in libs) {'library_id': lb.id, 'dir': lb.item.path},
+        for (final lb in libs)
+          {
+            'library_id': lb.id,
+            'dir': lb.item.path,
+            'document_versions': {for (final doc in lb.docs.entries) doc.key: doc.value.version},
+          },
       ];
 
   Future<String?> _devOrNull() async {
@@ -695,7 +704,10 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         final facts = await server.facts();
         for (final lb in libs) {
           for (final e in (facts[lb.id] ?? const <String, Map<String, dynamic>>{}).entries) {
-            if (lb.docs.containsKey(e.key)) lb.facts[e.key] = PackFacts.fromHeader(e.value);
+            final doc = lb.docs[e.key];
+            if (doc != null && e.value['doc_version'] == doc.version) {
+              lb.facts[e.key] = PackFacts.fromHeader(e.value);
+            }
           }
         }
       } catch (_) {
@@ -943,7 +955,8 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
     var wrote = false;
     final same = [
       for (final m in await calls.detect({'libraries': _refs(libs), 'copies': fresh, 'known': [for (final c in locOf.keys) if (checked.contains(c)) c]}))
-        {'ev': 'same', 'copy': m['copy'], 'with': m['with'], 'by': 'auto', 'how': m['how'], 'score': ?m['score'], 'loc': ?locOf[m['copy']]},
+        if (locOf.containsKey(m['copy']) && locOf.containsKey(m['with']))
+          {'ev': 'same', 'copy': m['copy'], 'with': m['with'], 'by': 'auto', 'how': m['how'], 'score': ?m['score'], 'loc': ?locOf[m['copy']]},
     ];
     if (same.isNotEmpty) {
       await calls.append({'dir': dir.path, 'dev': dev, 'events': [for (final e in same) {...e, 'at': _clock()}]});
@@ -957,6 +970,7 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
       for (final e in books.entries)
         if (_ViewBook(e.key, (e.value as Map).cast<String, dynamic>()) case final b
             when !b.shelved && !b.removed && b.suggested?['div'] is String && _confident(b, libs) &&
+                b.copies.any((c) => locOf.containsKey(c['copy'])) &&
                 b.copies.where((c) => c['available'] == true).every((c) => freshSet.contains(c['copy'])))
           b,
     ]..sort((a, b) {
@@ -1308,17 +1322,20 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         }
       }
     }
+    final pdfFailures = <String>[];
     for (final f in files) {
       try {
         if (f.pdf.existsSync()) f.pdf.deleteSync();
       } catch (e) {
         _log('Delete: a PDF could not be removed: $e');
+        pdfFailures.add(f.pdf.path);
       }
     }
     // the shard and the lists follow the packs (LibrariesState.rescan runs own_library_sync, then reads the folder again)
     await libraries?.rescan();
     _signature = '';
     await _read();
+    if (pdfFailures.isNotEmpty) throw PdfCopyNotRemoved(pdfFailures);
     return files.length;
   }
 

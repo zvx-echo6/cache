@@ -1,14 +1,18 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import '../chat/navigation_action.dart';
+import '../settings/retention.dart';
 import 'conversation_store.dart';
 
-/// The conversations in memory, for the browser until the server keeps them (history over the server is a later step). It has the
-/// shape of [ConversationStore]: it starts empty, hands back the same kinds of answers, and keeps nothing once the page closes.
+/// In-memory history for tests and for the browser's live history cache.
 class MemoryConversationStore implements ConversationStore {
-  MemoryConversationStore({DateTime Function()? now}) : _now = now ?? DateTime.now;
+  MemoryConversationStore({DateTime Function()? now, DeletedItemRetention Function()? retention})
+      : _now = now ?? DateTime.now,
+        _retention = retention ?? (() => DeletedItemRetention.defaultValue);
 
   final DateTime Function() _now;
+  final DeletedItemRetention Function() _retention;
   final Map<int, _Row> _rows = {};
   int _nextConversation = 1;
   int _nextMessage = 1;
@@ -16,27 +20,27 @@ class MemoryConversationStore implements ConversationStore {
   @override
   void close() {}
 
-  /// Puts a conversation in as another keeper (the server's history) has it, replacing one with the same id. Not part of
-  /// [ConversationStore]; [ServerConversationStore] uses it.
-  void restore(Conversation c, {required bool deleted, Uint8List? numbering, required List<StoredMessage> messages}) {
+  /// Replaces a cached live row with the server's copy.
+  void replace(Conversation c, {Uint8List? numbering, required List<StoredMessage> messages}) {
     final r = _Row(c.id, c.title, c.created, c.model, c.voice)
       ..titleSource = c.titleSource
       ..updated = c.updated
       ..pinned = c.pinned
-      ..deleted = deleted
       ..numbering = numbering
       ..messages.addAll(messages);
     _rows[c.id] = r;
   }
-
-  /// Whether a conversation is kept, deleted or not.
-  bool has(int id) => _rows.containsKey(id);
 
   /// Drops a conversation without the delete and purge steps (the server says it is gone).
   void forget(int id) => _rows.remove(id);
 
   @override
   void atomic(void Function() write) => write();
+
+  _Row? _live(int id) {
+    final r = _rows[id];
+    return r?.deletion == null ? r : null;
+  }
 
   Conversation _view(_Row r) => Conversation(
         id: r.id,
@@ -59,13 +63,16 @@ class MemoryConversationStore implements ConversationStore {
 
   @override
   Conversation? get(int id) {
-    final r = _rows[id];
-    return r == null || r.deleted ? null : _view(r);
+    final r = _live(id);
+    return r == null ? null : _view(r);
   }
 
   @override
+  String? writeGeneration(int id) => _live(id)?.generation;
+
+  @override
   List<Conversation> list() {
-    final rows = [for (final r in _rows.values) if (!r.deleted) r]
+    final rows = [for (final r in _rows.values) if (r.deletion == null) r]
       ..sort((a, b) {
         final byTime = b.updated.compareTo(a.updated);
         return byTime != 0 ? byTime : b.id.compareTo(a.id);
@@ -75,7 +82,7 @@ class MemoryConversationStore implements ConversationStore {
 
   @override
   void rename(int id, String title) {
-    final r = _rows[id];
+    final r = _live(id);
     if (r == null) return;
     r.title = title;
     r.titleSource = TitleSource.user;
@@ -83,7 +90,7 @@ class MemoryConversationStore implements ConversationStore {
 
   @override
   bool setGeneratedTitle(int id, String title) {
-    final r = _rows[id];
+    final r = _live(id);
     if (r == null || r.titleSource != TitleSource.question) return false;
     r.title = title;
     r.titleSource = TitleSource.generated;
@@ -91,7 +98,7 @@ class MemoryConversationStore implements ConversationStore {
   }
 
   @override
-  void setPinned(int id, bool pinned) => _rows[id]?.pinned = pinned;
+  void setPinned(int id, bool pinned) => _live(id)?.pinned = pinned;
 
   @override
   int addMessage(
@@ -107,10 +114,11 @@ class MemoryConversationStore implements ConversationStore {
     String? model,
     int? id,
   }) {
-    final r = _rows[conversationId];
+    final r = _live(conversationId);
+    if (r == null) throw StateError('The conversation is no longer available');
     id ??= _nextMessage++;
     final t = _now();
-    r?.messages.add(StoredMessage(
+    r.messages.add(StoredMessage(
       id: id,
       role: role,
       content: content,
@@ -122,16 +130,15 @@ class MemoryConversationStore implements ConversationStore {
       inTranscript: inTranscript,
       navigationActions: navigationActions,
     ));
-    if (r != null) {
-      r.updated = t;
-      if (model != null) r.model = model;
-    }
+    r.updated = t;
+    if (model != null) r.model = model;
     return id;
   }
 
   @override
   void setNavigationActions(int messageId, List<NavigationAction> actions) {
     for (final r in _rows.values) {
+      if (r.deletion != null) continue;
       for (var i = 0; i < r.messages.length; i++) {
         final m = r.messages[i];
         if (m.id != messageId) continue;
@@ -155,12 +162,13 @@ class MemoryConversationStore implements ConversationStore {
   @override
   void removeActionDraft(int messageId) {
     for (final r in _rows.values) {
+      if (r.deletion != null) continue;
       r.messages.removeWhere((m) => m.id == messageId && !m.inTranscript);
     }
   }
 
   @override
-  List<StoredMessage> messages(int conversationId) => List.of(_rows[conversationId]?.messages ?? const <StoredMessage>[]);
+  List<StoredMessage> messages(int conversationId) => List.of(_live(conversationId)?.messages ?? const <StoredMessage>[]);
 
   @override
   List<Map<String, dynamic>> transcript(int conversationId) => [
@@ -169,24 +177,77 @@ class MemoryConversationStore implements ConversationStore {
       ];
 
   @override
-  Uint8List? numbering(int id) => _rows[id]?.numbering;
+  Uint8List? numbering(int id) => _live(id)?.numbering;
 
   @override
-  void setNumbering(int id, Uint8List? state) => _rows[id]?.numbering = state;
+  void setNumbering(int id, Uint8List? state) => _live(id)?.numbering = state;
 
   @override
-  void delete(int id) => _rows[id]?.deleted = true;
-
-  @override
-  void undelete(int id) => _rows[id]?.deleted = false;
-
-  @override
-  void purge(int id) {
-    if (_rows[id]?.deleted == true) _rows.remove(id);
+  DeletedConversation? delete(int id) {
+    final r = _live(id);
+    if (r == null) return null;
+    final deletedAt = DateTime.fromMillisecondsSinceEpoch(_now().millisecondsSinceEpoch, isUtc: true);
+    final deletion = DeletedConversation(
+      id: id,
+      operationId: newConversationDeletionId(),
+      title: r.title,
+      deletedAt: deletedAt,
+      expiresAt: _retention().deadline(deletedAt),
+      bytes: 64 + utf8.encode(r.title).length + utf8.encode(r.model).length + (r.numbering?.length ?? 0) +
+          r.messages.fold(0, (total, m) => total + 64 + utf8.encode(m.content).length + utf8.encode(jsonEncode(m.message)).length +
+              utf8.encode(jsonEncode([for (final c in m.citations) c.toJson()])).length +
+              utf8.encode(jsonEncode([for (final a in m.navigationActions) a.toJson()])).length),
+    );
+    return r.deletion = deletion;
   }
 
   @override
-  void purgeDeleted() => _rows.removeWhere((_, r) => r.deleted);
+  List<DeletedConversation> listDeletedConversations({bool includeExpired = false}) {
+    final now = _now();
+    return [
+      for (final r in _rows.values)
+        if (r.deletion case final deletion? when includeExpired || deletion.expiresAt.isAfter(now)) deletion,
+    ]..sort((a, b) {
+        final byTime = b.deletedAt.compareTo(a.deletedAt);
+        return byTime != 0 ? byTime : b.id.compareTo(a.id);
+      });
+  }
+
+  @override
+  bool restoreDeletedConversation(int id, String operationId) {
+    final r = _rows[id];
+    final deletion = r?.deletion;
+    if (r == null || deletion == null || deletion.operationId != operationId || !deletion.expiresAt.isAfter(_now())) return false;
+    r
+      ..deletion = null
+      ..generation = operationId;
+    return true;
+  }
+
+  @override
+  bool purgeDeletedConversation(int id, String operationId) {
+    if (_rows[id]?.deletion?.operationId != operationId) return false;
+    _rows.remove(id);
+    return true;
+  }
+
+  @override
+  int purgeAllDeletedConversations() => _purgeWhere((r) => r.deletion != null);
+
+  @override
+  int purgeExpiredDeletedConversations() {
+    final now = _now();
+    return _purgeWhere((r) => r.deletion?.expiresAt.isAfter(now) == false);
+  }
+
+  int _purgeWhere(bool Function(_Row) matches) {
+    final before = _rows.length;
+    _rows.removeWhere((_, row) => matches(row));
+    return before - _rows.length;
+  }
+
+  @override
+  int get conversationCountForWipe => _rows.length;
 
   @override
   void deleteAll() => _rows.clear();
@@ -231,7 +292,8 @@ class _Row {
   bool pinned = false;
   String model;
   final bool voice;
-  bool deleted = false;
+  String generation = '';
+  DeletedConversation? deletion;
   Uint8List? numbering;
   final List<StoredMessage> messages = [];
 }

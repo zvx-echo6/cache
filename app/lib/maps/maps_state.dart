@@ -70,11 +70,14 @@ class SavedCamera {
 /// The Maps tab's state: which layers are on and how opaque, the camera, the offline notice. The layer
 /// engine owns the catalogue and the tiles; this owns what the user chose to look at.
 class MapsState extends ChangeNotifier {
-  MapsState({required this.engine, this.settingsDirOverride, NetworkAccess? network})
+  MapsState({required this.engine, this.settingsDirOverride, NetworkAccess? network, this.deleteReachesOtherDevices})
       : _network = network ?? PlatformNetworkAccess();
 
   final LayerEngine engine;
   final NetworkAccess _network;
+
+  /// Whether deleting a downloaded area also deletes it from linked devices sharing Maps.
+  final bool Function()? deleteReachesOtherDevices;
 
   /// True while the app lacks network access and has not been allowed to ask yet or was refused: the map
   /// screen shows why and a button, because nothing on the Maps tab works without it.

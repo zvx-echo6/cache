@@ -110,6 +110,7 @@ class SyncCore {
         throw CacheSearchException('sync', 'No answer from the sync engine');
       }
       // `kind` (when the engine gives one) is the stable name of a failure the app tells apart; the text is only for people.
+      // Bluetooth session health is part of the successful status payload (`health_message` and per-part state).
       if (j['error'] is String) {
         throw CacheSearchException(
           j['kind'] is String ? j['kind'] as String : 'sync',

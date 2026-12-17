@@ -25,6 +25,13 @@ const List<String> kLibraryNotShared = [
   '$kOwnLibraryPrefix*/SHA256SUMS',
 ];
 
+/// The published library's keyword snapshot needs the same two Tantivy files as the indexes share.
+const List<String> kLibraryHidden = [
+  '*/published-keywords/library/*/snap/*/.managed.json',
+  '*/published-keywords/library/*/snap/*/.tantivy-meta.lock',
+];
+const List<String> kLibraryLast = ['*/published-keywords/library/*/snap/*/manifest.json'];
+
 /// The folder-name prefix of a person's own libraries: My books is `my-books` (`my-books-2`, ... when the name is taken), an own
 /// library restored from an export is named by its id (`my-books-<time>`). No other library is given a folder name starting so
 /// (LibrariesState and the Linux server's library ids avoid it), so the share can tell them apart by name before the settings

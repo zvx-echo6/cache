@@ -177,6 +177,71 @@ void main() {
     await tearDownRig(tester);
   });
 
+  testWidgets('Delete Ask data identifies an active model it cannot remove and still deletes the promised chats', (tester) async {
+    await setUpRig(tester);
+    await addModel(tester);
+    final model = r.app.models.single;
+    r.app.active = model; // Ask can be switched off while its model remains loaded.
+    final c = r.store.create(title: 'Treating burns');
+    r.store.addMessage(c.id, role: 'user', content: 'How do I treat a burn?', message: {'role': 'user', 'content': 'How do I treat a burn?'});
+    await showModules(tester);
+    expect(layout.optionalOn(OptionalModule.ask), isFalse);
+    await tester.tap(find.byKey(const ValueKey('delete-ask-data')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('ask-delete-go')));
+    await settle(tester);
+    expect(r.app.models, contains(model));
+    expect(r.store.list(), isEmpty, reason: 'the confirmation promised to delete the chats too');
+    final shownName = r.app.displayName(model);
+    expect(find.text("Couldn't delete $shownName: it's in use."), findsOneWidget);
+    expect(find.textContaining('Could not delete the file'), findsNothing);
+    await tearDownRig(tester);
+  });
+
+  testWidgets('held chats alone enable the permanent Ask wipe', (tester) async {
+    await setUpRig(tester);
+    final c = r.store.create(title: 'Held');
+    await r.store.delete(c.id);
+    expect(r.store.list(), isEmpty);
+    await showModules(tester);
+    await tester.tap(find.byKey(const ValueKey('delete-ask-data')));
+    await settle(tester);
+    expect(find.textContaining('Recently deleted chats are deleted too.'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ask-delete-go')));
+    await settle(tester);
+    expect(r.store.conversationCountForWipe, 0);
+    expect(find.byKey(const ValueKey('delete-ask-data')), findsNothing);
+    await tearDownRig(tester);
+  });
+
+  testWidgets('Delete Ask data hides raw model file errors and gives a plain reason', (tester) async {
+    await setUpRig(tester);
+    await addModel(tester);
+    final model = r.app.models.single;
+    final shownName = r.app.displayName(model);
+    void chmod(String mode) {
+      final result = Process.runSync('chmod', [mode, r.modelsDir.path]);
+      if (result.exitCode != 0) {
+        throw FileSystemException('could not change test directory permissions', r.modelsDir.path);
+      }
+    }
+
+    addTearDown(() {
+      if (Directory(r.modelsDir.path).existsSync()) chmod('0755');
+    });
+    chmod('0555');
+    await showModules(tester);
+    await tester.tap(find.byKey(const ValueKey('delete-ask-data')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('ask-delete-go')));
+    await settle(tester);
+    expect(find.text("Couldn't delete $shownName: its file couldn't be removed."), findsOneWidget);
+    expect(find.textContaining('Could not delete the file'), findsNothing);
+    expect(find.textContaining(r.modelsDir.path), findsNothing);
+    chmod('0755');
+    await tearDownRig(tester);
+  });
+
   testWidgets('the page says turning a module off hides it and keeps what it saved', (tester) async {
     await setUpRig(tester);
     await showModules(tester);

@@ -8,6 +8,7 @@ import '../../layout/layout_state.dart';
 import '../../layout/modules.dart';
 import '../../models/model_downloads.dart';
 import '../../models/recommendations.dart';
+import '../../platform/app_log.dart' show logError;
 import '../../platform.dart' as plat;
 import '../../theme.dart';
 import '../../video/format.dart' show formatBytes;
@@ -210,7 +211,7 @@ class AskModule {
   }
 
   int get _modelBytes => _app.models.fold<int>(0, (s, m) => s + m.size);
-  int get _chats => deps.chat.store?.list().length ?? 0;
+  int get _chats => deps.chat.store?.conversationCountForWipe ?? 0;
   bool get _hasData => _app.models.isNotEmpty || _chats > 0;
 
   /// "Model and 14 conversations".
@@ -377,8 +378,10 @@ class AskModule {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'This deletes ${_app.models.isEmpty ? '' : 'the model${chats > 0 ? ' and ' : ''}'}'
-              '${chats > 0 ? '$chats saved ${chats == 1 ? 'conversation' : 'conversations'}' : ''} from this device. Ask stays off. This cannot be undone.',
+              'This permanently deletes ${_app.models.isEmpty ? '' : 'the model${chats > 0 ? ' and ' : ''}'}'
+              '${chats > 0 ? '$chats saved ${chats == 1 ? 'conversation' : 'conversations'}' : ''}'
+              ' from ${plat.isWeb ? 'this computer' : 'this device'}. '
+              '${chats > 0 ? 'Recently deleted chats are deleted too. ' : ''}Ask stays off.',
               key: const ValueKey('ask-delete-confirm'),
             ),
             if (bytes > 0) ...[
@@ -399,10 +402,31 @@ class AskModule {
       ),
     );
     if (ok != true) return;
+    final failures = <String>[];
     for (final m in List.of(_app.models)) {
-      await _app.deleteModel(m);
+      if (await _app.deleteModel(m)) {
+        continue;
+      }
+      final name = _app.displayName(m);
+      if (_app.active?.path == m.path) {
+        failures.add("Couldn't delete $name: it's in use.");
+      } else if (_app.loading != null) {
+        failures.add("Couldn't delete $name: it's still loading.");
+      } else {
+        logError('Ask model could not be deleted', error: _app.loadError, detail: name);
+        failures.add("Couldn't delete $name: its file couldn't be removed.");
+      }
     }
-    deps.chat.deleteAllConversations();
+    try {
+      await deps.chat.deleteAllConversations();
+    } catch (_) {
+      failures.add("Couldn't delete conversations.");
+    }
+    if (failures.isNotEmpty && context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(failures.join('\n'))));
+    }
   }
 }
 

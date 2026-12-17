@@ -74,7 +74,8 @@ abstract interface class SyncConnections implements Listenable {
   Future<void> setPaused(String id, bool paused);
   Future<void> setImportTag(String id, String tag);
   Future<void> syncAll();
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache});
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache});
+  FutureOr<String?> importedFrom(String entryId);
 
   /// Cache's own folder picker, when the system has none to offer (a browser): opens in the page's navigator and gives the folder
   /// chosen, or null. Null here: the phone's system picker is used.
@@ -85,7 +86,8 @@ abstract interface class SyncConnections implements Listenable {
 /// change, when Cache comes back to the screen; never in the background), their status lines and the decisions they wait for.
 /// Errors never block Notebooks.
 class NotebookConnections extends ChangeNotifier implements PrivateSharing, SyncConnections {
-  NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor, this.onActivity, this.prepareShare,
+  NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor,
+      this.onActivity, this.onHeldDelete, this.prepareShare, this.readShareVersions,
       this.groupExchange, this.holdGroupDelete, this.onGroupDeleteActivity, DateTime Function()? clock})
     : _now = clock ?? DateTime.now;
 
@@ -97,10 +99,12 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   /// Told one short line when notebook entries arrive, change or are removed by a sync with the other devices (the Sharing page's
   /// Activity); the app log gets the same line.
   final void Function(String line)? onActivity;
+  final void Function(String line, String itemKey)? onHeldDelete;
 
   /// Run before the sync with the other devices' folder writes anything: the share's list of photos that may be sent is made
   /// current, so a photo that is not for sharing is never offered in the time between its writing and the next update.
   final Future<void> Function()? prepareShare;
+  final Future<Map<String, dynamic>> Function()? readShareVersions;
 
   /// Where the connections and each one's record live (`<support>/notebook-sync`).
   final Future<Directory> Function() dir;
@@ -176,6 +180,7 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   }
 
   /// The app an entry was imported from by its tag and still syncs with ("Obsidian", "Logseq"), or null.
+  @override
   String? importedFrom(String entryId) => switch (_linkTarget(entryId, false)) { final t? => appName(t.kind), null => null };
 
   /// The app an entry stopped syncing with (kept in Cache, unsynced), or null.
@@ -352,6 +357,10 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
       privateBooks: t.kind == SyncKind.share ? {..._privateBooks} : const {},
       logseqConfig: ls,
       importTag: t.tag,
+      readShareVersions: t.kind == SyncKind.share ? readShareVersions : null,
+      onHeldDelete: (batch) {
+        if (batch.incomingDeleteActivity case final line?) onHeldDelete?.call(line, batch.key);
+      },
       clock: _now,
     );
     final sp = storePhoto;
@@ -433,8 +442,7 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
               if (r.imported.isNotEmpty) _news.add((app: appName(t.kind), target: t.id, titles: [...r.imported], books: {...r.importedBooks}, ids: [...r.importedIds]));
             }
             if (t.kind == SyncKind.share) say(r);
-            final n = e.conflicts.length;
-            _status[t.id] = n > 0 ? (n == 1 ? '1 change needs a decision' : '$n changes need a decision') : 'Synced ${_clock(_now())}';
+            _status[t.id] = r.status('Synced ${_clock(_now())}');
           } on FileSystemException catch (x) {
             _status[t.id] = (x.osError?.errorCode == 28 || x.osError?.errorCode == 112) ? "Can't write: storage is full." : "Can't reach the folder.";
           } catch (x) {
@@ -459,9 +467,11 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
     for (final line in [
       if (r.arrived > 0) 'Notebooks: ${entries(r.arrived)} arrived from your other devices',
       if (changed > 0) 'Notebooks: ${entries(changed)} updated from your other devices',
-      if (r.removedHere > 0) 'Notebooks: ${entries(r.removedHere)} removed by your other devices',
+      if (r.removedHere > 0 && r.heldDeletes.isEmpty) 'Notebooks: ${entries(r.removedHere)} removed by your other devices',
       if (r.merged.isNotEmpty) 'Notebooks: ${entries(r.merged.length)} combined with changes from your other devices',
       for (final t in r.keptAsTwo) 'Notebooks: $t: both devices changed the same words; the other version is kept as a new entry',
+      if (r.keptDeletedEdits.isNotEmpty) 'Notebooks: saved ${entries(r.keptDeletedEdits.length)} with edits to deleted entries as drafts',
+      if (r.failed > 0) 'Notebooks: ${entries(r.failed)} could not sync',
     ]) {
       logInfo(line);
       onActivity?.call(line);
@@ -469,14 +479,15 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   }
 
   @override
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache}) async {
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async {
     final t = _targets.where((x) => x.id == id).firstOrNull;
-    if (t == null) return;
+    if (t == null) return null;
     final e = await _engine(t);
-    await e.resolve(c, keepCache: keepCache);
+    final batch = await e.resolve(c, keepCache: keepCache);
     _conflicts[id] = [for (final x in conflicts(id)) if (!(x.entryId == c.entryId && x.kind == c.kind && x.path == c.path)) x];
     notifyListeners();
     unawaited(syncAll());
+    return batch;
   }
 
   static String _clock(DateTime t) {

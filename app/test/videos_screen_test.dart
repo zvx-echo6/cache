@@ -37,7 +37,7 @@ List<Map<String, dynamic>> _library({int extra = 0}) => [
       for (var i = 0; i < extra; i++) savedManifest(uuid: 'x$i', title: 'Water filter part $i', channel: 'Medical Basics', at: '2026-09-0${i + 1}T10:00:00Z'),
     ];
 
-Future<VideoState> _state(WidgetTester tester, List<Map<String, dynamic>> saved, {String? arrivalsFile, CaptionSearch? search, bool captionFetchFails = false, Space? space, bool private = false}) async {
+Future<VideoState> _state(WidgetTester tester, List<Map<String, dynamic>> saved, {String? arrivalsFile, CaptionSearch? search, bool captionFetchFails = false, Space? space, bool private = false, bool synced = false}) async {
   final dir = (await tester.runAsync(() => Directory.systemTemp.createTemp('video-ui')))!;
   addTearDown(() => dir.deleteSync(recursive: true));
   final v = VideoState(
@@ -47,6 +47,7 @@ Future<VideoState> _state(WidgetTester tester, List<Map<String, dynamic>> saved,
     prefs: VideoPrefs(),
     captionSearch: search ?? const CaptionSearchMissing(),
     spaceOf: space == null ? null : () => space,
+    deleteReachesOtherDevices: () => synced,
   );
   await tester.runAsync(v.init);
   addTearDown(v.dispose);
@@ -222,6 +223,18 @@ void main() {
     expect(v.saved, hasLength(2));
     expect(find.byType(VideoScreen), findsNothing, reason: 'its site is not on the list: nothing is left to show, back to the list');
     expect(find.text('Knots every camper should know'), findsNothing);
+  });
+
+  testWidgets('a saved video delete says when linked devices sharing Videos lose it too', timeout: const Timeout(Duration(seconds: 60)), (tester) async {
+    final v = await _state(tester, _library(), synced: true);
+    await _show(tester, VideosScreen(video: v));
+    await tester.tap(find.text('Knots every camper should know'));
+    await settle(tester);
+    await tester.tap(find.text('Delete from this device'));
+    await tester.pumpAndSettle();
+    expect(find.text('It is deleted from this device and your linked devices that share Videos (230 MB). You can download it again later.'), findsOneWidget);
+    await tester.tap(find.text('Keep'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('A caption that did not save is said with Try again, which fetches only the captions', timeout: const Timeout(Duration(seconds: 60)), (tester) async {

@@ -35,6 +35,21 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
+  test('an unloaded layout queues shortcut cleanup and later captures the original positions', () async {
+    final shortcut = Shortcut.notebook(id: 'j', name: 'Journal');
+    layout.addShortcut(shortcut);
+    final unopened = LayoutState(settingsDirOverride: dir);
+    addTearDown(unopened.dispose);
+    expect(unopened.recoveryShortcuts('j'), {'notebook_id': 'j', 'capture_shortcuts': true});
+    await unopened.init();
+    final payload = unopened.recoveryShortcuts('j')!;
+    expect(payload['shortcuts'], [{'index': 0, 'value': shortcut.toJson()}]);
+    unopened.applyRecoveryShortcuts(payload, restore: false);
+    expect(unopened.shortcuts, isEmpty);
+    unopened.applyRecoveryShortcuts(payload, restore: true);
+    expect(unopened.shortcutsJson.single, shortcut.toJson());
+  });
+
   test('the default bar is Ask, Maps, Library and the default Home is Set up Cache, the search box, Weather and alerts, Shortcuts', () {
     expect(layout.pinned, [ModuleId.ask, ModuleId.maps, ModuleId.library]);
     expect(layout.visibleBlocks, [HomeBlock.setup, HomeBlock.ask, HomeBlock.weather, HomeBlock.shortcuts]);

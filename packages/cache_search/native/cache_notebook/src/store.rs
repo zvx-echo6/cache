@@ -10,9 +10,10 @@ use std::path::Path;
 
 mod source;
 pub(crate) mod group_sync;
+pub(crate) mod recovery;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "4";
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_TITLE: usize = 200;
 const MAX_TEXT: usize = 100_000;
@@ -65,9 +66,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     group_sync::init(&c)?;
     let have: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
     match have.as_deref() {
-        None => {
-            c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?1)", [SCHEMA_VERSION])?;
-        }
+        None | Some("2" | "3") => recovery::migrate(&c)?,
         Some(SCHEMA_VERSION) => {}
         // 1 -> 2: an entry's app properties (a place's marker colour and its map switch).
         Some("1") => {
@@ -76,11 +75,39 @@ pub fn open(path: &Path) -> Result<Connection> {
             if !has {
                 tx.execute_batch("ALTER TABLE entries ADD COLUMN app_props TEXT;")?;
             }
-            tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version'", [SCHEMA_VERSION])?;
             tx.commit()?;
+            recovery::migrate(&c)?;
         }
         Some(v) => return Err(Error { code: "unsupported", message: format!("notebook.sqlite has schema {v}; this Cache knows {SCHEMA_VERSION}") }),
     }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recovery_sync_edits(
+            batch_id TEXT NOT NULL, entry_id TEXT NOT NULL, draft_id TEXT NOT NULL,
+            title TEXT, full_content INTEGER NOT NULL, complete_photos INTEGER NOT NULL,
+            PRIMARY KEY(batch_id,entry_id,draft_id));
+         CREATE TABLE IF NOT EXISTS recovery_retired(
+            id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, purged_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS recovery_shared_photos(
+            id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, purged_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS recovery_copy_media(
+            batch_id TEXT NOT NULL, original_id TEXT NOT NULL, copy_id TEXT NOT NULL, kind TEXT NOT NULL,
+            PRIMARY KEY(batch_id,original_id));",
+    )?;
+    let tx = c.unchecked_transaction()?;
+    let photo_dates: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('recovery_shared_photos') WHERE name='purged_at')", [], |r| r.get(0),
+    )?;
+    if !photo_dates {
+        tx.execute_batch("ALTER TABLE recovery_shared_photos ADD COLUMN purged_at INTEGER NOT NULL DEFAULT 0;")?;
+        // Records from the first release have no age. Give them a full window.
+        tx.execute("UPDATE recovery_shared_photos SET purged_at=?1", [now_ms()])?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS recovery_shared_photo_age ON recovery_shared_photos(purged_at);
+         CREATE INDEX IF NOT EXISTS recovery_retired_age ON recovery_retired(purged_at);",
+    )?;
+    recovery::prune_retired(&tx)?;
+    tx.commit()?;
     // The Journal exists by default: made once, so a user who deletes it keeps it deleted.
     let made: Option<String> = c.query_row("SELECT value FROM meta WHERE key='journal_made'", [], |r| r.get(0)).optional()?;
     if made.is_none() {
@@ -454,7 +481,8 @@ pub fn places_books(c: &Connection) -> Result<Vec<PlacesBook>> {
     for n in books {
         let mut st = c.prepare(
             "SELECT id, title, body, lat, lon, place_label, place_key FROM entries
-             WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY created, rowid",
+             WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND lon IS NOT NULL
+               AND COALESCE(json_extract(app_props,'$.saved_place_copy'),0)=0 ORDER BY created, rowid",
         )?;
         let points = st
             .query_map([&n.id], |r| {
@@ -537,6 +565,9 @@ fn save_notebook_definition(tx: &Connection, args: &Value, group: bool) -> Resul
         Some(_) => return Err(Error::bad("id must be letters, digits and -")),
     };
     let old = load_notebook(tx, &id)?;
+    if old.is_none() && recovery::reserved(tx, "notebooks", &id)? {
+        return Err(Error::conflict("this notebook ID is held for recovery"));
+    }
     let lower = given.name.to_lowercase();
     for other in all_notebooks(tx)? {
         if other.id != id && other.def.name.to_lowercase() == lower {
@@ -624,14 +655,16 @@ pub fn notebook_delete(c: &mut Connection, media: &Path, args: &Value) -> Result
 // ---- entries ----
 
 const ENTRY_COLS: &str = "e.id, e.notebook_id, e.occurred_at, e.draft, e.private OR n.private, e.title, e.body, e.values_json, e.lat, e.lon,
-    e.place_label, e.place_key, e.created, e.updated, e.rev, e.app_props";
+    e.place_label, e.place_key, e.created, e.updated, e.rev, e.app_props, e.extra_props";
 
-fn attached_list(c: &Connection, entry_id: &str, kind: &str) -> Result<Vec<Attached>> {
-    let mut st = c.prepare(
-        "SELECT id, name, mime, width, height, bytes FROM attachments WHERE entry_id=?1 AND kind=?2 AND field_id IS NULL ORDER BY ord",
-    )?;
+fn attached_list(c: &Connection, entry_id: &str, kind: &str, batch: Option<&str>) -> Result<Vec<Attached>> {
+    let mut st = c.prepare(if batch.is_some() {
+        "SELECT id,name,mime,width,height,bytes FROM recovery_attachments WHERE entry_id=?1 AND kind=?2 AND field_id IS NULL AND batch_id=?3 ORDER BY ord"
+    } else {
+        "SELECT id,name,mime,width,height,bytes FROM attachments WHERE entry_id=?1 AND kind=?2 AND field_id IS NULL AND ?3 IS NULL ORDER BY ord"
+    })?;
     let r = st
-        .query_map(params![entry_id, kind], |r| {
+        .query_map(params![entry_id, kind, batch], |r| {
             Ok(Attached { id: r.get(0)?, name: r.get(1)?, mime: r.get(2)?, width: r.get(3)?, height: r.get(4)?, bytes: r.get(5)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -639,8 +672,17 @@ fn attached_list(c: &Connection, entry_id: &str, kind: &str) -> Result<Vec<Attac
 }
 
 fn entry_json(c: &Connection, id: &str) -> Result<Option<Value>> {
+    entry_json_for_batch(c, id, None)
+}
+
+fn entry_json_for_batch(c: &Connection, id: &str, batch: Option<&str>) -> Result<Option<Value>> {
+    let tables = if batch.is_some() {
+        "recovery_entries e JOIN recovery_notebooks n ON n.id=e.notebook_id AND n.batch_id=e.batch_id WHERE e.id=?1 AND e.batch_id=?2"
+    } else {
+        "entries e JOIN notebooks n ON n.id=e.notebook_id WHERE e.id=?1 AND ?2 IS NULL"
+    };
     let row = c
-        .query_row(&format!("SELECT {ENTRY_COLS} FROM entries e JOIN notebooks n ON n.id = e.notebook_id WHERE e.id=?1"), [id], |r| {
+        .query_row(&format!("SELECT {ENTRY_COLS} FROM {tables}"), params![id, batch], |r| {
             let mut m = Map::new();
             m.insert("id".into(), json!(r.get::<_, String>(0)?));
             m.insert("notebook_id".into(), json!(r.get::<_, String>(1)?));
@@ -657,6 +699,9 @@ fn entry_json(c: &Connection, id: &str) -> Result<Option<Value>> {
                 m.insert("place".into(), Place { lat, lon, label: r.get(10)?, key: r.get(11)? }.to_json());
             }
             let props: Option<String> = r.get(15)?;
+            if let Some(extras) = r.get::<_, Option<String>>(16)?.and_then(|v| serde_json::from_str::<Value>(&v).ok()) {
+                m.insert("sync_extras".into(), extras);
+            }
             let tail = json!({
                 "draft": r.get::<_, i64>(3)? != 0,
                 "private": r.get::<_, i64>(4)? != 0,
@@ -668,13 +713,14 @@ fn entry_json(c: &Connection, id: &str) -> Result<Option<Value>> {
         })
         .optional()?;
     let Some((mut m, tail, props)) = row else { return Ok(None) };
-    m.insert("photos".into(), Value::Array(attached_list(c, id, "photo")?.iter().map(Attached::to_json).collect()));
-    m.insert("files".into(), Value::Array(attached_list(c, id, "file")?.iter().map(Attached::to_json).collect()));
+    m.insert("photos".into(), Value::Array(attached_list(c, id, "photo", batch)?.iter().map(Attached::to_json).collect()));
+    m.insert("files".into(), Value::Array(attached_list(c, id, "file", batch)?.iter().map(Attached::to_json).collect()));
     if let Some(origin) = group_sync::entry_origin(c, id)? {
         m.insert("group_origin".into(), json!(origin));
     }
-    if let Some(p) = props.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
-        m.insert("props".into(), p);
+    if let Some(Value::Object(mut p)) = props.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
+        p.remove("saved_place_copy");
+        m.insert("props".into(), Value::Object(p));
     }
     for (k, v) in tail.as_object().expect("object") {
         m.insert(k.clone(), v.clone());
@@ -798,6 +844,9 @@ fn index_entry(c: &Connection, id: &str) -> Result<()> {
 /// that entry (rev + 1). An entry of a private notebook is private. Saving an entry that is not a draft makes its notebook the
 /// most recently used. Photos and files the entry no longer has are deleted from `media_dir`.
 pub fn entry_save(c: &mut Connection, media: &Path, args: &Value) -> Result<Value> {
+    if args.get("held_sync_edit").is_some() {
+        return recovery::save_sync_edit(c, args);
+    }
     let tx = c.transaction()?;
     let (out, gone) = entry_save_in(&tx, args)?;
     tx.commit()?;
@@ -808,7 +857,7 @@ pub fn entry_save(c: &mut Connection, media: &Path, args: &Value) -> Result<Valu
 /// [`entry_save`] inside a transaction the caller owns (and commits): the entry as saved, and the photos and files it no
 /// longer has, `(id, kind)`, for the caller to delete once the transaction is committed.
 pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec<(String, String)>)> {
-    check_keys(args, &["id", "notebook_id", "occurred_at", "title", "body", "values", "place", "photos", "files", "draft", "private", "props"])?;
+    check_keys(args, &["id", "notebook_id", "occurred_at", "title", "body", "values", "place", "photos", "files", "draft", "private", "props", "sync_extra"])?;
     let id = match args.get("id") {
         None | Some(Value::Null) => new_id(),
         Some(Value::String(s)) if valid_id(s) => s.clone(),
@@ -843,6 +892,9 @@ pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec
     }
     let values_text = (!values.is_empty()).then(|| Value::Object(values).to_string());
     let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id=?1)", [&id], |r| r.get(0))?;
+    if !exists && recovery::reserved(tx, "entries", &id)? {
+        return Err(Error::conflict("this entry ID is held for recovery"));
+    }
     let old_attached = attached_of(tx, "entry_id=?1", &id)?;
     let now = now_ms();
     let (lat, lon, label, key) = match &place {
@@ -862,10 +914,29 @@ pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec
             params![id, nb_id, occurred_at, day, ts, now, draft as i64, private as i64, title, body, values_text, lat, lon, label, key, props],
         )?;
     }
+    if let Some(extra) = args.get("sync_extra") {
+        check_keys(extra, &["format", "lines"])?;
+        let format = str_arg(extra, "format")?;
+        if !matches!(format, "share" | "obsidian" | "logseq" | "logseqExport") {
+            return Err(Error::bad("unknown sync property format"));
+        }
+        let lines = extra["lines"].as_array().ok_or_else(|| Error::bad("sync property lines must be a list"))?;
+        let length = lines.iter().try_fold(0usize, |n, l| l.as_str().map(|s| n.saturating_add(s.len()).saturating_add(1)));
+        if length.is_none_or(|n| n > MAX_TEXT * 4) {
+            return Err(Error::bad("invalid sync property lines"));
+        }
+        tx.execute(
+            "UPDATE entries SET extra_props=json_set(COALESCE(extra_props,'{}'), ?2, json(?3)) WHERE id=?1",
+            params![id, format!("$.{format}"), extra["lines"].to_string()],
+        )?;
+    }
     tx.execute("DELETE FROM attachments WHERE entry_id=?1", [&id])?;
     let mut kept: Vec<String> = Vec::new();
     {
         let mut add = |a: &Attached, kind: &str, field: Option<&str>, ord: usize| -> Result<()> {
+            if recovery::reserved(tx, "attachments", &a.id)? {
+                return Err(Error::conflict("this attachment ID is held for recovery"));
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO attachments(id,entry_id,kind,field_id,ord,name,mime,width,height,bytes,created)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",

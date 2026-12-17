@@ -61,6 +61,15 @@ void main() {
   }
 
   group('connecting a folder', () {
+    test('the browser can check where a live entry was imported before it deletes', () async {
+      final c = make();
+      File('${vault.path}/Gear.md').writeAsStringSync('A tagged note #cachesync\n');
+      expect(await connect(c, SyncKind.obsidian, vault), isNull);
+      final id = dev.core.entries.keys.single;
+      expect(await c.handle('nbfolders.imported_from', {'id': id}), 'obsidian');
+      expect(await c.handle('nbfolders.imported_from', {'id': 'unknown'}), isNull);
+    });
+
     test('Obsidian: the notebooks go out as Markdown files with the phone\'s status line, and what the person wrote in the folder comes in', () async {
       final b = await book();
       final e = await dev.entry(b, 'Water cache restocked', body: 'Swapped six jugs at the shed.');

@@ -22,7 +22,7 @@ import 'groups_models.dart';
 import 'identity_keep.dart';
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
-import 'share_rules.dart' show kSettingsShareId;
+import 'share_rules.dart' show kLibraryHidden, kLibraryLast, kSettingsShareId;
 
 /// Whether sync and Reticulum may use IP on this connection: any connection but none. The mobile data setting for downloads
 /// ([AppSettings.mobileForDownloads]) gates the large downloads only.
@@ -396,6 +396,12 @@ class SharingState extends ChangeNotifier {
   /// linked. Sync is fully shared both ways, so every linked device takes the delete.
   bool get mapsTakenByAnotherDevice {
     final k = kinds.where((k) => k.id == 'regions').firstOrNull;
+    return k != null && kindOn(k) && peers.isNotEmpty;
+  }
+
+  /// Whether deleting a saved video here also deletes it from linked devices sharing Videos.
+  bool get videosTakenByAnotherDevice {
+    final k = kinds.where((k) => k.id == 'videos').firstOrNull;
     return k != null && kindOn(k) && peers.isNotEmpty;
   }
 
@@ -1041,8 +1047,8 @@ class _PhoneDriver implements SharingDriver {
         'reserve_bytes': s._reserveBytes((await s.supportDir()).path),
         'exclude': {for (final k in kinds) ...k.notShared, for (final a in always) a.id: a.exclude},
         'local_deletes': {for (final a in always) a.id: a.localDeletes},
-        'last': {for (final a in always) a.id: a.last},
-        'hidden': {for (final a in always) a.id: a.hidden},
+        'last': {'libraries': kLibraryLast, for (final a in always) a.id: a.last},
+        'hidden': {'libraries': kLibraryHidden, for (final a in always) a.id: a.hidden},
         // An always-shared folder fetches nothing until the app says what it may fetch (setOnly).
         'only': {for (final a in always) a.id: _only[a.id] ?? const <String>[]},
         'never_fetch': {for (final e in _neverFetch.entries) e.key: e.value},
@@ -1667,6 +1673,7 @@ class _WebDriver implements SharingDriver {
       supported: hostBluetooth,
       enabled: hostBluetooth && bluetooth['enabled'] == true,
       active: hostBluetooth && bluetooth['active'] == true,
+      healthMessage: bluetooth['health_message'] is String ? bluetooth['health_message'] as String : null,
       error: bluetooth['error'] is String ? bluetooth['error'] as String : null,
     ) : const BluetoothStatus();
     s._drainNow();

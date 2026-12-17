@@ -473,6 +473,22 @@ void main() {
       expect(nav.phase, NavPhase.guiding);
     });
 
+    test('a late route selection during guidance is ignored', () async {
+      location.publish(fixAt(42.5, -113.8));
+      final alt = fakeRouteJson(id: 'late-alt', alt: 1);
+      backend.onRoute = (to, mode, from) async => MapRoute.fromJson({...routeJson, 'alternatives': [alt]});
+      await nav.openDirections(place('place:4', 'Cassia Regional Hospital'));
+      await nav.start();
+
+      final selectedBefore = nav.route;
+      final indexBefore = nav.routeIndex;
+      nav.selectRoute(1);
+
+      expect(nav.phase, NavPhase.guiding);
+      expect(nav.route, same(selectedBefore));
+      expect(nav.routeIndex, indexBefore);
+    });
+
     test('each turn is announced as it comes, once per stage', () async {
       await startOn(routeJson);
       for (final f in [0.01, 0.2, 0.3, 0.31, 0.32, 0.325, 0.33]) {

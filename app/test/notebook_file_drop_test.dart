@@ -73,9 +73,11 @@ void main() {
     // two files dropped: both are written on the server's side and listed under Documents
     await tester.runAsync(() async {
       drops.onDrop!([_File('scan.pdf', [1, 2, 3]), _File('notes.txt', [4, 5])]);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
     });
-    await tester.pump();
+    for (var i = 0; i < 100 && find.text('notes.txt').evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pump();
+    }
     expect(find.text('scan.pdf'), findsOneWidget);
     expect(find.text('notes.txt'), findsOneWidget);
     final written = dir.listSync(recursive: true).whereType<File>().map((f) => f.lengthSync()).toList()..sort();

@@ -227,8 +227,8 @@ class SharingHost {
         'name': deviceName,
         'exclude': {for (final k in table.kinds) ...k.notShared, for (final a in table.always) a.id: a.exclude},
         'local_deletes': {for (final a in table.always) a.id: a.localDeletes},
-        'last': {for (final a in table.always) a.id: a.last},
-        'hidden': {for (final a in table.always) a.id: a.hidden},
+        'last': {'libraries': kLibraryLast, for (final a in table.always) a.id: a.last},
+        'hidden': {'libraries': kLibraryHidden, for (final a in table.always) a.id: a.hidden},
         // An always-shared folder fetches nothing until the host says what it may fetch (setOnly).
         'only': {for (final a in table.always) a.id: _only[a.id] ?? const <String>[]},
         'never_fetch': {for (final e in _neverFetch.entries) e.key: e.value},
@@ -508,17 +508,7 @@ class SharingHost {
     }
 
     try {
-      Map<String, dynamic> native;
-      var statusUnknown = false;
-      try {
-        native = await step('bluetooth_status');
-      } catch (_) {
-        // A status query that fails must not stop the next start attempt: when the radio was known to be supported,
-        // treat it as not open (a start is idempotent) and let the retry gate decide. Otherwise report the failure.
-        if (!wanted || _bluetooth['supported'] != true) rethrow;
-        statusUnknown = true;
-        native = {'supported': true, 'backend': 'bluez', 'handle': null, 'ready': null, 'peers': 0, 'error': null};
-      }
+      var native = await step('bluetooth_status');
       if (!current()) return;
       // A portable Android bridge on Linux is useful to tests but is not a physical Linux adapter.
       final supported = native['supported'] == true && native['backend'] == 'bluez';
@@ -527,11 +517,10 @@ class SharingHost {
           if (wanted) 'error': 'This Cache service does not have Linux Bluetooth support'};
         return;
       }
-      _bluetooth = {..._bluetooth, 'supported': true, 'backend': 'bluez'};
       final now = (bluetoothNow ?? DateTime.now)();
       final handle = native['handle'];
       final peers = (native['peers'] as num?)?.toInt() ?? 0;
-      final failed = native['error'] is String && (native['error'] as String).isNotEmpty;
+      _bluetooth = {..._bluetooth, 'supported': true, 'backend': 'bluez', 'handle': handle, 'peers': peers};
       if (!wanted) {
         if (handle != null) {
           await step('bluetooth_stop');
@@ -541,20 +530,15 @@ class SharingHost {
         }
         _bluetoothRetryAfter = null;
         _bluetoothAttemptError = null;
-      } else if ((handle == null || (failed && peers == 0)) &&
+      } else if ((handle == null || native['terminal'] == true) &&
           (_bluetoothRetryAfter == null || !now.isBefore(_bluetoothRetryAfter!))) {
         _bluetoothRetryAfter = now.add(bluetoothRetryEvery);
-        if (handle != null) {
-          try {
-            await step('bluetooth_stop');
-          } catch (_) {
-            // A stop that fails must not prevent the start below.
-          }
-          if (!current()) return;
-        }
         try {
-          await step('bluetooth_start');
+          final started = await step('bluetooth_start');
           if (!current()) return;
+          if (started['handle'] != handle) {
+            _bluetooth = {..._bluetooth, 'handle': started['handle'], 'peers': 0};
+          }
           _bluetoothAttemptError = null;
         } catch (_) {
           if (current()) _bluetoothAttemptError = 'Bluetooth could not start. Check the computer’s adapter and Bluetooth service access; Cache will retry. ($failedWhy)';
@@ -562,22 +546,27 @@ class SharingHost {
         }
         if (!current()) return;
         native = await step('bluetooth_status');
-        statusUnknown = false;
         if (!current()) return;
       }
-      // The status could not be read and no start re-read it: say so rather than show a quiet idle radio.
-      if (statusUnknown) throw StateError('status unavailable');
-      final ready = native['ready'] == true && native['handle'] != null;
+      final hasSession = native['handle'] != null;
+      final ready = hasSession && native['ready'] == true;
+      final terminal = native['terminal'] == true;
+      final livePeers = (native['peers'] as num?)?.toInt() ?? 0;
+      final message = native['health_message'];
       final failure = wanted
-          ? native['error'] is String && (native['error'] as String).isNotEmpty
-              ? native['error'] as String : native['handle'] == null ? _bluetoothAttemptError : null
-          : native['handle'] != null ? 'Bluetooth has not stopped yet. Cache will retry.' : null;
+          ? terminal ? message : hasSession ? null : _bluetoothAttemptError
+          : hasSession ? 'Bluetooth has not stopped yet. Cache will retry.' : null;
       _bluetooth = {
         'supported': true,
         'backend': 'bluez',
+        'handle': native['handle'],
+        'ready': native['ready'],
         'enabled': ready,
-        'active': ready && failure == null,
-        'peers': (native['peers'] as num?)?.toInt() ?? 0,
+        'active': wanted && hasSession && !terminal && (ready || livePeers > 0),
+        'peers': livePeers,
+        for (final part in ['gatt', 'advertising', 'discovery', 'l2cap'])
+          if (native[part] is String) part: native[part],
+        if (wanted && !terminal && message is String) 'health_message': message,
         'error': failure,
       };
     } catch (e, st) {
@@ -588,7 +577,7 @@ class SharingHost {
         log?.call('sharing: Bluetooth check failed: $e at ${st.toString().split('\n').take(3).join(' | ')}');
       }
       // A radio failure does not change IP policy, close sharing, or fail helper startup.
-      _bluetooth = {..._bluetooth, 'enabled': false, 'active': false,
+      _bluetooth = {..._bluetooth, 'ready': null, 'enabled': false, 'active': false,
         'error': wanted
             ? failedCall == 'bluetooth_start' && _bluetoothAttemptError != null
                 ? _bluetoothAttemptError
@@ -621,17 +610,11 @@ class SharingHost {
   /// Last settled totals and index revision. Older cores omit the revision; their totals remain the fallback.
   final Map<String, (int, int, String?)> _settled = {};
   String? _groupNotebookRevision;
-  final List<Map<String, Object?>> _notebookDeleteActivity = [];
 
   Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
     final core = _core;
     if (core == null || status['group_notebooks_rev'] == null) return {'circles': const []};
     return core.call(method, args);
-  }
-
-  void addNotebookDeleteActivity(String text, String key) {
-    _notebookDeleteActivity.insert(0, {'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': key});
-    if (_notebookDeleteActivity.length > 100) _notebookDeleteActivity.removeLast();
   }
 
   void _noteShareChanges() {
@@ -670,6 +653,15 @@ class SharingHost {
   List<Map<String, dynamic>> get shares => [for (final p in (status['shares'] as List? ?? const [])) (p as Map).cast<String, dynamic>()];
   Map<String, dynamic>? shareOf(String id) => shares.where((s) => s['id'] == id).firstOrNull;
 
+  final _notebookActivity = <Map<String, dynamic>>[];
+
+  void addNotebookActivity(String text, String itemKey) {
+    _notebookActivity.insert(0, {
+      'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': itemKey,
+    });
+    if (_notebookActivity.length > 100) _notebookActivity.removeLast();
+  }
+
   /// What the browser reads (`sharing.state`): the cached engine status, never a fresh engine call.
   ///
   /// `{enabled, running, starting, error, name, status, entries, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
@@ -685,7 +677,8 @@ class SharingHost {
         'name': (status['name'] as String?) ?? deviceName,
         'status': {
           ...status,
-          if (_notebookDeleteActivity.isNotEmpty) 'log': [..._notebookDeleteActivity, ...?status['log'] as List?],
+          if (_notebookActivity.isNotEmpty)
+            'log': [...(status['log'] as List? ?? const []), ..._notebookActivity],
         },
         'entries': [for (final entry in _entries) {...entry}],
         'entries_error': _entriesError,

@@ -50,9 +50,10 @@ class OpenOp implements OpHandler {
   Object? handle(String op, Map<String, dynamic> a) {
     final given = a['sources'];
     this.given?.value = given;
+    dirs.updateUnavailableLibraries(a);
     final List<Map<String, dynamic>> sources;
     if (given is List) {
-      sources = [for (final s in given) (s as Map).cast<String, dynamic>()];
+      sources = given.cast<Map>().map((s) => s.cast<String, dynamic>()).where(dirs.isSourceAvailable).toList();
       log?.call('sources: ${sources.length} from sources.json');
     } else {
       sources = scanSources(dirs);
@@ -113,9 +114,10 @@ class RescanOp implements OpHandler {
   Object? handle(String op, Map<String, dynamic> a) {
     final given = a['sources'];
     this.given?.value = given;
+    dirs.updateUnavailableLibraries(a);
     final List<Map<String, dynamic>> sources;
     if (given is List) {
-      sources = [for (final s in given) (s as Map).cast<String, dynamic>()];
+      sources = given.cast<Map>().map((s) => s.cast<String, dynamic>()).where(dirs.isSourceAvailable).toList();
     } else {
       sources = scanSources(dirs);
     }
@@ -199,6 +201,21 @@ class AppDirs {
 
   final Directory support;
   final Directory docs;
+  final Set<String> unavailableLibraries = {};
+
+  void updateUnavailableLibraries(Map<String, dynamic> args) {
+    final ids = args['unavailable_libraries'];
+    if (ids is! List) return;
+    unavailableLibraries
+      ..clear()
+      ..addAll(ids.whereType<String>());
+  }
+
+  bool isSourceAvailable(Map<String, dynamic> source) {
+    final path = source['path'];
+    if (source['kind'] != 'library' || path is! String) return true;
+    return !unavailableLibraries.any((id) => Directory(path).absolute.path == '${docs.absolute.path}/libraries/$id/shard');
+  }
 
   /// The shim's full path; null when the server gave none (then the bare name, which the core cannot route with).
   final String? shim;
@@ -311,7 +328,7 @@ List<Map<String, dynamic>> scanSources(AppDirs dirs) {
   if (libs.existsSync()) {
     final folders = libs.listSync().whereType<Directory>().where((d) {
       final n = nameOf(d);
-      return !n.startsWith('.') && Directory('${d.path}/shard').existsSync();
+      return !n.startsWith('.') && !dirs.unavailableLibraries.contains(n) && Directory('${d.path}/shard').existsSync();
     }).toList()
       ..sort((a, b) => nameOf(a).toLowerCase().compareTo(nameOf(b).toLowerCase()));
     for (final d in folders) {

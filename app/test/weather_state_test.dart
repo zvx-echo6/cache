@@ -23,6 +23,7 @@ import 'package:cache/roads/road_state.dart';
 import 'package:cache/weather/places.dart';
 import 'package:cache/weather/weather_files.dart';
 import 'package:cache/weather/weather_state.dart';
+import 'package:cache/weather/place_alerts.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -937,10 +938,14 @@ void main() {
       h = await Harness.create();
       h.core.saved = const [SavedPlaceRecord(key: 'cabin', name: 'Cabin', lat: 43, lon: -114)];
       h.settings.setWatched('place:cabin', true);
+      final rules = PlaceAlerts.memory();
+      h.weather.placeAlerts = rules;
+      await rules.set('place:cabin', const PlaceAlertRule(mode: PlaceAlertMode.off));
       final cabin = (await h.weather.placeChoices()).firstWhere((p) => p.id == 'place:cabin');
       await h.weather.removePlace(cabin);
       expect(h.core.deleted, ['cabin']);
       expect(h.settings.watchedPlaces.contains('place:cabin'), isFalse);
+      expect(rules.ruleFor('place:cabin'), PlaceAlertRule.same);
       expect((await h.weather.placeChoices()).map((p) => p.id), isNot(contains('place:cabin')));
       await h.weather.removePlace((await h.weather.placeChoices()).first);
       expect(h.core.deleted, ['cabin'], reason: 'Current location is not a saved place');

@@ -243,6 +243,7 @@ class NbEntry {
     this.rev = 0,
     this.props = const {},
     this.groupOrigin,
+    this.syncExtras = const {},
   });
 
   final String id;
@@ -267,6 +268,9 @@ class NbEntry {
 
   /// The app's own properties of the entry: a place's marker colour (`color`) and whether it is drawn on the map (`on_map`).
   final Map<String, dynamic> props;
+
+  /// Extra properties preserved from a recovered sync file, keyed by format.
+  final Map<String, List<String>> syncExtras;
 
   /// The marker colour's name, when one was chosen.
   String? get color => props['color'] is String ? props['color'] as String : null;
@@ -297,6 +301,10 @@ class NbEntry {
         rev: (j['rev'] as num?)?.toInt() ?? 0,
         props: j['props'] is Map ? (j['props'] as Map).cast<String, dynamic>() : const {},
         groupOrigin: j['group_origin'] as String?,
+        syncExtras: {
+          for (final e in (j['sync_extras'] as Map? ?? const {}).entries)
+            if (e.key is String && e.value is List) (e.key as String): (e.value as List).whereType<String>().toList(),
+        },
       );
 }
 

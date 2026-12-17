@@ -23,6 +23,7 @@ import 'folder_pick_ops.dart';
 import 'notebook_sync_host.dart';
 import 'pass_lock.dart';
 import 'regions_ops.dart';
+import 'recovery_expiry.dart';
 import 'server_settings_sync.dart';
 import 'sharing_host.dart';
 import 'technical_recording.dart';
@@ -157,19 +158,32 @@ Future<void> main() async {
   // Notebook sync with the linked devices, run here with no tab open: the notebooks in the core and `<support>/notebook-share` are
   // kept the same by the phone's engine; a browser's change to the notebooks (the write hook below) exports.
   NotebookSyncHost? notebookSync;
+  late final FolderConnections folders;
+  final notebookRecovery = NotebookRecoveryHost(
+    support: dirs.support,
+    dispatch: (op, args) => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+    changed: () {
+      notebookSync?.changed();
+      folders.changed();
+    },
+    fileChanged: (path) => unawaited(settingsSync?.fileChanged(path) ?? Future<void>.value()),
+    log: log,
+  );
   if (sharing != null) {
     final host = sharing;
     final nb = NotebookSyncHost(
       support: dirs.support,
       store: CoreNotebookStore(
-        call: (op, args) async => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+        call: notebookRecovery.call,
         mediaDir: Directory('${dirs.support.path}/notebook'),
       ),
       shareOn: () => host.running && host.shareOf('notebooks') != null,
       groupExchange: host.groupNotebookCall,
-      onGroupDeleteActivity: host.addNotebookDeleteActivity,
+      onGroupDeleteActivity: host.addNotebookActivity,
       prepareShare: host.refreshGate,
       offChanged: host.refreshOff,
+      readShareVersions: () => host.call('share_file_versions', {'id': 'notebooks'}, trusted: true),
+      onHeldDelete: host.addNotebookActivity,
       templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
       lock: passLock,
       log: log,
@@ -179,10 +193,10 @@ Future<void> main() async {
   }
   // Obsidian and Logseq folders of this computer, chosen in the browser's folder picker (`devfs.list`): the notebooks in the core and
   // the folder are kept the same by the phone's engine (`nbfolders.*`), with no tab open. It needs no sharing.
-  final folders = FolderConnections(
+  folders = FolderConnections(
     support: dirs.support,
     store: CoreNotebookStore(
-      call: (op, args) async => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+      call: notebookRecovery.call,
       mediaDir: Directory('${dirs.support.path}/notebook'),
     ),
     templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
@@ -213,6 +227,14 @@ Future<void> main() async {
     unawaited(sharing.init().then((_) => notebookSync?.start()));
   }
   final nbSync = notebookSync;
+  final history = HistoryOps(Directory('${dirs.support.path}/history'), log: log)..startExpiry();
+  final expiry = RecoveryExpiry(
+    notebook: notebookRecovery.call,
+    history: history,
+    applySharedChanges: () async { await nbSync?.run(); },
+    notebookPurged: nbSync?.changed,
+    log: log,
+  );
   await serveLines(
     stdin,
     (line) async {
@@ -226,6 +248,9 @@ Future<void> main() async {
       technicalRecording,
       OpenOp(dirs, dispatcher, log: log, indexer: indexer, guide: guide, own: own, given: givenSources, onOpened: () {
         updateIndexes();
+        notebookRecovery.replayAfterCommit();
+        history.stopExpiry();
+        expiry.start();
         unawaited(notebookSync?.start() ?? Future<void>.value());
         unawaited(folders.start());
         regionsOps.afterOpen();
@@ -239,7 +264,9 @@ Future<void> main() async {
       FsOps(support: dirs.support, docs: dirs.docs, onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
       regionsOps,
       videoOps,
-      HistoryOps(Directory('${dirs.support.path}/history'), log: log),
+      history,
+      expiry,
+      notebookRecovery,
       keys,
       FolderPickOps(),
       folders,
@@ -249,8 +276,10 @@ Future<void> main() async {
     hook: NotebookWriteHook(() {
       nbSync?.changed();
       folders.changed();
-    }, then: keys),
+    }, then: keys, recovery: notebookRecovery, recoveryPurged: nbSync?.changed),
     onEnd: () async {
+      history.stopExpiry();
+      expiry.stop();
       await technicalRecording.close();
       settingsSync?.stop();
       notebookSync?.stop();
