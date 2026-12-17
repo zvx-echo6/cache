@@ -14,8 +14,8 @@ use super::repeater::{frequency_text, Repeater};
 use super::{bad, collapse, file_kind, geojson, gpx, kml, chirp, slug, unique, utf8, Feature, FileKind, Geom, MAX_FILE_BYTES};
 use crate::{Error, Result};
 use cache_tool::user::{UserCategory, UserPoint, UserPoints};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,32 @@ pub const MAX_CATEGORY_ID: usize = 32;
 const LAYER_PREFIX: &str = "layer_";
 /// How long a layer point's notes may be in a `nearby` row.
 pub const MAX_NOTES: usize = 200;
+
+/// Original map list and its items, including the geometry that has no entry.
+#[derive(Serialize, Deserialize)]
+pub struct NotebookLayerSnapshot {
+    id: i64,
+    notebook_id: String,
+    kind: String,
+    name: String,
+    files: String,
+    private: bool,
+    visible: bool,
+    used_at: i64,
+    created_at: i64,
+    items: Vec<LayerItemSnapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerItemSnapshot {
+    ord: i64,
+    name: String,
+    notes: String,
+    geom: String,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    data: Option<String>,
+}
 
 pub const REPEATER_NOTE: &str = "From the user's imported repeater list; check the settings before transmitting.";
 pub const REPEATER_DETAILS: &str = "full page on RepeaterBook (opens in the browser; needs a connection)";
@@ -521,15 +547,95 @@ impl MapStore {
         Ok(json!({"deleted": id}).to_string())
     }
 
+    pub fn recovery_snapshot(&self, notebook_id: &str) -> Result<Option<NotebookLayerSnapshot>> {
+        let mut c = self.db()?;
+        let tx = c.transaction()?;
+        let list = tx.query_row(
+            "SELECT id,kind,name,files,private,visible,used_at,created_at FROM map_lists WHERE notebook_id=?1", [notebook_id],
+            |r| Ok(NotebookLayerSnapshot {
+                id: r.get(0)?, notebook_id: notebook_id.to_string(), kind: r.get(1)?, name: r.get(2)?,
+                files: r.get(3)?, private: r.get(4)?, visible: r.get(5)?, used_at: r.get(6)?, created_at: r.get(7)?,
+                items: Vec::new(),
+            }),
+        ).optional()?;
+        let Some(mut list) = list else { return Ok(None) };
+        {
+            let mut stmt = tx.prepare("SELECT ord,name,notes,geom,lat,lon,data FROM map_items WHERE list_id=?1 ORDER BY ord")?;
+            list.items = stmt.query_map([list.id], |r| Ok(LayerItemSnapshot {
+                ord: r.get(0)?, name: r.get(1)?, notes: r.get(2)?, geom: r.get(3)?,
+                lat: r.get(4)?, lon: r.get(5)?, data: r.get(6)?,
+            }))?.collect::<rusqlite::Result<_>>()?;
+        }
+        tx.commit()?;
+        Ok(Some(list))
+    }
+
+    pub fn apply_recovery(&self, batch: &str, restore: bool, list: &NotebookLayerSnapshot) -> Result<()> {
+        let mut c = self.db()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let action = if restore { "restore_layer" } else { "delete_layer" };
+        if crate::begin_recovery(&tx, batch, action)? {
+            if restore {
+                let current: Option<i64> = tx.query_row(
+                    "SELECT id FROM map_lists WHERE notebook_id=?1", [&list.notebook_id], |r| r.get(0),
+                ).optional()?;
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM map_lists WHERE id=?1 AND notebook_id IS NOT ?2)",
+                    params![list.id, list.notebook_id], |r| r.get(0),
+                )?;
+                if taken {
+                    return Err(Error { code: "conflict", message: "the original notebook map layer is already in use".into() });
+                }
+                if let Some(current) = current {
+                    // Pins are regenerated from the merged notebook. Keep
+                    // any shapes added since the layer was recreated.
+                    for item in list.items.iter().filter(|i| i.lat.is_none()) {
+                        tx.execute(
+                            "INSERT INTO map_items(list_id,ord,name,notes,geom,data)
+                             VALUES(?1,(SELECT COALESCE(MAX(ord),0)+1 FROM map_items WHERE list_id=?1),?2,?3,?4,?5)",
+                            params![current, item.name, item.notes, item.geom, item.data],
+                        )?;
+                    }
+                } else {
+                    tx.execute(
+                        "INSERT INTO map_lists(id,kind,name,files,private,visible,used_at,created_at,notebook_id)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![list.id, list.kind, list.name, list.files, list.private, list.visible, list.used_at, list.created_at, list.notebook_id],
+                    )?;
+                    for item in &list.items {
+                        tx.execute(
+                            "INSERT INTO map_items(list_id,ord,name,notes,geom,lat,lon,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                            params![list.id, item.ord, item.name, item.notes, item.geom, item.lat, item.lon, item.data],
+                        )?;
+                    }
+                }
+            } else {
+                tx.execute("DELETE FROM map_items WHERE list_id IN (SELECT id FROM map_lists WHERE id=?1 AND notebook_id=?2)",
+                    params![list.id, list.notebook_id])?;
+                tx.execute("DELETE FROM map_lists WHERE id=?1 AND notebook_id=?2", params![list.id, list.notebook_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_recovery(&self, batch: &str, restore: bool) -> Result<()> {
+        crate::forget_recovery(&self.db()?, batch, if restore { "restore_layer" } else { "delete_layer" })
+    }
+
     /// Keeps one layer per Places notebook in step with `books`: a layer is made for a new notebook, renamed, switched private,
     /// shown or hidden, or given the notebook's current places, and the layer of a notebook that is gone is deleted. A layer
     /// counts as used (offered first) only when something changed, so running this again changes nothing. Lines and areas
     /// kept for a notebook (`add_notebook_shapes`) stay.
     pub fn sync_notebook_layers(&self, books: &[NotebookLayer]) -> Result<()> {
+        self.sync_notebook_layers_with_pending(books, &[])
+    }
+
+    pub fn sync_notebook_layers_with_pending(&self, books: &[NotebookLayer], pending: &[String]) -> Result<()> {
         let mut c = self.db()?;
         let tx = c.transaction()?;
         let lists = Self::lists(&tx)?;
-        for l in lists.iter().filter(|l| l.notebook.as_ref().is_some_and(|n| !books.iter().any(|b| &b.notebook_id == n))) {
+        for l in lists.iter().filter(|l| l.notebook.as_ref().is_some_and(|n| !pending.contains(n) && !books.iter().any(|b| &b.notebook_id == n))) {
             tx.execute("DELETE FROM map_items WHERE list_id=?1", [l.id])?;
             tx.execute("DELETE FROM map_lists WHERE id=?1", [l.id])?;
         }

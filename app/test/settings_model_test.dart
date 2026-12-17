@@ -1,28 +1,268 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache/app_fs_base.dart';
+import 'package:cache/app_fs_io.dart' show IoAppFs;
+import 'package:cache/app_fs_web.dart' show WebAppFs;
+import 'package:cache/notebook/recovery_preferences.dart';
+import 'package:cache/history/conversation_store.dart';
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/damaged_files.dart';
 import 'package:cache/settings/data_kinds.dart';
 import 'package:cache/settings/data_policy.dart';
+import 'package:cache/settings/retention.dart';
+import 'package:cache/settings/recently_deleted.dart';
 import 'package:cache/settings/space.dart';
 import 'package:cache/settings/storage_usage.dart';
 import 'package:cache/update/update_ui.dart' show installedBuild;
 import 'package:cache/version.dart';
 import 'package:cache_files/temporary_cleanup.dart';
 import 'package:cache_files/temporary_file.dart';
+import 'package:cache_search/cache_search.dart' show CoreTransport;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart';
+import 'support/notebook_fake.dart';
+
+class _SettingsHost implements CoreTransport {
+  _SettingsHost(this.text);
+
+  String text;
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    switch (op) {
+      case 'fs.readString':
+        return text;
+      case 'fs.read':
+        return utf8.encode(text);
+      case 'fs.write':
+        final next = args['string'] as String;
+        text = args.containsKey('settingsBase')
+            ? mergeSettingsSave(args['path'] as String, args['settingsBase'] as String?, next, text)
+            : next;
+        return null;
+    }
+    throw StateError('Unexpected file operation $op');
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+class _PurgeProbe extends FakeNotebookBackend {
+  _PurgeProbe({this.finish});
+
+  final Completer<void>? finish;
+  final started = Completer<void>();
+  int attempts = 0;
+  bool restored = false;
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> a = const {}]) async {
+    if (op == 'recovery_purge_expired') {
+      if (attempts++ == 0) started.complete();
+      if (finish != null) await finish!.future;
+    }
+    if (op == 'recovery_restore') restored = true;
+    return super.call(op, a);
+  }
+}
 
 void main() {
   late Directory dir;
 
   setUp(() => dir = Directory.systemTemp.createTempSync('settings-model'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  test('Storage and direct notebook recovery share one restore and purge queue', () async {
+    final backend = _PurgeProbe(finish: Completer<void>());
+    final book = fakeNotebook(backend);
+    await book.start();
+    final entry = await book.saveEntry(notebookId: book.journal!.id, occurredAt: '2026-12-16T09:00:00-07:00', title: 'Held');
+    final batch = await book.deleteEntryToBatch(entry.id);
+    final recently = RecentlyDeleted(notebooks: book, history: () => null, restoreChat: (_, _) async => false, onPurged: () {});
+    addTearDown(recently.dispose);
+    final purge = recently.purge(expired: true);
+    await backend.started.future;
+    final restore = book.restoreDeletedBatch(batch.id);
+    await Future<void>.delayed(Duration.zero);
+    final restoredEarly = backend.restored;
+    backend.finish!.complete();
+    await purge;
+    expect((await restore).id, batch.id);
+    expect(restoredEarly, isFalse);
+  });
+
+  testWidgets('failed recovery unlinks back off and do not trigger share passes', (tester) async {
+    final backend = _PurgeProbe()..filesPending = 1;
+    final book = fakeNotebook(backend);
+    await book.start();
+    var now = DateTime.utc(2026, 12, 16);
+    var sharedPasses = 0;
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => null, restoreChat: (_, _) async => false, onPurged: () {},
+      now: () => now, beforeExpiry: () async { sharedPasses++; },
+    );
+    addTearDown(recently.dispose);
+    Future<void> minutes(int count) async {
+      final delay = Duration(minutes: count);
+      now = now.add(delay);
+      await tester.pump(delay);
+    }
+    recently.resume();
+    await tester.pump();
+    expect(backend.attempts, 1);
+    await minutes(1);
+    expect(backend.attempts, 2);
+    await minutes(1);
+    expect(backend.attempts, 2);
+    backend.filesPending = 0;
+    await minutes(1);
+    expect(recently.hasDue, isFalse);
+    expect(sharedPasses, 0);
+    backend.filesPending = 1;
+    recently.resume();
+    await tester.pump();
+    final afterReset = backend.attempts;
+    await minutes(1);
+    expect(backend.attempts, afterReset + 1);
+    recently.pause();
+  });
+
+  test('cleanup counts held files once, waits for downloads and retries a failed unlink', () async {
+    final store = FakeNotebookBackend();
+    final book = fakeNotebook(store);
+    await book.start();
+    final when = DateTime(2026, 12, 16, 9);
+    var now = when;
+    store.recoveryNow = () => now.millisecondsSinceEpoch;
+    final entry = await book.saveEntry(notebookId: book.journal!.id, occurredAt: '2026-12-16T09:00:00-07:00', title: 'Held');
+    final batch = await book.deleteEntryToBatch(entry.id);
+    final history = ConversationStore.memory(now: () => now);
+    addTearDown(history.close);
+    final chat = history.create(title: 'Held chat').id;
+    final heldChat = (await history.delete(chat))!;
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => history,
+      restoreChat: (id, deletion) async => history.restoreDeletedConversation(id, deletion),
+      onPurged: () {},
+      now: () => now,
+    );
+    addTearDown(recently.dispose);
+    final notes = Directory('${dir.path}/notebooks')..createSync();
+    final file = File('${notes.path}/only-once')..writeAsBytesSync(List.filled(3000, 0));
+    final db = File('${dir.path}/conversations.db')..writeAsBytesSync(List.filled(1024, 0));
+    final wal = File('${dir.path}/conversations.db-wal')..writeAsBytesSync(List.filled(128, 0));
+    var busy = false;
+    var free = 50;
+    final u = StorageUsage(
+      kinds: [
+        DataKind(id: 'notebooks', label: 'Notebooks', icon: Icons.book, local: () => [notes, notes]),
+        DataKind(id: 'history', label: 'Ask history', icon: Icons.chat, localFiles: () => [file, db, wal]),
+      ],
+      recentlyDeleted: recently, freeIn: () => dir, busy: () => busy, freeSpace: (_) => free, totalSpace: (_) => 10000,
+      recoverTemps: (delete) async {
+        if (delete && store.filesPending == 0 && !now.isBefore(batch.expiresAt)) free += 15;
+        return 0;
+      },
+    );
+    await recently.refresh();
+    await u.measure();
+    expect(u.usedBytes, 4152);
+    expect(recently.heldBytes, batch.bytes + heldChat.bytes);
+    expect(u.cleanupBytes, 0);
+    expect(await u.cleanUp(), 0);
+    expect(store.recovery, hasLength(1));
+    expect(history.listDeletedConversations(), hasLength(1));
+    now = batch.expiresAt;
+    expect(u.hasDue, isTrue);
+    busy = true;
+    final attempts = store.calls.where((op) => op == 'recovery_purge_expired').length;
+    expect(await u.cleanUp(), 0);
+    expect(store.calls.where((op) => op == 'recovery_purge_expired'), hasLength(attempts));
+    busy = false;
+    store.filesPending = 1;
+    await expectLater(u.cleanUp(), throwsA(isA<Exception>()));
+    expect(store.recovery, isEmpty);
+    expect(u.hasDue, isTrue);
+    store.filesPending = 0;
+    expect(await u.cleanUp(), 15);
+    expect(u.hasDue, isFalse);
+    expect(u.freeBytes, 65);
+  });
+
+  testWidgets('expiry runs at the next deadline and catches up on resume', (tester) async {
+    final backend = FakeNotebookBackend();
+    final book = fakeNotebook(backend);
+    await book.start();
+    var now = DateTime(2026, 12, 16, 9);
+    backend.recoveryNow = () => now.millisecondsSinceEpoch;
+    Future<void> hold(String title) async {
+      final row = await book.saveEntry(notebookId: book.journal!.id, occurredAt: '2026-12-16T09:00:00-07:00', title: title);
+      final batch = await book.deleteEntryToBatch(row.id);
+      backend.recovery[batch.id]!.summary['expires_at'] = now.add(const Duration(seconds: 5)).millisecondsSinceEpoch;
+    }
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => null, restoreChat: (_, _) async => false, onPurged: () {}, now: () => now,
+    );
+    addTearDown(recently.dispose);
+    await hold('First');
+    recently.resume();
+    await tester.pump();
+    now = now.add(const Duration(seconds: 4));
+    await tester.pump(const Duration(seconds: 4));
+    expect(backend.recovery, hasLength(1));
+    now = now.add(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(backend.recovery, isEmpty);
+    await hold('Second');
+    await recently.refresh();
+    recently.pause();
+    now = now.add(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 10));
+    expect(backend.recovery, hasLength(1));
+    recently.resume();
+    await tester.pump();
+    expect(backend.recovery, isEmpty);
+  });
+
+  for (final web in [false, true]) {
+    test('${web ? 'web' : 'device'} saves exactly the model and raw reads cannot replace its baseline', () async {
+      const file = 'preferences.json';
+      const root = AppRoot.support;
+      const original = '{"webSearchOn":false,"watchedPlaces":["here","place:cabin"]}';
+      const normal = '{ "webSearchOn": true, "watchedPlaces": ["here", "place:cabin"] }';
+      const afterRecovery = '{"webSearchOn":true,"watchedPlaces":["here"]}';
+      final disk = File('${dir.path}/$file');
+      final host = _SettingsHost(original);
+      final AppFs fs = web ? WebAppFs(transport: host) : IoAppFs(supportOverride: dir);
+      void outside(String text) {
+        if (web) {
+          host.text = text;
+        } else {
+          disk.writeAsStringSync(text);
+        }
+      }
+
+      outside(original);
+      expect(await readSettingsString(fs, file), original);
+      await fs.writeStringAtomic(root, file, normal);
+      expect(await fs.readString(root, file), normal, reason: 'an ordinary save writes exactly the model JSON');
+
+      outside(afterRecovery);
+      expect(await fs.readString(root, file), afterRecovery);
+      expect(utf8.decode((await fs.readBytes(root, file))!), afterRecovery);
+      await fs.writeStringAtomic(root, file, '{"webSearchOn":false,"watchedPlaces":["here","place:cabin"]}');
+      final result = jsonDecode((await fs.readString(root, file))!) as Map;
+      expect(result['webSearchOn'], isFalse);
+      expect(result['watchedPlaces'], ['here'], reason: 'the stale model must not bring back the removed watch');
+    });
+  }
 
   test('Clean up measures stranded temps and retired packs, protects live scratch and waits for downloads', () async {
     final docs = Directory('${dir.path}/Documents')..createSync();
@@ -62,6 +302,80 @@ void main() {
     await s.init();
     return s;
   }
+
+  test('retention defaults, validates corrupt preferences, and survives restart', () async {
+    final prefs = File('${dir.path}/preferences.json');
+    expect((await open()).deletedItemRetention, DeletedItemRetention.month);
+    for (final invalid in ['7', 7.0, 15, true, null]) {
+      prefs.writeAsStringSync(jsonEncode({DeletedItemRetention.preferenceKey: invalid}));
+      expect((await open()).deletedItemRetention, DeletedItemRetention.month);
+    }
+    final s = await open();
+    await s.setDeletedItemRetention(DeletedItemRetention.week);
+    final original = DateTime.parse('2026-12-16T04:15:00-07:00');
+    final storedDeadline = s.deletedItemRetention.deadline(original);
+    expect(storedDeadline.toIso8601String(), '2026-12-23T11:15:00.000Z');
+    expect((await open()).deletedItemRetention, DeletedItemRetention.week);
+    await s.setDeletedItemRetention(DeletedItemRetention.quarter);
+    final restarted = await open();
+    expect(restarted.deletedItemRetention, DeletedItemRetention.quarter);
+    expect(storedDeadline.difference(original), const Duration(days: 7));
+    expect(restarted.deletedItemRetention.deadline(original).difference(original), const Duration(days: 90));
+  });
+
+  test('observing a held place does not turn on its watch when its key returns', () async {
+    final s = await open();
+    s.noteSavedPlaces(const ['place:cabin']);
+    s.noteSavedPlaces(const [], held: const ['place:cabin']);
+    final again = await open();
+    again.noteSavedPlaces(const ['place:cabin', 'place:new'], held: const ['place:cabin']);
+    expect(again.watchedSavedPlaces, {'new'});
+    again.noteSavedPlaces(const ['place:cabin', 'place:new']);
+    expect(again.watchedSavedPlaces, {'new'});
+  });
+
+  test('saving other settings carries the recovered watch state and retention', () async {
+    final s = await open();
+    s.setWatched('place:cabin', true);
+    s.applyRecoveryWatch('cabin', watched: false);
+    final retention = s.setDeletedItemRetention(DeletedItemRetention.week);
+    s.setWebSearchOn(true);
+    await retention;
+    expect((await open()).watchedSavedPlaces, isEmpty);
+    s.applyRecoveryWatch('cabin', watched: true);
+    s.setRegionWatched('Idaho', true);
+    final restarted = await open();
+    expect(restarted.watchedSavedPlaces, {'cabin'});
+    expect(restarted.watchedRegions, {'Idaho'});
+    expect(restarted.webSearchOn, isTrue);
+    expect(restarted.deletedItemRetention, DeletedItemRetention.week);
+  });
+
+  test('a foreground recovery and a stale background save preserve both changes', () async {
+    final foreground = await open();
+    foreground.setWatched('place:cabin', true);
+    final staleBackground = await open();
+    foreground.applyRecoveryWatch('cabin', watched: false);
+    staleBackground.setWebSearchOn(true);
+
+    final restarted = await open();
+    expect(restarted.webSearchOn, isTrue);
+    expect(restarted.watchedSavedPlaces, isEmpty);
+
+    foreground.applyRecoveryWatch('cabin', watched: true);
+    restarted.setRegionWatched('Idaho', true);
+    final afterRestore = await open();
+    expect(afterRestore.watchedSavedPlaces, {'cabin'});
+    expect(afterRestore.watchedRegions, {'Idaho'});
+    expect(afterRestore.webSearchOn, isTrue);
+
+    final unaware = await open();
+    final otherDeviceState = await open();
+    unaware.setWatched('place:cabin', false);
+    otherDeviceState.applyRecoveryWatch('cabin', watched: true);
+    unaware.applyRecoveryWatch('cabin', watched: false);
+    expect((await open()).watchedSavedPlaces, isEmpty, reason: 'replay explicitly updates the key even when the local value matches');
+  });
 
   test('the defaults: serious alerts pop up, quiet 10 PM to 6 AM, updates always on mobile data, downloads off, web search off', () async {
     final s = await open();
@@ -267,10 +581,10 @@ void main() {
     );
     await u.measure();
     expect(u.bytesOf('library'), 4000);
-    expect(u.bytesOf('regions'), 3000);
+    expect(u.bytesOf('regions'), 0, reason: 'the files under this nested directory are counted in Library');
     expect(u.bytesOf('models'), 0);
-    expect(u.bytesOf('videos'), 500);
-    expect(u.usedBytes, 7500);
+    expect(u.bytesOf('videos'), 0);
+    expect(u.usedBytes, 4000);
     expect(u.freeBytes, 12345);
     expect(u.reserveBytes, (64 << 30) ~/ 10, reason: '10% of a 64 GB phone');
     // Clean up empties the leftover folders and nothing else.

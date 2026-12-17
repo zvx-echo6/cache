@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import '../diagnostics.dart';
@@ -189,20 +190,52 @@ class SearchCore {
 
   /// The complete route. [to] and [from] are ends (`{"id"?, "lat", "lon", "name"?}`, from a [MapPlace.toEnd]); no [from]
   /// is the core's last GPS fix. [avoidHighways] and [avoidTolls] are for `drive` only (avoided where there is a reasonable way round). A route that cannot be made is a [MapRoute] with `ok` false and its errors.
-  Future<MapRoute> mapRoute({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false}) async =>
-      MapRoute.fromJson(((await _call('mapRoute', {
-        'request': {
-          'from': ?from,
-          'to': to,
-          if (via.isNotEmpty) 'via': via,
-          'mode': mode,
-          'land_access': ?landAccess,
-          'alternatives': alternatives,
-          if (avoidHighways) 'avoid_highways': true,
-          if (avoidTolls) 'avoid_tolls': true,
-        },
-      })) as Map)
-          .cast<String, dynamic>());
+  /// [driveChoice] probes installed roads to the next stop of [baseRouteId]. Its snapshots need to be sent in full to start progress.
+  Future<MapRoute> mapRoute({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false, String? baseRouteId}) async {
+    final args = {
+      'request': {
+        'from': ?from,
+        'to': to,
+        if (via.isNotEmpty) 'via': via,
+        'mode': mode,
+        'land_access': ?landAccess,
+        'alternatives': alternatives,
+        if (avoidHighways) 'avoid_highways': true,
+        if (avoidTolls) 'avoid_tolls': true,
+        if (driveChoice) 'drive_choice': true,
+        if (driveChoice && baseRouteId != null) 'base_route_id': baseRouteId,
+      },
+    };
+    if (!driveChoice) {
+      final raw = await _call('mapRoute', args);
+      return MapRoute.fromJson((raw as Map).cast<String, dynamic>());
+    }
+    return _mapChoice(args);
+  }
+
+  Future<MapRoute> _mapChoice(Map<String, dynamic> args) {
+    const limit = Duration(milliseconds: 1500);
+    const what = 'The route choice';
+    final clock = Stopwatch()..start();
+    Future<MapRoute> probe() async {
+      Object? id;
+      try {
+        id = await _call('mapChoiceStart', args);
+      } on CacheSearchException catch (e) {
+        if (!(e.code == 'internal' && e.message.startsWith('Unknown call'))) rethrow;
+      }
+      if (id is int) {
+        // A late start still has to free its native job. With no time left, _jobResult skips polling and frees it.
+        return MapRoute.fromJson(await _jobResult(id, what, limit: limit - clock.elapsed));
+      }
+      // Older cores have only the synchronous route call, which would block progress.
+      return MapRoute.fromJson({
+        'ok': false,
+        'errors': [{'code': 'no_choice', 'message': 'Route choices are unavailable in this core'}],
+      });
+    }
+    return probe().timeout(limit - clock.elapsed, onTimeout: () => throw TimeoutException('$what timed out'));
+  }
 
   /// Lets go of the road router and its tile cache (native memory the last route left in use); the next route opens it again.
   /// True when there was a router to let go.
@@ -358,16 +391,20 @@ class SearchCore {
   bool _noLiveJob = false;
 
   /// The "result" of a job that runs one of the handle's long calls on a thread of its own; [what] names it in an error.
-  Future<Map<String, dynamic>> _jobResult(int id, String what) async {
+  Future<Map<String, dynamic>> _jobResult(int id, String what, {Duration? limit}) async {
     final job = CoreJobHandle._(this, id);
+    final clock = Stopwatch()..start();
     try {
       var wait = const Duration(milliseconds: 40);
       while (true) {
-        final p = await job.progress();
+        final remaining = limit == null ? null : limit - clock.elapsed;
+        if (remaining != null && remaining <= Duration.zero) throw TimeoutException('$what timed out');
+        final query = job.progress();
+        final p = await (remaining == null ? query : query.timeout(remaining));
         switch (p.state) {
           case JobState.running:
-            await Future<void>.delayed(wait);
-            if (wait < const Duration(milliseconds: 320)) wait *= 2;
+            await Future<void>.delayed(remaining != null && remaining < wait ? remaining : wait);
+            if (limit == null && wait < const Duration(milliseconds: 320)) wait *= 2;
           case JobState.done:
             return p.result ?? (throw CacheSearchException('internal', '$what gave no answer'));
           case JobState.cancelled:

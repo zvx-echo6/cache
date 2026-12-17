@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import '../../layout/adaptive.dart';
 
 import '../../maps/ui/format.dart';
+import '../../maps/ui/area_page.dart';
+import '../../maps/layers/layer_def.dart' show AreaPhase;
 import '../../screens/settings/widgets.dart';
 import '../../settings/data_policy.dart';
 import '../problem_words.dart';
@@ -407,11 +409,26 @@ class _LocalTabState extends State<LocalTab> {
       listenable: regions,
       builder: (context, _) {
         final local = regions.local;
+        final areas = regions.unassignedMapAreas;
         return _list([
           SettingsGroup(
             rows: [
-              if (local.isEmpty) const SettingsRow(title: 'Nothing downloaded yet', status: [Part('Pick a region under Downloads')]),
+              if (!regions.initialized)
+                const SettingsRow(title: 'Checking downloaded maps', status: [Part('Loading…')], chevron: false),
+              if (regions.initialized && local.isEmpty && areas.isEmpty)
+                const SettingsRow(title: 'Nothing downloaded yet', status: [Part('Pick a region under Downloads')]),
               for (final l in local) RegionRow(regions: regions, region: l),
+              for (final a in areas)
+                SettingsRow(
+                  key: ValueKey('area-${a.id}'),
+                  title: a.label,
+                  status: switch (a.phase) {
+                    AreaPhase.running => [Part('Downloading ${(a.fraction * 100).toStringAsFixed(0)}%')],
+                    AreaPhase.failed => [Part(a.error ?? 'Stopped', Tone.danger)],
+                    AreaPhase.done => [Part('${formatBytes(a.bytes)}${a.fetchedAt == null ? '' : ' · ${formatDate(a.fetchedAt!)}'}')],
+                  },
+                  onTap: () => openAreaPage(context, regions.maps, a.id),
+                ),
             ],
           ),
           if (local.isNotEmpty) const NoteText('Tap a region to open it. Press and hold for Carry on, Check for update and Delete.'),
@@ -515,6 +532,7 @@ class _UpdatesTabState extends State<UpdatesTab> {
         final hasStandalonePlaces = r.local.any((l) => l.hasPlaces && !l.hasRouting);
         final placesUp = r.placesUpdate;
         final maps = r.withMap;
+        final looseMaps = r.unassignedMapAreas;
         final any = directions.any(r.directionsUpdatePending) ||
             (hasStandalonePlaces && placesUp != null && placesUp['downloading'] != true) ||
             maps.isNotEmpty;
@@ -522,7 +540,7 @@ class _UpdatesTabState extends State<UpdatesTab> {
           SettingsGroup(
             label: 'Directions',
             rows: [
-              if (directions.isEmpty)
+              if (directions.isEmpty && r.initialized)
                 SettingsRow(
                   title: 'No region directions downloaded',
                   status: r.routingUnavailable == null ? null : [Part(r.routingUnavailable!, Tone.warn)],
@@ -557,7 +575,8 @@ class _UpdatesTabState extends State<UpdatesTab> {
           SettingsGroup(
             label: 'Map',
             rows: [
-              if (maps.isEmpty) const SettingsRow(title: 'No region maps downloaded'),
+              if (!r.initialized) const SettingsRow(title: 'Checking downloaded maps', status: [Part('Loading…')], chevron: false),
+              if (r.initialized && maps.isEmpty && looseMaps.isEmpty) const SettingsRow(title: 'No region maps downloaded'),
               for (final l in maps)
                 SettingsRow(
                   key: ValueKey('map-${l.id}'),
@@ -573,6 +592,17 @@ class _UpdatesTabState extends State<UpdatesTab> {
                         ? null
                         : () => _run(() => r.updateMap(l.id), anyway: () => r.updateMap(l.id, anyway: true)),
                   ),
+                ),
+              for (final a in looseMaps)
+                SettingsRow(
+                  key: ValueKey('area-${a.id}'),
+                  title: a.label,
+                  status: switch (a.phase) {
+                    AreaPhase.running => [Part('Downloading ${(a.fraction * 100).toStringAsFixed(0)}%')],
+                    AreaPhase.failed => [Part(a.error ?? 'Stopped', Tone.danger)],
+                    AreaPhase.done => [Part('${formatBytes(a.bytes)}${a.fetchedAt == null ? '' : ' · ${formatDate(a.fetchedAt!)}'}')],
+                  },
+                  onTap: () => openAreaPage(context, r.maps, a.id),
                 ),
             ],
           ),

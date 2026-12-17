@@ -6,6 +6,7 @@ import 'package:cache/nav/nav_backend.dart';
 import 'package:cache/nav/nav_position.dart';
 import 'package:cache/nav/speaker.dart';
 import 'package:cache/nav/voice_guidance/voice_note.dart';
+import 'package:cache/roads/road_geo.dart' show LL, distanceM;
 import 'package:cache_search/cache_search.dart';
 
 /// polyline6 encoder, so the tests can write the geometry the core writes.
@@ -157,10 +158,15 @@ class FakeBackend implements MapBackend {
 
   /// The (avoid highways, avoid tolls) sent with each route call.
   final List<(bool, bool)> avoids = [];
+  final List<bool> driveChoices = [];
+  final List<String?> baseRouteIds = [];
+  final List<Map<String, dynamic>> destinations = [];
+  final List<int> alternativeCounts = [];
   Future<MapSearchResponse> Function(String query, {GeoPoint? near, bool? meaning})? onSearch;
   Future<MapRoute> Function(Map<String, dynamic> to, String mode, Map<String, dynamic>? from)? onRoute;
   final List<MapProgress> progressQueue = [];
   Future<MapProgress> Function(MapRoute route, double lat, double lon)? onProgress;
+  final List<({MapRoute route, double lat, double lon, bool sendRoute, bool reset})> progressRequests = [];
   final List<(String, double, double)> saved = [];
   bool saveFails = false;
 
@@ -186,12 +192,16 @@ class FakeBackend implements MapBackend {
   }
 
   @override
-  Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false}) async {
+  Future<MapRoute> route({Map<String, dynamic>? from, required Map<String, dynamic> to, List<Map<String, dynamic>> via = const [], String mode = 'drive', String? landAccess, int alternatives = 2, bool avoidHighways = false, bool avoidTolls = false, bool driveChoice = false, String? baseRouteId}) async {
     calls.add('route:$mode:${to['name']}:${from == null ? 'nofrom' : 'from'}');
     froms.add(from);
     vias.add(via);
     landAccesses.add(landAccess);
     avoids.add((avoidHighways, avoidTolls));
+    driveChoices.add(driveChoice);
+    baseRouteIds.add(baseRouteId);
+    destinations.add(to);
+    alternativeCounts.add(alternatives);
     final h = onRoute;
     if (h == null) throw StateError('no route handler');
     return h(to, mode, from);
@@ -200,6 +210,7 @@ class FakeBackend implements MapBackend {
   @override
   Future<MapProgress> progress(MapRoute route, {required double lat, required double lon, double? accuracyM, DateTime? now, bool reset = false, bool sendRoute = false}) async {
     calls.add('progress:${sendRoute ? 'send' : 'id'}');
+    progressRequests.add((route: route, lat: lat, lon: lon, sendRoute: sendRoute, reset: reset));
     final h = onProgress;
     if (h != null) return h(route, lat, lon);
     return progressQueue.removeAt(0);
@@ -281,3 +292,123 @@ class FakeNavPosition implements NavPositionSource {
 }
 
 Fix fixAt(double lat, double lon, {double? heading, double acc = 8}) => Fix(lat: lat, lon: lon, accuracyM: acc, time: DateTime(2026, 10, 26, 12), heading: heading);
+
+GeoPoint choicePoint(num east, [num north = 0]) => GeoPoint(north / 111195.08, east / 111195.08);
+
+double choiceDistance(GeoPoint a, GeoPoint b) => distanceM(LL(a.lat, a.lon), LL(b.lat, b.lon));
+
+/// Test routes with distances in metres and a named shared approach, branch
+/// and join. Stops, when provided, name the exact snapped vertex.
+MapRoute choiceRoute({
+  String id = 'active',
+  String road = 'Main Road',
+  int durationS = 1000,
+  int? approachS,
+  List<GeoPoint>? shape,
+  Map<int, MapPlace> stops = const {},
+  List<MapRoute> alternatives = const [],
+  bool detour = false,
+  bool actions = true,
+}) {
+  final points = shape ?? [
+    choicePoint(0), choicePoint(600),
+    if (detour) ...[choicePoint(600, 100), choicePoint(2200, 100)],
+    choicePoint(2200), choicePoint(4000),
+  ];
+  final encoded = encodePolyline6(points);
+  final decoded = decodePolyline6(encoded);
+  final meters = [0.0];
+  for (var i = 1; i < decoded.length; i++) {
+    meters.add(meters.last + choiceDistance(decoded[i - 1], decoded[i]));
+  }
+  final first = approachS ?? (durationS * meters[1] / meters.last).round();
+  int timeAt(int i) => i == 0 ? 0 :
+      first + ((durationS - first) * (meters[i] - meters[1]) / (meters.last - meters[1])).round();
+  final steps = [
+    for (var i = 0; i < points.length; i++)
+      {
+        'index': i,
+        'kind': 'road',
+        'type': i == 0 ? 'start' : i == points.length - 1 ? 'destination' :
+            stops.containsKey(i) ? 'via' : (detour && actions && i == 1) ? 'left' : 'continue',
+        'instruction': 'Follow ${i == 0 ? 'Main Road' : road}',
+        'street_names': [i == 0 ? 'Main Road' : road],
+        'lat': decoded[i].lat,
+        'lon': decoded[i].lon,
+        'begin_index': i,
+        'end_index': math.min(i + 1, points.length - 1),
+        'distance_m': meters[math.min(i + 1, points.length - 1)] - meters[i],
+        'duration_s': timeAt(math.min(i + 1, points.length - 1)) - timeAt(i),
+      },
+  ];
+  return MapRoute.fromJson({
+    'ok': true,
+    'routing': 'road',
+    'mode': 'drive',
+    'route_id': id,
+    'from': {'lat': points.first.lat, 'lon': points.first.lon},
+    'to': {'id': 'destination', 'name': 'Destination', 'lat': points.last.lat, 'lon': points.last.lon, 'snap_distance_m': 0},
+    'via': [for (final p in stops.values) {...p.toEnd(), 'snap_distance_m': null}],
+    'geometry': encoded,
+    'distance_m': meters.last,
+    'duration_s': durationS,
+    'segments': [
+      {'kind': 'road', 'travel': 'drive', 'start_index': 0, 'end_index': points.length - 1, 'distance_m': meters.last},
+    ],
+    'maneuvers': steps,
+    'alternatives': [for (final r in alternatives) r.raw],
+  });
+}
+
+MapProgress choiceProgress(
+  MapRoute route,
+  GeoPoint fix, {
+  int? remainingS,
+  int stopsReached = 0,
+  bool onRoute = true,
+  bool offRoute = false,
+  bool arrived = false,
+  double? alongM,
+  double? nextDistanceM,
+  DateTime? eta,
+}) {
+  final points = route.points;
+  var along = 0.0, offset = double.infinity;
+  final meters = [0.0];
+  for (var i = 1; i < points.length; i++) {
+    final a = points[i - 1], b = points[i];
+    final dx = b.lon - a.lon, dy = b.lat - a.lat;
+    final t = (((fix.lon - a.lon) * dx + (fix.lat - a.lat) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    final matched = GeoPoint(a.lat + dy * t, a.lon + dx * t);
+    final d = choiceDistance(fix, matched);
+    final span = choiceDistance(a, b);
+    if (d < offset) {
+      offset = d;
+      along = meters.last + span * t;
+    }
+    meters.add(meters.last + span);
+  }
+  along = alongM ?? along;
+  final maneuvers = route.maneuvers;
+  final i = maneuvers.lastIndexWhere((m) => meters[m.beginIndex] <= along && m.type != 'destination');
+  final current = maneuvers[math.max(0, i)];
+  final start = meters[current.beginIndex], end = meters[current.endIndex];
+  final frac = end > start ? ((end - along) / (end - start)).clamp(0.0, 1.0) : 0.0;
+  final tailS = maneuvers.skip(i + 1).fold(0, (s, m) => s + m.durationS);
+  final raw = (route.raw['maneuvers'] as List).cast<Map<String, dynamic>>();
+  return MapProgress.fromJson({
+    'route_id': route.routeId,
+    'on_route': onRoute && !offRoute,
+    'off_route': offRoute,
+    'off_route_count': offRoute ? 3 : onRoute ? 0 : 1,
+    'stops_reached': stopsReached,
+    'arrived': arrived,
+    'matched': {'lat': fix.lat, 'lon': fix.lon, 'distance_along_m': along, 'offset_m': offset, 'route_bearing_deg': 90},
+    'total': {'distance_m': meters.last, 'duration_s': route.durationS},
+    'remaining': {'distance_m': meters.last - along, 'duration_s': remainingS ?? (current.durationS * frac + tailS).round(),
+      'eta': ?eta?.toIso8601String()},
+    'current': raw[math.max(0, i)],
+    if (i + 1 < raw.length)
+      'next': {...raw[i + 1], 'distance_m': nextDistanceM ?? meters[maneuvers[i + 1].beginIndex] - along},
+  });
+}

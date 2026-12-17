@@ -8,6 +8,7 @@ import 'notebook_store.dart';
 import '../app_fs.dart';
 import '../platform.dart' as plat;
 import '../platform/app_log.dart';
+import '../settings/retention.dart';
 
 /// A limit no notebook reaches: `entries` with it answers every entry.
 const int kAllEntries = 100000000;
@@ -87,8 +88,21 @@ abstract class PrivateSharing {
 
 /// What the Notebooks screens show: the notebooks, most recently used first. Every change goes through the core and the list is
 /// read again; [revision] counts the changes (an open notebook reads its entries again), and [onChanged] runs after each one.
-class NotebookState extends ChangeNotifier implements NotebookStore {
-  NotebookState({required this.backend, required this.mediaDir, AppFs? fs}) : _fsOverride = fs;
+class NotebookState extends ChangeNotifier with NotebookRecovery implements NotebookStore, PermanentNotebookDeletion {
+  NotebookState({
+    required this.backend,
+    required this.mediaDir,
+    AppFs? fs,
+    this.retention,
+    this.refreshRetention,
+    this.hostedRecovery = false,
+    this.captureRecoveryEffects,
+    this.capturePendingRecoveryEffect,
+    this.applyRecoveryEffect,
+    this.reloadRecoveryPreferences,
+    this.reloadRecoveryLayers,
+    this.sharedDelete,
+  }) : _fsOverride = fs;
 
   final AppFs? _fsOverride;
 
@@ -96,12 +110,123 @@ class NotebookState extends ChangeNotifier implements NotebookStore {
   late final AppFs webFs = _fsOverride ?? createAppFs();
 
   final NotebookBackend backend;
+  final DeletedItemRetention Function()? retention;
+  final Future<void> Function()? refreshRetention;
+  final bool hostedRecovery;
+  final bool Function(Notebook, NbEntry?)? sharedDelete;
+  final Future<Map<String, dynamic>?> Function(String op, String id)? captureRecoveryEffects;
+  final Future<Map<String, dynamic>> Function(String notebookId)? capturePendingRecoveryEffect;
+  final Future<void> Function(Map payload, bool restore)? applyRecoveryEffect;
+  final Future<void> Function()? reloadRecoveryPreferences;
+  final Future<void> Function()? reloadRecoveryLayers;
+
+  bool get managesRecoveryEffects => applyRecoveryEffect != null || reloadRecoveryPreferences != null;
+
+  Future<void> _recoveryTail = Future.value();
+
+  Future<T> _serializeRecovery<T>(Future<T> Function() run) {
+    final result = _recoveryTail.then((_) => run());
+    _recoveryTail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  /// Retries interrupted writes to preferences after the core has opened.
+  Future<void> replayRecoveryEffects() => _serializeRecovery(_replayRecoveryEffects);
+
+  Future<void> _replayRecoveryEffects() async {
+    final apply = applyRecoveryEffect;
+    if (apply == null) return;
+    try {
+      final result = await backend.call('recovery_effects');
+      final failed = <(Object?, Object?)>{};
+      for (final effect in result['effects'] as List) {
+        final row = effect as Map;
+        var payload = row['payload'] as Map;
+        final target = (payload['place_key'], payload['notebook_id']);
+        if (failed.contains(target)) continue;
+        try {
+          if (row['action'] == 'delete' && payload['capture_shortcuts'] == true) {
+            final capture = capturePendingRecoveryEffect ?? (throw StateError('Home shortcuts could not be read'));
+            payload = await capture(payload['notebook_id'] as String);
+            await backend.call('recovery_capture_effect', {'id': row['id'], 'payload': payload});
+          }
+          await apply(payload, row['action'] == 'restore');
+          await backend.call('recovery_ack_effect', {'id': row['id'], 'action': row['action']});
+        } catch (e) {
+          failed.add(target);
+          logError('Notebook recovery preferences will retry', error: e.runtimeType);
+        }
+      }
+    } catch (e) {
+      logError('Notebook recovery preferences could not be read', error: e.runtimeType);
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args) {
+    if (op == 'recovery_purge' || op == 'recovery_purge_all' || op == 'recovery_purge_expired') {
+      return _serializeRecovery(() => backend.call(op, args));
+    }
+    if (op == 'recovery_sync_ids') {
+      return backend.call(op, args).onError<CacheSearchException>((e, _) {
+        if (e.code == 'unsupported') return {};
+        throw e;
+      });
+    }
+    const deletes = {'entry_delete', 'notebook_delete', 'place_delete'};
+    if (!deletes.contains(op) && op != 'recovery_restore') return backend.call(op, args);
+    return _serializeRecovery(() async {
+      final result = await _change(() async {
+        await _replayRecoveryEffects();
+        Map<String, dynamic>? effects;
+        if (deletes.contains(op)) {
+          try {
+            effects = await captureRecoveryEffects?.call(op, args['id'] as String);
+          } catch (e) {
+            logError('Notebook recovery could not capture preferences', error: e.runtimeType);
+          }
+        }
+        final choice = deletes.contains(op) && !hostedRecovery ? retention?.call() : null;
+        final result = await backend.call(op, {
+          ...args,
+          'effects': ?effects,
+          if (choice != null) 'retention_days': choice.days,
+        });
+        final kind = ((result['batch'] ?? result['restored']) as Map?)?['kind'];
+        try {
+          await _replayRecoveryEffects();
+          if (kind == 'notebook' || kind == 'place') await reloadRecoveryPreferences?.call();
+        } catch (e) {
+          // The recovery operation committed. The preferences can retry.
+          logError('Notebook recovery preferences could not be applied', error: e.runtimeType);
+        }
+        return result;
+      });
+      if ((result['restored'] as Map?)?['kind'] == 'notebook') {
+        try {
+          await reloadRecoveryLayers?.call();
+        } catch (error) {
+          logError('Notebook recovery could not refresh map layers', error: error.runtimeType);
+        }
+      }
+      return result;
+    });
+  }
 
   /// The folder of `photos/`, `thumbs/` and `files/` (the core's `media_dir`).
   final Future<Directory> Function() mediaDir;
 
   /// After every change that went through.
   VoidCallback? onChanged;
+
+  Future<int> retentionDays() async {
+    try {
+      await refreshRetention?.call();
+    } catch (error) {
+      logError('Notebook recovery retention could not be refreshed', error: error);
+    }
+    return (retention?.call() ?? DeletedItemRetention.defaultValue).days;
+  }
 
   /// Private notebooks included in sync and sharing; null where there is no sync.
   PrivateSharing? privateSharing;
@@ -228,7 +353,12 @@ class NotebookState extends ChangeNotifier implements NotebookStore {
   Future<Notebook?> storedNotebook(String id) => _stored(id);
 
   @override
-  Future<void> deleteNotebook(String id) => _change(() => backend.call('notebook_delete', {'id': id}));
+  Future<void> deleteNotebook(String id) async {
+    await recoveryCall('notebook_delete', {'id': id});
+  }
+
+  @override
+  Future<void> deleteNotebookPermanently(String id) => _change(() => backend.call('notebook_delete_permanent', {'id': id}));
 
   /// Shows or hides a notebook's entries on the map.
   Future<void> setOnMap(Notebook n, bool on) => saveNotebook(id: n.id, def: n.def, map: on);
@@ -273,6 +403,8 @@ class NotebookState extends ChangeNotifier implements NotebookStore {
     bool draft = false,
     bool private = false,
     Map<String, dynamic> props = const {},
+    HeldSyncEdit? syncEdit,
+    ({String format, List<String> lines})? syncExtra,
   }) =>
       _change(() async => NbEntry.fromJson(await backend.call('entry_save', {
             'id': ?id,
@@ -287,24 +419,17 @@ class NotebookState extends ChangeNotifier implements NotebookStore {
             'draft': draft,
             'private': private,
             if (props.isNotEmpty) 'props': props,
+            if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
+            if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},
           })));
 
-  final Set<String> _hidden = {};
-
-  /// Entries deleted with an Undo still on screen: the lists leave them out until the delete is done or undone.
-  bool isHidden(String entryId) => _hidden.contains(entryId);
-
-  void hide(String entryId) {
-    if (_hidden.add(entryId)) notifyListeners();
-  }
-
-  void unhide(String entryId) {
-    if (_hidden.remove(entryId)) notifyListeners();
+  @override
+  Future<void> deleteEntry(String id) async {
+    await recoveryCall('entry_delete', {'id': id});
   }
 
   @override
-  Future<void> deleteEntry(String id) => _change(() => backend.call('entry_delete', {'id': id}));
-
+  Future<void> deleteEntryPermanently(String id) => _change(() => backend.call('entry_delete_permanent', {'id': id}));
 
   // ---- repeater lists ----
 

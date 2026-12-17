@@ -212,6 +212,15 @@ class SearchEngine {
   /// cs_map_route: `{"from"?, "to", "via"?, "mode"?, "land_access"?, "alternatives"?, "avoid_highways"?, "avoid_tolls"?}` as the raw JSON object.
   Map<String, dynamic> mapRouteRaw(Map<String, dynamic> request) => _object(_ok(_map.mapRoute(_h, jsonEncode(request))));
 
+  CoreJob? mapChoiceJob(Map<String, dynamic> request) {
+    final n = native;
+    if (n is! CsMapChoiceNative) return null;
+    final j = (n as CsMapChoiceNative).mapChoiceStart(_h, jsonEncode(request));
+    if (j == -1) return null;
+    if (j == 0) throw CacheSearchException.fromJson(native.lastError(_h));
+    return CoreJob(native, j);
+  }
+
   /// cs_map_progress: `{"route_id"|"route", "lat", "lon", ...}` as the raw JSON object.
   Map<String, dynamic> mapProgressRaw(Map<String, dynamic> request) => _object(_ok(_map.mapProgress(_h, jsonEncode(request))));
 

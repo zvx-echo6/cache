@@ -36,7 +36,7 @@ fn end(name: &str, lat: f64, lon: f64) -> MapEnd {
 }
 
 fn req(via: Vec<MapEnd>) -> MapRouteReq {
-    MapRouteReq { from: end("A", 42.5, -113.8), via, to: end("B", 42.5, -113.5), mode: TravelMode::Drive, land_access: Boundary::Pragmatic, alternatives: 0, from_heading_deg: None, avoid_highways: false, avoid_tolls: false }
+    MapRouteReq { from: end("A", 42.5, -113.8), via, to: end("B", 42.5, -113.5), mode: TravelMode::Drive, land_access: Boundary::Pragmatic, alternatives: 0, drive_choice: false, base_route_id: None, from_heading_deg: None, avoid_highways: false, avoid_tolls: false }
 }
 
 /// The first error of the route the app is told about: (code, end).
@@ -44,7 +44,7 @@ fn told(code: i64, prep: TilePrep, via: Vec<MapEnd>) -> (String, Option<String>)
     let c = NavCore::with_valhalla(NavigateCfg::default(), PlaceSlot::default(), Arc::new(Fails(code)));
     let s: Arc<dyn TileStream> = Arc::new(Prep(prep));
     c.set_stream(Some(s));
-    let (out, active) = route(&c, &req(via)).unwrap();
+    let (out, active) = route(&c, &req(via), &Default::default()).unwrap();
     assert_eq!(out["ok"], false);
     assert!(active.is_empty());
     let e = &out["errors"][0];
@@ -165,7 +165,7 @@ fn a_crashing_fetch_does_not_fail_the_route() {
     let p = c.prepare_tiles(&[(42.5, -113.8)]);
     assert_eq!(p.state, FetchState::Failed);
     // the route still runs; nothing is known about the tiles, so the failure is told as missing road data
-    let (out, _) = route(&c, &req(vec![])).unwrap();
+    let (out, _) = route(&c, &req(vec![]), &Default::default()).unwrap();
     assert_eq!(out["ok"], false);
     assert_eq!(out["errors"][0]["code"], "no_road_data");
 }

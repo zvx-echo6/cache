@@ -81,6 +81,36 @@ struct CarRoute: Equatable {
   let via: String?
 }
 
+/// The phone's ready offer. expiresAt is Unix time in milliseconds.
+struct CarRouteChoice: Equatable {
+  let token: String
+  let revision: Int64
+  let road: String
+  let reason: String
+  let deltaS: Int64
+  let kind: String
+  let expiresAt: Int64
+  let alertTitle: String
+  let alertSubtitle: String
+  let acceptLabel: String
+
+  static func from(_ value: Any?) -> CarRouteChoice? {
+    guard let m = CarValue.map(value),
+          let token = CarValue.text(m["token"]),
+          let revision = CarValue.number(m["revision"]) as? Int64, revision >= 0,
+          let road = CarValue.text(m["road"]),
+          let reason = CarValue.text(m["reason"]),
+          let deltaS = CarValue.number(m["deltaS"]) as? Int64,
+          let kind = CarValue.text(m["kind"]), kind == "faster" || kind == "closure",
+          let expiresAt = CarValue.number(m["expiresAt"]) as? Int64, expiresAt > 0,
+          let title = CarValue.text(m["alertTitle"]),
+          let subtitle = CarValue.text(m["alertSubtitle"]),
+          let action = CarValue.text(m["acceptLabel"]) else { return nil }
+    return CarRouteChoice(token: token, revision: revision, road: road, reason: reason, deltaS: deltaS, kind: kind,
+                          expiresAt: expiresAt, alertTitle: title, alertSubtitle: subtitle, acceptLabel: action)
+  }
+}
+
 struct CarTrip: Equatable {
   let phase: String
   let available: Bool
@@ -126,6 +156,7 @@ struct CarTrip: Equatable {
   var callout: CarNote? = nil
   var hazard: CarNote? = nil
   var section: CarSection? = nil
+  var routeChoice: CarRouteChoice? = nil
 
   /// The grade marker's colours, from the palette.
   var badge: CarBadgeColors? { palette?.badgeColors }
@@ -147,6 +178,7 @@ struct CarTrip: Equatable {
     let pos = CarValue.map(m["position"])
     let overview = CarValue.map(m["overview"])
     let steep = CarValue.map(overview?["steep"])
+    let canOffer = m["phase"] as? String == "guiding" && !CarValue.isTrue(m["arrived"]) && !CarValue.isTrue(m["rerouting"])
     var points: [[Double]] = []
     for item in (overview?["points"] as? [Any]) ?? [] {
       guard let pair = item as? [Any], pair.count >= 2, let lat = CarValue.double(pair[0]), let lon = CarValue.double(pair[1]) else { continue }
@@ -198,7 +230,8 @@ struct CarTrip: Equatable {
       palette: CarThemeColors.from(m["palette"]),
       callout: CarNote.from(m["callout"]),
       hazard: CarNote.from(m["hazard"]),
-      section: CarSection.from(m["section"])
+      section: CarSection.from(m["section"]),
+      routeChoice: canOffer ? CarRouteChoice.from(m["routeChoice"]) : nil
     )
   }
 

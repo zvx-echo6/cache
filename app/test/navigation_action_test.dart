@@ -231,8 +231,14 @@ void main() {
       );
       store.close();
       final db = sqlite3.open(path);
-      db.execute('ALTER TABLE messages DROP COLUMN navigation_actions_json');
-      db.execute('ALTER TABLE conversations DROP COLUMN voice');
+      db.execute('''
+        DROP INDEX conversations_by_expiry;
+        ALTER TABLE conversations DROP COLUMN deletion_id;
+        ALTER TABLE conversations DROP COLUMN deleted_at;
+        ALTER TABLE conversations DROP COLUMN expires_at;
+        ALTER TABLE messages DROP COLUMN navigation_actions_json;
+        ALTER TABLE conversations DROP COLUMN voice;
+      ''');
       db.userVersion = 1;
       db.close();
       store = ConversationStore.open(path);
