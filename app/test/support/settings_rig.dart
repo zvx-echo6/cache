@@ -21,6 +21,8 @@ import 'package:cache/layout/layout_state.dart';
 import 'package:cache/settings/hub.dart';
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/settings/storage_usage.dart';
+import 'package:cache/settings/recently_deleted.dart';
+import 'package:cache/notebook/notebook_store.dart';
 import 'package:cache/settings/web_search_setup.dart';
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/theme.dart';
@@ -185,6 +187,9 @@ class SettingsRig {
     AppState Function(Directory settingsDir, Directory modelsDir)? appFactory,
     // The road sources (511 road events, WZDx road work), made from the data file in the assets.
     bool roadSources = false,
+    NotebookRecovery? recoveryNotebooks,
+    bool hostedStorage = false,
+    ConversationStore Function(Directory)? historyStore,
   }) async {
     tester.view.physicalSize = const Size(1080, 5400);
     tester.view.devicePixelRatio = 3;
@@ -212,6 +217,13 @@ class SettingsRig {
     r.modelsDir = Directory('${r.dir.path}/models')..createSync();
     r.videosDir = Directory('${r.dir.path}/videos')..createSync();
     r.storage = StorageUsage(
+      recentlyDeleted: recoveryNotebooks == null ? null : RecentlyDeleted(
+        notebooks: recoveryNotebooks,
+        history: () => r.chat.store,
+        restoreChat: (id, deletion) => r.chat.restoreDeletedConversation(id, deletion),
+        onPurged: () {},
+        hosted: hostedStorage,
+      ),
       kinds: [
         DataKind(
           id: 'library',
@@ -233,7 +245,7 @@ class SettingsRig {
     r.access = FakeAccess(locationAccess);
     r.position = RigPositionSource(permissionState: permission);
     r.app = appFactory?.call(r.dir, r.modelsDir) ?? AppState(settingsDirOverride: r.dir, modelsDirOverride: r.modelsDir);
-    r.store = ConversationStore.memory();
+    r.store = historyStore?.call(r.dir) ?? ConversationStore.memory();
     r.chat = ChatController(actCore: const ActCoreStandIn(), tools: const [])..attachStore(r.store);
     r.engine = TestLayerEngine(policy: r.policy, published: publishedLayers);
     r.browse = BrowseState(sources: r.sources, policy: r.policy, settingsDirOverride: r.dir, phoneLanguage: 'en');
@@ -307,6 +319,7 @@ class SettingsRig {
     browse.dispose();
     sources.dispose();
     store.close();
+    storage.recentlyDeleted?.dispose();
     webSearch.dispose();
     weather.dispose();
     sharing.dispose();

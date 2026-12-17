@@ -15,6 +15,7 @@ class DataKind {
     required this.icon,
     this.shared = _none,
     this.local = _noDirs,
+    this.localFiles = _noFiles,
     this.notShared = const {},
     this.count,
     this.list,
@@ -39,6 +40,7 @@ class DataKind {
 
   /// Folders counted in Storage but never shared: what each device builds for itself (search indexes) or fetches on its own.
   final List<Directory?> Function() local;
+  final List<File> Function() localFiles;
 
   /// What each device builds for itself inside a shared folder, by share id, so it never syncs: path patterns in the sync engine's
   /// form (segments, `*` for any one segment, each covering everything under it), as `*/index` for every library's search index.
@@ -90,6 +92,7 @@ class DataKind {
 
   static Map<String, Directory?> _none() => const {};
   static List<Directory?> _noDirs() => const [];
+  static List<File> _noFiles() => const [];
 }
 
 /// One item of a kind, shared or not on its own: [path] in the shared folder [share], as a sync pattern (it covers everything

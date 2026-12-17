@@ -57,13 +57,17 @@ void main() {
     final seen = <String>[];
     final client = MockClient((r) async {
       seen.add('${r.method} ${r.url.path}');
-      return http.Response(jsonEncode({'ok': true, 'result': r.method == 'POST' ? {'freed': 700} : {'bytes': 700}}), 200);
+      return http.Response(jsonEncode({'ok': true, 'result': r.method == 'POST' ? {'freed': 700} : {'bytes': 700, 'has_due': true}}), 200);
     });
     expect(await readServerCleanup(client: client), 700);
     expect(await runServerCleanup(client: client), 700);
     expect(seen, ['GET /api/library/cleanup', 'POST /api/library/cleanup']);
+    expect(await readServerCleanupDetails(client: client), (bytes: 700, hasDue: true));
     expect(await readServerCleanup(client: MockClient((r) async => http.Response('{}', 404))), isNull);
     expect(await runServerCleanup(client: MockClient((r) async => http.Response('{}', 409))), isNull);
+    await expectLater(runServerCleanup(throwOnFailure: true, client: MockClient((r) async =>
+      http.Response('{"ok":false,"error":{"code":"busy","message":"Downloads are active."}}', 409))),
+      throwsA(isA<DeviceException>().having((error) => error.code, 'code', 'busy')));
     expect(await runServerCleanup(client: MockClient((r) async => throw Exception('down'))), isNull);
   });
 
@@ -91,6 +95,29 @@ void main() {
     expect(ran, 1);
     expect(u.cleanupBytes, 0);
     device.dispose();
+  });
+
+  test('a recovery warning keeps the library estimates and a successful partial cleanup', () async {
+    final device = DeviceLibrary(api: FakeDeviceApi(), fs: MemoryAppFs(), leaveWarning: (_) {});
+    addTearDown(device.dispose);
+    var getFails = false;
+    final client = MockClient((r) async {
+      if (r.method == 'POST') {
+        return http.Response('{"ok":true,"result":{"freed":700,"has_due":true,"recovery_warning":true}}', 200);
+      }
+      return getFails ? http.Response('{}', 502)
+          : http.Response('{"ok":true,"result":{"bytes":700,"has_due":true,"recovery_warning":true}}', 200);
+    });
+    final usage = StorageUsage(kinds: [], freeIn: () => null, device: device,
+      deviceCleanupDetails: () => readServerCleanupDetails(client: client),
+      deviceCleanUpDetails: () => runServerCleanupDetails(client: client));
+    await usage.measure();
+    getFails = true;
+    await usage.measure();
+    expect(usage.cleanupBytes, 700);
+    expect(usage.hasDue, isTrue);
+    expect(await usage.cleanUp(), 700);
+    expect(usage.cleanupRecoveryWarning, isTrue);
   });
 
   test('in the browser, Clean up waits while a download runs', () async {

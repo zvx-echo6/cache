@@ -268,6 +268,17 @@ pub(crate) fn source_merge(c: &mut Connection, args: &Value) -> Result<Value> {
                 upsert(&tx, &nb_id, &row.key, l.entry_id.as_deref(), &row.source, &row.base, "deleted")?;
             }
             None => {
+                let held: Option<String> = tx.query_row(
+                    "SELECT entry_id FROM recovery_sources
+                     WHERE notebook_id=?1 AND key=?2 AND entry_id IN (SELECT id FROM recovery_entries)
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![nb_id, row.key], |r| r.get(0),
+                ).optional()?;
+                if let Some(eid) = held {
+                    deleted.push(json!({"key": row.key, "title": row.base.title}));
+                    upsert(&tx, &nb_id, &row.key, Some(&eid), &row.source, &row.base, "deleted")?;
+                    continue;
+                }
                 let claimed = match claims.get(&row.key) {
                     Some(e) if !tied.contains(e) && alive(&tx, &nb_id, Some(e.as_str()))? => Some(e.clone()),
                     _ => None,
@@ -369,6 +380,16 @@ pub(crate) fn source_migrated(c: &mut Connection, args: &Value) -> Result<Value>
     check_keys(args, &["from"])?;
     let from = str_arg(args, "from")?;
     let id: Option<String> = c.query_row("SELECT value FROM meta WHERE key=?1", [format!("migrated:{from}")], |r| r.get(0)).optional()?;
+    if id.is_none() {
+        let held: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recovery_migrations m JOIN recovery_batches b ON b.id=m.batch_id
+              WHERE m.key=?1 AND b.kind='notebook')",
+            [format!("migrated:{from}")], |r| r.get(0),
+        )?;
+        if held {
+            return Ok(json!({"notebook_id":null,"held":true}));
+        }
+    }
     let id = match id {
         Some(id) if load_notebook(c, &id)?.is_some() => Some(id),
         _ => None,

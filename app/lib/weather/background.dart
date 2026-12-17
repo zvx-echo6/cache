@@ -113,7 +113,9 @@ Future<void> runBackgroundUpdate({bool onlyIfDue = false, DiagnosticRecorderGett
     if (settings.liveSourcesOn.isEmpty) { span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable); return; }
     final last = await LastPlace.read(LastPlace.fileIn(support));
     final extras = buildCoreExtras(filesDir: files, supportDir: support);
-    final core = await SearchCore.open(const [], extra: {'user': extras['user'], 'live': extras['live']}, diagnostics: () => recorder);
+    final core = await SearchCore.open(const [], extra: {
+      'user': extras['user'], 'live': extras['live'], 'notebook': extras['notebook'],
+    }, diagnostics: () => recorder);
     try {
       await LocalAlertNotifier.instance.init();
       final weather = WeatherState(
@@ -121,6 +123,7 @@ Future<void> runBackgroundUpdate({bool onlyIfDue = false, DiagnosticRecorderGett
         diagnostics: () => recorder,
         policy: DataPolicy(settings: settings),
         core: SearchLiveCore(() async => core),
+        heldPlaceKeys: () async => ((await core.notebook('recovery_place_keys'))['keys'] as List).cast<String>(),
         secrets: const SecureTokenStore(),
         catalogueDir: () async => Directory('${support.path}/live-catalogues'),
         liveDir: () async => Directory('${files.path}/live-defs'),

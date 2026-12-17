@@ -641,6 +641,15 @@ class SharingHost {
   List<Map<String, dynamic>> get shares => [for (final p in (status['shares'] as List? ?? const [])) (p as Map).cast<String, dynamic>()];
   Map<String, dynamic>? shareOf(String id) => shares.where((s) => s['id'] == id).firstOrNull;
 
+  final _notebookActivity = <Map<String, dynamic>>[];
+
+  void addNotebookActivity(String text, String itemKey) {
+    _notebookActivity.insert(0, {
+      'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': itemKey,
+    });
+    if (_notebookActivity.length > 100) _notebookActivity.removeLast();
+  }
+
   /// What the browser reads (`sharing.state`): the cached engine status, never a fresh engine call.
   ///
   /// `{enabled, running, starting, error, name, status, entries, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
@@ -654,7 +663,11 @@ class SharingHost {
         'starting': _starting,
         'error': error,
         'name': (status['name'] as String?) ?? deviceName,
-        'status': status,
+        'status': {
+          ...status,
+          if (_notebookActivity.isNotEmpty)
+            'log': [...(status['log'] as List? ?? const []), ..._notebookActivity],
+        },
         'entries': [for (final entry in _entries) {...entry}],
         'entries_error': _entriesError,
         'bluetooth_wanted': _bluetoothWanted,

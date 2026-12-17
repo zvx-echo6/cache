@@ -86,6 +86,16 @@ class ServerConnections extends ChangeNotifier implements SyncConnections {
   @override
   int notAdded(String id) => _rows[id]?.notAdded ?? 0;
 
+  @override
+  Future<String?> importedFrom(String entryId) async {
+    final kind = await _t.call('nbfolders.imported_from', {'id': entryId});
+    return switch (kind) {
+      'obsidian' => NotebookConnections.appName(SyncKind.obsidian),
+      'logseq' => NotebookConnections.appName(SyncKind.logseq),
+      _ => null,
+    };
+  }
+
   /// Reads Cache's state on the computer.
   Future<void> refresh() async {
     if (_asking || _disposed) return;
@@ -173,8 +183,11 @@ class ServerConnections extends ChangeNotifier implements SyncConnections {
   Future<void> setImportTag(String id, String tag) => _do('nbfolders.set_tag', {'id': id, 'tag': tag});
 
   @override
-  Future<void> resolve(String id, SyncConflict c, {required bool keepCache}) =>
-      _do('nbfolders.resolve', {'id': id, 'entry': c.entryId, 'kind': c.kind.name, 'title': c.title, 'path': c.path, 'keep_cache': keepCache});
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async {
+    final result = await _t.call('nbfolders.resolve', {'id': id, 'entry': c.entryId, 'kind': c.kind.name, 'title': c.title, 'path': c.path, 'keep_cache': keepCache});
+    await refresh();
+    return result as String?;
+  }
 
   /// Sync now: shows "Syncing..." at once on the connections that are not paused, and answers when the pass is done.
   @override
