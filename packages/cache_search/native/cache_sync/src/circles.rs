@@ -26,7 +26,7 @@ pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
 mod recovery;
 mod serving;
 mod transfer;
-pub(crate) use recovery::{AppliedDeletion, DeleteActor};
+pub(crate) use recovery::{early_expiry_log, AppliedDeletion, DeleteActor};
 pub(crate) use serving::ServingStamp;
 pub(crate) use transfer::{CurrentMembers, GroupTransfer, MemberStamp, PeerView, RootRetirement};
 
@@ -206,6 +206,12 @@ impl Folder {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ItemId(String);
+
+impl ItemId {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManifestFile {
@@ -472,6 +478,12 @@ struct State {
     item_deletes: BTreeMap<ItemId, crate::group_serving::ChangeStamp>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, recovery::HeldItem>,
+    #[serde(default)]
+    early_expired_total: u64,
+    #[serde(default)]
+    early_expired_seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    early_expired_latest_at: Option<String>,
 }
 
 impl State {

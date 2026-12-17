@@ -39,6 +39,7 @@ mod groups;
 pub use groups::sync as group_sync;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
+mod space;
 #[cfg(target_os = "android")]
 pub use cache_rns::bluetooth::{android_bridge, AndroidBleBridge, AndroidBleIngressAdmission, ANDROID_BLE_PEER_CAPACITY};
 pub use cache_rns::set_device_bluetooth_audio;
@@ -1053,6 +1054,8 @@ struct Inner {
     /// Hashes being fetched or about to be: kept from garbage collection so an interrupted transfer resumes.
     wanted: Arc<Mutex<HashSet<Hash>>>,
     group_wanted: Arc<Mutex<HashMap<Hash, usize>>>,
+    group_space: space::Ledger,
+    group_waiting_space: Mutex<BTreeSet<String>>,
     wake: Notify,
     /// The round interval, and when each asking device last woke a round: a device that asks may have changes, so a round comes
     /// soon, but at most once per interval per device (two idle devices asking each other must not keep each other awake).
@@ -5152,6 +5155,8 @@ impl SyncEngine {
             runtime:tokio::runtime::Handle::current(),
             wanted,
             group_wanted,
+            group_space: space::Ledger::default(),
+            group_waiting_space: Mutex::new(BTreeSet::new()),
             wake: Notify::new(),
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
             asked_at: Mutex::new(HashMap::new()),
@@ -5432,7 +5437,10 @@ impl SyncEngine {
                 }
                 inner.reconcile_group_routes()?;
                 let linked = inner.active_linked_folders();
-                Ok(inner.circles.group_item_status(&linked))
+                let mut result = inner.circles.group_item_status(&linked);
+                let mut waiting = inner.group_waiting_space.lock().unwrap();
+                space::apply_waiting_status(&mut result, &mut waiting);
+                Ok(result)
             }
             "group_delete_item" => {
                 let id = serde_json::from_value(args["id"].clone()).context("item id is required")?;
@@ -5446,6 +5454,8 @@ impl SyncEngine {
                 let key = s("id").or_else(|| s("key"));
                 Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms(), key.as_deref()))
             }
+            "group_early_expiry_status" => Ok(inner.circles.early_expiry_status()),
+            "group_early_expiry_mark_seen" => inner.circles.mark_early_expiry_seen(),
             "group_recovery_restore" => {
                 let id = s("id").or_else(|| s("key")).context("id is required")?;
                 self.rt.block_on(async {
@@ -5466,7 +5476,12 @@ impl SyncEngine {
                 let now = if expired { args["now"].as_u64().unwrap_or_else(now_ms) } else { now_ms() };
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
-                    inner.circles.purge_held(id.as_deref(), now, expired)
+                    let result = inner.circles.purge_held(id.as_deref(), now, expired)?;
+                    if result["count"].as_u64().unwrap_or_default() > 0 {
+                        inner.circles.group_wake.notify_one();
+                        inner.wake.notify_one();
+                    }
+                    Ok(result)
                 })
             }
             "internal_fault"=>{

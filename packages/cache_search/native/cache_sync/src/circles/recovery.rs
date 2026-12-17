@@ -14,6 +14,32 @@ pub(super) const RESTORE_DIRECTORY: &str = "restore-";
 const FIRST_RETRY_MS: u64 = 60_000;
 const MAX_RETRY_MS: u64 = 7_200_000;
 
+fn utc_stamp(ms: u64) -> String {
+    let seconds = (ms / 1000) as i64;
+    let (days, rem) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 { year += 1; }
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        ms % 1000
+    )
+}
+
+pub(crate) fn early_expiry_log(key: &str) -> String {
+    format!("held expired early: key={key} reason=space")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DeleteActor {
     pub member: String,
@@ -134,6 +160,10 @@ impl HeldItem {
 
     fn expires_at(&self) -> u64 {
         self.hold.map_or(self.deletion.expires_at, |hold| hold.expires_at)
+    }
+
+    fn held_at(&self) -> u64 {
+        self.hold.map_or(self.change.at, |hold| hold.at)
     }
 
     fn key(&self) -> String {
@@ -747,8 +777,74 @@ impl Catalogue {
     }
 
     pub(crate) fn purge_held(&self, key: Option<&str>, now: u64, expired_only: bool) -> Result<Value> {
+        self.purge_held_policy(key, now, expired_only, None)
+    }
+
+    pub(crate) fn expire_held_for_space(
+        &self,
+        need: u64,
+        volume: &Path,
+        now: u64,
+    ) -> Result<Vec<String>> {
+        if need == 0 {
+            return Ok(Vec::new());
+        }
+        let result = self.purge_held_policy(None, now, true, Some((need, volume)))?;
+        Ok(result
+            .get("early_removed_keys")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str).map(str::to_owned).collect())
+    }
+
+    fn purge_held_policy(
+        &self,
+        key: Option<&str>,
+        now: u64,
+        expired_only: bool,
+        pressure: Option<(u64, &Path)>,
+    ) -> Result<Value> {
         self.change(|state| {
             let id = key.map(bare_recovery_id);
+            let mut early_keys = BTreeSet::new();
+            if let Some((need, volume)) = pressure {
+                let mut candidates: Vec<_> = state
+                    .held
+                    .iter()
+                    .filter_map(|(key, row)| {
+                        if row.pending_move
+                            || row.retry_at != 0
+                            || row.purge_due(now)
+                            || !crate::space::same_volume(&self.held_directory(row), volume)
+                        {
+                            return None;
+                        }
+                        let bytes = row
+                            .item
+                            .manifest
+                            .files
+                            .iter()
+                            .filter(|file| row.was_held(file))
+                            .fold(0u64, |total, file| {
+                                total.saturating_add(
+                                    self.held_file(row, file)
+                                        .ok()
+                                        .and_then(|path| file_key(&path).ok())
+                                        .map_or(0, |key| key.0),
+                                )
+                            });
+                        (bytes > 0).then_some((row.held_at(), key.clone(), bytes))
+                    })
+                    .collect();
+                candidates.sort_by_key(|(at, key, _)| (*at, key.clone()));
+                let mut reclaimed = 0u64;
+                for (_, key, bytes) in candidates {
+                    if reclaimed >= need { break; }
+                    reclaimed = reclaimed.saturating_add(bytes);
+                    early_keys.insert(key);
+                }
+            }
             let files_gone = if let Some(key) = key {
                 let Some(row) = state.held.get(bare_recovery_id(key)).filter(|row| row.matches_key(key)) else {
                     return Ok(json!({"ok":false,"reason":"missing","count":0,
@@ -761,9 +857,10 @@ impl Catalogue {
                 })
             } else { false };
             let mut purged = 0;
+            let mut early_removed = Vec::new();
             state.held.retain(|key, row| {
                 if row.pending_move || id.is_some_and(|id| id != key)
-                    || expired_only && !row.purge_due(now)
+                    || expired_only && !row.purge_due(now) && !early_keys.contains(key)
                 {
                     return true;
                 }
@@ -788,14 +885,37 @@ impl Catalogue {
                     return true;
                 }
                 purged += 1;
+                if early_keys.contains(key) {
+                    early_removed.push(row.key());
+                }
                 false
             });
+            state.early_expired_total = state.early_expired_total.saturating_add(early_removed.len() as u64);
+            if !early_removed.is_empty() {
+                state.early_expired_latest_at = Some(utc_stamp(now));
+            }
             let mut result = json!({"count":purged,"files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)});
+            if !early_removed.is_empty() {
+                result["early_removed_keys"] = json!(early_removed);
+            }
             if files_gone && purged != 0 {
                 result["ok"] = json!(false);
                 result["reason"] = json!("missing_files");
             }
             Ok(result)
+        })
+    }
+
+    pub(crate) fn early_expiry_status(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({"count":state.early_expired_total.saturating_sub(state.early_expired_seen),
+            "latestAt":state.early_expired_latest_at})
+    }
+
+    pub(crate) fn mark_early_expiry_seen(&self) -> Result<Value> {
+        self.change(|state| {
+            state.early_expired_seen = state.early_expired_total;
+            Ok(json!({"ok":true}))
         })
     }
 
@@ -973,6 +1093,52 @@ mod tests {
             fs::write(&prefs, json!({"deletedItemRetentionDays":value}).to_string()).unwrap();
             assert_eq!(catalogue.delete_deadline(at), at + days * DAY_MS);
         }
+    }
+
+    #[test]
+    fn space_pressure_expires_oldest_only_and_persists_unseen_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let (catalogue, _, first, binding) = pending_group_package(&device, &root);
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        catalogue.finish_held_delete(&first, binding, &roots, std::slice::from_ref(&root)).unwrap();
+
+        let original = catalogue.state.lock().unwrap().held[&first].clone();
+        let second = "later-delete".to_owned();
+        let mut later = original.clone();
+        later.deletion.id = second.clone();
+        let hold = later.hold.unwrap();
+        later.hold = Some(HoldPeriod { at: hold.at.saturating_add(1), expires_at: hold.expires_at });
+        let from = catalogue.held_directory(&original);
+        for file in &later.item.manifest.files {
+            let source = catalogue.held_file(&original, file).unwrap();
+            let target = catalogue.held_file(&later, file).unwrap();
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::copy(source, target).unwrap();
+        }
+        assert!(from.exists());
+        catalogue.change(|state| { state.held.insert(second.clone(), later); Ok(()) }).unwrap();
+
+        let removed = catalogue.expire_held_for_space(10, &root, now_ms()).unwrap();
+        assert_eq!(removed, vec![format!("group:{first}")]);
+        let state = catalogue.state.lock().unwrap();
+        assert!(!state.held.contains_key(&first));
+        assert!(state.held.contains_key(&second));
+        drop(state);
+        let notice = catalogue.early_expiry_status();
+        assert_eq!(notice["count"], 1);
+        assert!(notice["latestAt"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(early_expiry_log(&removed[0]), format!("held expired early: key=group:{first} reason=space"));
+        let reopened = Catalogue::open(&device, catalogue.me.clone()).0;
+        assert_eq!(reopened.early_expiry_status()["count"], 1);
+        assert_eq!(reopened.mark_early_expiry_seen().unwrap(), json!({"ok":true}));
+        assert_eq!(reopened.early_expiry_status()["count"], 0);
+
+        let restarted = Catalogue::open(&device, reopened.me.clone()).0;
+        assert_eq!(restarted.early_expiry_status()["count"], 0);
     }
 
     fn pending_group_package(device: &Path, root: &Path) -> (Catalogue, ItemId, String, ScopeGeneration) {

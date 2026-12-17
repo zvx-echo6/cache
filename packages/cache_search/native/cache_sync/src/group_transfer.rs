@@ -3,12 +3,13 @@
 use super::*;
 use crate::{
     circles::{Audience, Circle, DeleteActor, Folder, GroupTransfer, MemberStamp, RootRetirement},
-    group_serving::{Cursor, PageOptions, Publication, Query, Record, RecordOperation, Reply, ScopedFile, ViewRevision, WindowLimits, WindowRequest, VIEW_CHANGED},
+    group_serving::{Cursor, PageOptions, Publication, Query, Record, RecordOperation, Reply, ViewRevision, WindowLimits, WindowRequest, VIEW_CHANGED},
     group_sync::{Asker, Compatibility, Operation, Refused, Request, Resource, ScopeGeneration},
 };
 use anyhow::{ensure, Context};
 use cache_rns::{blobs::CHUNK, GroupRoute};
 use cache_store::{keys::PublicKey, ChunkRanges, Status};
+use std::ops::{Bound, RangeBounds};
 
 const MAX_PARALLEL_PEERS: usize = 4;
 
@@ -275,12 +276,31 @@ impl Inner {
         }
         let hashes = transfer.offer.rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.hash));
         let _keep = WantedGroupFiles::new(&self.group_wanted, hashes);
+        let required = self.group_remaining_bytes(transfer)?;
+        let space_path = self.dir.join("store");
+        let free = Inner::free_bytes(&space_path);
+        let reservation = self.group_space.reserve(&space_path, required, free).or_else(|| {
+            if let Some(free) = free {
+                let available = free.saturating_sub(self.group_space.reserved(&space_path));
+                let need = required.saturating_add(space::GROUP_RESERVE).saturating_sub(available);
+                if let Ok(keys) = self.circles.expire_held_for_space(need, &space_path, now_ms()) {
+                    for key in keys { self.note(circles::early_expiry_log(&key)); }
+                }
+            }
+            self.group_space.reserve(&space_path, required, Inner::free_bytes(&space_path))
+        });
+        let Some(mut reservation) = reservation else {
+            self.group_waiting_space.lock().unwrap().insert(transfer.id.as_str().to_owned());
+            bail!("Waiting for space");
+        };
         let mut route = view.route;
         for row in &transfer.offer.rows {
-            self.fetch_group_file(view, transfer, row, &mut route).await.context("fetching an admitted file")?;
+            self.fetch_group_file(view, transfer, row, &mut route, &mut reservation).await.context("fetching an admitted file")?;
         }
         view.confirm(self).await?;
         self.validate_transfer(view, transfer)?;
+        self.check_group_space(transfer.id.as_str())?;
+        let item_id = transfer.id.as_str().to_owned();
         let stage = self.circles.begin_group_install()?;
         let engine = self.clone();
         let transfer = transfer.clone();
@@ -317,10 +337,41 @@ impl Inner {
                 let attached = engine.attached_roots();
                 engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)
             })
-        }).await?
+        }).await??;
+        self.group_waiting_space.lock().unwrap().remove(&item_id);
+        Ok(())
     }
 
-    async fn fetch_group_file(&self, view: &CurrentView, transfer: &GroupTransfer, row: &Record, route: &mut GroupRoute) -> Result<()> {
+    fn group_remaining_bytes(&self, transfer: &GroupTransfer) -> Result<u64> {
+        let mut unique = BTreeMap::new();
+        for row in &transfer.offer.rows {
+            let Some(file) = &row.file else { continue };
+            let available = match self.store.raw().status(&file.hash)? {
+                Status::Complete { size } if size == file.size => file.size,
+                Status::Partial { size, have } if size == file.size => have.iter().map(|range| {
+                    let start = match range.start_bound() {
+                        Bound::Included(chunk) => chunk.0,
+                        Bound::Excluded(chunk) => chunk.0.saturating_add(1),
+                        Bound::Unbounded => 0,
+                    };
+                    let end = match range.end_bound() {
+                        Bound::Included(chunk) => chunk.0.saturating_add(1),
+                        Bound::Excluded(chunk) => chunk.0,
+                        Bound::Unbounded => file.size.div_ceil(CHUNK),
+                    };
+                    end.saturating_sub(start).saturating_mul(CHUNK)
+                }).sum::<u64>().min(file.size),
+                _ => 0,
+            };
+            unique.entry(file.hash).and_modify(|value: &mut (u64, u64)| {
+                value.0 = value.0.max(file.size);
+                value.1 = value.1.max(available);
+            }).or_insert((file.size, available));
+        }
+        Ok(unique.values().fold(0u64, |total, (size, available)| total.saturating_add(space::remaining(*size, *available))))
+    }
+
+    async fn fetch_group_file(&self, view: &CurrentView, transfer: &GroupTransfer, row: &Record, route: &mut GroupRoute, reservation: &mut space::Reservation<'_>) -> Result<()> {
         let file = row.file.as_ref().ok_or(Refused)?;
         self.validate_transfer(view, transfer)?;
         let store = self.store.raw();
@@ -332,13 +383,15 @@ impl Inner {
             Status::Partial { size, have } if size == file.size => have,
             _ => ChunkRanges::empty(),
         };
-        self.check_group_space(file)?;
+        self.check_group_space(transfer.id.as_str())?;
         if let Some(bytes) = row.inline_bytes()? {
             *route = view.confirm(self).await?;
             if self.group_inline_allowed(*route, file) && transfer.offer.inline_cap.is_none_or(|cap| file.size <= cap) {
                 let _writer = self.round.lock().await;
                 self.validate_transfer(view, transfer)?;
+                self.check_group_space(transfer.id.as_str())?;
                 ensure!(store.add_bytes(&bytes)?.hash == file.hash, Refused);
+                reservation.consume(file.size);
                 return Ok(());
             }
         }
@@ -366,6 +419,7 @@ impl Inner {
                     start_chunk: start, end_chunk: next,
                 };
                 let ranges = want.ranges()?;
+                self.check_group_space(transfer.id.as_str())?;
                 let (Reply::Window(bytes), used, _) = view.target.ask(self, view.generation, Query::Window { view: view.view, file: want })
                     .await.context("asking for a group window")? else {
                     bail!(Refused)
@@ -373,7 +427,9 @@ impl Inner {
                 *route = used;
                 let _writer = self.round.lock().await;
                 self.validate_transfer(view, transfer).context("checking the received window")?;
+                self.check_group_space(transfer.id.as_str())?;
                 store.import_ranges(&file.hash, &ranges, &bytes).context("saving a verified group window")?;
+                reservation.consume((next - start).saturating_mul(CHUNK).min(file.size));
                 bootstrap = false;
                 ramp = ramp.saturating_mul(2);
             }
@@ -383,12 +439,12 @@ impl Inner {
         Ok(())
     }
 
-    fn check_group_space(&self, file: &ScopedFile) -> Result<()> {
-        // E4 uses the linked per-file space rule. The store and the managed
-        // destination share this volume.
-        let reserve = self.reserve.load(Ordering::Relaxed);
-        if Inner::allowed_bytes(&self.dir).is_some_and(|free| free < file.size.saturating_add(reserve)) {
-            bail!("Paused: insufficient space for group file");
+    fn check_group_space(&self, item_id: &str) -> Result<()> {
+        let path = self.dir.join("store");
+        let free = Inner::free_bytes(&path);
+        if free.is_none_or(|free| free < space::GROUP_RESERVE.saturating_add(self.group_space.reserved(&path))) {
+            self.group_waiting_space.lock().unwrap().insert(item_id.to_owned());
+            bail!("Waiting for space");
         }
         Ok(())
     }
@@ -465,8 +521,10 @@ impl Inner {
             let now = now_ms();
             if self.circles.held_expiry_due(now) {
                 let _one = self.round.lock().await;
-                if let Err(error) = self.circles.purge_held(None, now, true) {
-                    self.note(format!("Could not expire held sync files: {error:#}"));
+                match self.circles.purge_held(None, now, true) {
+                    Ok(result) if result["count"].as_u64().unwrap_or_default() > 0 => self.circles.group_wake.notify_one(),
+                    Ok(_) => (),
+                    Err(error) => self.note(format!("Could not expire held sync files: {error:#}")),
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
