@@ -17,6 +17,7 @@ class GroupNotebookNetwork {
   final offers = <String, Map<String, NotebookJson>>{};
   final syntheticInbox = <NotebookJson>[];
   final signatures = <String, String>{};
+  final rosters = <String, Set<String>>{};
   int next = 0;
 }
 
@@ -328,12 +329,11 @@ class GroupNotebookExchange {
           'packages': [if (on) ...fromOthers, ...network.syntheticInbox],
         };
       case 'group_notebook_check':
-        final actor = args['delete_author'] as String?;
+        final actor = args['entry_author'] as String?;
         return {
           'allowed':
               on &&
               args['generation'] == '$generation' &&
-              (actor == null || network.members.contains(actor)) &&
               fromOthers.any(
                 (p) => p['id'] == args['id'] && p['revision'] == args['revision'] && p['hash'] == args['hash'],
               ),
@@ -342,21 +342,30 @@ class GroupNotebookExchange {
       case 'group_notebook_sign_entries':
         final rows = notebookJson(args['entries']);
         final signatures = <String, String>{};
+        final roster = groupDerivedUuid('fixture-signed-roster', [group, ...(network.members.toList()..sort())]);
+        network.rosters[roster] = {...network.members};
         for (final row in rows.entries) {
           if (row.value['author'] != author) throw StateError('A device can only sign for itself');
-          final body = jsonEncode([group, row.key, row.value]);
+          final body = jsonEncode([
+            group,
+            row.key,
+            {...notebookJson(row.value), 'signed_roster': roster},
+          ]);
           final signature = groupDerivedUuid('fixture-entry-proof', [body]);
           network.signatures[signature] = body;
           signatures[row.key] = signature;
         }
-        return {'signatures': signatures};
+        return {'signatures': signatures, 'signed_roster': roster};
       case 'group_notebook_verify_entries':
         final rows = notebookJson(args['entries']);
         final verified = <String>[];
         for (final row in rows.entries) {
           final body = {...notebookJson(row.value)};
           final signature = body.remove('signature');
-          if (network.signatures[signature] == jsonEncode([group, row.key, body])) verified.add(row.key);
+          if (network.rosters[body['signed_roster']]?.contains(body['author']) == true &&
+              network.signatures[signature] == jsonEncode([group, row.key, body])) {
+            verified.add(row.key);
+          }
         }
         return {'verified': verified};
       case 'group_notebook_aliases':

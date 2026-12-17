@@ -79,16 +79,12 @@ class GroupNotebookVersion {
 
   bool precedes(GroupNotebookStamp other) => stamp == null || stamp!.compareTo(other) < 0;
 
-  void discardFutureStamps(int latest) {
-    if ((stamp?.at ?? 0) > latest) {
-      stamp = null;
-      tombstone = null;
-    }
-    if ((holding?.at ?? 0) > latest) {
-      holding = null;
-      tombstone = null;
-    }
-    if ((conflictStamp?.at ?? 0) > latest) conflictStamp = null;
+  void clampFutureStamps(int latest) {
+    GroupNotebookStamp? clamp(GroupNotebookStamp? value) =>
+        value != null && value.at > latest ? GroupNotebookStamp(latest, value.author) : value;
+    stamp = clamp(stamp);
+    holding = clamp(holding);
+    conflictStamp = clamp(conflictStamp);
   }
 
   factory GroupNotebookVersion.fromJson(NotebookJson json) => GroupNotebookVersion(
@@ -169,6 +165,7 @@ class GroupNotebookBinding {
 class GroupNotebookCircleState {
   final Map<String, GroupNotebookBinding> books = {};
   final Set<String> conflicts = {};
+  List<NotebookJson> history = const [];
 
   GroupNotebookCircleState();
 
@@ -177,11 +174,13 @@ class GroupNotebookCircleState {
       books[e.key] = GroupNotebookBinding.fromJson(notebookJson(e.value));
     }
     conflicts.addAll((json['conflicts'] as List).cast<String>());
+    history = (json['history'] as List? ?? const []).map(notebookJson).toList();
   }
 
   NotebookJson toJson() => {
     'books': {for (final b in books.entries) b.key: b.value.toJson()},
     'conflicts': conflicts.toList()..sort(),
+    if (history.isNotEmpty) 'history': history,
   };
 }
 

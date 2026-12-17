@@ -490,7 +490,9 @@ fn notebook_packages_are_complete_signed_and_checked_against_current_group_polic
     sign["uuid"] = json!(visible);
     sign["private"] = json!(false);
     sign["entries"] = json!({"note": change});
-    change["signature"] = call(&provider, "group_notebook_sign_entries", sign)["signatures"]["note"].clone();
+    let proof = call(&provider, "group_notebook_sign_entries", sign);
+    change["signed_roster"] = proof["signed_roster"].clone();
+    change["signature"] = proof["signatures"]["note"].clone();
     let mut verify = scope(&client);
     verify["entries"] = json!({"note": change});
     assert_eq!(call(&client, "group_notebook_verify_entries", verify.clone())["verified"], json!(["note"]));
@@ -522,10 +524,10 @@ fn notebook_packages_are_complete_signed_and_checked_against_current_group_polic
     check["hash"] = record["hash"].clone();
     assert_eq!(call(&client, "group_notebook_check", check.clone())["allowed"], true);
     let mut relayed_delete = check.clone();
-    relayed_delete["delete_author"] = json!(peer.to_string());
-    assert_eq!(call(&client, "group_notebook_check", relayed_delete.clone())["allowed"], true);
-    relayed_delete["delete_author"] = json!(scoped::key(&outsider).to_string());
-    assert_eq!(call(&client, "group_notebook_check", relayed_delete)["allowed"], false);
+    relayed_delete["entry_author"] = json!(peer.to_string());
+    let attributed = call(&client, "group_notebook_check", relayed_delete);
+    assert_eq!(attributed["allowed"], true);
+    assert!(attributed["member_name"].as_str().is_some_and(|name| !name.is_empty()));
 
     select(&client, json!({(visible):false,(private):true}));
     assert_eq!(call(&client, "group_notebook_check", check)["allowed"], false);
@@ -545,6 +547,97 @@ fn notebook_packages_are_complete_signed_and_checked_against_current_group_polic
     for engine in [provider, client, outsider] {
         engine.close();
     }
+}
+
+#[test]
+fn notebook_relay_proves_membership_before_the_receivers_join_anchor() {
+    use cache_groups::Saved;
+    use cache_store::keys::SecretKey;
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let relay_dir = tmp.path().join("relay");
+    let author_dir = tmp.path().join("author");
+    let receiver_dir = tmp.path().join("receiver");
+    let addr = format!("127.0.0.1:{}", free_port());
+    let relay = scoped::configured_engine(&relay_dir, "Relay", json!({
+        "rns_interfaces":{"tcp_listen":addr,"ingress_control":false},
+    }));
+    let author = scoped::configured_engine(&author_dir, "Author", json!({
+        "rns_interfaces":{"tcp_connect":addr,"ingress_control":false},
+    }));
+    let group = scoped::group(&relay, "Notebook history");
+    let group_id = data_encoding::HEXLOWER.encode(&group);
+    scoped::join(&relay, &author, group, false);
+    let author_key = SecretKey::from_bytes(&std::fs::read(author_dir.join("identity.key")).unwrap().try_into().unwrap());
+    assert_eq!(author_key.public(), scoped::key(&author));
+    let roster = || Saved::load(&relay_dir.join("groups.json")).unwrap().get(&group).unwrap().chain.head().clone();
+    let before = roster();
+    call(&relay, "test_group_remove_now", json!({"group":group_id,"dev":author_key.public()}));
+    let after = roster();
+    assert!(after.member(&author_key.public()).is_none());
+
+    let receiver = scoped::configured_engine(&receiver_dir, "Receiver", json!({
+        "rns_interfaces":{"tcp_connect":addr,"ingress_control":false},
+    }));
+    scoped::join(&relay, &receiver, group, false);
+    scoped::negotiate(&relay, &receiver, group);
+    let receiver_state = Saved::load(&receiver_dir.join("groups.json")).unwrap();
+    assert!(receiver_state.get(&group).unwrap().chain.by_hash(&before.hash()).is_none());
+
+    let uuid = "a9649521-2286-4695-a40d-76aea555d4fb";
+    let sign = |id: &str, key: &SecretKey, head: &cache_groups::Roster, deleted: bool| {
+        let mut row = json!({
+            "origin": uuid, "author": key.public().to_string(), "at": 100, "deleted": deleted,
+            "restricted": false, "signed_roster": data_encoding::HEXLOWER.encode(&head.hash()),
+        });
+        row.sort_all_objects();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"Cache notebook entry v2\0");
+        hash.update(&group);
+        hash.update(id.as_bytes());
+        hash.update(b"\0");
+        hash.update(&serde_json::to_vec(&row).unwrap());
+        row["signature"] = json!(data_encoding::HEXLOWER.encode(&key.sign(hash.finalize().as_bytes()).to_bytes()));
+        row
+    };
+    let rows = json!({
+        "valid-edit": sign("valid-edit", &author_key, &before, false),
+        "valid-delete": sign("valid-delete", &author_key, &before, true),
+        "after-removal": sign("after-removal", &author_key, &after, true),
+        "never-member": sign("never-member", &SecretKey::generate(), &after, false),
+    });
+    let scope = |engine: &cache_sync::SyncEngine| call(engine, "group_notebook_status", json!({}))["circles"][0].clone();
+    for device in [&relay, &receiver] {
+        call(device, "group_notebook_select", json!({"group":group_id,"enabled":true,"choices":{}}));
+    }
+    let mut publish = scope(&relay);
+    publish["uuid"] = json!(uuid);
+    publish["body"] = json!(json!({"version":2, "entries":rows}).to_string());
+    publish["media"] = json!({});
+    call(&relay, "group_notebook_publish", publish);
+    let mut keep = scope(&relay);
+    keep["keep"] = json!([uuid]);
+    keep["complete"] = json!(true);
+    call(&relay, "group_notebook_restrict", keep);
+
+    let inbox = || receiver.call("group_notebook_inbox", &scope(&receiver)).unwrap_or_else(|_| json!({"packages":[]}));
+    wait("the current member forwards the past author's changes", 90, || {
+        inbox()["packages"].as_array().is_some_and(|p| p.iter().any(|row| row["uuid"] == uuid))
+    });
+    let received = inbox();
+    let package = &received["packages"][0];
+    assert_eq!(package["author"], scoped::key(&relay).to_string());
+    let body: serde_json::Value = serde_json::from_str(package["body"].as_str().unwrap()).unwrap();
+    let mut verify = scope(&receiver);
+    verify["entries"] = body["entries"].clone();
+    if let Some(history) = package.get("history") {
+        verify["history"] = history.clone();
+    }
+    let checked = call(&receiver, "group_notebook_verify_entries", verify);
+    let verified: std::collections::BTreeSet<_> = checked["verified"].as_array().unwrap()
+        .iter().map(|id| id.as_str().unwrap()).collect();
+    assert_eq!(verified, std::collections::BTreeSet::from(["valid-delete", "valid-edit"]));
 }
 
 #[test]

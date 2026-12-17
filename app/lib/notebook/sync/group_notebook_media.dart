@@ -17,11 +17,11 @@ class GroupNotebookMedia {
   final NotebookStore store;
   final Map<String, (String, String)?> _sources = {};
 
-  static Set<Object?> digests(NotebookJson row, {required Object? fields}) {
+  static Set<Object?> digests(NotebookJson row) {
     final data = optionalNotebookJson(row['data']);
     if (data == null) return {};
     final photoFields = {
-      for (final f in (fields is List ? fields : const []).whereType<Map>())
+      for (final f in (row['fields'] as List? ?? const []).whereType<Map>())
         if (f['type'] == 'photo') f['fid'],
     };
     final values = optionalNotebookJson(data['values']) ?? const {};
@@ -34,16 +34,8 @@ class GroupNotebookMedia {
 
   /// Reject a claim without its corresponding content before importing even
   /// the definition. The bundle owns its files independently of local photos.
-  static Future<bool> complete(
-    NotebookJson definition,
-    NotebookJson entries,
-    Map<String, String> media, {
-    required bool signedEntries,
-  }) async {
-    final required = {
-      for (final row in entries.values.map(optionalNotebookJson).nonNulls)
-        ...digests(row, fields: signedEntries ? row['fields'] : definition['fields']),
-    };
+  static Future<bool> complete(NotebookJson entries, Map<String, String> media) async {
+    final required = {for (final row in entries.values.map(optionalNotebookJson).nonNulls) ...digests(row)};
     if (required.length != media.length) return false;
     for (final digest in required) {
       final path = media[digest];

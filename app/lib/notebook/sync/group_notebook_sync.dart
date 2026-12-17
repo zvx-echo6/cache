@@ -48,16 +48,17 @@ class _Package {
       groupName = row['group_name'] as String,
       restricted = row['private'] == true,
       media = notebookJson(row['media']).cast<String, String>(),
+      history = (row['history'] as List? ?? const []).map(notebookJson).toList(),
       body = notebookJson(jsonDecode(row['body'] as String));
 
   final String id, uuid, author, memberName, groupName, hash;
   final int revision, latest;
   final bool restricted;
   final Map<String, String> media;
+  final List<NotebookJson> history;
   final NotebookJson body;
 
   bool get places => body['role'] == 'saved_places';
-  bool get signedEntries => body['version'] == 2;
   bool get private => body['private'] == true;
   NotebookJson? get definition => optionalNotebookJson(body['definition']);
   NotebookJson get entries => notebookJson(body['entries']);
@@ -66,7 +67,7 @@ class _Package {
   NotebookJson get check => {'id': id, 'revision': revision, 'hash': hash};
 
   bool valid(_Scope scope) =>
-      (body['version'] == 1 || signedEntries) &&
+      body['version'] == 2 &&
       body['uuid'] == uuid &&
       groupNotebookUuid(uuid) &&
       (places
@@ -255,9 +256,9 @@ class GroupNotebookSync {
   ) async {
     final latest = _latestIncoming;
     for (final binding in local.books.values) {
-      binding.definition.discardFutureStamps(latest);
+      binding.definition.clampFutureStamps(latest);
       for (final entry in binding.entries.values) {
-        entry.discardFutureStamps(latest);
+        entry.clampFutureStamps(latest);
       }
     }
     final live = <String>{};
@@ -391,7 +392,7 @@ class GroupNotebookSync {
                   if (version.restored) 'restored': true,
                 };
             if (!binding.aliases.contains(row['origin'])) continue;
-            final digests = GroupNotebookMedia.digests(row, fields: row['fields']);
+            final digests = GroupNotebookMedia.digests(row);
             if (!digests.every(projection.paths.containsKey)) continue;
             changes[restricted]![e.key] = row;
             for (final digest in digests.cast<String>()) {
@@ -442,15 +443,15 @@ class GroupNotebookSync {
             if (!row.value.containsKey('signature')) row.key: row.value,
         };
         if (authored.isNotEmpty) {
-          final proofs = notebookJson(
-            (await exchange('group_notebook_sign_entries', {
-              ...scope.request,
-              'uuid': binding.uuid,
-              'private': restricted,
-              'entries': authored,
-            }))['signatures'],
-          );
+          final result = await exchange('group_notebook_sign_entries', {
+            ...scope.request,
+            'uuid': binding.uuid,
+            'private': restricted,
+            'entries': authored,
+          });
+          final proofs = notebookJson(result['signatures']);
           for (final row in authored.entries) {
+            row.value['signed_roster'] = result['signed_roster'] as String;
             row.value['signature'] = proofs[row.key] as String;
           }
         }
@@ -459,6 +460,7 @@ class GroupNotebookSync {
           'uuid': binding.uuid,
           'body': jsonEncode({...body, 'linked_entries': legacy[restricted]!..sort(), 'entries': rows}),
           'media': media[restricted],
+          if (local.history.isNotEmpty) 'history': local.history,
           'private': restricted,
         });
         published.add(restricted ? '${binding.uuid}/private' : binding.uuid);
@@ -487,30 +489,35 @@ class GroupNotebookSync {
   Future<bool> _allowed(_Scope scope, _Package pkg) async =>
       (await exchange('group_notebook_check', {...scope.request, ...pkg.check}))['allowed'] == true;
 
-  Future<Map<String, (NotebookJson, GroupNotebookStamp)>> _entryChanges(_Scope scope, _Package pkg) async {
+  Future<Map<String, (NotebookJson, GroupNotebookStamp)>> _entryChanges(
+    _Scope scope,
+    GroupNotebookCircleState local,
+    _Package pkg,
+  ) async {
+    if (pkg.entries.isEmpty) return {};
     final aliases = pkg.aliases;
-    final verified = pkg.signedEntries && pkg.entries.isNotEmpty
-        ? ((await exchange('group_notebook_verify_entries', {...scope.request, 'entries': pkg.entries}))['verified']
-                  as List)
-              .cast<String>()
-              .toSet()
-        : const <String>{};
+    final history = {
+      for (final row in [...local.history, ...pkg.history]) row['sig']: row,
+    };
+    final result = await exchange('group_notebook_verify_entries', {
+      ...scope.request,
+      'entries': pkg.entries,
+      'history': history.values.toList(),
+    });
+    local.history = (result['history'] as List? ?? const []).map(notebookJson).toList();
+    final verified = (result['verified'] as List).cast<String>().toSet();
     final changes = <String, (NotebookJson, GroupNotebookStamp)>{};
     for (final e in pkg.entries.entries) {
       final row = optionalNotebookJson(e.value);
-      if (row == null) continue;
-      String? author;
-      if (pkg.signedEntries) {
-        if (!verified.contains(e.key) ||
-            !aliases.contains(row['origin']) ||
-            row['restricted'] is! bool ||
-            (row['deleted'] != true && row['fields'] is! List) ||
-            (row['restricted'] == true && !pkg.restricted)) {
-          continue;
-        }
-        author = row['author'] as String;
+      if (row == null ||
+          !verified.contains(e.key) ||
+          !aliases.contains(row['origin']) ||
+          row['restricted'] is! bool ||
+          (row['deleted'] != true && row['fields'] is! List) ||
+          (row['restricted'] == true && !pkg.restricted)) {
+        continue;
       }
-      final stamp = pkg.stamp(row['at'], by: author);
+      final stamp = pkg.stamp(row['at'], by: row['author'] as String);
       if (stamp != null) changes[e.key] = (row, stamp);
     }
     return changes;
@@ -534,16 +541,12 @@ class GroupNotebookSync {
     if (definition.containsKey('at') && stamp == null) return;
     if (deleting && (stamp == null || pkg.places) || !deleting && data == null) return;
     if (!await _allowed(scope, pkg)) return;
-    if (!deleting &&
-        !await GroupNotebookMedia.complete(
-          notebookJson(data!['def']),
-          pkg.entries,
-          pkg.media,
-          signedEntries: pkg.signedEntries,
-        )) {
+    if (!deleting && !await GroupNotebookMedia.complete(pkg.entries, pkg.media)) {
       return;
     }
-    final changes = deleting ? const <String, (NotebookJson, GroupNotebookStamp)>{} : await _entryChanges(scope, pkg);
+    final changes = deleting
+        ? const <String, (NotebookJson, GroupNotebookStamp)>{}
+        : await _entryChanges(scope, local, pkg);
     final candidates = local.books.values.where((b) {
       if (b.places != pkg.places) return false;
       if (b.aliases.any(aliases.contains)) return true;
@@ -808,18 +811,17 @@ class GroupNotebookSync {
       return;
     }
     if (row['deleted'] == true) {
-      final tombstone = pkg.signedEntries ? row : null;
       if (entry != null && version.visible) {
         await _hold(state, scope, pkg, version, stamp, IncomingNotebookDeleteKind.entry, {
           entry.id: entry.rev,
-        }, tombstone: tombstone);
+        }, tombstone: row);
       } else if (entry == null && binding.definition.visible && await _allowed(scope, pkg)) {
         version.stamp = stamp;
         version.holding = null;
-        version.tombstone = tombstone;
+        version.tombstone = row;
         version.deleted = true;
         version.restored = false;
-        version.private = version.private || tombstone?['restricted'] == true;
+        version.private = version.private || row['restricted'] == true;
         version.rev = 0;
         version.visible = false;
       }
@@ -836,8 +838,18 @@ class GroupNotebookSync {
       local.conflicts.add('saved-place:${binding.uuid}:$portable');
       return;
     }
+    final draftId = groupDerivedUuid('group-held-entry-edit-v2', [
+      scope.group,
+      version.local,
+      stamp.author,
+      '${stamp.at}',
+    ]);
+    final priorDraft = await notebooks.entry(draftId);
+    if (priorDraft?.private == true && priorDraft?.draft == true) return;
     final restored = row['restored'] == true;
     var held = entry == null ? await recovery?.heldSyncEntry(version.local) : null;
+    // The recorded stamp also covers drafts created with a batch-dependent ID.
+    if (entry == null && held == null && version.conflictStamp?.compareTo(stamp) == 0) return;
     if (heldBook && held == null) return;
     if (!heldBook &&
         restored &&
@@ -847,25 +859,14 @@ class GroupNotebookSync {
       held = null;
     }
     if (held != null && (version.conflictStamp?.compareTo(stamp) ?? -1) >= 0) return;
-    final draftId = held == null
-        ? null
-        : groupDerivedUuid('group-held-entry-edit', [
-            scope.group,
-            held.batchId,
-            version.local,
-            stamp.author,
-            '${stamp.at}',
-          ]);
-    if (pkg.signedEntries && row['fields'] is List) {
-      _fields(binding, stamp.author, row['fields'] as List, book, preferLegacyLabels: stamp.author != pkg.author);
-    }
+    _fields(binding, stamp.author, row['fields'] as List, book, preferLegacyLabels: stamp.author != pkg.author);
     await state.save();
     if (!await _allowed(scope, pkg)) return;
     final destination = heldBook ? await _heldEditBook(book) : book;
     final saved = await GroupNotebookMedia.receive(
       wire: data,
       book: destination,
-      entry: draftId ?? version.local,
+      entry: held == null ? version.local : draftId,
       salt: state.photoSalt,
       media: pkg.media,
       fields: binding.fieldMaps[stamp.author] ?? const {},
@@ -914,7 +915,7 @@ class GroupNotebookSync {
       'entry': saved,
       'expected_rev': entry?.rev,
       'origin_group': scope.group,
-      'receipt': _receipt(scope, stamp, restored: restored, wire: pkg.signedEntries ? row : null),
+      'receipt': _receipt(scope, stamp, restored: restored, wire: row),
     });
     version.rev = result['rev'] as int;
     version.stamp = stamp;
@@ -995,7 +996,7 @@ class GroupNotebookSync {
       final authorization = await exchange('group_notebook_check', {
         ...scope.request,
         ...pkg.check,
-        if (stamp.author != pkg.author) 'delete_author': stamp.author,
+        if (stamp.author != pkg.author) 'entry_author': stamp.author,
       });
       if (authorization['allowed'] != true) return;
       batch = await hold(

@@ -407,19 +407,25 @@ void main() {
     expect(d.entries[entry.id]?['title'], 'B’s edit');
   });
 
-  test('a relayed tombstone holds a live entry only while its original author is a current member', () async {
+  test('a signed delete reaches one member before its author leaves and another after', () async {
     final book = a.book('Camp');
     final entry = a.entry(book, 'original');
     final uuid = a.uuid(book.id);
     final d = GroupNotebookDevice(root, 'd', network);
+    final early = GroupNotebookDevice(root, 'early', network);
     await a.pass();
     await b.pass();
     await d.pass();
+    await early.pass();
+    expect(d.entries[entry.id]?['title'], 'original');
     b.advance(1000);
     b.entries.remove(entry.id);
     await b.pass();
     await a.pass();
     expect(a.held.single.attribution.memberId, 'b');
+    await early.pass();
+    expect(early.entries[entry.id], isNull);
+    expect(early.held.single.attribution.memberId, 'b');
 
     network.members.remove('b');
     await a.pass();
@@ -427,15 +433,59 @@ void main() {
     final marker = optionalNotebookJson(relay['entries'][entry.id]);
     expect(marker?['deleted'], isTrue);
     expect(marker?['author'], 'b');
-    await d.pass();
-    expect(d.entries[entry.id], isNotNull);
-    expect(d.held, isEmpty);
-
-    network.members.add('b');
     network.offers['b']!.clear();
     await d.pass();
     expect(d.entries[entry.id], isNull);
     expect(d.held.single.attribution.memberId, 'b');
+    await d.pass();
+    expect(d.held, hasLength(1));
+  });
+
+  test('a clock rollback keeps a relayed tombstone publishable with its signed bytes', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    final uuid = a.uuid(book.id);
+    await a.pass();
+    await b.pass();
+    b.advance(1000);
+    b.entries.remove(entry.id);
+    await b.pass();
+    await a.pass();
+    final wire = notebookJson(jsonDecode(network.offers['a']![uuid]!['body'] as String))['entries'][entry.id];
+    expect(wire, containsPair('deleted', true));
+
+    a.advance(-const Duration(days: 2).inMilliseconds);
+    await a.pass();
+    final state = a.state;
+    await state.load();
+    final version = state.circles['family']!.books[book.id]!.entries[entry.id]!;
+    final offer = notebookJson(jsonDecode(network.offers['a']![uuid]!['body'] as String));
+    expect(version.deleted, isTrue);
+    expect(version.stamp?.at, a.clock + const Duration(hours: 24).inMilliseconds);
+    expect(version.tombstone, wire);
+    expect(offer['entries'][entry.id], wire);
+    expect(a.entries[entry.id], isNull);
+  });
+
+  test('version 1 is refused and an applied version 2 row is relayed unchanged', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    await a.pass();
+    final offer = network.offers['a']![a.uuid(book.id)]!;
+    final current = offer['body'] as String;
+    final body = notebookJson(jsonDecode(current));
+    final row = notebookJson(body['entries'][entry.id]);
+    offer['body'] = jsonEncode({...body, 'version': 1});
+    await b.pass();
+    expect(b.books, isEmpty);
+    expect(b.entries, isEmpty);
+
+    offer['body'] = current;
+    await b.pass();
+    expect(b.entries[entry.id]?['title'], 'original');
+    final relay = network.offers['b']![a.uuid(book.id)]!;
+    expect(relay['author'], 'b');
+    expect(notebookJson(jsonDecode(relay['body'] as String))['entries'][entry.id], row);
   });
 
   test('an unrelated switch change preserves an unpublished local deletion', () async {

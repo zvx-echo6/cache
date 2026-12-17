@@ -1,14 +1,45 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:test/test.dart';
 
 import '../../../app/lib/notebook/notebook_model.dart';
+import '../../../app/lib/notebook/sync/group_notebook_state.dart';
 import '../../../app/test/support/group_notebook_fixture.dart';
 import '../../../app/test/support/native_group_notebook_fixture.dart';
 import '../bin/core_notebook_store.dart';
 import '../bin/notebook_sync_host.dart';
 import '../bin/sharing_host.dart';
+
+/// Set the test database's deadline in the past without changing the host clock.
+void _expireHeldBatches(Directory support) {
+  final sqlite = DynamicLibrary.open('libsqlite3.so.0');
+  final open = sqlite
+      .lookupFunction<
+        Int32 Function(Pointer<Utf8>, Pointer<Pointer<Void>>),
+        int Function(Pointer<Utf8>, Pointer<Pointer<Void>>)
+      >('sqlite3_open');
+  final exec = sqlite
+      .lookupFunction<
+        Int32 Function(Pointer<Void>, Pointer<Utf8>, Pointer<Void>, Pointer<Void>, Pointer<Void>),
+        int Function(Pointer<Void>, Pointer<Utf8>, Pointer<Void>, Pointer<Void>, Pointer<Void>)
+      >('sqlite3_exec');
+  final close = sqlite.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>('sqlite3_close');
+  final db = calloc<Pointer<Void>>();
+  final path = '${support.path}/notebooks.sqlite'.toNativeUtf8();
+  final sql = 'UPDATE recovery_batches SET expires_at=0'.toNativeUtf8();
+  try {
+    expect(open(path, db), 0);
+    expect(exec(db.value, sql, nullptr, nullptr, nullptr), 0);
+  } finally {
+    if (db.value != nullptr) close(db.value);
+    calloc.free(db);
+    malloc.free(path);
+    malloc.free(sql);
+  }
+}
 
 void main() {
   for (final kind in GroupDeletionCase.values) {
@@ -79,6 +110,56 @@ void main() {
       if (kind == GroupDeletionCase.place) expect(sender.engine.savedPlaces().single.key, sender.entry.place!.key);
     });
   }
+
+  test(
+    'an edit already preserved as a private draft is not imported live after the hold expires',
+    skip: !Platform.isLinux ? 'Linux SQLite fixture' : groupNotebookCoreSkip,
+    () async {
+      final root = await Directory.systemTemp.createTemp('group-notebook-expired-edit');
+      addTearDown(() => root.delete(recursive: true));
+      final network = GroupNotebookNetwork();
+      final sender = NativeGroupNotebookPeer(root, network, clockLead: Duration.zero);
+      final receiver = NativeGroupNotebookPeer(root, network, author: 'receiver');
+      final editor = NativeGroupNotebookPeer(root, network, author: 'editor');
+      for (final peer in [sender, receiver, editor]) {
+        addTearDown(peer.engine.close);
+      }
+      await sender.create(GroupDeletionCase.entry);
+      await receiver.pass();
+      await editor.pass();
+      final entry = (await editor.store.entry(sender.entry.id))!;
+      final target = (await receiver.store.entry(entry.id))!.notebookId;
+      await sender.delete(GroupDeletionCase.entry);
+      await receiver.pass();
+      await editor.store.saveEntry(
+        id: entry.id,
+        notebookId: entry.notebookId,
+        occurredAt: entry.occurredAt,
+        title: entry.title,
+        body: 'After deletion',
+      );
+      await editor.pass();
+      await receiver.pass();
+      final draft = (await receiver.store.entries(target)).single;
+      expect(draft.draft, isTrue);
+      expect(draft.private, isTrue);
+      expect(draft.body, 'After deletion');
+      _expireHeldBatches(receiver.support);
+      await receiver.store.purgeExpiredDeletedBatches();
+      expect(await receiver.store.listDeletedBatches(), isEmpty);
+      await receiver.pass();
+      expect((await receiver.store.entries(target)).map((entry) => entry.id), [draft.id]);
+      expect(await receiver.store.entry(entry.id), isNull);
+
+      // The stored draft also suffices if the conflict marker was not saved.
+      final state = GroupNotebookState(File('${receiver.support.path}/notebook-sync/group-v1.json'));
+      await state.load();
+      state.circles['family']!.books[target]!.entries[entry.id]!.conflictStamp = null;
+      await state.save();
+      await receiver.pass();
+      expect((await receiver.store.entries(target)).map((entry) => entry.id), [draft.id]);
+    },
+  );
 
   for (final deleteKind in [GroupDeletionCase.entry, GroupDeletionCase.notebook]) {
     test(
