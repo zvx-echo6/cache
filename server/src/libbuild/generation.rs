@@ -477,4 +477,29 @@ mod tests {
         assert!(!public.exists());
         assert!(!fs::read_to_string(bundle.live.join("documents.tsv")).unwrap().contains(doc));
     }
+
+    #[test]
+    fn space_admission_preserves_the_old_generation_and_a_restart_can_retry() {
+        let d = TempDir::new("publish-space-full");
+        let (svc, _) = rig_with(&d, Default::default());
+        let id = new_lib(&svc, "Publication budget");
+        add(&svc, &id, "old.pdf", &book("old bearings", 2, Some("Old")));
+        svc.run_one();
+        let old = live_docs(&svc, &id);
+        add(&svc, &id, "new.pdf", &book("new altitudes", 3, Some("New")));
+        add(&svc, &id, "waiting.pdf", &book("waiting", 2, None));
+        svc.run_one();
+        *super::super::lock(&svc.publish_available) = Some(1);
+        let bundle = Bundle::new(svc.live_dir(&id));
+        let error = svc.publish(&id).unwrap_err();
+        assert!(error.contains("Not enough space") && error.contains("reserve"), "{error}");
+        assert_eq!(live_docs(&svc, &id), old);
+        assert!(!bundle.stage.exists() && !bundle.has_pending());
+        drop(svc);
+
+        let svc = open(d.0.clone());
+        assert_eq!(live_docs(&svc, &id), old);
+        svc.publish(&id).unwrap();
+        assert!(live_docs(&svc, &id) > old);
+    }
 }
