@@ -48,7 +48,7 @@ fn a_thousand_changes_fit_one_rotation_and_one_farewell_in_four_kib_each() {
         let pulled: Rosters = serde_json::from_slice(&pulled).unwrap();
         assert_eq!(pulled.rosters, farewell.rosters);
         assert_eq!(pulled.proofs.leaves, farewell.proofs.leaves);
-        assert_eq!(farewell.rosters, [removal.clone()]);
+        assert_eq!(farewell.rosters.as_slice(), std::slice::from_ref(&removal));
         assert_eq!(farewell.proofs.leaves.len(), 1);
         assert_eq!(grant.rosters, [head(&host, id)]);
         let issued = current_key(&host, id);

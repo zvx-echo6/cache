@@ -68,7 +68,7 @@ fn repeated_cursorless_roster_and_key_pulls_at_head_send_no_reverse_updates() {
         for _ in 0..3 {
             let rows: Rosters = serde_json::from_slice(&reply(host, &target.dev, json!({"group":hex(&id)}))).unwrap();
             let key: Value = serde_json::from_slice(&host.inner.key_serve(target.dev, &key_pull).unwrap()).unwrap();
-            assert_eq!(rows.rosters, [tip.clone()]);
+            assert_eq!(rows.rosters.as_slice(), std::slice::from_ref(&tip));
             assert!(serde_json::from_value::<GroupKey>(key["key"].clone()).unwrap().bound_in(&recorder.chain));
             assert!(!pending(host), "repeated old-protocol pulls should not schedule another reverse transfer");
         }

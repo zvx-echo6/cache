@@ -29,28 +29,6 @@ impl Blobs {
         self.run(move |s| s.status(&hash)).await.map(|st| matches!(st, Status::Complete { .. })).unwrap_or(false)
     }
 
-    pub async fn set_tag(&self, name: &[u8], hash: Hash) -> Result<()> {
-        let name = name.to_vec();
-        self.run(move |s| s.set_tag(&name, &hash)).await
-    }
-
-    pub async fn delete_tag(&self, name: &[u8]) -> Result<bool> {
-        let name = name.to_vec();
-        self.run(move |s| s.delete_tag(&name)).await
-    }
-
-    /// The names of the tags that start with `prefix`.
-    pub async fn tag_names(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let prefix = prefix.to_vec();
-        Ok(self.run(move |s| s.tags_with_prefix(&prefix)).await?.into_iter().map(|(n, _)| n).collect())
-    }
-
-    /// Records the file at `path` in place and tags it, in one step.
-    pub async fn add_path_ref_tagged(&self, path: PathBuf, tag: &[u8]) -> Result<Hash> {
-        let tag = tag.to_vec();
-        self.run(move |s| s.add_path_tagged(&path, ImportMode::Reference, &tag).map(|a| a.hash)).await
-    }
-
     /// Records the file at `path` in place without tagging it; the hash is held against garbage collection until the value is dropped.
     pub async fn add_path_ref_held(&self, path: &Path) -> Result<cache_store::Added> {
         let path = path.to_path_buf();
