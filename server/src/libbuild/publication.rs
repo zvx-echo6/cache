@@ -17,6 +17,7 @@ const READY: &str = ".shard.new";
 const COPYING: &str = ".shard.new.tmp";
 const PREVIOUS: &str = ".shard.old";
 const PREVIOUS_INDEX: &str = ".index.old";
+const UNVERIFIED: &str = ".shard.unverified";
 
 #[derive(Deserialize, Serialize)]
 struct Pending {
@@ -176,7 +177,7 @@ impl Swap {
         self.clear_record()
     }
 
-    fn recover(&self) -> io::Result<()> {
+    fn recover(&self, meta: &LibMeta) -> io::Result<()> {
         if let Some(pending) = self.pending()? {
             if !self.installed(&pending)? {
                 self.restore(&pending)?;
@@ -185,18 +186,90 @@ impl Swap {
             // the record until those have been saved.
             return Ok(());
         }
-        // Versions before the pending record left only directory names.
-        if !self.live.join("shard").is_dir() {
-            if self.live.join(READY).is_dir() {
-                self.rename(READY, "shard")?;
-            } else if self.live.join(PREVIOUS).is_dir() {
-                self.rename(PREVIOUS, "shard")?;
-                if self.live.join(PREVIOUS_INDEX).is_dir() {
-                    self.rename(PREVIOUS_INDEX, "index")?;
-                }
-            }
+        let settings = self.settings()?;
+        let version = settings.as_ref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .and_then(|value| value["version"].as_str()?.parse::<u32>().ok());
+        let old = self.live.join(PREVIOUS);
+        let ready = self.live.join(READY);
+        let shard = self.live.join("shard");
+        let unverified = self.live.join(UNVERIFIED);
+        if !old.try_exists()? && !ready.try_exists()? && !unverified.try_exists()?
+            && !version.is_some_and(|v| v > meta.publish_seq)
+        {
+            return self.clean_staging();
         }
-        self.clean_staging()
+
+        // An old swap had no record. The last catalogue identifies which
+        // shard still belongs with its published document versions.
+        if old.is_dir() && self.matches_catalogue(&old) {
+            if shard.try_exists()? {
+                if_missing(fs::remove_dir_all(&ready))?;
+                self.rename("shard", READY)?;
+                if_missing(fs::remove_dir_all(self.live.join("index")))?;
+            }
+            self.restore_legacy_settings(meta, settings.as_deref(), version)?;
+            if self.live.join(PREVIOUS_INDEX).is_dir() {
+                self.rename(PREVIOUS_INDEX, "index")?;
+            }
+            self.rename(PREVIOUS, "shard")?;
+            sync_dir(&self.live)?;
+            return self.clean_staging();
+        }
+        if ready.is_dir() && shard.is_dir() && self.matches_catalogue(&shard) {
+            // A ready copy can have been left before the old shard even moved,
+            // or after a failed promotion moved the old shard back.
+            self.restore_legacy_settings(meta, settings.as_deref(), version)?;
+            return self.clean_staging();
+        }
+
+        // If rollback is unavailable, a new shard can only be installed with
+        // freshly generated settings, lists, packs and keywords. Never reuse an
+        // index selected by a version left over from the unjournaled swap.
+        let candidate = [&ready, &shard, &unverified].into_iter().find(|dir| dir.is_dir());
+        let bundle = Bundle::new(self.live.clone());
+        let result = match candidate {
+            Some(candidate) => bundle.recover_legacy_forward(meta, candidate),
+            None if meta.books.is_empty() => bundle.recover_legacy_forward(meta, &shard),
+            None => Err("no checked shard remains from the interrupted legacy publication".into()),
+        };
+        if let Err(error) = result {
+            if !bundle.has_pending() && shard.is_dir() && !unverified.exists() {
+                self.rename("shard", UNVERIFIED)?;
+                sync_dir(&self.live)?;
+            }
+            return Err(io::Error::other(error));
+        }
+        Ok(())
+    }
+
+    fn restore_legacy_settings(&self, meta: &LibMeta, settings: Option<&str>, version: Option<u32>) -> io::Result<()> {
+        if settings.is_some() && !version.is_some_and(|v| v > meta.publish_seq) {
+            return Ok(());
+        }
+        let old_version = if meta.publish_seq == 0 {
+            // The previous imported version was overwritten and did not
+            // have a numeric build sequence. Do not guess its snapshot ID.
+            format!("recovered-{}", super::random_hex())
+        } else {
+            meta.publish_seq.to_string()
+        };
+        let restored = incremental::library_settings_json(&meta.id, &meta.title, &old_version);
+        self.set_settings(Some(&restored))
+    }
+
+    fn matches_catalogue(&self, shard: &Path) -> bool {
+        let Ok(rows) = fs::read_to_string(self.live.join("documents.tsv")) else { return false };
+        let Some(catalogue) = rows.lines().skip(1).filter(|line| !line.is_empty()).map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next()?;
+            let version = fields.next()?.parse::<u32>().ok()?;
+            let pieces = fields.nth(2)?.parse::<usize>().ok()?;
+            Some((id.to_string(), (version, pieces)))
+        }).collect::<Option<BTreeMap<_, _>>>() else { return false };
+        let Ok(actual) = incremental::published_documents(shard) else { return false };
+        actual == catalogue && actual.into_iter().all(|(id, (version, pieces))| {
+            checked_pack(&self.live.join("packs"), &id, version, pieces).is_ok()
+        })
     }
 }
 
@@ -222,15 +295,17 @@ impl BuildService {
             let id = path.file_stem().expect("metadata file has a stem").to_string_lossy();
             let live = data.join("app/docs/libraries").join(id.as_ref());
             let result = (|| -> io::Result<()> {
-                let swap = Swap::new(live.clone());
-                if swap.has_pending() {
-                    let meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
-                    if meta.id != id {
-                        return Err(io::Error::other("invalid metadata ID for pending publication"));
-                    }
+                let meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+                if meta.id != id {
+                    return Err(io::Error::other("invalid metadata ID for publication recovery"));
                 }
-                Bundle::new(live).recover()?;
-                swap.recover()
+                let swap = Swap::new(live.clone());
+                let bundle = Bundle::new(live);
+                bundle.recover()?;
+                if !bundle.has_pending() {
+                    swap.recover(&meta)?;
+                }
+                Ok(())
             })();
             if let Err(e) = result {
                 let error = format!("recovering library {id}: {e}");
@@ -486,6 +561,74 @@ mod tests {
                 for name in [COPYING, READY, PREVIOUS, PREVIOUS_INDEX] {
                     assert!(!live.join(name).exists(), "{cut}: {name}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unjournaled_swap_with_a_ready_copy_restores_the_previous_generation() {
+        for settings_already_changed in [false, true] {
+            let d = TempDir::new("legacy-ready-copy");
+            let (svc, _) = rig_with(&d, BuildConfig::default());
+            let (id, old, _) = generations(&svc);
+            let swap = Swap::new(svc.live_dir(&id));
+            let meta = lock(&svc.st).libs[0].clone();
+            let old_catalogue = fs::read(swap.live.join("documents.tsv")).unwrap();
+            let old_settings = swap.settings().unwrap();
+            fs::remove_dir_all(swap.live.join(incremental::PUBLISHED_KEYWORDS)).unwrap();
+            fs::create_dir(swap.live.join("index")).unwrap();
+            fs::write(swap.live.join("index/old-terms"), b"previous version").unwrap();
+            let pending = svc.prepare_publication(&meta, &swap).unwrap();
+            swap.rename(COPYING, READY).unwrap();
+            swap.take_old_out(&pending).unwrap();
+            if settings_already_changed {
+                swap.set_settings(pending.new_settings.as_deref()).unwrap();
+            }
+            drop(svc);
+
+            for _ in 0..2 {
+                let svc = open(d.0.clone());
+                assert_eq!(live_docs(&svc, &id), old);
+                assert_eq!(swap.settings().unwrap(), old_settings);
+                assert_eq!(fs::read(swap.live.join("documents.tsv")).unwrap(), old_catalogue);
+                assert!(swap.live.join("index/old-terms").is_file());
+                assert!(!swap.live.join(READY).exists());
+                assert!(lock(&svc.st).libs[0].dirty);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unjournaled_first_publication_builds_matching_keywords_before_open() {
+        for cut in ["ready", "settings", "promotion"] {
+            let d = TempDir::new(cut);
+            let (svc, _) = rig_with(&d, BuildConfig::default());
+            let id = new_lib(&svc, "First publication");
+            add(&svc, &id, "first.pdf", &book("targeted first-generation words", 3, None));
+            add(&svc, &id, "waiting.pdf", &book("waiting", 2, None));
+            assert!(matches!(svc.run_one(), Run::Ran));
+            let meta = lock(&svc.st).libs[0].clone();
+            let swap = Swap::new(svc.live_dir(&id));
+            let pending = svc.prepare_publication(&meta, &swap).unwrap();
+            swap.rename(COPYING, READY).unwrap();
+            if cut != "ready" {
+                swap.set_settings(pending.new_settings.as_deref()).unwrap();
+            }
+            if cut == "promotion" {
+                swap.rename(READY, "shard").unwrap();
+            }
+            drop(svc);
+
+            for _ in 0..2 {
+                let svc = open(d.0.clone());
+                assert_eq!(live_docs(&svc, &id), meta.books[0].pieces as usize, "{cut}");
+                let published = lock(&svc.st).libs[0].clone();
+                let version = published.publish_seq.to_string();
+                assert_eq!(version, if cut == "ready" { "1" } else { "2" });
+                assert!(!published.dirty, "{cut}");
+                assert!(fs::read_to_string(swap.live.join("documents.tsv")).unwrap().contains(&meta.books[0].doc_id));
+                let snapshots = swap.live.join(incremental::PUBLISHED_KEYWORDS).join("library");
+                assert_eq!(fs::read_dir(snapshots).unwrap().count(), 1, "{cut}");
             }
         }
     }

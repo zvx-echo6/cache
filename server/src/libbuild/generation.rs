@@ -107,64 +107,52 @@ impl Bundle {
         }
         self.clear_stage()
     }
-}
 
-fn write_pack_link(source: &Path, dest: &Path) -> io::Result<()> {
-    if fs::hard_link(source, dest).is_err() {
-        fs::copy(source, dest)?;
-        fs::File::open(dest)?.sync_all()?;
-    }
-    Ok(())
-}
-
-impl BuildService {
-    pub(super) fn prepare_bundle(&self, meta: &LibMeta, bundle: &Bundle) -> Result<Commit, String> {
+    fn prepare(
+        &self, meta: &LibMeta, source_packs: &Path, stage_shard: impl FnOnce(&Path) -> Result<usize, String>, cancelled: &dyn Fn() -> bool,
+    ) -> Result<Commit, String> {
         let id = &meta.id;
-        let old_settings = fs::read(bundle.live.join(SETTINGS_FILE)).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let old_settings = fs::read(self.live.join(SETTINGS_FILE)).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
         let old_seq = old_settings.as_ref().and_then(|v| v["version"].as_str()?.parse::<u32>().ok()).unwrap_or(0);
         let seq = meta.publish_seq.max(old_seq).checked_add(1).ok_or("library publication sequence exhausted")?;
         let version = seq.to_string();
         let commit = Commit { seq, published_at: crate::library::now_rfc3339() };
         let io = |error: io::Error| format!("staging publication of {id}: {error}");
-        fs::create_dir(&bundle.stage).map_err(io)?;
+        fs::create_dir(&self.stage).map_err(io)?;
         let staging = (|| -> Result<(), String> {
-            self.copy_library_files(bundle).map_err(io)?;
-            let packs = bundle.stage.join("packs");
+            self.copy_library_files().map_err(io)?;
+            let packs = self.stage.join("packs");
             fs::create_dir(&packs).map_err(io)?;
             for book in &meta.books {
                 let name = pack_file_name(&book.doc_id, book.doc_version);
-                write_pack_link(&self.packs_dir(id).join(&name), &packs.join(name)).map_err(io)?;
+                write_pack_link(&source_packs.join(&name), &packs.join(name)).map_err(io)?;
             }
             sync_dir(&packs).map_err(io)?;
             if !meta.books.is_empty() {
-                {
-                    let work = self.open_work(id)?;
-                    work.optimize().and_then(|()| work.flush()).map_err(|e| e.to_string())?;
-                }
-                let shard = bundle.stage.join("shard");
-                let points = incremental::publish_copy(&self.work_dir(id), &shard).map_err(|e| e.to_string())?;
+                let shard = self.stage.join("shard");
+                let points = stage_shard(&shard)?;
                 check_publication_documents(&shard, &packs, meta)?;
                 let settings = incremental::library_settings_json(id, &meta.title, &version);
-                write_bytes_atomic(&bundle.stage.join(SETTINGS_FILE), settings.as_bytes()).map_err(io)?;
+                write_bytes_atomic(&self.stage.join(SETTINGS_FILE), settings.as_bytes()).map_err(io)?;
                 let value = serde_json::from_str(&settings).map_err(|e| e.to_string())?;
-                incremental::stage_publication_keywords(&bundle.stage, &value, id, &version, points, &|| self.is_stopping())
+                incremental::stage_publication_keywords(&self.stage, &value, id, &version, points, cancelled)
                     .map_err(|e| e.to_string())?;
             }
-            let headers = published_headers(&bundle.stage, &packs)?;
-            Self::write_catalogue_from_headers(&bundle.stage, &headers)?;
-            Self::stage_copies(&bundle.stage, id)?;
-            write_bytes_atomic(&bundle.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
-            sync_tree(&bundle.stage).map_err(io)
+            let headers = published_headers(&self.stage, &packs)?;
+            BuildService::write_catalogue_from_headers(&self.stage, &headers)?;
+            BuildService::stage_copies(&self.stage, id)?;
+            write_bytes_atomic(&self.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
+            sync_tree(&self.stage).map_err(io)
         })();
         if let Err(error) = staging {
-            bundle.clear_stage().map_err(|e| format!("{error}; discarding the staged library: {e}"))?;
+            self.clear_stage().map_err(|e| format!("{error}; discarding the staged library: {e}"))?;
             return Err(error);
         }
         Ok(commit)
     }
 
-    fn copy_library_files(&self, bundle: &Bundle) -> io::Result<()> {
-        let Some(entries) = absent(fs::read_dir(&bundle.live))? else { return Ok(()) };
+    fn copy_library_files(&self) -> io::Result<()> {
+        let Some(entries) = absent(fs::read_dir(&self.live))? else { return Ok(()) };
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -175,7 +163,7 @@ impl BuildService {
             ) {
                 continue;
             }
-            let to = bundle.stage.join(&name);
+            let to = self.stage.join(&name);
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 incremental::copy_dir_synced(&entry.path(), &to).map_err(io::Error::other)?;
@@ -184,6 +172,63 @@ impl BuildService {
             }
         }
         Ok(())
+    }
+
+    /// An unjournaled old installation cannot lend its settings or index to a
+    /// different shard. Recover forward under a new, fully checked bundle.
+    pub(super) fn recover_legacy_forward(&self, meta: &LibMeta, shard: &Path) -> Result<(), String> {
+        let packs = self.live.join("packs");
+        if !meta.books.is_empty() {
+            check_publication_documents(shard, &packs, meta)?;
+        }
+        let io = |e: io::Error| format!("installing the recovered publication: {e}");
+        let record = self.prepare(meta, &packs, |dest| {
+            link_tree(shard, dest).map_err(io)?;
+            Ok(meta.books.iter().map(|book| book.pieces as usize).sum())
+        }, &|| false)?;
+        self.write_record(&record).map_err(io)?;
+        fs::rename(&self.live, &self.previous).map_err(io)?;
+        sync_dir(self.parent()).map_err(io)?;
+        fs::rename(&self.stage, &self.live).map_err(io)?;
+        sync_dir(self.parent()).map_err(io)
+    }
+}
+
+fn write_pack_link(source: &Path, dest: &Path) -> io::Result<()> {
+    if fs::hard_link(source, dest).is_err() {
+        fs::copy(source, dest)?;
+        fs::File::open(dest)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn link_tree(source: &Path, dest: &Path) -> io::Result<()> {
+    fs::create_dir(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            link_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            write_pack_link(&entry.path(), &target)?;
+        } else {
+            return Err(io::Error::other("unexpected file in the legacy shard"));
+        }
+    }
+    Ok(())
+}
+
+impl BuildService {
+    pub(super) fn prepare_bundle(&self, meta: &LibMeta, bundle: &Bundle) -> Result<Commit, String> {
+        let id = &meta.id;
+        bundle.prepare(meta, &self.packs_dir(id), |shard| {
+            {
+                let work = self.open_work(id)?;
+                work.optimize().and_then(|()| work.flush()).map_err(|e| e.to_string())?;
+            }
+            incremental::publish_copy(&self.work_dir(id), shard).map_err(|e| e.to_string())
+        }, &|| self.is_stopping())
     }
 
     pub(super) fn install_bundle(&self, bundle: &Bundle, commit: &Commit) -> Result<(), String> {
