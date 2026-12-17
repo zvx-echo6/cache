@@ -444,6 +444,7 @@ impl BuildService {
             dir_bytes(&bundle.live.join("shard")).max(dir_bytes(&packs).saturating_mul(2))
         };
         require_space("work-shard optimization", &self.work_root(id), work_bytes, &measure)?;
+        self.discard_uncommitted_packs(meta, &packs)?;
         bundle.prepare(meta, &packs, work_bytes, |shard| {
             {
                 let work = self.open_work(id)?;
@@ -452,6 +453,34 @@ impl BuildService {
             bundle.require_stage_space(dir_bytes(&work), &packs, &measure)?;
             incremental::publish_copy(&work, shard).map_err(|e| e.to_string())
         }, &|| self.is_stopping(), &measure)
+    }
+
+    fn discard_uncommitted_packs(&self, meta: &LibMeta, packs: &Path) -> Result<(), String> {
+        let committed: std::collections::BTreeSet<_> = meta.books.iter()
+            .map(|book| pack_file_name(&book.doc_id, book.doc_version))
+            .collect();
+        let io = |e: io::Error| format!("recovering uncommitted packs of {}: {e}", meta.id);
+        let mut abandoned = Vec::new();
+        for entry in fs::read_dir(packs).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".cdoc") && !committed.contains(name.as_ref()) {
+                abandoned.push(entry.path());
+            }
+        }
+        if abandoned.is_empty() {
+            return Ok(());
+        }
+        let versions = meta.books.iter().map(|book| (book.doc_id.as_str(), book.doc_version)).collect();
+        let work = self.open_work(&meta.id)?;
+        work.retain_document_versions(&versions).map_err(|e| e.to_string())?;
+        drop(work);
+        self.refresh_working_copies(&meta.id)?;
+        for path in abandoned {
+            fs::remove_file(path).map_err(io)?;
+        }
+        sync_dir(packs).map_err(io)
     }
 
     pub(super) fn install_bundle(&self, bundle: &Bundle, commit: &Commit) -> Result<(), String> {

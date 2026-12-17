@@ -65,10 +65,43 @@ impl WorkShard {
     /// Delete the pieces `0..pieces` of one version of a document.
     pub fn delete_doc(&self, doc_id: &str, doc_version: u32, pieces: usize) -> Result<()> {
         let ids: Vec<PointId> = (0..pieces as u32).map(|i| PointId::Uuid(point_uuid(doc_id, doc_version, i))).collect();
+        self.delete_points(&ids)
+    }
+
+    fn delete_points(&self, ids: &[PointId]) -> Result<()> {
         for chunk in ids.chunks(1024) {
             self.update(PointOperations::DeletePoints { ids: chunk.to_vec() }, "deleting points")?;
         }
         Ok(())
+    }
+
+    /// A process can stop after flushing a new pack's points but before the
+    /// book metadata commits it. Keep the metadata's version of each book.
+    pub fn retain_document_versions(&self, committed: &BTreeMap<&str, u32>) -> Result<()> {
+        let fields = WithPayloadInterface::Fields(vec!["doc_id".parse().expect("doc_id field"), "doc_version".parse().expect("doc_version field")]);
+        let mut offset = None;
+        let mut discard = Vec::new();
+        loop {
+            let mut request = ScrollRequest::new();
+            request.limit = Some(1024);
+            request.offset = offset;
+            request.with_payload = Some(fields.clone());
+            request.with_vector = WithVector::Bool(false);
+            let (points, next) = EdgeShardRead::scroll(&self.shard, request).map_err(|e| Error::ctx("checking work-shard versions", e))?;
+            for point in points {
+                let Some(payload) = point.payload else { return Err(Error::new("a working passage has no document identity")) };
+                let id = payload.0.get("doc_id").and_then(serde_json::Value::as_str).ok_or_else(|| Error::new("a working passage has no document ID"))?;
+                let version = payload.0.get("doc_version").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| Error::new("a working passage has no document version"))?;
+                if committed.get(id) != Some(&version) {
+                    discard.push(point.id);
+                }
+            }
+            let Some(next) = next else { break };
+            offset = Some(next);
+        }
+        self.delete_points(&discard)?;
+        self.flush()
     }
 
     pub fn flush(&self) -> Result<()> {

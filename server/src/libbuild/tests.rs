@@ -662,6 +662,40 @@ fn a_deleted_book_cannot_be_resurrected_by_an_already_selected_automatic_replace
 }
 
 #[test]
+fn publication_repairs_a_rename_interrupted_after_the_new_points_were_flushed() {
+    let d = TempDir::new("rename-flushed-before-metadata");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "Rename recovery");
+    let first = add(&svc, &lib, "old.pdf", &book("alpine bearings", 3, Some("Old")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let old = svc.book_of(&lib, &doc).unwrap();
+    let mut pending = read_pack(&svc.packs_dir(&lib).join(cache_builder::pack::pack_file_name(&doc, old.doc_version))).unwrap();
+    pending.header.doc_version += 1;
+    pending.header.set_title("Uncommitted rename");
+    let abandoned = write_pack(&pending, &svc.packs_dir(&lib)).unwrap();
+    {
+        let work = svc.open_work(&lib).unwrap();
+        work.upsert_pack(&pending).unwrap();
+        work.flush().unwrap();
+    }
+    // This is the durable state at a cut before rename records the new version.
+    drop(svc);
+    let (svc, _) = rig(&d);
+    svc.publish(&lib).unwrap();
+    let kept = svc.book_of(&lib, &doc).unwrap();
+    assert_eq!(kept.doc_version, old.doc_version);
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+    let catalogue = std::fs::read_to_string(svc.live_dir(&lib).join("documents.tsv")).unwrap();
+    assert!(catalogue.contains("\t1\tOld\t"), "{catalogue}");
+    assert!(!abandoned.exists());
+    drop(svc);
+    let (svc, _) = rig(&d);
+    svc.publish(&lib).unwrap();
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+}
+
+#[test]
 fn libraries_are_created_renamed_and_deleted() {
     let d = TempDir::new("b14");
     let (svc, _) = rig(&d);

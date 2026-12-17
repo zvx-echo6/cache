@@ -206,6 +206,11 @@ impl BuildService {
         Ok(cache_builder::library::copies_text(&copies))
     }
 
+    pub(super) fn refresh_working_copies(&self, lib: &str) -> Result<(), String> {
+        let text = self.committed_copies(lib)?;
+        write_bytes_atomic(&self.work_root(lib).join(COPIES_FILE), text.as_bytes()).map_err(|e| e.to_string())
+    }
+
     pub(super) fn catalogue_text(headers: &BTreeMap<String, cache_builder::pack::Header>) -> String {
         let mut tsv = String::from("doc_id\tversion\ttitle\tsource_blake3\tpieces\tpages\n");
         for h in headers.values() {
@@ -262,9 +267,7 @@ impl BuildService {
     pub(crate) fn import_library_logs(&self) {
         let libs: Vec<_> = lock(&self.st).libs.iter().map(|l| l.id.clone()).collect();
         for id in libs {
-            let written = self.ensure_work_packs(&id).and_then(|()| self.committed_copies(&id)).and_then(|text| {
-                write_bytes_atomic(&self.work_root(&id).join(COPIES_FILE), text.as_bytes()).map_err(|e| e.to_string())
-            });
+            let written = self.ensure_work_packs(&id).and_then(|()| self.refresh_working_copies(&id));
             if let Err(e) = written {
                 eprintln!("cache: making the copies file of {id}: {e}");
             }
