@@ -553,7 +553,13 @@ fn a_new_edition_replaces_a_book_and_the_old_one_stays_searchable_until_it_is_sw
     svc.enqueue(it).unwrap();
     assert_eq!(svc.books(&lib).unwrap()[0]["status"], json!("replacing"));
     assert_eq!(live_docs(&svc, &lib) as u64, before);
-    drain(&svc);
+    add(&svc, &lib, "waiting.pdf", &book("other alpine routes", 4, None));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let published = svc.live_dir(&lib).join("packs");
+    assert!(published.join(format!("{doc}@1.cdoc")).is_file());
+    assert!(!published.join(format!("{doc}@2.cdoc")).exists());
+    assert_eq!(svc.bookshelves_facts().unwrap()["libraries"][&lib][&doc]["doc_version"], 1);
+    svc.publish(&lib).unwrap();
     assert_eq!(state(&svc, &id), S::Done);
     let books = svc.books(&lib).unwrap();
     let b = &books.as_array().unwrap()[0];
@@ -561,6 +567,8 @@ fn a_new_edition_replaces_a_book_and_the_old_one_stays_searchable_until_it_is_sw
     assert_eq!(books.as_array().unwrap().len(), 1);
     assert!(!svc.packs_dir(&lib).join(format!("{doc}@1.cdoc")).exists());
     assert!(svc.packs_dir(&lib).join(format!("{doc}@2.cdoc")).is_file());
+    assert!(!published.join(format!("{doc}@1.cdoc")).exists());
+    assert!(published.join(format!("{doc}@2.cdoc")).is_file());
     assert_eq!(std::fs::read(svc.source_path(&lib, &doc)).unwrap(), v2);
     // after the swap only the new edition's points are in the library
     assert_eq!(live_docs(&svc, &lib) as u64, passages(&svc, &lib));
@@ -608,7 +616,10 @@ fn a_title_change_keeps_the_vectors_and_rewrites_the_payload() {
     let before = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@1.cdoc"))).unwrap();
     assert_eq!(svc.rename_book(&lib, &doc, br#"{"title":"  New title "}"#).unwrap()["title"], json!("New title"));
     assert_eq!(fake.calls.load(Ordering::Relaxed), calls, "nothing is embedded again");
-    let after = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@1.cdoc"))).unwrap();
+    let old_path = svc.live_dir(&lib).join("packs").join(format!("{doc}@1.cdoc"));
+    assert_eq!(read_pack(&old_path).unwrap().header.title, "Old title");
+    assert!(!svc.live_dir(&lib).join("packs").join(format!("{doc}@2.cdoc")).exists());
+    let after = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@2.cdoc"))).unwrap();
     assert_eq!(after.header.title, "New title");
     assert_eq!(after.pieces, before.pieces);
     assert_eq!(svc.books(&lib).unwrap()[0]["title"], json!("New title"));
@@ -616,6 +627,7 @@ fn a_title_change_keeps_the_vectors_and_rewrites_the_payload() {
     assert_eq!(svc.rename_book(&lib, "nope", br#"{"title":"x"}"#).unwrap_err().status, 404);
     drain(&svc);
     assert_eq!(live_docs(&svc, &lib) as u64, passages(&svc, &lib), "same points, no extra ones");
+    assert!(!old_path.exists());
 }
 
 #[test]

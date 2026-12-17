@@ -32,7 +32,7 @@ pub(super) struct Swap {
     live: PathBuf,
 }
 
-fn if_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+pub(super) fn if_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -346,7 +346,10 @@ impl BuildService {
     }
 
     pub(super) fn require_no_pending_publication(&self, id: &str) -> Result<(), String> {
-        if lock(&self.st).libs.iter().any(|l| l.id == id) && Swap::new(self.live_dir(id)).has_pending() {
+        let live = self.live_dir(id);
+        if lock(&self.st).libs.iter().any(|l| l.id == id)
+            && (Bundle::new(live.clone()).has_pending() || Swap::new(live).has_pending())
+        {
             return Err("The library is still recovering a publication.".into());
         }
         Ok(())
@@ -380,6 +383,7 @@ impl BuildService {
             swap.restore(&pending).map_err(io)?;
             self.rescan_checked()?;
         }
+        self.ensure_work_packs(id)?;
         self.apply_pending_deletes(id)?;
         let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
         // Discard interrupted preparations before spending space on a new copy.
@@ -414,6 +418,16 @@ impl BuildService {
             if let Err(error) = check_publication_documents(&dst, &self.packs_dir(id), meta) {
                 fs::remove_dir_all(&dst).map_err(|e| format!("{error}; discarding invalid staged shard: {e}"))?;
                 return Err(error);
+            }
+            // Reproduce the old publisher, which had already put the new
+            // packs in the shared folder before it prepared the shard.
+            let public = swap.live.join("packs");
+            fs::create_dir_all(&public).map_err(|e| e.to_string())?;
+            for book in &meta.books {
+                let name = cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version);
+                if !public.join(&name).exists() {
+                    fs::copy(self.packs_dir(id).join(&name), public.join(&name)).map_err(|e| e.to_string())?;
+                }
             }
             eprintln!("cache: checked publication copy {id}: {points} points, {} bytes in {:.3} s", dir_bytes(&dst), copy.elapsed().as_secs_f64());
             Some(incremental::library_settings_json(id, &meta.title, &seq.to_string()))

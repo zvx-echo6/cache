@@ -144,12 +144,13 @@ String? readPackHeaderLine(File pack) {
 }
 
 /// A pack's facts (its first line).
-PackFacts? readPackFacts(File pack) {
+PackFacts? readPackFacts(File pack, {String? docId, int? version}) {
   final line = readPackHeaderLine(pack);
   if (line == null) return null;
   try {
     final h = jsonDecode(line);
-    return h is Map ? PackFacts.fromHeader(h.cast<String, dynamic>()) : null;
+    if (h is! Map || (docId != null && h['doc_id'] != docId) || (version != null && h['doc_version'] != version)) return null;
+    return PackFacts.fromHeader(h.cast<String, dynamic>());
   } catch (_) {
     return null;
   }
@@ -170,8 +171,6 @@ class _LibraryBooks {
   /// doc id -> the catalogue's row, in catalogue order.
   final Map<String, _Doc> docs = {};
 
-  /// doc id -> the newest pack's file.
-  final Map<String, File> packs = {};
   final Map<String, PackFacts> facts = {};
 
 
@@ -608,21 +607,16 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         ids.add(id);
       }
       lb.id = id;
-      // The pack of each book, the newest version, when the packs came with the library (sync); not in a downloaded archive.
+      // The catalogue and its packs may arrive in either order during sync.
       final packs = Directory('${l.path}${sep}packs');
       if (packs.existsSync()) {
-        final newest = <String, (int, File)>{};
-        for (final e in packs.listSync()) {
-          if (e is! File) continue;
-          final m = RegExp(r'^(.+)@(\d+)\.cdoc$').firstMatch(e.uri.pathSegments.last);
-          if (m == null || !lb.docs.containsKey(m.group(1))) continue;
-          final v = int.parse(m.group(2)!);
-          final cur = newest[m.group(1)!];
-          if (cur == null || cur.$1 < v) newest[m.group(1)!] = (v, e);
-        }
-        for (final e in newest.entries) {
-          lb.packs[e.key] = e.value.$2;
-          final f = readPackFacts(e.value.$2);
+        for (final e in lb.docs.entries) {
+          final doc = e.key;
+          if (doc.contains('/') || doc.contains('\\')) continue;
+          final version = e.value.version;
+          final file = File('${packs.path}$sep$doc@$version.cdoc');
+          if (!file.existsSync()) continue;
+          final f = readPackFacts(file, docId: doc, version: version);
           if (f != null) lb.facts[e.key] = f;
         }
       }
@@ -695,7 +689,10 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
         final facts = await server.facts();
         for (final lb in libs) {
           for (final e in (facts[lb.id] ?? const <String, Map<String, dynamic>>{}).entries) {
-            if (lb.docs.containsKey(e.key)) lb.facts[e.key] = PackFacts.fromHeader(e.value);
+            final doc = lb.docs[e.key];
+            if (doc != null && e.value['doc_version'] == doc.version) {
+              lb.facts[e.key] = PackFacts.fromHeader(e.value);
+            }
           }
         }
       } catch (_) {

@@ -8,7 +8,7 @@
 //! were installed), read through their `copies.jsonl`, else their packs. Seed logs (`log/builder-<id>.jsonl`) are read only as
 //! suggestions, by `cache_shelves`.
 //!
-//! - At start-up the service makes each library's `copies.jsonl` again from its packs, then imports its OWN events from every
+//! - At start-up the service makes each managed library's private copies file from its committed packs, then imports its OWN events from every
 //!   library's old `log/<device_id>.jsonl` once (`cache_shelves::import`). Library logs are never written after that.
 //! - After a book is built: same-book detection once for the new copy, against every copy the service can see, writes
 //!   `same ... by:auto` for each match. A copy that joins a book already on a shelf takes that book's shelf and number; any other
@@ -28,7 +28,7 @@ use cache_builder::bookshelves::{header_line, library_ref};
 use cache_shelves::batch::find_pairs;
 use cache_shelves::events::{valid_device_id, By, Event, How, Kind};
 use cache_shelves::import::import_own;
-use cache_shelves::library::{load_library, LibraryInput, LibraryRef, PackFacts, COPIES_FILE};
+use cache_shelves::library::{load_library, read_copies, read_seed, LibraryInput, LibraryRef, PackFacts, COPIES_FILE};
 use cache_shelves::resolve::{resolve, Book as ShelfBook, Resolved};
 use cache_shelves::store::{now_ms, read_logs, LogWriter, LOG_DIR};
 use cache_shelves::view::{view_value, write_view};
@@ -137,7 +137,7 @@ impl BuildService {
     fn library_inputs(&self) -> Vec<(LibraryRef, LibraryInput)> {
         self.library_refs()
             .into_iter()
-            .filter_map(|r| match load_library(&r, &header_line) {
+            .filter_map(|r| match self.load_working_library(&r) {
                 Ok(i) => Some((r, i)),
                 Err(e) => {
                     eprintln!("cache: reading the library {} for the Bookshelves log: {e}", r.dir.display());
@@ -145,6 +145,18 @@ impl BuildService {
                 }
             })
             .collect()
+    }
+
+    fn load_working_library(&self, reference: &LibraryRef) -> cache_shelves::error::Result<LibraryInput> {
+        let private = self.work_root(&reference.library_id).join(COPIES_FILE);
+        if !private.is_file() {
+            return load_library(reference, &header_line);
+        }
+        let (copies, unreadable) = read_copies(&private)?;
+        Ok(LibraryInput {
+            library_id: reference.library_id.clone(), dir: reference.dir.clone(), copies, unreadable,
+            seed: read_seed(&reference.dir)?,
+        })
     }
 
     /// Reads the Bookshelves log and the libraries, and resolves them.
@@ -182,27 +194,29 @@ impl BuildService {
         PackFacts::from_header_line(&line).ok().map(|f| f.copy)
     }
 
-    /// Makes `<library>/copies.jsonl` again from the library's live packs (their headers), as `cache-build library` writes it.
-    pub(crate) fn write_copies(&self, lib: &str) -> Result<(), String> {
-        self.write_copies_from_packs(lib)?;
-        self.write_catalogue(lib)
-    }
-
-    fn write_copies_from_packs(&self, lib: &str) -> Result<(), String> {
+    fn committed_copies(&self, lib: &str) -> Result<String, String> {
         let packs = self.packs_dir(lib);
-        // read through the packs only, never through the copies file being replaced
-        let r = LibraryRef { library_id: lib.to_string(), dir: packs.clone(), packs_dir: Some(packs) };
-        let input = load_library(&r, &header_line).map_err(|e| e.to_string())?;
-        let live = self.live_dir(lib);
-        std::fs::create_dir_all(&live).map_err(|e| format!("making {}: {e}", live.display()))?;
-        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&input.copies).as_bytes()).map_err(|e| format!("writing {COPIES_FILE}: {e}"))
+        let books = lock(&self.st).libs.iter().find(|m| m.id == lib).map(|m| m.books.clone()).unwrap_or_default();
+        let mut copies = Vec::with_capacity(books.len());
+        for book in books {
+            let line = header_line(&packs.join(cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version)))?;
+            copies.push(PackFacts::from_header_line(&line).map_err(|e| e.to_string())?);
+        }
+        copies.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+        Ok(cache_builder::library::copies_text(&copies))
     }
 
     /// The catalogue and local view use the versions in the published shard.
     /// A pack may already exist for pending work or a failed upload.
     fn write_catalogue(&self, lib: &str) -> Result<(), String> {
-        let (live, packs) = (self.live_dir(lib), self.packs_dir(lib));
-        let headers = super::publication::published_headers(&live, &packs)?;
+        let live = self.live_dir(lib);
+        let headers = super::publication::published_headers(&live, &live.join("packs"))?;
+        let copies = headers.values().map(|h| {
+            let json = serde_json::to_string(h).map_err(|e| e.to_string())?;
+            PackFacts::from_header_line(&json).map_err(|e| e.to_string())
+        }).collect::<Result<Vec<_>, _>>()?;
+        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&copies).as_bytes())
+            .map_err(|e| format!("writing {COPIES_FILE}: {e}"))?;
         Self::write_catalogue_from_headers(&live, &headers)
     }
 
@@ -227,13 +241,12 @@ impl BuildService {
             .map_err(|e| format!("writing {COPIES_FILE}: {e}"))
     }
 
-    /// Changes one book's line of `<library>/copies.jsonl`: its other versions' lines go, and the line of `version` (read from its
-    /// pack) is added; `None` takes the book out. With no copies file yet, it is made from the packs.
+    /// Updates the builder's copy list while the published copy list stays with its shard.
     pub(crate) fn update_copies(&self, lib: &str, doc: &str, version: Option<u32>) -> Result<(), String> {
-        let path = self.live_dir(lib).join(COPIES_FILE);
+        let path = self.work_root(lib).join(COPIES_FILE);
         let existing = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.write_copies(lib),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.committed_copies(lib)?,
             Err(e) => return Err(format!("reading {COPIES_FILE}: {e}")),
         };
         let kept: String = existing
@@ -256,11 +269,11 @@ impl BuildService {
     /// At start-up: each built library's `copies.jsonl` made again from its packs, then this device's own events imported once from
     /// every library's old `log/<device_id>.jsonl` (`cache_shelves::import`, recorded in `.local/migrated.json`), and the view.
     pub(crate) fn import_library_logs(&self) {
-        let libs: Vec<_> = lock(&self.st).libs.iter().map(|l| (l.id.clone(), l.dirty)).collect();
-        for (id, dirty) in libs {
-            // A rollback keeps the published catalogue alongside the previous
-            // shard while the Bookshelves view can see unpublished packs.
-            let written = if dirty { self.write_copies_from_packs(&id) } else { self.write_copies(&id) };
+        let libs: Vec<_> = lock(&self.st).libs.iter().map(|l| l.id.clone()).collect();
+        for id in libs {
+            let written = self.ensure_work_packs(&id).and_then(|()| self.committed_copies(&id)).and_then(|text| {
+                write_bytes_atomic(&self.work_root(&id).join(COPIES_FILE), text.as_bytes()).map_err(|e| e.to_string())
+            });
             if let Err(e) = written {
                 eprintln!("cache: making the copies file of {id}: {e}");
             }
@@ -465,7 +478,7 @@ impl BuildService {
     /// What publishing does for the log: the copies file made again, books it has never seen shelved, the call numbers refreshed,
     /// the view made again.
     pub(crate) fn catch_up(&self, lib: &str) -> Result<(), String> {
-        self.write_copies(lib)?;
+        self.write_catalogue(lib)?;
         self.catch_up_bookshelves(lib)
     }
 

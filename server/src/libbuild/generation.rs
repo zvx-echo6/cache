@@ -220,6 +220,29 @@ fn link_tree(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 impl BuildService {
+    /// Before this layout, the builder wrote directly into the shared packs
+    /// directory. Seed the private directory from the committed book versions.
+    pub(super) fn ensure_work_packs(&self, id: &str) -> Result<(), String> {
+        let packs = self.packs_dir(id);
+        if packs.is_dir() {
+            return Ok(());
+        }
+        let books = super::lock(&self.st).libs.iter().find(|lib| lib.id == id).map(|lib| lib.books.clone()).unwrap_or_default();
+        let root = self.work_root(id);
+        let stage = root.join("packs-migrate");
+        let public = self.live_dir(id).join("packs");
+        let io = |e: io::Error| format!("preparing private packs for {id}: {e}");
+        absent(fs::remove_dir_all(&stage)).map_err(io)?;
+        fs::create_dir_all(&stage).map_err(io)?;
+        for book in books {
+            let name = pack_file_name(&book.doc_id, book.doc_version);
+            write_pack_link(&public.join(&name), &stage.join(name)).map_err(io)?;
+        }
+        sync_dir(&stage).map_err(io)?;
+        fs::rename(stage, packs).map_err(io)?;
+        sync_dir(&root).map_err(io)
+    }
+
     pub(super) fn prepare_bundle(&self, meta: &LibMeta, bundle: &Bundle) -> Result<Commit, String> {
         let id = &meta.id;
         bundle.prepare(meta, &self.packs_dir(id), |shard| {
@@ -367,5 +390,41 @@ mod tests {
                 assert!(!bundle.has_pending() && !bundle.stage.exists() && !bundle.previous.exists(), "{cut}");
             }
         }
+    }
+
+    #[test]
+    fn deleted_pack_remains_in_the_rolled_back_generation() {
+        let d = TempDir::new("deleted-pack-rollback");
+        let (svc, _) = rig_with(&d, Default::default());
+        let id = new_lib(&svc, "Deleted pack");
+        add(&svc, &id, "old.pdf", &book("old bearings", 2, Some("Old")));
+        add(&svc, &id, "other.pdf", &book("other altitudes", 3, Some("Other")));
+        svc.run_one();
+        svc.run_one();
+        let meta = super::super::lock(&svc.st).libs[0].clone();
+        let doc = &meta.books[0].doc_id;
+        let name = pack_file_name(doc, meta.books[0].doc_version);
+        let bundle = Bundle::new(svc.live_dir(&id));
+        let public = bundle.live.join("packs").join(&name);
+        let old = fs::read(&public).unwrap();
+        svc.delete_book(&id, doc).unwrap();
+        assert!(!svc.packs_dir(&id).join(&name).exists());
+        assert_eq!(fs::read(&public).unwrap(), old);
+
+        // Restart with the durable deletion, then cut after the old bundle moves.
+        drop(svc);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "libbuild::generation::tests::bundle_crash_child"])
+            .env("CACHE_BUNDLE_TEST_DATA", &d.0)
+            .env("CACHE_BUNDLE_TEST_CUT", "old-moved")
+            .status().unwrap();
+        assert_eq!(status.code(), Some(92));
+        let svc = open(d.0.clone());
+        assert_eq!(fs::read(&public).unwrap(), old);
+        assert!(fs::read_to_string(bundle.live.join("documents.tsv")).unwrap().contains(doc));
+        assert!(svc.book_of(&id, doc).is_none());
+        svc.publish(&id).unwrap();
+        assert!(!public.exists());
+        assert!(!fs::read_to_string(bundle.live.join("documents.tsv")).unwrap().contains(doc));
     }
 }

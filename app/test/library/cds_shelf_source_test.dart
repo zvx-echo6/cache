@@ -165,6 +165,27 @@ void main() {
     expect(File('${shelvesDir().path}/.local/view.json').existsSync(), isTrue, reason: 'the core keeps the view');
   });
 
+  test('a newer pack is ignored until its catalogue arrives', () async {
+    await library('field', const [('water', 'Water', '530', null)]);
+    final dir = '${tmp.path}/libraries/field';
+    final old = File('$dir/packs/water@1.cdoc');
+    final lines = utf8.decode(gzip.decode(old.readAsBytesSync())).split('\n');
+    final header = jsonDecode(lines.first) as Map<String, dynamic>;
+    header['doc_version'] = 2;
+    (header['book'] as Map<String, dynamic>)['suggested'] = {'div': '210', 'label': 'Medicine'};
+    lines[0] = jsonEncode(header);
+    File('$dir/packs/water@2.cdoc').writeAsBytesSync(gzip.encode(utf8.encode(lines.join('\n'))));
+    await start();
+    writeShelves(shelvesDir(), checked: const ['water']);
+    final source = await open(FakeShelvesCalls());
+    expect(source.book('water')!.suggestions, ['530']);
+
+    final catalogue = File('$dir/documents.tsv');
+    catalogue.writeAsStringSync(catalogue.readAsStringSync().replaceFirst('water\t1\t', 'water\t2\t'));
+    final updated = await open(FakeShelvesCalls());
+    expect(updated.book('water')!.suggestions, ['210']);
+  });
+
   test('every action writes its events to this device\'s file: place, move, Undo, Unsorted, title, hide and show', () async {
     await library('field', _field);
     await start();

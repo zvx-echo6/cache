@@ -21,9 +21,11 @@ a library with at least 250,000 passages and only additions waiting to publish c
 after the first unpublished addition. That time is saved across restarts. Small libraries, replacements, title changes, removals,
 and work blocked on the search model follow the usual five-minute interval. A failed publication is retried after five minutes.
 
-The previous generation remains searchable while the new one is prepared. `dirty` stays true until the swap and its metadata
-have been saved. New books become searchable by meaning after the swap. The helper then rebuilds the keyword index, and the
-core's source status shows when keyword search is ready.
+The previous generation remains searchable while the builder prepares the next one. The shard, versioned keyword snapshot,
+`documents.tsv`, `copies.jsonl`, and the packs named in the catalogue are checked and switched together. Working packs stay in
+`<data>/build/work/<library_id>/packs` until publication. A device uses the pack version in its catalogue as files arrive through
+sync. `dirty` stays true until the switch and its metadata have been saved. On restart the pending record lets Cache keep the
+complete generation selected by the switch or restore the previous one.
 
 Each PDF is read (MuPDF) in a child process: the server runs itself as the hidden `cache extract-pdf`, with a time limit
 (2 minutes plus 15 seconds per MB, at most an hour) and, on Linux, an address-space limit (2 GiB plus 64 times the file size, at

@@ -42,7 +42,7 @@ use filing::decision_view;
 use removed::RemovedEntry;
 use same::{Match, Quality};
 use crate::library::{dir_bytes, free_bytes, now_rfc3339, random_hex, sanitize_name, ApiErr, Library};
-use cache_builder::incremental::{rebuild_from_packs, WorkShard};
+use cache_builder::incremental::WorkShard;
 use cache_builder::compress::{Compression, CompressionOutcome, Level};
 use cache_builder::isolate::ChildExtractor;
 use cache_builder::ocr::OcrSettings;
@@ -853,11 +853,15 @@ impl BuildService {
     }
 
     pub fn packs_dir(&self, lib: &str) -> PathBuf {
-        self.live_dir(lib).join("packs")
+        self.work_root(lib).join("packs")
+    }
+
+    fn work_root(&self, lib: &str) -> PathBuf {
+        self.data.join("build/work").join(lib)
     }
 
     fn work_dir(&self, lib: &str) -> PathBuf {
-        self.data.join("build/work").join(lib).join("shard")
+        self.work_root(lib).join("shard")
     }
 
     fn meta_path(&self, lib: &str) -> PathBuf {
@@ -1247,17 +1251,28 @@ impl BuildService {
 
     fn open_work(&self, lib: &str) -> Result<WorkShard, String> {
         let work = self.work_dir(lib);
-        let has_books = lock(&self.st).libs.iter().find(|l| l.id == lib).is_some_and(|l| !l.books.is_empty());
-        if !work.join("segments").is_dir() && has_books {
-            rebuild_from_packs(&self.packs_dir(lib), &work).map_err(|e| format!("making the library's search data again: {e}"))?;
-        }
-        match WorkShard::open(&work) {
-            Ok(w) => Ok(w),
-            Err(first) => {
-                rebuild_from_packs(&self.packs_dir(lib), &work).map_err(|e| format!("{first}; making it again: {e}"))?;
-                WorkShard::open(&work).map_err(|e| e.to_string())
+        if work.join("segments").is_dir() {
+            match WorkShard::open(&work) {
+                Ok(work) => return Ok(work),
+                Err(error) => eprintln!("cache: {lib}: {error}; making the search data again"),
             }
         }
+        let books = lock(&self.st).libs.iter().find(|l| l.id == lib).map(|l| l.books.clone()).unwrap_or_default();
+        let staging = work.with_file_name("shard-rebuild");
+        let io = |e: std::io::Error| format!("making the library's search data again: {e}");
+        publication::if_missing(std::fs::remove_dir_all(&staging)).map_err(io)?;
+        {
+            let shard = WorkShard::open(&staging).map_err(|e| e.to_string())?;
+            for book in books {
+                let path = self.packs_dir(lib).join(cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version));
+                let pack = read_pack(&path).map_err(|e| format!("rebuilding from {}: {e}", path.display()))?;
+                shard.upsert_pack(&pack).map_err(|e| e.to_string())?;
+            }
+            shard.flush().map_err(|e| e.to_string())?;
+        }
+        publication::if_missing(std::fs::remove_dir_all(&work)).map_err(io)?;
+        std::fs::rename(staging, &work).map_err(io)?;
+        WorkShard::open(&work).map_err(|e| e.to_string())
     }
 
     /// Write the pack, keep the PDF (filed by subject), put the pieces in the work shard and record the book. For a replacement the
@@ -1266,6 +1281,7 @@ impl BuildService {
     fn store_book(&self, item: &Item, pdf: &[u8], pack: &Pack, hash: &str, replacing: Option<&Book>, rep: &Report, place: Placement, why: Option<&str>, compression: Option<&CompressionOutcome>, original_hash: Option<&str>) -> Result<(), String> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(&item.library_id)?;
+        self.ensure_work_packs(&item.library_id)?;
         let files_started = Instant::now();
         let io = |what: &str, e: std::io::Error| {
             if is_disk_full(&e) {
@@ -1986,6 +2002,7 @@ impl BuildService {
         let m = LibMeta { id, title, created_at: now_rfc3339(), books: vec![], pending_deletes: vec![], dirty: false, first_unpublished_addition: None, published_at: None, publish_seq: 0, publish_error: None };
         self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
         let _ = std::fs::create_dir_all(self.packs_dir(&m.id));
+        let _ = std::fs::create_dir_all(self.live_dir(&m.id));
         let v = self.lib_view(&st, &m);
         st.last_publish.insert(m.id.clone(), Instant::now());
         st.libs.push(m);
@@ -2073,7 +2090,7 @@ impl BuildService {
     }
 
     /// `PATCH /api/build/libraries/{id}/books/{doc}` {title}: only the title changes. The vectors are not made again; the book's pack
-    /// and its points are rewritten with the new title.
+    /// and its points are published as a new version with the new title.
     pub fn rename_book(&self, id: &str, doc: &str, body: &[u8]) -> Result<Value, ApiErr> {
         let title = BuildService::body_title(body)?;
         let _g = lock(&self.ops);
@@ -2088,16 +2105,13 @@ impl BuildService {
             .find(|b| b.doc_id == doc)
             .cloned()
             .ok_or_else(|| err(404, "not_found", "no such book"))?;
+        self.ensure_work_packs(id).map_err(|e| err(500, "server_error", e))?;
         let pack_path = self.packs_dir(id).join(cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version));
         let mut pack = read_pack(&pack_path).map_err(|e| err(500, "server_error", e.to_string()))?;
         pack.header.set_title(&title);
+        let version = book.doc_version.checked_add(1).ok_or_else(|| err(500, "server_error", "book version exhausted"))?;
+        pack.header.doc_version = version;
         write_pack(&pack, &self.packs_dir(id)).map_err(|e| err(500, "server_error", e.to_string()))?;
-        if let Err(e) = self.update_copies(id, doc, Some(book.doc_version)) {
-            eprintln!("cache: writing the copies file: {e}");
-        }
-        if let Err(e) = self.log_title(id, doc, &title) {
-            eprintln!("cache: writing the Bookshelves log: {e}");
-        }
         {
             let w = self.open_work(id).map_err(|e| err(500, "server_error", e))?;
             w.upsert_pack(&pack).map_err(|e| err(500, "server_error", e.to_string()))?;
@@ -2106,12 +2120,14 @@ impl BuildService {
         {
             let mut st = lock(&self.st);
             if let Some(m) = st.libs.iter_mut().find(|l| l.id == id) {
-                if let Some(b) = m.books.iter_mut().find(|b| b.doc_id == doc) {
+                let mut updated = m.clone();
+                if let Some(b) = updated.books.iter_mut().find(|b| b.doc_id == doc) {
                     // the call number keeps its letters when the title changes; the filed PDF takes the new title in its name
                     if b.letters.is_empty() {
                         b.letters = call_letters(&b.title);
                     }
                     b.title = title.clone();
+                    b.doc_version = version;
                     if let Some(rel) = b.source_rel.clone() {
                         let src = self.sources_root(id).join(&rel);
                         let (parent, current) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
@@ -2125,11 +2141,29 @@ impl BuildService {
                         }
                     }
                 }
-                m.dirty = true;
-                m.first_unpublished_addition = None;
-                let m = m.clone();
-                self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
+                updated.pending_deletes.push(PendingDelete { doc_id: doc.to_string(), doc_version: book.doc_version, pieces: book.pieces });
+                updated.dirty = true;
+                updated.first_unpublished_addition = None;
+                if let Err(e) = self.save_meta(&updated) {
+                    drop(st);
+                    let rollback = self.open_work(id).and_then(|work| {
+                        work.delete_doc(doc, version, pack.pieces.len()).and_then(|()| work.flush()).map_err(|e| e.to_string())
+                    });
+                    let detail = rollback.err().map_or_else(String::new, |e| format!("; removing the uncommitted passages: {e}"));
+                    return Err(err(500, "server_error", format!("could not save the library: {e}{detail}")));
+                }
+                *m = updated;
             }
+        }
+        if let Err(e) = self.apply_pending_deletes(id) {
+            eprintln!("cache: deleting old points of {id}: {e}");
+        }
+        let _ = std::fs::remove_file(pack_path);
+        if let Err(e) = self.update_copies(id, doc, Some(version)) {
+            eprintln!("cache: writing the copies file: {e}");
+        }
+        if let Err(e) = self.log_title(id, doc, &title) {
+            eprintln!("cache: writing the Bookshelves log: {e}");
         }
         self.rebuild_view_quietly();
         self.poke();
@@ -2140,6 +2174,9 @@ impl BuildService {
     pub fn delete_book(&self, id: &str, doc: &str) -> Result<Value, ApiErr> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
+        if self.book_of(id, doc).is_some() {
+            self.ensure_work_packs(id).map_err(|e| err(500, "server_error", e))?;
+        }
         let mut deleted_hashes: Vec<String> = vec![];
         {
             let mut st = lock(&self.st);
