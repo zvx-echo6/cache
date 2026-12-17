@@ -6,6 +6,7 @@ use super::*;
 use crate::TempDir;
 use cache_builder::library::check_library_dir;
 use cache_builder::FakeEmbedder;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
 /// An [`Embed`] for tests: ready or not, counting calls, with a hook that runs inside each call.
@@ -48,7 +49,7 @@ impl Embed for FakeEmbed {
 pub(crate) fn rig_with(dir: &TempDir, cfg: BuildConfig) -> (Arc<BuildService>, Arc<FakeEmbed>) {
     let fake = FakeEmbed::new(true);
     let lib = Library::new(dir.0.clone(), None);
-    (BuildService::new(dir.0.clone(), lib, fake.clone(), cfg), fake)
+    (BuildService::new(dir.0.clone(), lib, fake.clone(), cfg).unwrap(), fake)
 }
 
 fn cfg() -> BuildConfig {
@@ -59,13 +60,13 @@ fn rig(dir: &TempDir) -> (Arc<BuildService>, Arc<FakeEmbed>) {
     rig_with(dir, cfg())
 }
 
-fn new_lib(svc: &BuildService, title: &str) -> String {
+pub(super) fn new_lib(svc: &BuildService, title: &str) -> String {
     let v = svc.create_library(json!({"title": title}).to_string().as_bytes()).unwrap();
     v["id"].as_str().unwrap().to_string()
 }
 
 /// Put a PDF in the staging folder and queue it, as an upload does.
-fn add(svc: &BuildService, lib: &str, name: &str, pdf: &[u8]) -> String {
+pub(super) fn add(svc: &BuildService, lib: &str, name: &str, pdf: &[u8]) -> String {
     let id = random_hex();
     let path = svc.data.join("build/pending").join(format!("{id}.pdf"));
     std::fs::write(&path, pdf).unwrap();
@@ -81,7 +82,7 @@ fn item(svc: &BuildService, id: &str) -> Item {
     lock(&svc.st).items.iter().find(|i| i.id == id).cloned().unwrap()
 }
 
-fn live_docs(svc: &BuildService, lib: &str) -> usize {
+pub(super) fn live_docs(svc: &BuildService, lib: &str) -> usize {
     check_library_dir(&svc.live_dir(lib)).unwrap()["docs"].as_u64().unwrap() as usize
 }
 
@@ -91,6 +92,132 @@ fn passages(svc: &BuildService, lib: &str) -> u64 {
 
 fn drain(svc: &Arc<BuildService>) {
     while matches!(svc.run_one(), Run::Ran) {}
+}
+
+#[test]
+fn publication_catalogue_excludes_pack_from_failed_filing() {
+    let d = TempDir::new("publication-failed-filing");
+    let (svc, _) = rig(&d);
+    let id = new_lib(&svc, "Catalogued books");
+    let source = svc.sources_root(&id);
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    if source.is_dir() {
+        std::fs::remove_dir(&source).unwrap();
+    }
+    std::fs::write(&source, b"block PDF filing after pack creation").unwrap();
+    let failed = add(&svc, &id, "stranded.pdf", &book("stranded compass", 3, Some("Stranded")));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert_eq!(state(&svc, &failed), S::Failed);
+    assert_eq!(std::fs::read_dir(svc.packs_dir(&id)).unwrap().count(), 1);
+    std::fs::remove_file(&source).unwrap();
+
+    let good = add(&svc, &id, "good.pdf", &book("good mountain weather", 3, Some("Good")));
+    drain(&svc);
+    let good = item(&svc, &good);
+    assert_eq!(good.state, S::Done);
+    let catalogue = std::fs::read_to_string(svc.live_dir(&id).join("documents.tsv")).unwrap();
+    let rows: Vec<_> = catalogue.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{catalogue}");
+    assert_eq!(rows[0].split('\t').next(), good.doc_id.as_deref());
+    assert_eq!(live_docs(&svc, &id), good.pieces_done as usize);
+}
+
+#[test]
+fn an_unrecoverable_publication_does_not_block_the_next_librarys_upload() {
+    let d = TempDir::new("independent-library-intake");
+    let (svc, _) = rig(&d);
+    let bad = new_lib(&svc, "Blocked library");
+    let good = new_lib(&svc, "Healthy library");
+    let blocked = add(&svc, &bad, "waiting.pdf", &book("waiting", 2, None));
+    let healthy = add(&svc, &good, "ready.pdf", &book("alpine bearings", 3, Some("Ready")));
+    let record = svc.live_dir(&bad).with_file_name(format!(".{bad}.publish-pending.json"));
+    std::fs::write(record, b"damaged publication record").unwrap();
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert_eq!(state(&svc, &blocked), S::Queued);
+    assert_eq!(state(&svc, &healthy), S::Done);
+    assert!(live_docs(&svc, &good) > 0);
+}
+
+#[test]
+fn publication_catalogue_excludes_deleted_pack_after_restart() {
+    let d = TempDir::new("publication-delete-intent");
+    let (svc, _) = rig(&d);
+    let id = new_lib(&svc, "Catalogued books");
+    let deleted = add(&svc, &id, "deleted.pdf", &book("old mountain shelter", 3, Some("Gone")));
+    let kept = add(&svc, &id, "kept.pdf", &book("rivers in valley", 4, Some("Keep")));
+    drain(&svc);
+    let deleted = item(&svc, &deleted).doc_id.unwrap();
+    let kept = item(&svc, &kept);
+    let mut m = lock(&svc.st).libs[0].clone();
+    let position = m.books.iter().position(|book| book.doc_id == deleted).unwrap();
+    let old = m.books.remove(position);
+    m.pending_deletes.push(PendingDelete { doc_id: deleted, doc_version: old.doc_version, pieces: old.pieces });
+    m.dirty = true;
+    svc.save_meta(&m).unwrap();
+    // The process stops after saving delete intent, before unlinking the pack.
+    drop(svc);
+
+    let (svc, _) = rig(&d);
+    svc.publish(&id).unwrap();
+    assert_eq!(live_docs(&svc, &id), kept.pieces_done as usize);
+    let catalogue = std::fs::read_to_string(svc.live_dir(&id).join("documents.tsv")).unwrap();
+    let rows: Vec<_> = catalogue.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{catalogue}");
+    assert_eq!(rows[0].split('\t').next(), kept.doc_id.as_deref());
+}
+
+#[test]
+fn publication_rejects_same_passage_count_with_the_wrong_version() {
+    let d = TempDir::new("publication-wrong-version");
+    let (svc, _) = rig(&d);
+    let id = new_lib(&svc, "Versioned books");
+    let item_id = add(&svc, &id, "weather.pdf", &book("mountain weather", 3, Some("Weather")));
+    drain(&svc);
+    let old = item(&svc, &item_id);
+    let doc = old.doc_id.unwrap();
+    let mut pack = cache_builder::pack::read_pack(&svc.packs_dir(&id).join(cache_builder::pack::pack_file_name(&doc, 1))).unwrap();
+    let work = svc.open_work(&id).unwrap();
+    work.delete_doc(&doc, 1, pack.pieces.len()).unwrap();
+    pack.header.doc_version = 2;
+    work.upsert_pack(&pack).unwrap();
+    work.flush().unwrap();
+    drop(work);
+    let before = std::fs::read(svc.live_dir(&id).join("documents.tsv")).unwrap();
+
+    let error = svc.publish(&id).unwrap_err();
+    assert!(error.contains("staged shard disagrees"), "{error}");
+    assert_eq!(std::fs::read(svc.live_dir(&id).join("documents.tsv")).unwrap(), before);
+    assert_eq!(live_docs(&svc, &id), old.pieces_done as usize);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_startup_failure_leaves_other_libraries_available() {
+    let d = TempDir::new("publication-startup-isolation");
+    let (svc, _) = rig(&d);
+    let affected = new_lib(&svc, "Retrying library");
+    let healthy = new_lib(&svc, "Other library");
+    add(&svc, &affected, "old.pdf", &book("previous publication", 3, Some("Previous")));
+    add(&svc, &healthy, "other.pdf", &book("healthy vectors", 2, Some("Healthy")));
+    drain(&svc);
+    let healthy_points = live_docs(&svc, &healthy);
+    add(&svc, &affected, "new.pdf", &book("updated publication", 3, Some("Updated")));
+    add(&svc, &affected, "waiting.pdf", &book("unbuilt request", 2, None));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let tmp = svc.meta_path(&affected).with_extension("tmp");
+    std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+    assert!(svc.publish(&affected).unwrap_err().contains("No space left"));
+    let last_good = live_docs(&svc, &affected);
+    drop(svc);
+
+    let (svc, _) = rig(&d);
+    let view = svc.libraries();
+    assert!(view.as_array().unwrap().iter().find(|row| row["id"] == affected).unwrap()["publish_error"].is_string());
+    assert_eq!(live_docs(&svc, &healthy), healthy_points);
+    assert_eq!(live_docs(&svc, &affected), last_good);
+    std::fs::remove_file(tmp).unwrap();
+    svc.publish(&affected).unwrap();
+    assert_eq!(live_docs(&svc, &affected), last_good);
 }
 
 #[test]
@@ -443,7 +570,13 @@ fn a_new_edition_replaces_a_book_and_the_old_one_stays_searchable_until_it_is_sw
     svc.enqueue(it).unwrap();
     assert_eq!(svc.books(&lib).unwrap()[0]["status"], json!("replacing"));
     assert_eq!(live_docs(&svc, &lib) as u64, before);
-    drain(&svc);
+    add(&svc, &lib, "waiting.pdf", &book("other alpine routes", 4, None));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let published = svc.live_dir(&lib).join("packs");
+    assert!(published.join(format!("{doc}@1.cdoc")).is_file());
+    assert!(!published.join(format!("{doc}@2.cdoc")).exists());
+    assert_eq!(svc.bookshelves_facts().unwrap()["libraries"][&lib][&doc]["doc_version"], 1);
+    svc.publish(&lib).unwrap();
     assert_eq!(state(&svc, &id), S::Done);
     let books = svc.books(&lib).unwrap();
     let b = &books.as_array().unwrap()[0];
@@ -451,6 +584,8 @@ fn a_new_edition_replaces_a_book_and_the_old_one_stays_searchable_until_it_is_sw
     assert_eq!(books.as_array().unwrap().len(), 1);
     assert!(!svc.packs_dir(&lib).join(format!("{doc}@1.cdoc")).exists());
     assert!(svc.packs_dir(&lib).join(format!("{doc}@2.cdoc")).is_file());
+    assert!(!published.join(format!("{doc}@1.cdoc")).exists());
+    assert!(published.join(format!("{doc}@2.cdoc")).is_file());
     assert_eq!(std::fs::read(svc.source_path(&lib, &doc)).unwrap(), v2);
     // after the swap only the new edition's points are in the library
     assert_eq!(live_docs(&svc, &lib) as u64, passages(&svc, &lib));
@@ -498,7 +633,10 @@ fn a_title_change_keeps_the_vectors_and_rewrites_the_payload() {
     let before = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@1.cdoc"))).unwrap();
     assert_eq!(svc.rename_book(&lib, &doc, br#"{"title":"  New title "}"#).unwrap()["title"], json!("New title"));
     assert_eq!(fake.calls.load(Ordering::Relaxed), calls, "nothing is embedded again");
-    let after = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@1.cdoc"))).unwrap();
+    let old_path = svc.live_dir(&lib).join("packs").join(format!("{doc}@1.cdoc"));
+    assert_eq!(read_pack(&old_path).unwrap().header.title, "Old title");
+    assert!(!svc.live_dir(&lib).join("packs").join(format!("{doc}@2.cdoc")).exists());
+    let after = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@2.cdoc"))).unwrap();
     assert_eq!(after.header.title, "New title");
     assert_eq!(after.pieces, before.pieces);
     assert_eq!(svc.books(&lib).unwrap()[0]["title"], json!("New title"));
@@ -506,6 +644,132 @@ fn a_title_change_keeps_the_vectors_and_rewrites_the_payload() {
     assert_eq!(svc.rename_book(&lib, "nope", br#"{"title":"x"}"#).unwrap_err().status, 404);
     drain(&svc);
     assert_eq!(live_docs(&svc, &lib) as u64, passages(&svc, &lib), "same points, no extra ones");
+    assert!(!old_path.exists());
+}
+
+#[test]
+fn a_deleted_book_cannot_be_resurrected_by_an_already_selected_automatic_replacement() {
+    let d = TempDir::new("delete-versus-replacement");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "L");
+    let first = add(&svc, &lib, "old.pdf", &book("alpine bearings", 3, Some("Old")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let old = svc.book_of(&lib, &doc).unwrap();
+    let pdf = book("more alpine bearings", 5, Some("Replacement"));
+    let mut opts = BuildOptions::new("new.pdf", &now_rfc3339());
+    opts.doc_id = Some(doc.clone());
+    opts.doc_version = old.doc_version + 1;
+    let (mut pack, report) = cache_builder::build_pack(&pdf, &opts, &FakeEmbedder).unwrap();
+    let waiting = Item::new(random_hex(), lib.clone(), String::new(), "new.pdf".into(), pdf.len() as u64, Origin::Upload);
+    assert!(waiting.replace.is_none());
+
+    // The chooser has taken its snapshot. The delete gets the writer first.
+    assert_eq!(svc.delete_book(&lib, &doc).unwrap()["removed"], true);
+    let hash = pack.header.source.blake3.clone();
+    let result = svc.store_book(&waiting, &pdf, &mut pack, &hash, Some(&old), &report, Placement::of(&old), Some("better copy"), None, None);
+    assert!(result.is_err(), "the deletion must win against the stale selection");
+    assert!(svc.book_of(&lib, &doc).is_none());
+    assert!(!svc.packs_dir(&lib).join(format!("{doc}@2.cdoc")).exists());
+    drop(svc);
+
+    let (svc, _) = rig(&d);
+    svc.publish(&lib).unwrap();
+    assert!(svc.books(&lib).unwrap().as_array().unwrap().is_empty());
+    assert!(!svc.live_dir(&lib).join("shard").exists());
+}
+
+#[test]
+fn final_review_shorter_replacement_skips_an_interrupted_rename_version() {
+    let d = TempDir::new("shorter-replacement-after-rename");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "Recovery");
+    let first = add(&svc, &lib, "old.pdf", &book("old bearings", 7, Some("Original")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let mut pending = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@1.cdoc"))).unwrap();
+    pending.header.doc_version = 2;
+    write_pack(&pending, &svc.packs_dir(&lib)).unwrap();
+    let work = svc.open_work(&lib).unwrap();
+    work.upsert_pack(&pending).unwrap();
+    work.flush().unwrap();
+    drop(work);
+    drop(svc);
+    let (svc, _) = rig(&d);
+    let committed = cache_builder::incremental::published_documents(&svc.work_dir(&lib)).unwrap();
+    assert_eq!(committed, BTreeMap::from([(doc.clone(), (1, pending.pieces.len()))]));
+    let pdf = book("replacement", 1, Some("Shorter"));
+    let old = svc.book_of(&lib, &doc).unwrap();
+    let mut opts = BuildOptions::new("new.pdf", &now_rfc3339());
+    opts.doc_id = Some(doc.clone());
+    opts.doc_version = 2;
+    let (mut pack, report) = cache_builder::build_pack(&pdf, &opts, &FakeEmbedder).unwrap();
+    assert!(pack.pieces.len() < pending.pieces.len());
+    let job = Item::new(random_hex(), lib.clone(), String::new(), "new.pdf".into(), pdf.len() as u64, Origin::Upload);
+    let hash = pack.header.source.blake3.clone();
+    svc.store_book(&job, &pdf, &mut pack, &hash, Some(&old), &report, Placement::of(&old), None, None, None).unwrap();
+    svc.publish(&lib).unwrap();
+    assert_eq!(svc.book_of(&lib, &doc).unwrap().doc_version, 3);
+    assert_eq!(live_docs(&svc, &lib), pack.pieces.len());
+}
+
+#[test]
+fn final_review_rename_metadata_sync_failure_keeps_passages_on_restart() {
+    let d = TempDir::new("rename-meta-sync-error");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "Recovery");
+    let first = add(&svc, &lib, "old.pdf", &book("old bearings", 3, Some("Original")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let old = svc.book_of(&lib, &doc).unwrap();
+    svc.meta_sync_fails.store(true, Ordering::Relaxed);
+    assert!(svc.rename_book(&lib, &doc, br#"{"title":"New"}"#).is_err());
+    assert!(svc.publish(&lib).is_err());
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+    drop(svc);
+    let (svc, _) = rig(&d);
+    let new = svc.book_of(&lib, &doc).unwrap();
+    assert_eq!((new.doc_version, new.title.as_str()), (2, "New"));
+    let committed = cache_builder::incremental::published_documents(&svc.work_dir(&lib)).unwrap();
+    assert_eq!(committed, BTreeMap::from([(doc, (2, old.pieces as usize))]));
+    svc.publish(&lib).unwrap();
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+}
+
+#[test]
+fn publication_repairs_a_rename_interrupted_after_the_new_points_were_flushed() {
+    let d = TempDir::new("rename-flushed-before-metadata");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "Rename recovery");
+    let first = add(&svc, &lib, "old.pdf", &book("alpine bearings", 3, Some("Old")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let old = svc.book_of(&lib, &doc).unwrap();
+    let mut pending = read_pack(&svc.packs_dir(&lib).join(cache_builder::pack::pack_file_name(&doc, old.doc_version))).unwrap();
+    pending.header.doc_version += 1;
+    pending.header.set_title("Uncommitted rename");
+    let abandoned = write_pack(&pending, &svc.packs_dir(&lib)).unwrap();
+    {
+        let work = svc.open_work(&lib).unwrap();
+        work.upsert_pack(&pending).unwrap();
+        work.flush().unwrap();
+    }
+    // This is the durable state at a cut before rename records the new version.
+    drop(svc);
+    let (svc, _) = rig(&d);
+    svc.publish(&lib).unwrap();
+    let kept = svc.book_of(&lib, &doc).unwrap();
+    assert_eq!(kept.doc_version, old.doc_version);
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+    let catalogue = std::fs::read_to_string(svc.live_dir(&lib).join("documents.tsv")).unwrap();
+    assert!(catalogue.contains("\t1\tOld\t"), "{catalogue}");
+    assert!(!abandoned.exists());
+    drop(svc);
+    let (svc, _) = rig(&d);
+    svc.publish(&lib).unwrap();
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+    svc.rename_book(&lib, &doc, br#"{"title":"After recovery"}"#).unwrap();
+    assert_eq!(svc.book_of(&lib, &doc).unwrap().doc_version, 3);
 }
 
 #[test]
@@ -568,14 +832,59 @@ fn the_core_only_ever_sees_a_whole_shard() {
     add(&svc, &lib, "b.pdf", &book("two", 3, None));
     drain(&svc);
     let all = passages(&svc, &lib);
-    // the second: the old shard is moved away (no shard seen), then the new, whole one is in place
-    assert_eq!(*lock(&seen), vec![(false, None), (true, Some(all as usize))]);
+    assert_eq!(*lock(&seen), vec![(true, Some(all as usize))]);
     // nothing of the swap is left behind
     let names: Vec<String> = std::fs::read_dir(svc.live_dir(&lib)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     // `.local/` is the local view (made on purpose, never synced); any other dot name would be a swap leftover
     for n in names.iter().filter(|n| *n != ".local") {
         assert!(!n.starts_with('.'), "left behind: {names:?}");
     }
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn sync_scanning_during_publication_never_deletes_the_library() {
+    let d = TempDir::new("publish-while-sync-scans");
+    let root = d.0.join("app/docs/libraries");
+    let engine = Arc::new(cache_sync::SyncEngine::open(serde_json::from_value(json!({
+        "dir": d.0.join("test-sync"), "name": "Offline fixture", "reticulum": false
+    })).unwrap()).unwrap());
+    let indexes = Arc::new(Mutex::new(Vec::new()));
+    let (scan, scans, share) = (engine.clone(), indexes.clone(), root.clone());
+    let hook = Arc::new(move || {
+        lock(&scans).push(scan.test_scan_share("libraries", &share).unwrap());
+    });
+    let (svc, _) = rig_with(&d, BuildConfig { on_rescan: Some(hook), ..cfg() });
+    let id = new_lib(&svc, "Sync library");
+    let first = add(&svc, &id, "old.pdf", &book("alpine bearings", 3, Some("Old")));
+    drain(&svc);
+    let doc_id = item(&svc, &first).doc_id.unwrap();
+    let pack = format!("{id}/packs/{doc_id}@1.cdoc");
+    std::thread::sleep(Duration::from_secs(6));
+    let initial = engine.test_scan_share("libraries", &root).unwrap();
+    let published = |index: &Value, name: &str| {
+        let entry = &index["files"][name];
+        entry["hash"].is_string() && entry["deleted"] != true
+    };
+    assert!(published(&initial, &pack), "initial sync scan did not index {pack}");
+    lock(&indexes).clear();
+    add(&svc, &id, "new.pdf", &book("another river route", 4, Some("New")));
+    drain(&svc);
+    let scans = lock(&indexes);
+    assert!(!scans.is_empty());
+    for index in scans.iter() {
+        assert!(published(index, &pack), "sync declared the published pack deleted: {}", index["files"][&pack]);
+        assert!(published(index, &format!("{id}/documents.tsv")));
+    }
+    drop(scans);
+    let live = svc.live_dir(&id);
+    let hidden = root.join(".temporarily-unavailable");
+    std::fs::rename(&live, &hidden).unwrap();
+    let missing = engine.test_scan_share("libraries", &root).unwrap();
+    assert!(published(&missing, &pack), "sync declared the absent library deleted");
+    cache_sync::mark_library_removed(&live).unwrap();
+    let removed = engine.test_scan_share("libraries", &root).unwrap();
+    assert_eq!(removed["files"][&pack]["deleted"], true, "{removed}");
 }
 
 /// A built library has a catalogue, as the one-shot builder's libraries do: `documents.tsv` lists the books (a browser reads them
@@ -628,6 +937,155 @@ fn books_are_published_when_the_queue_for_the_library_is_empty_or_after_the_inte
     svc3.pause();
     assert!(matches!(svc3.run_one(), Run::Idle));
     assert!(svc3.live_dir(&lib3).join("shard").is_dir());
+}
+
+fn schedule(svc: &BuildService, id: &str, now: Instant, wall: u64) -> Option<&'static str> {
+    let st = lock(&svc.st);
+    svc.publish_reason(&st, st.libs.iter().find(|m| m.id == id).unwrap(), now, wall)
+}
+
+#[test]
+fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart() {
+    let d = TempDir::new("large-timer");
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let id = new_lib(&svc, "Large");
+    let other = new_lib(&svc, "Small");
+    for i in 0..6 {
+        add(&svc, &id, &format!("{i}.pdf"), &book(&format!("large topic {i}"), 2, None));
+    }
+    add(&svc, &other, "small.pdf", &book("small", 2, None));
+    add(&svc, &other, "small-next.pdf", &book("small next", 2, None));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let (first, actual_pieces) = {
+        let mut st = lock(&svc.st);
+        let m = st.libs.iter_mut().find(|m| m.id == id).unwrap();
+        let actual_pieces = std::mem::replace(&mut m.books[0].pieces, LARGE_LIBRARY_PASSAGES as u32);
+        // Write a controlled first-add timestamp to the same metadata file as a normal store.
+        m.first_unpublished_addition = Some(1_000_000);
+        let first = m.first_unpublished_addition.unwrap();
+        svc.save_meta(m).unwrap();
+        st.last_publish.insert(id.clone(), Instant::now() - Duration::from_secs(8 * 3600));
+        (first, actual_pieces)
+    };
+    let now = Instant::now();
+    assert_eq!(schedule(&svc, &id, now, first), None, "an old idle interval does not count toward the checkpoint");
+    assert_eq!(schedule(&svc, &id, now, first - 1), Some("interval"), "clock rollback uses the ordinary timer");
+    assert_eq!(schedule(&svc, &id, now, first + 14_399), None);
+    assert_eq!(schedule(&svc, &id, now, first + 14_400), Some("checkpoint"));
+    // A restart resets the ordinary clock, not the saved first-add age.
+    drop(svc);
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let now = Instant::now();
+    assert_eq!(schedule(&svc, &id, now, first + 14_399), None);
+    assert_eq!(schedule(&svc, &id, now, first + 14_400), Some("checkpoint"));
+    assert_eq!(schedule(&svc, &id, now, first - 1), None);
+    assert_eq!(schedule(&svc, &id, now + Duration::from_secs(300), first - 1), Some("interval"));
+
+    // Restore a real fresh timestamp and run through book four with the short
+    // timer already elapsed. Another library can still be due independently.
+    let first = epoch();
+    {
+        let mut st = lock(&svc.st);
+        st.libs[0].first_unpublished_addition = Some(first);
+        for clock in st.last_publish.values_mut() {
+            *clock = now - Duration::from_secs(600);
+        }
+    }
+    for _ in 0..3 {
+        assert!(matches!(svc.run_one(), Run::Ran));
+    }
+    let meta = lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().clone();
+    assert_eq!(meta.books.len(), 4);
+    assert_eq!(meta.first_unpublished_addition, Some(first), "arrivals do not slide the checkpoint");
+    assert!(meta.dirty && meta.publish_seq == 0);
+    assert!(!svc.live_dir(&id).join("shard").exists(), "book five can start without a timer copy");
+    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
+    svc.pause();
+    svc.run_one();
+    assert_eq!(lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().publish_seq, 1);
+    svc.resume();
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let meta = lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().clone();
+    assert_eq!(meta.publish_seq, 2, "the last book drains this library even with work for another one");
+    assert!(!meta.dirty && meta.first_unpublished_addition.is_none());
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert!(svc.live_dir(&other).join("shard").is_dir(), "the busy small library uses its short timer");
+}
+
+#[test]
+fn edits_deletes_and_model_blocked_builds_use_the_short_schedule() {
+    let d = TempDir::new("publish-edits");
+    let (svc, fake) = rig_with(&d, BuildConfig::default());
+    let id = new_lib(&svc, "Large");
+    let first = add(&svc, &id, "old.pdf", &book("old topic", 2, None));
+    drain(&svc);
+    let old = item(&svc, &first).doc_id.unwrap();
+    let next = add(&svc, &id, "next.pdf", &book("addition", 2, None));
+    add(&svc, &id, "queued.pdf", &book("yet another topic", 2, None));
+    let actual_pieces = std::mem::replace(&mut lock(&svc.st).libs[0].books[0].pieces, LARGE_LIBRARY_PASSAGES as u32);
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let now = Instant::now();
+    let wall = epoch();
+    let due = now + Duration::from_secs(300);
+    assert_eq!(schedule(&svc, &id, due, wall), None);
+    fake.ready.store(false, Ordering::Relaxed);
+    assert!(matches!(svc.run_one(), Run::Blocked));
+    assert_eq!(schedule(&svc, &id, due, wall), Some("interval"));
+    lock(&svc.st).blocked = None;
+    svc.rename_book(&id, &old, br#"{"title":"New title"}"#).unwrap();
+    assert_eq!(schedule(&svc, &id, due, wall), Some("interval"));
+    assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
+    // Start a new addition-only interval, then remove a book. The work shard
+    // deletes immediately, but their cleared list must not re-enable batching.
+    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
+    svc.publish(&id).unwrap();
+    lock(&svc.st).libs[0].first_unpublished_addition = Some(wall);
+    svc.delete_book(&id, &item(&svc, &next).doc_id.unwrap()).unwrap();
+    assert!(lock(&svc.st).libs[0].pending_deletes.is_empty());
+    lock(&svc.st).libs[0].books[0].pieces = LARGE_LIBRARY_PASSAGES as u32;
+    assert_eq!(schedule(&svc, &id, Instant::now() + Duration::from_secs(301), wall), Some("interval"));
+    assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
+}
+
+#[test]
+fn missing_or_malformed_addition_time_and_retry_backoff_are_independent() {
+    let d = TempDir::new("publish-retry");
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let id = new_lib(&svc, "Large");
+    add(&svc, &id, "a.pdf", &book("a", 2, None));
+    add(&svc, &id, "b.pdf", &book("b", 2, None));
+    svc.run_one();
+    let path = svc.meta_path(&id);
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["first_unpublished_addition"] = json!("bad time");
+    let actual_pieces = raw["books"][0]["pieces"].as_u64().unwrap() as u32;
+    raw["books"][0]["pieces"] = json!(LARGE_LIBRARY_PASSAGES);
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    drop(svc);
+    let (svc, _) = rig_with(&d, BuildConfig::default());
+    let now = Instant::now();
+    let wall = epoch();
+    assert!(lock(&svc.st).libs[0].first_unpublished_addition.is_none());
+    assert_eq!(schedule(&svc, &id, now + Duration::from_secs(299), wall), None);
+    assert_eq!(schedule(&svc, &id, now + Duration::from_secs(300), wall), Some("interval"));
+    let obstruction = svc.live_dir(&id).join(".shard.new.tmp");
+    std::fs::write(&obstruction, b"blocks the staging directory").unwrap();
+    svc.pause();
+    svc.run_one();
+    let deadline = {
+        let st = lock(&svc.st);
+        assert!(st.libs[0].publish_error.is_some() && st.libs[0].dirty);
+        st.retry_after[&id]
+    };
+    std::fs::remove_file(obstruction).unwrap();
+    assert_eq!(schedule(&svc, &id, deadline - Duration::from_secs(1), wall), None);
+    assert_eq!(schedule(&svc, &id, deadline, wall), Some("pause"));
+    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
+    svc.publish_due_at(deadline, wall);
+    let st = lock(&svc.st);
+    assert_eq!(st.libs[0].publish_seq, 1);
+    assert!(st.libs[0].publish_error.is_none() && !st.libs[0].dirty && !st.retry_after.contains_key(&id));
 }
 
 #[test]
@@ -691,6 +1149,49 @@ async fn uploads_are_streamed_checked_and_queued() {
     assert_eq!(svc.upload(&lib, Some("nope"), "name=a.pdf", Some(pdf.len() as u64), body()).await.unwrap_err().status, 404);
     // nothing but the one good upload is in the staging folder
     assert_eq!(std::fs::read_dir(d.0.join("build/pending")).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upload_rejected_by_the_queue_write_is_absent_after_restart() {
+    use http_body_util::Full;
+    let d = TempDir::new("upload-queue-write-failed");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "L");
+    let pdf = book("upload", 2, None);
+    let queue_tmp = d.0.join("build/queue.tmp");
+    std::os::unix::fs::symlink("/dev/full", &queue_tmp).unwrap();
+    let result = svc.upload(&lib, None, "name=full.pdf", Some(pdf.len() as u64), Full::new(Bytes::from(pdf))).await;
+    let error = result.unwrap_err();
+    assert_eq!((error.status, error.code), (507, "no_space"));
+    assert!(lock(&svc.st).items.is_empty());
+    assert_eq!(std::fs::read_dir(svc.pending_dir()).unwrap().count(), 0);
+    drop(svc);
+    std::fs::remove_file(queue_tmp).unwrap();
+    let (svc, _) = rig(&d);
+    assert!(lock(&svc.st).items.is_empty());
+    assert_eq!(std::fs::read_dir(svc.pending_dir()).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_queue_directory_sync_failure_keeps_the_pdf_the_queue_can_still_reference() {
+    use http_body_util::Full;
+    let d = TempDir::new("queue-rename-before-directory-sync");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "L");
+    let pdf = book("alpine bearings", 2, None);
+    svc.queue_sync_fails.store(true, Ordering::Relaxed);
+    let error = svc.upload(&lib, None, "name=still-referenced.pdf", Some(pdf.len() as u64), Full::new(Bytes::from(pdf.clone()))).await.unwrap_err();
+    assert_eq!(error.status, 507);
+    let queue: QueueFile = serde_json::from_slice(&std::fs::read(d.0.join("build/queue.json")).unwrap()).unwrap();
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(std::fs::read(&queue.items[0].path).unwrap(), pdf);
+    drop(svc);
+    let (svc, _) = rig(&d);
+    assert_eq!(lock(&svc.st).items[0].state, S::Queued);
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert_eq!(state(&svc, &queue.items[0].id), S::Done);
 }
 
 // ---- the drop folder
@@ -1794,7 +2295,7 @@ fn a_new_build_writes_copies_jsonl_and_a_same_book_event_once() {
     let copies = |lib: &str| cache_shelves::library::read_copies(&svc.live_dir(lib).join("copies.jsonl")).unwrap().0;
     let from_packs = |lib: &str| {
         let p = svc.packs_dir(lib);
-        let r = cache_shelves::library::LibraryRef { library_id: lib.to_string(), dir: p.clone(), packs_dir: Some(p) };
+        let r = cache_shelves::library::LibraryRef { library_id: lib.to_string(), dir: p.clone(), packs_dir: Some(p), document_versions: None };
         cache_shelves::library::load_library(&r, &cache_builder::bookshelves::header_line).unwrap().copies
     };
     assert_eq!(copies(&l1), from_packs(&l1));

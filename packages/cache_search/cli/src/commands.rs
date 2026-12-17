@@ -2,7 +2,9 @@
 
 use crate::args::Args;
 use cache_embed::{Embedder, EMBED_DEFAULT_THREADS};
-use crate::engine::{job_result, live_preview as core_live_preview, run_job_to_end, ApiError, Conv, Core, Engine};
+use crate::engine::{live_preview as core_live_preview, run_job_to_end, ApiError, Conv, Core, Engine};
+#[cfg(test)]
+use crate::engine::job_result;
 use crate::server;
 use serde_json::{json, Value};
 use std::io::Write;

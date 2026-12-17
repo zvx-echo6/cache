@@ -1,5 +1,4 @@
-// "Delete this chat?" (owner's design, build 53): Cancel / Delete, from a chat's long-press menu in the history list.
-// 390 wide light (phone), 1440 wide dark (web). Chats never sync, so there is no synced line.
+// Delete and Undo feedback from a chat's long-press menu in the history list.
 // flutter test test_shots/chat_delete_renders_test.dart --update-goldens  (pictures in test_shots/chat_delete/)
 import 'package:cache/chat/chat_controller.dart';
 import 'package:cache/history/conversation_store.dart';
@@ -33,9 +32,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
+    expect(find.text('Undo'), findsOneWidget);
     await snap(tester, folder, name);
   }
 
-  testWidgets('dialog, phone-390 light', (tester) => shot(tester, size: const Size(390, 844), ratio: 2, theme: CacheThemeId.light, desktop: false, name: 'phone-390-light'));
-  testWidgets('dialog, web-1440 dark', (tester) => shot(tester, size: const Size(1440, 900), ratio: 1, theme: CacheThemeId.dark, desktop: true, name: 'web-1440-dark'));
+  testWidgets('Undo, phone-390 light', (tester) => shot(tester, size: const Size(390, 844), ratio: 2, theme: CacheThemeId.light, desktop: false, name: 'phone-390-light'));
+  testWidgets('Undo, web-1440 dark', (tester) => shot(tester, size: const Size(1440, 900), ratio: 1, theme: CacheThemeId.dark, desktop: true, name: 'web-1440-dark'));
 }

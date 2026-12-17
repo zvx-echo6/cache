@@ -265,7 +265,7 @@ class AppDiscoverDevice implements DiscoverDevice {
         if (id is String && regions?.regionOf(id) != null) await regions!.remove(id);
       case ItemKind.notebook || ItemKind.checklist:
         final id = handle['notebook'];
-        if (id is String && notebooks?.notebook(id) != null) await notebooks!.deleteNotebook(id);
+        if (id is String && notebooks?.notebook(id) != null) await notebooks!.deleteNotebookPermanently(id);
       case ItemKind.liveSource || ItemKind.askStarters:
         break;
     }

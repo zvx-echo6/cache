@@ -29,6 +29,20 @@ void main() {
     docs.deleteSync(recursive: true);
   });
 
+  test('concurrent rule saves preserve the recovered rule on disk', () async {
+    final alerts = PlaceAlerts.appFs(fs);
+    await alerts.set('place:cabin', const PlaceAlertRule(mode: PlaceAlertMode.off));
+    await Future.wait([
+      alerts.applyRecoveryRule('cabin', PlaceAlertRule.same),
+      alerts.set('place:home', const PlaceAlertRule(mode: PlaceAlertMode.custom, miles: 50)),
+      alerts.applyRecoveryRule('cabin', const PlaceAlertRule(mode: PlaceAlertMode.off)),
+    ]);
+    final reopened = PlaceAlerts.appFs(fs);
+    await reopened.load();
+    expect(reopened.ruleFor('place:cabin').mode, PlaceAlertMode.off);
+    expect(reopened.ruleFor('place:home').miles, 50);
+  });
+
   LoadedCatalogue make(String url, List<String> ids, {String title = 'Cache connectors'}) {
     final c = Catalogue.parse(cat(connectors: [for (final i in ids) entry(i, 'weather', i.toUpperCase())]).replaceAll('"Cache connectors"', '"$title"'));
     return LoadedCatalogue(url: url, catalogue: c, definitions: {for (final i in ids) i: miniDefinition(i)}, skipped: const {});

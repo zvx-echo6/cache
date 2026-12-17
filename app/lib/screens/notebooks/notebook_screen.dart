@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../delete_feedback.dart';
 
 import '../../layout/adaptive.dart';
 
@@ -103,6 +104,9 @@ class NotebookDeps {
   final bool Function()? shareAvailable;
 
   final DateTime Function() now;
+
+  Future<String?> importSource(String id) async =>
+      connections?.importedFrom(id) ?? await deviceConnections?.importedFrom(id);
 }
 
 /// "Show on map" for an ordinary entry's place: Maps, focused on it. Null where the app has no map to go to.
@@ -115,7 +119,7 @@ void Function(NbPlace place)? _showPlaceOnMap(NotebookDeps deps, NbEntry e) {
 /// editor.
 void openNotebookEntry(BuildContext context, NotebookDeps deps, Notebook book, NbEntry e) {
   if (book.isLog && !e.draft) {
-    showQuickAdd(context, notebook: deps.notebook, log: book, places: deps.places, entry: e, now: deps.now);
+    showQuickAdd(context, notebook: deps.notebook, log: book, places: deps.places, entry: e, now: deps.now, importSource: deps.importSource);
   } else if (book.isPlaces) {
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => PlaceView(deps: deps, book: book, entryId: e.id)));
   } else {
@@ -127,6 +131,7 @@ void openNotebookEntry(BuildContext context, NotebookDeps deps, Notebook book, N
         entry: e,
         now: deps.now,
         connections: deps.connections,
+        deviceImportSource: deps.deviceConnections?.importedFrom,
         onShowOnMap: book.isRepeaters && deps.onShowEntry != null ? (_) => deps.onShowEntry!(e, book) : _showPlaceOnMap(deps, e),
       ),
     ));
@@ -159,6 +164,7 @@ class NotebookScreen extends StatefulWidget {
 class _NotebookScreenState extends State<NotebookScreen> {
   NotebookState get nb => widget.deps.notebook;
   List<NbEntry>? _entries;
+  final _deleting = <String>{};
   int _readAt = -1;
   ({double lat, double lon})? _here;
 
@@ -193,24 +199,24 @@ class _NotebookScreenState extends State<NotebookScreen> {
   }
 
   Future<void> _read() async {
-    _readAt = nb.revision;
+    final revision = _readAt = nb.revision;
     try {
       final list = await nb.entries(widget.notebookId);
       final gone = nb.notebook(widget.notebookId)?.isRepeaters == true ? await nb.notInLatestFile(widget.notebookId) : const <String>{};
-      if (mounted) {
+      if (mounted && revision == _readAt) {
         setState(() {
           _entries = list;
           _gone = gone;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _entries = const []);
+      if (mounted && revision == _readAt) setState(() => _entries = const []);
     }
   }
 
   void _open(Notebook book, NbEntry? e) {
     if (book.isLog && (e == null || !e.draft)) {
-      showQuickAdd(context, notebook: nb, log: book, places: widget.deps.places, entry: e, now: widget.deps.now);
+      showQuickAdd(context, notebook: nb, log: book, places: widget.deps.places, entry: e, now: widget.deps.now, importSource: widget.deps.importSource);
       return;
     }
     final show = widget.deps.onShowEntry;
@@ -222,6 +228,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
         entry: e,
         now: widget.deps.now,
         connections: widget.deps.connections,
+        deviceImportSource: widget.deps.deviceConnections?.importedFrom,
         onShowOnMap: book.isRepeaters && e != null && show != null ? (_) => show(e, book) : (e == null ? null : _showPlaceOnMap(widget.deps, e)),
       ),
     ));
@@ -245,21 +252,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? 'Added to Home' : 'Already on Home')));
       case 'delete':
         final n = book.entryCount;
-        final yes = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            content: Text('Delete ${book.name} and its ${n == 1 ? '1 entry' : '$n entries'}? This can\'t be undone.'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-              TextButton(key: const ValueKey('confirm-delete'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
-            ],
-          ),
-        );
-        if (yes != true) return;
-        widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: book.isLog));
-        widget.deps.layout?.removeShortcut(Shortcut.journalEntry(id: book.id, name: book.name));
-        await nb.deleteNotebook(book.id);
-        if (mounted) Navigator.of(context).pop();
+        await confirmAndDeleteNotebook(context, nb, book, '$n ${n == 1 ? 'entry' : 'entries'}', widget.deps.layout);
     }
   }
 
@@ -270,9 +263,9 @@ class _NotebookScreenState extends State<NotebookScreen> {
     if (book.isPlaces) return PlacesNotebookScreen(deps: widget.deps, notebookId: book.id);
     final k = context.t;
     final now = widget.deps.now();
-    final all = [for (final e in _entries ?? const <NbEntry>[]) if (!nb.isHidden(e.id)) e];
+    final all = _entries ?? const <NbEntry>[];
     final draft = book.isLog ? null : all.where((e) => e.draft).firstOrNull;
-    final entries = [for (final e in all) if (!e.draft) e];
+    final entries = [for (final e in all) if (!e.draft && !_deleting.contains(e.id)) e];
     // The Linux desktop has no floating button. A Log has "Add entry" in its page; another notebook has it in the page bar.
     final desktop = isLinuxDesktop(context);
     return Scaffold(
@@ -423,7 +416,30 @@ class _NotebookScreenState extends State<NotebookScreen> {
           color: k.emergency,
           child: const Text('Delete', style: TextStyle(color: Colors.white, fontSize: 16)),
         ),
-        onDismissed: (_) => deleteWithUndo(ScaffoldMessenger.of(context), nb, e, 'Entry deleted'),
+        confirmDismiss: (_) async {
+          final store = nb;
+          if (!_deleting.add(e.id)) return false;
+          setState(() {});
+          var deleted = false;
+          try {
+            if (!await confirmImportedEntryDelete(context, widget.deps.importSource(e.id).timeout(const Duration(seconds: 30))) || !mounted) return false;
+            deleted = await deleteWithUndo(
+              ScaffoldMessenger.of(context),
+              kind: 'Entry',
+              linked: store.sharedDelete?.call(book, e) ?? false,
+              delete: () => store.deleteEntryToBatch(e.id),
+              restore: (batch) async { await store.restoreDeletedBatch(batch.id); },
+            );
+          } finally {
+            if (mounted) {
+              setState(() {
+                if (deleted) _entries = _entries?.where((entry) => entry.id != e.id).toList();
+                _deleting.remove(e.id);
+              });
+            }
+          }
+          return false;
+        },
         child: book.isLog ? _logRow(book, e, now, k) : book.isRepeaters ? _repeaterRow(book, e, k) : _entryRow(book, e, now, k),
       ));
     }

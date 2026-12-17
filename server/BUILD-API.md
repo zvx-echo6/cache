@@ -16,10 +16,32 @@ is kept in `<data>/app/docs/sources/<library_id>/<class number and name>/<divisi
 `sources/<library_id>/<doc_id>.pdf`; at start-up those files move into the tree (to `Unsorted/`) and are classified when the queue is idle.
 
 Books are built one at a time. A new library's books become searchable when the library is *published* (its search data is swapped
-into the folder the core reads and the core is told). That happens when the library has no more books waiting, when the queue is
-paused, or at most every 5 minutes while books keep coming. `dirty` in the library list means "built books not yet searchable".
-The keyword index is rebuilt by the helper after each publish; until it ends, search works by meaning only (the core's source
-status says it is being indexed).
+into the folder the core reads and the core is told). A library publishes when its queue drains or is paused. While work continues,
+a library with at least 250,000 passages and only additions waiting to publish checks for publication between books at four hours
+after the first unpublished addition. That time is saved across restarts. Small libraries, replacements, title changes, removals,
+and work blocked on the search model follow the usual five-minute interval. A failed publication is retried after five minutes.
+
+The previous generation remains searchable while the builder prepares the next one. The shard, versioned keyword snapshot,
+`documents.tsv`, `copies.jsonl`, and the packs named in the catalogue are checked and exchanged at the same public path in one
+filesystem operation. The helper refreshes the search source before it answers another request. Working packs stay in
+`<data>/build/work/<library_id>/packs` until publication. A device uses the pack version in its catalogue as files arrive through
+sync. `dirty` stays true until the switch and its metadata have been saved. On restart the pending record lets Cache keep the
+complete generation selected by the switch or restore the previous one. A sync scan that cannot read the library root, or that
+crosses a generation switch, defers deletion decisions. A device missing part of a keyword snapshot can use vector search while
+its status shows `keyword_pending`.
+Recovery checks the installed catalogue and pack checksums against the shard and verifies the selected keyword snapshot
+before search opens. A damaged installation is set aside, with the previous complete generation restored when available.
+The first startup after upgrading an older managed library reconciles its catalogue with the actual published shard. Libraries
+without a usable published generation are omitted from search, and their publication failures do not hold up other libraries' books.
+Title changes and replacements reserve their pack version before writing. On startup the builder checks the working passages
+against committed metadata and repairs the working shard from the committed packs. If a metadata rename succeeded but syncing its
+directory failed, the builder keeps both versions until it can establish which metadata is durable.
+
+Publication checks free space before optimizing the working shard and before staging the replacement. The builder keeps a margin
+of at least 256 MiB and reports a publication error when there is too little space. Removing the last book does not need room for
+a replacement shard. Before switching, new or changed packs are read in full, checked and synced. Subsequent publications can
+reuse seals for unchanged pack files. An upload that cannot save the queue fails the request. If queue installation reached the
+rename but directory sync failed, Cache keeps the PDF and asks the caller to check the queue before uploading again.
 
 Each PDF is read (MuPDF) in a child process: the server runs itself as the hidden `cache extract-pdf`, with a time limit
 (2 minutes plus 15 seconds per MB, at most an hour) and, on Linux, an address-space limit (2 GiB plus 64 times the file size, at

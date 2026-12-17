@@ -590,7 +590,7 @@ impl Handle {
                         crate::libupdate::recover_if_leftovers(&path)?;
                     }
                     let existing = self.sources.iter().position(|s| match s {
-                        Source::Library(l) => l.path == path,
+                        Source::Library(l) => l.path == path && l.settings.version.as_ref() == parsed.as_ref().and_then(|s| s.version.as_ref()),
                         Source::Opening(o) | Source::Updating(o) => o.path == path && o.given == sc.settings,
                         _ => false,
                     });
@@ -715,7 +715,9 @@ impl Handle {
         self.ext.configure_regions(cfg.regions)?;
         let regions_ms = t.elapsed().as_millis() as u64;
         let t = std::time::Instant::now();
-        self.configure_ext(cfg.user, cfg.live, cfg.routing, cfg.video, cfg.places);
+        let notebook_db = cfg.notebook.as_ref().map(|n| n.db_path.clone())
+            .or_else(|| self.ext.notebook.as_ref().map(|n| n.cfg().db_path.clone()));
+        self.configure_ext(cfg.user, cfg.live, cfg.routing, cfg.video, cfg.places, notebook_db.as_deref());
         self.attach_kw_indexes(old_kw);
         self.ext.plug_regions();
         let ext_ms = t.elapsed().as_millis() as u64;
@@ -724,6 +726,9 @@ impl Handle {
         let layers_ms = t.elapsed().as_millis() as u64;
         let t = std::time::Instant::now();
         self.ext.configure_notebook(cfg.notebook);
+        if let Err(e) = self.ext.recover_at_open() {
+            eprintln!("cache_search: notebook recovery will retry before places reconciliation: {}", e.message);
+        }
         let notebook_ms = t.elapsed().as_millis() as u64;
         self.ext.plug_elevation();
         let total_ms = t_all.elapsed().as_millis() as u64;
@@ -759,7 +764,10 @@ impl Handle {
                 }
                 Source::Library(l) => {
                     // a library whose old index is on another volume keeps its snapshots beside it (see idxsnap::snap_root)
-                    l.indexes_dir = root.as_ref().map(|r| idxsnap::snap_root(r, idxsnap::KIND_LIBRARY, &l.source_id(), l.index_dir.as_deref()));
+                    let published = l.path.parent().map(|dir| dir.join(idxsnap::PUBLISHED_KEYWORDS));
+                    l.indexes_dir = published.filter(|dir| dir.is_dir()).or_else(|| {
+                        root.as_ref().map(|r| idxsnap::snap_root(r, idxsnap::KIND_LIBRARY, &l.source_id(), l.index_dir.as_deref()))
+                    });
                     if let (Some(root), Some(d)) = (&root, &l.index_dir) {
                         idxsnap::note_legacy(root, idxsnap::KIND_LIBRARY, &l.source_id(), d);
                     }
