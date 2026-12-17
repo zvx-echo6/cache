@@ -199,6 +199,16 @@ pub fn stage_publication_keywords(library: &Path, settings: &serde_json::Value, 
     Ok(())
 }
 
+/// Verify the sealed keyword files selected by a recovered generation.
+pub fn check_published_keywords(library: &Path, id: &str, version: &str) -> Result<()> {
+    use cache_search::{idxsnap, snapshot};
+    let source_id = idxsnap::library_source_id(id, Some(version));
+    let source = idxsnap::dir_for(&library.join(PUBLISHED_KEYWORDS), idxsnap::KIND_LIBRARY, &source_id);
+    snapshot::pick(&source, idxsnap::KIND_LIBRARY, &source_id, idxsnap::compat_library)
+        .map(|_| ())
+        .ok_or_else(|| Error::new("the installed keyword snapshot did not verify"))
+}
+
 /// A folder copied with every file synced to disk.
 pub fn copy_dir_synced(src: &Path, dst: &Path) -> Result<()> {
     let io = |what: &str, p: &Path, e: std::io::Error| Error::ctx(&format!("{what} {}", p.display()), e);

@@ -680,6 +680,11 @@ impl BuildService {
     /// library swap a crash cut short. No thread is started (see [`BuildService::start`]).
     pub fn new(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig) -> Result<Arc<BuildService>, String> {
         let recovery_errors = Self::recover_shards(&data)?;
+        Ok(Self::new_after_recovery(data, lib, embed, cfg, recovery_errors))
+    }
+
+    /// The server recovers the filesystem before it starts the search helper.
+    pub fn new_after_recovery(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig, recovery_errors: HashMap<String, String>) -> Arc<BuildService> {
         for d in ["build/libs", "build/pending", "build/work", "build/removed/files", "app/docs/libraries", "app/docs/sources"] {
             let _ = std::fs::create_dir_all(data.join(d));
         }
@@ -771,7 +776,7 @@ impl BuildService {
         for id in gave_up {
             svc.settle_drop_item(&id);
         }
-        Ok(svc)
+        svc
     }
 
     /// How PDFs are read (tests point it at a stand-in reader).
@@ -917,11 +922,15 @@ impl BuildService {
 
     fn write_queue_locked(&self, st: &State) -> std::io::Result<()> {
         let q = QueueFile { paused: st.paused, items: st.items.clone() };
-        write_json(&self.data.join("build/queue.json"), &q)
+        let build = self.data.join("build");
+        write_json(&build.join("queue.json"), &q)?;
+        publication::sync_dir(&build)
     }
 
     fn save_meta(&self, m: &LibMeta) -> std::io::Result<()> {
-        write_json(&self.meta_path(&m.id), m)
+        let path = self.meta_path(&m.id);
+        write_json(&path, m)?;
+        publication::sync_dir(path.parent().expect("metadata file has a parent"))
     }
 
     /// Keep the most recent finished items only (and throw away the uploads of the ones that go).
@@ -2018,7 +2027,6 @@ impl BuildService {
         }
         let m = LibMeta { id, title, created_at: now_rfc3339(), books: vec![], pending_deletes: vec![], dirty: false, first_unpublished_addition: None, published_at: None, publish_seq: 0, publish_error: None };
         self.save_meta(&m).map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
-        let _ = std::fs::create_dir_all(self.packs_dir(&m.id));
         let _ = std::fs::create_dir_all(self.live_dir(&m.id));
         let v = self.lib_view(&st, &m);
         st.last_publish.insert(m.id.clone(), Instant::now());
@@ -2307,6 +2315,7 @@ impl BuildService {
         drop(f);
         tokio::fs::rename(&part, &path).await.map_err(write_err)?;
         guard.0 = Some(path.clone());
+        publication::sync_dir(&dir).map_err(write_err)?;
         let mut item = Item::new(id.clone(), library_id.clone(), path.to_string_lossy().into_owned(), name, got, Origin::Upload);
         item.replace = replace.map(str::to_string);
         item.compression = compression;

@@ -26,6 +26,8 @@ The previous generation remains searchable while the builder prepares the next o
 `<data>/build/work/<library_id>/packs` until publication. A device uses the pack version in its catalogue as files arrive through
 sync. `dirty` stays true until the switch and its metadata have been saved. On restart the pending record lets Cache keep the
 complete generation selected by the switch or restore the previous one.
+Recovery checks the installed catalogue and pack checksums against the shard and verifies the selected keyword snapshot
+before search opens. A damaged installation is set aside, with the previous complete generation restored when available.
 
 Publication checks free space before optimizing the working shard and before staging the replacement. The builder keeps a margin
 of at least 256 MiB and reports a publication error when there is too little space. An upload that cannot be saved to the queue

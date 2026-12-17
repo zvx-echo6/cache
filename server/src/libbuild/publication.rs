@@ -84,6 +84,15 @@ pub(super) fn check_publication_documents(shard: &Path, packs: &Path, meta: &Lib
     Ok(())
 }
 
+fn mark_rejected(meta: &mut LibMeta, seq: u32, error: &str) {
+    // The invalid generation may already have been seen by a peer.
+    // Keep its sequence reserved when another generation is prepared.
+    meta.publish_seq = meta.publish_seq.max(seq);
+    meta.dirty = true;
+    meta.first_unpublished_addition = None;
+    meta.publish_error = Some(error.to_string());
+}
+
 impl Swap {
     pub(super) fn new(live: PathBuf) -> Self {
         Self { live }
@@ -295,13 +304,17 @@ impl BuildService {
             let id = path.file_stem().expect("metadata file has a stem").to_string_lossy();
             let live = data.join("app/docs/libraries").join(id.as_ref());
             let result = (|| -> io::Result<()> {
-                let meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+                let mut meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
                 if meta.id != id {
                     return Err(io::Error::other("invalid metadata ID for publication recovery"));
                 }
                 let swap = Swap::new(live.clone());
                 let bundle = Bundle::new(live);
-                bundle.recover()?;
+                bundle.recover(|seq, reason| {
+                    mark_rejected(&mut meta, seq, reason);
+                    write_json(&path, &meta)?;
+                    sync_dir(path.parent().expect("metadata file has a parent"))
+                })?;
                 if !bundle.has_pending() {
                     swap.recover(&meta)?;
                 }
@@ -346,10 +359,7 @@ impl BuildService {
     }
 
     pub(super) fn require_no_pending_publication(&self, id: &str) -> Result<(), String> {
-        let live = self.live_dir(id);
-        if lock(&self.st).libs.iter().any(|l| l.id == id)
-            && (Bundle::new(live.clone()).has_pending() || Swap::new(live).has_pending())
-        {
+        if lock(&self.st).libs.iter().any(|l| l.id == id) && Swap::new(self.live_dir(id)).has_pending() {
             return Err("The library is still recovering a publication.".into());
         }
         Ok(())
@@ -367,12 +377,27 @@ impl BuildService {
         let swap = Swap::new(live.clone());
         let bundle = Bundle::new(live);
         let io = |e: io::Error| format!("publication files for {id}: {e}");
+        let was_pending = bundle.has_pending();
+        // Validate an interrupted installation before reopening it, and free
+        // abandoned staging before preparing another bundle.
+        let recovered = bundle.recover(|seq, reason| {
+            let mut st = lock(&self.st);
+            let meta = st.libs.iter_mut().find(|m| m.id == id).ok_or_else(|| io::Error::other("no such library"))?;
+            let mut updated = meta.clone();
+            mark_rejected(&mut updated, seq, reason);
+            self.save_meta(&updated)?;
+            *meta = updated;
+            Ok(())
+        }).map_err(io);
+        if recovered.is_err() && was_pending {
+            self.rescan_checked()?;
+        }
+        recovered?;
         if let Some(commit) = bundle.record().map_err(io)? {
-            if bundle.installed(&commit).map_err(io)? {
-                self.rescan_checked()?;
-                return self.finish_bundle(id, &bundle, &commit);
-            }
-            bundle.recover().map_err(io)?;
+            self.rescan_checked()?;
+            return self.finish_bundle(id, &bundle, &commit);
+        }
+        if was_pending {
             self.rescan_checked()?;
         }
         if let Some(pending) = swap.pending().map_err(io)? {
@@ -387,7 +412,6 @@ impl BuildService {
         self.apply_pending_deletes(id)?;
         let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
         // Discard interrupted preparations before spending space on a new copy.
-        bundle.recover().map_err(io)?;
         swap.clean_staging().map_err(io)?;
         let commit = self.prepare_bundle(&meta, &bundle)?;
         self.install_bundle(&bundle, &commit)?;
@@ -454,7 +478,7 @@ impl BuildService {
         updated.published_at = Some(published_at.to_string());
         updated.publish_seq = seq;
         updated.publish_error = None;
-        self.save_meta(&updated).and_then(|()| sync_dir(&self.data.join("build/libs"))).map_err(|e| format!("saving publication metadata of {id}: {e}"))?;
+        self.save_meta(&updated).map_err(|e| format!("saving publication metadata of {id}: {e}"))?;
         *m = updated;
         st.last_publish.insert(id.to_string(), Instant::now());
         st.retry_after.remove(id);

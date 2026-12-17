@@ -220,12 +220,17 @@ impl BuildService {
         Self::write_catalogue_from_headers(&live, &headers)
     }
 
-    pub(super) fn write_catalogue_from_headers(live: &Path, headers: &BTreeMap<String, cache_builder::pack::Header>) -> Result<(), String> {
+    pub(super) fn catalogue_text(headers: &BTreeMap<String, cache_builder::pack::Header>) -> String {
         let mut tsv = String::from("doc_id\tversion\ttitle\tsource_blake3\tpieces\tpages\n");
         for h in headers.values() {
             let title: String = h.title.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }).collect();
             tsv.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", h.doc_id, h.doc_version, title, h.source.blake3, h.pieces, h.page_count));
         }
+        tsv
+    }
+
+    pub(super) fn write_catalogue_from_headers(live: &Path, headers: &BTreeMap<String, cache_builder::pack::Header>) -> Result<(), String> {
+        let tsv = Self::catalogue_text(headers);
         write_bytes_atomic(&live.join(cache_builder::library::DOCUMENTS_FILE), tsv.as_bytes()).map_err(|e| format!("writing documents.tsv: {e}"))?;
         if live.join("packs").is_dir() {
             cache_builder::view::rebuild_view_from_headers(live, headers).map_err(|e| format!("writing .local/docs.json: {e}"))?;

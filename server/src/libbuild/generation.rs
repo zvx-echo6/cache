@@ -4,14 +4,16 @@
 use super::{write_bytes_atomic, write_json, BuildService, LibMeta};
 use super::publication::{check_publication_documents, published_headers, sync_dir};
 use crate::library::dir_bytes;
-use cache_builder::{incremental, library::SETTINGS_FILE, pack::pack_file_name};
+use cache_builder::{incremental, library::{DOCUMENTS_FILE, SETTINGS_FILE}, pack::{pack_file_name, Header}};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const GENERATION: &str = ".local/publish-sequence";
+const PACK_CHECKSUMS: &str = ".local/publish-pack-checksums.json";
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Commit {
@@ -24,6 +26,7 @@ pub(super) struct Bundle {
     pub stage: PathBuf,
     pub previous: PathBuf,
     record: PathBuf,
+    rejected: PathBuf,
 }
 
 fn absent<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -53,7 +56,8 @@ impl Bundle {
         let stage = live.with_file_name(format!(".{id}.publish-new"));
         let previous = live.with_file_name(format!(".{id}.publish-old"));
         let record = live.with_file_name(format!(".{id}.publish-pending.json"));
-        Self { live, stage, previous, record }
+        let rejected = live.with_file_name(format!(".{id}.publish-rejected"));
+        Self { live, stage, previous, record, rejected }
     }
 
     fn parent(&self) -> &Path {
@@ -95,7 +99,7 @@ impl Bundle {
 
     /// Bring back the old directory before touching the staged copy. A crash
     /// during cleanup is safe because the same record can be read again.
-    fn restore(&self) -> io::Result<()> {
+    fn restore_previous(&self) -> io::Result<()> {
         if self.previous.try_exists()? {
             if self.live.try_exists()? {
                 return Err(io::Error::other("both old publication directories are present"));
@@ -103,22 +107,44 @@ impl Bundle {
             fs::rename(&self.previous, &self.live)?;
             sync_dir(self.parent())?;
         }
+        Ok(())
+    }
+
+    fn restore(&self) -> io::Result<()> {
+        self.restore_previous()?;
         self.clear_stage()?;
         self.clear_record()
     }
 
     /// Run before opening search. Only a complete installed generation may
     /// need finalization; every earlier cut restores the previous directory.
-    pub(super) fn recover(&self) -> io::Result<()> {
+    pub(super) fn recover(&self, rejected: impl FnOnce(u32, &str) -> io::Result<()>) -> io::Result<()> {
         if let Some(commit) = self.record()? {
-            if self.installed(&commit)? {
-                return Ok(());
+            let error = if self.rejected.try_exists()? {
+                "the installed publication did not pass recovery validation".to_string()
+            } else if self.installed(&commit)? {
+                let Err(error) = verify_generation(&self.live) else { return Ok(()) };
+                fs::rename(&self.live, &self.rejected)?;
+                sync_dir(self.parent())?;
+                error
+            } else {
+                return self.restore();
+            };
+            // A cut during cleanup may have left only part of the old bundle.
+            if self.previous.try_exists()? && verify_generation(&self.previous).is_err() {
+                self.clear_previous()?;
             }
-            return self.restore();
+            self.restore_previous()?;
+            rejected(commit.seq, &error)?;
+            self.clear_stage()?;
+            absent(fs::remove_dir_all(&self.rejected))?;
+            self.clear_record()?;
+            return Err(io::Error::other(error));
         }
         if self.previous.try_exists()? {
             return Err(io::Error::other("a previous publication exists without its record"));
         }
+        absent(fs::remove_dir_all(&self.rejected))?;
         self.clear_stage()
     }
 
@@ -159,6 +185,7 @@ impl Bundle {
             let headers = published_headers(&self.stage, &packs)?;
             BuildService::write_catalogue_from_headers(&self.stage, &headers)?;
             BuildService::stage_copies(&self.stage, id)?;
+            write_json(&self.stage.join(PACK_CHECKSUMS), &pack_checksums(&packs, &headers)?).map_err(io)?;
             write_bytes_atomic(&self.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
             sync_tree(&self.stage).map_err(io)
         })();
@@ -228,6 +255,53 @@ impl Bundle {
     }
 }
 
+fn pack_checksums(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
+    headers.values().map(|header| {
+        let name = pack_file_name(&header.doc_id, header.doc_version);
+        let hash = blake3::Hasher::new().update_reader(fs::File::open(packs.join(&name)).map_err(|e| format!("opening pack {name}: {e}"))?)
+            .map_err(|e| format!("checking pack {name}: {e}"))?.finalize().to_hex().to_string();
+        Ok((name, hash))
+    }).collect()
+}
+
+fn verify_generation(library: &Path) -> Result<(), String> {
+    let packs = library.join("packs");
+    let headers = published_headers(library, &packs)?;
+    let catalogue = fs::read_to_string(library.join(DOCUMENTS_FILE)).map_err(|e| format!("reading the installed catalogue: {e}"))?;
+    if catalogue != BuildService::catalogue_text(&headers) {
+        return Err("the installed catalogue disagrees with its passages and packs".into());
+    }
+    if let Some(seq) = absent(fs::read_to_string(library.join(GENERATION))).map_err(|e| e.to_string())? {
+        if !library.join("copies.jsonl").is_file() {
+            return Err("the installed copy list is missing".into());
+        }
+        if !headers.is_empty() {
+            let text = fs::read(library.join(SETTINGS_FILE)).map_err(|e| e.to_string())?;
+            let settings: serde_json::Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+            let id = settings["library_id"].as_str().ok_or("the installed library ID is missing")?;
+            if settings["version"].as_str() != Some(seq.trim()) {
+                return Err("the installed settings disagree with their publication sequence".into());
+            }
+            incremental::check_published_keywords(library, id, seq.trim()).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(bytes) = absent(fs::read(library.join(PACK_CHECKSUMS))).map_err(|e| e.to_string())? {
+        let expected: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let actual = pack_checksums(&packs, &headers)?;
+        if actual != expected {
+            let bad = expected.iter().find(|(name, hash)| actual.get(*name) != Some(*hash)).map(|(name, _)| name.as_str());
+            return Err(format!("a pack in the installed library changed: {}", bad.unwrap_or("unexpected pack")));
+        }
+    } else {
+        // Older copies did not have a seal. Read their payload and CRC as well as their headers.
+        for header in headers.values() {
+            let name = pack_file_name(&header.doc_id, header.doc_version);
+            cache_builder::read_pack(&packs.join(&name)).map_err(|e| format!("checking installed pack {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn write_pack_link(source: &Path, dest: &Path) -> io::Result<()> {
     if fs::hard_link(source, dest).is_err() {
         fs::copy(source, dest)?;
@@ -274,7 +348,8 @@ impl BuildService {
         }
         sync_dir(&stage).map_err(io)?;
         fs::rename(stage, packs).map_err(io)?;
-        sync_dir(&root).map_err(io)
+        sync_dir(&root).map_err(io)?;
+        sync_dir(root.parent().expect("work library has a parent")).map_err(io)
     }
 
     pub(super) fn prepare_bundle(&self, meta: &LibMeta, bundle: &Bundle) -> Result<Commit, String> {
@@ -395,14 +470,42 @@ mod tests {
         if cut == "switched" {
             std::process::exit(92);
         }
-        assert_eq!(cut, "old-cleaned");
+        if matches!(cut.as_str(), "switched-missing" | "switched-damaged" | "old-cleaned-damaged") {
+            if cut == "old-cleaned-damaged" {
+                bundle.clear_previous().unwrap();
+            }
+            let book = meta.books.iter().find(|book| book.title == "New").unwrap();
+            let packs = bundle.live.join("packs");
+            let path = packs.join(pack_file_name(&book.doc_id, book.doc_version));
+            if cut == "switched-missing" {
+                fs::remove_file(path).unwrap();
+            } else {
+                let mut pack = cache_builder::read_pack(&path).unwrap();
+                pack.pieces[0].text = "The pack still parses, with the original header.".into();
+                cache_builder::write_pack(&pack, &packs).unwrap();
+            }
+            std::process::exit(92);
+        }
         bundle.clear_previous().unwrap();
+        if cut == "old-cleaned" {
+            std::process::exit(92);
+        }
+        svc.catch_up_bookshelves(&meta.id).unwrap();
+        if cut == "shelves-refreshed" {
+            std::process::exit(92);
+        }
+        svc.finish_publication_metadata(&meta.id, record.seq, &record.published_at).unwrap();
+        if cut == "metadata-saved" {
+            std::process::exit(92);
+        }
+        assert_eq!(cut, "record-cleared");
+        bundle.clear_record().unwrap();
         std::process::exit(92);
     }
 
     #[test]
     fn bundle_crash_cuts_never_pair_different_generations() {
-        for cut in ["partial", "checked", "record", "old-moved", "switched", "old-cleaned"] {
+        for cut in ["partial", "checked", "record", "old-moved", "switched", "old-cleaned", "shelves-refreshed", "metadata-saved", "record-cleared"] {
             let d = TempDir::new(cut);
             let (svc, _) = rig_with(&d, Default::default());
             let id = new_lib(&svc, "Bundle");
@@ -423,7 +526,7 @@ mod tests {
                 .status().unwrap();
             assert_eq!(status.code(), Some(92), "{cut}");
 
-            let new = matches!(cut, "switched" | "old-cleaned");
+            let new = !matches!(cut, "partial" | "checked" | "record" | "old-moved");
             for _ in 0..2 {
                 let svc = open(d.0.clone());
                 let version = if new { 2 } else { 1 };
@@ -501,5 +604,44 @@ mod tests {
         assert_eq!(live_docs(&svc, &id), old);
         svc.publish(&id).unwrap();
         assert!(live_docs(&svc, &id) > old);
+    }
+
+    #[test]
+    fn corrupt_installed_pack_recovers_without_exposing_its_shard() {
+        for cut in ["switched-missing", "switched-damaged", "old-cleaned-damaged"] {
+            let d = TempDir::new(cut);
+            let (svc, _) = rig_with(&d, Default::default());
+            let id = new_lib(&svc, "Bundle");
+            add(&svc, &id, "old.pdf", &book("old bearings", 2, Some("Old")));
+            svc.run_one();
+            let old = live_docs(&svc, &id);
+            add(&svc, &id, "new.pdf", &book("new altitudes", 3, Some("New")));
+            add(&svc, &id, "waiting.pdf", &book("waiting", 2, None));
+            svc.run_one();
+            drop(svc);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "libbuild::generation::tests::bundle_crash_child"])
+                .env("CACHE_BUNDLE_TEST_DATA", &d.0)
+                .env("CACHE_BUNDLE_TEST_CUT", cut)
+                .status().unwrap();
+            assert_eq!(status.code(), Some(92), "{cut}");
+
+            let svc = open(d.0.clone());
+            assert!(super::super::lock(&svc.st).libs[0].publish_error.is_some(), "{cut}");
+            if cut == "old-cleaned-damaged" {
+                assert!(!svc.live_dir(&id).join("shard").exists());
+            } else {
+                assert_eq!(live_docs(&svc, &id), old, "{cut}");
+            }
+            drop(svc);
+            let svc = open(d.0.clone());
+            assert!(super::super::lock(&svc.st).libs[0].publish_error.is_some(), "{cut}");
+            assert!(!Bundle::new(svc.live_dir(&id)).has_pending(), "{cut}");
+            svc.publish(&id).unwrap();
+            assert!(live_docs(&svc, &id) > old, "{cut}");
+            let state = super::super::lock(&svc.st);
+            assert!(state.libs[0].publish_error.is_none(), "{cut}");
+            assert_eq!(state.libs[0].publish_seq, 3, "{cut}");
+        }
     }
 }
