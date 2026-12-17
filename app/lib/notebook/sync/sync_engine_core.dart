@@ -1371,8 +1371,11 @@ class NotebookSyncCore {
     final sharedId = shared?['id'] as String?;
     final existing = sharedId == null ? null : notebook.notebook(sharedId);
     final newBook = existing == null ? shared : null;
+    // Keep the original ID available for recovery while a delete link can still produce a receipt.
+    final reserved = kind == SyncKind.share && sharedId != null && existing == null &&
+        _bookDeletes.values.any((deletion) => deletion.localId == sharedId);
     final made = await notebook.saveNotebook(
-      id: sharedId,
+      id: reserved ? null : sharedId,
       template: (shared?['template'] as String?) ?? 'notes',
       def: shared?['def'] is Map ? NotebookDef.fromJson(_withoutFids(shared!['def'] as Map)) : NotebookDef(name: name, fields: const [], sort: NotebookSort.recent),
       private: shared?['private'] == true,
@@ -1924,8 +1927,12 @@ class NotebookSyncCore {
           // last sync: the later action wins, by this device's change time against the marker's (near-ties keep the entry). A kept
           // entry is written out again below (its file is missing, or it is there and travels back) and its notebook stays.
           final marker = entryMarks[id];
+          final home = c?.$1;
+          final incomingName = f?.doc.notebook;
+          final sameNotebook = home != null && incomingName != null && (incomingName == home.name ||
+              incomingName == previous[home.id] || _bookAliasNames[home.id]?.contains(incomingName) == true);
           if (c != null && s != null && !cacheChanged && marker != null && _deleteIsLater(marker, s) &&
-              (!fileChanged || _onlyNotebookNameChanged(s.base, f.text))) {
+              (!fileChanged || (sameNotebook && _onlyNotebookNameChanged(s.base, f.text)))) {
             if (awaitingBookMarkers.contains(id)) continue;
             if (await folder.readText('$_markerDir/$id.json') != marker.text) continue;
             await _holdIncoming(recovery, id, IncomingNotebookDeleteKind.entry,

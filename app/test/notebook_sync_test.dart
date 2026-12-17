@@ -1652,6 +1652,63 @@ void main() {
       expect((await a.nb.entries('trip-a')).map((e) => e.body), contains('Edit on B'));
     });
 
+    test('follow-up review: a rename after local expiry cannot restore a peer whole hold', () async {
+      final a = linkedReceiver({});
+      final b = linkedReceiver({});
+      final c = linkedReceiver({});
+      const id = 'shared-trip';
+      const def = NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent);
+      for (final (rig, bookId) in [(a, id), (b, id), (c, 'trip-c')]) {
+        rig.store.recoveryNow = () => rig.now.millisecondsSinceEpoch;
+        await rig.journal();
+        await rig.nb.saveNotebook(id: bookId, template: 'notes', def: def);
+      }
+      final edited = await a.nb.saveEntry(notebookId: id, occurredAt: '2026-10-27T10:12:00-06:00', body: 'Original');
+      final deleted = await a.nb.saveEntry(notebookId: id, occurredAt: '2026-10-27T11:12:00-06:00', body: 'Keep deleted');
+      await rounds([a, b, c]);
+      a.now = a.now.add(const Duration(minutes: 1));
+      b.now = a.now;
+      c.now = a.now.add(const Duration(days: 1));
+      final batch = await a.nb.deleteNotebookToBatch(id);
+      await a.engine.run();
+      mirror(a, c);
+      final held = (await c.engine.run()).heldDeletes.single;
+      expect(held.entryCount, 2);
+
+      await b.nb.saveEntry(id: edited.id, notebookId: id, occurredAt: edited.occurredAt, body: 'Surviving edit');
+      mirror(a, b);
+      await b.engine.run();
+      const deletePath = '_deleted/notebook-$id.json';
+      final superseded = b.folder.text[deletePath]!;
+      expect(jsonDecode(superseded), contains('superseded'));
+      expect(await b.nb.entry(deleted.id), isNull);
+
+      // B writes a rename marker when its previous Markdown is absent from the scan.
+      b.folder.text.remove(mds(b).single);
+      b.now = c.now.add(const Duration(minutes: 1));
+      await b.nb.saveNotebook(id: id, def: def.copyWith(name: 'Trails'));
+      await b.engine.run();
+      const renamePath = '_deleted/notebook-renames/$id.json';
+      final rename = jsonDecode(b.folder.text[renamePath]!) as Map;
+      expect(rename['book'], containsPair('id', id));
+      a.now = batch.expiresAt.add(const Duration(minutes: 1));
+      c.now = a.now;
+      expect(await a.nb.purgeExpiredDeletedBatches(), 1);
+      expect(c.now.isBefore(held.expiresAt), isTrue);
+      mirror(b, a);
+      await a.engine.run();
+      await a.engine.run();
+      expect(named(a, 'Trails'), isNotNull);
+      expect((await a.nb.entry(edited.id))?.body, 'Surviving edit');
+
+      mirror(a, c);
+      await c.engine.run();
+      expect((await c.nb.listDeletedBatches()).map((batch) => batch.id), [held.id]);
+      expect(await c.nb.entry(deleted.id), isNull);
+      expect(a.folder.text[deletePath], superseded);
+      expect(a.nb.notebook(id), isNull);
+    });
+
     for (final unreadable in [true, false]) {
       test('merge follow-up: rename metadata survives ${unreadable ? 'an unreadable hold list' : 'purge with a pending restore receipt'}', () async {
         final a = linkedReceiver({});
@@ -1710,7 +1767,12 @@ void main() {
       final b = linkedReceiver({});
       await a.journal();
       await b.journal();
-      final trip = await a.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent));
+      final trip = await a.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Hikes', fields: [], sort: NotebookSort.recent));
+      await a.engine.run();
+      await a.nb.saveNotebook(id: trip.id, def: trip.def.copyWith(name: 'Trip'));
+      await rounds([a, b]);
+      final renamePath = '_deleted/notebook-renames/${trip.id}.json';
+      final rename = b.folder.text[renamePath]!;
       final unchanged = await a.nb.saveEntry(notebookId: trip.id, occurredAt: '2026-10-27T10:12:00-06:00', body: 'Ridge');
       final edited = await a.nb.saveEntry(notebookId: trip.id, occurredAt: '2026-10-27T11:12:00-06:00', body: 'Valley');
       await rounds([a, b]);
@@ -1719,6 +1781,7 @@ void main() {
       await a.nb.deleteNotebookToBatch(trip.id);
       await a.engine.run();
       mirror(a, b);
+      b.folder.text[renamePath] = rename; // The delete arrived before removal of the old rename file.
       for (final file in markdown.entries) {
         b.folder.text[file.key] = file.value.contains('Ridge')
             ? file.value.replaceFirst('notebook: Trip\n', 'notebook: Hikes\n')
@@ -1730,6 +1793,27 @@ void main() {
       expect(await b.nb.entry(unchanged.id), isNull);
       expect((await b.nb.entry(edited.id))?.body, 'New valley notes');
       expect(b.folder.text.containsKey('_deleted/${unchanged.id}.json'), isTrue);
+    });
+
+    test('follow-up review: a name-only move to a different notebook wins against an entry delete', () async {
+      final a = linkedReceiver({});
+      final b = linkedReceiver({});
+      final journal = await a.journal();
+      await b.journal();
+      final destination = await b.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Elsewhere', fields: [], sort: NotebookSort.recent));
+      final entry = await a.nb.saveEntry(notebookId: journal.id, occurredAt: '2026-10-27T10:12:00-06:00', body: 'Ridge');
+      await rounds([a, b]);
+      final path = mds(b).single;
+      final moved = b.folder.text[path]!.replaceFirst('notebook: Journal\n', 'notebook: Elsewhere\n');
+      a.now = a.now.add(const Duration(minutes: 1));
+      await a.nb.deleteEntryToBatch(entry.id);
+      await a.engine.run();
+      mirror(a, b);
+      b.folder.text[path] = moved;
+
+      expect((await b.engine.run()).heldDeletes, isEmpty);
+      expect((await b.nb.entry(entry.id))?.notebookId, destination.id);
+      expect(b.folder.text.containsKey('_deleted/${entry.id}.json'), isFalse);
     });
 
     for (final oldMarkdownPresent in [false, true]) {
