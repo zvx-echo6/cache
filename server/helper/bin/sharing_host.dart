@@ -908,7 +908,13 @@ class SharingHost {
   Future<Map<String, dynamic>> _engine(String method, [Map<String, Object?> args = const {}]) async {
     _needCore();
     final r = await _core!.call(method, args);
-    await _refresh();
+    if (method == 'sync_now' && r['round'] is Map) {
+      // The contact receipt is ready. Refresh the status cache without extending the bounded sync request
+      // with another series of native calls while the server is waiting for this response.
+      unawaited(_tick());
+    } else {
+      await _refresh();
+    }
     return r;
   }
 

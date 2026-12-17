@@ -371,7 +371,7 @@ fn f6_real_same_reticulum_case(force_test_epoch:bool,replace_link:bool)->bool{
     // Keep an actual authenticated L1 proposal in flight across L2's later acceptance.
     let delayed_l1=e.rt.block_on(client.probe_route(&peer_text));assert!(matches!(delayed_l1,crate::transport::RouteProbe::Authenticated{file_changed:true,..}));
     let delayed_ticket=e.inner.contact_ticket(&peer_text);
-    let share=crate::Share{id:"f6".into(),name:"f6".into(),path:e.inner.dir.clone()};let destination=e.inner.dir.join("payload");
+    let share=crate::Share::new("f6".into(),"f6".into(),e.inner.dir.clone());let destination=e.inner.dir.join("payload");
     let completed_by_original_deadline=e.rt.block_on(async{
         let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
         // Isolate handoff from unrelated periodic probing; the explicit probe below is production MultiTransport code.

@@ -441,6 +441,32 @@ fn fetching(e: &SyncEngine) -> Value {
 }
 
 #[test]
+fn sync_now_joins_the_round_while_its_file_transfer_is_held() {
+    let (t, _) = held_fetch(&[], &[]);
+    let (sent, received) = std::sync::mpsc::channel();
+    let (first, second) = std::thread::scope(|threads| {
+        let b = t.b();
+        threads.spawn(move || {
+            let first = call(b, "sync_now", json!({}));
+            let second = call(b, "sync_now", json!({}));
+            let _ = sent.send((first, second));
+        });
+        // Release the held transfer even if the caller misses its deadline, so the test can report the failure.
+        let result = received.recv_timeout(Duration::from_secs(21));
+        std::fs::remove_file(t.db.join("hold-fetch-mid")).unwrap();
+        result.expect("Sync now must return while the round's file transfer remains held")
+    });
+    assert_eq!(first["round"], second["round"]);
+    assert_eq!(first["round"]["complete"], true);
+    assert_eq!(first["round"]["contacts"][peer_id(&t.db)], "answered");
+    assert_eq!(first["round"]["pending_shares"], json!(["fam"]));
+    wait("the file to finish after the hold is released", 120, || {
+        t.fb.join("video.bin").exists() && call(t.b(), "status", json!({}))["transfer"].is_null()
+    });
+    close(t);
+}
+
+#[test]
 fn the_sender_sees_the_other_device_fetching_through_the_windows_it_serves() {
     // B's summary says nothing of its fetch, so only what A serves can say it.
     let (t, _) = held_fetch(&[], &["no-summary-fetching"]);

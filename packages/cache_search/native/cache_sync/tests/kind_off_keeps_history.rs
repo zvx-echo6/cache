@@ -112,7 +112,24 @@ fn share_remove_without_keep_history_deletes_index_and_seen() {
     let (index, seen) = (da.join("index").join(format!("{id}.json")), da.join("index").join(format!("{id}.seen.json")));
     call(&a, "sync_now", json!({}));
     wait("the index and seen files", 30, || index.exists() && seen.exists());
-    call(&a, "share_remove", json!({"id": id}));
+    let hold = da.join("hold-rescan");
+    std::fs::write(&hold, b"").unwrap();
+    std::fs::write(fa.join("new.txt"), "the stale scan would write the index again").unwrap();
+    std::thread::scope(|threads| {
+        struct ReleaseScan<'a>(&'a Path);
+        impl Drop for ReleaseScan<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let release = ReleaseScan(&hold);
+        let scan = threads.spawn(|| call(&a, "test_round", json!({})));
+        wait("the rescan to reach its index write", 10, || da.join("hold-rescan.held").exists());
+        call(&a, "share_remove", json!({"id": id}));
+        assert!(!index.exists() && !seen.exists());
+        drop(release);
+        scan.join().unwrap();
+    });
     assert!(!index.exists() && !seen.exists());
     a.close();
 }

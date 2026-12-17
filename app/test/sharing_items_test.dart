@@ -26,6 +26,7 @@ class _AdmissionSync extends FakeSync {
   Completer<void>? admission;
   Object? syncError;
   void Function()? onSync;
+  Map<String, dynamic> syncReply = const {'ok': true};
   int requests = 0;
 
   @override
@@ -38,9 +39,13 @@ class _AdmissionSync extends FakeSync {
     if (failure != null) throw failure;
     onSync?.call();
     await super.call(method, args);
-    return {'ok': true}; // Request admission, never an authenticated completion receipt.
+    return syncReply;
   }
 }
+
+Map<String, dynamic> _round(Map<String, String> contacts, {bool complete = true, List<String> pending = const []}) => {
+  'round': {'contacts': contacts, 'complete': complete, 'pending_shares': pending},
+};
 
 /// Sharing on a fake engine in a temp folder, with Library (ZIMs and libraries), Models and Notebooks (one private).
 class _Rig {
@@ -595,7 +600,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Something to fetch from the other device: the existing line.
-    r.sync.shares.first['pending_files'] = 2;
+    r.sync.syncReply = _round({'p1': 'answered'}, pending: ['models']);
     await tester.runAsync(s.refresh);
     await tester.pump();
     await tapAndRead(find.byKey(const ValueKey('device-sync')));
@@ -638,9 +643,9 @@ void main() {
     expect(result(peer: 'p2'), 'Sync requested', reason: 'a link with no mode counts as match');
 
     r.sync.shares.first.remove('with');
-    r.sync.shares.first['pending_files'] = 1;
     await s.refresh();
-    expect(result(peer: 'p1'), 'Syncing', reason: 'no list: every linked device');
+    expect(s.syncResult(peer: 'p1', reply: _round({'p1': 'answered'}, pending: ['models']), working: 'Syncing'), 'Syncing',
+        reason: 'no list: every linked device');
     s.dispose();
     await r.dir.delete(recursive: true);
   });
@@ -683,7 +688,7 @@ void main() {
     s.dispose();
     await r.dir.delete(recursive: true);
   });
-  test('Sync now result: a device fetching a folder in scope from this one is working; nothing fetching, or a folder out of scope, is Sync requested', () async {
+  test('Sync now uses pending work from the receipt for shared folders in scope', () async {
     final r = await _rig();
     final s = r.make();
     await s.setUp();
@@ -694,32 +699,19 @@ void main() {
     await s.refresh();
     const shared = 'models';
     expect(s.shares.map((e) => e['id']), containsAll(['models', 'library']));
-    String result({Iterable<String>? shareIds, String? peer}) => s.syncResult(shareIds: shareIds, peer: peer, working: 'Syncing');
-    expect(result(), 'Sync requested', reason: 'no device is fetching');
-
-    // (a) a device fetching a shared folder: working, with no pending file or transfer here.
-    r.sync.peers.first['fetching'] = {'share': shared, 'size': 100, 'done': 10};
-    await s.refresh();
-    expect(result(), 'Syncing');
-    expect(result(shareIds: [shared]), 'Syncing');
-    expect(result(peer: 'p1'), 'Syncing');
-
-    // (c) a folder outside shareIds, and a folder the app always shares, are not what the person shared.
-    r.sync.peers.first['fetching'] = {'share': shared, 'size': 100, 'done': 10};
-    await s.refresh();
-    expect(result(shareIds: ['library']), 'Sync requested', reason: 'the folder being fetched is not one of shareIds');
+    String result(List<String> pending, {Iterable<String>? shareIds, String? peer}) => s.syncResult(
+      reply: _round({if (peer != 'p2') 'p1': 'answered', if (peer != 'p1') 'p2': 'answered'}, pending: pending),
+      shareIds: shareIds, peer: peer, working: 'Syncing',
+    );
+    expect(result([]), 'Up to date');
+    expect(result([shared]), 'Syncing');
+    expect(result([shared], shareIds: [shared]), 'Syncing');
+    expect(result([shared], peer: 'p1'), 'Syncing');
+    expect(result([shared], shareIds: ['library']), 'Up to date');
     r.sync.shares.add({'id': 'indexes', 'name': 'Search indexes', 'path': '/support/shared-indexes', 'with': null});
-    r.sync.peers.first['fetching'] = {'share': 'indexes', 'size': 100, 'done': 10};
     await s.refresh();
-    expect(result(), 'Sync requested', reason: 'an always-shared folder does not count');
-    r.sync.peers.first['fetching'] = {'share': 'elsewhere', 'size': 100, 'done': 10};
-    await s.refresh();
-    expect(result(), 'Sync requested', reason: 'a folder this device does not share does not count');
-
-    // (d) asking about p2 while p1 is the one fetching.
-    r.sync.peers.first['fetching'] = {'share': shared, 'size': 100, 'done': 10};
-    await s.refresh();
-    expect(result(peer: 'p2'), 'Sync requested', reason: 'another device is fetching, not this one');
+    expect(result(['indexes']), 'Up to date', reason: 'an always-shared folder does not count');
+    expect(result(['elsewhere']), 'Up to date');
     s.dispose();
     await r.dir.delete(recursive: true);
   });
@@ -732,22 +724,19 @@ void main() {
     final seen = DateTime.now().millisecondsSinceEpoch;
     r.sync.peers.addAll([
       {'id': 'p1', 'name': 'Desk', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'connected', 'live': true, 'last_seen': seen},
-      {'id': 'p2', 'name': 'Shed', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'unreachable', 'last_seen': seen - 60000},
+      {'id': 'p2', 'name': 'Shed', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'checking', 'last_seen': seen - 60000},
     ]);
     await s.refresh();
 
-    expect(s.syncResult(working: 'Syncing'), '1 device not reachable', reason: 'a reachable current peer does not hide another peer that failed this round');
-
-    r.sync.peers[1]['connection_state'] = 'connected';
-    r.sync.peers[1]['live'] = true;
-    r.sync.peers[1]['last_seen'] = seen + 1;
-    await s.refresh();
-    expect(s.syncResult(working: 'Syncing'), 'Up to date', reason: 'every asked device replied and nothing remains');
-
-    r.sync.peers[0]['connection_state'] = 'unreachable';
-    r.sync.peers[1]['connection_state'] = 'unreachable';
-    await s.refresh();
-    expect(s.syncResult(working: 'Syncing'), '2 devices not reachable');
+    String result(Map<String, String> contacts, {bool complete = true, List<String> pending = const []}) =>
+        s.syncResult(reply: _round(contacts, complete: complete, pending: pending), working: 'Syncing');
+    expect(result({'p1': 'answered', 'p2': 'failed'}), '1 device not reachable',
+        reason: 'the receipt records the failure while the card is still checking');
+    expect(result({'p1': 'answered', 'p2': 'answered'}), 'Up to date');
+    expect(result({'p1': 'failed', 'p2': 'skipped'}), '2 devices not reachable');
+    expect(result({'p1': 'failed', 'p2': 'pending'}, complete: false), 'Sync requested · 1 device not reachable');
+    expect(result({'p1': 'answered', 'p2': 'pending'}, complete: false), 'Sync requested');
+    expect(result({'p1': 'answered', 'p2': 'failed'}, pending: ['models']), 'Syncing · 1 device not reachable');
 
     s.dispose();
     await r.dir.delete(recursive: true);
@@ -765,7 +754,8 @@ void main() {
     ]);
     await s.refresh();
 
-    expect(s.syncResult(shareIds: ['models'], working: 'Syncing'), '1 device not reachable');
+    expect(s.syncResult(shareIds: ['models'], reply: _round({'p1': 'answered', 'p2': 'failed'}), working: 'Syncing'),
+        '1 device not reachable');
 
     s.dispose();
     await r.dir.delete(recursive: true);
@@ -782,7 +772,7 @@ void main() {
     final seen = DateTime.now().millisecondsSinceEpoch - 1000;
     r.sync.peers.add({'id': 'p1', 'name': 'Desk', 'linked': 1,
       'last_seen': seen, 'via': 'bluetooth', 'live': true,
-      'connection_state': 'connected', 'error': 'old work error'});
+      'connection_state': 'connected'});
     await tester.runAsync(s.refresh);
     await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.light), home: SharingPage(sharing: s)));
     await tester.pump();
@@ -794,13 +784,15 @@ void main() {
     expect(find.text('Sync requested'), findsNothing);
     expect(find.text('Up to date'), findsNothing);
     expect(tester.widget<TextButton>(find.byKey(const ValueKey('sync-all'))).onPressed, isNull);
+    expect(tester.widgetList<Switch>(find.byType(Switch)).any((switchWidget) => switchWidget.onChanged != null), isTrue,
+        reason: 'waiting for a sync result leaves the Sharing page controls available');
     r.sync.admission!.complete();
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
     await tester.pump();
     expect(find.text('Sync requested'), findsOneWidget);
     expect(find.text('Up to date'), findsNothing);
     expect(r.sync.peers.single['last_seen'], seen, reason: 'admission supplied no fresh contact');
-    expect(find.textContaining('Bluetooth'), findsOneWidget, reason: 'a healthy alternate remains visible despite an old work error');
+    expect(find.textContaining('Bluetooth'), findsOneWidget);
     expect(find.textContaining('Not reachable'), findsNothing);
     expect(r.calls('sync_now').single, isEmpty);
     await tester.pumpWidget(const SizedBox());

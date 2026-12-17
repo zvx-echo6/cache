@@ -597,6 +597,15 @@ struct Share {
     id: String,
     name: String,
     path: PathBuf,
+    /// Clones from a round stop being current if this folder is removed, added again, or re-pointed.
+    #[serde(skip)]
+    generation: Arc<()>,
+}
+
+impl Share {
+    fn new(id: String, name: String, path: PathBuf) -> Self {
+        Self { id, name, path, generation: Arc::new(()) }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -749,6 +758,9 @@ struct RemoteIndex {
     /// asks for the list (`cache.entries`). Older versions do not say, and are not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entries_v: Option<String>,
+    /// Summaries we received but could not expand over this link. Local round information, never sent to a peer.
+    #[serde(skip)]
+    held_shares: Vec<String>,
 }
 
 /// What a device says of the file it is fetching at the moment: no path, only the folder and the progress.
@@ -873,6 +885,18 @@ impl Scope {
         self.peer.as_deref().map(|p| p == id).unwrap_or(true) && self.peers.as_ref().map(|l| l.iter().any(|p| p == id)).unwrap_or(true)
     }
 
+    fn covers(&self, requested: &Self) -> bool {
+        let peers = match &requested.peer {
+            Some(peer) => self.has_peer(peer),
+            None => self.peer.is_none() && self.peers.is_none(),
+        };
+        let shares = match &requested.shares {
+            Some(shares) => shares.iter().all(|id| self.has_share(id)),
+            None => self.shares.is_none(),
+        };
+        peers && shares && (self.paths.is_none() || self.paths == requested.paths)
+    }
+
     /// A round of the loop that asked at least one device counts as a round; one that only rescanned does not.
     fn counts(&self) -> bool {
         self.whole() || (self.peer.is_none() && self.shares.is_none() && self.paths.is_none() && self.peers.as_ref().is_some_and(|l| !l.is_empty()))
@@ -890,6 +914,8 @@ impl Scope {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all="snake_case")]
 enum ConnectionState { #[default] Idle, Checking, Connected, Unreachable }
+
+mod sync_request;
 
 tokio::task_local! { static CONTACT_EPOCH: Arc<()>; static CONTACT_PEER_EPOCH:Arc<()>; }
 
@@ -992,6 +1018,7 @@ struct Inner {
     /// Hashes being fetched or about to be: kept from garbage collection so an interrupted transfer resumes.
     wanted: Arc<Mutex<HashSet<Hash>>>,
     wake: Notify,
+    wake_sync: Notify,
     /// The round interval, and when each asking device last woke a round: a device that asks may have changes, so a round comes
     /// soon, but at most once per interval per device (two idle devices asking each other must not keep each other awake).
     every: Duration,
@@ -1008,6 +1035,7 @@ struct Inner {
     relay_for_others: AtomicBool,
     reserve: AtomicU64,
     round: tokio::sync::Mutex<()>,
+    round_reports: Mutex<sync_request::Reports>,
     stop: AtomicBool,
     /// A rescan left a file that was still being written: the next round comes after [`SETTLE`], not the full interval.
     settle_again: Arc<AtomicBool>,
@@ -1708,6 +1736,7 @@ impl Inner {
                     // If it cannot be written the re-point fails with nothing changed.
                     std::fs::create_dir_all(self.dir.join("index"))?;
                     std::fs::write(self.moved_path(id), path.to_string_lossy().as_bytes())?;
+                    x.generation = Arc::new(());
                 }
                 x.path = path.clone();
                 share_name = x.name.clone();
@@ -1715,7 +1744,7 @@ impl Inner {
                 existed = false;
                 moved = false;
                 share_name = name.clone();
-                sv.shares.push(Share { id: id.to_string(), name, path: path.clone() });
+                sv.shares.push(Share::new(id.to_string(), name, path.clone()));
             }
         }
         if moved {
@@ -1825,14 +1854,20 @@ impl Inner {
 
     /// The only writer of the index, and so the one place that counts changes: every entry that differs from the saved one
     /// takes the folder's next counter, and an entry gone from the index starts a new epoch ([`delta::stamp`]).
-    fn store_index(&self, share: &str, idx: &Index, seen: &Seen) -> Result<()> {
-        let old = self.load_index(share);
+    fn store_index(&self, share: &Share, idx: &Index, seen: &Seen) -> Result<()> {
+        // Serialize the membership check and both writes with removal, without holding a lock while scanning or transferring.
+        let saved = self.saved.lock().unwrap();
+        if !saved.shares.iter().any(|s| s.id == share.id && Arc::ptr_eq(&s.generation, &share.generation)) {
+            return Ok(());
+        }
+        let old = self.load_index(&share.id);
         let stamped = delta::stamp(&old, idx);
-        write_json(&self.index_path(share), &stamped)?;
-        write_json(&self.seen_path(share), seen)?;
+        write_json(&self.index_path(&share.id), &stamped)?;
+        write_json(&self.seen_path(&share.id), seen)?;
+        drop(saved);
         if (stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter) {
             // Never blocks or fails the write: the linked devices are told by a task of their own.
-            self.notice_dirty.lock().unwrap().insert(share.to_string());
+            self.notice_dirty.lock().unwrap().insert(share.id.clone());
             self.notice_wake.notify_one();
         }
         Ok(())
@@ -1877,7 +1912,7 @@ impl Inner {
         let m = std::fs::metadata(full)?;
         seen.insert(path.to_string(), (m.len(), mtime_ms(&m)));
         idx.files.insert(path.to_string(), entry);
-        self.store_index(&sh.id, &idx, &seen)?;
+        self.store_index(sh, &idx, &seen)?;
         self.unmark_writing(&sh.id, path)
     }
 
@@ -1964,7 +1999,7 @@ impl Inner {
                     let mut seen = self.load_seen(&sh.id);
                     idx.files.remove(&path);
                     seen.remove(&path);
-                    let _ = self.store_index(&sh.id, &idx, &seen);
+                    let _ = self.store_index(sh, &idx, &seen);
                 }
                 self.note(format!("{}: {path} was cut off while being written; it comes again with the next sync", sh.name));
             }
@@ -2049,7 +2084,7 @@ impl Inner {
     }
 
     /// Brings a shared folder's index up to date with what is on disk: new and changed files are hashed (and referenced by the
-    /// store, not copied), vanished files become deletes. Returns whether anything changed.
+    /// store, not copied), vanished files become deletes. Returns whether the scan finished with no files held back.
     async fn rescan(&self, share: &Share) -> Result<bool> {
         let mut idx = self.load_index(&share.id);
         let mut seen = self.load_seen(&share.id);
@@ -2066,7 +2101,7 @@ impl Inner {
         // Stored at once, and only then no longer held back from what is offered ([`Inner::offered_with`]): until the index without
         // them is on disk, an answer to another device reads the one with them, and must still leave them out.
         if refetched {
-            self.store_index(&share.id, &idx, &seen)?;
+            self.store_index(share, &idx, &seen)?;
         }
         if !again.is_empty() {
             let mut refetch = self.refetch.lock().unwrap();
@@ -2107,7 +2142,6 @@ impl Inner {
                 let _ = std::fs::remove_file(self.dir.join("hold-rescan.held"));
             }
         }
-        let mut changed = refetched;
         // What an earlier version listed under a path that never syncs now is forgotten, not marked deleted: a delete would go to
         // the other devices and remove their own copies.
         let forget: Vec<String> = idx.files.keys().filter(|p| excluded(self.skip(&share.id), p)).cloned().collect();
@@ -2115,7 +2149,6 @@ impl Inner {
             idx.files.remove(&p);
             seen.remove(&p);
             let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
-            changed = true;
         }
         // Whether this scan holds back a file as still being written: then its deletes wait too (below).
         let mut unsettled = false;
@@ -2171,7 +2204,6 @@ impl Inner {
             };
             if let Some(e) = entry {
                 idx.files.insert(rel.clone(), e);
-                changed = true;
             }
             seen.insert(rel, key);
         }
@@ -2193,7 +2225,6 @@ impl Inner {
                 idx.files.remove(&p);
                 seen.remove(&p);
                 let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
-                changed = true;
                 continue;
             }
             let old = idx.files[&p].clone();
@@ -2210,13 +2241,10 @@ impl Inner {
             idx.files.insert(p.clone(), old.next(&self.me, now_ms(), old.hash.clone(), old.size, true));
             seen.remove(&p);
             let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
-            changed = true;
         }
-        self.store_index(&share.id, &idx, &seen)?;
+        self.store_index(share, &idx, &seen)?;
         // Files this device stopped offering because it could not read them come back once they can be read.
-        if self.recheck_unreadable().await {
-            changed = true;
-        }
+        self.recheck_unreadable().await;
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
         if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
             let _ = std::fs::remove_file(self.moved_path(&share.id));
@@ -2231,7 +2259,7 @@ impl Inner {
             // Look again soon rather than at the next full interval.
             self.settle_again.store(true, Ordering::Relaxed);
         }
-        Ok(changed)
+        Ok(complete && !unsettled)
     }
 
     /// This device's file list as `peer` gets it: only the shares kept with it ([`Config::with`]), with this device's copy of
@@ -2272,6 +2300,7 @@ impl Inner {
             summary: true,
             fetching: None,
             entries_v: Some(self.entries_version()),
+            held_shares: Vec::new(),
         };
         if !full {
             out.fetching = self.run.lock().unwrap().transfer.as_ref().map(|t| Fetching { share: t.share_id.clone(), size: t.size, done: t.done });
@@ -2425,8 +2454,13 @@ impl Inner {
 
     /// Wakes the loop for a whole round, remembering the first cause that did so (it is said when the round runs).
     fn wake_for(&self, why: &str) {
-        self.wake_why.lock().unwrap().get_or_insert_with(|| why.to_string());
-        self.wake.notify_one();
+        if why == "Sync now" {
+            // A whole round may adopt the request before the loop sees its wake. Keep that wake separate from other changes.
+            self.wake_sync.notify_one();
+        } else {
+            self.wake_why.lock().unwrap().get_or_insert_with(|| why.to_string());
+            self.wake.notify_one();
+        }
     }
 
     /// Says why a round that asks `n` devices runs (nothing when it asks none: a loop tick that only rescans is silent).
@@ -2837,6 +2871,7 @@ impl Inner {
                 }
             }
             sum.shares.retain(|x| !held_back.contains(&x.id));
+            sum.held_shares = held_back;
         }
         for f in self.mirror_files(peer, &ids) {
             let _ = std::fs::remove_file(f);
@@ -3286,24 +3321,39 @@ impl Inner {
         u64::try_from(n).ok()
     }
 
-    /// One round: rescan every shared folder, then for every linked device fetch its index and apply what is newer there.
-    async fn round(self: &Arc<Self>) {
-        self.round_with(&Scope::default()).await
+    /// Look for file work in both directions using the indexes exchanged in this round.
+    fn pending_round_shares(&self, scope: &Scope, shares: &[Share], peer: &str, remote: &RemoteIndex) -> std::collections::BTreeSet<String> {
+        shares.iter().filter(|sh| {
+            if !self.shares_with(&sh.id, peer) {
+                return false;
+            }
+            if remote.held_shares.contains(&sh.id) || remote.fetching.as_ref().is_some_and(|f| f.share == sh.id) {
+                return true;
+            }
+            let peer_index = remote.shares.iter().find(|rs| rs.id == sh.id)
+                .map(|rs| scope.narrow(&rs.index)).unwrap_or_default();
+            let ours = scope.narrow(&self.load_index(&sh.id));
+            let inputs = self.view_inputs(&sh.id);
+            let mut offered = ours.clone();
+            offered.files.retain(|path, entry| inputs.admits(path, entry));
+            let incoming = self.remote_view(&sh.id, &peer_index);
+            let needs_file_work = |action| !matches!(action, Action::Adopt { .. });
+            index::merge(&ours, &incoming).into_iter().any(needs_file_work)
+                || index::merge(&peer_index, &offered).into_iter().any(needs_file_work)
+        }).map(|sh| sh.id.clone()).collect()
     }
 
-    /// A round over what `scope` covers only (Sync now for one device, one kind or one item); the same steps as [`Inner::round`].
+    /// Scan the requested shares, exchange metadata, then apply file work. Publish the contact result before file transfers.
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
-    async fn round_with(self: &Arc<Self>, scope: &Scope) {
-        self.round_with_report(scope, None).await;
-    }
-
-    /// A sync-now round can report once peer metadata is settled, while file transfers continue in this task.
-    async fn round_with_report(self: &Arc<Self>, scope: &Scope, settled: Option<tokio::sync::oneshot::Sender<()>>) {
+    async fn round_with(self: &Arc<Self>, scope: &Scope, requested: Option<Arc<sync_request::RoundReport>>, from_loop: bool) {
+        use sync_request::Contact;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
         let _one = self.round.lock().await;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Acquired, scope.counts());
+        let active = sync_request::Active::start(&self.round_reports, scope, requested, from_loop);
+        let report = &active.report;
         if self.stop.load(Ordering::Relaxed) {
             return;
         }
@@ -3320,11 +3370,18 @@ impl Inner {
             }
         }
         let shares: Vec<Share> = all.into_iter().filter(|s| scope.has_share(&s.id)).collect();
+        let mut scan_pending = std::collections::BTreeSet::new();
         for sh in &shares {
-            if let Err(e) = self.rescan(sh).await {
-                self.note(format!("{}: {e}", sh.name));
+            match self.rescan(sh).await {
+                Ok(true) => {}
+                Ok(false) => { scan_pending.insert(sh.id.clone()); }
+                Err(e) => {
+                    self.note(format!("{}: {e}", sh.name));
+                    scan_pending.insert(sh.id.clone());
+                }
             }
         }
+        report.scanned(scan_pending);
         if !self.network.load(Ordering::Relaxed) {
             self.run.lock().unwrap().paused = Some("Sync is paused: no network it may use".into());
             #[cfg(feature="diagnostics")]
@@ -3334,9 +3391,17 @@ impl Inner {
         self.drop_unconfirmed();
         // Also lets a former device that is past its 30 days go.
         self.push_former();
+        let candidates: Vec<Peer> = self.saved.lock().unwrap().peers.iter().filter(|p| scope.has_peer(&p.id)).cloned().collect();
+        report.start(&candidates);
         // The reader of a Reticulum code starts the first round after saving the verified reply. Its authenticated request
         // confirms our waiting link in answer/answer_delta; starting this direction earlier races that save and stalls here.
-        let peers: Vec<Peer> = self.saved.lock().unwrap().peers.iter().filter(|p| scope.has_peer(&p.id) && (!p.unconfirmed || p.rns.is_none())).cloned().collect();
+        let peers: Vec<Peer> = candidates.into_iter().filter(|p| {
+            let eligible = !p.unconfirmed || p.rns.is_none();
+            if !eligible {
+                report.contact(&p.id, Contact::Skipped, Default::default());
+            }
+            eligible
+        }).collect();
         {
             // Every device this round covers has been asked as of now (the safety round counts from it).
             let (mut lc, now) = (self.last_contact.lock().unwrap(), Instant::now());
@@ -3351,13 +3416,18 @@ impl Inner {
             }
             if !self.saved.lock().unwrap().peers.iter().any(|x| x.id == p.id) {
                 // Unlinked meanwhile (a linked device's unlink of it, in this round).
+                report.contact(&p.id, Contact::Skipped, Default::default());
                 continue;
             }
             let closed = AtomicU32::new(0);
-            let Some((ticket,res))=self.fetch_current_metadata(&p.id,&closed).await else {continue;};
+            let Some((ticket,res))=self.fetch_current_metadata(&p.id,&closed).await else {
+                report.contact(&p.id, Contact::Skipped, Default::default());
+                continue;
+            };
             // Whether the other device has unlinked this one (see check_in_ended): then there is nothing more to do with it.
             let code = Some(closed.load(Ordering::Relaxed)).filter(|c| *c != 0);
             if self.check_in_ended(&p.id, code, res.is_ok()) {
+                report.contact(&p.id, Contact::Skipped, Default::default());
                 continue;
             }
             let mut asks = None;
@@ -3380,7 +3450,10 @@ impl Inner {
             }
             {
                 let mut run = self.run.lock().unwrap();
-                if !Self::ticket_current(&run,&ticket){continue;}
+                if !Self::ticket_current(&run, &ticket) {
+                    report.contact(&p.id, Contact::Skipped, Default::default());
+                    continue;
+                }
                 let st = run.peers.entry(p.id.clone()).or_default();
                 match res {
                     Ok((idx, via)) => {
@@ -3410,19 +3483,30 @@ impl Inner {
                     let _ = self.save();
                 }
             }
-            let Some((link, secrets, entries_v)) = asks else { continue };
+            let Some((link, secrets, entries_v)) = asks else {
+                report.contact(&p.id, Contact::Failed, Default::default());
+                continue;
+            };
             if let Some(l) = link {
                 self.adopt_link(&p.id, l);
             }
+            let mut metadata_failed = false;
             if let Some(d) = secrets {
                 let have = self.received.lock().unwrap().get(&p.id).map(|(x, _)| x.clone());
                 if have.as_deref() != Some(d.as_str()) {
                     match self.current_metadata_step(&ticket,self.fetch_secrets(&p.id)).await {
-                        None=>continue,
+                        None => {
+                            report.contact(&p.id, Contact::Skipped, Default::default());
+                            continue;
+                        }
                         Some(Ok(m)) => {
                             self.received.lock().unwrap().insert(p.id.clone(), (secrets_digest(&m), Some(m)));
                         }
-                        Some(Err(e)) => self.note(format!("Keys from {}: {e:#}", p.name)),
+                        Some(Err(e)) => {
+                            self.note(format!("Keys from {}: {e:#}", p.name));
+                            report.contact(&p.id, Contact::Failed, Default::default());
+                            metadata_failed = true;
+                        }
                     }
                 }
             }
@@ -3430,16 +3514,36 @@ impl Inner {
             if let Some(v) = entries_v {
                 if v != self.entries_version() && self.entries_seen.lock().unwrap().get(&p.id) != Some(&v) {
                     match self.current_metadata_step(&ticket,self.fetch_entries(&p.id)).await {
-                        None=>continue,
+                        None => {
+                            report.contact(&p.id, Contact::Skipped, Default::default());
+                            continue;
+                        }
                         Some(Ok(list)) => self.take_entries(&p.id, &p.name, list, v),
-                        Some(Err(e)) => self.note(format!("Entry points from {}: {e:#}", p.name)),
+                        Some(Err(e)) => {
+                            self.note(format!("Entry points from {}: {e:#}", p.name));
+                            report.contact(&p.id, Contact::Failed, Default::default());
+                            continue;
+                        }
                     }
                 }
             }
+            let index = {
+                let run = self.run.lock().unwrap();
+                if Self::ticket_current(&run, &ticket) {
+                    run.peers.get(&p.id).and_then(|p| p.index.clone())
+                } else {
+                    None
+                }
+            };
+            if metadata_failed {
+                continue;
+            } else if let Some(index) = index {
+                report.contact(&p.id, Contact::Answered, self.pending_round_shares(scope, &shares, &p.id, &index));
+            } else {
+                report.contact(&p.id, Contact::Skipped, Default::default());
+            }
         }
-        if let Some(settled) = settled {
-            let _ = settled.send(());
-        }
+        report.finish();
         let mut paused = None;
         for p in &peers {
             let Some(remote) = self.run.lock().unwrap().peers.get(&p.id).filter(|s| s.error.is_none()).and_then(|s| s.index.clone()) else {
@@ -3652,7 +3756,7 @@ impl Inner {
                     let mut idx = self.load_index(&sh.id);
                     let seen = self.load_seen(&sh.id);
                     idx.files.insert(path, entry);
-                    self.store_index(&sh.id, &idx, &seen)?;
+                    self.store_index(sh, &idx, &seen)?;
                 }
                 Action::Keep { path } => {
                     let mut idx = self.load_index(&sh.id);
@@ -3662,7 +3766,7 @@ impl Inner {
                         let mut keep = l.next(&self.me, now_ms().max(r.ver.at + 1), l.hash.clone(), l.size, false);
                         keep.hist.push(r.ver.clone());
                         idx.files.insert(path.clone(), keep);
-                        self.store_index(&sh.id, &idx, &seen)?;
+                        self.store_index(sh, &idx, &seen)?;
                         self.note_file(&sh.id, format!("{}: kept {path}, changed here after {} deleted it", sh.name, self.peer_name(from)));
                     }
                 }
@@ -3686,7 +3790,7 @@ impl Inner {
                         seen.remove(&path);
                         let gone = idx.files.get(&path).filter(|e| !e.deleted).map(|e| e.hash.clone());
                         idx.files.insert(path.clone(), entry);
-                        self.store_index(&sh.id, &idx, &seen)?;
+                        self.store_index(sh, &idx, &seen)?;
                         self.unmark_writing(&sh.id, &path)?;
                         self.note_file(&sh.id, format!("{}: {} deleted {path}", sh.name, self.peer_name(from)));
                         // The content that was here may live on at another path (a rename): the store reads it from there now.
@@ -4539,6 +4643,7 @@ impl SyncEngine {
             // What woke the loop: a round asked for (the first, a change, Sync now, a device that asked) covers every device; the
             // timer and a due device cover those that need a round ([`Inner::loop_scope`]).
             let mut asked_for = true;
+            let mut sync_requested = false;
             let mut first = true;
             loop {
                 if inner2.stop.load(Ordering::Relaxed) {
@@ -4547,8 +4652,17 @@ impl SyncEngine {
                 let (scope, causes, asks) = if asked_for {
                     inner2.due.lock().unwrap().clear();
                     inner2.due_why.lock().unwrap().clear();
-                    let why = inner2.wake_why.lock().unwrap().take().unwrap_or_else(|| if first { "start".into() } else { "a change here".into() });
-                    (Scope::default(), vec![why], inner2.saved.lock().unwrap().peers.len())
+                    let mut why = Vec::new();
+                    if sync_requested {
+                        why.push("Sync now".into());
+                    }
+                    if let Some(cause) = inner2.wake_why.lock().unwrap().take() {
+                        why.push(cause);
+                    }
+                    if why.is_empty() {
+                        why.push(if first { "start".into() } else { "a change here".into() });
+                    }
+                    (Scope::default(), why, inner2.saved.lock().unwrap().peers.len())
                 } else {
                     inner2.loop_scope()
                 };
@@ -4571,11 +4685,7 @@ impl SyncEngine {
                             panic!("test: a round panicked");
                         }
                     }
-                    if scope.whole() {
-                        inner3.round().await
-                    } else {
-                        inner3.round_with(&scope).await
-                    }
+                    inner3.round_with(&scope, None, true).await
                 });
                 if let Err(e) = one.await {
                     if e.is_panic() {
@@ -4589,10 +4699,19 @@ impl SyncEngine {
                 // Also never longer than the safety interval: which devices are quiet can change while the loop sleeps (a device that
                 // asks this one becomes quiet), and the safety round must not wait on a wake-up computed before that.
                 let wait = inner2.next_safety_in().map(|d| d.min(wait)).unwrap_or(wait).min(inner2.safety);
-                asked_for = tokio::select! {
-                    _ = tokio::time::sleep(wait) => false,
-                    _ = inner2.wake.notified() => true,
-                    _ = inner2.wake_due.notified() => false,
+                let timer = tokio::time::sleep(wait);
+                tokio::pin!(timer);
+                (asked_for, sync_requested) = loop {
+                    tokio::select! {
+                        _ = &mut timer => break (false, false),
+                        _ = inner2.wake.notified() => break (true, false),
+                        _ = inner2.wake_due.notified() => break (false, false),
+                        _ = inner2.wake_sync.notified() => {
+                            if inner2.round_reports.lock().unwrap().has_whole_request() {
+                                break (true, true);
+                            }
+                        }
+                    }
                 };
             }
         });
@@ -4711,6 +4830,7 @@ impl SyncEngine {
             runtime:tokio::runtime::Handle::current(),
             wanted,
             wake: Notify::new(),
+            wake_sync: Notify::new(),
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
             asked_at: Mutex::new(HashMap::new()),
             held_from: Mutex::new(HashMap::new()),
@@ -4719,6 +4839,7 @@ impl SyncEngine {
             relay_for_others: AtomicBool::new(cfg.relay_for_others),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
+            round_reports: Mutex::new(sync_request::Reports::default()),
             stop: AtomicBool::new(false),
             settle_again: Arc::default(),
             settling: Mutex::new(HashMap::new()),
@@ -4915,6 +5036,31 @@ impl SyncEngine {
         self.inner.test_round_trace.set(test_round_trace::Target { trace, endpoint, rounds: AtomicU64::new(run.rounds) }).is_ok()
     }
 
+    fn request_sync(&self, scope: &Scope, wait: Duration) -> Value {
+        let deadline = tokio::time::Instant::now() + wait;
+        let inner = &self.inner;
+        let expected: Vec<String> = inner.saved.lock().unwrap().peers.iter()
+            .filter(|p| scope.has_peer(&p.id)).map(|p| p.id.clone()).collect();
+        let report = if inner.stop.load(Ordering::Relaxed) {
+            let report = sync_request::RoundReport::new(scope.clone());
+            report.finish();
+            report
+        } else {
+            let (report, start) = inner.round_reports.lock().unwrap().request(scope);
+            if start {
+                if scope.whole() {
+                    inner.wake_for("Sync now");
+                } else {
+                    inner.say_round(&["Sync now".into()], expected.len());
+                    let (inner, scope, report) = (inner.clone(), scope.clone(), report.clone());
+                    self.rt.spawn(async move { inner.round_with(&scope, Some(report), false).await });
+                }
+            }
+            report
+        };
+        self.rt.block_on(report.reply(scope, expected, deadline))
+    }
+
     /// The whole interface: `method` with JSON `args`, a JSON answer. Errors come back as `{"error": "..."}` from the C ABI.
     pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
         // Control/drain must not observe itself: especially a stale request must not
@@ -4972,7 +5118,7 @@ impl SyncEngine {
                 if let Some(target) = inner2.test_round_trace.get() {
                     target.record(test_round_trace::Phase::Selected, test_round_trace::Cause::Manual, scope.counts());
                 }
-                self.rt.block_on(async move { inner2.round_with(&scope).await });
+                self.rt.block_on(async move { inner2.round_with(&scope, None, false).await });
                 Ok(json!({}))
             }
             #[cfg(feature = "test-hooks")]
@@ -5265,13 +5411,18 @@ impl SyncEngine {
                 // for good) all of that is deleted.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let keep = args.get("keep_history").and_then(|v| v.as_bool()).unwrap_or(false);
-                inner.saved.lock().unwrap().shares.retain(|x| x.id != id);
-                inner.save()?;
+                {
+                    let mut saved = inner.saved.lock().unwrap();
+                    saved.shares.retain(|x| x.id != id);
+                    write_saved(&inner.saved_path(), &saved)?;
+                    if !keep {
+                        let _ = std::fs::remove_file(inner.index_path(&id));
+                        let _ = std::fs::remove_file(inner.seen_path(&id));
+                    }
+                }
                 if keep {
                     return Ok(json!({"ok": true}));
                 }
-                let _ = std::fs::remove_file(inner.index_path(&id));
-                let _ = std::fs::remove_file(inner.seen_path(&id));
                 let store = inner.store.clone();
                 let prefix = format!("f/{id}/");
                 self.rt.block_on(async move {
@@ -5284,8 +5435,8 @@ impl SyncEngine {
                 Ok(json!({"ok": true}))
             }
             "sync_now" => {
-                // With no scope, a round of everything now. With one, a round of just that (one device, some shared folders,
-                // some paths in them) on its own, after any round running now: what Sync now on a device, a kind or an item does.
+                // Join an equivalent or broader round already in progress. A new request for all shares wakes the regular
+                // loop. Wait only for metadata and only until the contact deadline.
                 let list = |k: &str| -> Result<Option<Vec<String>>> {
                     match args.get(k) {
                         None | Some(Value::Null) => Ok(None),
@@ -5294,20 +5445,6 @@ impl SyncEngine {
                     }
                 };
                 let scope = Scope { peer: s("peer"), shares: list("shares")?.or_else(|| s("share").map(|x| vec![x])), paths: list("paths")?, ..Scope::default() };
-                if scope.whole() {
-                    if inner.stop.load(Ordering::Relaxed) {
-                        return Ok(json!({"ok": true}));
-                    }
-                    // Wait until peer metadata has settled so the caller can report the actual contact result. File transfers
-                    // continue in the round task after this point.
-                    let asks = inner.saved.lock().unwrap().peers.len();
-                    inner.say_round(&["Sync now".to_string()], asks);
-                    let inner2 = inner.clone();
-                    let (settled, result) = tokio::sync::oneshot::channel();
-                    self.rt.spawn(async move { inner2.round_with_report(&scope, Some(settled)).await });
-                    let _ = self.rt.block_on(result);
-                    return Ok(json!({"ok": true}));
-                }
                 {
                     let sv = inner.saved.lock().unwrap();
                     if let Some(p) = &scope.peer {
@@ -5321,16 +5458,7 @@ impl SyncEngine {
                         }
                     }
                 }
-                if inner.stop.load(Ordering::Relaxed) {
-                    return Ok(json!({"ok": true}));
-                }
-                let asks = if scope.peer.is_some() { 1 } else { inner.saved.lock().unwrap().peers.len() };
-                inner.say_round(&["Sync now".to_string()], asks);
-                let inner2 = inner.clone();
-                let (settled, result) = tokio::sync::oneshot::channel();
-                self.rt.spawn(async move { inner2.round_with_report(&scope, Some(settled)).await });
-                let _ = self.rt.block_on(result);
-                Ok(json!({"ok": true}))
+                Ok(self.request_sync(&scope, sync_request::WAIT))
             }
             "set_off" => {
                 // What this device has switched off in a share from now on (null or []: nothing). Deletes made here under paths
