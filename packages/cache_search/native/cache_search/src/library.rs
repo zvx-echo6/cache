@@ -761,7 +761,9 @@ pub fn open_library(path: &Path, index_dir: Option<PathBuf>, settings: Option<&V
     let indexes_dir = path.parent().map(|parent| parent.join(idxsnap::PUBLISHED_KEYWORDS)).filter(|dir| dir.is_dir());
     if let Some(root) = &indexes_dir {
         let sid = idxsnap::library_source_id(&settings.library_id, settings.version.as_deref());
-        snap.open_bundled(root, &sid)?;
+        // A device can receive the shard before all of its keyword files.
+        // Retain vector access while the existing snapshot refresh retries.
+        let _ = snap.open_bundled(root, &sid);
     }
     let shard = Arc::new(ShardCell::new(Arc::new(shard), vector));
     entry.register(&shard);
@@ -1165,6 +1167,9 @@ impl LibSlot {
     /// keyword index to be behind. Cheap: counts only, so a removal and an addition of the same number of points between two looks
     /// is not seen until the next change.
     pub fn keyword_pending(&self) -> Option<bool> {
+        if self.keyword_wanted() && self.waiting_for_bundled_keywords() {
+            return Some(true);
+        }
         if !idxsnap::appendable_library(&self.path) {
             return None;
         }
@@ -1181,7 +1186,16 @@ impl LibSlot {
 
     /// State of the index in `index_dir` alone.
     pub fn legacy_state(&self) -> IndexState {
+        if self.waiting_for_bundled_keywords() {
+            return IndexState::Missing;
+        }
         index::index_state_for(self.index_dir.as_deref(), &libindex::source_key(self.id()), index::LIB_INDEX_FORMAT)
+    }
+
+    fn waiting_for_bundled_keywords(&self) -> bool {
+        self.snap.ready().is_none() && self.path.parent().is_some_and(|dir| {
+            self.indexes_dir.as_ref().is_some_and(|root| *root == dir.join(idxsnap::PUBLISHED_KEYWORDS))
+        })
     }
 
     /// The opened device index if (and only if) it is `done`: the snapshot when one is in use, else the one in `index_dir`.
@@ -1208,7 +1222,7 @@ impl LibSlot {
     pub fn keyword_source(&mut self) -> &'static str {
         match self.settings.keyword_index.as_str() {
             "off" => "none",
-            "auto" if self.own_scoring => "own",
+            "auto" if self.own_scoring && !self.waiting_for_bundled_keywords() => "own",
             _ => match self.device_index() {
                 Ok(Some(_)) => "device",
                 _ => "none",

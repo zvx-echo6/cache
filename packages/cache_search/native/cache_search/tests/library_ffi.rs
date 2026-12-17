@@ -1184,6 +1184,31 @@ fn set_sources_reopens_a_published_version_at_the_same_path() {
 }
 
 #[test]
+fn a_partial_bundled_keyword_snapshot_keeps_vector_search_available() {
+    let tmp = TempDir::new("incomplete-bundled-keywords");
+    let shard = tmp.0.join("shard");
+    build_shard(&shard);
+    let indexes = tmp.0.join("published-keywords");
+    std::fs::create_dir(&indexes).unwrap();
+    let settings = settings(default_leave_out(), true);
+    let h = open(&shard, Some(settings.clone()));
+    let source = &status(h)["sources"][0];
+    assert!(source["error"].is_null(), "{source}");
+    assert_eq!(source["docs"], TOTAL);
+    assert_eq!(source["indexed"], false);
+    assert_eq!(source["keyword_pending"], true);
+    let result = search(h, &random_vec(500), MODEL, 3, 0);
+    assert_eq!(result["vector_sources"], json!(["t"]));
+    assert_eq!(addrs(&result)[0], "lib:t/500");
+    let result = run_job("index_library", json!({"library_path": shard, "indexes_dir": indexes, "settings": settings, "heap_mb": 50}));
+    assert_eq!(result["state"], "done", "{result}");
+    let done = until_snapshot(h);
+    assert_eq!(done["keyword_source"], "device");
+    assert!(done["keyword_pending"].is_null());
+    unsafe { cs_close(h) };
+}
+
+#[test]
 fn closing_the_handle_while_a_library_is_still_opening_is_safe() {
     let f = shared();
     for _ in 0..3 {
