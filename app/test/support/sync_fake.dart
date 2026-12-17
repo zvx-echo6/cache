@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +22,9 @@ class FakeSync implements SyncCoreLike {
 
   /// When set, `link` fails with it (as the engine does).
   Object? linkError;
+
+  /// When set, `link` waits for it before answering (a slow link); a test completes it to answer late.
+  Completer<void>? linkGate;
 
   /// The code `link_code` answers (a test of the QR gives a real-sized one).
   String codeOverride = 'CACHE-7KQF-M2XD-P4WN-R7TA-H3JC-V6YB-Q5LE-W2FS-ZQ';
@@ -159,6 +164,7 @@ class FakeSync implements SyncCoreLike {
       case 'link_code':
         return {'code': codeOverride, 'valid_secs': 900};
       case 'link':
+        if (linkGate != null) await linkGate!.future;
         if (linkError != null) throw linkError!;
         peers.removeWhere((p) => p['id'] == 'peer1');
         // As the engine makes a link: Off, waiting for the answer.

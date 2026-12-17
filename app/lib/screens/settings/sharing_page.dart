@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -20,19 +22,25 @@ import 'link_scan_screen.dart';
 import 'settings_link_pages.dart';
 import 'widgets.dart';
 import 'internal_acceptance_page.dart';
-import '../../update/update_ui.dart' show updateCacheSnackAction;
+import '../../update/update_ui.dart' show updateCacheAction, updateCacheSnackAction;
 import '../../platform/device_lock.dart';
 import '../../platform/fresh_auth.dart';
 import '../../platform/owner_check.dart';
 
+/// The longest the page waits for a link to the other device (the engine's own steps add up to about a minute).
+const kLinkWait = Duration(seconds: 75);
+
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword, this.linkTimeout = kLinkWait});
 
   /// The owner check before an unlink (see [SharingDevicePage]); null: the groups' own, else the phone's screen lock or, in a browser,
   /// the server's sign-in password. Tests give theirs.
   final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
   final Future<FreshAuthAnswer> Function(String password)? serverPassword;
+
+  /// How long a typed, pasted or scanned code is waited on before the page says the other device did not answer.
+  final Duration linkTimeout;
 
   /// The groups this device is in (the Groups section and their screens); null where the app has none (tests).
   final GroupsEnv? groups;
@@ -112,6 +120,15 @@ class _SharingPageState extends State<SharingPage> {
   bool _busy = false;
   bool _incomingOpen = false;
 
+  /// A code is being linked now (the page shows "Linking…" and Cancel), and why the last link failed (shown until dismissed).
+  bool _linking = false;
+  String? _linkError;
+  bool _linkNewer = false;
+  String? _linkCode;
+
+  /// Cancel, leaving the page or a new link moves this on, so a late answer is ignored.
+  int _linkAttempt = 0;
+
   /// The new-device message was on screen: it is told once, so leaving the page marks it shown.
   bool _sawNewDevice = false;
 
@@ -126,6 +143,7 @@ class _SharingPageState extends State<SharingPage> {
 
   @override
   void dispose() {
+    _linkAttempt++;
     _inbox.pageOpen = false;
     _inbox.take(); // a link still waiting (sharing never started) is dropped, not shown later out of the blue
     _inbox.removeListener(_incomingSoon);
@@ -309,14 +327,88 @@ class _SharingPageState extends State<SharingPage> {
     } on BadLinkCode {
       // said below, with the same messages as before
     }
-    String? linked;
-    await _run(() async {
-      // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
-      final r = await s.link(_checked(linkCodeFrom(code)));
-      if (mounted) say(context, 'Linked with ${r.name}');
-      if (r.peer.isNotEmpty) linked = r.peer;
+    await _link(code);
+  }
+
+  /// Links [code] with a visible wait: "Linking…" and Cancel while it goes, the reason on the page if it fails. The engine's link
+  /// cannot be stopped, so Cancel and the timeout stop waiting and a late answer is ignored.
+  Future<void> _link(String code) async {
+    if (_busy) return;
+    final attempt = ++_linkAttempt;
+    setState(() {
+      _busy = true;
+      _linking = true;
+      _linkError = null;
+      _linkNewer = false;
+      _linkCode = code;
     });
-    if (linked != null) await _ask(linked!);
+    String? linked;
+    String? failed;
+    var newer = false;
+    try {
+      // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
+      final r = await s.link(_checked(linkCodeFrom(code))).timeout(widget.linkTimeout);
+      if (attempt != _linkAttempt || !mounted) return;
+      say(context, 'Linked with ${r.name}');
+      if (r.peer.isNotEmpty) linked = r.peer;
+    } on TimeoutException {
+      failed = "The other device didn't answer. Check that it's on and connected, then try again.";
+    } catch (e) {
+      // The engine names a code from a newer Cache by its kind, never by its text.
+      newer = e is CacheSearchException && e.code == kNewerCodeKind || e is BadLinkCode && e.newer;
+      failed = newer ? kNewerCode : '$e';
+    }
+    if (attempt != _linkAttempt || !mounted) return;
+    setState(() {
+      _busy = false;
+      _linking = false;
+      _linkError = failed;
+      _linkNewer = newer;
+    });
+    _incomingSoon();
+    if (linked != null) await _ask(linked);
+  }
+
+  /// Cancel while linking: stops waiting and puts the page back to normal.
+  void _cancelLink() {
+    _linkAttempt++;
+    setState(() {
+      _busy = false;
+      _linking = false;
+      _linkError = null;
+      _linkNewer = false;
+    });
+    _incomingSoon();
+  }
+
+  Widget _linkStatus() {
+    if (_linking) {
+      return Row(
+        key: const ValueKey('linking'),
+        children: [
+          const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 12),
+          const Expanded(child: Text('Linking…')),
+          TextButton(key: const ValueKey('link-cancel'), onPressed: _cancelLink, child: const Text('Cancel')),
+        ],
+      );
+    }
+    final code = _linkCode;
+    final update = _linkNewer ? updateCacheAction(context) : null;
+    return Column(
+      key: const ValueKey('link-error'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(_linkError ?? ''),
+        Wrap(
+          children: [
+            if (update != null) TextButton(key: const ValueKey('link-update'), onPressed: update, child: const Text('Update Cache')),
+            if (code != null) TextButton(key: const ValueKey('link-retry'), onPressed: () => _link(code), child: const Text('Try again')),
+            TextButton(key: const ValueKey('link-dismiss'), onPressed: () => setState(() => _linkError = null), child: const Text('Dismiss')),
+          ],
+        ),
+      ],
+    );
   }
 
   Future<void> _rename() async {
@@ -409,6 +501,7 @@ class _SharingPageState extends State<SharingPage> {
         return SettingsPage(
           title: 'Sharing and sync',
           children: [
+            if (_linking || _linkError != null) _linkStatus(),
             if (s.newDevice) const NoteText('This is a new device: link it to your other devices again'),
             SettingsGroup(
               label: 'This device',
