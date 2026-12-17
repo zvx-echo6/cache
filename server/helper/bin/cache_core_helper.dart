@@ -171,15 +171,16 @@ Future<void> main() async {
   );
   if (sharing != null) {
     final host = sharing;
+    final notebookStore = CoreNotebookStore(
+      call: notebookRecovery.call,
+      mediaDir: Directory('${dirs.support.path}/notebook'),
+    );
     final nb = NotebookSyncHost(
       support: dirs.support,
-      store: CoreNotebookStore(
-        call: notebookRecovery.call,
-        mediaDir: Directory('${dirs.support.path}/notebook'),
-      ),
+      store: notebookStore,
       shareOn: () => host.running && host.shareOf('notebooks') != null,
       groupExchange: host.groupNotebookCall,
-      onGroupDeleteActivity: host.addNotebookActivity,
+      holdGroupDelete: notebookStore.holdIncomingDelete,
       prepareShare: host.refreshGate,
       offChanged: host.refreshOff,
       readShareVersions: () => host.call('share_file_versions', {'id': 'notebooks'}, trusted: true),

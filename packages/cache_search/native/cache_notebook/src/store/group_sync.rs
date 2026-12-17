@@ -97,10 +97,13 @@ fn remember(tx: &Connection, kind: &str, id: &str, rev: &Value, receipt: &Value)
     if receipt.is_null() {
         return Ok(());
     }
-    check_keys(receipt, &["group", "author", "at"])?;
+    check_keys(receipt, &["group", "author", "at", "restored"])?;
     str_arg(receipt, "group")?;
     str_arg(receipt, "author")?;
     receipt["at"].as_u64().ok_or_else(|| Error::bad("invalid group change clock"))?;
+    if receipt.get("restored").is_some_and(|value| value != &Value::Bool(true)) {
+        return Err(Error::bad("invalid group restoration flag"));
+    }
     tx.execute(
         "INSERT INTO group_notebook_applied VALUES(?1,?2,?3,?4)
          ON CONFLICT(kind,local_id) DO UPDATE SET rev=excluded.rev,receipt=excluded.receipt",

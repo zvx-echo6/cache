@@ -1221,7 +1221,7 @@ class _CacheAppState extends State<CacheApp> {
     shareOn: () => sharing.running && sharing.shareOf('notebooks') != null,
     onActivity: (line) => sharing.addActivity(line),
     groupExchange: plat.isWeb ? null : sharing.groupNotebookCall,
-    onGroupDeleteActivity: (line, key) => sharing.addActivity(line, recentlyDeletedKey: key),
+    holdGroupDelete: plat.isWeb ? null : notebooks.holdIncomingDelete,
     onHeldDelete: (line, key) => sharing.addActivity(line, recentlyDeletedKey: key),
     // Before notebook sync writes photos out, the engine is told which may go (nothing leaves for an entry not shared).
     prepareShare: () => sharing.refreshGate(),

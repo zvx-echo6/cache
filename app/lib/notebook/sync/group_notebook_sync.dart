@@ -5,10 +5,16 @@ import 'dart:math' show max;
 import '../notebook_model.dart';
 import '../notebook_store.dart';
 import 'group_notebook_media.dart';
-import 'group_notebook_recovery.dart';
 import 'group_notebook_state.dart';
 
 typedef GroupNotebookCall = Future<NotebookJson> Function(String operation, NotebookJson args);
+typedef HoldGroupNotebookDelete =
+    Future<DeletedNotebookBatch> Function(
+      String id, {
+      required IncomingNotebookDeleteKind kind,
+      required DeleteAttribution attribution,
+      Map<String, int>? expectedEntries,
+    });
 
 class _Scope {
   _Scope(NotebookJson json)
@@ -152,7 +158,7 @@ class GroupNotebookSync {
         try {
           final incoming = _Package(notebookJson(row));
           if (incoming.valid(scope)) {
-            await _receive(state, scope, local, incoming, identities());
+            await _receive(state, scope, local, incoming, identities(), me);
           }
         } on Object catch (e) {
           // A bad or interrupted package must not prevent the other members'
@@ -174,18 +180,32 @@ class GroupNotebookSync {
     }
   }
 
-  void _markLocal(GroupNotebookVersion version, int rev, int at, String me, String group, NotebookJson? applied) {
-    if (version.rev == rev) return;
+  void _markLocal(
+    GroupNotebookVersion version,
+    int rev,
+    int at,
+    String me,
+    String group,
+    NotebookJson? applied, {
+    GroupNotebookStamp? restoredWithBook,
+  }) {
+    final deletion = restoredWithBook ?? (version.deleted ? version.stamp : null);
+    if (version.rev == rev && deletion == null) return;
     version.rev = rev;
     version.deleted = false;
-    if (applied?['rev'] == rev) {
-      final receipt = notebookJson(applied!['receipt']);
-      final stamp = GroupNotebookStamp.decode(receipt);
-      if (stamp != null && (receipt['group'] == group || version.precedes(stamp))) version.stamp = stamp;
-    } else {
-      final time = at > 0 ? at : clock().millisecondsSinceEpoch;
-      version.stamp = GroupNotebookStamp(time, me);
+    version.holding = null;
+    final receipt = applied?['rev'] == rev ? optionalNotebookJson(applied?['receipt']) : null;
+    final stamp = GroupNotebookStamp.decode(receipt);
+    if (stamp != null && (deletion == null || deletion.compareTo(stamp) < 0)) {
+      if (receipt!['group'] == group || version.precedes(stamp)) {
+        version.stamp = stamp;
+        version.restored = receipt['restored'] == true;
+      }
+      return;
     }
+    final time = deletion == null && at > 0 ? at : clock().millisecondsSinceEpoch;
+    version.stamp = GroupNotebookStamp(max(time, (deletion?.at ?? 0) + 1), me);
+    version.restored = version.restored || deletion != null;
   }
 
   GroupNotebookBinding _bind(GroupNotebookCircleState state, _Scope scope, Notebook book, String identity) =>
@@ -214,6 +234,7 @@ class GroupNotebookSync {
     }
     version.visible = false;
     version.rev = 0;
+    version.restored = false;
   }
 
   Future<void> _capture(
@@ -245,7 +266,9 @@ class GroupNotebookSync {
         }
         continue;
       }
+      final removed = binding.definition.deleted ? binding.definition.stamp : null;
       _markLocal(binding.definition, book.rev, book.updated, me, scope.group, applied[('notebook', book.id)]);
+      final restored = binding.definition.restored ? removed : null;
       final entries = await notebooks.entries(book.id);
       final visible = _visibleEntries(scope, binding, entries).toList();
       final ids = {for (final e in entries) e.id};
@@ -254,7 +277,15 @@ class GroupNotebookSync {
       for (final entry in visible) {
         final version =
             byLocal[entry.id] ?? binding.entries.putIfAbsent(entry.id, () => GroupNotebookVersion(entry.id));
-        _markLocal(version, entry.rev, entry.updated, me, scope.group, applied[('entry', entry.id)]);
+        _markLocal(
+          version,
+          entry.rev,
+          entry.updated,
+          me,
+          scope.group,
+          applied[('entry', entry.id)],
+          restoredWithBook: restored,
+        );
         version.private = entry.private;
       }
       for (final v in binding.entries.values) {
@@ -333,7 +364,11 @@ class GroupNotebookSync {
             if (version.stamp?.author == me) {
               final data = await media[restricted]!.project(book, entry, owners);
               if (data == null) continue;
-              changes[restricted]![e.key] = {'at': version.stamp!.at, 'data': data};
+              changes[restricted]![e.key] = {
+                'at': version.stamp!.at,
+                'data': data,
+                if (version.restored) 'restored': true,
+              };
             }
             offered.add(version);
           } else if (entry == null &&
@@ -367,6 +402,7 @@ class GroupNotebookSync {
             ? {'at': definition.stamp!.at, 'deleted': true}
             : {
                 if (definition.stamp?.author == me) 'at': definition.stamp!.at,
+                if (definition.stamp?.author == me && definition.restored) 'restored': true,
                 'data': {
                   'template': book.template,
                   'def': book.def.copyWith(name: display ?? book.name).toJson(),
@@ -402,6 +438,7 @@ class GroupNotebookSync {
     GroupNotebookCircleState local,
     _Package pkg,
     Map<String, NotebookJson> ids,
+    String me,
   ) async {
     if (!scope.admits(pkg.aliases, private: pkg.restricted)) return;
     final definition = pkg.definition;
@@ -476,7 +513,7 @@ class GroupNotebookSync {
     binding.aliases.addAll(pkg.aliases);
 
     final template = notebookJson(data!['def']);
-    final mapped = _fields(binding, pkg, template, book, preferLegacyLabels: !associated);
+    GroupNotebookStamp? change;
     if (!pkg.places && (book == null || stamp != null && binding.definition.precedes(stamp))) {
       final newerEntry = pkg.entries.values
           .map(optionalNotebookJson)
@@ -485,11 +522,24 @@ class GroupNotebookSync {
           .map((row) => pkg.stamp(row['at']))
           .nonNulls
           .fold<GroupNotebookStamp?>(null, (a, b) => a == null || a.compareTo(b) < 0 ? b : a);
-      final change = stamp ?? (binding.definition.deleted ? newerEntry : null) ?? GroupNotebookStamp(0, pkg.author);
+      change = stamp ?? GroupNotebookStamp(0, pkg.author);
+      if (binding.definition.deleted && newerEntry != null && change.compareTo(newerEntry) < 0) change = newerEntry;
       if (binding.definition.deleted && !binding.definition.precedes(change)) return;
       if (book != null && book.rev != binding.definition.rev) return;
       await state.save();
       if (!await _allowed(scope, pkg)) return;
+      if (book == null && await _restoreHeld(scope, pkg, binding.definition, me, kind: 'notebook')) {
+        book = await notebooks.storedNotebook(id);
+        final live = {for (final entry in await notebooks.entries(id)) entry.id: entry.rev};
+        for (final version in binding.entries.values) {
+          version.rev = live[version.local] ?? 0;
+        }
+      }
+    }
+    final mapped = _fields(binding, pkg, template, book, preferLegacyLabels: !associated);
+    if (change != null) {
+      if (!await _allowed(scope, pkg)) return;
+      final restored = definition['restored'] == true && stamp != null;
       final result = await core('group_sync_save_notebook', {
         'expected_rev': book?.rev,
         'origin_group': scope.group,
@@ -503,12 +553,13 @@ class GroupNotebookSync {
           'map': data['map'],
           'template_ref': data['template_ref'],
         },
-        'receipt': _receipt(scope, change),
+        'receipt': _receipt(scope, change, restored: restored),
       });
       book = Notebook.fromJson(result);
       binding.definition.rev = book.rev;
       binding.definition.stamp = change;
       binding.definition.deleted = false;
+      binding.definition.restored = restored;
       binding.private = book.private;
     }
     if (book == null) return;
@@ -517,7 +568,7 @@ class GroupNotebookSync {
       final row = optionalNotebookJson(e.value);
       final rev = pkg.stamp(row?['at']);
       if (row != null && rev != null) {
-        await _receiveEntry(state, scope, local, pkg, binding, book, e.key, row, rev);
+        await _receiveEntry(state, scope, local, pkg, binding, book, e.key, row, rev, me);
       }
     }
     await state.save();
@@ -565,7 +616,42 @@ class GroupNotebookSync {
     return out;
   }
 
-  NotebookJson _receipt(_Scope scope, GroupNotebookStamp stamp) => {'group': scope.group, ...stamp.toJson()};
+  NotebookJson _receipt(_Scope scope, GroupNotebookStamp stamp, {required bool restored}) => {
+    'group': scope.group,
+    ...stamp.toJson(),
+    if (restored) 'restored': true,
+  };
+
+  /// A newer signed change can release the matching snapshot in this group.
+  /// Keep linked deletes and other groups' snapshots held.
+  Future<bool> _restoreHeld(
+    _Scope scope,
+    _Package pkg,
+    GroupNotebookVersion version,
+    String me, {
+    required String kind,
+    String? parent,
+  }) async {
+    if (!version.deleted || notebooks is! NotebookRecovery) return false;
+    final recovery = notebooks as NotebookRecovery;
+    final matches = (await recovery.listDeletedBatches()).where(
+      (batch) =>
+          batch.objectId == version.local &&
+          batch.kind == kind &&
+          batch.parentId == parent &&
+          scope.admits(pkg.aliases, private: batch.private) &&
+          (!batch.private || pkg.restricted) &&
+          switch (batch.attribution) {
+            GroupDeleteAttribution(:final groupId, :final memberId) =>
+              groupId == scope.group && memberId == version.stamp?.author,
+            null => version.stamp?.author == me,
+            _ => false,
+          },
+    );
+    if (matches.length != 1 || !await _allowed(scope, pkg)) return false;
+    await recovery.restoreDeletedBatch(matches.single.id);
+    return true;
+  }
 
   Future<void> _receiveEntry(
     GroupNotebookState state,
@@ -577,6 +663,7 @@ class GroupNotebookSync {
     String portable,
     NotebookJson row,
     GroupNotebookStamp stamp,
+    String me,
   ) async {
     var version = binding.entries[portable];
     if (version == null) {
@@ -593,7 +680,7 @@ class GroupNotebookSync {
       binding.entries[portable] = version;
     }
     if (!version.precedes(stamp)) return;
-    final entry = await notebooks.entry(version.local);
+    var entry = await notebooks.entry(version.local);
     if (entry != null &&
         (entry.notebookId != book.id ||
             entry.rev != version.rev ||
@@ -603,10 +690,11 @@ class GroupNotebookSync {
     }
     if (row['deleted'] == true) {
       if (entry != null && version.visible) {
-        await _hold(state, scope, pkg, version, stamp, GroupNotebookDeleteKind.entry, {entry.id: entry.rev});
+        await _hold(state, scope, pkg, version, stamp, IncomingNotebookDeleteKind.entry, {entry.id: entry.rev});
       } else if (entry == null && binding.definition.visible && await _allowed(scope, pkg)) {
         version.stamp = stamp;
         version.deleted = true;
+        version.restored = false;
       }
       return;
     }
@@ -638,6 +726,12 @@ class GroupNotebookSync {
       allowed: () => _allowed(scope, pkg),
     );
     if (saved == null || !await _allowed(scope, pkg)) return;
+    final restored = row['restored'] == true;
+    if (entry == null &&
+        await _restoreHeld(scope, pkg, version, me, kind: book.savedPlaces ? 'place' : 'entry', parent: book.id)) {
+      entry = await notebooks.entry(version.local);
+      if (!await _allowed(scope, pkg)) return;
+    }
     if (entry != null) {
       saved['files'] = [for (final file in entry.files) file.toJson()];
       // Privacy is a local restriction. A peer cannot clear it.
@@ -647,11 +741,12 @@ class GroupNotebookSync {
       'entry': saved,
       'expected_rev': entry?.rev,
       'origin_group': scope.group,
-      'receipt': _receipt(scope, stamp),
+      'receipt': _receipt(scope, stamp, restored: restored),
     });
     version.rev = result['rev'] as int;
     version.stamp = stamp;
     version.deleted = false;
+    version.restored = restored;
     version.private = saved['private'] == true;
     version.visible = true;
   }
@@ -676,7 +771,7 @@ class GroupNotebookSync {
       local.conflicts.add('definition-delete:${binding.uuid}');
       return;
     }
-    await _hold(state, scope, pkg, binding.definition, stamp, GroupNotebookDeleteKind.notebook, {
+    await _hold(state, scope, pkg, binding.definition, stamp, IncomingNotebookDeleteKind.notebook, {
       for (final entry in entries) entry.id: entry.rev,
     });
   }
@@ -687,7 +782,7 @@ class GroupNotebookSync {
     _Package pkg,
     GroupNotebookVersion version,
     GroupNotebookStamp stamp,
-    GroupNotebookDeleteKind kind,
+    IncomingNotebookDeleteKind kind,
     Map<String, int> expected,
   ) async {
     final hold = holdDelete;
@@ -699,16 +794,20 @@ class GroupNotebookSync {
       return;
     }
     final batch = await hold(
-      GroupNotebookDelete(
-        id: version.local,
-        kind: kind,
-        expectedEntries: expected,
-        attribution: (memberId: pkg.author, memberName: pkg.memberName, groupId: scope.group, groupName: pkg.groupName),
+      version.local,
+      kind: kind,
+      expectedEntries: expected,
+      attribution: GroupDeleteAttribution(
+        memberId: pkg.author,
+        memberName: pkg.memberName,
+        groupId: scope.group,
+        groupName: pkg.groupName,
       ),
     );
     version.holding = null;
     version.stamp = stamp;
     version.deleted = true;
+    version.restored = false;
     version.rev = 0;
     version.visible = false;
     await notebooks.reload();

@@ -7,7 +7,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../lib/notebook/notebook_model.dart';
-import '../lib/notebook/sync/group_notebook_recovery.dart';
+import '../lib/notebook/notebook_store.dart';
 import 'support/group_notebook_fixture.dart';
 
 void main() {
@@ -151,8 +151,14 @@ void main() {
     b.recoveryAvailable = true;
     await b.pass();
     expect(b.entries.containsKey(first.id), isFalse);
-    expect(b.held.single.kind, GroupNotebookDeleteKind.entry);
-    expect(b.held.single.attribution, (memberId: 'a', memberName: 'A', groupId: 'family', groupName: 'Family'));
+    expect(b.held.single.kind, IncomingNotebookDeleteKind.entry);
+    expect(b.held.single.attribution.toJson(), {
+      'type': 'group',
+      'member_id': 'a',
+      'member_name': 'A',
+      'group_id': 'family',
+      'group_name': 'Family',
+    });
     expect(b.held.single.expectedEntries.keys, [first.id]);
     a.advance(500);
     a.entries.remove(second.id);
@@ -160,14 +166,15 @@ void main() {
     final replacement = a.book('Camp');
     await a.pass();
     await b.pass();
-    expect(b.held.last.kind, GroupNotebookDeleteKind.notebook);
+    expect(b.held.last.kind, IncomingNotebookDeleteKind.notebook);
     expect(b.held.last.id, before);
     expect(b.held.last.expectedEntries.keys, [second.id]);
     expect(b.books.keys, isNot(contains(before)));
     expect(b.books.values.single['def']['name'], startsWith('Camp'));
     expect(a.uuid(replacement.id), isNot(a.uuid(camp.id)));
-    expect(b.activities, [('batch activity', 'held-1'), ('batch activity', 'held-2')]);
-    expect(b.logs.where((line) => line == 'batch diagnostic').length, 2);
+    const activity = 'A deleted held fixture in Family · Restore it from Recently deleted';
+    expect(b.activities, [(activity, 'notebook:held-1'), (activity, 'notebook:held-2')]);
+    expect(b.logs.where((line) => line.startsWith('delete held: key=linked:held-')).length, 2);
     expect(b.hardDeletes, isEmpty);
   });
 
@@ -319,7 +326,7 @@ void main() {
     b.entries.remove(left.id);
     await b.pass();
     await a.pass();
-    expect(a.held.single.kind, GroupNotebookDeleteKind.entry);
+    expect(a.held.single.kind, IncomingNotebookDeleteKind.entry);
     expect(a.held.single.attribution.memberId, 'b');
     expect(a.books[first.id]!['saved_places'], true);
     expect(a.entries[right.id]!['notebook_id'], first.id);

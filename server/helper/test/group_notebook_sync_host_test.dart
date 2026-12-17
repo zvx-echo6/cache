@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
-import '../../../app/lib/notebook/sync/group_notebook_recovery.dart';
+import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/test/support/group_notebook_fixture.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../bin/line_protocol.dart';
@@ -30,7 +30,7 @@ void main() {
     }
   });
 
-  test('headless group notebook passes run with the linked share off and use the held-delete adapter', () async {
+  test('headless group notebook passes run with the linked share off and call recovery', () async {
     final root = Directory.systemTemp.createTempSync('group-notebook-helper');
     addTearDown(() => root.deleteSync(recursive: true));
     final network = GroupNotebookNetwork();
@@ -42,7 +42,7 @@ void main() {
       shareOn: () => false,
       groupExchange: helper.exchange,
       holdGroupDelete: helper.hold,
-      onGroupDeleteActivity: (text, key) => helper.activities.add((text, key)),
+      onHeldDelete: (text, key) => helper.activities.add((text, key)),
       log: helper.logs.add,
       clock: () => DateTime.fromMillisecondsSinceEpoch(helper.clock, isUtc: true),
     );
@@ -61,10 +61,13 @@ void main() {
     await phone.pass();
     await host.shareChanged({'group-notebooks'});
     expect(helper.entries.containsKey(entry.id), isFalse);
-    expect(helper.held.single.kind, GroupNotebookDeleteKind.entry);
+    expect(helper.held.single.kind, IncomingNotebookDeleteKind.entry);
     expect(helper.held.single.attribution.memberId, 'phone');
-    expect(helper.activities.single, ('batch activity', 'held-1'));
-    expect(helper.logs, contains('batch diagnostic'));
+    expect(helper.activities.single, (
+      'PHONE deleted held fixture in Family · Restore it from Recently deleted',
+      'notebook:held-1',
+    ));
+    expect(helper.logs.any((line) => line.startsWith('delete held: key=linked:held-1 kind=entry ')), isTrue);
     expect(helper.hardDeletes, isEmpty);
   });
 }

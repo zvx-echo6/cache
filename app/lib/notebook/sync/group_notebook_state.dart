@@ -59,6 +59,7 @@ class GroupNotebookVersion {
     this.visible = false,
     this.stamp,
     this.deleted = false,
+    this.restored = false,
     this.holding,
     this.private = false,
   });
@@ -68,6 +69,7 @@ class GroupNotebookVersion {
   bool visible;
   GroupNotebookStamp? stamp;
   bool deleted;
+  bool restored;
   bool private;
   GroupNotebookStamp? holding;
 
@@ -79,6 +81,7 @@ class GroupNotebookVersion {
     visible: json['visible'] == true,
     stamp: GroupNotebookStamp.decode(json['stamp']),
     deleted: json['deleted'] == true,
+    restored: json['restored'] == true,
     holding: GroupNotebookStamp.decode(json['holding']),
     private: json['private'] == true,
   );
@@ -89,6 +92,7 @@ class GroupNotebookVersion {
     'visible': visible,
     'stamp': stamp?.toJson(),
     'deleted': deleted,
+    if (restored) 'restored': true,
     'private': private,
     if (holding != null) 'holding': holding!.toJson(),
   };

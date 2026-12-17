@@ -12,7 +12,6 @@ import 'folder.dart';
 import 'folder_access.dart';
 import 'formats.dart';
 import 'group_notebook_media.dart';
-import 'group_notebook_recovery.dart';
 import 'group_notebook_sync.dart';
 import 'sync_engine.dart';
 import '../../platform/app_log.dart';
@@ -88,7 +87,7 @@ abstract interface class SyncConnections implements Listenable {
 class NotebookConnections extends ChangeNotifier implements PrivateSharing, SyncConnections {
   NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor,
       this.onActivity, this.onHeldDelete, this.prepareShare, this.readShareVersions,
-      this.groupExchange, this.holdGroupDelete, this.onGroupDeleteActivity, DateTime Function()? clock})
+      this.groupExchange, this.holdGroupDelete, DateTime Function()? clock})
     : _now = clock ?? DateTime.now;
 
   /// The time now: for the "Synced" line and for what each sync stamps (a fixed clock in tests and the guide's pictures).
@@ -117,7 +116,6 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   final StoreGroupNotebookPhoto? storePhoto;
   final GroupNotebookCall? groupExchange;
   final HoldGroupNotebookDelete? holdGroupDelete;
-  final void Function(String text, String key)? onGroupDeleteActivity;
 
   @override
   Future<({String path, String display})?> Function(BuildContext context)? get ownPicker => null;
@@ -407,7 +405,7 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
             await GroupNotebookSync(
               notebooks: notebook, core: notebook.groupSyncCall, exchange: exchange,
               directory: await dir(), linkedFolder: shareFolder?.call(), storePhoto: photo,
-              holdDelete: holdGroupDelete, activity: onGroupDeleteActivity, log: logInfo, clock: _now,
+              holdDelete: holdGroupDelete, activity: onHeldDelete, log: logInfo, clock: _now,
             ).run();
           } catch (error) {
             logError('Group notebook sync', error: error);

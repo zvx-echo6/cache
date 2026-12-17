@@ -6,7 +6,6 @@ import '../../../app/lib/files.dart' show writeStringAtomic, writeStringAtomicSy
 import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/lib/notebook/recovery_preferences.dart';
 import '../../../app/lib/notebook/sync/folder.dart';
-import '../../../app/lib/notebook/sync/group_notebook_recovery.dart';
 import '../../../app/lib/notebook/sync/group_notebook_sync.dart';
 import '../../../app/lib/notebook/sync/photo_gate.dart';
 import '../../../app/lib/notebook/sync/sync_engine_core.dart';
@@ -53,7 +52,6 @@ class NotebookSyncHost {
     this.log,
     this.groupExchange,
     this.holdGroupDelete,
-    this.onGroupDeleteActivity,
   }) {
     // The switches are read at once (a file of a few ids): the sharing host asks for them as soon as it starts, before any pass.
     _readTargets();
@@ -86,7 +84,6 @@ class NotebookSyncHost {
   final void Function(String message)? log;
   final GroupNotebookCall? groupExchange;
   final HoldGroupNotebookDelete? holdGroupDelete;
-  final void Function(String text, String key)? onGroupDeleteActivity;
 
   Directory get _dir => Directory('${support.path}/notebook-sync');
   File get _targets => File('${_dir.path}/targets.json');
@@ -233,7 +230,7 @@ class NotebookSyncHost {
         await GroupNotebookSync(
           notebooks: coreStore, core: coreStore.groupSyncCall, exchange: exchange,
           directory: _dir, linkedFolder: shareDir, storePhoto: coreStore.storePhoto,
-          holdDelete: holdGroupDelete, activity: onGroupDeleteActivity, log: log, clock: clock,
+          holdDelete: holdGroupDelete, activity: onHeldDelete, log: log, clock: clock,
         ).run();
       } catch (error) {
         log?.call('Group notebook sync deferred (${error.runtimeType})');

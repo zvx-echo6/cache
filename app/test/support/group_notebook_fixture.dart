@@ -8,7 +8,7 @@ import 'dart:typed_data';
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../server/helper/bin/core_notebook_store.dart';
 import '../../lib/notebook/notebook_model.dart';
-import '../../lib/notebook/sync/group_notebook_recovery.dart';
+import '../../lib/notebook/notebook_store.dart';
 import '../../lib/notebook/sync/group_notebook_state.dart';
 import '../../lib/notebook/sync/group_notebook_sync.dart';
 
@@ -19,29 +19,33 @@ class GroupNotebookNetwork {
   int next = 0;
 }
 
-class GroupNotebookDevice {
-  GroupNotebookDevice(Directory root, this.author, this.network)
+class GroupNotebookDevice extends GroupNotebookExchange {
+  GroupNotebookDevice(Directory root, super.author, super.network)
     : support = Directory('${root.path}/$author')..createSync(),
       clock = DateTime.utc(2026, 12, 17, 17).millisecondsSinceEpoch {
     store = CoreNotebookStore(call: db, mediaDir: Directory('${support.path}/media'));
-    network.members.add(author);
   }
 
   final Directory support;
-  final String author;
-  final GroupNotebookNetwork network;
   late final CoreNotebookStore store;
   final books = <String, NotebookJson>{};
   final entries = <String, NotebookJson>{};
   final identities = <String, NotebookJson>{};
   final applied = <(String, String), NotebookJson>{};
-  final held = <GroupNotebookDelete>[];
+  final held =
+      <
+        ({
+          String id,
+          IncomingNotebookDeleteKind kind,
+          GroupDeleteAttribution attribution,
+          Map<String, int> expectedEntries,
+        })
+      >[];
   final hardDeletes = <String>[];
   final activities = <(String, String)>[];
   final logs = <String>[];
-  final choices = <String, bool>{};
-  int clock, generation = 1, next = 0;
-  bool enabled = true, recoveryAvailable = true;
+  int clock, next = 0;
+  bool recoveryAvailable = true;
   bool photoWritesAvailable = true;
 
   Directory get syncDir => Directory('${support.path}/notebook-sync')..createSync(recursive: true);
@@ -50,14 +54,6 @@ class GroupNotebookDevice {
   String uuid(String id) => groupDerivedUuid('fixture-identity', [author, id]);
 
   void advance([int ms = 100]) => clock += ms;
-  void select(Map<String, bool> values, {bool enabled = true}) {
-    this.enabled = enabled;
-    choices
-      ..clear()
-      ..addAll(values);
-    generation++;
-  }
-
   Future<void> pass() => GroupNotebookSync(
     notebooks: store,
     core: store.groupSyncCall,
@@ -142,6 +138,8 @@ class GroupNotebookDevice {
 
   NotebookJson db(String op, NotebookJson args) {
     switch (op) {
+      case 'recovery_list':
+        return {'batches': const []};
       case 'notebooks':
         return {'notebooks': books.values.toList()};
       case 'notebook':
@@ -245,24 +243,56 @@ class GroupNotebookDevice {
     applied[(kind, id)] = {'kind': kind, 'local_id': id, 'rev': saved['rev'], 'receipt': args['receipt']};
   }
 
-  Future<GroupNotebookHeldBatch> hold(GroupNotebookDelete request) async {
-    for (final expected in request.expectedEntries.entries) {
+  Future<DeletedNotebookBatch> hold(
+    String id, {
+    required IncomingNotebookDeleteKind kind,
+    required DeleteAttribution attribution,
+    Map<String, int>? expectedEntries,
+  }) async {
+    final revisions = expectedEntries!;
+    for (final expected in revisions.entries) {
       if (entries[expected.key]?['rev'] != expected.value) throw StateError('Concurrent edit');
     }
-    held.add(request);
-    if (request.kind == GroupNotebookDeleteKind.notebook) {
-      books.remove(request.id);
-      entries.removeWhere((_, entry) => entry['notebook_id'] == request.id);
+    held.add((id: id, kind: kind, attribution: attribution as GroupDeleteAttribution, expectedEntries: revisions));
+    if (kind == IncomingNotebookDeleteKind.notebook) {
+      books.remove(id);
+      entries.removeWhere((_, entry) => entry['notebook_id'] == id);
     } else {
-      entries.remove(request.id);
+      entries.remove(id);
     }
-    // This fake selects static sentinel messages. The conversion must use
-    // the supplied batch values verbatim.
-    return (
-      key: 'held-${held.length}',
-      incomingDeleteActivity: 'batch activity',
-      incomingDeleteLog: 'batch diagnostic',
-    );
+    return DeletedNotebookBatch.fromJson({
+      'id': 'held-${held.length}',
+      'kind': kind.name,
+      'object_id': id,
+      'title': 'held fixture',
+      'private': false,
+      'attribution': attribution.toJson(),
+      'deleted_at': clock,
+      'expires_at': clock + 1000,
+      'entry_count': revisions.length,
+      'bytes': 0,
+    });
+  }
+}
+
+/// Stand-in at the verified package boundary. The stores can be native or in-memory.
+class GroupNotebookExchange {
+  GroupNotebookExchange(this.author, this.network) {
+    network.members.add(author);
+  }
+
+  final String author;
+  final GroupNotebookNetwork network;
+  final choices = <String, bool>{};
+  int generation = 1;
+  bool enabled = true;
+
+  void select(Map<String, bool> values, {bool enabled = true}) {
+    this.enabled = enabled;
+    choices
+      ..clear()
+      ..addAll(values);
+    generation++;
   }
 
   bool _available(NotebookJson package) =>
