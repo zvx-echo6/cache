@@ -527,6 +527,8 @@ pub struct BuildService {
     ops: Mutex<()>,
     #[cfg(test)]
     publish_available: Mutex<Option<u64>>,
+    #[cfg(test)]
+    queue_sync_fails: AtomicBool,
     wake: (Mutex<bool>, Condvar),
     rt: Mutex<Option<tokio::runtime::Handle>>,
     pub(crate) drop: dropdir::DropState,
@@ -675,6 +677,16 @@ fn is_disk_full(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(28) | Some(112))
 }
 
+struct QueueWriteError {
+    error: std::io::Error,
+    renamed: bool,
+}
+
+struct EnqueueError {
+    error: ApiErr,
+    keep_upload: bool,
+}
+
 impl BuildService {
     /// Open the service on `data`: read the queue and the libraries, put interrupted books back in the queue, and finish any
     /// library swap a crash cut short. No thread is started (see [`BuildService::start`]).
@@ -757,6 +769,8 @@ impl BuildService {
             ops: Mutex::new(()),
             #[cfg(test)]
             publish_available: Mutex::new(None),
+            #[cfg(test)]
+            queue_sync_fails: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             rt: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             drop,
@@ -920,15 +934,19 @@ impl BuildService {
 
     pub(crate) fn save_queue_locked(&self, st: &State) {
         if let Err(e) = self.write_queue_locked(st) {
-            eprintln!("cache: writing queue.json: {e}");
+            eprintln!("cache: writing queue.json: {}", e.error);
         }
     }
 
-    fn write_queue_locked(&self, st: &State) -> std::io::Result<()> {
+    fn write_queue_locked(&self, st: &State) -> Result<(), QueueWriteError> {
         let q = QueueFile { paused: st.paused, items: st.items.clone() };
         let build = self.data.join("build");
-        write_json(&build.join("queue.json"), &q)?;
-        publication::sync_dir(&build)
+        write_json(&build.join("queue.json"), &q).map_err(|error| QueueWriteError { error, renamed: false })?;
+        #[cfg(test)]
+        if self.queue_sync_fails.load(Ordering::Relaxed) {
+            return Err(QueueWriteError { error: std::io::Error::from_raw_os_error(28), renamed: true });
+        }
+        publication::sync_dir(&build).map_err(|error| QueueWriteError { error, renamed: true })
     }
 
     fn save_meta(&self, m: &LibMeta) -> std::io::Result<()> {
@@ -937,24 +955,26 @@ impl BuildService {
         publication::sync_dir(path.parent().expect("metadata file has a parent"))
     }
 
-    /// Keep the most recent finished items only (and throw away the uploads of the ones that go).
-    fn prune(&self, st: &mut State) {
+    /// Keep the most recent finished items. Their PDFs can go once the new queue is durable.
+    fn prune(&self, st: &mut State) -> Vec<PathBuf> {
         let finished = st.items.iter().filter(|i| !i.state.live() && i.state != S::NeedsDecision).count();
         if finished <= KEEP_FINISHED {
-            return;
+            return Vec::new();
         }
+        let mut removed = Vec::new();
         let mut drop_n = finished - KEEP_FINISHED;
         let pending = self.pending_dir();
         st.items.retain(|i| {
             if drop_n > 0 && !i.state.live() && i.state != S::NeedsDecision {
                 drop_n -= 1;
                 if i.origin == Origin::Upload {
-                    let _ = std::fs::remove_file(pending.join(format!("{}.pdf", i.id)));
+                    removed.push(pending.join(format!("{}.pdf", i.id)));
                 }
                 return false;
             }
             true
         });
+        removed
     }
 
     // ---- the core
@@ -1608,7 +1628,7 @@ impl BuildService {
         }
         let mut next = Next::Keep;
         let cls = self.classes();
-        {
+        let saved = {
             let mut st = lock(&self.st);
             let secs = started.elapsed().as_secs_f64();
             let mut built = 0u64;
@@ -1703,12 +1723,23 @@ impl BuildService {
             if matches!(next, Next::Remove) {
                 st.items.retain(|i| i.id != item.id);
             }
-            self.prune(&mut st);
-            self.save_queue_locked(&st);
-        }
+            let pruned = self.prune(&mut st);
+            match self.write_queue_locked(&st) {
+                Ok(()) => {
+                    for path in pruned {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    true
+                }
+                Err(e) => {
+                    eprintln!("cache: writing queue.json: {}", e.error);
+                    false
+                }
+            }
+        };
         // The upload has been kept as a source copy: its staging file goes. A copy that is not kept goes to Removed. A failed one stays
         // for a retry, and one waiting for a choice stays where it is.
-        if item.origin == Origin::Upload {
+        if saved && item.origin == Origin::Upload {
             match &outcome {
                 Outcome::Built(_) | Outcome::Replaced(..) => {
                     let _ = std::fs::remove_file(&item.path);
@@ -2345,27 +2376,50 @@ impl BuildService {
         let mut item = Item::new(id.clone(), library_id.clone(), path.to_string_lossy().into_owned(), name, got, Origin::Upload);
         item.replace = replace.map(str::to_string);
         item.compression = compression;
-        let view = self.enqueue(item)?;
-        guard.0 = None;
-        Ok(view)
+        match self.enqueue_item(item) {
+            Ok(view) => {
+                guard.0 = None;
+                Ok(view)
+            }
+            Err(failure) => {
+                if failure.keep_upload {
+                    guard.0 = None;
+                }
+                Err(failure.error)
+            }
+        }
     }
 
     /// Put a book at the end of the queue.
     pub(crate) fn enqueue(&self, item: Item) -> Result<Value, ApiErr> {
+        self.enqueue_item(item).map_err(|failure| failure.error)
+    }
+
+    fn enqueue_item(&self, item: Item) -> Result<Value, EnqueueError> {
         let mut st = lock(&self.st);
         if !st.libs.iter().any(|l| l.id == item.library_id) {
-            return Err(err(404, "not_found", "no such library"));
+            return Err(EnqueueError { error: err(404, "not_found", "no such library"), keep_upload: false });
         }
         let pos = st.items.iter().filter(|i| i.state == S::Queued).count() + 1;
         let v = BuildService::item_view(&item, Some(pos));
         st.items.push(item);
-        if let Err(error) = self.write_queue_locked(&st) {
-            st.items.pop();
-            return Err(if is_disk_full(&error) {
+        if let Err(failure) = self.write_queue_locked(&st) {
+            if !failure.renamed {
+                st.items.pop();
+            }
+            drop(st);
+            let error = if failure.renamed {
+                // The queue name now points at the new file. A host crash
+                // might retain either queue, so keep the PDF and item.
+                self.poke();
+                let status = if is_disk_full(&failure.error) { 507 } else { 500 };
+                err(status, "queue_sync_failed", "Could not confirm the queue was saved. Check the queue before uploading again.")
+            } else if is_disk_full(&failure.error) {
                 err(507, "no_space", "Not enough space to save this upload in the queue.")
             } else {
-                err(500, "server_error", format!("Could not save this upload in the queue: {error}"))
-            });
+                err(500, "server_error", format!("Could not save this upload in the queue: {}", failure.error))
+            };
+            return Err(EnqueueError { error, keep_upload: failure.renamed });
         }
         drop(st);
         self.poke();

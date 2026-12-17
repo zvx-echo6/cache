@@ -1112,6 +1112,27 @@ async fn an_upload_rejected_by_the_queue_write_is_absent_after_restart() {
     assert_eq!(std::fs::read_dir(svc.pending_dir()).unwrap().count(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_queue_directory_sync_failure_keeps_the_pdf_the_queue_can_still_reference() {
+    use http_body_util::Full;
+    let d = TempDir::new("queue-rename-before-directory-sync");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "L");
+    let pdf = book("alpine bearings", 2, None);
+    svc.queue_sync_fails.store(true, Ordering::Relaxed);
+    let error = svc.upload(&lib, None, "name=still-referenced.pdf", Some(pdf.len() as u64), Full::new(Bytes::from(pdf.clone()))).await.unwrap_err();
+    assert_eq!(error.status, 507);
+    let queue: QueueFile = serde_json::from_slice(&std::fs::read(d.0.join("build/queue.json")).unwrap()).unwrap();
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(std::fs::read(&queue.items[0].path).unwrap(), pdf);
+    drop(svc);
+    let (svc, _) = rig(&d);
+    assert_eq!(lock(&svc.st).items[0].state, S::Queued);
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert_eq!(state(&svc, &queue.items[0].id), S::Done);
+}
+
 // ---- the drop folder
 
 fn drop_rig(dir: &TempDir, settle_ms: u64) -> (Arc<BuildService>, Arc<FakeEmbed>, String, PathBuf) {

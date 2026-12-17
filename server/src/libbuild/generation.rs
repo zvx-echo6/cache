@@ -284,7 +284,7 @@ impl Bundle {
             let headers = published_headers(&self.stage, &packs)?;
             BuildService::write_catalogue_from_headers(&self.stage, &headers)?;
             BuildService::stage_copies(&self.stage, id)?;
-            write_json(&self.stage.join(PACK_CHECKSUMS), &pack_checksums(&packs, &headers)?).map_err(io)?;
+            write_json(&self.stage.join(PACK_CHECKSUMS), &seal_packs(&packs, &headers)?).map_err(io)?;
             write_bytes_atomic(&self.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
             sync_tree(&self.stage).map_err(io)
         })();
@@ -361,6 +361,24 @@ impl Bundle {
     }
 }
 
+fn checked_pack_bytes(path: &Path, header: &Header) -> Result<Vec<u8>, String> {
+    let name = path.display();
+    let bytes = fs::read(path).map_err(|e| format!("reading pack {name}: {e}"))?;
+    let pack = cache_builder::pack::read_pack_bytes(&bytes).map_err(|e| format!("checking pack {name}: {e}"))?;
+    if &pack.header != header {
+        return Err(format!("pack {name} has a different header than the published passages"));
+    }
+    Ok(bytes)
+}
+
+fn seal_packs(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
+    headers.values().map(|header| {
+        let name = pack_file_name(&header.doc_id, header.doc_version);
+        let bytes = checked_pack_bytes(&packs.join(&name), header)?;
+        Ok((name, blake3::hash(&bytes).to_hex().to_string()))
+    }).collect()
+}
+
 fn pack_checksums(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
     headers.values().map(|header| {
         let name = pack_file_name(&header.doc_id, header.doc_version);
@@ -402,7 +420,7 @@ fn verify_generation(library: &Path) -> Result<(), String> {
         // Older copies did not have a seal. Read their payload and CRC as well as their headers.
         for header in headers.values() {
             let name = pack_file_name(&header.doc_id, header.doc_version);
-            cache_builder::read_pack(&packs.join(&name)).map_err(|e| format!("checking installed pack {name}: {e}"))?;
+            checked_pack_bytes(&packs.join(&name), header)?;
         }
     }
     Ok(())
@@ -605,7 +623,7 @@ mod tests {
         if cut == "switched" {
             std::process::exit(92);
         }
-        if matches!(cut.as_str(), "switched-missing" | "switched-damaged" | "old-cleaned-damaged") {
+        if matches!(cut.as_str(), "switched-missing" | "switched-damaged" | "switched-unsealed-damaged" | "old-cleaned-damaged") {
             if cut == "old-cleaned-damaged" {
                 bundle.clear_previous().unwrap();
             }
@@ -614,6 +632,10 @@ mod tests {
             let path = packs.join(pack_file_name(&book.doc_id, book.doc_version));
             if cut == "switched-missing" {
                 fs::remove_file(path).unwrap();
+            } else if cut == "switched-unsealed-damaged" {
+                fs::remove_file(bundle.live.join(PACK_CHECKSUMS)).unwrap();
+                let bytes = fs::read(&path).unwrap();
+                write_bytes_atomic(&path, &bytes[..bytes.len() - 9]).unwrap();
             } else {
                 let mut pack = cache_builder::read_pack(&path).unwrap();
                 pack.pieces[0].text = "The pack still parses, with the original header.".into();
@@ -804,9 +826,38 @@ mod tests {
         bundle.require_stage_space(256 * MIB, &packs, &|_| Ok(608 * MIB)).unwrap();
         assert!(bundle.require_stage_space(256 * MIB, &packs, &|_| Ok(608 * MIB - 1)).is_err());
     }
+
+    #[test]
+    fn a_pack_with_a_valid_header_and_truncated_payload_cannot_be_sealed() {
+        let d = TempDir::new("truncated-payload-before-seal");
+        let (svc, _) = rig_with(&d, Default::default());
+        let id = new_lib(&svc, "Packed books");
+        add(&svc, &id, "old.pdf", &book("old bearings", 3, Some("Old")));
+        svc.run_one();
+        let old = live_docs(&svc, &id);
+        add(&svc, &id, "new.pdf", &book("new altitudes", 9, Some("New")));
+        add(&svc, &id, "waiting.pdf", &book("waiting", 2, None));
+        svc.run_one();
+        let meta = super::super::lock(&svc.st).libs[0].clone();
+        let new = meta.books.iter().find(|b| b.title == "New").unwrap();
+        let path = svc.packs_dir(&id).join(pack_file_name(&new.doc_id, new.doc_version));
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 9]).unwrap();
+        assert!(cache_builder::pack::read_header(&path).is_ok());
+        assert!(cache_builder::read_pack(&path).is_err());
+        let error = svc.publish(&id).unwrap_err();
+        assert!(error.contains("pack"), "{error}");
+        assert_eq!(live_docs(&svc, &id), old);
+        drop(svc);
+        fs::write(&path, bytes).unwrap();
+        let svc = open(d.0.clone());
+        svc.publish(&id).unwrap();
+        assert!(live_docs(&svc, &id) > old);
+    }
+
     #[test]
     fn corrupt_installed_pack_recovers_without_exposing_its_shard() {
-        for cut in ["switched-missing", "switched-damaged", "old-cleaned-damaged"] {
+        for cut in ["switched-missing", "switched-damaged", "switched-unsealed-damaged", "old-cleaned-damaged"] {
             let d = TempDir::new(cut);
             let (svc, _) = rig_with(&d, Default::default());
             let id = new_lib(&svc, "Bundle");
