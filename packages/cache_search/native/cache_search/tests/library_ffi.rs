@@ -1165,6 +1165,50 @@ fn set_sources_also_returns_at_once_and_keeps_an_open_library() {
 }
 
 #[test]
+fn set_sources_reopens_a_published_version_at_the_same_path() {
+    let f = make_fixture("same-path-published");
+    let mut settings = settings(default_leave_out(), true);
+    settings["version"] = json!("1");
+    let h = open(&f.dir, Some(settings.clone()));
+    let before = status(h)["sources"][0]["docs"].clone();
+    std::fs::rename(&f.dir, f.dir.with_extension("old")).unwrap();
+    build_own_shard(&f.dir, false);
+    settings["version"] = json!("2");
+    let cfg = cstr(&json!({"sources":[{"kind":"library","path":f.dir,"settings":settings}]}).to_string());
+    assert_eq!(unsafe { cs_set_sources(h, cfg.as_ptr()) }, 0);
+    let source = &wait_ready(h)["sources"][0];
+    assert!(source["error"].is_null(), "{source}");
+    assert_eq!(source["settings"]["version"], "2");
+    assert_ne!(source["docs"], before, "{source}");
+    unsafe { cs_close(h) };
+}
+
+#[test]
+fn a_partial_bundled_keyword_snapshot_keeps_vector_search_available() {
+    let tmp = TempDir::new("incomplete-bundled-keywords");
+    let shard = tmp.0.join("shard");
+    build_shard(&shard);
+    let indexes = tmp.0.join("published-keywords");
+    std::fs::create_dir(&indexes).unwrap();
+    let settings = settings(default_leave_out(), true);
+    let h = open(&shard, Some(settings.clone()));
+    let source = &status(h)["sources"][0];
+    assert!(source["error"].is_null(), "{source}");
+    assert_eq!(source["docs"], TOTAL);
+    assert_eq!(source["indexed"], false);
+    assert_eq!(source["keyword_pending"], true);
+    let result = search(h, &random_vec(500), MODEL, 3, 0);
+    assert_eq!(result["vector_sources"], json!(["t"]));
+    assert_eq!(addrs(&result)[0], "lib:t/500");
+    let result = run_job("index_library", json!({"library_path": shard, "indexes_dir": indexes, "settings": settings, "heap_mb": 50}));
+    assert_eq!(result["state"], "done", "{result}");
+    let done = until_snapshot(h);
+    assert_eq!(done["keyword_source"], "device");
+    assert!(done["keyword_pending"].is_null());
+    unsafe { cs_close(h) };
+}
+
+#[test]
 fn closing_the_handle_while_a_library_is_still_opening_is_safe() {
     let f = shared();
     for _ in 0..3 {

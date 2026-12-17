@@ -2404,6 +2404,8 @@ fn the_removed_notice_is_kept_across_a_restart_and_listed_once() {
     call(&b, "test_group_remove_now", json!({"group": g, "dev": id_of(&d)}));
     wait("D drops the group", 120, || group_of(&d, &g).is_none());
     let gone = |e: &SyncEngine| call(e, "group_activity", json!({}))["activity"].as_array().unwrap().iter().filter(|a| a["kind"] == "you_removed").cloned().collect::<Vec<_>>();
+    // The group disappears before the removal notice is recorded.
+    wait("D records the removal notice", 30, || !gone(&d).is_empty());
     assert_eq!(gone(&d).len(), 1);
     d.close();
     let d = engine_on(&tmp.path().join("d"), "Dancer", hub);

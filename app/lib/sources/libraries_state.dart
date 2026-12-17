@@ -1245,6 +1245,8 @@ class LibrariesState extends ChangeNotifier {
     _closed.add(l.path);
     try {
       await sources.refresh();
+      final parent = l.dir.parent.path;
+      File('$parent${Platform.pathSeparator}.delete-library-${l.folderName}').writeAsStringSync('', flush: true);
       for (var i = 0;; i++) {
         try {
           if (l.dir.existsSync()) l.dir.deleteSync(recursive: true);

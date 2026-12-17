@@ -1384,6 +1384,57 @@ fn mtime_ms(m: &std::fs::Metadata) -> i64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+const LIBRARY_DELETE_PREFIX: &str = ".delete-library-";
+
+/// Record an explicit library removal. An absent directory by itself cannot
+/// distinguish a delete from a missing mount or an interrupted replacement.
+pub fn mark_library_removed(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("library parent is missing"))?;
+    let name = path.file_name().ok_or_else(|| std::io::Error::other("library name is missing"))?;
+    let mut marker = std::ffi::OsString::from(LIBRARY_DELETE_PREFIX);
+    marker.push(name);
+    std::fs::File::create(dir.join(marker))?.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct LibraryRoot {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    modified: Option<std::time::SystemTime>,
+}
+
+fn library_unavailable(root: &Path, name: &str) -> std::io::Result<bool> {
+    let library = root.join(name);
+    // The journal is outside the live library. It protects peers even when
+    // recovery rejects the generation and cannot create its quarantine.
+    Ok(root.join(format!(".{name}.publish-pending.json")).try_exists()?
+        || library.join(".publish.pending.json").try_exists()?
+        || library.join(".local/publish-unavailable").try_exists()?)
+}
+
+fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let mut roots = BTreeMap::new();
+    for child in std::fs::read_dir(root)? {
+        let child = child?;
+        let name = child.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !child.file_type()?.is_dir() || library_unavailable(root, &name)? {
+            continue;
+        }
+        let metadata = child.metadata()?;
+        roots.insert(name, LibraryRoot {
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            modified: metadata.modified().ok(),
+        });
+    }
+    Ok(roots)
+}
+
 ///
 /// `complete` is cleared when anything could not be read (a folder that cannot be listed, a file whose details cannot be
 /// read): what is missing from `out` then may only be unreadable, so a scan must not take it as gone.
@@ -1743,6 +1794,7 @@ impl Inner {
         lock
     }
 
+    /// Take the share fence before checking saved state. Release `saved` before doing any file or store I/O.
     fn with_share_write<T>(&self, share: &Share, write: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
         let lock = self.share_write_lock(&share.id);
         let _write = lock.lock().unwrap();
@@ -1894,6 +1946,10 @@ impl Inner {
     /// The only writer of the index, and so the one place that counts changes: every entry that differs from the saved one
     /// takes the folder's next counter, and an entry gone from the index starts a new epoch ([`delta::stamp`]).
     fn store_index(&self, share: &Share, idx: &Index, seen: &Seen) -> Result<()> {
+        self.store_index_with_removals(share, idx, seen, HashSet::new())
+    }
+
+    fn store_index_with_removals(&self, share: &Share, idx: &Index, seen: &Seen, markers: HashSet<PathBuf>) -> Result<()> {
         let changed = self.with_share_write(share, || {
             #[cfg(test)]
             self.hold_index_write();
@@ -1901,6 +1957,10 @@ impl Inner {
             let stamped = delta::stamp(&old, idx);
             write_json(&self.index_path(&share.id), &stamped)?;
             write_json(&self.seen_path(&share.id), seen)?;
+            // Consume explicit library deletions only after this share generation saved their tombstones.
+            for marker in markers {
+                let _ = std::fs::remove_file(marker);
+            }
             Ok((stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter))
         })?;
         if changed == Some(true) {
@@ -2165,6 +2225,34 @@ impl Inner {
         format!("f/{share}/{path}")
     }
 
+    /// Sweep tags for a retired share while its write fence is held.
+    fn remove_share_tags(&self, id: &str) {
+        let store = self.store.raw();
+        let prefix = format!("f/{id}/");
+        let tags = match store.tags_with_prefix(prefix.as_bytes()) {
+            Ok(tags) => tags,
+            Err(e) => {
+                self.note(format!("Could not list store tags for removed share {id}: {e}"));
+                return;
+            }
+        };
+        #[cfg(test)]
+        let fail_tag = std::fs::read(self.dir.join("fail-share-tag-delete")).ok();
+        for (tag, _) in tags {
+            let delete = || -> Result<()> {
+                #[cfg(test)]
+                if fail_tag.as_ref() == Some(&tag) {
+                    bail!("injected tag delete failure");
+                }
+                store.delete_tag(&tag)?;
+                Ok(())
+            };
+            if let Err(e) = delete() {
+                self.note(format!("Could not delete store tag {}: {e:#}", String::from_utf8_lossy(&tag)));
+            }
+        }
+    }
+
     /// Brings a shared folder's index up to date with what is on disk: new and changed files are hashed (and referenced by the
     /// store, not copied), vanished files become deletes. Returns whether the scan finished with no files held back.
     async fn rescan(self: &Arc<Self>, share: &Share) -> Result<bool> {
@@ -2198,6 +2286,7 @@ impl Inner {
             bail!("{} is missing", share.path.display());
         }
         let root = share.path.clone();
+        let roots = (share.id == "libraries").then(|| library_roots(&root)).transpose()?;
         let skip = self.skip(&share.id).to_vec();
         let hidden = self.hidden_ok(&share.id).to_vec();
         let (files, complete) = tokio::task::spawn_blocking(move || {
@@ -2207,6 +2296,11 @@ impl Inner {
             (v, complete)
         })
         .await?;
+        if let Some(before) = &roots {
+            if *before != library_roots(&share.path)? {
+                bail!("library directories changed during the scan");
+            }
+        }
         // The first scan after the folder was re-pointed ([`Inner::repoint_share`]) only reconciles: what the index lists and the
         // folder lacks is forgotten (the other devices bring it back if they have it), never recorded as a delete. A scan that
         // could not read everything records no deletes either.
@@ -2243,6 +2337,11 @@ impl Inner {
         let mut stale: Vec<String> = Vec::new();
         let mut present = HashSet::new();
         for (rel, full, m) in files {
+            if let (Some(roots), Some((library, _))) = (&roots, rel.split_once('/')) {
+                if !roots.contains_key(library) {
+                    continue;
+                }
+            }
             present.insert(rel.clone());
             // After the start-up recovery a file at a path still waiting to be written is a new one put there by someone.
             writes.remove(&rel);
@@ -2293,8 +2392,32 @@ impl Inner {
             self.settling.lock().unwrap().insert(share.id.clone(), watching);
         }
         // A file still waiting to be written (cut off, to come again) has not gone.
+        if let Some(before) = &roots {
+            if *before != library_roots(&share.path)? {
+                bail!("library directories changed while reading files");
+            }
+        }
+        let mut removal_markers = HashSet::new();
         let gone: Vec<String> = if complete {
-            idx.files.iter().filter(|(p, e)| !e.deleted && !present.contains(*p) && !writes.contains_key(*p)).map(|(p, _)| p.clone()).collect()
+            let mut gone = Vec::new();
+            for (path, entry) in &idx.files {
+                if entry.deleted || present.contains(path) || writes.contains_key(path) {
+                    continue;
+                }
+                if !moved {
+                    if let (Some(roots), Some((library, _))) = (&roots, path.split_once('/')) {
+                        if !roots.contains_key(library) {
+                            let marker = share.path.join(format!("{LIBRARY_DELETE_PREFIX}{library}"));
+                            if !marker.try_exists()? || share.path.join(library).try_exists()? || library_unavailable(&share.path, library)? {
+                                continue;
+                            }
+                            removal_markers.insert(marker);
+                        }
+                    }
+                }
+                gone.push(path.clone());
+            }
+            gone
         } else {
             Vec::new()
         };
@@ -2321,7 +2444,10 @@ impl Inner {
             seen.remove(&p);
             let _ = self.change_file_tag(share, &p, None).await;
         }
-        self.store_index(share, &idx, &seen)?;
+        if unsettled {
+            removal_markers.clear();
+        }
+        self.store_index_with_removals(share, &idx, &seen, removal_markers)?;
         // Files this device stopped offering because it could not read them come back once they can be read.
         self.recheck_unreadable().await;
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
@@ -5166,6 +5292,16 @@ impl SyncEngine {
         self.rt.block_on(report.reply(scope, expected, deadline))
     }
 
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn test_scan_share(&self, id: &str, path: &Path) -> Result<Value> {
+        let _round = self.rt.block_on(self.inner.round.lock());
+        self.inner.upsert_share(id, id.to_string(), path.to_path_buf())?;
+        let share = self.inner.saved.lock().unwrap().shares.iter().find(|share| share.id == id).cloned()
+            .ok_or_else(|| anyhow!("share {id} was removed"))?;
+        self.rt.block_on(self.inner.rescan(&share))?;
+        Ok(serde_json::to_value(self.inner.load_index(id))?)
+    }
+
     /// The whole interface: `method` with JSON `args`, a JSON answer. Errors come back as `{"error": "..."}` from the C ABI.
     pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
         // Control/drain must not observe itself: especially a stale request must not
@@ -5534,11 +5670,7 @@ impl SyncEngine {
                 }
                 let _ = std::fs::remove_file(inner.index_path(&id));
                 let _ = std::fs::remove_file(inner.seen_path(&id));
-                let store = inner.store.raw();
-                let prefix = format!("f/{id}/");
-                for (tag, _) in store.tags_with_prefix(prefix.as_bytes())? {
-                    store.delete_tag(&tag)?;
-                }
+                inner.remove_share_tags(&id);
                 Ok(json!({"ok": true}))
             }
             "sync_now" => {

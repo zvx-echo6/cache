@@ -486,8 +486,13 @@ void main() {
     expect((cfg['exclude'] as Map)['indexes'], contains('.local'));
     expect(cfg['only'], {'indexes': <String>[]});
     expect(cfg['local_deletes'], {'indexes': ['*/*/snap']});
-    expect(cfg['last'], {'indexes': ['*/*/snap/*/manifest.json']});
+    expect((cfg['last'] as Map)['indexes'], ['*/*/snap/*/manifest.json']);
     expect((cfg['hidden'] as Map)['indexes'], contains('*/*/snap/*/.managed.json'));
+    expect((cfg['hidden'] as Map)['libraries'], [
+      '*/published-keywords/library/*/snap/*/.managed.json',
+      '*/published-keywords/library/*/snap/*/.tantivy-meta.lock',
+    ]);
+    expect((cfg['last'] as Map)['libraries'], ['*/published-keywords/library/*/snap/*/manifest.json']);
     expect(cfg['with'], {'settings': ['match', 'send'], 'bookshelves': ['match']});
     expect(cfg['never_fetch'], <String, Object?>{});
     // the second copy of the device's key, outside the sync folder (the engine keeps it: cache_sync identity.rs)

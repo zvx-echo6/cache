@@ -160,7 +160,7 @@ fn sync_now_reports_fresh_answers_failures_and_skips_despite_cached_connections(
     control.fast.store(true, Ordering::Relaxed);
     control.failed_peers.lock().unwrap().extend(["failed".into(), "lost".into()]);
     let (_dir, e) = engine(control);
-    wait_for_initial_offline_round(&e);
+    wait_for_initial_round(&e);
     for peer in ["answered", "failed", "skipped", "lost"] {
         add_peer(&e.inner, peer, peer, peer == "skipped");
         if peer != "lost" {
@@ -179,11 +179,18 @@ fn sync_now_reports_fresh_answers_failures_and_skips_despite_cached_connections(
     e.close();
 }
 
-fn wait_for_initial_offline_round(e: &SyncEngine) {
+fn wait_for_initial_round(e: &SyncEngine) {
     e.rt.block_on(async {
-        // Let the initial offline round end before admitting this request.
+        // The startup round can finish before the fixture disables networking.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while e.inner.run.lock().unwrap().paused.is_none() {
+            loop {
+                let completed = {
+                    let run = e.inner.run.lock().unwrap();
+                    run.last_round.is_some() || run.paused.is_some()
+                };
+                if completed {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             drop(e.inner.round.lock().await);
@@ -195,7 +202,7 @@ fn wait_for_initial_offline_round(e: &SyncEngine) {
 fn sync_now_reports_a_slow_link_without_calling_it_unreachable() {
     let control = Arc::new(Control::default());
     let (_dir, e) = engine(control.clone());
-    wait_for_initial_offline_round(&e);
+    wait_for_initial_round(&e);
     add_peer(&e.inner, "peer", "peer", false);
     e.inner.network.store(true, Ordering::Relaxed);
     let result = e.call("sync_now", &json!({})).unwrap();
@@ -207,7 +214,13 @@ fn sync_now_reports_a_slow_link_without_calling_it_unreachable() {
 #[test]
 fn sync_now_reports_why_no_peer_was_asked() {
     let (_dir, e) = engine(Arc::new(Control::default()));
-    wait_for_initial_offline_round(&e);
+    wait_for_initial_round(&e);
+    // Cover a startup round that finished online before the fixture disabled networking.
+    e.inner.network.store(true, Ordering::Relaxed);
+    e.rt.block_on(e.inner.round_with(&Scope::default(), None, false));
+    e.inner.network.store(false, Ordering::Relaxed);
+    assert!(e.inner.run.lock().unwrap().paused.is_none());
+    wait_for_initial_round(&e);
     add_peer(&e.inner, "peer", "peer", false);
     for (ready, stopped, reason) in [
         (false, false, "store_converting"),
@@ -246,6 +259,35 @@ fn index_file_io_leaves_the_global_saved_lock_available() {
         assert!(writing, "the writer must be inside its write fence");
         assert!(available, "other shares and peers can still read saved state");
     });
+    drop(round);
+    e.close();
+}
+
+#[test]
+fn share_remove_succeeds_and_continues_after_a_tag_delete_fails() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    let root = e.inner.dir.join("folder");
+    std::fs::create_dir(&root).unwrap();
+    let round = e.rt.block_on(e.inner.round.lock());
+    e.inner.upsert_share("files", "Files".into(), root).unwrap();
+    let share = e.inner.saved.lock().unwrap().shares[0].clone();
+    e.inner.store_index(&share, &Index::default(), &Seen::default()).unwrap();
+    let store = e.inner.store.raw();
+    let added = store.add_bytes(b"file").unwrap();
+    let failed = b"f/files/a-failed";
+    store.set_tag(failed, &added.hash).unwrap();
+    store.set_tag(b"f/files/b-cleaned", &added.hash).unwrap();
+    std::fs::write(e.inner.dir.join("fail-share-tag-delete"), failed).unwrap();
+
+    let reply = e.call("share_remove", &json!({"id": "files"})).unwrap();
+
+    assert_eq!(reply, json!({"ok": true}));
+    let saved: Saved = read_json(&e.inner.saved_path()).unwrap();
+    assert!(saved.shares.is_empty());
+    assert!(!e.inner.index_path("files").exists() && !e.inner.seen_path("files").exists());
+    assert_eq!(store.tags_with_prefix(b"f/files/").unwrap(), vec![(failed.to_vec(), added.hash)]);
+    assert!(e.inner.run.lock().unwrap().log.iter().any(|(_, msg)|
+        msg.contains("f/files/a-failed") && msg.contains("injected tag delete failure")));
     drop(round);
     e.close();
 }
