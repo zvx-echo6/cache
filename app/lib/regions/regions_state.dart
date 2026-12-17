@@ -681,6 +681,12 @@ class RegionsState extends ChangeNotifier {
 
   RegionsCoreLike? _core;
   bool _started = false;
+  Future<void>? _initializing;
+  bool _initialized = false;
+
+  /// The on-device region inventory has finished its first read (including a failed core open).
+  /// Until then an empty [local] list is not evidence that nothing is installed.
+  bool get initialized => _initialized;
 
   /// Why road routing downloads cannot be used here (the core has no region engine), or null.
   String? routingUnavailable;
@@ -750,9 +756,17 @@ class RegionsState extends ChangeNotifier {
   }
 
   /// Reads what the regions hold and starts the core's region engine.
-  Future<void> init() async {
-    if (_started) return;
+  Future<void> init() {
+    if (_initializing != null) return _initializing!;
+    if (_started) return Future<void>.value();
     _started = true;
+    return _initializing = _init().whenComplete(() {
+      _initialized = true;
+      if (!_disposed) notifyListeners();
+    });
+  }
+
+  Future<void> _init() async {
     maps.addListener(_onMaps);
     try {
       final text = await _readAppFile();
@@ -1554,6 +1568,13 @@ class RegionsState extends ChangeNotifier {
 
   /// The map areas of the regions, for the Updates tab.
   List<LocalRegion> get withMap => [for (final l in local) if (l.hasMap) l];
+
+  /// Installed map downloads not yet represented by a local region. This is normally empty after migration, but can be nonempty
+  /// while startup is restoring the region inventory or when the region engine is unavailable.
+  List<DownloadedArea> get unassignedMapAreas {
+    final held = {for (final r in local) ...r.areas.map((a) => a.id)};
+    return [for (final a in maps.engine.allAreas) if (!DirectionsElevation.owns(a) && !held.contains(a.id)) a];
+  }
 
   /// What [r] would cost, part by part. Only what is not on the phone yet is counted.
   Future<RegionPlan> plan(RegionRecord r) async {
