@@ -485,9 +485,18 @@ class NavState extends ChangeNotifier {
     notifyListeners();
     var added = false;
     try {
-      final r = await backend.route(
-          from: {'lat': f.lat, 'lon': f.lon, 'name': 'Your location'}, to: to.toEnd(), via: _via(skipPassed: true), mode: mode, landAccess: offroad ? landAccess : null, alternatives: 0,
-          avoidHighways: _sendAvoidHighways, avoidTolls: _sendAvoidTolls);
+      final r = await _trackRouteCall(
+        () => backend.route(
+          from: {'lat': f.lat, 'lon': f.lon, 'name': 'Your location'},
+          to: to.toEnd(),
+          via: _via(skipPassed: true),
+          mode: mode,
+          landAccess: offroad ? landAccess : null,
+          alternatives: 0,
+          avoidHighways: _sendAvoidHighways,
+          avoidTolls: _sendAvoidTolls,
+        ),
+      );
       if (!guiding || _ending || arrived || gen != _rerouteGen || !identical(selected, to)) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return false;
@@ -1094,8 +1103,10 @@ class NavState extends ChangeNotifier {
     offroadDataMissing = false;
     outsideMaps = false;
     if (from == null) {
+      routing = false;
       _waitingForPosition = true;
       routeError = 'Your position is not known yet. Turn on location to get directions from where you are.';
+      _releaseRouterIfIdle();
       notifyListeners();
       _navEnd(span, DiagnosticOutcome.held, DiagnosticReason.unavailable);
       return;
@@ -1104,7 +1115,13 @@ class NavState extends ChangeNotifier {
     _routeFrom = from;
     notifyListeners();
     try {
-      final r = await backend.route(
+      await _pendingRouterRelease?.future;
+      if (seq != _routeSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
+      final r = await _trackRouteCall(
+        () => backend.route(
           from: {'lat': from.lat, 'lon': from.lon, 'name': fromPin?.name ?? 'Your location'},
           to: to.toEnd(),
           via: _via(),
@@ -1112,7 +1129,9 @@ class NavState extends ChangeNotifier {
           landAccess: offroad ? landAccess : null,
           alternatives: stops.isEmpty ? 2 : 0,
           avoidHighways: _sendAvoidHighways,
-          avoidTolls: _sendAvoidTolls);
+          avoidTolls: _sendAvoidTolls,
+        ),
+      );
       if (seq != _routeSeq) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return;
@@ -1139,6 +1158,7 @@ class NavState extends ChangeNotifier {
       routeError = e is CacheSearchException ? (e.code == 'unsupported' ? 'Directions are not available in this build yet' : e.message) : 'Could not get directions';
     } finally {
       if (seq == _routeSeq) routing = false;
+      _releaseRouterIfIdle();
       notifyListeners();
     }
   }
@@ -1177,8 +1197,72 @@ class NavState extends ChangeNotifier {
     routes = const [];
     routeError = null;
     routing = false;
+    _releaseRouterIfIdle();
     notifyListeners();
   }
+
+  /// A route request or guidance session can leave the main road router resident until release.
+  bool _routerHeld = false;
+
+  /// Counts all route requests until their backend futures settle, even if the UI stops waiting.
+  int _routeCallsInFlight = 0;
+
+  Future<MapRoute> _trackRouteCall(Future<MapRoute> Function() request, {bool usesMainRouter = true}) {
+    Stopwatch? timed;
+    if (usesMainRouter) {
+      _routerHeld = true;
+      if (_firstRouteAfterRelease) timed = Stopwatch()..start();
+      _firstRouteAfterRelease = false;
+    }
+    _routeCallsInFlight++;
+    return Future<MapRoute>.sync(request).whenComplete(() {
+      _routeCallsInFlight--;
+      if (timed != null) logInfo('Routing: first route after the release took ${timed.elapsedMilliseconds} ms');
+      _releaseRouterIfIdle();
+    });
+  }
+
+  bool _routerReleaseInFlight = false;
+
+  Completer<void>? _pendingRouterRelease;
+
+  /// Set when the router was let go: the next route fetch is timed and logged once (it opens the router again).
+  bool _firstRouteAfterRelease = false;
+
+  /// Lets go of the main road router's tile cache once guidance, route display and pending route requests are all idle.
+  void _releaseRouterIfIdle() {
+    if (!_routerHeld || guiding || _ending || routes.isNotEmpty || routing || _routeCallsInFlight > 0 || _routerReleaseInFlight || _disposed) return;
+    _routerReleaseInFlight = true;
+    final done = Completer<void>();
+    _pendingRouterRelease = done;
+
+    // A preview can be opened synchronously as End returns. Defer enqueueing the core call one microtask, then recheck all
+    // guards so a route that becomes visible in the meantime keeps its router. A microtask also leaves no pending Timer in
+    // fake-async widget tests when the state is disposed.
+    scheduleMicrotask(() async {
+      if (guiding || _ending || routes.isNotEmpty || routing || _routeCallsInFlight > 0 || _disposed) {
+        _routerReleaseInFlight = false;
+        if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
+        done.complete();
+        return;
+      }
+      try {
+        final released = await backend.releaseRouter();
+        _routerHeld = false;
+        logInfo(released ? 'Routing: road router released' : 'Routing: no road router to release');
+        if (released) _firstRouteAfterRelease = true;
+      } catch (e) {
+        logInfo('Routing: the road router could not be released: $e');
+      } finally {
+        _routerReleaseInFlight = false;
+        if (identical(_pendingRouterRelease, done)) _pendingRouterRelease = null;
+        done.complete();
+      }
+    });
+  }
+
+  /// The app went to the background. Let go of an idle router; the visible route and active guidance keep it.
+  void appBackgrounded() => _releaseRouterIfIdle();
 
   // ---- guidance ----------------------------------------------------------------------------------------------
 
@@ -1204,6 +1288,7 @@ class NavState extends ChangeNotifier {
       routes = [r];
       routeIndex = 0;
       phase = NavPhase.guiding;
+      _routerHeld = true;
       arrived = false;
       _rerouteGen++;
       rerouting = false;
@@ -1554,14 +1639,21 @@ class NavState extends ChangeNotifier {
       // The core is one queue: a route can wait behind a slow call (opening the core, a model loading). The limit is long enough
       // for that; past it this request is given up, the next off-route fix asks again, and its answer, if it still comes, is
       // never used.
-      final r = await backend
-          .route(
-              // The way the vehicle is going rides with the start (heading_deg, only when it is moving): the router then starts the
-              // new route forward. Without it a start on a road mid-block was snapped either way, and a driver who turned early
-              // got a route that began with a U-turn, which he was off again after a few more seconds (a re-route every cooldown).
-              from: {'lat': f.lat, 'lon': f.lon, 'name': 'Your location', if (f.heading != null) 'heading_deg': f.heading},
-              to: to.toEnd(), via: _via(skipPassed: true), mode: mode, landAccess: offroad ? landAccess : null, alternatives: 0, avoidHighways: _sendAvoidHighways, avoidTolls: _sendAvoidTolls)
-          .timeout(rerouteTimeout);
+      final r = await _trackRouteCall(
+        () => backend.route(
+          // The way the vehicle is going rides with the start (heading_deg, only when it is moving): the router then starts the
+          // new route forward. Without it a start on a road mid-block was snapped either way, and a driver who turned early
+          // got a route that began with a U-turn, which he was off again after a few more seconds (a re-route every cooldown).
+          from: {'lat': f.lat, 'lon': f.lon, 'name': 'Your location', if (f.heading != null) 'heading_deg': f.heading},
+          to: to.toEnd(),
+          via: _via(skipPassed: true),
+          mode: mode,
+          landAccess: offroad ? landAccess : null,
+          alternatives: 0,
+          avoidHighways: _sendAvoidHighways,
+          avoidTolls: _sendAvoidTolls,
+        ),
+      ).timeout(rerouteTimeout);
       if (gen != _rerouteGen || !guiding || !identical(selected, to)) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         logInfo('Guidance: a new route came after guidance had moved on, it is not used');
@@ -1911,7 +2003,15 @@ class NavState extends ChangeNotifier {
     if (pending != null) return pending;
     final done = Completer<void>();
     _endInFlight = done.future;
-    unawaited(_endGuidance(diagnostics).then(done.complete, onError: done.completeError));
+    unawaited(_endGuidance(diagnostics).then((_) {
+      _endInFlight = null;
+      // Let callers waiting for End show their next preview before release checks the route again.
+      done.complete();
+      _releaseRouterIfIdle();
+    }, onError: (Object error, StackTrace stack) {
+      _endInFlight = null;
+      done.completeError(error, stack);
+    }));
     return done.future;
   }
 
@@ -1921,7 +2021,6 @@ class NavState extends ChangeNotifier {
     _cancelArrivalEnd();
     clearInternalAcceptanceEvent();
     if (!guiding) {
-      _endInFlight = null;
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
       return;
     }
@@ -1963,8 +2062,6 @@ class NavState extends ChangeNotifier {
     } catch (e) {
       _navFailure(span, e);
       rethrow;
-    } finally {
-      _endInFlight = null;
     }
   }
 

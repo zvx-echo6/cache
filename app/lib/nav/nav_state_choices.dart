@@ -230,7 +230,8 @@ extension _NavRouteChoices on NavState {
       final fix = request.position.fix;
       final started = _clock();
       try {
-        final reply = await Future<MapRoute>.sync(
+        // The probe counts as a route request and owns a separate, short-lived router.
+        final reply = await _trackRouteCall(
           () => backend.route(
             from: {
               'lat': fix.lat,
@@ -247,6 +248,7 @@ extension _NavRouteChoices on NavState {
             driveChoice: true,
             baseRouteId: request.route.routeId,
           ),
+          usesMainRouter: false,
         ).whenComplete(() => _choices.workerBusy = false).timeout(routeChoiceJobLimit);
         if (_requestCurrent(request) && _clock().difference(started) <= routeChoiceJobLimit) {
           final latest = _choice.position!;

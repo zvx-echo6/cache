@@ -787,6 +787,12 @@ impl crate::handle::Handle {
         Ok((nav, cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, base_route_id, from_heading_deg, avoid_highways, avoid_tolls }))
     }
 
+    /// `cs_map_release_router`: lets go of the road router and its tile cache (the next route opens it again); `{"released": bool}`.
+    pub fn map_release_router(&self) -> Result<String> {
+        let released = self.ext.nav.as_ref().is_some_and(|n| n.release_router());
+        Ok(serde_json::json!({ "released": released }).to_string())
+    }
+
     /// `cs_map_progress`: where a GPS fix is on a route made by `cs_map_route` (by `route_id`), or on a route object sent
     /// again as `route` (after a restart). See cache_navigate::map::ActiveRoute::progress.
     pub fn map_progress(&self, request_json: &str) -> Result<String> {

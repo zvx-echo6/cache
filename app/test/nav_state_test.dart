@@ -842,4 +842,129 @@ void main() {
       expect(gps.stops, 1);
     });
   });
+
+  group('the road router is let go after guidance', () {
+    Future<void> startGuidance() async {
+      backend.onProgress = (r, lat, lon) async => MapProgress.fromJson(fakeProgressJson(r.raw, 0));
+      expect(nav.previewSnapshot(MapRoute.fromJson(fakeRouteJson(id: 'rm'))), isTrue);
+      location.publish(fixAt(42.5, -113.8));
+      await nav.start();
+      await settle();
+      expect(nav.guiding, isTrue);
+    }
+
+    test('guidance ends with no route on screen: one release, and not before', () async {
+      await startGuidance();
+      expect(backend.routerReleases, 0, reason: 'never during guidance');
+      await nav.end();
+      await settle();
+      expect(nav.routes, isEmpty);
+      expect(backend.routerReleases, 1);
+      await nav.end();
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1, reason: 'once per guidance session');
+    });
+
+    test('a preview without a drive never releases', () async {
+      expect(nav.previewSnapshot(MapRoute.fromJson(fakeRouteJson(id: 'rm'))), isTrue);
+      nav.appBackgrounded();
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 0);
+    });
+
+    test('clearing a routed preview releases once; background keeps a visible preview', () async {
+      location.publish(fixAt(42.5, -113.8));
+      backend.routerHeld = true;
+      backend.onRoute = (_, _, _) async => MapRoute.fromJson(fakeRouteJson(id: 'preview'));
+      await nav.openDirections(place('preview-destination', 'Preview destination'));
+      nav.appBackgrounded();
+      await settle();
+      expect(backend.routerReleases, 0, reason: 'a previewed route still needs its router');
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1);
+      nav.appBackgrounded();
+      await settle();
+      expect(backend.routerReleases, 1, reason: 'the idle router is released once');
+    });
+
+    test('clearing a route during its core call waits for that call before release', () async {
+      final pending = Completer<MapRoute>();
+      location.publish(fixAt(42.5, -113.8));
+      backend.routerHeld = true;
+      backend.onRoute = (_, _, _) => pending.future;
+      final fetch = nav.openDirections(place('pending-destination', 'Pending destination'));
+      await settle(1);
+      nav.cancelDirections();
+      await settle(1);
+      expect(backend.routerReleases, 0, reason: 'the route call is still in flight');
+      pending.complete(MapRoute.fromJson(fakeRouteJson(id: 'cancelled')));
+      await fetch;
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
+    test('backgrounding during guidance keeps the router; End releases it once', () async {
+      await startGuidance();
+      nav.appBackgrounded();
+      await settle();
+      expect(backend.routerReleases, 0);
+      await nav.end();
+      await settle();
+      nav.appBackgrounded();
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
+    test('a route preview opened as End returns keeps the pending router release from running', () async {
+      await startGuidance();
+      await nav.end();
+      final snapshot = MapRoute.fromJson(fakeRouteJson(id: 'immediate-preview'));
+      expect(nav.previewSnapshot(snapshot), isTrue);
+      await settle();
+      expect(nav.route, same(snapshot));
+      expect(backend.routerReleases, 0);
+    });
+
+    test('arrival keeps the router while guidance is active, then releases on automatic End', () async {
+      nav.arrivalEndAfter = const Duration(milliseconds: 100);
+      await startGuidance();
+      backend.onProgress = (r, lat, lon) async => MapProgress.fromJson(fakeProgressJson(r.raw, 1, arrived: true));
+      gps.controller.add(fixAt(42.5, -113.5));
+      await settle();
+      expect(nav.arrived, isTrue);
+      expect(backend.routerReleases, 0, reason: 'arrival remains active guidance until its end timer');
+      await settle(120);
+      expect(nav.guiding, isFalse);
+      expect(backend.routerReleases, 1);
+    });
+
+    test('a preview after the drive does not release again', () async {
+      await startGuidance();
+      await nav.end();
+      await settle();
+      expect(nav.previewSnapshot(MapRoute.fromJson(fakeRouteJson(id: 'rm2'))), isTrue);
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
+    test('backing out of a drive that has no route left releases once guidance is not running', () async {
+      await startGuidance();
+      nav.cancelDirections();
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
+    test('a failed release is not an error for the app', () async {
+      backend.releaseFails = true;
+      await startGuidance();
+      await nav.end();
+      await settle();
+      expect(backend.routerReleases, 1);
+      expect(nav.guiding, isFalse);
+    });
+  });
 }

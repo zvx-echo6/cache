@@ -486,14 +486,46 @@ void main() {
     expect(t.nav.routeChoiceState, RouteChoiceState.idle);
     expect(await checking, isEmpty);
     await end;
+    expect(t.backend.routerReleases, 0);
     await t.start();
     expect(await t.nav.requestRouteChoice(), isEmpty, reason: 'the old native worker is still occupied');
     gate.complete(t.reply);
     await _flush();
+    expect(t.backend.routerReleases, 0);
     final offer = await t.offer();
     expect(t.nav.route!.routeId, 'shared-id');
     expect(offer.snapshot.routeId, isNot(t.reply.routeId));
   });
+
+  for (final last in ['probe', 'reroute']) {
+    test('End waits for the $last when it is the last route request to settle', () async {
+      final t = await trip();
+      await t.start();
+      final pending = {'probe': Completer<MapRoute>(), 'reroute': Completer<MapRoute>()};
+      t.probe = () => pending['probe']!.future;
+      t.regular = () => pending['reroute']!.future;
+      final checking = t.nav.requestRouteChoice();
+      expect(t.nav.routeChoiceState, RouteChoiceState.checking);
+      t.progress = (r, at) => choiceProgress(r, at, offRoute: true);
+      await t.send(20);
+      expect(t.nav.rerouting, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(t.nav.rerouting, isFalse);
+
+      await t.nav.end();
+      expect(await checking, isEmpty);
+      expect(t.backend.routerReleases, 0);
+      final first = last == 'probe' ? 'reroute' : 'probe';
+      pending[first]!.complete(choiceRoute(id: 'late-$first'));
+      await _flush();
+      expect(t.backend.routerReleases, 0);
+      pending[last]!.complete(choiceRoute(id: 'late-$last'));
+      await _flush();
+      expect(t.backend.routerReleases, 1);
+      expect(t.nav.route, isNull);
+      expect(t.nav.routeChoice, isNull);
+    });
+  }
 
   test('late active progress cannot clear the full-send flag after End and same-ID restart', () async {
     final t = await trip();

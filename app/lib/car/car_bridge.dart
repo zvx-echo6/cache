@@ -262,6 +262,7 @@ class CarBridge {
         final testDrive = drive.simulating;
         drive.simulate = false;
         if (testDrive && nav.guiding) unawaited(nav.end(diagnostics: () => recorder));
+        if (nav.phase == NavPhase.previewing && nav.route == null) nav.cancelDirections();
       }
     } catch (e) { _carFailure(span, e); rethrow; }
     finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }

@@ -237,6 +237,10 @@ class SearchCore {
     return probe().timeout(limit - clock.elapsed, onTimeout: () => throw TimeoutException('$what timed out'));
   }
 
+  /// Lets go of the road router and its tile cache (native memory the last route left in use); the next route opens it again.
+  /// True when there was a router to let go.
+  Future<bool> releaseRouter() async => (await _call('mapReleaseRouter', const {})) == true;
+
   /// Retrieves a retained exact route; never computes a replacement route.
   Future<MapRoute> mapRouteById(String routeId) async => MapRoute.fromJson(
       ((await _call('mapRoute', {'request': {'route_id': routeId}})) as Map).cast<String, dynamic>());

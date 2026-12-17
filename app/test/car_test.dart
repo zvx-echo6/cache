@@ -1560,6 +1560,24 @@ void main() {
       expect(toCar.where((c) => c.method == 'trip'), isEmpty);
     });
 
+    test('disconnecting with no route clears the preview and releases after its route call', () async {
+      final pending = Completer<MapRoute>();
+      location.publish(fixAt(42.5, -113.8));
+      backend.routerHeld = true;
+      backend.onRoute = (_, _, _) => pending.future;
+      final fetching = nav.openDirections(_place('pending-car-route', 'Pending car route'));
+      await settle(1);
+      expect(nav.phase, NavPhase.previewing);
+      expect(nav.route, isNull);
+      await fromCar('connected', {'on': false});
+      expect(nav.phase, NavPhase.browsing);
+      expect(backend.routerReleases, 0, reason: 'the core route call is still in flight');
+      pending.complete(MapRoute.fromJson(routeJson));
+      await fetching;
+      await settle();
+      expect(backend.routerReleases, 1);
+    });
+
     test('saved places come first when searching by their name; a tap picks that place for directions', () async {
       backend.saved.add(('Home', 42.6, -113.7));
       backend.onSearch = (q, {near, meaning}) async =>
@@ -1681,6 +1699,7 @@ void main() {
       expect(nav.guiding, isTrue);
       expect(gps.stops, 0);
       expect(speaker.stops, 0);
+      expect(backend.routerReleases, 0);
       toCar.clear();
       await fromCar('connected', {'on': true});
       await settle();
@@ -1692,11 +1711,13 @@ void main() {
       await fromCar('autoDrive', {'on': true});
       await guide();
       expect(drive.simulating, isTrue);
+      expect(backend.routerReleases, 0);
       await fromCar('connected', {'on': false});
       await settle();
       expect(nav.guiding, isFalse);
       expect(drive.simulating, isFalse);
       expect(drive.simulate, isFalse);
+      expect(backend.routerReleases, 1);
     });
 
     // Guidance ending reaches the car at once, not after the throttle (ten seconds here, so a throttled push never arrives).
