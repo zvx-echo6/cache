@@ -28,7 +28,7 @@ use cache_builder::bookshelves::{header_line, library_ref};
 use cache_shelves::batch::find_pairs;
 use cache_shelves::events::{valid_device_id, By, Event, How, Kind};
 use cache_shelves::import::import_own;
-use cache_shelves::library::{load_library, read_copies, read_seed, LibraryInput, LibraryRef, PackFacts, COPIES_FILE};
+use cache_shelves::library::{load_catalogued_library, load_library, read_copies, read_seed, LibraryInput, LibraryRef, PackFacts, COPIES_FILE};
 use cache_shelves::resolve::{resolve, Book as ShelfBook, Resolved};
 use cache_shelves::store::{now_ms, read_logs, LogWriter, LOG_DIR};
 use cache_shelves::view::{view_value, write_view};
@@ -161,8 +161,23 @@ impl BuildService {
 
     /// Reads the Bookshelves log and the libraries, and resolves them.
     pub(crate) fn shelves(&self) -> Result<Shelves, String> {
-        let set = read_logs(&self.shelves_dir().join(LOG_DIR)).map_err(|e| e.to_string())?;
         let libs: Vec<LibraryInput> = self.library_inputs().into_iter().map(|(_, i)| i).collect();
+        self.resolve_shelves(libs)
+    }
+
+    pub(crate) fn published_shelves(&self) -> Result<Shelves, String> {
+        let libs = self.library_refs().iter().filter_map(|reference| match load_catalogued_library(reference, &header_line) {
+            Ok(library) => Some(library),
+            Err(e) => {
+                eprintln!("cache: reading the published library {} for Bookshelves: {e}", reference.dir.display());
+                None
+            }
+        }).collect();
+        self.resolve_shelves(libs)
+    }
+
+    fn resolve_shelves(&self, libs: Vec<LibraryInput>) -> Result<Shelves, String> {
+        let set = read_logs(&self.shelves_dir().join(LOG_DIR)).map_err(|e| e.to_string())?;
         let resolved = resolve(&set.events, &libs);
         Ok(Shelves { events: set.events, files: set.files, libs, resolved })
     }

@@ -2295,7 +2295,7 @@ fn a_new_build_writes_copies_jsonl_and_a_same_book_event_once() {
     let copies = |lib: &str| cache_shelves::library::read_copies(&svc.live_dir(lib).join("copies.jsonl")).unwrap().0;
     let from_packs = |lib: &str| {
         let p = svc.packs_dir(lib);
-        let r = cache_shelves::library::LibraryRef { library_id: lib.to_string(), dir: p.clone(), packs_dir: Some(p) };
+        let r = cache_shelves::library::LibraryRef { library_id: lib.to_string(), dir: p.clone(), packs_dir: Some(p), document_versions: None };
         cache_shelves::library::load_library(&r, &cache_builder::bookshelves::header_line).unwrap().copies
     };
     assert_eq!(copies(&l1), from_packs(&l1));

@@ -626,7 +626,12 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
   }
 
   List<Map<String, dynamic>> _refs(List<_LibraryBooks> libs) => [
-        for (final lb in libs) {'library_id': lb.id, 'dir': lb.item.path},
+        for (final lb in libs)
+          {
+            'library_id': lb.id,
+            'dir': lb.item.path,
+            'document_versions': {for (final doc in lb.docs.entries) doc.key: doc.value.version},
+          },
       ];
 
   Future<String?> _devOrNull() async {
@@ -940,7 +945,8 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
     var wrote = false;
     final same = [
       for (final m in await calls.detect({'libraries': _refs(libs), 'copies': fresh, 'known': [for (final c in locOf.keys) if (checked.contains(c)) c]}))
-        {'ev': 'same', 'copy': m['copy'], 'with': m['with'], 'by': 'auto', 'how': m['how'], 'score': ?m['score'], 'loc': ?locOf[m['copy']]},
+        if (locOf.containsKey(m['copy']) && locOf.containsKey(m['with']))
+          {'ev': 'same', 'copy': m['copy'], 'with': m['with'], 'by': 'auto', 'how': m['how'], 'score': ?m['score'], 'loc': ?locOf[m['copy']]},
     ];
     if (same.isNotEmpty) {
       await calls.append({'dir': dir.path, 'dev': dev, 'events': [for (final e in same) {...e, 'at': _clock()}]});
@@ -954,6 +960,7 @@ class CdsShelfSource extends ChangeNotifier implements ShelfSource, ShelfPlacer,
       for (final e in books.entries)
         if (_ViewBook(e.key, (e.value as Map).cast<String, dynamic>()) case final b
             when !b.shelved && !b.removed && b.suggested?['div'] is String && _confident(b, libs) &&
+                b.copies.any((c) => locOf.containsKey(c['copy'])) &&
                 b.copies.where((c) => c['available'] == true).every((c) => freshSet.contains(c['copy'])))
           b,
     ]..sort((a, b) {
