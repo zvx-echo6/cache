@@ -724,6 +724,53 @@ void main() {
     await r.dir.delete(recursive: true);
   });
 
+  test('Sync now result reflects the completed round for every linked device in scope', () async {
+    final r = await _rig();
+    final s = r.make();
+    await s.setUp();
+    await s.setShared(r.kind('models'), true);
+    final seen = DateTime.now().millisecondsSinceEpoch;
+    r.sync.peers.addAll([
+      {'id': 'p1', 'name': 'Desk', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'connected', 'live': true, 'last_seen': seen},
+      {'id': 'p2', 'name': 'Shed', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'unreachable', 'last_seen': seen - 60000},
+    ]);
+    await s.refresh();
+
+    expect(s.syncResult(working: 'Syncing'), '1 device not reachable', reason: 'a reachable current peer does not hide another peer that failed this round');
+
+    r.sync.peers[1]['connection_state'] = 'connected';
+    r.sync.peers[1]['live'] = true;
+    r.sync.peers[1]['last_seen'] = seen + 1;
+    await s.refresh();
+    expect(s.syncResult(working: 'Syncing'), 'Up to date', reason: 'every asked device replied and nothing remains');
+
+    r.sync.peers[0]['connection_state'] = 'unreachable';
+    r.sync.peers[1]['connection_state'] = 'unreachable';
+    await s.refresh();
+    expect(s.syncResult(working: 'Syncing'), '2 devices not reachable');
+
+    s.dispose();
+    await r.dir.delete(recursive: true);
+  });
+
+  test('Sync now reports a peer it asked even when no selected share uses that peer link mode', () async {
+    final r = await _rig();
+    final s = r.make();
+    await s.setUp();
+    await s.setShared(r.kind('models'), true);
+    final seen = DateTime.now().millisecondsSinceEpoch;
+    r.sync.peers.addAll([
+      {'id': 'p1', 'name': 'Desk', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'connected', 'live': true, 'last_seen': seen},
+      {'id': 'p2', 'name': 'Shed', 'linked': 1, 'link': {'mode': 'off'}, 'connection_state': 'unreachable', 'last_seen': seen - 60000},
+    ]);
+    await s.refresh();
+
+    expect(s.syncResult(shareIds: ['models'], working: 'Syncing'), '1 device not reachable');
+
+    s.dispose();
+    await r.dir.delete(recursive: true);
+  });
+
   testWidgets('queued sync admission never claims cached clean state completed', (tester) async {
     tester.view.physicalSize = const Size(1170, 6000);
     tester.view.devicePixelRatio = 3;

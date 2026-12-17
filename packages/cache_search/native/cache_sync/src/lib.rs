@@ -3294,11 +3294,19 @@ impl Inner {
     /// A round over what `scope` covers only (Sync now for one device, one kind or one item); the same steps as [`Inner::round`].
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
     async fn round_with(self: &Arc<Self>, scope: &Scope) {
+        self.round_with_report(scope, None).await;
+    }
+
+    /// A sync-now round can report once peer metadata is settled, while file transfers continue in this task.
+    async fn round_with_report(self: &Arc<Self>, scope: &Scope, settled: Option<tokio::sync::oneshot::Sender<()>>) {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
         let _one = self.round.lock().await;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Acquired, scope.counts());
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
         if !self.store_ready.load(Ordering::SeqCst) {
             // The file store is being moved to its new format; nothing is scanned or fetched until it is done.
             #[cfg(feature="diagnostics")]
@@ -3428,6 +3436,9 @@ impl Inner {
                     }
                 }
             }
+        }
+        if let Some(settled) = settled {
+            let _ = settled.send(());
         }
         let mut paused = None;
         for p in &peers {
@@ -5284,7 +5295,17 @@ impl SyncEngine {
                 };
                 let scope = Scope { peer: s("peer"), shares: list("shares")?.or_else(|| s("share").map(|x| vec![x])), paths: list("paths")?, ..Scope::default() };
                 if scope.whole() {
-                    inner.wake_for("Sync now");
+                    if inner.stop.load(Ordering::Relaxed) {
+                        return Ok(json!({"ok": true}));
+                    }
+                    // Wait until peer metadata has settled so the caller can report the actual contact result. File transfers
+                    // continue in the round task after this point.
+                    let asks = inner.saved.lock().unwrap().peers.len();
+                    inner.say_round(&["Sync now".to_string()], asks);
+                    let inner2 = inner.clone();
+                    let (settled, result) = tokio::sync::oneshot::channel();
+                    self.rt.spawn(async move { inner2.round_with_report(&scope, Some(settled)).await });
+                    let _ = self.rt.block_on(result);
                     return Ok(json!({"ok": true}));
                 }
                 {
@@ -5300,10 +5321,15 @@ impl SyncEngine {
                         }
                     }
                 }
+                if inner.stop.load(Ordering::Relaxed) {
+                    return Ok(json!({"ok": true}));
+                }
                 let asks = if scope.peer.is_some() { 1 } else { inner.saved.lock().unwrap().peers.len() };
                 inner.say_round(&["Sync now".to_string()], asks);
                 let inner2 = inner.clone();
-                self.rt.spawn(async move { inner2.round_with(&scope).await });
+                let (settled, result) = tokio::sync::oneshot::channel();
+                self.rt.spawn(async move { inner2.round_with_report(&scope, Some(settled)).await });
+                let _ = self.rt.block_on(result);
                 Ok(json!({"ok": true}))
             }
             "set_off" => {

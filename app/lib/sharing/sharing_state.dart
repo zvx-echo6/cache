@@ -782,10 +782,10 @@ class SharingState extends ChangeNotifier {
     await _call('sync_now', {'peer': peer});
   }
 
-  /// What to tell the person after Sync now is admitted, from the last status read: nothing reaches any device (no linked device, or no
-  /// folder in [shareIds] kept with one: every folder when null, and only [peer] when given); something still to fetch, a
-  /// transfer running here, or a linked device fetching from this one (then [working], the line the page already showed); or
-  /// otherwise the request was accepted ("Sync requested"). A cached clean status is not proof that this round completed.
+  /// What to tell the person after the Sync now round finishes. Nothing reaches any device (no linked device, or no folder in
+  /// [shareIds] kept with one: every folder when null, and only [peer] when given); something still to fetch, a transfer running
+  /// here, or a linked device fetching from this one (then [working], the line the page already showed); a failed contact is
+  /// reported in the same message; otherwise every asked device answered and the shared folders are current.
   /// Only what the person
   /// would call shared counts: a folder of a kind switched on, and the settings log (which the engine keeps from a device whose
   /// settings sync is Off); never the folders the app always shares (the search indexes, the Bookshelves log). A folder with no
@@ -804,12 +804,26 @@ class SharingState extends ChangeNotifier {
           sh,
     ];
     if (scoped.isEmpty) return 'Nothing is shared yet';
+    final scopedIds = {for (final sh in scoped) sh['id']};
+    // The engine asks every peer in scope for metadata even when none of the selected folders is shared with that link mode.
+    final participants = devices;
+    final unreachable = participants.where((p) {
+      final connection = p['connection_state'];
+      return connection == 'unreachable' || (connection == null && p['error'] != null);
+    }).length;
     final pending = scoped.any((sh) => ((sh['pending_files'] as num?) ?? 0) > 0);
     // A transfer to a device that only this one sends to shows nowhere here, so each device says when it is fetching (the engine's
     // `fetching` on a linked device, as of the last time this one asked it).
-    final scopedIds = {for (final sh in scoped) sh['id']};
     final sending = devices.any((p) => scopedIds.contains((p['fetching'] as Map?)?['share']));
-    return pending || sending || transfer != null ? working : 'Sync requested';
+    if (pending || sending || transfer != null) {
+      return unreachable == 0 ? working : '$working · $unreachable device${unreachable == 1 ? '' : 's'} not reachable';
+    }
+    if (unreachable > 0) return '$unreachable device${unreachable == 1 ? '' : 's'} not reachable';
+    final everyDeviceAnswered = participants.isNotEmpty && status['paused'] == null && participants.every((p) {
+      final connection = p['connection_state'];
+      return connection == 'connected' && p['live'] == true && p['last_seen'] != null && p['error'] == null;
+    });
+    return everyDeviceAnswered ? 'Up to date' : 'Sync requested';
   }
 
   /// Switches one kind on or off: every folder of it. Switching it on shares every item (a private one stays as it is); off
