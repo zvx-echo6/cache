@@ -55,6 +55,9 @@ impl GroupOffer {
             ensure!((pair[0].folder, &pair[0].path) < (pair[1].folder, &pair[1].path), Refused);
         }
         check_item_unit(kind, &files)?;
+        if kind == Kind::Notebooks {
+            ensure!(notebooks::unit(&files).is_some() && first.dependencies.is_empty(), Refused);
+        }
         Ok(Manifest { version: first.item_revision, files, dependencies: BTreeSet::new() })
     }
 }
@@ -83,6 +86,12 @@ impl Item {
 
     fn already_has(&self, offer: &GroupOffer, manifest: &Manifest) -> bool {
         if !self.available { return false; }
+        if self.kind == Kind::Notebooks {
+            // Each member owns a different notebook package. The current
+            // scoped manifest, including replacements stamped in the same
+            // millisecond, is authoritative for this transport copy.
+            return same_content(&self.manifest, manifest);
+        }
         let row = offer.first();
         let incoming = row.stamp();
         same_content(&self.manifest, manifest) || if row.change.is_some() {
@@ -263,6 +272,8 @@ impl State {
         let key = record.publication.key();
         let publication = peer.publications.get(&key).or_else(|| peer.publications.get(&record.publication.item_id)).ok_or(Refused)?;
         if scope.retired || !scope.selection.enabled || scope.selection.items.get(&transfer.id) == Some(&false)
+            || (transfer.circle.kind == Kind::Notebooks
+                && !scope.admits_notebook_manifest(&transfer.manifest.files))
             || peer.generation != transfer.generation || peer.view != transfer.view
             || scope.selection_generation != transfer.generation.selection()
             || publication.id != transfer.id || publication.retired
@@ -461,6 +472,13 @@ impl Catalogue {
                 let key = source.key();
                 let scope = state.get(circle).ok_or(Refused)?;
                 let stamp = row.stamp();
+                if circle.kind == Kind::Notebooks
+                    && (source.publisher != sender || row.operation == RecordOperation::Delete)
+                {
+                    // Notebook deletions are signed records in the notebook
+                    // projection and are never applied by file recovery.
+                    continue;
+                }
                 if row.operation == RecordOperation::Delete {
                     let Some(deletion) = row.deletion.as_ref().filter(|deletion| deletion.fits(row, &sender, circle)) else { continue };
                     let target = &deletion.target;
@@ -504,8 +522,20 @@ impl Catalogue {
                     && !scope.deletes.get(&key).is_some_and(|deleted| *deleted >= stamp)
                 {
                     let offer = GroupOffer { rows, inline_cap: snapshot.inline_cap };
-                    let manifest = offer.manifest(circle.kind)?;
-                    let linked_item = snapshot.linked.then(|| state.linked_item_for_offer(circle.kind, &sender, &manifest)).flatten();
+                    let manifest = match offer.manifest(circle.kind) {
+                        Ok(manifest) => manifest,
+                        Err(_) if circle.kind == Kind::Notebooks => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if circle.kind == Kind::Notebooks {
+                        let bound = notebooks::unit(&manifest.files)
+                            .is_some_and(|uuid| notebooks::publication_id(circle, uuid, notebooks::private(&manifest.files)).0 == source.item_id);
+                        if !bound || !scope.admits_notebook_manifest(&manifest.files) {
+                            continue;
+                        }
+                    }
+                    let linked_item = (snapshot.linked && circle.kind != Kind::Notebooks)
+                        .then(|| state.linked_item_for_offer(circle.kind, &sender, &manifest)).flatten();
                     (Some(offer), linked_item)
                 } else {
                     (None, None)
@@ -562,6 +592,41 @@ impl Catalogue {
         self.state.lock().unwrap().check_transfer(transfer).map(|_| ())
     }
 
+    pub(crate) fn notebook_receipts(&self, circle: Circle) -> Vec<notebooks::NotebookReceipt> {
+        let state = self.state.lock().unwrap();
+        let Some(scope) = state.get(circle).filter(|scope| scope.selection.enabled && !scope.retired) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (peer, mirror) in &scope.incoming {
+            for row in mirror.publications.values() {
+                let Some(offer) = row.offer.as_ref().filter(|_| row.active()) else { continue };
+                let Some(item) = state.items.get(&row.id).filter(|item| item.available && item.incoming) else { continue };
+                let Ok(manifest) = offer.manifest(Kind::Notebooks) else { continue };
+                let Some(uuid) = notebooks::unit(&manifest.files).filter(|_| scope.admits_notebook_manifest(&manifest.files)) else { continue };
+                if offer.first().publication.publisher != *peer || !same_content(&item.manifest, &manifest)
+                    || scope.selection.items.get(&row.id) == Some(&false)
+                {
+                    continue;
+                }
+                let base = self.item_directory(&row.id, item);
+                let Some(definition) = manifest.files.iter().find(|file| file.path.ends_with("/book.json")) else { continue };
+                let Ok(file) = managed_path(&base, Folder::Notebooks, &definition.path) else { continue };
+                let media = manifest.files.iter().filter_map(|part| {
+                    let (_, name) = part.path.split_once("/media/")?;
+                    let path = managed_path(&base, Folder::Notebooks, &part.path).ok()?;
+                    Some((name.strip_suffix(".jpg")?.to_owned(), path))
+                }).collect();
+                out.push(notebooks::NotebookReceipt {
+                    id: row.id.0.clone(), author: peer.clone(), uuid: uuid.into(),
+                    generation: mirror.generation, revision: row.item_revision, hash: definition.entry.hash.clone(),
+                    restricted: notebooks::private(&manifest.files), file, media,
+                });
+            }
+        }
+        out
+    }
+
     pub(crate) fn begin_group_install(&self) -> Result<StagedItem> {
         self.begin_staging(TRANSFER_DIRECTORY)
     }
@@ -570,7 +635,14 @@ impl Catalogue {
         let root = stage.path.join(file.folder.name());
         let path = safe_join_with(&root, &file.path, &[]).ok_or(Refused)?;
         ensure!(file.folder.valid(&file.path) && hash == file.entry.hash.parse::<Hash>()?, Refused);
-        store.export(&hash, &path, ExportMode::Move)?;
+        if file.folder == Folder::Notebooks && file.path.contains("/media/") {
+            fs::create_dir_all(path.parent().ok_or(Refused)?)?;
+        }
+        if file.folder != Folder::Notebooks || !file.path.contains("/media/")
+            || !self.link_notebook_media(&file.entry.hash, &path)
+        {
+            store.export(&hash, &path, ExportMode::Move)?;
+        }
         let path = managed_path(&stage.path, file.folder, &file.path)?;
         ensure!(file_key(&path)?.0 == file.entry.size && hash_file(&path)? == file.entry.hash, Refused);
         ensure!(store.add_path(&path, cache_store::ImportMode::Reference)?.hash == hash, Refused);
@@ -657,6 +729,9 @@ impl Catalogue {
             Ok((true, old_dir))
         })?;
         stage.admitted = used;
+        if used && transfer.circle.kind == Kind::Notebooks {
+            self.notebook_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(path) = old_dir {
             self.remove_transfer_directory(&path);
         }
@@ -702,6 +777,11 @@ impl Catalogue {
         let mut active = BTreeSet::new();
         let mut downloading = BTreeSet::new();
         for scope in &state.circles {
+            if scope.circle.kind == Kind::Notebooks {
+                // The catalogue holds transport copies. Notebooks in the
+                // app store remain ordinary notebooks when a route ends.
+                continue;
+            }
             let enabled = scope.selection.enabled && !scope.retired;
             for id in scope.serving.published_items() {
                 known.insert(id.clone());
@@ -747,6 +827,32 @@ mod tests {
     use super::*;
     use crate::{group_serving::{Component, ScopedFile}, group_sync::{Request, RosterHead}};
     use cache_store::keys::SecretKey;
+
+    #[test]
+    fn a_notebook_package_can_change_within_the_same_millisecond() {
+        let author = SecretKey::generate().public().to_string();
+        let source = Publication { publisher: author.clone(), item_id: "notebook".into() };
+        let offer = |bytes: &[u8]| {
+            let file = ScopedFile {
+                component: Component::Notebooks,
+                relative_path: "a9649521-2286-4695-a40d-76aea555d4fb/book.json".into(),
+                hash: Hash::new(bytes),
+                size: bytes.len() as u64,
+            };
+            let mut row = Record::upsert(source.clone(), 1, file, Vec::new());
+            row.change = Some(ChangeStamp { at: 100, author: author.clone() });
+            GroupOffer { rows: vec![row], inline_cap: None }
+        };
+        let prior = offer(b"previous version");
+        let current = offer(b"current version");
+        let installed = Item {
+            kind: Kind::Notebooks, origin: Origin::Local, manifest: prior.manifest(Kind::Notebooks).unwrap(),
+            location: Location::Private, available: true, deleted: false, automatic: false,
+            linked: BTreeSet::new(), incoming: true, directory: None, group_version: None, seen: BTreeMap::new(),
+        };
+        assert!(installed.already_has(&prior, &prior.manifest(Kind::Notebooks).unwrap()));
+        assert!(!installed.already_has(&current, &current.manifest(Kind::Notebooks).unwrap()));
+    }
 
     #[test]
     fn a_delete_needs_the_authenticated_author_and_current_circle_binding() {

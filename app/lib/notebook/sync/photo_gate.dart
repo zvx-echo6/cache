@@ -11,11 +11,11 @@ import 'sync_engine_core.dart';
 Future<List<String>> notebookPhotosToSendFrom(NotebookStore notebooks, List<String> off, {required bool Function(String notebookId) included}) async {
   final out = <String>{};
   for (final n in notebooks.notebooks) {
-    if (off.contains(NotebookSyncCore.folderNameOf(n))) continue;
+    if (n.groupOrigin != null || off.contains(NotebookSyncCore.folderNameOf(n))) continue;
     final inc = included(n.id);
     final photoFields = {for (final f in n.def.fields) if (f.type == FieldType.photo && f.fid != null) f.fid!};
     for (final e in await notebooks.entries(n.id)) {
-      if (e.draft || (e.private && !inc)) continue;
+      if (e.groupOrigin != null || e.draft || (e.private && !inc)) continue;
       for (final p in e.photos) {
         out.add(NotebookSyncCore.photoPath(p.id));
       }

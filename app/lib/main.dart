@@ -1122,6 +1122,8 @@ class _CacheAppState extends State<CacheApp> {
     shareFolder: () => _supportPath == null ? null : Directory('$_supportPath/$kNotebookShareDir'),
     shareOn: () => sharing.running && sharing.shareOf('notebooks') != null,
     onActivity: (line) => sharing.addActivity(line),
+    groupExchange: plat.isWeb ? null : sharing.groupNotebookCall,
+    onGroupDeleteActivity: (line, key) => sharing.addActivity(line, recentlyDeletedKey: key),
     // Before notebook sync writes photos out, the engine is told which may go (nothing leaves for an entry not shared).
     prepareShare: () => sharing.refreshGate(),
     storePhoto: (id, bytes) async {
@@ -1483,7 +1485,9 @@ class _CacheAppState extends State<CacheApp> {
       if (!plat.isWeb) {
         unawaited(connections.syncAll());
         _shareSync = Timer.periodic(const Duration(minutes: 2), (_) {
-          if (sharing.running && sharing.shareOf('notebooks') != null) unawaited(connections.syncAll());
+          if (sharing.running && (sharing.shareOf('notebooks') != null || sharing.groupNotebookRevision != null)) {
+            unawaited(connections.syncAll());
+          }
         });
       }
     });
@@ -1492,6 +1496,7 @@ class _CacheAppState extends State<CacheApp> {
       if (e is PlaceSaved) {
         appActions.publishWatch();
         unawaited(notebooks.reload());
+        if (!plat.isWeb) connections.changed();
       }
       // A place removed from its card is no longer watched; the core deleted its entry in the Places notebook.
       if (e is PlaceRemoved) {
@@ -1499,6 +1504,7 @@ class _CacheAppState extends State<CacheApp> {
         unawaited(placeAlerts.forget('place:${e.key}'));
         appActions.publishWatch();
         unawaited(notebooks.reload());
+        if (!plat.isWeb) connections.changed();
       }
     });
     // A notebook that came in (Notebooks sharing switched on) may hold a saved place a linked device watches: its weather appears.
@@ -1509,6 +1515,7 @@ class _CacheAppState extends State<CacheApp> {
     nav.addListener(_onNav);
     // What a device-to-device sync brings into the Library's folders shows in the Library list at once.
     sharing.onShareChanged = (ids) {
+      if (!plat.isWeb && ids.contains('group-notebooks')) unawaited(connections.syncAll());
       if (ids.contains('library') || ids.contains('libraries')) unawaited(libraries.rescan());
       // A video a sync brought shows in the Videos list at once.
       if (ids.contains('videos')) unawaited(video.shareChanged(ids));

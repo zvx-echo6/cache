@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 /// The ops that change notebooks or entries (after them the map layers are brought in step).
-const CHANGES: [&str; 5] = ["notebook_save", "notebook_delete", "entry_save", "entry_delete", "import"];
+const CHANGES: [&str; 6] = ["notebook_save", "notebook_delete", "entry_save", "entry_delete", "import", "group_sync_save_notebook"];
 
 fn nb_err(e: cache_notebook::Error) -> Error {
     Error::new(ErrorCode::from_str_code(e.code), e.message)
@@ -111,7 +111,12 @@ impl Ext {
             }
             _ => nb.call(op, args_json).map_err(nb_err)?,
         };
-        if CHANGES.contains(&op) {
+        if op == "group_sync_save_entry" {
+            if let Err(e) = self.sync_places() {
+                self.places_synced.store(false, Ordering::SeqCst);
+                eprintln!("cache_search: group notebook places will retry: {}", e.message);
+            }
+        } else if CHANGES.contains(&op) {
             if let Err(e) = self.sync_layers() {
                 eprintln!("cache_search: notebook map layers not in step: {}", e.message);
             }

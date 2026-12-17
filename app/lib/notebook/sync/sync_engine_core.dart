@@ -342,7 +342,8 @@ class NotebookSyncCore {
 
   String get _nowWall => wallTime(_now().toIso8601String());
 
-  bool _included(Notebook n, NbEntry e) => !e.draft && (includePrivate || !e.private || privateBooks.contains(n.id));
+  bool _included(Notebook n, NbEntry e) =>
+      !e.draft && (kind != SyncKind.share || e.groupOrigin == null) && (includePrivate || !e.private || privateBooks.contains(n.id));
 
   // ---- the folder ----
 
@@ -605,7 +606,7 @@ class NotebookSyncCore {
   Future<Set<String>> _applyBookMarkers(List<({String name, int at})> marks) async {
     final gone = <String>{};
     for (final m in marks) {
-      final n = notebook.notebooks.where((x) => x.name == m.name).firstOrNull;
+      final n = notebook.notebooks.where((x) => x.groupOrigin == null && x.name == m.name).firstOrNull;
       if (n == null || n.savedPlaces || n.created > m.at || !(includePrivate || !n.private || privateBooks.contains(n.id))) continue;
       if ((await notebook.entries(n.id)).isNotEmpty) continue;
       try {
@@ -874,12 +875,17 @@ class NotebookSyncCore {
     _sharedBooks = null;
     if (!await folder.reachable()) throw const FileSystemException("Can't reach the folder");
     await notebook.reload();
-    final books = notebook.notebooks;
+    final books = notebook.notebooks.where((book) => kind != SyncKind.share || book.groupOrigin == null).toList();
     final byName = {for (final n in books) n.name: n};
     final cache = <String, (Notebook, NbEntry)>{};
-    for (final n in books) {
+    final groupEntries = <String>{};
+    for (final n in notebook.notebooks) {
       for (final e in await notebook.entries(n.id)) {
-        if (_included(n, e)) cache[e.id] = (n, e);
+        if (kind == SyncKind.share && (n.groupOrigin != null || e.groupOrigin != null)) {
+          groupEntries.add(e.id);
+        } else if (_included(n, e)) {
+          cache[e.id] = (n, e);
+        }
       }
     }
     final newOutside = <_Unit>[];
@@ -903,6 +909,7 @@ class NotebookSyncCore {
     // Notes whose id the person took out by hand in this run: never imported as new (see below).
     final held = <String>{};
     for (final id in ids) {
+      if (groupEntries.contains(id)) continue;
       if (_stopped.contains(id)) continue;
       if (open.contains(id)) {
         conflicts.addAll(_conflicts.where((c) => c.entryId == id));
@@ -1064,6 +1071,7 @@ class NotebookSyncCore {
     // Obsidian and Logseq notes the person made are left alone).
     for (final u in _ownFilesOnly ? const <_Unit>[] : newOutside) {
       if (u.origId != null) {
+        if (groupEntries.contains(u.origId)) continue;
         await _conflictCopy(u, byName, r);
         continue;
       }

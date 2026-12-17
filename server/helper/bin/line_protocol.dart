@@ -146,6 +146,10 @@ Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function
     final rawArgs = wireDecode(req['args'] ?? const {});
     if (rawArgs is! Map) throw const CacheSearchException('bad_json', 'A request\'s "args" is a JSON object');
     final args = rawArgs.cast<String, dynamic>();
+    final notebookOperation = args['op'];
+    if (op == 'notebook' && notebookOperation is String && notebookOperation.startsWith('group_sync_')) {
+      throw const CacheSearchException('forbidden', 'Notebook group sync is a local operation');
+    }
     Object? result;
     OpHandler? own;
     for (final h in handlers) {

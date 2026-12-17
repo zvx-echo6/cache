@@ -26,11 +26,13 @@
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
 mod join_pages;
+mod notebooks;
 mod place_events;
 mod positions;
 mod requests;
 pub mod sync;
 pub(crate) use requests::PATH_GROUP_REQ;
+pub(crate) use notebooks::call as notebook_call;
 
 use crate::transport::GroupInviteReady;
 use crate::{ct_eq, now_ms, rns_dest_bytes, Inner, SyncEngine, NO_RETICULUM};

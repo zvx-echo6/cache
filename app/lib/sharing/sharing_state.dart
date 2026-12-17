@@ -422,9 +422,16 @@ class SharingState extends ChangeNotifier {
   /// The last settled totals and index revision. The revision catches edits
   /// whose size stays the same; totals keep older native cores compatible.
   final Map<String, (int, int, String?)> _settled = {};
+  String? _groupNotebookRevision;
+  String? get groupNotebookRevision => status['group_notebooks_rev'] as String?;
 
   void _noteShareChanges() {
     final changed = <String>{};
+    final groupRev = groupNotebookRevision;
+    if (groupRev != _groupNotebookRevision) {
+      _groupNotebookRevision = groupRev;
+      changed.add('group-notebooks');
+    }
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
@@ -445,6 +452,11 @@ class SharingState extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> _call(String m, [Map<String, Object?> a = const {}]) => _driver.call(m, a);
+
+  Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
+    if (!running || groupNotebookRevision == null) return {'circles': const []};
+    return _driver.callQuiet(method, args);
+  }
 
   String get name => (status['name'] as String?) ?? deviceName;
 
@@ -518,8 +530,8 @@ class SharingState extends ChangeNotifier {
   final List<Map<String, dynamic>> _extraLog = [];
 
   /// A line this app adds to the Activity (the notebook sync's: the engine's own log has the file transfers).
-  void addActivity(String text) {
-    _extraLog.insert(0, {'text': text, 'at': DateTime.now().millisecondsSinceEpoch});
+  void addActivity(String text, {String? recentlyDeletedKey}) {
+    _extraLog.insert(0, {'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': ?recentlyDeletedKey});
     if (_extraLog.length > 100) _extraLog.removeRange(100, _extraLog.length);
     notifyListeners();
   }

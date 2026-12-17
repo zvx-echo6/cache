@@ -620,9 +620,27 @@ class SharingHost {
 
   /// Last settled totals and index revision. Older cores omit the revision; their totals remain the fallback.
   final Map<String, (int, int, String?)> _settled = {};
+  String? _groupNotebookRevision;
+  final List<Map<String, Object?>> _notebookDeleteActivity = [];
+
+  Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
+    final core = _core;
+    if (core == null || status['group_notebooks_rev'] == null) return {'circles': const []};
+    return core.call(method, args);
+  }
+
+  void addNotebookDeleteActivity(String text, String key) {
+    _notebookDeleteActivity.insert(0, {'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': key});
+    if (_notebookDeleteActivity.length > 100) _notebookDeleteActivity.removeLast();
+  }
 
   void _noteShareChanges() {
     final changed = <String>{};
+    final groupRev = status['group_notebooks_rev'] as String?;
+    if (groupRev != _groupNotebookRevision) {
+      _groupNotebookRevision = groupRev;
+      changed.add('group-notebooks');
+    }
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
@@ -665,7 +683,10 @@ class SharingHost {
         'starting': _starting,
         'error': error,
         'name': (status['name'] as String?) ?? deviceName,
-        'status': status,
+        'status': {
+          ...status,
+          if (_notebookDeleteActivity.isNotEmpty) 'log': [..._notebookDeleteActivity, ...?status['log'] as List?],
+        },
         'entries': [for (final entry in _entries) {...entry}],
         'entries_error': _entriesError,
         'bluetooth_wanted': _bluetoothWanted,

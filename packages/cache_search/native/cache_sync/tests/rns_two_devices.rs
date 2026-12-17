@@ -439,6 +439,96 @@ fn a_group_replica_window_requires_the_published_identity() {
 }
 
 #[test]
+fn notebook_packages_are_complete_signed_and_checked_against_current_group_policy() {
+    use cache_sync::{circles::Kind, group_serving::SUMMARY};
+    use serde_json::Value;
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let provider = scoped::configured_engine(&tmp.path().join("provider"), "Provider", json!({
+        "rns_interfaces":{"tcp_listen":addr,"ingress_control":false},
+    }));
+    let client = scoped::configured_engine(&tmp.path().join("client"), "Member", json!({
+        "rns_interfaces":{"tcp_connect":addr,"ingress_control":false},
+    }));
+    let outsider = scoped::configured_engine(&tmp.path().join("outsider"), "Outsider", json!({
+        "rns_interfaces":{"tcp_connect":addr,"ingress_control":false},
+    }));
+    scoped::link(&provider, &outsider);
+    let group = scoped::group(&provider, "Notebook group");
+    let group_id = data_encoding::HEXLOWER.encode(&group);
+    scoped::join(&provider, &client, group, false);
+    scoped::negotiate(&provider, &client, group);
+
+    let visible = "a9649521-2286-4695-a40d-76aea555d4fb";
+    let private = "732ce9f5-84e3-4c6d-a544-52593aa80ed4";
+    let photo = tmp.path().join("synthetic-photo.jpg");
+    let bytes = random(25 * 1024, 59);
+    scoped::put(&photo, &bytes);
+    let media = json!({"5259587dde4069a7b0d6376aa803aac020601fde573e6134424d87b1a0b1be5d":photo});
+    let select = |engine: &cache_sync::SyncEngine, choices| {
+        call(engine, "group_notebook_select", json!({"group":group_id,"enabled":true,"choices":choices}));
+    };
+    let scope = |engine: &cache_sync::SyncEngine| call(engine, "group_notebook_status", json!({}))["circles"][0].clone();
+    let publish = |uuid: &str, secret: bool| {
+        let mut params = scope(&provider);
+        params["uuid"] = json!(uuid);
+        params["private"] = json!(secret);
+        params["body"] = json!(format!("signed content for {uuid}"));
+        params["media"] = media.clone();
+        call(&provider, "group_notebook_publish", params);
+    };
+    select(&provider, json!({(private):true}));
+    select(&client, json!({}));
+    publish(visible, false);
+    publish(private, true);
+    let mut completed = scope(&provider);
+    completed["keep"] = json!([visible, format!("{private}/private")]);
+    completed["complete"] = json!(true);
+    call(&provider, "group_notebook_restrict", completed);
+    let request = scoped::scope(&provider, group, Kind::Notebooks);
+    let peer = scoped::key(&provider);
+    let denied = scoped::raw(&outsider, peer, SUMMARY, scoped::raw_scope(request));
+    assert_eq!(denied["ok"], false);
+    let inbox = || client.call("group_notebook_inbox", &scope(&client)).unwrap_or_else(|_| json!({"packages":[]}));
+    wait("the whole notebook and its media", 90, || {
+        inbox()["packages"].as_array().is_some_and(|packages| packages.iter().any(|p| p["uuid"] == visible))
+    });
+    let arrived = inbox();
+    assert_eq!(arrived["packages"].as_array().unwrap().len(), 1);
+    let record = &arrived["packages"][0];
+    assert_eq!(record["author"], peer.to_string());
+    assert_eq!(record["body"], format!("signed content for {visible}"));
+    let public_photo = record["media"].as_object().unwrap().values().next().and_then(Value::as_str).unwrap();
+    assert_eq!(std::fs::read(public_photo).unwrap(), bytes);
+    let mut check = scope(&client);
+    check["id"] = record["id"].clone();
+    check["revision"] = record["revision"].clone();
+    check["hash"] = record["hash"].clone();
+    assert_eq!(call(&client, "group_notebook_check", check.clone())["allowed"], true);
+
+    select(&client, json!({(visible):false,(private):true}));
+    assert_eq!(call(&client, "group_notebook_check", check)["allowed"], false);
+    wait("only the explicitly selected private notebook", 90, || {
+        inbox()["packages"].as_array().is_some_and(|packages| packages.len() == 1 && packages[0]["uuid"] == private)
+    });
+    let selected = inbox();
+    let file = selected["packages"][0]["media"].as_object().unwrap().values().next().and_then(Value::as_str).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(std::fs::metadata(public_photo).unwrap().ino(), std::fs::metadata(file).unwrap().ino());
+    let member = scoped::key(&client);
+    call(&provider, "test_group_remove_now", json!({"group":group_id,"dev":member}));
+    wait("the removed member loses its notebook circle", 60, || {
+        call(&client, "group_notebook_status", json!({}))["circles"].as_array().unwrap().is_empty()
+    });
+    for engine in [provider, client, outsider] {
+        engine.close();
+    }
+}
+
+#[test]
 fn scoped_windows_recheck_after_waits_and_reject_stale_resume_after_restart() {
     use cache_sync::{circles::{Folder, Kind}, group_serving::{Query, Reply}};
 

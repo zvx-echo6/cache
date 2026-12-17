@@ -192,6 +192,15 @@ class NotebookState extends ChangeNotifier implements NotebookStore {
     return r;
   }
 
+  Future<Map<String, dynamic>> groupSyncCall(String op, Map<String, dynamic> args) async {
+    final result = await backend.call(op, args);
+    if (op == 'group_sync_save_notebook' || op == 'group_sync_save_entry') {
+      _revision++;
+      await reload();
+    }
+    return result;
+  }
+
   // ---- notebooks ----
 
   /// Makes a notebook (no [id], or an id not used here yet) or replaces its definition and switches. A name another notebook has

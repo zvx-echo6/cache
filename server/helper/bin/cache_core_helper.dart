@@ -166,6 +166,8 @@ Future<void> main() async {
         mediaDir: Directory('${dirs.support.path}/notebook'),
       ),
       shareOn: () => host.running && host.shareOf('notebooks') != null,
+      groupExchange: host.groupNotebookCall,
+      onGroupDeleteActivity: host.addNotebookDeleteActivity,
       prepareShare: host.refreshGate,
       offChanged: host.refreshOff,
       templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
