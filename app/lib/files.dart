@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 import 'package:cache_files/temporary_file.dart';
 import 'platform.dart' as plat;
 
@@ -87,5 +88,18 @@ void writeStringAtomicSync(File file, String text) {
       if (tmp.existsSync()) tmp.deleteSync();
     } catch (_) {}
     rethrow;
+  }
+}
+
+/// Read and change a small text file under the same lease, then publish it.
+/// Used when two app isolates can update different settings in one file.
+void updateStringAtomicSync(File file, String Function(String? current) update) {
+  final writer = TemporaryFile.acquireSync(file);
+  try {
+    final before = file.existsSync() ? file.readAsStringSync(encoding: const Utf8Codec(allowMalformed: true)) : null;
+    writer.file.writeAsStringSync(update(before), flush: true);
+    renameOverSync(writer.file, file.path);
+  } finally {
+    writer.close();
   }
 }

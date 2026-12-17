@@ -21,7 +21,7 @@ typedef NotebookCall = FutureOr<Map<String, dynamic>> Function(String op, Map<St
 ///
 /// The engine's reads (`notebooks`, `notebook`, `journal`, `nameTaken`) answer from the list read by the last [reload] or write,
 /// as the phone's store does.
-class CoreNotebookStore implements NotebookStore {
+class CoreNotebookStore with NotebookRecovery implements NotebookStore, PermanentNotebookDeletion {
   CoreNotebookStore({required this.call, required this.mediaDir});
 
   final NotebookCall call;
@@ -86,6 +86,11 @@ class CoreNotebookStore implements NotebookStore {
         await call('notebook_delete', {'id': id});
       });
 
+  @override
+  Future<void> deleteNotebookPermanently(String id) => _change(() async {
+        await call('notebook_delete_permanent', {'id': id});
+      });
+
   /// As the phone's store: a notebook that exists keeps the fields it has, hidden ones included, whatever [def] lists.
   @override
   Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef}) => _change(() async {
@@ -136,6 +141,8 @@ class CoreNotebookStore implements NotebookStore {
     bool draft = false,
     bool private = false,
     Map<String, dynamic> props = const {},
+    HeldSyncEdit? syncEdit,
+    ({String format, List<String> lines})? syncExtra,
   }) =>
       _change(() async => NbEntry.fromJson(await call('entry_save', {
             'id': ?id,
@@ -150,12 +157,39 @@ class CoreNotebookStore implements NotebookStore {
             'draft': draft,
             'private': private,
             if (props.isNotEmpty) 'props': props,
+            if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
+            if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},
           })));
 
   @override
   Future<void> deleteEntry(String id) => _change(() async {
         await call('entry_delete', {'id': id});
       });
+
+  @override
+  Future<void> deleteEntryPermanently(String id) => _change(() async {
+        await call('entry_delete_permanent', {'id': id});
+      });
+
+  @override
+  Future<Map<String, dynamic>> recoveryCall(String op, Map<String, dynamic> args) async {
+    switch (op) {
+      case 'recovery_sync_ids':
+        try {
+          return await call(op, args);
+        } on CacheSearchException catch (e) {
+          if (e.code == 'unsupported') return {};
+          rethrow;
+        }
+      case 'entry_delete':
+      case 'notebook_delete':
+      case 'place_delete':
+      case 'recovery_restore':
+        return _change(() async => call(op, args));
+      default:
+        return call(op, args);
+    }
+  }
 
   // ---- photos ----
 

@@ -715,7 +715,9 @@ impl Handle {
         self.ext.configure_regions(cfg.regions)?;
         let regions_ms = t.elapsed().as_millis() as u64;
         let t = std::time::Instant::now();
-        self.configure_ext(cfg.user, cfg.live, cfg.routing, cfg.video, cfg.places);
+        let notebook_db = cfg.notebook.as_ref().map(|n| n.db_path.clone())
+            .or_else(|| self.ext.notebook.as_ref().map(|n| n.cfg().db_path.clone()));
+        self.configure_ext(cfg.user, cfg.live, cfg.routing, cfg.video, cfg.places, notebook_db.as_deref());
         self.attach_kw_indexes(old_kw);
         self.ext.plug_regions();
         let ext_ms = t.elapsed().as_millis() as u64;
@@ -724,6 +726,9 @@ impl Handle {
         let layers_ms = t.elapsed().as_millis() as u64;
         let t = std::time::Instant::now();
         self.ext.configure_notebook(cfg.notebook);
+        if let Err(e) = self.ext.recover_at_open() {
+            eprintln!("cache_search: notebook recovery will retry before places reconciliation: {}", e.message);
+        }
         let notebook_ms = t.elapsed().as_millis() as u64;
         self.ext.plug_elevation();
         let total_ms = t_all.elapsed().as_millis() as u64;
