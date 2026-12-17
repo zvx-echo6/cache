@@ -525,6 +525,8 @@ pub struct BuildService {
     pub(crate) st: Mutex<State>,
     /// Held while pack files, work shards and the library folders change, and during a publish.
     ops: Mutex<()>,
+    #[cfg(test)]
+    publish_available: Mutex<Option<u64>>,
     wake: (Mutex<bool>, Condvar),
     rt: Mutex<Option<tokio::runtime::Handle>>,
     pub(crate) drop: dropdir::DropState,
@@ -744,6 +746,8 @@ impl BuildService {
                 retry_after: HashMap::new(),
             }),
             ops: Mutex::new(()),
+            #[cfg(test)]
+            publish_available: Mutex::new(None),
             wake: (Mutex::new(false), Condvar::new()),
             rt: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             drop,
@@ -906,10 +910,14 @@ impl BuildService {
     }
 
     pub(crate) fn save_queue_locked(&self, st: &State) {
-        let q = QueueFile { paused: st.paused, items: st.items.clone() };
-        if let Err(e) = write_json(&self.data.join("build/queue.json"), &q) {
+        if let Err(e) = self.write_queue_locked(st) {
             eprintln!("cache: writing queue.json: {e}");
         }
+    }
+
+    fn write_queue_locked(&self, st: &State) -> std::io::Result<()> {
+        let q = QueueFile { paused: st.paused, items: st.items.clone() };
+        write_json(&self.data.join("build/queue.json"), &q)
     }
 
     fn save_meta(&self, m: &LibMeta) -> std::io::Result<()> {
@@ -2316,7 +2324,14 @@ impl BuildService {
         let pos = st.items.iter().filter(|i| i.state == S::Queued).count() + 1;
         let v = BuildService::item_view(&item, Some(pos));
         st.items.push(item);
-        self.save_queue_locked(&st);
+        if let Err(error) = self.write_queue_locked(&st) {
+            st.items.pop();
+            return Err(if is_disk_full(&error) {
+                err(507, "no_space", "Not enough space to save this upload in the queue.")
+            } else {
+                err(500, "server_error", format!("Could not save this upload in the queue: {error}"))
+            });
+        }
         drop(st);
         self.poke();
         Ok(v)

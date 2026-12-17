@@ -3,6 +3,7 @@
 
 use super::{write_bytes_atomic, write_json, BuildService, LibMeta};
 use super::publication::{check_publication_documents, published_headers, sync_dir};
+use crate::library::dir_bytes;
 use cache_builder::{incremental, library::SETTINGS_FILE, pack::pack_file_name};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -31,6 +32,19 @@ fn absent<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn available(path: &Path) -> Result<u64, String> {
+    incremental::available_bytes(path).map_err(|e| format!("checking space for library publication: {e}"))
+}
+
+fn require_space(phase: &str, path: &Path, bytes: u64, measure: &dyn Fn(&Path) -> Result<u64, String>) -> Result<(), String> {
+    let free = measure(path)?;
+    let reserve = incremental::margin_for(bytes);
+    if free < bytes.saturating_add(reserve) {
+        return Err(format!("Not enough space to publish this library: {phase} needs {bytes} bytes plus a {reserve}-byte reserve, and {free} bytes are free."));
+    }
+    Ok(())
 }
 
 impl Bundle {
@@ -109,7 +123,9 @@ impl Bundle {
     }
 
     fn prepare(
-        &self, meta: &LibMeta, source_packs: &Path, stage_shard: impl FnOnce(&Path) -> Result<usize, String>, cancelled: &dyn Fn() -> bool,
+        &self, meta: &LibMeta, source_packs: &Path, shard_bytes: u64,
+        stage_shard: impl FnOnce(&Path) -> Result<usize, String>, cancelled: &dyn Fn() -> bool,
+        measure: &dyn Fn(&Path) -> Result<u64, String>,
     ) -> Result<Commit, String> {
         let id = &meta.id;
         let old_settings = fs::read(self.live.join(SETTINGS_FILE)).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
@@ -118,6 +134,7 @@ impl Bundle {
         let version = seq.to_string();
         let commit = Commit { seq, published_at: crate::library::now_rfc3339() };
         let io = |error: io::Error| format!("staging publication of {id}: {error}");
+        self.require_stage_space(shard_bytes, source_packs, measure)?;
         fs::create_dir(&self.stage).map_err(io)?;
         let staging = (|| -> Result<(), String> {
             self.copy_library_files().map_err(io)?;
@@ -135,6 +152,7 @@ impl Bundle {
                 let settings = incremental::library_settings_json(id, &meta.title, &version);
                 write_bytes_atomic(&self.stage.join(SETTINGS_FILE), settings.as_bytes()).map_err(io)?;
                 let value = serde_json::from_str(&settings).map_err(|e| e.to_string())?;
+                require_space("keyword staging", &self.stage, self.keyword_bytes(dir_bytes(&shard)), measure)?;
                 incremental::stage_publication_keywords(&self.stage, &value, id, &version, points, cancelled)
                     .map_err(|e| e.to_string())?;
             }
@@ -149,6 +167,22 @@ impl Bundle {
             return Err(error);
         }
         Ok(commit)
+    }
+
+    fn keyword_bytes(&self, shard_bytes: u64) -> u64 {
+        // The keyword writer can hold the working index and the sealed copy.
+        let previous = dir_bytes(&self.live.join(incremental::PUBLISHED_KEYWORDS));
+        shard_bytes.max(previous.saturating_mul(2))
+    }
+
+    fn require_stage_space(&self, shard_bytes: u64, source_packs: &Path, measure: &dyn Fn(&Path) -> Result<u64, String>) -> Result<(), String> {
+        let other = dir_bytes(&self.live).saturating_sub(dir_bytes(&self.live.join("shard")))
+            .saturating_sub(dir_bytes(&self.live.join("packs")));
+        // Include the ancillary files and existing pack sizes even when they
+        // can be hard-linked. The first check also covers small metadata files.
+        let bytes = shard_bytes.saturating_add(self.keyword_bytes(shard_bytes)).saturating_add(other)
+            .saturating_add(dir_bytes(source_packs));
+        require_space("staging", self.parent(), bytes, measure)
     }
 
     fn copy_library_files(&self) -> io::Result<()> {
@@ -182,10 +216,10 @@ impl Bundle {
             check_publication_documents(shard, &packs, meta)?;
         }
         let io = |e: io::Error| format!("installing the recovered publication: {e}");
-        let record = self.prepare(meta, &packs, |dest| {
+        let record = self.prepare(meta, &packs, dir_bytes(shard), |dest| {
             link_tree(shard, dest).map_err(io)?;
             Ok(meta.books.iter().map(|book| book.pieces as usize).sum())
-        }, &|| false)?;
+        }, &|| false, &available)?;
         self.write_record(&record).map_err(io)?;
         fs::rename(&self.live, &self.previous).map_err(io)?;
         sync_dir(self.parent()).map_err(io)?;
@@ -245,13 +279,29 @@ impl BuildService {
 
     pub(super) fn prepare_bundle(&self, meta: &LibMeta, bundle: &Bundle) -> Result<Commit, String> {
         let id = &meta.id;
-        bundle.prepare(meta, &self.packs_dir(id), |shard| {
+        let work = self.work_dir(id);
+        let packs = self.packs_dir(id);
+        let measure = |path: &Path| {
+            #[cfg(test)]
+            if let Some(bytes) = *super::lock(&self.publish_available) {
+                return Ok(bytes);
+            }
+            available(path)
+        };
+        let work_bytes = if meta.books.is_empty() { 0 } else if work.join("segments").is_dir() {
+            dir_bytes(&work)
+        } else {
+            dir_bytes(&bundle.live.join("shard")).max(dir_bytes(&packs).saturating_mul(2))
+        };
+        require_space("work-shard optimization", &self.work_root(id), work_bytes, &measure)?;
+        bundle.prepare(meta, &packs, work_bytes, |shard| {
             {
                 let work = self.open_work(id)?;
                 work.optimize().and_then(|()| work.flush()).map_err(|e| e.to_string())?;
             }
-            incremental::publish_copy(&self.work_dir(id), shard).map_err(|e| e.to_string())
-        }, &|| self.is_stopping())
+            bundle.require_stage_space(dir_bytes(&work), &packs, &measure)?;
+            incremental::publish_copy(&work, shard).map_err(|e| e.to_string())
+        }, &|| self.is_stopping(), &measure)
     }
 
     pub(super) fn install_bundle(&self, bundle: &Bundle, commit: &Commit) -> Result<(), String> {

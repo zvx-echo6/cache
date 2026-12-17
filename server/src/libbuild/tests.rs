@@ -995,6 +995,28 @@ async fn uploads_are_streamed_checked_and_queued() {
     assert_eq!(std::fs::read_dir(d.0.join("build/pending")).unwrap().count(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upload_rejected_by_the_queue_write_is_absent_after_restart() {
+    use http_body_util::Full;
+    let d = TempDir::new("upload-queue-write-failed");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "L");
+    let pdf = book("upload", 2, None);
+    let queue_tmp = d.0.join("build/queue.tmp");
+    std::os::unix::fs::symlink("/dev/full", &queue_tmp).unwrap();
+    let result = svc.upload(&lib, None, "name=full.pdf", Some(pdf.len() as u64), Full::new(Bytes::from(pdf))).await;
+    let error = result.unwrap_err();
+    assert_eq!((error.status, error.code), (507, "no_space"));
+    assert!(lock(&svc.st).items.is_empty());
+    assert_eq!(std::fs::read_dir(svc.pending_dir()).unwrap().count(), 0);
+    drop(svc);
+    std::fs::remove_file(queue_tmp).unwrap();
+    let (svc, _) = rig(&d);
+    assert!(lock(&svc.st).items.is_empty());
+    assert_eq!(std::fs::read_dir(svc.pending_dir()).unwrap().count(), 0);
+}
+
 // ---- the drop folder
 
 fn drop_rig(dir: &TempDir, settle_ms: u64) -> (Arc<BuildService>, Arc<FakeEmbed>, String, PathBuf) {

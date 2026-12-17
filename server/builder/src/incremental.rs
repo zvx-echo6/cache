@@ -13,6 +13,7 @@ use edge::{Distance, EdgeConfig, EdgeShard, EdgeShardRead, EdgeVectorParamsBuild
 use std::collections::BTreeMap;
 use std::path::Path;
 pub use cache_search::idxsnap::PUBLISHED_KEYWORDS;
+pub use cache_search::libupdate::{available_bytes, margin_for};
 
 /// The text of a library's `cache-library.json` (pretty JSON and a final newline).
 pub fn library_settings_json(id: &str, title: &str, version: &str) -> String {

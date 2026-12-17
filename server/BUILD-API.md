@@ -27,6 +27,10 @@ The previous generation remains searchable while the builder prepares the next o
 sync. `dirty` stays true until the switch and its metadata have been saved. On restart the pending record lets Cache keep the
 complete generation selected by the switch or restore the previous one.
 
+Publication checks free space before optimizing the working shard and before staging the replacement. The builder keeps a margin
+of at least 256 MiB and reports a publication error when there is too little space. An upload that cannot be saved to the queue
+fails the request and discards its temporary PDF.
+
 Each PDF is read (MuPDF) in a child process: the server runs itself as the hidden `cache extract-pdf`, with a time limit
 (2 minutes plus 15 seconds per MB, at most an hour) and, on Linux, an address-space limit (2 GiB plus 64 times the file size, at
 most 8 GiB). A damaged PDF that crashes MuPDF, runs out of time or memory fails its own book with "Cache couldn't read this PDF; it
