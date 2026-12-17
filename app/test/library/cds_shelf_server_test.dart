@@ -81,6 +81,7 @@ void main() {
           'aid': {
             'cdoc': 1,
             'doc_id': 'aid',
+            'doc_version': 1,
             'page_count': 120,
             'source': {'size': 58000000, 'blake3': sampleHash('aid')},
             'book': {

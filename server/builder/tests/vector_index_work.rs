@@ -82,8 +82,90 @@ fn a_work_shard_optimized_before_publishing_has_its_vector_index() {
     let kinds = segment_indexes(&published);
     assert!(kinds.iter().any(|k| k == "hnsw"), "the published copy has the vector index: {kinds:?}");
     // more books after it go on in the same work shard
-    let w = WorkShard::open(&work).unwrap();
-    w.upsert_pack(&pack("w9999", 3)).unwrap();
-    w.optimize().unwrap();
-    w.flush().unwrap();
+    {
+        let w = WorkShard::open(&work).unwrap();
+        w.upsert_pack(&pack("w9999", 3)).unwrap();
+        w.optimize().unwrap();
+        w.flush().unwrap();
+    }
+    let next = tmp.path().join("published-next");
+    assert_eq!(publish_copy(&work, &next).unwrap(), 3003);
+    assert!(segment_indexes(&next).iter().any(|k| k == "hnsw"));
+    assert_eq!(cache_search::libadd::check_library(&published, None).unwrap()["docs"], 3000);
+}
+
+#[test]
+fn publication_work_child() {
+    let Some(work) = std::env::var_os("CACHE_TEST_WORK_SHARD") else { return };
+    let work = std::path::PathBuf::from(work);
+    if let Some(copy) = std::env::var_os("CACHE_TEST_PUBLICATION_COPY") {
+        publish_copy(&work, Path::new(&copy)).unwrap();
+    } else {
+        let w = WorkShard::open(&work).unwrap();
+        w.optimize().unwrap();
+        w.flush().unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn interrupt_when(mut child: std::process::Child, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("publication child exited before the cut: {status}");
+        }
+        if ready() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("publication child did not reach the cut");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(9));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn killing_optimization_and_a_partial_copy_leaves_the_previous_shard_readable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let old = tmp.path().join("published");
+    let partial = tmp.path().join("partial");
+    {
+        let w = WorkShard::open(&work).unwrap();
+        w.upsert_pack(&pack("w0000", 100)).unwrap();
+        w.flush().unwrap();
+    }
+    assert_eq!(publish_copy(&work, &old).unwrap(), 100);
+    {
+        let w = WorkShard::open(&work).unwrap();
+        for d in 1..40 {
+            w.upsert_pack(&pack(&format!("w{d:04}"), 100)).unwrap();
+        }
+        w.flush().unwrap();
+    }
+    let child = || {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "publication_work_child", "--nocapture"]).env("CACHE_TEST_WORK_SHARD", &work);
+        cmd
+    };
+    interrupt_when(child().spawn().unwrap(), || {
+        // Edge builds the new segment here while the current segment remains open.
+        std::fs::read_dir(work.join("temp_segments")).is_ok_and(|mut files| files.next().is_some())
+    });
+    assert_eq!(cache_search::libadd::check_library(&old, None).unwrap()["docs"], 100);
+    {
+        let w = WorkShard::open(&work).unwrap();
+        w.optimize().unwrap();
+        w.flush().unwrap();
+    }
+    interrupt_when(child().env("CACHE_TEST_PUBLICATION_COPY", &partial).spawn().unwrap(), || partial.is_dir());
+    assert_eq!(cache_search::libadd::check_library(&old, None).unwrap()["docs"], 100);
+    assert_eq!(publish_copy(&work, &tmp.path().join("retry")).unwrap(), 4000);
 }
