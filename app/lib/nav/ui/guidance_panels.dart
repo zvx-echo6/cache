@@ -7,12 +7,76 @@ import '../../maps/ui/map_widgets.dart';
 import '../../theme.dart';
 import '../guidance.dart';
 import '../nav_state.dart';
+import '../route_choices.dart';
 import '../street_names.dart';
 import '../units.dart';
 import '../voice_guidance/voice_icons.dart';
 import '../voice_guidance/voice_scheduler.dart' show VoiceCard, VoiceDisplay, VoiceSectionChip;
 import 'lane_strip.dart';
 import 'landmark_review.dart';
+
+/// The one action for the currently offered route, shared by both phone guidance views.
+class RouteChoiceRow extends StatelessWidget {
+  const RouteChoiceRow({super.key, required this.nav, this.onApplied});
+
+  final NavState nav;
+  final VoidCallback? onApplied;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: nav,
+    builder: (context, _) {
+      final offer = nav.routeChoice;
+      if (!nav.supportsLiveNavigation || offer == null) return const SizedBox.shrink();
+      final revision = nav.routePlanRevision;
+      final k = context.t;
+      Future<void> accept() async {
+        final status = await nav.acceptRouteChoice(offer.token, revision: revision);
+        if (status == RouteChoiceAcceptance.applied && context.mounted) onApplied?.call();
+      }
+
+      return Material(
+        color: Color.alphaBlend(k.accent.withValues(alpha: 0.10), k.surface),
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: Semantics(
+          container: true,
+          button: true,
+          label: '${offer.actionLabel}, ${offer.subtitle}',
+          excludeSemantics: true,
+          onTap: accept,
+          child: InkWell(
+            key: const ValueKey('route-choice-row'),
+            onTap: accept,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 56),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                child: Row(
+                  children: [
+                    Icon(Icons.alt_route, color: k.accent),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(offer.actionLabel, style: TextStyle(color: k.text, fontSize: 16, height: 1.18, fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 2),
+                          Text(offer.subtitle, style: TextStyle(color: k.secondary, fontSize: 14, height: 1.18)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
 
 IconData iconForTurn(TurnIcon t) => switch (t) {
       TurnIcon.start => Icons.navigation,

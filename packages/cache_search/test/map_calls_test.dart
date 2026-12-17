@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -83,6 +84,77 @@ CsNative _workerFake() => MapFake()
   ..mapReplies['progress'] = jsonEncode((jsonDecode(fixture('progress-walk.json')) as List).first)
   ..mapReplies['save'] = '{"key":"walgreens","name":"Walgreens","lat":42.539,"lon":-113.787,"label":null}'
   ..mapReplies['places'] = '{"places":[{"key":"home","name":"Home","lat":42.5,"lon":-113.8,"label":"cabin"}]}';
+
+class _OlderMapFake extends MapFake {
+  @override
+  String? mapRoute(int handle, String requestJson) {
+    final request = jsonDecode(requestJson) as Map;
+    if (request.containsKey('drive_choice') || request.containsKey('base_route_id')) {
+      throw StateError('A choice probe was sent to the synchronous router');
+    }
+    return fixture('route-drive-challis.json');
+  }
+}
+
+class _SlowChoiceMap extends _OlderMapFake implements CsMapChoiceNative {
+  Stopwatch? _probe;
+
+  @override
+  int mapChoiceStart(int handle, String requestJson) {
+    final request = jsonDecode(requestJson) as Map;
+    if (request['drive_choice'] != true || request['base_route_id'] != 'active') {
+      throw StateError('The probe must carry the active route ID');
+    }
+    if ((request['to'] as Map)['name'] == 'invalid') {
+      error = '{"code":"bad_json","message":"to: not found"}';
+      return 0;
+    }
+    _probe = Stopwatch()..start();
+    return 22;
+  }
+
+  @override
+  String? jobProgress(int job) => jsonEncode({'state': 'running', 'done': 0, 'total': 1});
+
+  @override
+  void jobFree(int job) { _probe = null; }
+
+  @override
+  String? mapProgress(int handle, String requestJson) {
+    if (_probe == null) throw StateError('Progress must run while the probe is active');
+    return jsonEncode((jsonDecode(fixture('progress-walk.json')) as List).first);
+  }
+}
+
+CsNative _slowChoiceWorker() => _SlowChoiceMap();
+
+CsNative _olderWorkerFake() => _OlderMapFake();
+
+class _LateChoiceStart implements CoreTransport {
+  final started = Completer<int>();
+  final freed = Completer<int>();
+  final calls = <String>[];
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    calls.add(op);
+    switch (op) {
+      case 'open':
+      case 'close':
+        return null;
+      case 'mapChoiceStart':
+        return started.future;
+      case 'jobFree':
+        freed.complete(args['job'] as int);
+        return null;
+      default:
+        throw StateError('Unexpected core call $op');
+    }
+  }
+
+  @override
+  Future<void> close() async {}
+}
 
 void main() {
   group('reading the answers of the core', () {
@@ -322,6 +394,47 @@ void main() {
       expect(saved.key, 'walgreens');
       expect((await core.savedPlaces()).single.name, 'Home');
       await core.close();
+    });
+
+    test('an older core without a choice job gives no choice without calling the synchronous router', () async {
+      final core = await SearchCore.open(const [], native: _olderWorkerFake);
+      addTearDown(core.close);
+      const to = {'lat': 44.2, 'lon': -114.9};
+      final choice = await core.mapRoute(to: to, driveChoice: true);
+      expect(choice.ok, isFalse);
+      expect(choice.errors.single.code, 'no_choice');
+      expect(choice.alternatives, isEmpty);
+      final basedChoice = await core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
+      expect(basedChoice.errors.single.code, 'no_choice');
+      expect((await core.mapRoute(to: to)).ok, isTrue);
+    });
+
+    test('a slow choice job leaves progress responsive on the same worker', () async {
+      final core = await SearchCore.open(const [], native: _slowChoiceWorker);
+      addTearDown(core.close);
+      const to = {'lat': 44.2, 'lon': -114.9};
+      final route = await core.mapRoute(to: to);
+      final choice = core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
+      final timedOut = expectLater(choice, throwsA(isA<TimeoutException>()));
+      final p = await core.mapProgress(route, lat: 44.05, lon: -115.42).timeout(const Duration(milliseconds: 500));
+      expect(p.leg, isNotNull);
+      await timedOut;
+      await expectLater(core.mapRoute(to: {'name': 'invalid'}, driveChoice: true, baseRouteId: 'active'),
+          throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', 'to: not found')));
+    });
+
+    test('a delayed choice start times out and frees a job admitted after the deadline', () async {
+      final transport = _LateChoiceStart();
+      final core = await SearchCore.open(const [], transport: transport);
+      addTearDown(core.close);
+      const to = {'lat': 44.2, 'lon': -114.9};
+      final route = core.mapRoute(to: to, driveChoice: true, baseRouteId: 'active');
+      await expectLater(route.timeout(const Duration(seconds: 3)),
+        throwsA(isA<TimeoutException>().having((e) => e.message, 'message', 'The route choice timed out')));
+      expect(transport.calls, ['open', 'mapChoiceStart']);
+      transport.started.complete(22);
+      expect(await transport.freed.future.timeout(const Duration(seconds: 1)), 22);
+      expect(transport.calls, ['open', 'mapChoiceStart', 'jobFree']);
     });
 
     test('the screen\'s avoid toggles and notes: sent only when on, read when present', () async {

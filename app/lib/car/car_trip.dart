@@ -2,6 +2,7 @@ import 'package:cache_search/cache_search.dart';
 
 import '../nav/guidance.dart';
 import '../nav/nav_state.dart';
+import '../nav/route_choices.dart';
 import '../nav/street_names.dart';
 import '../nav/ui/lane_strip.dart';
 import '../nav/units.dart';
@@ -20,10 +21,11 @@ import 'car_overlay.dart';
 /// [elevation] is the current route's profile (null: none yet), [theme] the phone's chosen theme, and [overlay] the two switches
 /// of the climb card and the route mini map (see car_overlay.dart): the car paints those from the `climb`, `overview` and
 /// `palette` blocks while guiding.
-Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading, ElevationProfile? elevation, Climb? Function(double posM)? climbAhead, CacheThemeId theme = CacheThemeId.dark, Map<String, bool>? overlay}) {
+Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading, ElevationProfile? elevation, Climb? Function(double posM)? climbAhead, CacheThemeId theme = CacheThemeId.dark, Map<String, bool>? overlay, (RouteChoiceOffer?, int)? choiceSnapshot}) {
   final p = nav.progress;
   final r = nav.route;
   final dest = nav.selected;
+  final (choice, revision) = choiceSnapshot ?? (nav.routeChoice, nav.routePlanRevision);
   return {
     'phase': nav.phase.name,
     'available': nav.available,
@@ -47,6 +49,7 @@ Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading,
     'voiceOn': nav.voiceOn,
     'arrived': nav.arrived,
     'rerouting': nav.rerouting,
+    if (choice != null) 'routeChoice': carRouteChoice(choice, revision),
     if (position != null) 'position': {'lat': position.lat, 'lon': position.lon, 'heading': ?heading},
     if (nav.guiding && p != null && !nav.rerouting) ...{
       'step': p.next == null ? null : carStep(p.next!, nav.fmt, lanes: nav.lanesFor(p.next!), landmark: nav.landmark),
@@ -73,6 +76,21 @@ Map<String, dynamic> carTrip(NavState nav, {GeoPoint? position, double? heading,
     },
   };
 }
+
+/// A ready offer only. Omission clears it. The host captures token and revision in the action
+/// and treats expiresAt as an absolute Unix timestamp in milliseconds.
+Map<String, Object> carRouteChoice(RouteChoiceOffer offer, int revision) => {
+  'token': offer.token,
+  'revision': revision,
+  'road': offer.road,
+  'reason': offer.avoidsClosure ? 'closure' : offer.reason.name,
+  'deltaS': offer.deltaS,
+  'kind': offer.avoidsClosure ? 'closure' : 'faster',
+  'expiresAt': offer.expiresAt.millisecondsSinceEpoch,
+  'alertTitle': offer.actionLabel,
+  'alertSubtitle': offer.subtitle,
+  'acceptLabel': offer.actionLabel,
+};
 
 /// The cue with the landmark ("Turn left onto Road 1 after the Shell"; "Your destination is on the right, just past the Shell"), then
 /// the cue as it is without one.

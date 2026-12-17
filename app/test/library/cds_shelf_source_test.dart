@@ -165,6 +165,80 @@ void main() {
     expect(File('${shelvesDir().path}/.local/view.json').existsSync(), isTrue, reason: 'the core keeps the view');
   });
 
+  test('a newer pack is ignored until its catalogue arrives', () async {
+    await library('field', const [('water', 'Water', '530', null)]);
+    final dir = '${tmp.path}/libraries/field';
+    final old = File('$dir/packs/water@1.cdoc');
+    final lines = utf8.decode(gzip.decode(old.readAsBytesSync())).split('\n');
+    final header = jsonDecode(lines.first) as Map<String, dynamic>;
+    header['doc_version'] = 2;
+    (header['book'] as Map<String, dynamic>)['suggested'] = {'div': '210', 'label': 'Medicine'};
+    lines[0] = jsonEncode(header);
+    File('$dir/packs/water@2.cdoc').writeAsBytesSync(gzip.encode(utf8.encode(lines.join('\n'))));
+    await start();
+    writeShelves(shelvesDir(), checked: const ['water']);
+    final source = await open(FakeShelvesCalls());
+    expect(source.book('water')!.suggestions, ['530']);
+
+    final catalogue = File('$dir/documents.tsv');
+    catalogue.writeAsStringSync(catalogue.readAsStringSync().replaceFirst('water\t1\t', 'water\t2\t'));
+    final updated = await open(FakeShelvesCalls());
+    expect(updated.book('water')!.suggestions, ['210']);
+  });
+
+  test('a mismatched pack stays out of the resolved view and automatic shelf writes', () async {
+    await library('field', const [('water', 'Water', '530', null)]);
+    final dir = '${tmp.path}/libraries/field';
+    final old = File('$dir/packs/water@1.cdoc');
+    final lines = utf8.decode(gzip.decode(old.readAsBytesSync())).split('\n');
+    final header = jsonDecode(lines.first) as Map<String, dynamic>;
+    header['doc_version'] = 2;
+    header['title'] = 'Future title';
+    (header['book'] as Map<String, dynamic>)['title'] = 'Future title';
+    lines[0] = jsonEncode(header);
+    File('$dir/packs/water@2.cdoc').writeAsBytesSync(gzip.encode(utf8.encode(lines.join('\n'))));
+    old.deleteSync();
+    await start();
+    final calls = FakeShelvesCalls();
+    final source = await open(calls);
+    expect(source.book('water')?.title, isNot('Future title'));
+    expect(calls.detected, isEmpty);
+    expect(calls.appended, isEmpty);
+
+    final catalogue = File('$dir/documents.tsv');
+    catalogue.writeAsStringSync(catalogue.readAsStringSync().replaceFirst('water\t1\t', 'water\t2\t'));
+    final updated = await open(calls);
+    expect(updated.book('water')!.title, 'Future title');
+    expect(calls.detected, ['water']);
+    expect(calls.appended.map((e) => e['ev']), contains('place'));
+  });
+
+  test('a book with only unavailable copies is not shelved when another book arrives', () async {
+    await library('field', const [('water', 'Water', '530', null)]);
+    await start();
+    final calls = FakeShelvesCalls()
+      ..canned = {
+        'books': {
+          'water': {
+            'title': 'Water',
+            'copies': [
+              {'copy': 'water', 'locs': ['field/water'], 'available': true},
+            ],
+            'suggested': {'div': '530', 'filed': true},
+          },
+          'offline': {
+            'title': 'Offline',
+            'copies': [
+              {'copy': 'offline', 'locs': [], 'available': false},
+            ],
+            'suggested': {'div': '530', 'filed': true},
+          },
+        },
+      };
+    await open(calls);
+    expect(calls.appended.map((event) => event['copy']), ['water', 'water']);
+  });
+
   test('every action writes its events to this device\'s file: place, move, Undo, Unsorted, title, hide and show', () async {
     await library('field', _field);
     await start();

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../delete_feedback.dart';
 
 import '../../notebook/markdown_text.dart';
 import '../../notebook/notebook_model.dart';
@@ -18,6 +19,7 @@ Future<void> showQuickAdd(
   required PlaceChoices places,
   NbEntry? entry,
   DateTime Function()? now,
+  Future<String?> Function(String)? importSource,
 }) {
   final messenger = ScaffoldMessenger.of(context);
   return showModalBottomSheet<void>(
@@ -25,18 +27,20 @@ Future<void> showQuickAdd(
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (ctx) => QuickAddSheet(notebook: notebook, log: log, places: places, entry: entry, now: now ?? DateTime.now, messenger: messenger),
+    builder: (ctx) => QuickAddSheet(notebook: notebook, log: log, places: places, entry: entry,
+        now: now ?? DateTime.now, messenger: messenger, importSource: importSource),
   );
 }
 
 class QuickAddSheet extends StatefulWidget {
-  const QuickAddSheet({super.key, required this.notebook, required this.log, required this.places, this.entry, required this.now, this.messenger});
+  const QuickAddSheet({super.key, required this.notebook, required this.log, required this.places, this.entry, required this.now, this.messenger, this.importSource});
 
   final NotebookState notebook;
   final Notebook log;
   final PlaceChoices places;
   final NbEntry? entry;
   final DateTime Function() now;
+  final Future<String?> Function(String)? importSource;
 
   /// Where "Saved to ... · Undo" shows once the sheet is closed.
   final ScaffoldMessengerState? messenger;
@@ -116,7 +120,7 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
           duration: const Duration(seconds: 6),
           persist: false, // a snack bar with an action would otherwise stay until dismissed
           content: Text('Saved to ${widget.log.name}'),
-          action: SnackBarAction(label: 'Undo', onPressed: () => widget.notebook.deleteEntry(saved.id)),
+          action: SnackBarAction(label: 'Undo', onPressed: () => widget.notebook.deleteEntryPermanently(saved.id)),
         ));
       }
     } catch (e) {
@@ -131,9 +135,26 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
 
   Future<void> _delete() async {
     final e = widget.entry;
-    if (e == null) return;
-    Navigator.pop(context);
-    await deleteWithUndo(widget.messenger, widget.notebook, e, 'Entry deleted');
+    if (e == null || _saving) return;
+    setState(() => _saving = true);
+    final importSource = widget.importSource;
+    final source = importSource == null ? null : importSource(e.id).timeout(const Duration(seconds: 30));
+    if (!await confirmImportedEntryDelete(context, source) || !mounted) {
+      if (mounted) setState(() => _saving = false);
+      return;
+    }
+    final notebook = widget.notebook;
+    final deleted = await deleteWithUndo(
+      widget.messenger,
+      kind: 'Entry',
+      linked: notebook.sharedDelete?.call(widget.log, e) ?? false,
+      delete: () => notebook.deleteEntryToBatch(e.id),
+      restore: (batch) async { await notebook.restoreDeletedBatch(batch.id); },
+      onDeleted: () {
+        if (mounted) Navigator.pop(context);
+      },
+    );
+    if (!deleted && mounted) setState(() => _saving = false);
   }
 
   @override
@@ -224,30 +245,5 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
         ),
       ),
     );
-  }
-}
-
-/// Deletes [e] after the 6 seconds of its "Undo" snackbar (UX: reversible beats a dialog); Undo keeps it. The entry leaves the
-/// lists at once through [NotebookState.hide].
-Future<void> deleteWithUndo(ScaffoldMessengerState? messenger, NotebookState nb, NbEntry e, String text) async {
-  nb.hide(e.id);
-  if (messenger == null) {
-    await nb.deleteEntry(e.id);
-    return;
-  }
-  messenger.hideCurrentSnackBar();
-  final reason = await messenger
-      .showSnackBar(SnackBar(
-        duration: const Duration(seconds: 6),
-        persist: false, // a snack bar with an action would otherwise stay until dismissed
-        content: Text(text),
-        action: SnackBarAction(label: 'Undo', onPressed: () {}),
-      ))
-      .closed;
-  if (reason == SnackBarClosedReason.action) {
-    nb.unhide(e.id);
-  } else {
-    await nb.deleteEntry(e.id);
-    nb.unhide(e.id);
   }
 }

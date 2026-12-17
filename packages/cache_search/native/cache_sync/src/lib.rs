@@ -51,7 +51,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -597,6 +597,15 @@ struct Share {
     id: String,
     name: String,
     path: PathBuf,
+    /// Clones from a round stop being current if this folder is removed, added again, or re-pointed.
+    #[serde(skip)]
+    generation: Arc<()>,
+}
+
+impl Share {
+    fn new(id: String, name: String, path: PathBuf) -> Self {
+        Self { id, name, path, generation: Arc::new(()) }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -749,6 +758,9 @@ struct RemoteIndex {
     /// asks for the list (`cache.entries`). Older versions do not say, and are not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entries_v: Option<String>,
+    /// Summaries we received but could not expand over this link. Local round information, never sent to a peer.
+    #[serde(skip)]
+    held_shares: Vec<String>,
 }
 
 /// What a device says of the file it is fetching at the moment: no path, only the folder and the progress.
@@ -873,6 +885,18 @@ impl Scope {
         self.peer.as_deref().map(|p| p == id).unwrap_or(true) && self.peers.as_ref().map(|l| l.iter().any(|p| p == id)).unwrap_or(true)
     }
 
+    fn covers(&self, requested: &Self) -> bool {
+        let peers = match &requested.peer {
+            Some(peer) => self.has_peer(peer),
+            None => self.peer.is_none() && self.peers.is_none(),
+        };
+        let shares = match &requested.shares {
+            Some(shares) => shares.iter().all(|id| self.has_share(id)),
+            None => self.shares.is_none(),
+        };
+        peers && shares && (self.paths.is_none() || self.paths == requested.paths)
+    }
+
     /// A round of the loop that asked at least one device counts as a round; one that only rescanned does not.
     fn counts(&self) -> bool {
         self.whole() || (self.peer.is_none() && self.shares.is_none() && self.paths.is_none() && self.peers.as_ref().is_some_and(|l| !l.is_empty()))
@@ -891,10 +915,18 @@ impl Scope {
 #[serde(rename_all="snake_case")]
 enum ConnectionState { #[default] Idle, Checking, Connected, Unreachable }
 
+mod sync_request;
+
 tokio::task_local! { static CONTACT_EPOCH: Arc<()>; static CONTACT_PEER_EPOCH:Arc<()>; }
 
 #[derive(Debug, Clone)]
 struct ContactTicket { epoch:Arc<()>, proof:Option<Arc<()>>,peer:String,peer_epoch:Arc<()> }
+
+struct MetadataResult {
+    ticket: ContactTicket,
+    response: Result<(RemoteIndex, String)>,
+    contact_failed: bool,
+}
 
 #[derive(Debug, Clone, Default)]
 struct PeerState {
@@ -971,6 +1003,8 @@ struct Inner {
     net: Arc<dyn Transport>,
     store: Blobs,
     saved: Mutex<Saved>,
+    /// The same fence serves one ID across every generation, including removal and re-addition.
+    share_writes: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// Devices whose Gate refused the last check-in with 403 "not linked", and when the first of those was (see
     /// [`Inner::refused_by`]). In memory only: a restart starts the count again, which can only keep a link longer.
     refused: Mutex<HashMap<String, Instant>>,
@@ -992,6 +1026,7 @@ struct Inner {
     /// Hashes being fetched or about to be: kept from garbage collection so an interrupted transfer resumes.
     wanted: Arc<Mutex<HashSet<Hash>>>,
     wake: Notify,
+    wake_sync: Notify,
     /// The round interval, and when each asking device last woke a round: a device that asks may have changes, so a round comes
     /// soon, but at most once per interval per device (two idle devices asking each other must not keep each other awake).
     every: Duration,
@@ -1008,6 +1043,7 @@ struct Inner {
     relay_for_others: AtomicBool,
     reserve: AtomicU64,
     round: tokio::sync::Mutex<()>,
+    round_reports: Mutex<sync_request::Reports>,
     stop: AtomicBool,
     /// A rescan left a file that was still being written: the next round comes after [`SETTLE`], not the full interval.
     settle_again: Arc<AtomicBool>,
@@ -1348,6 +1384,57 @@ fn mtime_ms(m: &std::fs::Metadata) -> i64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+const LIBRARY_DELETE_PREFIX: &str = ".delete-library-";
+
+/// Record an explicit library removal. An absent directory by itself cannot
+/// distinguish a delete from a missing mount or an interrupted replacement.
+pub fn mark_library_removed(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("library parent is missing"))?;
+    let name = path.file_name().ok_or_else(|| std::io::Error::other("library name is missing"))?;
+    let mut marker = std::ffi::OsString::from(LIBRARY_DELETE_PREFIX);
+    marker.push(name);
+    std::fs::File::create(dir.join(marker))?.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct LibraryRoot {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    modified: Option<std::time::SystemTime>,
+}
+
+fn library_unavailable(root: &Path, name: &str) -> std::io::Result<bool> {
+    let library = root.join(name);
+    // The journal is outside the live library. It protects peers even when
+    // recovery rejects the generation and cannot create its quarantine.
+    Ok(root.join(format!(".{name}.publish-pending.json")).try_exists()?
+        || library.join(".publish.pending.json").try_exists()?
+        || library.join(".local/publish-unavailable").try_exists()?)
+}
+
+fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let mut roots = BTreeMap::new();
+    for child in std::fs::read_dir(root)? {
+        let child = child?;
+        let name = child.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !child.file_type()?.is_dir() || library_unavailable(root, &name)? {
+            continue;
+        }
+        let metadata = child.metadata()?;
+        roots.insert(name, LibraryRoot {
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            modified: metadata.modified().ok(),
+        });
+    }
+    Ok(roots)
+}
+
 ///
 /// `complete` is cleared when anything could not be read (a folder that cannot be listed, a file whose details cannot be
 /// read): what is missing from `out` then may only be unreadable, so a scan must not take it as gone.
@@ -1508,6 +1595,16 @@ impl Inner {
         ContactTicket{epoch,proof:state.contact.clone(),peer:peer.into(),peer_epoch:state.metadata_epoch.clone()}
     }
     fn ticket_current(run:&Run,ticket:&ContactTicket)->bool {Arc::ptr_eq(&run.connector,&ticket.epoch)&&run.peers.get(&ticket.peer).is_some_and(|p|Arc::ptr_eq(&p.metadata_epoch,&ticket.peer_epoch))}
+    fn same_contact(st: &PeerState, ticket: &ContactTicket) -> bool {
+        match (&st.contact, &ticket.proof) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    fn contact_is_fresh(st: &PeerState, now: tokio::time::Instant) -> bool {
+        st.contact_observed.is_some_and(|at| now.saturating_duration_since(at) < CONTACT_FRESH)
+    }
     fn contact(&self,peer:&str,via:Option<String>) {self.contact_at(peer,via,tokio::time::Instant::now().into_std());}
     fn contact_at(&self,peer:&str,via:Option<String>,observed:Instant) {
         let observed=tokio::time::Instant::from_std(observed);
@@ -1536,7 +1633,7 @@ impl Inner {
             if !Self::ticket_current(&run,ticket){return;}
             let active_file=run.transfer.as_ref().is_some_and(|t|t.provider_ids.iter().any(|p|p==peer));
             let st=run.peers.entry(peer.into()).or_default();
-            let same_proof=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+            let same_proof = Self::same_contact(st, ticket);
             let promoted=matches!(result,transport::RouteProbe::Authenticated{file_changed:true,..})&&self.net.accept_probe(peer,&result);
             if promoted {
                 st.file_epoch=Arc::new(());changed=true;
@@ -1565,7 +1662,7 @@ impl Inner {
                 if !same_proof{return;}
                 // A failed candidate must not hide a still-fresh authenticated working carrier.
                 let origin=*st.recovery_origin.get_or_insert(st.contact_observed.unwrap_or(now));
-                let fresh=st.contact_observed.is_some_and(|at|now.saturating_duration_since(at)<CONTACT_FRESH);
+                let fresh = Self::contact_is_fresh(st, now);
                 if !fresh {
                     st.connection_state=match result {transport::RouteProbe::Failed if active_file=>ConnectionState::Checking,transport::RouteProbe::Failed=>ConnectionState::Unreachable,transport::RouteProbe::Idle=>ConnectionState::Idle,_=>ConnectionState::Checking};
                     st.via=None;
@@ -1590,7 +1687,7 @@ impl Inner {
         let epoch={let mut run=self.run.lock().unwrap();
             if !Self::ticket_current(&run,ticket){return;}
             let st=run.peers.entry(peer.into()).or_default();
-            let same=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+            let same = Self::same_contact(st, ticket);
             if !same{return;}
             st.recovery_origin.get_or_insert(st.contact_observed.unwrap_or_else(tokio::time::Instant::now));
             if st.contact_observed.is_none_or(|at|at.elapsed()>=CONTACT_FRESH){st.connection_state=ConnectionState::Checking;st.via=None;}
@@ -1686,10 +1783,32 @@ impl Inner {
         std::fs::read_to_string(self.moved_path(share)).ok().map(PathBuf::from)
     }
 
+    fn share_write_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.share_writes.lock().unwrap();
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Take the share fence before checking saved state. Release `saved` before doing any file or store I/O.
+    fn with_share_write<T>(&self, share: &Share, write: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        let lock = self.share_write_lock(&share.id);
+        let _write = lock.lock().unwrap();
+        let current = self.saved.lock().unwrap().shares.iter()
+            .any(|s| s.id == share.id && Arc::ptr_eq(&s.generation, &share.generation));
+        if current { write().map(Some) } else { Ok(None) }
+    }
+
     /// Adds a share, or re-points one this device already has (same id) at `path`: the folder's absolute path changes when the
     /// app's container moves (an iOS update). The name stays; the share is marked so its first scan never records deletes.
     /// The same folder under another id is refused. Returns whether the share was already there.
     fn upsert_share(&self, id: &str, name: String, path: PathBuf) -> Result<bool> {
+        let lock = self.share_write_lock(id);
+        let _write = lock.lock().unwrap();
         let existed;
         let moved;
         let share_name;
@@ -1708,6 +1827,7 @@ impl Inner {
                     // If it cannot be written the re-point fails with nothing changed.
                     std::fs::create_dir_all(self.dir.join("index"))?;
                     std::fs::write(self.moved_path(id), path.to_string_lossy().as_bytes())?;
+                    x.generation = Arc::new(());
                 }
                 x.path = path.clone();
                 share_name = x.name.clone();
@@ -1715,7 +1835,7 @@ impl Inner {
                 existed = false;
                 moved = false;
                 share_name = name.clone();
-                sv.shares.push(Share { id: id.to_string(), name, path: path.clone() });
+                sv.shares.push(Share::new(id.to_string(), name, path.clone()));
             }
         }
         if moved {
@@ -1825,17 +1945,72 @@ impl Inner {
 
     /// The only writer of the index, and so the one place that counts changes: every entry that differs from the saved one
     /// takes the folder's next counter, and an entry gone from the index starts a new epoch ([`delta::stamp`]).
-    fn store_index(&self, share: &str, idx: &Index, seen: &Seen) -> Result<()> {
-        let old = self.load_index(share);
-        let stamped = delta::stamp(&old, idx);
-        write_json(&self.index_path(share), &stamped)?;
-        write_json(&self.seen_path(share), seen)?;
-        if (stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter) {
+    fn store_index(&self, share: &Share, idx: &Index, seen: &Seen) -> Result<()> {
+        self.store_index_with_removals(share, idx, seen, HashSet::new())
+    }
+
+    fn store_index_with_removals(&self, share: &Share, idx: &Index, seen: &Seen, markers: HashSet<PathBuf>) -> Result<()> {
+        let changed = self.with_share_write(share, || {
+            #[cfg(test)]
+            self.hold_index_write();
+            let old = self.load_index(&share.id);
+            let stamped = delta::stamp(&old, idx);
+            write_json(&self.index_path(&share.id), &stamped)?;
+            write_json(&self.seen_path(&share.id), seen)?;
+            // Consume explicit library deletions only after this share generation saved their tombstones.
+            for marker in markers {
+                let _ = std::fs::remove_file(marker);
+            }
+            Ok((stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter))
+        })?;
+        if changed == Some(true) {
             // Never blocks or fails the write: the linked devices are told by a task of their own.
-            self.notice_dirty.lock().unwrap().insert(share.to_string());
+            self.notice_dirty.lock().unwrap().insert(share.id.clone());
             self.notice_wake.notify_one();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn hold_index_write(&self) {
+        let hold = self.dir.join("hold-index-write");
+        if hold.exists() {
+            let held = self.dir.join("hold-index-write.held");
+            let _ = std::fs::write(&held, b"");
+            while hold.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_file(held);
+        }
+    }
+
+    /// Hashing can run while a folder is removed. Only the tag publication needs the fence.
+    async fn tag_scanned_file(self: &Arc<Self>, share: &Share, path: &str, full: PathBuf) -> Result<Option<Hash>> {
+        let (inner, share, tag) = (self.clone(), share.clone(), Self::tag_name(&share.id, path));
+        tokio::task::spawn_blocking(move || {
+            let store = inner.store.raw();
+            let added = store.add_path(&full, cache_store::ImportMode::Reference)
+                .map_err(|e| anyhow!("could not read {}: {e}", full.display()))?;
+            inner.with_share_write(&share, || {
+                store.set_tag(tag.as_bytes(), &added.hash)?;
+                Ok(added.hash)
+            })
+        }).await?
+    }
+
+    /// Fence tag mutations on the blocking worker itself so cancellation cannot release the fence early.
+    async fn change_file_tag(self: &Arc<Self>, share: &Share, path: &str, hash: Option<Hash>) -> Result<bool> {
+        let (inner, share, tag) = (self.clone(), share.clone(), Self::tag_name(&share.id, path));
+        tokio::task::spawn_blocking(move || {
+            inner.with_share_write(&share, || {
+                let store = inner.store.raw();
+                match hash {
+                    Some(hash) => store.set_tag(tag.as_bytes(), &hash)?,
+                    None => { store.delete_tag(tag.as_bytes())?; }
+                }
+                Ok(())
+            }).map(|applied| applied.is_some())
+        }).await?
     }
 
     fn writes_path(&self, share: &str) -> PathBuf {
@@ -1846,6 +2021,7 @@ impl Inner {
         read_json(&self.writes_path(share)).unwrap_or_default()
     }
 
+    /// Save the write journal under the share fence.
     fn store_writes(&self, share: &str, w: &Writes) -> Result<()> {
         if w.is_empty() {
             let _ = std::fs::remove_file(self.writes_path(share));
@@ -1854,35 +2030,43 @@ impl Inner {
         write_json(&self.writes_path(share), w)
     }
 
-    fn mark_writing(&self, share: &str, path: &str, entry: &Entry) -> Result<()> {
-        let mut w = self.load_writes(share);
-        w.insert(path.to_string(), entry.clone());
-        self.store_writes(share, &w)
+    fn mark_writing(&self, share: &Share, path: &str, entry: &Entry) -> Result<bool> {
+        let saved = self.with_share_write(share, || {
+            let mut w = self.load_writes(&share.id);
+            w.insert(path.to_string(), entry.clone());
+            self.store_writes(&share.id, &w)
+        })?;
+        Ok(saved.is_some())
     }
 
-    fn unmark_writing(&self, share: &str, path: &str) -> Result<()> {
-        let mut w = self.load_writes(share);
-        if w.remove(path).is_some() {
-            self.store_writes(share, &w)?;
-        }
+    fn unmark_writing(&self, share: &Share, path: &str) -> Result<()> {
+        self.with_share_write(share, || {
+            let mut w = self.load_writes(&share.id);
+            if w.remove(path).is_some() {
+                self.store_writes(&share.id, &w)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
     /// A file now whole at `full`: the store keeps it under its name, the index takes `entry`, and it is no longer being written.
-    async fn written(&self, sh: &Share, path: &str, full: &Path, entry: Entry) -> Result<()> {
+    async fn written(self: &Arc<Self>, sh: &Share, path: &str, full: &Path, entry: Entry) -> Result<()> {
         let hash: Hash = entry.hash.parse().map_err(|_| anyhow!("bad hash for {path}"))?;
-        self.store.set_tag(Self::tag_name(&sh.id, path).as_bytes(), hash).await.map_err(|e| anyhow!("{e}"))?;
+        if !self.change_file_tag(sh, path, Some(hash)).await? {
+            return Ok(());
+        }
         let mut idx = self.load_index(&sh.id);
         let mut seen = self.load_seen(&sh.id);
         let m = std::fs::metadata(full)?;
         seen.insert(path.to_string(), (m.len(), mtime_ms(&m)));
         idx.files.insert(path.to_string(), entry);
-        self.store_index(&sh.id, &idx, &seen)?;
-        self.unmark_writing(&sh.id, path)
+        self.store_index(sh, &idx, &seen)?;
+        self.unmark_writing(sh, path)
     }
 
     /// After a start, before anything scans a shared folder: puts right what a write that was cut off left there.
-    async fn recover(&self, sh: &Share) {
+    async fn recover(self: &Arc<Self>, sh: &Share) {
         if !sh.path.is_dir() {
             return;
         }
@@ -1921,11 +2105,11 @@ impl Inner {
         for (path, entry) in self.load_writes(&sh.id) {
             // A write an earlier version started into what never syncs now: whatever is there stays, and it is not finished.
             if excluded(self.skip(&sh.id), &path) {
-                let _ = self.unmark_writing(&sh.id, &path);
+                let _ = self.unmark_writing(sh, &path);
                 continue;
             }
             let Some(full) = safe_join_with(&sh.path, &path, self.hidden_ok(&sh.id)) else {
-                let _ = self.unmark_writing(&sh.id, &path);
+                let _ = self.unmark_writing(sh, &path);
                 continue;
             };
             let f2 = full.clone();
@@ -1964,7 +2148,7 @@ impl Inner {
                     let mut seen = self.load_seen(&sh.id);
                     idx.files.remove(&path);
                     seen.remove(&path);
-                    let _ = self.store_index(&sh.id, &idx, &seen);
+                    let _ = self.store_index(sh, &idx, &seen);
                 }
                 self.note(format!("{}: {path} was cut off while being written; it comes again with the next sync", sh.name));
             }
@@ -2048,9 +2232,37 @@ impl Inner {
         format!("f/{share}/{path}")
     }
 
+    /// Sweep tags for a retired share while its write fence is held.
+    fn remove_share_tags(&self, id: &str) {
+        let store = self.store.raw();
+        let prefix = format!("f/{id}/");
+        let tags = match store.tags_with_prefix(prefix.as_bytes()) {
+            Ok(tags) => tags,
+            Err(e) => {
+                self.note(format!("Could not list store tags for removed share {id}: {e}"));
+                return;
+            }
+        };
+        #[cfg(test)]
+        let fail_tag = std::fs::read(self.dir.join("fail-share-tag-delete")).ok();
+        for (tag, _) in tags {
+            let delete = || -> Result<()> {
+                #[cfg(test)]
+                if fail_tag.as_ref() == Some(&tag) {
+                    bail!("injected tag delete failure");
+                }
+                store.delete_tag(&tag)?;
+                Ok(())
+            };
+            if let Err(e) = delete() {
+                self.note(format!("Could not delete store tag {}: {e:#}", String::from_utf8_lossy(&tag)));
+            }
+        }
+    }
+
     /// Brings a shared folder's index up to date with what is on disk: new and changed files are hashed (and referenced by the
-    /// store, not copied), vanished files become deletes. Returns whether anything changed.
-    async fn rescan(&self, share: &Share) -> Result<bool> {
+    /// store, not copied), vanished files become deletes. Returns whether the scan finished with no files held back.
+    async fn rescan(self: &Arc<Self>, share: &Share) -> Result<bool> {
         let mut idx = self.load_index(&share.id);
         let mut seen = self.load_seen(&share.id);
         // Deletes made fetchable again since the last round ([`Inner::refetch`]): forgotten, so the merge below fetches them.
@@ -2066,7 +2278,7 @@ impl Inner {
         // Stored at once, and only then no longer held back from what is offered ([`Inner::offered_with`]): until the index without
         // them is on disk, an answer to another device reads the one with them, and must still leave them out.
         if refetched {
-            self.store_index(&share.id, &idx, &seen)?;
+            self.store_index(share, &idx, &seen)?;
         }
         if !again.is_empty() {
             let mut refetch = self.refetch.lock().unwrap();
@@ -2081,6 +2293,7 @@ impl Inner {
             bail!("{} is missing", share.path.display());
         }
         let root = share.path.clone();
+        let roots = (share.id == "libraries").then(|| library_roots(&root)).transpose()?;
         let skip = self.skip(&share.id).to_vec();
         let hidden = self.hidden_ok(&share.id).to_vec();
         let (files, complete) = tokio::task::spawn_blocking(move || {
@@ -2090,6 +2303,11 @@ impl Inner {
             (v, complete)
         })
         .await?;
+        if let Some(before) = &roots {
+            if *before != library_roots(&share.path)? {
+                bail!("library directories changed during the scan");
+            }
+        }
         // The first scan after the folder was re-pointed ([`Inner::repoint_share`]) only reconciles: what the index lists and the
         // folder lacks is forgotten (the other devices bring it back if they have it), never recorded as a delete. A scan that
         // could not read everything records no deletes either.
@@ -2107,15 +2325,13 @@ impl Inner {
                 let _ = std::fs::remove_file(self.dir.join("hold-rescan.held"));
             }
         }
-        let mut changed = refetched;
         // What an earlier version listed under a path that never syncs now is forgotten, not marked deleted: a delete would go to
         // the other devices and remove their own copies.
         let forget: Vec<String> = idx.files.keys().filter(|p| excluded(self.skip(&share.id), p)).cloned().collect();
         for p in forget {
             idx.files.remove(&p);
             seen.remove(&p);
-            let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
-            changed = true;
+            let _ = self.change_file_tag(share, &p, None).await;
         }
         // Whether this scan holds back a file as still being written: then its deletes wait too (below).
         let mut unsettled = false;
@@ -2128,6 +2344,11 @@ impl Inner {
         let mut stale: Vec<String> = Vec::new();
         let mut present = HashSet::new();
         for (rel, full, m) in files {
+            if let (Some(roots), Some((library, _))) = (&roots, rel.split_once('/')) {
+                if !roots.contains_key(library) {
+                    continue;
+                }
+            }
             present.insert(rel.clone());
             // After the start-up recovery a file at a path still waiting to be written is a new one put there by someone.
             writes.remove(&rel);
@@ -2152,12 +2373,9 @@ impl Inner {
                     continue;
                 }
             }
-            let tag = Self::tag_name(&share.id, &rel);
-            let added = self
-                .store
-                .add_path_ref_tagged(full.clone(), tag.as_bytes())
-                .await
-                .map_err(|e| anyhow!("could not read {}: {e}", full.display()))?;
+            let Some(added) = self.tag_scanned_file(share, &rel, full).await? else {
+                return Ok(true); // This generation was removed or re-pointed while the file was being read.
+            };
             let hash = added.to_hex().to_string();
             let entry = match idx.files.get(&rel) {
                 Some(old) if !old.deleted && old.hash == hash => None,
@@ -2171,7 +2389,6 @@ impl Inner {
             };
             if let Some(e) = entry {
                 idx.files.insert(rel.clone(), e);
-                changed = true;
             }
             seen.insert(rel, key);
         }
@@ -2182,8 +2399,32 @@ impl Inner {
             self.settling.lock().unwrap().insert(share.id.clone(), watching);
         }
         // A file still waiting to be written (cut off, to come again) has not gone.
+        if let Some(before) = &roots {
+            if *before != library_roots(&share.path)? {
+                bail!("library directories changed while reading files");
+            }
+        }
+        let mut removal_markers = HashSet::new();
         let gone: Vec<String> = if complete {
-            idx.files.iter().filter(|(p, e)| !e.deleted && !present.contains(*p) && !writes.contains_key(*p)).map(|(p, _)| p.clone()).collect()
+            let mut gone = Vec::new();
+            for (path, entry) in &idx.files {
+                if entry.deleted || present.contains(path) || writes.contains_key(path) {
+                    continue;
+                }
+                if !moved {
+                    if let (Some(roots), Some((library, _))) = (&roots, path.split_once('/')) {
+                        if !roots.contains_key(library) {
+                            let marker = share.path.join(format!("{LIBRARY_DELETE_PREFIX}{library}"));
+                            if !marker.try_exists()? || share.path.join(library).try_exists()? || library_unavailable(&share.path, library)? {
+                                continue;
+                            }
+                            removal_markers.insert(marker);
+                        }
+                    }
+                }
+                gone.push(path.clone());
+            }
+            gone
         } else {
             Vec::new()
         };
@@ -2192,8 +2433,7 @@ impl Inner {
                 stale.push(idx.files[&p].hash.clone());
                 idx.files.remove(&p);
                 seen.remove(&p);
-                let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
-                changed = true;
+                let _ = self.change_file_tag(share, &p, None).await;
                 continue;
             }
             let old = idx.files[&p].clone();
@@ -2209,20 +2449,25 @@ impl Inner {
             stale.push(old.hash.clone());
             idx.files.insert(p.clone(), old.next(&self.me, now_ms(), old.hash.clone(), old.size, true));
             seen.remove(&p);
-            let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
-            changed = true;
+            let _ = self.change_file_tag(share, &p, None).await;
         }
-        self.store_index(&share.id, &idx, &seen)?;
+        if unsettled {
+            removal_markers.clear();
+        }
+        self.store_index_with_removals(share, &idx, &seen, removal_markers)?;
         // Files this device stopped offering because it could not read them come back once they can be read.
-        if self.recheck_unreadable().await {
-            changed = true;
-        }
+        self.recheck_unreadable().await;
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
-        if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
-            let _ = std::fs::remove_file(self.moved_path(&share.id));
-        }
-        if writes.len() != writes_before {
-            self.store_writes(&share.id, &writes)?;
+        if (moved && complete) || writes.len() != writes_before {
+            self.with_share_write(share, || {
+                if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
+                    let _ = std::fs::remove_file(self.moved_path(&share.id));
+                }
+                if writes.len() != writes_before {
+                    self.store_writes(&share.id, &writes)?;
+                }
+                Ok(())
+            })?;
         }
         for h in stale {
             self.repoint(&h, None).await;
@@ -2231,7 +2476,7 @@ impl Inner {
             // Look again soon rather than at the next full interval.
             self.settle_again.store(true, Ordering::Relaxed);
         }
-        Ok(changed)
+        Ok(complete && !unsettled)
     }
 
     /// This device's file list as `peer` gets it: only the shares kept with it ([`Config::with`]), with this device's copy of
@@ -2272,6 +2517,7 @@ impl Inner {
             summary: true,
             fetching: None,
             entries_v: Some(self.entries_version()),
+            held_shares: Vec::new(),
         };
         if !full {
             out.fetching = self.run.lock().unwrap().transfer.as_ref().map(|t| Fetching { share: t.share_id.clone(), size: t.size, done: t.done });
@@ -2425,8 +2671,13 @@ impl Inner {
 
     /// Wakes the loop for a whole round, remembering the first cause that did so (it is said when the round runs).
     fn wake_for(&self, why: &str) {
-        self.wake_why.lock().unwrap().get_or_insert_with(|| why.to_string());
-        self.wake.notify_one();
+        if why == "Sync now" {
+            // A whole round may adopt the request before the loop sees its wake. Keep that wake separate from other changes.
+            self.wake_sync.notify_one();
+        } else {
+            self.wake_why.lock().unwrap().get_or_insert_with(|| why.to_string());
+            self.wake.notify_one();
+        }
     }
 
     /// Says why a round that asks `n` devices runs (nothing when it asks none: a loop tick that only rescans is silent).
@@ -2758,12 +3009,15 @@ impl Inner {
             }
         }
     }
-    async fn fetch_current_metadata(&self,peer:&str,closed:&AtomicU32)->Option<(ContactTicket,Result<(RemoteIndex,String)>)> {
-        let ticket=self.contact_ticket(peer);
-        self.current_metadata_step(&ticket,self.fetch_remote(peer,closed)).await.map(|result|(ticket,result))
+    async fn fetch_current_metadata(&self, peer: &str, closed: &AtomicU32) -> Option<MetadataResult> {
+        let ticket = self.contact_ticket(peer);
+        let mut only_contact_errors = true;
+        let response = self.current_metadata_step(&ticket, self.fetch_remote(peer, closed, &mut only_contact_errors)).await?;
+        let contact_failed = only_contact_errors && response.as_ref().is_err_and(|e| self.net.is_contact_failure(e));
+        Some(MetadataResult { ticket, response, contact_failed })
     }
 
-    async fn fetch_remote(&self, peer: &str, closed: &AtomicU32) -> Result<(RemoteIndex, String)> {
+    async fn fetch_remote(&self, peer: &str, closed: &AtomicU32, only_contact_errors: &mut bool) -> Result<(RemoteIndex, String)> {
         if self.peer_has_summary(peer) {
             match self.fetch_by_summary(peer, closed).await {
                 Ok(v) => return Ok(v),
@@ -2771,7 +3025,8 @@ impl Inner {
                 Err(e) if format!("{e:#}").starts_with("test: killed") => return Err(e),
                 // Not the whole list over a slow link, which is what a failed summary would fall back to.
                 Err(e) if self.class_of(peer) == Speed::Slow => return Err(e),
-                Err(_) => {}
+                // A fallback may then lose its link. It cannot turn an earlier work/protocol error into proof of no contact.
+                Err(e) => *only_contact_errors = self.net.is_contact_failure(&e),
             }
         }
         if self.class_of(peer) == Speed::Slow {
@@ -2837,6 +3092,7 @@ impl Inner {
                 }
             }
             sum.shares.retain(|x| !held_back.contains(&x.id));
+            sum.held_shares = held_back;
         }
         for f in self.mirror_files(peer, &ids) {
             let _ = std::fs::remove_file(f);
@@ -3286,23 +3542,48 @@ impl Inner {
         u64::try_from(n).ok()
     }
 
-    /// One round: rescan every shared folder, then for every linked device fetch its index and apply what is newer there.
-    async fn round(self: &Arc<Self>) {
-        self.round_with(&Scope::default()).await
+    /// Look for file work in both directions using the indexes exchanged in this round.
+    fn pending_round_shares(&self, scope: &Scope, shares: &[Share], peer: &str, remote: &RemoteIndex) -> std::collections::BTreeSet<String> {
+        shares.iter().filter(|sh| {
+            if !self.shares_with(&sh.id, peer) {
+                return false;
+            }
+            if remote.held_shares.contains(&sh.id) || remote.fetching.as_ref().is_some_and(|f| f.share == sh.id) {
+                return true;
+            }
+            let peer_index = remote.shares.iter().find(|rs| rs.id == sh.id)
+                .map(|rs| scope.narrow(&rs.index)).unwrap_or_default();
+            let ours = scope.narrow(&self.load_index(&sh.id));
+            let inputs = self.view_inputs(&sh.id);
+            let mut offered = ours.clone();
+            offered.files.retain(|path, entry| inputs.admits(path, entry));
+            let incoming = self.remote_view(&sh.id, &peer_index);
+            let needs_file_work = |action| !matches!(action, Action::Adopt { .. });
+            index::merge(&ours, &incoming).into_iter().any(needs_file_work)
+                || index::merge(&peer_index, &offered).into_iter().any(needs_file_work)
+        }).map(|sh| sh.id.clone()).collect()
     }
 
-    /// A round over what `scope` covers only (Sync now for one device, one kind or one item); the same steps as [`Inner::round`].
+    /// Scan the requested shares, exchange metadata, then apply file work. Publish the contact result before file transfers.
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
-    async fn round_with(self: &Arc<Self>, scope: &Scope) {
+    async fn round_with(self: &Arc<Self>, scope: &Scope, requested: Option<Arc<sync_request::RoundReport>>, from_loop: bool) {
+        use sync_request::{Blocked, Contact};
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
         let _one = self.round.lock().await;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Acquired, scope.counts());
+        let active = sync_request::Active::start(&self.round_reports, scope, requested, from_loop);
+        let report = &active.report;
+        if self.stop.load(Ordering::Relaxed) {
+            report.blocked(Blocked::Stopping);
+            return;
+        }
         if !self.store_ready.load(Ordering::SeqCst) {
             // The file store is being moved to its new format; nothing is scanned or fetched until it is done.
             #[cfg(feature="diagnostics")]
             tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=94u64);
+            report.blocked(Blocked::StoreConverting);
             return;
         }
         let all = self.saved.lock().unwrap().shares.clone();
@@ -3312,23 +3593,43 @@ impl Inner {
             }
         }
         let shares: Vec<Share> = all.into_iter().filter(|s| scope.has_share(&s.id)).collect();
+        let mut scan_pending = std::collections::BTreeSet::new();
         for sh in &shares {
-            if let Err(e) = self.rescan(sh).await {
-                self.note(format!("{}: {e}", sh.name));
+            match self.rescan(sh).await {
+                Ok(true) => {}
+                Ok(false) => { scan_pending.insert(sh.id.clone()); }
+                Err(e) => {
+                    self.note(format!("{}: {e}", sh.name));
+                    scan_pending.insert(sh.id.clone());
+                }
             }
+        }
+        report.scanned(scan_pending);
+        if self.stop.load(Ordering::Relaxed) {
+            report.blocked(Blocked::Stopping);
+            return;
         }
         if !self.network.load(Ordering::Relaxed) {
             self.run.lock().unwrap().paused = Some("Sync is paused: no network it may use".into());
             #[cfg(feature="diagnostics")]
             tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=95u64);
+            report.blocked(Blocked::NoNetwork);
             return;
         }
         self.drop_unconfirmed();
         // Also lets a former device that is past its 30 days go.
         self.push_former();
+        let candidates: Vec<Peer> = self.saved.lock().unwrap().peers.iter().filter(|p| scope.has_peer(&p.id)).cloned().collect();
+        report.start(&candidates);
         // The reader of a Reticulum code starts the first round after saving the verified reply. Its authenticated request
         // confirms our waiting link in answer/answer_delta; starting this direction earlier races that save and stalls here.
-        let peers: Vec<Peer> = self.saved.lock().unwrap().peers.iter().filter(|p| scope.has_peer(&p.id) && (!p.unconfirmed || p.rns.is_none())).cloned().collect();
+        let peers: Vec<Peer> = candidates.into_iter().filter(|p| {
+            let eligible = !p.unconfirmed || p.rns.is_none();
+            if !eligible {
+                report.contact(&p.id, Contact::Skipped, Default::default());
+            }
+            eligible
+        }).collect();
         {
             // Every device this round covers has been asked as of now (the safety round counts from it).
             let (mut lc, now) = (self.last_contact.lock().unwrap(), Instant::now());
@@ -3337,24 +3638,36 @@ impl Inner {
             }
         }
         // First every reachable peer's index, so each file can be fetched from every peer that has it.
+        let mut asked = false;
         for p in &peers {
             if !self.may_use_network() {
+                if !asked {
+                    report.blocked(if self.stop.load(Ordering::Relaxed) { Blocked::Stopping } else { Blocked::NoNetwork });
+                    return;
+                }
                 break;
             }
             if !self.saved.lock().unwrap().peers.iter().any(|x| x.id == p.id) {
                 // Unlinked meanwhile (a linked device's unlink of it, in this round).
+                report.contact(&p.id, Contact::Skipped, Default::default());
                 continue;
             }
             let closed = AtomicU32::new(0);
-            let Some((ticket,res))=self.fetch_current_metadata(&p.id,&closed).await else {continue;};
+            asked = true;
+            let Some(MetadataResult { ticket, response: res, contact_failed }) = self.fetch_current_metadata(&p.id, &closed).await else {
+                report.contact(&p.id, Contact::Skipped, Default::default());
+                continue;
+            };
             // Whether the other device has unlinked this one (see check_in_ended): then there is nothing more to do with it.
             let code = Some(closed.load(Ordering::Relaxed)).filter(|c| *c != 0);
             if self.check_in_ended(&p.id, code, res.is_ok()) {
+                report.contact(&p.id, Contact::Skipped, Default::default());
                 continue;
             }
             let mut asks = None;
             let mut learned = None;
             let mut needs_check=false;
+            let mut unreachable = false;
             // The device unlinked others and says so (signed): this one unlinks them too.
             if let Some(list) = res.as_ref().ok().map(|(idx, _)| idx.removed.clone()).filter(|l| !l.is_empty()) {
                 self.apply_removals(&list);
@@ -3372,7 +3685,11 @@ impl Inner {
             }
             {
                 let mut run = self.run.lock().unwrap();
-                if !Self::ticket_current(&run,&ticket){continue;}
+                if !Self::ticket_current(&run, &ticket) {
+                    report.contact(&p.id, Contact::Skipped, Default::default());
+                    continue;
+                }
+                let active_file = run.transfer.as_ref().is_some_and(|t| t.provider_ids.contains(&p.id));
                 let st = run.peers.entry(p.id.clone()).or_default();
                 match res {
                     Ok((idx, via)) => {
@@ -3387,7 +3704,9 @@ impl Inner {
                     Err(e) => {
                         // Work failure does not undo transport-authenticated contact.
                         st.error = Some(format!("{e:#}"));
-                        needs_check=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+                        needs_check = Self::same_contact(st, &ticket);
+                        unreachable = contact_failed && needs_check && !active_file &&
+                            !Self::contact_is_fresh(st, tokio::time::Instant::now());
                     }
                 }
             }
@@ -3402,19 +3721,30 @@ impl Inner {
                     let _ = self.save();
                 }
             }
-            let Some((link, secrets, entries_v)) = asks else { continue };
+            let Some((link, secrets, entries_v)) = asks else {
+                report.contact(&p.id, if unreachable { Contact::Unreachable } else { Contact::Failed }, Default::default());
+                continue;
+            };
             if let Some(l) = link {
                 self.adopt_link(&p.id, l);
             }
+            let mut metadata_failed = false;
             if let Some(d) = secrets {
                 let have = self.received.lock().unwrap().get(&p.id).map(|(x, _)| x.clone());
                 if have.as_deref() != Some(d.as_str()) {
                     match self.current_metadata_step(&ticket,self.fetch_secrets(&p.id)).await {
-                        None=>continue,
+                        None => {
+                            report.contact(&p.id, Contact::Skipped, Default::default());
+                            continue;
+                        }
                         Some(Ok(m)) => {
                             self.received.lock().unwrap().insert(p.id.clone(), (secrets_digest(&m), Some(m)));
                         }
-                        Some(Err(e)) => self.note(format!("Keys from {}: {e:#}", p.name)),
+                        Some(Err(e)) => {
+                            self.note(format!("Keys from {}: {e:#}", p.name));
+                            report.contact(&p.id, Contact::Failed, Default::default());
+                            metadata_failed = true;
+                        }
                     }
                 }
             }
@@ -3422,13 +3752,36 @@ impl Inner {
             if let Some(v) = entries_v {
                 if v != self.entries_version() && self.entries_seen.lock().unwrap().get(&p.id) != Some(&v) {
                     match self.current_metadata_step(&ticket,self.fetch_entries(&p.id)).await {
-                        None=>continue,
+                        None => {
+                            report.contact(&p.id, Contact::Skipped, Default::default());
+                            continue;
+                        }
                         Some(Ok(list)) => self.take_entries(&p.id, &p.name, list, v),
-                        Some(Err(e)) => self.note(format!("Entry points from {}: {e:#}", p.name)),
+                        Some(Err(e)) => {
+                            self.note(format!("Entry points from {}: {e:#}", p.name));
+                            report.contact(&p.id, Contact::Failed, Default::default());
+                            continue;
+                        }
                     }
                 }
             }
+            let index = {
+                let run = self.run.lock().unwrap();
+                if Self::ticket_current(&run, &ticket) {
+                    run.peers.get(&p.id).and_then(|p| p.index.clone())
+                } else {
+                    None
+                }
+            };
+            if metadata_failed {
+                continue;
+            } else if let Some(index) = index {
+                report.contact(&p.id, Contact::Answered, self.pending_round_shares(scope, &shares, &p.id, &index));
+            } else {
+                report.contact(&p.id, Contact::Skipped, Default::default());
+            }
         }
+        report.finish();
         let mut paused = None;
         for p in &peers {
             let Some(remote) = self.run.lock().unwrap().peers.get(&p.id).filter(|s| s.error.is_none()).and_then(|s| s.index.clone()) else {
@@ -3641,7 +3994,7 @@ impl Inner {
                     let mut idx = self.load_index(&sh.id);
                     let seen = self.load_seen(&sh.id);
                     idx.files.insert(path, entry);
-                    self.store_index(&sh.id, &idx, &seen)?;
+                    self.store_index(sh, &idx, &seen)?;
                 }
                 Action::Keep { path } => {
                     let mut idx = self.load_index(&sh.id);
@@ -3651,7 +4004,7 @@ impl Inner {
                         let mut keep = l.next(&self.me, now_ms().max(r.ver.at + 1), l.hash.clone(), l.size, false);
                         keep.hist.push(r.ver.clone());
                         idx.files.insert(path.clone(), keep);
-                        self.store_index(&sh.id, &idx, &seen)?;
+                        self.store_index(sh, &idx, &seen)?;
                         self.note_file(&sh.id, format!("{}: kept {path}, changed here after {} deleted it", sh.name, self.peer_name(from)));
                     }
                 }
@@ -3671,12 +4024,12 @@ impl Inner {
                             std::fs::remove_file(&full).with_context(|| format!("could not delete {path}"))?;
                             prune_empty(&sh.path, &full, self.skip(&sh.id));
                         }
-                        let _ = self.store.delete_tag(Self::tag_name(&sh.id, &path).as_bytes()).await;
+                        let _ = self.change_file_tag(sh, &path, None).await;
                         seen.remove(&path);
                         let gone = idx.files.get(&path).filter(|e| !e.deleted).map(|e| e.hash.clone());
                         idx.files.insert(path.clone(), entry);
-                        self.store_index(&sh.id, &idx, &seen)?;
-                        self.unmark_writing(&sh.id, &path)?;
+                        self.store_index(sh, &idx, &seen)?;
+                        self.unmark_writing(sh, &path)?;
                         self.note_file(&sh.id, format!("{}: {} deleted {path}", sh.name, self.peer_name(from)));
                         // The content that was here may live on at another path (a rename): the store reads it from there now.
                         if let Some(h) = gone {
@@ -3990,7 +4343,9 @@ impl Inner {
             std::fs::create_dir_all(parent)?;
         }
         let old_hash = self.load_index(&sh.id).files.get(path).filter(|e| !e.deleted).map(|e| e.hash.clone());
-        self.mark_writing(&sh.id, path, &entry)?;
+        if !self.mark_writing(sh, path, &entry)? {
+            return Ok(false);
+        }
         let mut conflict_copy = None;
         if conflict && full.exists() {
             let stamp = chrono_stamp();
@@ -4528,6 +4883,7 @@ impl SyncEngine {
             // What woke the loop: a round asked for (the first, a change, Sync now, a device that asked) covers every device; the
             // timer and a due device cover those that need a round ([`Inner::loop_scope`]).
             let mut asked_for = true;
+            let mut sync_requested = false;
             let mut first = true;
             loop {
                 if inner2.stop.load(Ordering::Relaxed) {
@@ -4536,8 +4892,17 @@ impl SyncEngine {
                 let (scope, causes, asks) = if asked_for {
                     inner2.due.lock().unwrap().clear();
                     inner2.due_why.lock().unwrap().clear();
-                    let why = inner2.wake_why.lock().unwrap().take().unwrap_or_else(|| if first { "start".into() } else { "a change here".into() });
-                    (Scope::default(), vec![why], inner2.saved.lock().unwrap().peers.len())
+                    let mut why = Vec::new();
+                    if sync_requested {
+                        why.push("Sync now".into());
+                    }
+                    if let Some(cause) = inner2.wake_why.lock().unwrap().take() {
+                        why.push(cause);
+                    }
+                    if why.is_empty() {
+                        why.push(if first { "start".into() } else { "a change here".into() });
+                    }
+                    (Scope::default(), why, inner2.saved.lock().unwrap().peers.len())
                 } else {
                     inner2.loop_scope()
                 };
@@ -4560,11 +4925,7 @@ impl SyncEngine {
                             panic!("test: a round panicked");
                         }
                     }
-                    if scope.whole() {
-                        inner3.round().await
-                    } else {
-                        inner3.round_with(&scope).await
-                    }
+                    inner3.round_with(&scope, None, true).await
                 });
                 if let Err(e) = one.await {
                     if e.is_panic() {
@@ -4578,10 +4939,19 @@ impl SyncEngine {
                 // Also never longer than the safety interval: which devices are quiet can change while the loop sleeps (a device that
                 // asks this one becomes quiet), and the safety round must not wait on a wake-up computed before that.
                 let wait = inner2.next_safety_in().map(|d| d.min(wait)).unwrap_or(wait).min(inner2.safety);
-                asked_for = tokio::select! {
-                    _ = tokio::time::sleep(wait) => false,
-                    _ = inner2.wake.notified() => true,
-                    _ = inner2.wake_due.notified() => false,
+                let timer = tokio::time::sleep(wait);
+                tokio::pin!(timer);
+                (asked_for, sync_requested) = loop {
+                    tokio::select! {
+                        _ = &mut timer => break (false, false),
+                        _ = inner2.wake.notified() => break (true, false),
+                        _ = inner2.wake_due.notified() => break (false, false),
+                        _ = inner2.wake_sync.notified() => {
+                            if inner2.round_reports.lock().unwrap().has_whole_request() {
+                                break (true, true);
+                            }
+                        }
+                    }
                 };
             }
         });
@@ -4608,6 +4978,7 @@ impl SyncEngine {
                 if inner4.stop.swap(true, Ordering::Relaxed) {
                     return;
                 }
+                inner4.round_reports.lock().unwrap().stopped();
                 inner4.note("Stopped: the time limit of this run was reached");
                 inner4.wake.notify_one();
                 let _ = tokio::time::timeout(Duration::from_secs(5), net4.shutdown()).await;
@@ -4686,6 +5057,7 @@ impl SyncEngine {
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
+            share_writes: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             refused_removals: Mutex::new(Default::default()),
             short: Mutex::new(None),
@@ -4700,6 +5072,7 @@ impl SyncEngine {
             runtime:tokio::runtime::Handle::current(),
             wanted,
             wake: Notify::new(),
+            wake_sync: Notify::new(),
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
             asked_at: Mutex::new(HashMap::new()),
             held_from: Mutex::new(HashMap::new()),
@@ -4708,6 +5081,7 @@ impl SyncEngine {
             relay_for_others: AtomicBool::new(cfg.relay_for_others),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
+            round_reports: Mutex::new(sync_request::Reports::default()),
             stop: AtomicBool::new(false),
             settle_again: Arc::default(),
             settling: Mutex::new(HashMap::new()),
@@ -4904,6 +5278,44 @@ impl SyncEngine {
         self.inner.test_round_trace.set(test_round_trace::Target { trace, endpoint, rounds: AtomicU64::new(run.rounds) }).is_ok()
     }
 
+    fn request_sync(&self, scope: &Scope, wait: Duration) -> Value {
+        let deadline = tokio::time::Instant::now() + wait;
+        let inner = &self.inner;
+        let expected: Vec<String> = inner.saved.lock().unwrap().peers.iter()
+            .filter(|p| scope.has_peer(&p.id)).map(|p| p.id.clone()).collect();
+        let (report, start) = {
+            // Check stop while admitting the request so shutdown cannot drain the queue just before this request enters it.
+            let mut reports = inner.round_reports.lock().unwrap();
+            if inner.stop.load(Ordering::Relaxed) {
+                let report = sync_request::RoundReport::new(scope.clone());
+                report.blocked(sync_request::Blocked::Stopping);
+                (report, false)
+            } else {
+                reports.request(scope)
+            }
+        };
+        if start {
+            if scope.whole() {
+                inner.wake_for("Sync now");
+            } else {
+                inner.say_round(&["Sync now".into()], expected.len());
+                let (inner, scope, report) = (inner.clone(), scope.clone(), report.clone());
+                self.rt.spawn(async move { inner.round_with(&scope, Some(report), false).await });
+            }
+        }
+        self.rt.block_on(report.reply(scope, expected, deadline))
+    }
+
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn test_scan_share(&self, id: &str, path: &Path) -> Result<Value> {
+        let _round = self.rt.block_on(self.inner.round.lock());
+        self.inner.upsert_share(id, id.to_string(), path.to_path_buf())?;
+        let share = self.inner.saved.lock().unwrap().shares.iter().find(|share| share.id == id).cloned()
+            .ok_or_else(|| anyhow!("share {id} was removed"))?;
+        self.rt.block_on(self.inner.rescan(&share))?;
+        Ok(serde_json::to_value(self.inner.load_index(id))?)
+    }
+
     /// The whole interface: `method` with JSON `args`, a JSON answer. Errors come back as `{"error": "..."}` from the C ABI.
     pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
         // Control/drain must not observe itself: especially a stale request must not
@@ -4961,8 +5373,14 @@ impl SyncEngine {
                 if let Some(target) = inner2.test_round_trace.get() {
                     target.record(test_round_trace::Phase::Selected, test_round_trace::Cause::Manual, scope.counts());
                 }
-                self.rt.block_on(async move { inner2.round_with(&scope).await });
+                self.rt.block_on(async move { inner2.round_with(&scope, None, false).await });
                 Ok(json!({}))
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_file_tags" => {
+                let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                let tags = inner.store.raw().tags_with_prefix(format!("f/{id}/").as_bytes())?;
+                Ok(json!({"count": tags.len()}))
             }
             #[cfg(feature = "test-hooks")]
             "test_view" => {
@@ -5254,27 +5672,26 @@ impl SyncEngine {
                 // for good) all of that is deleted.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let keep = args.get("keep_history").and_then(|v| v.as_bool()).unwrap_or(false);
-                inner.saved.lock().unwrap().shares.retain(|x| x.id != id);
-                inner.save()?;
+                let lock = inner.share_write_lock(&id);
+                let _write = lock.lock().unwrap();
+                {
+                    let mut saved = inner.saved.lock().unwrap();
+                    saved.shares.retain(|x| x.id != id);
+                    write_saved(&inner.saved_path(), &saved)?;
+                }
                 if keep {
                     return Ok(json!({"ok": true}));
                 }
                 let _ = std::fs::remove_file(inner.index_path(&id));
                 let _ = std::fs::remove_file(inner.seen_path(&id));
-                let store = inner.store.clone();
-                let prefix = format!("f/{id}/");
-                self.rt.block_on(async move {
-                    if let Ok(names) = store.tag_names(prefix.as_bytes()).await {
-                        for n in names {
-                            let _ = store.delete_tag(&n).await;
-                        }
-                    }
-                });
+                let _ = std::fs::remove_file(inner.writes_path(&id));
+                let _ = std::fs::remove_file(inner.moved_path(&id));
+                inner.remove_share_tags(&id);
                 Ok(json!({"ok": true}))
             }
             "sync_now" => {
-                // With no scope, a round of everything now. With one, a round of just that (one device, some shared folders,
-                // some paths in them) on its own, after any round running now: what Sync now on a device, a kind or an item does.
+                // Join an equivalent or broader round already in progress. A new request for all shares wakes the regular
+                // loop. Wait only for metadata and only until the contact deadline.
                 let list = |k: &str| -> Result<Option<Vec<String>>> {
                     match args.get(k) {
                         None | Some(Value::Null) => Ok(None),
@@ -5283,10 +5700,6 @@ impl SyncEngine {
                     }
                 };
                 let scope = Scope { peer: s("peer"), shares: list("shares")?.or_else(|| s("share").map(|x| vec![x])), paths: list("paths")?, ..Scope::default() };
-                if scope.whole() {
-                    inner.wake_for("Sync now");
-                    return Ok(json!({"ok": true}));
-                }
                 {
                     let sv = inner.saved.lock().unwrap();
                     if let Some(p) = &scope.peer {
@@ -5300,11 +5713,7 @@ impl SyncEngine {
                         }
                     }
                 }
-                let asks = if scope.peer.is_some() { 1 } else { inner.saved.lock().unwrap().peers.len() };
-                inner.say_round(&["Sync now".to_string()], asks);
-                let inner2 = inner.clone();
-                self.rt.spawn(async move { inner2.round_with(&scope).await });
-                Ok(json!({"ok": true}))
+                Ok(self.request_sync(&scope, sync_request::WAIT))
             }
             "set_off" => {
                 // What this device has switched off in a share from now on (null or []: nothing). Deletes made here under paths
@@ -5357,6 +5766,36 @@ impl SyncEngine {
                 }
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
+            }
+            "share_file_versions" => {
+                // Compare these times with the caller's current directory
+                // listing. A received file's local mtime is its arrival time.
+                let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                // Read the index, its local times and its write journal from the same share generation.
+                let (linked, seen, writing, index) = {
+                    let lock = inner.share_write_lock(&id);
+                    let _read = lock.lock().unwrap();
+                    let linked = {
+                        let saved = inner.saved.lock().unwrap();
+                        if !saved.shares.iter().any(|share| share.id == id) {
+                            return Ok(json!({"files": {}, "writers": {}}));
+                        }
+                        saved.peers.iter().map(|peer| (peer.id.clone(), peer.name.clone())).collect::<BTreeMap<_, _>>()
+                    };
+                    (linked, inner.load_seen(&id), inner.load_writes(&id), inner.load_index(&id))
+                };
+                let mut writers = BTreeMap::new();
+                let files: BTreeMap<_, _> = index.files.into_iter().filter_map(|(path, entry)| {
+                    let (size, mtime) = *seen.get(&path)?;
+                    if entry.deleted || size != entry.size || writing.contains_key(&path) {
+                        return None;
+                    }
+                    if let Some(name) = linked.get(&entry.ver.by).filter(|_| path.starts_with("_deleted/")) {
+                        writers.insert(path.clone(), (entry.ver.by, name));
+                    }
+                    Some((path, (entry.ver.at, mtime, size)))
+                }).collect();
+                Ok(json!({"files": files, "writers": writers}))
             }
             "share_items" => {
                 // A share's items: its paths grouped by their first `depth` segments (a library's folder, a ZIM, a map layer's
@@ -5735,6 +6174,7 @@ impl SyncEngine {
     pub fn close(self) {
         self.inner.positions_flush(true);
         self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.round_reports.lock().unwrap().stopped();
         if let Some(task)=self.inner.route_task.lock().unwrap().take(){task.abort();}
         self.inner.connector_changed.notify_waiters();
         self.inner.connector_wake.notify_one();

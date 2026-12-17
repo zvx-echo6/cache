@@ -208,7 +208,7 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
                 openDetail(
                   _pane ?? context,
                   key: 'connections',
-                  builder: (_) => ConnectionsScreen(connections: d.deviceConnections ?? d.connections!, shareAvailable: d.shareAvailable?.call() ?? false),
+                  builder: (_) => ConnectionsScreen(connections: d.deviceConnections ?? d.connections!, notebook: d.notebook, shareAvailable: d.shareAvailable?.call() ?? false),
                 );
               },
               itemBuilder: (_) => [

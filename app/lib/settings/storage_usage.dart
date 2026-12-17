@@ -3,20 +3,21 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import '../browse/web/device_api.dart' show readServerCleanup, readServerStorage, runServerCleanup;
+import '../browse/web/device_api.dart' show ServerCleanup, ServerCleanupResult, readServerCleanup, readServerStorage, runServerCleanup;
 import '../browse/web/device_library.dart' show DeviceLibrary;
 import '../browse/zim_download.dart' show FreeSpace, freeBytesOnDisk;
 import 'damaged_files.dart';
 import 'data_kinds.dart';
+import 'recently_deleted.dart';
 import 'space.dart';
 
 /// The bytes of every file under [dir] (0 when it does not exist or cannot be read). Links are not followed.
-Future<int> directorySize(Directory dir) async {
+Future<int> directorySize(Directory dir, {Set<String>? seen}) async {
   var total = 0;
   try {
     if (FileSystemEntity.typeSync(dir.path, followLinks: false) != FileSystemEntityType.directory) return 0;
     await for (final e in dir.list(recursive: true, followLinks: false)) {
-      if (e is File) {
+      if (e is File && (seen == null || seen.add(e.absolute.path))) {
         try {
           total += await e.length();
         } catch (_) {}
@@ -27,8 +28,8 @@ Future<int> directorySize(Directory dir) async {
 }
 
 /// What the app keeps on the phone, by kind ([DataKind], the same list Sharing shares), measured from the files themselves; the free
-/// space and what Cache leaves for the phone; and Clean up: unfinished downloads, damaged files and temporary files, never anything
-/// the person saved.
+/// space and what Cache leaves for the phone. Clean up removes unfinished downloads, damaged files, temporary files, and items
+/// whose recovery deadline has passed.
 class StorageUsage extends ChangeNotifier {
   StorageUsage({
     required this.kinds,
@@ -38,11 +39,14 @@ class StorageUsage extends ChangeNotifier {
     this.manifests = _noManifests,
     this.busy = _idle,
     this.recoverTemps = _noTemps,
+    this.recentlyDeleted,
     this.retired = _noDirs,
     this.device,
     this.deviceKinds = readServerStorage,
     this.deviceCleanupBytes = readServerCleanup,
+    this.deviceCleanupDetails,
     this.deviceCleanUp = runServerCleanup,
+    this.deviceCleanUpDetails,
     FreeSpace? freeSpace,
     TotalSpace? totalSpace,
     DamagedFiles? damaged,
@@ -60,6 +64,9 @@ class StorageUsage extends ChangeNotifier {
   /// In a browser: what Clean up would free on the server, and Clean up itself (the bytes freed; null when it did not run).
   final Future<int?> Function() deviceCleanupBytes;
   final Future<int?> Function() deviceCleanUp;
+  final Future<ServerCleanupResult?> Function()? deviceCleanUpDetails;
+  final Future<ServerCleanup?> Function()? deviceCleanupDetails;
+  final RecentlyDeleted? recentlyDeleted;
 
   /// The kinds Storage lists, in order.
   final List<DataKind> kinds;
@@ -107,8 +114,12 @@ class StorageUsage extends ChangeNotifier {
 
   /// What Clean up would free.
   int cleanupBytes = 0;
+  bool cleanupRecoveryWarning = false;
+  bool _deviceDue = false;
+  bool get hasDue => _deviceDue || (recentlyDeleted?.hasDue ?? false);
   bool measured = false;
-  bool _busy = false;
+  Future<void>? _measurement;
+  Future<int>? _cleanup;
 
   /// The bytes of the kind [id] (0 before it is measured).
   int bytesOf(String id) => _bytes[id] ?? 0;
@@ -164,9 +175,9 @@ class StorageUsage extends ChangeNotifier {
   }
 
   /// Measures every folder.
-  Future<void> measure() async {
-    if (_busy) return;
-    _busy = true;
+  Future<void> measure() => _measurement ??= _measure().whenComplete(() => _measurement = null);
+
+  Future<void> _measure() async {
     try {
       if (device != null) {
         await device!.refresh();
@@ -180,20 +191,36 @@ class StorageUsage extends ChangeNotifier {
         } else {
           _bytes['library'] = device!.items.fold<int>(0, (a, i) => a + i.bytes);
         }
-        cleanupBytes = await deviceCleanupBytes() ?? 0;
+        final details = await deviceCleanupDetails?.call();
+        cleanupBytes = details?.bytes ?? (deviceCleanupDetails == null ? await deviceCleanupBytes() ?? cleanupBytes : cleanupBytes);
+        _deviceDue = details?.hasDue ?? _deviceDue;
         measured = device!.loaded;
         return;
       }
       readFree();
+      final seen = <String>{};
       for (final k in kinds) {
-        _bytes[k.id] = await _sum(k.folders);
+        var bytes = 0;
+        for (final dir in k.folders.whereType<Directory>()) {
+          bytes += await directorySize(dir, seen: seen);
+        }
+        for (final file in k.localFiles()) {
+          try {
+            if (await FileSystemEntity.type(file.path, followLinks: false) == FileSystemEntityType.file &&
+                seen.add(file.absolute.path)) {
+              bytes += await file.length();
+            }
+          } on FileSystemException {
+            // A journal can disappear while the store is writing.
+          }
+        }
+        _bytes[k.id] = bytes;
       }
       // Sizes at once; the checksums (worked out once per file) follow.
       damagedFiles = await _damaged.find(manifests(), hash: false);
       cleanupBytes = await _leftoverBytes() + _bytesOf(damagedFiles);
       measured = true;
     } finally {
-      _busy = false;
       notifyListeners();
     }
     unawaited(_checkSums());
@@ -226,13 +253,27 @@ class StorageUsage extends ChangeNotifier {
 
   /// Deletes what is in the leftover folders (not the folders themselves) and the damaged downloads, and measures again. Returns the
   /// bytes freed.
-  Future<int> cleanUp() async {
+  Future<int> cleanUp() => _cleanup ??= _cleanUp().whenComplete(() => _cleanup = null);
+
+  Future<int> _cleanUp() async {
+    await _measurement;
+    await _summing;
     if (busy()) return 0;
+    cleanupRecoveryWarning = false;
     final before = cleanupBytes;
+    readFree();
+    final freeBefore = freeBytes;
     if (device != null) {
-      final freed = await deviceCleanUp() ?? 0;
-      await measure();
-      return freed;
+      try {
+        final details = deviceCleanUpDetails;
+        if (details == null) return await deviceCleanUp() ?? (throw StateError('Clean up could not finish.'));
+        final result = await details() ?? (throw StateError('Clean up could not finish.'));
+        cleanupRecoveryWarning = result.recoveryWarning;
+        return result.freed;
+      } finally {
+        await recentlyDeleted?.refresh();
+        await measure();
+      }
     }
     for (final m in await _damaged.find(manifests())) {
       try {
@@ -257,7 +298,14 @@ class StorageUsage extends ChangeNotifier {
       if (d == null || FileSystemEntity.typeSync(d.path, followLinks: false) != FileSystemEntityType.directory) continue;
       await d.delete(recursive: true);
     }
-    await measure();
-    return (before - cleanupBytes).clamp(0, before);
+    try {
+      await recentlyDeleted?.purge(expired: true);
+    } finally {
+      await measure();
+    }
+    final freeAfter = freeBytes;
+    final temporary = (before - cleanupBytes).clamp(0, before);
+    final measured = freeBefore == null || freeAfter == null ? 0 : freeAfter - freeBefore;
+    return measured > temporary ? measured : temporary;
   }
 }

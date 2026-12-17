@@ -127,6 +127,31 @@ void main(){
     final old=x.pins.send('trip',null);await Future<void>.delayed(Duration.zero);await x.call('connected',{'on':true});await pumpEventQueue();await x.pins.send('trip',null);
     gate.complete();await old;expect(_ends(r,DiagnosticSuboperation.carSendFailure),hasLength(1));failing=true;await x.pins.send('trip',null);expect(_ends(r,DiagnosticSuboperation.carSendFailure),hasLength(2));_private(r);
   });
+  test('choice payload stays out of diagnostics and an old host can ignore the comparison', () async {
+    final recorder = componentRecording();
+    final x = await rig(diagnostics: () => recorder, channelHandler: (c) async {
+      if (c.method == 'hello') return {'connected': true};
+      if (c.method == 'routeComparison') throw MissingPluginException('PRIVATE_COMPARISON');
+      return null;
+    });
+    final active = choiceRoute();
+    final candidate = choiceRoute(id: 'private-route', road: 'PRIVATE_ROAD', detour: true, durationS: 650);
+    x.backend.onRoute = (_, _, _) async => x.backend.driveChoices.last ? candidate : active;
+    x.backend.onProgress = (r, lat, lon) async => choiceProgress(r, GeoPoint(lat, lon));
+    x.location.publish(Fix(lat: 0, lon: 0, time: DateTime.now(), accuracyM: 8, heading: 90));
+    final end = active.points.last;
+    await x.nav.openDirections(MapPlace.pin(end.lat, end.lon, name: 'PRIVATE_DEST'));
+    await x.nav.start(quietOpening: true);
+    await pumpEventQueue();
+    await x.call('requestRouteChoice', {'open': true});
+    final choice = x.nav.routeChoice!;
+    expect(x.bridge.connected.value, isTrue);
+    expect(await x.call('acceptRouteChoice', {'token': choice.token, 'revision': -1}), {'status': 'stale'});
+    expect(_ends(recorder, DiagnosticSuboperation.carSendFailure), isEmpty);
+    final text = componentExport(recorder);
+    expect(text, isNot(contains(choice.token)));
+    _private(recorder);
+  });
   for(final initiallyOff in [false,true]){
     test('request ${initiallyOff?'null':'A'} remains frozen across ready before Nav invocation',()async{
       final a=componentRecording(),b=componentRecording(generation:2);DiagnosticRecorder? current=initiallyOff?null:a;final gate=Completer<void>();var readyCalls=0;

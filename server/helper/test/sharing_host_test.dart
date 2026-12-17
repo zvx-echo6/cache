@@ -36,6 +36,7 @@ class FakeCore implements SyncCoreLike {
   String? bluetoothOpenError;
   bool bluetoothReadyOnStart = false;
   Completer<void>? bluetoothStatusGate;
+  Map<String, dynamic> syncReply = const {'ok': true};
 
   /// `groups` rows: {group, location: {state, precision}}.
   List<Map<String, dynamic>> groupRows = [];
@@ -49,6 +50,8 @@ class FakeCore implements SyncCoreLike {
     calls.add((method, args));
     if (failures.containsKey(method)) throw failures[method]!;
     switch (method) {
+      case 'sync_now':
+        return syncReply;
       case 'status':
         return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})], 'offers': <Object>[]};
       case 'share_add':
@@ -161,6 +164,26 @@ void main() {
     opened.add(c);
     return c;
   }
+
+  test('Sync now forwards its round receipt while the host status refresh is waiting', () async {
+    final h = host(poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    core.syncReply = {
+      'ok': true,
+      'round': {'complete': false, 'contacts': {'peer-1': 'failed'}, 'pending_shares': <String>[]},
+    };
+    final refresh = Completer<void>();
+    final reads = core.names('bluetooth_status').length;
+    core.bluetoothStatusGate = refresh;
+    try {
+      expect(await h.call('sync_now', {}).timeout(const Duration(seconds: 2)), core.syncReply);
+      await until(() => core.names('bluetooth_status').length > reads);
+      expect(refresh.isCompleted, isFalse);
+    } finally {
+      refresh.complete();
+    }
+  });
 
   test('Linux Bluetooth is one persisted host choice and cached status for all tabs', () async {
     final h = host(opener: bluez, poll: const Duration(hours: 1));
@@ -463,8 +486,13 @@ void main() {
     expect((cfg['exclude'] as Map)['indexes'], contains('.local'));
     expect(cfg['only'], {'indexes': <String>[]});
     expect(cfg['local_deletes'], {'indexes': ['*/*/snap']});
-    expect(cfg['last'], {'indexes': ['*/*/snap/*/manifest.json']});
+    expect((cfg['last'] as Map)['indexes'], ['*/*/snap/*/manifest.json']);
     expect((cfg['hidden'] as Map)['indexes'], contains('*/*/snap/*/.managed.json'));
+    expect((cfg['hidden'] as Map)['libraries'], [
+      '*/published-keywords/library/*/snap/*/.managed.json',
+      '*/published-keywords/library/*/snap/*/.tantivy-meta.lock',
+    ]);
+    expect((cfg['last'] as Map)['libraries'], ['*/published-keywords/library/*/snap/*/manifest.json']);
     expect(cfg['with'], {'settings': ['match', 'send'], 'bookshelves': ['match']});
     expect(cfg['never_fetch'], <String, Object?>{});
     // the second copy of the device's key, outside the sync folder (the engine keeps it: cache_sync identity.rs)

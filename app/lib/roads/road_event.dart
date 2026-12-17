@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
+
 import 'road_geo.dart';
 
 /// Where an event came from.
@@ -102,4 +104,50 @@ class RoadEvent {
 
   /// The chip's place: the middle of a stretch, or the point.
   LL get chipAt => line.isEmpty ? point : middleOf(line);
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoadEvent &&
+      other.id == id &&
+      other.source == source &&
+      other.sourceId == sourceId &&
+      other.kind == kind &&
+      other.road == road &&
+      listEquals(other.line, line) &&
+      other.point == point &&
+      other.heading == heading &&
+      other.fullClosure == fullClosure &&
+      listEquals(other.detour, detour) &&
+      other.startUnix == startUnix &&
+      other.endUnix == endUnix &&
+      mapEquals(other.fields, fields) &&
+      listEquals(other.detourSteps, detourSteps) &&
+      other.updated == updated &&
+      other.credit == credit &&
+      other.stale == stale &&
+      other.age == age &&
+      other.fetchedAt == fetchedAt;
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        source,
+        sourceId,
+        kind,
+        road,
+        Object.hashAll(line),
+        point,
+        heading,
+        fullClosure,
+        Object.hashAll(detour),
+        startUnix,
+        endUnix,
+        Object.hashAllUnordered(fields.entries.map((entry) => Object.hash(entry.key, entry.value))),
+        Object.hashAll(detourSteps),
+        updated,
+        credit,
+        stale,
+        age,
+        fetchedAt,
+      );
 }

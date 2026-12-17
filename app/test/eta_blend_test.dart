@@ -15,14 +15,14 @@ class Fixed {
 }
 
 /// Drives [legs] (seconds, and the pace as a share of the plan's speed; 0 is stopped) on a route [totalM] long.
-List<Fixed> drive(List<(int, double)> legs, {double totalM = 24000, EtaBlend? blend}) {
+List<Fixed> drive(List<(int, double)> legs, {double totalM = 24000, double plannedMps = planMps, EtaBlend? blend}) {
   final b = blend ?? EtaBlend();
   final start = DateTime.utc(2026, 1, 1, 12);
   var t = 0;
   var along = 0.0;
   final out = <Fixed>[];
   void fix() {
-    final plan = ((totalM - along) / planMps).round();
+    final plan = ((totalM - along) / plannedMps).round();
     out.add(Fixed(t, along, plan, b.update(at: start.add(Duration(seconds: t)), distanceAlongM: along, planLeftS: plan)));
   }
 
@@ -30,19 +30,19 @@ List<Fixed> drive(List<(int, double)> legs, {double totalM = 24000, EtaBlend? bl
   for (final (secs, pace) in legs) {
     for (var i = 0; i < secs; i++) {
       t++;
-      along = (along + planMps * pace).clamp(0, totalM).toDouble();
+      along = (along + plannedMps * pace).clamp(0, totalM).toDouble();
       fix();
     }
   }
   return out;
 }
 
-/// The time left shown never moves by more than the clock between two fixes a second apart: no jumps, up or down. [from]: the
-/// first fix to look at (before the blend starts, the plan's own time is shown, which a fast drive counts down faster).
+/// Between fixes one second apart, a late adjustment adds at most a second and the display moves at most one minute.
+/// Start at [from] to check the blended estimate after it activates.
 void expectNoJumps(List<Fixed> d, {int from = 1}) {
   for (var i = from; i < d.length; i++) {
     final step = d[i].leftS - d[i - 1].leftS;
-    expect(step, inInclusiveRange(-1, 1), reason: 'at ${d[i].t} s: ${d[i - 1].leftS} s then ${d[i].leftS} s');
+    expect(step, lessThanOrEqualTo(1), reason: 'at ${d[i].t} s: ${d[i - 1].leftS} s then ${d[i].leftS} s');
     expect((shownMinutes(d[i].leftS) - shownMinutes(d[i - 1].leftS)).abs(), lessThanOrEqualTo(1), reason: 'at ${d[i].t} s');
   }
 }
@@ -96,6 +96,16 @@ void main() {
     expect(arrival(d[360]).difference(arrival(d[300])), const Duration(seconds: 60));
   });
 
+  test('a four-mile city drive recovers an initial overestimate before arrival', () {
+    // The plan covers 6.4 km at 10 m/s. At 12.5 m/s the same drive takes 512 s.
+    final d = drive([(452, 1.25)], totalM: 6400, plannedMps: 10);
+    expectNoJumps(d, from: 180);
+    final near = d.last;
+    expect(near.planS, 75);
+    expect(near.leftS, inInclusiveRange(55, 70), reason: 'one minute of driving remains');
+    expect(shownMinutes(near.leftS), 1);
+  });
+
   test('stopped before the blend has started: the plan\'s time, which does not fall either', () {
     final d = drive([(60, 1.0), (60, 0.0)]);
     for (final f in d.sublist(60)) {
@@ -103,7 +113,7 @@ void main() {
     }
   });
 
-  test('a fast highway stretch, then a slow town: no jump, and moving it never falls faster than the clock', () {
+  test('a fast highway stretch, then a slow town: the guidance time adjusts smoothly', () {
     final d = drive([(480, 1.3), (900, 0.6)], totalM: 36000);
     expectNoJumps(d, from: 180);
     // In town the time left comes up to the town's pace.

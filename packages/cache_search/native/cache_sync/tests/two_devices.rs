@@ -73,14 +73,29 @@ fn two_devices_link_share_and_stay_the_same() {
     wait("the files on B", 60, || fb.join("maps/region.bin").exists() && fb.join("notes.txt").exists());
     assert_eq!(std::fs::read(fb.join("maps/region.bin")).unwrap(), big);
     assert!(!fb.join(".hidden").exists(), "hidden files are never shared");
+    let notebook_version = |e: &SyncEngine| call(e, "share_file_versions", json!({"id": id}))["files"]["notes.txt"].clone();
+    wait("both devices indexed the notebook file", 20, || notebook_version(&a).is_array() && notebook_version(&b).is_array());
+    let source = notebook_version(&a);
+    let received = notebook_version(&b);
+    assert!(source[0].as_u64().unwrap() > 0);
+    assert_eq!(source[0], received[0], "the receiving filesystem does not change the edit time");
+    assert_eq!(received[2], 5);
 
     // An edit on B arrives on A.
     std::thread::sleep(Duration::from_millis(1100));
     std::fs::write(fb.join("notes.txt"), "edited on the phone").unwrap();
+    let marker = "_deleted/a-note.json";
+    std::fs::create_dir_all(fb.join("_deleted")).unwrap();
+    std::fs::write(fb.join(marker), r#"{"id":"a-note","at":1,"device":"untrusted file text"}"#).unwrap();
     call(&b, "sync_now", json!({}));
     std::thread::sleep(Duration::from_secs(1));
     call(&a, "sync_now", json!({}));
     wait("the edit on A", 60, || std::fs::read_to_string(fa.join("notes.txt")).map(|s| s == "edited on the phone").unwrap_or(false));
+    let phone_id = call(&b, "status", json!({}))["id"].clone();
+    wait("the marker writer on A", 20, || {
+        let metadata = call(&a, "share_file_versions", json!({"id": id}));
+        metadata["files"][marker].is_array() && metadata["writers"][marker] == json!([phone_id, "Phone"])
+    });
 
     // A new file and a delete on A arrive on B.
     std::fs::write(fa.join("maps/new.txt"), "new").unwrap();

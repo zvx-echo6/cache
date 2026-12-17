@@ -42,11 +42,13 @@ pub struct LibraryRef {
     pub library_id: String,
     pub dir: PathBuf,
     pub packs_dir: Option<PathBuf>,
+    /// The document versions the caller read from its catalogue snapshot.
+    pub document_versions: Option<BTreeMap<String, u32>>,
 }
 
 impl LibraryRef {
     pub fn new(library_id: &str, dir: &Path) -> LibraryRef {
-        LibraryRef { library_id: library_id.to_string(), dir: dir.to_path_buf(), packs_dir: None }
+        LibraryRef { library_id: library_id.to_string(), dir: dir.to_path_buf(), packs_dir: None, document_versions: None }
     }
 
     pub fn packs(&self) -> PathBuf {
@@ -330,13 +332,17 @@ pub fn copies_path(dir: &Path) -> Option<PathBuf> {
 
 /// Reads a copies file: the highest version of each `doc_id`, in `doc_id` order, and the number of lines that were not readable.
 pub fn read_copies(path: &Path) -> Result<(Vec<PackFacts>, usize)> {
+    read_matching_copies(path, |_| true)
+}
+
+fn read_matching_copies(path: &Path, include: impl Fn(&PackFacts) -> bool) -> Result<(Vec<PackFacts>, usize)> {
     let bytes = std::fs::read(path).map_err(|e| Error::ctx(&format!("reading {}", path.display()), e))?;
     let mut best: BTreeMap<String, PackFacts> = BTreeMap::new();
     let mut unreadable = 0;
     for line in String::from_utf8_lossy(&bytes).lines().filter(|l| !l.trim().is_empty()) {
         match PackFacts::from_copies_line(line) {
             Ok(f) => {
-                if best.get(&f.doc_id).is_none_or(|b| b.version < f.version) {
+                if include(&f) && best.get(&f.doc_id).is_none_or(|b| b.version < f.version) {
                     best.insert(f.doc_id.clone(), f);
                 }
             }
@@ -344,6 +350,67 @@ pub fn read_copies(path: &Path) -> Result<(Vec<PackFacts>, usize)> {
         }
     }
     Ok((best.into_values().collect(), unreadable))
+}
+
+/// Load only the facts that belong to the public catalogue. When the caller
+/// already read a catalogue, intersect it with the one on disk so resolve and
+/// detect cannot move on to a version the caller has not seen.
+pub fn load_catalogued_library(lib: &LibraryRef, read_header: HeaderReader) -> Result<LibraryInput> {
+    let path = lib.dir.join("documents.tsv");
+    let mut versions = match std::fs::read_to_string(&path) {
+        Ok(text) => text.lines().skip(1).filter_map(|line| {
+            let mut fields = line.split('\t');
+            let doc = fields.next()?.to_string();
+            let version = fields.next()?.parse().ok()?;
+            Some((doc, version))
+        }).collect::<BTreeMap<_, u32>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && lib.document_versions.is_none() => {
+            return load_library(lib, read_header);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(Error::ctx(&format!("reading {}", path.display()), e)),
+    };
+    if let Some(requested) = &lib.document_versions {
+        versions.retain(|doc, version| requested.get(doc) == Some(version));
+    }
+    let mut unreadable = 0;
+    let mut copies = BTreeMap::new();
+    if let Some(path) = copies_path(&lib.dir) {
+        let (matching, bad) = read_matching_copies(&path, |facts| versions.get(&facts.doc_id) == Some(&facts.version))?;
+        unreadable += bad;
+        copies.extend(matching.into_iter().map(|facts| (facts.doc_id.clone(), facts)));
+    }
+    if copies.len() < versions.len() {
+        let packs = lib.packs();
+        match std::fs::read_dir(&packs) {
+            Ok(entries) => {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let Some((doc, version)) = name.strip_suffix(".cdoc").and_then(|stem| stem.rsplit_once('@')) else { continue };
+                    let Ok(version) = version.parse::<u32>() else { continue };
+                    if versions.get(doc) != Some(&version) || copies.contains_key(doc) {
+                        continue;
+                    }
+                    match read_header(&entry.path()).map_err(Error::new).and_then(|line| PackFacts::from_header_line(&line)) {
+                        Ok(facts) if facts.doc_id == doc && facts.version == version => {
+                            copies.insert(doc.to_string(), facts);
+                        }
+                        _ => unreadable += 1,
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::ctx(&format!("reading {}", packs.display()), e)),
+        }
+    }
+    Ok(LibraryInput {
+        library_id: lib.library_id.clone(), dir: lib.dir.clone(), copies: copies.into_values().collect(),
+        seed: read_seed(&lib.dir)?, unreadable,
+    })
 }
 
 /// Reads a library: its copies file when it has one (no pack is opened), else the live pack of each book; and the seed log.

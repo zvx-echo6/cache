@@ -43,6 +43,15 @@ class CoreDispatcher {
         result = eng().mapSearchRaw((a['request'] as Map).cast<String, dynamic>());
       case 'mapRoute':
         result = eng().mapRouteRaw((a['request'] as Map).cast<String, dynamic>());
+      case 'mapReleaseRouter':
+        result = eng().mapReleaseRouter();
+      case 'mapChoiceStart':
+        final j = eng().mapChoiceJob((a['request'] as Map).cast<String, dynamic>());
+        if (j != null) {
+          final key = nextKey++;
+          jobs[key] = j;
+          result = key;
+        }
       case 'mapProgress':
         result = eng().mapProgressRaw((a['request'] as Map).cast<String, dynamic>());
       case 'mapVoiceNotes':

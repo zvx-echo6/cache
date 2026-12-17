@@ -227,8 +227,8 @@ class SharingHost {
         'name': deviceName,
         'exclude': {for (final k in table.kinds) ...k.notShared, for (final a in table.always) a.id: a.exclude},
         'local_deletes': {for (final a in table.always) a.id: a.localDeletes},
-        'last': {for (final a in table.always) a.id: a.last},
-        'hidden': {for (final a in table.always) a.id: a.hidden},
+        'last': {'libraries': kLibraryLast, for (final a in table.always) a.id: a.last},
+        'hidden': {'libraries': kLibraryHidden, for (final a in table.always) a.id: a.hidden},
         // An always-shared folder fetches nothing until the host says what it may fetch (setOnly).
         'only': {for (final a in table.always) a.id: _only[a.id] ?? const <String>[]},
         'never_fetch': {for (final e in _neverFetch.entries) e.key: e.value},
@@ -641,6 +641,15 @@ class SharingHost {
   List<Map<String, dynamic>> get shares => [for (final p in (status['shares'] as List? ?? const [])) (p as Map).cast<String, dynamic>()];
   Map<String, dynamic>? shareOf(String id) => shares.where((s) => s['id'] == id).firstOrNull;
 
+  final _notebookActivity = <Map<String, dynamic>>[];
+
+  void addNotebookActivity(String text, String itemKey) {
+    _notebookActivity.insert(0, {
+      'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': itemKey,
+    });
+    if (_notebookActivity.length > 100) _notebookActivity.removeLast();
+  }
+
   /// What the browser reads (`sharing.state`): the cached engine status, never a fresh engine call.
   ///
   /// `{enabled, running, starting, error, name, status, entries, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
@@ -654,7 +663,11 @@ class SharingHost {
         'starting': _starting,
         'error': error,
         'name': (status['name'] as String?) ?? deviceName,
-        'status': status,
+        'status': {
+          ...status,
+          if (_notebookActivity.isNotEmpty)
+            'log': [...(status['log'] as List? ?? const []), ..._notebookActivity],
+        },
         'entries': [for (final entry in _entries) {...entry}],
         'entries_error': _entriesError,
         'bluetooth_wanted': _bluetoothWanted,
@@ -908,7 +921,13 @@ class SharingHost {
   Future<Map<String, dynamic>> _engine(String method, [Map<String, Object?> args = const {}]) async {
     _needCore();
     final r = await _core!.call(method, args);
-    await _refresh();
+    if (method == 'sync_now' && r['round'] is Map) {
+      // The contact receipt is ready. Refresh the status cache without extending the bounded sync request
+      // with another series of native calls while the server is waiting for this response.
+      unawaited(_tick());
+    } else {
+      await _refresh();
+    }
     return r;
   }
 

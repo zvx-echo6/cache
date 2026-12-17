@@ -20,6 +20,7 @@ import '../../notebook/place_style.dart';
 import '../../notebook/places.dart';
 import '../../theme.dart';
 import '../../weather/place_alerts.dart';
+import '../delete_feedback.dart';
 import 'field_inputs.dart';
 import 'icon_picker.dart';
 import '../../maps/ui/place_map.dart' show PlaceFixScope;
@@ -109,6 +110,38 @@ bool placeDirections(NavState nav, NbPlace p, String name) {
 /// The watched-place id of a saved place's entry.
 String? watchId(NbEntry e) => e.place?.key == null ? null : 'place:${e.place!.key}';
 
+Future<bool> _deletePlace(
+  ScaffoldMessengerState messenger, NotebookState notebook, PlaceNotebookDeps? places, NbEntry entry, {VoidCallback? onDeleted}
+) {
+  final id = watchId(entry);
+  final fallback = !notebook.managesRecoveryEffects && id != null && places != null;
+  final watched = fallback && places.watched(id);
+  final rule = fallback ? places.alerts.ruleFor(id) : null;
+  final book = notebook.notebook(entry.notebookId);
+  return deleteWithUndo(
+    messenger,
+    kind: 'Saved place',
+    linked: book != null && (notebook.sharedDelete?.call(book, entry) ?? false),
+    delete: () => notebook.deleteEntryToBatch(entry.id),
+    restore: (batch) async {
+      await notebook.restoreDeletedBatch(batch.id);
+      if (fallback) {
+        places.setWatched(id, watched);
+        if (rule != null) await places.alerts.set(id, rule);
+      }
+      await places?.placesChanged?.call();
+    },
+    onDeleted: () {
+      if (fallback) {
+        places.setWatched(id, false);
+        places.alerts.forget(id);
+      }
+      places?.placesChanged?.call();
+      onDeleted?.call();
+    },
+  );
+}
+
 /// A Places notebook: each place with its own marker colour (tap the marker to show or hide it on the map; a hidden place
 /// shows an outlined marker with a slash), tap to open, press and hold to edit, and "+ Add place". It holds only the person's own
 /// places (1.0.29): "Where I am" and the downloaded regions are Weather and alerts' watched areas (WeatherState.watchAreas).
@@ -126,6 +159,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
   NotebookState get nb => widget.deps.notebook;
   PlaceNotebookDeps? get pd => widget.deps.placesDeps;
   List<NbEntry>? _entries;
+  final _deleting = <String>{};
   int _readAt = -1;
   ({double lat, double lon})? _here;
 
@@ -154,12 +188,12 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
   }
 
   Future<void> _read() async {
-    _readAt = nb.revision;
+    final revision = _readAt = nb.revision;
     try {
       final list = await nb.entries(widget.notebookId);
-      if (mounted) setState(() => _entries = [for (final e in list) if (!e.draft) e]);
+      if (mounted && revision == _readAt) setState(() => _entries = [for (final e in list) if (!e.draft) e]);
     } catch (_) {
-      if (mounted) setState(() => _entries = const []);
+      if (mounted && revision == _readAt) setState(() => _entries = const []);
     }
   }
 
@@ -200,20 +234,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
         if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? 'Added to Home' : 'Already on Home')));
       case 'delete':
         final n = book.entryCount;
-        final yes = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            content: Text('Delete ${book.name} and its ${n == 1 ? '1 place' : '$n places'}? This can\'t be undone.'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-              TextButton(key: const ValueKey('confirm-delete'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
-            ],
-          ),
-        );
-        if (yes != true) return;
-        widget.deps.layout?.removeShortcut(Shortcut.notebook(id: book.id, name: book.name, log: false));
-        await nb.deleteNotebook(book.id);
-        if (mounted) Navigator.of(context).pop();
+        await confirmAndDeleteNotebook(context, nb, book, '$n ${n == 1 ? 'place' : 'places'}', widget.deps.layout);
     }
   }
 
@@ -223,9 +244,9 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
     if (book == null) return Scaffold(appBar: AppBar(), body: const Center(child: Text('This notebook is gone')));
     final k = context.t;
     final h = _here;
-    final all = [for (final e in _entries ?? const <NbEntry>[]) if (!nb.isHidden(e.id)) e];
+    final all = _entries ?? const <NbEntry>[];
     double d(NbEntry e) => h == null || e.place == null ? double.infinity : distanceM(h.lat, h.lon, e.place!.lat, e.place!.lon);
-    final list = [...all]..sort((a, b) {
+    final list = [for (final entry in all) if (!_deleting.contains(entry.id)) entry]..sort((a, b) {
         final c = d(a).compareTo(d(b));
         return c != 0 ? c : entryTitle(a).toLowerCase().compareTo(entryTitle(b).toLowerCase());
       });
@@ -300,14 +321,21 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
         color: k.emergency,
         child: const Text('Delete', style: TextStyle(color: Colors.white, fontSize: 16)),
       ),
-      confirmDismiss: (_) => confirmDeletePlace(context, name),
-      onDismissed: (_) async {
-        await nb.deleteEntry(e.id);
-        if (id != null) {
-          pd?.setWatched(id, false);
-          await pd?.alerts.forget(id);
-          await pd?.placesChanged?.call();
+      confirmDismiss: (_) async {
+        if (!_deleting.add(e.id)) return false;
+        setState(() {});
+        var deleted = false;
+        try {
+          deleted = await _deletePlace(ScaffoldMessenger.of(context), nb, pd, e);
+        } finally {
+          if (mounted) {
+            setState(() {
+              if (deleted) _entries = _entries?.where((entry) => entry.id != e.id).toList();
+              _deleting.remove(e.id);
+            });
+          }
         }
+        return false;
       },
       child: _Card(
         leading: Semantics(
@@ -389,21 +417,6 @@ class _Card extends StatelessWidget {
     );
   }
 }
-
-/// Asks before a place is deleted. True when the person said Delete.
-Future<bool> confirmDeletePlace(BuildContext context, String name) async =>
-    await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Delete $name?'),
-        content: const Text('Its notes and photos go too, and its weather and alerts are no longer kept.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          TextButton(key: const ValueKey('confirm-delete-place'), onPressed: () => Navigator.pop(ctx, true), child: Text('Delete', style: TextStyle(color: ctx.t.emergency))),
-        ],
-      ),
-    ) ==
-    true;
 
 /// The "Weather and alerts" switch and gear of a place that is not being edited ("Where I am").
 Future<void> showWeatherSheet(BuildContext context, PlaceNotebookDeps p, {required String placeId, required String name}) =>
@@ -665,7 +678,7 @@ class PlaceView extends StatelessWidget {
 
 /// Add place and Edit place, one full screen: the map with a search (an address, a place or coordinates; tap the map to move
 /// the pin), the name, the marker colour, Show on the map, one "Weather and alerts" row (saved places), notes (Markdown),
-/// photos, Save, and Delete place (with a confirm) when editing.
+/// photos, Save, and Delete place when editing.
 class PlaceForm extends StatefulWidget {
   const PlaceForm({super.key, required this.deps, required this.book, this.entry, this.at});
 
@@ -864,20 +877,15 @@ class _PlaceFormState extends State<PlaceForm> {
 
   Future<void> _delete() async {
     final e = widget.entry;
-    if (e == null || !await confirmDeletePlace(context, entryTitle(e))) return;
-    if (!mounted) return;
+    if (e == null || _saving) return;
+    setState(() => _saving = true);
     final messenger = ScaffoldMessenger.of(context);
-    final id = watchId(e);
-    await discardUnsaved(nb, photos: _added);
-    if (!mounted) return;
-    Navigator.pop(context, 'deleted');
-    await nb.deleteEntry(e.id);
-    if (id != null) {
-      pd?.setWatched(id, false);
-      await pd?.alerts.forget(id);
-      await pd?.placesChanged?.call();
-    }
-    messenger.showSnackBar(SnackBar(content: Text('${entryTitle(e)} deleted')));
+    final store = nb;
+    final deleted = await _deletePlace(messenger, store, pd, e, onDeleted: () {
+      if (mounted) Navigator.pop(context, 'deleted');
+    });
+    if (deleted) await discardUnsaved(store, photos: _added);
+    if (!deleted && mounted) setState(() => _saving = false);
   }
 
   Future<void> _cancel() async {

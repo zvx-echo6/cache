@@ -1254,7 +1254,7 @@ mod tests {
     /// An app with the fake embedder in the build service (nothing is downloaded and the build thread is not started).
     fn test_app(dir: &TempDir, auth: Arc<Auth>, web: PathBuf) -> App {
         let library = Library::new(dir.0.clone(), None);
-        let build = BuildService::new(dir.0.clone(), library.clone(), crate::libbuild::tests::FakeEmbed::new(true), crate::libbuild::BuildConfig::default());
+        let build = BuildService::new(dir.0.clone(), library.clone(), crate::libbuild::tests::FakeEmbed::new(true), crate::libbuild::BuildConfig::default()).unwrap();
         let embed = test_embed(dir);
         let llm = LlmService::new(dir.0.clone(), dir.0.join("none.so"), embed.model_id().to_string());
         App { auth, helper: None, web, library, embed, llm, build }
@@ -1332,6 +1332,7 @@ mod tests {
         put(&d, "app/docs/videos/site/v.mp4", 7000);
         put(&d, "app/support/notebook-share/n.md", 80);
         put(&d, "app/support/notebook/notebook.sqlite", 9);
+        put(&d, "app/support/history/c1.json", 23);
         assert_eq!(route(&a, "GET", "/api/library/storage", None, b"").await.status, 401);
         let r = route(&a, "POST", "/auth/login", None, br#"{"password":"pw"}"#).await;
         let cookie = r.headers.iter().find(|(k, _)| *k == "Set-Cookie").unwrap().1.clone();
@@ -1340,6 +1341,7 @@ mod tests {
         assert_eq!(r.status, 200);
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         let k = &v["result"]["kinds"];
+        assert_eq!(k["history"], json!(23));
         assert_eq!(
             (k["library"].clone(), k["models"].clone(), k["regions"].clone(), k["videos"].clone(), k["notebooks"].clone()),
             (json!(1230), json!(4000), json!(560), json!(7000), json!(89))
@@ -2219,6 +2221,8 @@ mod tests {
         assert_eq!(b["result"][0]["title"], json!("Well book"));
         let (_, v) = json_call(&a, "PATCH", &format!("/api/build/libraries/{lib}/books/{doc}"), &c, r#"{"title":"Wells, 2nd"}"#).await;
         assert_eq!(v["result"]["title"], json!("Wells, 2nd"));
+        let (_, renamed) = json_call(&a, "GET", &format!("/api/build/libraries/{lib}/books"), &c, "").await;
+        assert_eq!(renamed["result"][0]["doc_version"], json!(2));
         // a new edition goes through the replace upload
         let v2 = book("pump", 4, None);
         let r = route(&a, "POST", &format!("/api/build/libraries/{lib}/books/{doc}/replace?name=well%20v2.pdf"), Some(&c), &v2).await;
@@ -2227,7 +2231,7 @@ mod tests {
         assert_eq!(route(&a, "POST", &format!("/api/build/libraries/{lib}/books/nope/replace?name=x.pdf"), Some(&c), &v2).await.status, 404);
         assert!(matches!(a.build.run_one(), crate::libbuild::Run::Ran));
         let (_, b) = json_call(&a, "GET", &format!("/api/build/libraries/{lib}/books"), &c, "").await;
-        assert_eq!((b["result"][0]["doc_version"].clone(), b["result"][0]["title"].clone()), (json!(2), json!("Wells, 2nd")));
+        assert_eq!((b["result"][0]["doc_version"].clone(), b["result"][0]["title"].clone()), (json!(3), json!("Wells, 2nd")));
         // stop takes the waiting books off the list
         let _ = route(&a, "POST", &up, Some(&c), &book("river", 2, None)).await;
         let (_, v) = json_call(&a, "POST", "/api/build/queue/stop", &c, "").await;

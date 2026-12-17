@@ -56,6 +56,7 @@ class CarSession(
     private var navigation: NavigationManager? = null
     private var notifications: CarNotifications? = null
     private var audio: CarAudio? = null
+    private var routeChoiceAlerts: RouteChoiceAlerts? = null
     private val screenManager: ScreenManager get() = carContext.getCarService(ScreenManager::class.java)
 
     init {
@@ -73,7 +74,20 @@ class CarSession(
             Log.w(TAG, "the app engine could not start", e)
         }
         renderer = CarMapRenderer(carContext)
-        carContext.getCarService(AppManager::class.java).setSurfaceCallback(renderer)
+        val app = carContext.getCarService(AppManager::class.java)
+        app.setSurfaceCallback(renderer)
+        val carApi = try {
+            carContext.carAppApiLevel
+        } catch (_: IllegalStateException) {
+            // Without a negotiated API level the host cannot be assumed to support alerts.
+            0
+        }
+        if (carApi >= 5) {
+            routeChoiceAlerts = RouteChoiceAlerts(app::showAlert, app::dismissAlert) { choice ->
+                // Dart validates the captured offer. A declined result leaves the current route and the car UI alone.
+                CarLink.call("acceptRouteChoice", mapOf("token" to choice.token, "revision" to choice.revision))
+            }
+        }
         notifications = try {
             CarNotifications(carContext)
         } catch (e: Exception) {
@@ -107,7 +121,7 @@ class CarSession(
             }
         })
         CarLink.addListener(this)
-        CarLink.setCarConnected(true)
+        CarLink.setCarConnected(true, supportsRouteChoiceAlerts = routeChoiceAlerts != null)
         // The position keeps coming with the phone locked and the phone app closed (the normal way to use Android Auto).
         CarLocationService.start(carContext)
     }
@@ -227,9 +241,10 @@ class CarSession(
             }
             if (screenManager.top !is NavigationScreen && !isOverGuidance(screenManager.top)) {
                 screenManager.popToRoot()
-                screenManager.push(NavigationScreen(carContext, renderer))
+                screenManager.push(NavigationScreen(carContext, renderer).apply { alerts = routeChoiceAlerts })
             }
         } else {
+            routeChoiceAlerts?.clear()
             if (navigating) {
                 navigating = false
                 try {
@@ -250,6 +265,8 @@ class CarSession(
     private fun tearDown() {
         if (!ready) return
         ready = false
+        routeChoiceAlerts?.clear()
+        routeChoiceAlerts = null
         // The app's engine, where guidance runs, always stays ([SharedEngine]), with or without a phone screen open. The car
         // going away during a real drive leaves the phone guiding (the car side never asks it to stop here): when the car
         // connects again the phone pushes its trip and onTrip shows guidance and tells the host it started. A simulated test

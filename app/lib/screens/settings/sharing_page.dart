@@ -18,6 +18,7 @@ import 'link_code_page.dart';
 import 'ways_to_connect_page.dart';
 import 'link_scan_screen.dart';
 import 'settings_link_pages.dart';
+import 'storage_page.dart' show openRecentlyDeleted;
 import 'widgets.dart';
 import 'internal_acceptance_page.dart';
 import '../../update/update_ui.dart' show updateCacheSnackAction;
@@ -110,6 +111,7 @@ class _SharingPageState extends State<SharingPage> {
   SharingState get s => widget.sharing;
   LinkInbox get _inbox => widget.inbox ?? linkInbox;
   bool _busy = false;
+  bool _syncing = false;
   bool _incomingOpen = false;
 
   /// The new-device message was on screen: it is told once, so leaving the page marks it shown.
@@ -205,6 +207,19 @@ class _SharingPageState extends State<SharingPage> {
         setState(() => _busy = false);
         _incomingSoon();
       }
+    }
+  }
+
+  Future<void> _syncAll() async {
+    if (_syncing) return;
+    setState(() => _syncing = true);
+    try {
+      final reply = await s.syncNowResult();
+      if (mounted) say(context, s.syncResult(reply: reply, working: 'Sync requested'));
+    } catch (e) {
+      if (mounted) say(context, '$e');
+    } finally {
+      if (mounted) setState(() => _syncing = false);
     }
   }
 
@@ -482,12 +497,7 @@ class _SharingPageState extends State<SharingPage> {
                   key: const ValueKey('sync-all'),
                   icon: const Icon(Icons.sync),
                   label: const Text('Sync all now'),
-                  onPressed: _busy
-                      ? null
-                      : () => _run(() async {
-                          await s.syncNow();
-                          if (context.mounted) say(context, s.syncResult(working: 'Sync requested'));
-                        }),
+                  onPressed: _busy || _syncing ? null : _syncAll,
                 ),
               ],
             ),
@@ -719,9 +729,9 @@ class _SharingKindPageState extends State<SharingKindPage> {
     }
   }
 
-  Future<void> _sync(Future<void> Function() f, String Function() done) => _run(() async {
-    await f();
-    if (mounted) say(context, done());
+  Future<void> _sync(Future<Map<String, dynamic>> Function() f, Iterable<String> shares) => _run(() async {
+    final reply = await f();
+    if (mounted) say(context, s.syncResult(reply: reply, shareIds: shares, working: 'Sync requested'));
   });
 
   @override
@@ -755,7 +765,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                       key: const ValueKey('kind-sync'),
                       icon: const Icon(Icons.sync, size: 20),
                       label: const Text('Sync all'),
-                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), () => s.syncResult(shareIds: k.shared().keys, working: 'Sync requested')),
+                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), k.shared().keys),
                     ),
                   ],
                 ),
@@ -771,7 +781,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                           on: s.itemOn(k, i.item),
                           busy: _busy,
                           onChanged: (v) => _run(() => s.setItem(k, i.item, v)),
-                          onSync: () => _sync(() => s.syncItem(i.item), () => s.syncResult(shareIds: [i.item.share], working: 'Sync requested')),
+                          onSync: () => _sync(() => s.syncItem(i.item), [i.item.share]),
                           onOpen: widget.onOpenItem?.call(context, k, i.item),
                         ),
                     ],
@@ -983,8 +993,8 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
               onPressed: _busy
                   ? null
                   : () => _run(() async {
-                      await s.syncPeer(widget.peer);
-                      if (context.mounted) say(context, s.syncResult(peer: widget.peer, working: 'Sync requested'));
+                      final reply = await s.syncPeer(widget.peer);
+                      if (context.mounted) say(context, s.syncResult(reply: reply, peer: widget.peer, working: 'Sync requested'));
                     }),
               child: const Text('Sync now', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             ),
@@ -1021,12 +1031,7 @@ class _ActivityPage extends StatelessWidget {
         children: [
           if (entries.isEmpty) const NoteText('Nothing yet.'),
           for (final e in entries.take(30))
-            ListTile(
-              dense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-              title: Text(e['text'] as String? ?? ''),
-              trailing: Text(_ago(e['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
-            ),
+            _ActivityRow(entry: e, padding: const EdgeInsets.symmetric(horizontal: 6)),
         ],
       );
     },
@@ -1114,12 +1119,28 @@ class _Log extends StatelessWidget {
       tilePadding: const EdgeInsets.symmetric(horizontal: 6),
       children: [
         for (final e in entries.take(30))
-          ListTile(
-            dense: true,
-            title: Text(e['text'] as String? ?? ''),
-            trailing: Text(_ago(e['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
-          ),
+          _ActivityRow(entry: e),
       ],
+    );
+  }
+}
+
+class _ActivityRow extends StatelessWidget {
+  const _ActivityRow({required this.entry, this.padding});
+
+  final Map<String, dynamic> entry;
+  final EdgeInsets? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final key = entry['recently_deleted_key'] as String?;
+    final open = openRecentlyDeleted;
+    return ListTile(
+      dense: true,
+      contentPadding: padding,
+      title: Text(entry['text'] as String? ?? ''),
+      trailing: Text(_ago(entry['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
+      onTap: key == null || open == null ? null : () => open(context, key),
     );
   }
 }
