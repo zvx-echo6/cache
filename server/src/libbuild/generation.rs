@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const GENERATION: &str = ".local/publish-sequence";
 const PACK_CHECKSUMS: &str = ".local/publish-pack-checksums.json";
@@ -37,6 +37,14 @@ struct FileStamp {
     bytes: u64,
     seconds: i64,
     nanos: i64,
+}
+
+#[derive(Default)]
+struct PackSealTiming {
+    reused: usize,
+    validation: Duration,
+    hashing: Duration,
+    syncing: Duration,
 }
 
 fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
@@ -336,10 +344,11 @@ impl Bundle {
             eprintln!("cache: publication {id} wrote the catalogue and copy list in {:.3} s", cataloguing.elapsed().as_secs_f64());
             let previous = fs::read(self.live.join(PACK_CHECKSUMS)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
             let sealing = Instant::now();
-            let (seals, reused) = seal_packs(&packs, &headers, &previous)?;
+            let (seals, timing) = seal_packs(&packs, &headers, &previous)?;
             write_json(&self.stage.join(PACK_CHECKSUMS), &seals).map_err(io)?;
-            eprintln!("cache: publication {id} validated, hashed and synced {} packs, reused {reused} seals in {:.3} s",
-                seals.len() - reused, sealing.elapsed().as_secs_f64());
+            eprintln!("cache: publication {id} sealed {} new or changed packs and reused {} seals in {:.3} s (reading and validating {:.3} s, hashing {:.3} s, syncing {:.3} s)",
+                seals.len() - timing.reused, timing.reused, sealing.elapsed().as_secs_f64(),
+                timing.validation.as_secs_f64(), timing.hashing.as_secs_f64(), timing.syncing.as_secs_f64());
             write_bytes_atomic(&self.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
             let syncing = Instant::now();
             sync_tree(&self.stage, &packs).map_err(io)?;
@@ -428,9 +437,9 @@ pub(super) fn checked_pack_bytes(path: &Path, header: &Header) -> Result<Vec<u8>
 
 fn seal_packs(
     packs: &Path, headers: &BTreeMap<String, Header>, previous: &BTreeMap<String, PackSeal>,
-) -> Result<(BTreeMap<String, PackSeal>, usize), String> {
+) -> Result<(BTreeMap<String, PackSeal>, PackSealTiming), String> {
     let mut seals = BTreeMap::new();
-    let mut reused = 0;
+    let mut timing = PackSealTiming::default();
     for header in headers.values() {
         let name = pack_file_name(&header.doc_id, header.doc_version);
         let path = packs.join(&name);
@@ -440,22 +449,31 @@ fn seal_packs(
         // inode preserves its bytes and modification time.
         let hash = match previous.get(&name) {
             Some(PackSeal::Checked { hash, stamp: Some(old) }) if stamp == Some(*old) => {
-                reused += 1;
+                timing.reused += 1;
                 hash.clone()
             }
             _ => {
+                let reading = Instant::now();
                 let bytes = checked_pack_bytes(&path, header)?;
+                timing.validation += reading.elapsed();
+                let hashing = Instant::now();
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                timing.hashing += hashing.elapsed();
+                let syncing = Instant::now();
                 fs::File::open(&path).and_then(|f| f.sync_all()).map_err(io)?;
+                timing.syncing += syncing.elapsed();
                 if stamp != file_stamp(&fs::metadata(&path).map_err(io)?) {
                     return Err(format!("pack {name} changed while being sealed"));
                 }
-                blake3::hash(&bytes).to_hex().to_string()
+                hash
             }
         };
         seals.insert(name, PackSeal::Checked { hash, stamp });
     }
+    let syncing = Instant::now();
     sync_dir(packs).map_err(|e| format!("syncing the staged packs directory: {e}"))?;
-    Ok((seals, reused))
+    timing.syncing += syncing.elapsed();
+    Ok((seals, timing))
 }
 
 fn pack_checksums(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
@@ -961,7 +979,7 @@ mod tests {
         assert_eq!(first, read_seal(&bundle.stage));
         let packs = bundle.stage.join("packs");
         let headers = published_headers(&bundle.stage, &packs).unwrap();
-        assert_eq!(seal_packs(&packs, &headers, &previous).unwrap().1, 1);
+        assert_eq!(seal_packs(&packs, &headers, &previous).unwrap().1.reused, 1);
         bundle.clear_stage().unwrap();
 
         let work_pack = svc.packs_dir(&id).join(&name);
@@ -970,7 +988,7 @@ mod tests {
         cache_builder::write_pack(&changed, &svc.packs_dir(&id)).unwrap();
         svc.prepare_bundle(&meta, &bundle).unwrap();
         assert_ne!(first[&name]["hash"], read_seal(&bundle.stage)[&name]["hash"]);
-        assert_eq!(seal_packs(&packs, &headers, &previous).unwrap().1, 0);
+        assert_eq!(seal_packs(&packs, &headers, &previous).unwrap().1.reused, 0);
         assert_eq!(first, read_seal(&bundle.live));
     }
 
