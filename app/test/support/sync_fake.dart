@@ -26,6 +26,9 @@ class FakeSync implements SyncCoreLike {
   /// When set, `link` waits for it before answering (a slow link); a test completes it to answer late.
   Completer<void>? linkGate;
 
+  /// When set, `link_code` waits for it before answering (a busy-page regression test completes it).
+  Completer<void>? linkCodeGate;
+
   /// The code `link_code` answers (a test of the QR gives a real-sized one).
   String codeOverride = 'CACHE-7KQF-M2XD-P4WN-R7TA-H3JC-V6YB-Q5LE-W2FS-ZQ';
 
@@ -162,6 +165,7 @@ class FakeSync implements SyncCoreLike {
         entries.removeWhere((e) => e['id'] == args['id']);
         return {'ok': true};
       case 'link_code':
+        if (linkCodeGate != null) await linkCodeGate!.future;
         return {'code': codeOverride, 'valid_secs': 900};
       case 'link':
         if (linkGate != null) await linkGate!.future;

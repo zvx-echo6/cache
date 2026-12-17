@@ -67,7 +67,7 @@ const kDamagedCode = 'the link code is damaged';
 
 /// What the engine's `kind` is for a code made by a newer Cache (`CACHE2-` and up), and what the person is told for it.
 const kNewerCodeKind = 'link_code_newer';
-const kNewerCode = 'This link code is from a newer Cache. Update Cache here, then try again.';
+const kNewerCode = 'This link code is from a newer Cache; update Cache here and try again.';
 
 /// Thrown for a link or code that cannot be read; [message] is the person-facing text.
 class BadLinkCode implements Exception {

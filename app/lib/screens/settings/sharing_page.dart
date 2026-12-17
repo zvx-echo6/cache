@@ -7,6 +7,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../maps/ui/format.dart';
 import '../../platform.dart' as plat;
+import '../../platform/app_log.dart' show logError;
 import '../../settings/data_kinds.dart';
 import '../../groups/groups_env.dart';
 import '../../groups/groups_pages.dart';
@@ -28,11 +29,11 @@ import '../../platform/fresh_auth.dart';
 import '../../platform/owner_check.dart';
 
 /// The longest the page waits for a link to the other device (the engine's own steps add up to about a minute).
-const kLinkWait = Duration(seconds: 75);
+const kSharingPageLinkWait = Duration(seconds: 75);
 
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword, this.linkTimeout = kLinkWait});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword, this.linkTimeout = kSharingPageLinkWait});
 
   /// The owner check before an unlink (see [SharingDevicePage]); null: the groups' own, else the phone's screen lock or, in a browser,
   /// the server's sign-in password. Tests give theirs.
@@ -125,8 +126,10 @@ class _SharingPageState extends State<SharingPage> {
   String? _linkError;
   bool _linkNewer = false;
   String? _linkCode;
+  int? _linkErrorAttempt;
+  int? _activeLinkAttempt;
 
-  /// Cancel, leaving the page or a new link moves this on, so a late answer is ignored.
+  /// Gives each link a unique id; [_activeLinkAttempt] tells whether a newer link is running.
   int _linkAttempt = 0;
 
   /// The new-device message was on screen: it is told once, so leaving the page marks it shown.
@@ -331,52 +334,114 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   /// Links [code] with a visible wait: "Linking…" and Cancel while it goes, the reason on the page if it fails. The engine's link
-  /// cannot be stopped, so Cancel and the timeout stop waiting and a late answer is ignored.
+  /// cannot be stopped. A late success is accepted while this page is mounted unless another link attempt is running.
   Future<void> _link(String code) async {
     if (_busy) return;
     final attempt = ++_linkAttempt;
+    final peersBefore = {for (final p in s.peers) if (p['id'] is String) p['id'] as String};
+    _activeLinkAttempt = attempt;
     setState(() {
       _busy = true;
       _linking = true;
       _linkError = null;
       _linkNewer = false;
+      _linkErrorAttempt = null;
       _linkCode = code;
     });
-    String? linked;
-    String? failed;
-    var newer = false;
+    var waitExpired = false;
+    var successHandled = false;
+    Future<void> acceptSuccess(({String peer, String name}) result) async {
+      if (successHandled || !mounted || (_activeLinkAttempt != null && _activeLinkAttempt != attempt)) return;
+      successHandled = true;
+      final ownsBusy = _activeLinkAttempt == attempt;
+      setState(() {
+        if (ownsBusy) {
+          _activeLinkAttempt = null;
+          _busy = false;
+          _linking = false;
+        }
+        if (_linkErrorAttempt == attempt) {
+          _linkError = null;
+          _linkNewer = false;
+          _linkErrorAttempt = null;
+        }
+      });
+      say(context, 'Linked with ${result.name}');
+      _incomingSoon();
+      if (result.peer.isNotEmpty) await _ask(result.peer);
+    }
+    Map<String, dynamic>? appearedPeer() => s.peers.where((p) => p['id'] is String && !peersBefore.contains(p['id'])).firstOrNull;
+    Future<void> acceptAppearedPeer() async {
+      final peer = appearedPeer();
+      final id = peer?['id'];
+      if (peer == null || id is! String) return;
+      await acceptSuccess((peer: id, name: peer['name'] as String? ?? 'the other device'));
+    }
+    void showFailure(String message, {bool newer = false}) {
+      if (!mounted || _activeLinkAttempt != attempt) return;
+      setState(() {
+        _activeLinkAttempt = null;
+        _busy = false;
+        _linking = false;
+        _linkError = message;
+        _linkNewer = newer;
+        _linkErrorAttempt = attempt;
+      });
+      _incomingSoon();
+    }
     try {
       // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
-      final r = await s.link(_checked(linkCodeFrom(code))).timeout(widget.linkTimeout);
-      if (attempt != _linkAttempt || !mounted) return;
-      say(context, 'Linked with ${r.name}');
-      if (r.peer.isNotEmpty) linked = r.peer;
+      final linkFuture = s.link(_checked(linkCodeFrom(code)));
+      // Observe the source future too: Future.timeout stops waiting but cannot cancel the engine's link.
+      linkFuture.then<void>(
+        (result) {
+          if (waitExpired) unawaited(acceptSuccess(result));
+        },
+        onError: (Object error, StackTrace stack) {
+          if (waitExpired) logError('Sharing: device link failed after the page stopped waiting', error: error, stack: stack);
+        },
+      );
+      await acceptSuccess(await linkFuture.timeout(widget.linkTimeout));
     } on TimeoutException {
-      failed = "The other device didn't answer. Check that it's on and connected, then try again.";
-    } catch (e) {
-      // The engine names a code from a newer Cache by its kind, never by its text.
-      newer = e is CacheSearchException && e.code == kNewerCodeKind || e is BadLinkCode && e.newer;
-      failed = newer ? kNewerCode : '$e';
+      waitExpired = true;
+      await acceptAppearedPeer();
+      if (_activeLinkAttempt == attempt) {
+        showFailure("The other device didn't answer. Check that it's on and connected, then try again.");
+      }
+    } catch (error, stack) {
+      logError('Sharing: device link failed', error: error, stack: stack);
+      await acceptAppearedPeer();
+      if (_activeLinkAttempt == attempt) {
+        final newer = error is CacheSearchException && error.code == kNewerCodeKind || error is BadLinkCode && error.newer;
+        showFailure(_linkFailureMessage(error), newer: newer);
+      }
     }
-    if (attempt != _linkAttempt || !mounted) return;
-    setState(() {
-      _busy = false;
-      _linking = false;
-      _linkError = failed;
-      _linkNewer = newer;
-    });
-    _incomingSoon();
-    if (linked != null) await _ask(linked);
+  }
+
+  String _linkFailureMessage(Object error) {
+    if (error is BadLinkCode && error.newer) return kNewerCode;
+    if (error is CacheSearchException) {
+      switch (error.code) {
+        case 'link_code_not_a_code':
+          return "That isn't a Cache link code; check the code and try again.";
+        case 'link_code_older':
+          return 'This link code is from an older Cache; ask for a new one.';
+        case kNewerCodeKind:
+          return kNewerCode;
+      }
+    }
+    return "Couldn't link. Check the code on the other device and try again.";
   }
 
   /// Cancel while linking: stops waiting and puts the page back to normal.
   void _cancelLink() {
-    _linkAttempt++;
+    _activeLinkAttempt = null;
     setState(() {
       _busy = false;
       _linking = false;
       _linkError = null;
       _linkNewer = false;
+      _linkErrorAttempt = null;
     });
     _incomingSoon();
   }
@@ -403,8 +468,17 @@ class _SharingPageState extends State<SharingPage> {
         Wrap(
           children: [
             if (update != null) TextButton(key: const ValueKey('link-update'), onPressed: update, child: const Text('Update Cache')),
-            if (code != null) TextButton(key: const ValueKey('link-retry'), onPressed: () => _link(code), child: const Text('Try again')),
-            TextButton(key: const ValueKey('link-dismiss'), onPressed: () => setState(() => _linkError = null), child: const Text('Dismiss')),
+            if (code != null && !_linkNewer)
+              TextButton(key: const ValueKey('link-retry'), onPressed: _busy ? null : () => _enterCode(initial: code), child: const Text('Try again')),
+            TextButton(
+              key: const ValueKey('link-dismiss'),
+              onPressed: () => setState(() {
+                _linkError = null;
+                _linkErrorAttempt = null;
+                _linkNewer = false;
+              }),
+              child: const Text('Dismiss'),
+            ),
           ],
         ),
       ],

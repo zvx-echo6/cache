@@ -14,7 +14,7 @@ import 'package:cache/update/app_update.dart' show AppUpdate, AppUpdateSource;
 import 'package:cache/update/update_ui.dart' show AppUpdates, currentAppUpdates;
 import 'package:cache/platform/share_or_copy.dart' show systemShareAvailable;
 
-const _newer = 'This link code is from a newer Cache. Update Cache here, then try again.';
+const _newer = 'This link code is from a newer Cache; update Cache here and try again.';
 const _b32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 /// A link code as the sync engine writes it: `CACHE1-` and the unpadded Base32 of the JSON.
