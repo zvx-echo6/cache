@@ -1088,10 +1088,10 @@ void main() {
     // and a refused link says why
     c
       ..linkGate = null
-      ..linkError = const CacheSearchException('sync', 'the other device did not answer');
+      ..linkError = const CacheSearchException('link_no_reach', 'the other device did not answer');
     await h.invoke('sharing.link_start', {'code': 'CACHE1-yyy'});
     await until(() => (h.snapshot()['link'] as Map)['state'] == 'failed');
-    expect(h.snapshot()['link'], {'state': 'failed', 'error': 'the other device did not answer'});
+    expect(h.snapshot()['link'], {'state': 'failed', 'error': 'the other device did not answer', 'kind': 'link_no_reach'});
   });
 
   test('a share that settles with other contents is reported once nothing is pending', () async {

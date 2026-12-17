@@ -895,7 +895,7 @@ class SharingHost {
   Map<String, dynamic> _link = {'state': 'idle'};
 
   /// Links with the device that showed [code] without waiting for it: returns at once, and the snapshot's `link` goes
-  /// `{state: "linking"}`, then `{state: "done", peer, name}` or `{state: "failed", error}` (until the next `link_start`).
+  /// `{state: "linking"}`, then `{state: "done", peer, name}` or `{state: "failed", error, kind?}` (until the next `link_start`).
   Future<Map<String, dynamic>> linkStart(String code) async {
     _needCore();
     if (_link['state'] == 'linking') throw const CacheSearchException('busy', 'Already linking with a device');
@@ -905,7 +905,11 @@ class SharingHost {
         final r = await _core!.call('link', {'code': code});
         _link = {'state': 'done', 'peer': r['peer'] as String? ?? '', 'name': r['name'] as String? ?? 'the other device'};
       } catch (e) {
-        _link = {'state': 'failed', 'error': e is CacheSearchException ? e.message : '$e'};
+        _link = {
+          'state': 'failed',
+          'error': e is CacheSearchException ? e.message : '$e',
+          if (e is CacheSearchException && e.code != 'sync') 'kind': e.code,
+        };
       }
       await _refresh();
     }());

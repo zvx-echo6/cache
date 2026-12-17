@@ -1247,9 +1247,52 @@ impl std::fmt::Display for LinkCodeError {
 
 impl std::error::Error for LinkCodeError {}
 
+/// Stable kinds for link failures that the app can explain without relying on engine wording.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkFailure {
+    NoReach,
+    NoReticulum,
+    CodeUsed,
+    CodeWrong,
+}
+
+impl LinkFailure {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NoReach => "link_no_reach",
+            Self::NoReticulum => "link_no_reticulum",
+            Self::CodeUsed => "link_code_used",
+            Self::CodeWrong => "link_code_wrong",
+        }
+    }
+
+    fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "link_no_reach" => Some(Self::NoReach),
+            "link_no_reticulum" => Some(Self::NoReticulum),
+            "link_code_used" => Some(Self::CodeUsed),
+            "link_code_wrong" => Some(Self::CodeWrong),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for LinkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoReach => crate::transport::NO_REACH,
+            Self::NoReticulum => NO_RETICULUM,
+            Self::CodeUsed => "that code is not being shown any more",
+            Self::CodeWrong => "that code is not right",
+        })
+    }
+}
+
+impl std::error::Error for LinkFailure {}
+
 /// The kind of a failure that is a [`LinkCodeError`], for the answer to the app.
 pub fn error_kind(e: &anyhow::Error) -> Option<&'static str> {
-    e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind)
+    e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind).or_else(|| e.downcast_ref::<LinkFailure>().map(LinkFailure::kind))
 }
 
 /// The short code's prefix, and how long its base32 body is (21 bytes: the 16 byte destination, the 5 byte secret).
@@ -4566,6 +4609,7 @@ impl Serve for Inner {
     fn pair_short(self: Arc<Self>, body: Vec<u8>) -> transport::BoxFut<'static, Vec<u8>> {
         Box::pin(async move {
             let refuse = |why: &str| json!({"ok": false, "error": why}).to_string().into_bytes();
+            let refuse_kind = |failure: LinkFailure| json!({"ok": false, "error": failure.to_string(), "kind": failure.kind()}).to_string().into_bytes();
             let Ok(req) = serde_json::from_slice::<ShortPair>(&body) else { return refuse("not a pairing request") };
             let secret = data_encoding::BASE32_NOPAD.decode(req.secret.as_bytes()).unwrap_or_default();
             // The checks, in order: a code is being shown and has not run out; the secret is right (three wrong ones burn the
@@ -4580,12 +4624,12 @@ impl Serve for Inner {
                             if c.strikes >= SHORT_STRIKES {
                                 *live = None;
                             }
-                            return refuse("that code is not right");
+                            return refuse_kind(LinkFailure::CodeWrong);
                         }
                     }
                     _ => {
                         *live = None;
-                        return refuse("that code is not being shown any more");
+                        return refuse_kind(LinkFailure::CodeUsed);
                     }
                 }
                 if !self.net.verify_rns(&req.hello.key, &req.hello.rns.dest, &req.hello.rns.sig) {
@@ -4599,7 +4643,7 @@ impl Serve for Inner {
             self.learn_rns(&h.key, &h.rns);
             self.note(format!("Linked with {}", h.name));
             self.wake.notify_one();
-            let Some((dest, sig)) = self.rns_info() else { return refuse("Reticulum is not running here") };
+            let Some((dest, sig)) = self.rns_info() else { return refuse_kind(LinkFailure::NoReticulum) };
             let hello = ShortHello { key: self.me.clone(), name: self.saved.lock().unwrap().name.clone(), rns: RnsProof { dest, sig } };
             json!({"ok": true, "hello": hello}).to_string().into_bytes()
         })
@@ -5236,7 +5280,7 @@ impl SyncEngine {
     fn link_short(&self, dest: [u8; 16], secret: [u8; 5]) -> Result<Value> {
         let inner = &self.inner;
         let dest_hex = dest_hex_of(&dest);
-        let Some((my_dest, my_sig)) = inner.rns_info() else { bail!("{NO_RETICULUM}") };
+        let Some((my_dest, my_sig)) = inner.rns_info() else { return Err(LinkFailure::NoReticulum.into()) };
         if my_dest == dest_hex {
             bail!("that is this device's own code");
         }
@@ -5254,6 +5298,11 @@ impl SyncEngine {
         });
         let reply = reply?;
         if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            if let Some(kind) = reply.get("kind").and_then(Value::as_str) {
+                if let Some(failure) = LinkFailure::from_kind(kind) {
+                    return Err(failure.into());
+                }
+            }
             bail!("{}", reply.get("error").and_then(|v| v.as_str()).unwrap_or("the other device refused the link"));
         }
         let hello: ShortHello = serde_json::from_value(reply.get("hello").cloned().unwrap_or(Value::Null)).map_err(|_| anyhow!("the other device's answer could not be read"))?;
@@ -5467,7 +5516,7 @@ impl SyncEngine {
                 let reply = self.rt.block_on(async move { Serve::pair_short(inner2, body).await });
                 Ok(serde_json::from_slice(&reply)?)
             }
-            "link_code" => bail!("{NO_RETICULUM}"),
+            "link_code" => Err(LinkFailure::NoReticulum.into()),
             "link" => {
                 let (dest, secret) = decode_any(&s("code").ok_or_else(|| anyhow!("code is required"))?)?;
                 self.link_short(dest, secret)
@@ -6394,6 +6443,26 @@ mod link_code_tests {
             assert_eq!(kind(s), Some("link_code_not_a_code"), "{s}");
         }
         assert_eq!(decode_any("HELLO").unwrap_err().to_string(), "this is not a Cache link code");
+    }
+}
+
+#[cfg(test)]
+mod link_failure_tests {
+    use super::*;
+
+    #[test]
+    fn link_failures_have_stable_kinds_and_keep_engine_messages() {
+        for (failure, kind) in [
+            (LinkFailure::NoReach, "link_no_reach"),
+            (LinkFailure::NoReticulum, "link_no_reticulum"),
+            (LinkFailure::CodeUsed, "link_code_used"),
+            (LinkFailure::CodeWrong, "link_code_wrong"),
+        ] {
+            let error = anyhow::Error::new(failure);
+            assert_eq!(error_kind(&error), Some(kind));
+        }
+        assert_eq!(LinkFailure::NoReticulum.to_string(), NO_RETICULUM);
+        assert!(LinkFailure::NoReach.to_string().contains("Could not reach the other device"));
     }
 }
 

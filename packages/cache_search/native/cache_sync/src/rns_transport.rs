@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::entries::EntryPoint;
 use crate::transport::{Ask, BoxFut, BoxStream, Delta, EntryStatus, FetchEvent, Serve, Speed, TooSlow, Transport, NO_REACH};
+use crate::LinkFailure;
 use crate::groups::{PATH_GROUP_ADD, PATH_GROUP_GONE, PATH_GROUP_IDENTITY, PATH_GROUP_INVITE, PATH_GROUP_JOIN, PATH_GROUP_KEY, PATH_GROUP_LEAVE, PATH_GROUP_NOTICE, PATH_GROUP_REQ, PATH_GROUP_PLACE};
 use crate::MAX_INDEX;
 #[cfg(feature="diagnostics")]
@@ -659,14 +660,14 @@ impl Transport for MultiTransport {
     fn pair_short(&self, dest_hex: &str, body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> {
         let dest_hex = dest_hex.to_string();
         Box::pin(async move {
-            let node = self.node().ok_or_else(|| anyhow!(NO_REACH))?;
-            let dest = cache_rns::dest_from_hex(&dest_hex).ok_or_else(|| anyhow!(NO_REACH))?;
+            let node = self.node().ok_or(LinkFailure::NoReach)?;
+            let dest = cache_rns::dest_from_hex(&dest_hex).ok_or(LinkFailure::NoReach)?;
             // A standard path request, answered through however many transport nodes lie between. Only when the node holds no route
             // yet: a repeated request for the same destination (a second try at the code) is not answered at once.
             if node.route_via(dest).await.is_none() && !node.find_path_dest(dest, SHORT_PATH_WAIT).await {
-                bail!(NO_REACH);
+                return Err(LinkFailure::NoReach.into());
             }
-            node.request_unlinked(dest, PATH_PAIR, &body, Duration::from_secs(30)).await.map_err(|_| anyhow!(NO_REACH))
+            node.request_unlinked(dest, PATH_PAIR, &body, Duration::from_secs(30)).await.map_err(|_| anyhow::Error::new(LinkFailure::NoReach))
         })
     }
 

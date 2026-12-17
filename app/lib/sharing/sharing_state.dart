@@ -1795,7 +1795,9 @@ class _WebDriver implements SharingDriver {
       final l = (await _state())['link'];
       if (l is! Map) continue;
       if (l['state'] == 'done') return (peer: l['peer'] as String? ?? '', name: l['name'] as String? ?? 'the other device');
-      if (l['state'] == 'failed') throw CacheSearchException('sync', l['error'] as String? ?? 'Could not link');
+      if (l['state'] == 'failed') {
+        throw CacheSearchException(l['kind'] as String? ?? 'sync', l['error'] as String? ?? 'Could not link');
+      }
     }
     throw const CacheSearchException('sync', 'Could not link');
   }

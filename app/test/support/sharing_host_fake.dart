@@ -62,7 +62,11 @@ class FakeSharingHost implements CoreTransport {
         final r = await sync.call('link', {'code': code});
         link = {'state': 'done', 'peer': r['peer'], 'name': r['name']};
       } catch (e) {
-        link = {'state': 'failed', 'error': e is CacheSearchException ? e.message : '$e'};
+        link = {
+          'state': 'failed',
+          'error': e is CacheSearchException ? e.message : '$e',
+          if (e is CacheSearchException && e.code != 'sync') 'kind': e.code,
+        };
       }
     }
     return {
