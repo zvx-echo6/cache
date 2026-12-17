@@ -213,6 +213,8 @@ impl Swap {
                     return self.restore(&pending);
                 }
                 let ready = self.live.join(READY);
+                // This journal was written after checking COPYING, before promoting its name.
+                let ready = if ready.try_exists()? { ready } else { self.live.join(COPYING) };
                 return Bundle::new(self.live.clone()).recover_legacy_forward(meta, &ready)
                     .map_err(|error| io::Error::other(format!("the old publication is missing a usable pack; recovering its replacement: {error}")));
             }
@@ -756,7 +758,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_rollback_does_not_restore_a_generation_whose_pack_is_gone() {
+    fn final_review_legacy_journal_recovers_the_checked_temporary_shard_if_the_old_pack_is_gone() {
+        for promoted_to_ready in [false, true] {
+            legacy_journal_recovers_without_the_old_pack(promoted_to_ready);
+        }
+    }
+
+    fn legacy_journal_recovers_without_the_old_pack(promoted_to_ready: bool) {
         let d = TempDir::new("legacy-rollback-pack-missing");
         let (svc, _) = rig_with(&d, BuildConfig::default());
         let id = new_lib(&svc, "Old publisher");
@@ -768,8 +776,10 @@ mod tests {
         let swap = Swap::new(svc.live_dir(&id));
         let pending = svc.prepare_publication(&meta, &swap).unwrap();
         swap.install_record(&pending).unwrap();
-        swap.rename(COPYING, READY).unwrap();
-        swap.take_old_out(&pending).unwrap();
+        if promoted_to_ready {
+            swap.rename(COPYING, READY).unwrap();
+            swap.take_old_out(&pending).unwrap();
+        }
         fs::remove_file(swap.live.join("packs").join(cache_builder::pack::pack_file_name(&old.doc_id, 1))).unwrap();
         drop(svc);
         for _ in 0..2 {
