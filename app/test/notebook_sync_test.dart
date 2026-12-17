@@ -113,7 +113,7 @@ class _ScreenConnections extends ChangeNotifier implements SyncConnections {
 Templates builtInTemplates() => Templates.parse(File('assets/notebook/templates.json').readAsStringSync(), File('assets/notebook/starters.json').readAsStringSync());
 
 class _Rig {
-  _Rig(this.kind, {this.includePrivate = true, bool ownMedia = false, FakeNotebookBackend? backend, this.readShareVersions})
+  _Rig(this.kind, {this.includePrivate = true, bool ownMedia = false, FakeNotebookBackend? backend, this.readShareVersions, this.clock})
       : store = backend ?? FakeNotebookBackend(),
         media = ownMedia ? Directory.systemTemp.createTempSync('cache-nbsync-media-') : null {
     nb = fakeNotebook(store, media: media);
@@ -125,6 +125,7 @@ class _Rig {
   final SyncKind kind;
   final bool includePrivate;
   final Future<Map<String, dynamic>> Function()? readShareVersions;
+  final DateTime Function()? clock;
   final FakeNotebookBackend store;
   late final NotebookState nb;
   final MemFolder folder = MemFolder();
@@ -132,7 +133,7 @@ class _Rig {
 
   NotebookSync get engine => NotebookSync(
       notebook: nb, kind: kind, folder: folder, stateFile: state, includePrivate: includePrivate,
-      readShareVersions: readShareVersions, clock: () => DateTime(2026, 10, 29, 17, 2), templates: () async => builtInTemplates());
+      readShareVersions: readShareVersions, clock: clock ?? () => DateTime(2026, 10, 29, 17, 2), templates: () async => builtInTemplates());
 
   Future<Notebook> journal() async {
     await nb.start();
@@ -1623,6 +1624,138 @@ void main() {
       expect(named(b, def.name)?.id, bookB.id);
       expect(named(b, def.name)?.private, isTrue);
       expect(await b.nb.listDeletedBatches(), isEmpty);
+    });
+
+    for (final receiptPresent in [false, true]) {
+      test('review: an orphaned entry marker follows entry rules (receipt present: $receiptPresent)', () async {
+        final a = linkedReceiver({});
+        final b = _Rig(SyncKind.share);
+        addTearDown(() => b.state.parent.deleteSync(recursive: true));
+        await a.journal();
+        final book = await b.journal();
+        final entry = await b.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T10:12:00-06:00', title: 'Deleted note');
+        final edited = await b.nb.saveEntry(notebookId: book.id, occurredAt: entry.occurredAt, title: 'Edited note', body: 'Before');
+        await rounds([b, a]);
+        final at = DateTime(2026, 10, 29, 17, 3).millisecondsSinceEpoch;
+        final path = mds(a).singleWhere((path) => a.folder.text[path]!.contains('Edited note'));
+        final local = (await a.nb.entry(edited.id))!;
+        await a.nb.saveEntry(id: local.id, notebookId: local.notebookId, occurredAt: local.occurredAt, title: local.title, body: 'After');
+        for (final id in [entry.id, edited.id]) {
+          a.folder.text['_deleted/$id.json'] = jsonEncode({'id': id, 'at': at, 'book': ['old-notebook', 'old-version']});
+        }
+        if (receiptPresent) {
+          a.folder.text['_deleted/notebook-old-notebook.json'] = jsonEncode({'restored': 'old-version', 'entries': [edited.id], 'book': {}});
+        }
+        await a.engine.run();
+        await a.engine.run();
+        expect(await a.nb.entry(entry.id), isNull);
+        expect((await a.nb.listDeletedBatches()).single.objectId, entry.id);
+        expect(a.folder.text[path], contains('After'));
+        expect(a.folder.text, isNot(contains('_deleted/${edited.id}.json')));
+      });
+    }
+
+    test('review: a restore clears linked markers for original children that are absent locally', () async {
+      final a = linkedReceiver({});
+      final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+      addTearDown(() => b.state.parent.deleteSync(recursive: true));
+      await a.journal();
+      await b.journal();
+      final trip = await b.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent));
+      final shared = await b.nb.saveEntry(notebookId: trip.id, occurredAt: '2026-10-27T10:12:00-06:00', title: 'Shared');
+      await rounds([b, a]);
+      final undelivered = await b.nb.saveEntry(notebookId: trip.id, occurredAt: shared.occurredAt, title: 'B only');
+      final deletedAgain = await b.nb.saveEntry(notebookId: trip.id, occurredAt: shared.occurredAt, title: 'Independent delete');
+      await b.engine.run();
+      await b.nb.deleteNotebookToBatch(trip.id);
+      await b.engine.run();
+      mirror(b, a);
+      final held = (await a.engine.run()).heldDeletes.single;
+      expect(held.entryCount, 1);
+      final linkedPath = '_deleted/${undelivered.id}.json';
+      final independentPath = '_deleted/${deletedAgain.id}.json';
+      expect(a.folder.text, contains(linkedPath));
+      final independent = jsonEncode({'id': deletedAgain.id, 'at': DateTime(2026, 10, 29, 17, 4).millisecondsSinceEpoch});
+      a.folder.text[independentPath] = independent;
+      await a.nb.restoreDeletedBatch(held.id);
+      await a.engine.run();
+      expect(a.folder.text, isNot(contains(linkedPath)));
+      expect(a.folder.text[independentPath], independent);
+      expect(jsonDecode(a.folder.text['_deleted/notebook-${trip.id}.json']!), contains('restored'));
+    });
+
+    test('review: a third device addition to an incoming held notebook becomes a draft', () async {
+      late final _Rig a;
+      final versionTime = DateTime(2026, 10, 29, 17, 1).millisecondsSinceEpoch;
+      a = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true), readShareVersions: () async => {
+        'files': {for (final file in await a.folder.list('')) file.path: [versionTime, file.mtime, file.size]},
+      });
+      final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+      final c = _Rig(SyncKind.share);
+      for (final rig in [a, b, c]) {
+        addTearDown(() => rig.state.parent.deleteSync(recursive: true));
+        await rig.journal();
+      }
+      await a.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'A only', fields: [], sort: NotebookSort.recent));
+      final trip = await b.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent));
+      await b.nb.saveEntry(notebookId: trip.id, occurredAt: '2026-10-27T10:12:00-06:00', title: 'First');
+      await rounds([b, a, c]);
+      final aId = named(a, 'Trip')!.id;
+      expect(aId, isNot(trip.id));
+      final offline = await c.nb.saveEntry(id: 'third-device-entry', notebookId: named(c, 'Trip')!.id,
+        occurredAt: '2026-10-27T12:12:00-06:00', title: 'Offline addition', body: 'Third device content');
+      await c.engine.run();
+      final arrivingPath = mds(c).singleWhere((path) => c.folder.text[path]!.contains(offline.id));
+      await b.nb.deleteNotebookToBatch(trip.id);
+      await b.engine.run();
+      mirror(b, a);
+      expect((await a.engine.run()).heldDeletes.single.objectId, aId);
+      a.folder.text[arrivingPath] = c.folder.text[arrivingPath]!;
+      final report = await a.engine.run();
+      expect(report.keptDeletedEdits.single, contains('Offline addition'));
+      expect(await a.nb.entry(offline.id), isNull);
+      expect(named(a, 'Trip'), isNull);
+      final drafts = await a.nb.entries(named(a, 'Trip (sync edits)')!.id);
+      expect(drafts.single.draft, isTrue);
+      expect(drafts.single.private, isTrue);
+      expect(drafts.single.body?.trim(), 'Third device content');
+      expect(a.folder.text, contains('_deleted/${offline.id}.json'));
+      expect(a.folder.text, isNot(contains(arrivingPath)));
+    });
+
+    test('review: old purged notebook links expire and held notebook links stay', () async {
+      var now = DateTime(2026, 10, 29, 17, 2);
+      final r = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true), clock: () => now);
+      addTearDown(() => r.state.parent.deleteSync(recursive: true));
+      await r.journal();
+      final books = [for (final name in ['Purged', 'Held']) await r.nb.saveNotebook(template: 'notes',
+        def: NotebookDef(name: name, fields: const [], sort: NotebookSort.recent))];
+      await r.engine.run();
+      final purged = await r.nb.deleteNotebookToBatch(books.first.id);
+      await r.nb.deleteNotebookToBatch(books.last.id);
+      await r.engine.run();
+      await r.nb.purgeDeletedBatch(purged.id);
+      await r.engine.run();
+      Map links() => (jsonDecode(r.state.readAsStringSync()) as Map)['bookDeletes'] as Map;
+      expect(links().keys, unorderedEquals(books.map((b) => b.id)), reason: 'a recent peer restore can still arrive');
+      now = now.add(const Duration(days: 91));
+      await r.engine.run();
+      expect(links().keys, [books.last.id]);
+    });
+
+    test('review: persisted purged notebook links have a hard limit', () async {
+      final r = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+      addTearDown(() => r.state.parent.deleteSync(recursive: true));
+      await r.journal();
+      await r.engine.run();
+      final previous = jsonDecode(r.state.readAsStringSync()) as Map;
+      previous['bookDeletes'] = {
+        for (var i = 0; i < 520; i++) 'remote-$i': ['purged-$i', '{}', false],
+      };
+      r.state.writeAsStringSync(jsonEncode(previous));
+      await r.engine.run();
+      final links = (jsonDecode(r.state.readAsStringSync()) as Map)['bookDeletes'] as Map;
+      expect(links, hasLength(512));
     });
 
     test('group attribution uses the same incoming recovery call', () async {
