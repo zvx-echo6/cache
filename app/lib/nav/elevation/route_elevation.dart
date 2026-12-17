@@ -94,6 +94,8 @@ class RouteElevation extends ChangeNotifier {
   /// under way; the preview keeps its "Reading the elevation".
   bool get loading => _loading;
 
+  bool isCompleteFor(MapRoute route) => !_loading && _routeId == route.routeId;
+
   /// The panel on the guidance card is pulled up.
   bool get open => _open;
 

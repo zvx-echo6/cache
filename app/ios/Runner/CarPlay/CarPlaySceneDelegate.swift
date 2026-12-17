@@ -23,7 +23,7 @@ enum CarPlayBuild {
 /// The map's buttons, as on the Android car screen: Pan, Recenter (only after the map was moved), Zoom in, Zoom out. CarPlay
 /// gives no way out of its panning arrows and shows at most two map buttons with them: while panning the two are Zoom in and
 /// Zoom out, and the bar holds one button, Done, in place of Search and Saved places.
-final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPMapTemplateDelegate, CarLinkListener {
+final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate, CPMapTemplateDelegate, CarLinkListener {
   private static let log = Logger(subsystem: "co.cache.car", category: "scene")
   private var interfaceController: CPInterfaceController?
   private var carWindow: CPWindow?
@@ -31,6 +31,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
   private var mapController: CarMapViewController?
   private var templates: CarTemplates?
   private var guidance: CarGuidance?
+  private var mapTemplateAppeared = false
+  private var sceneActive = false
   private var panning = false
   private var heldPan: Timer?
   private var lastStep: TimeInterval = 0
@@ -59,6 +61,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     to window: CPWindow
   ) {
     self.interfaceController = interfaceController
+    interfaceController.delegate = self
+    sceneActive = templateApplicationScene.activationState == .foregroundActive
     carWindow = window
     // Most cars are in their dark setting; anything but a plain "light" is drawn dark.
     let dark = templateApplicationScene.contentStyle != .light
@@ -125,7 +129,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     // The map view only after the engine: its plugins are registered by then (see CarMapViewController.startMap).
     controller.startMap()
     CarLink.shared.addListener(self)
-    CarLink.shared.setCarConnected(true)
+    CarLink.shared.setCarConnected(true, supportsRouteChoiceAlerts: true)
     Self.log.info("car link: car connected, Dart ready: \(CarLink.shared.dartReady)")
   }
 
@@ -151,11 +155,40 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     mapController?.release()
     mapController = nil
     mapTemplate = nil
+    mapTemplateAppeared = false
+    sceneActive = false
+    interfaceController.delegate = nil
     self.interfaceController = nil
     carWindow = nil
     CarLink.shared.removeListener(self)
     CarLink.shared.setCarConnected(false)
     Self.log.info("car scene disconnected")
+  }
+
+  func templateDidAppear(_ template: CPTemplate, animated: Bool) {
+    guard template === mapTemplate else { return }
+    mapTemplateAppeared = true
+    guidance?.setGuidanceTemplateVisible(sceneActive)
+  }
+
+  func templateWillDisappear(_ template: CPTemplate, animated: Bool) {
+    guard template === mapTemplate else { return }
+    mapTemplateAppeared = false
+    guidance?.setGuidanceTemplateVisible(false)
+  }
+
+  func templateDidDisappear(_ template: CPTemplate, animated: Bool) {
+    templates?.templateDidDisappear(template)
+  }
+
+  func sceneDidBecomeActive(_ scene: UIScene) {
+    sceneActive = true
+    guidance?.setGuidanceTemplateVisible(mapTemplateAppeared)
+  }
+
+  func sceneWillResignActive(_ scene: UIScene) {
+    sceneActive = false
+    guidance?.setGuidanceTemplateVisible(false)
   }
 
   /// The car switched between its day and night settings.
@@ -295,6 +328,21 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
   /// While another app is in front on the car screen, CarPlay shows the next turn as a banner.
   func mapTemplate(_ mapTemplate: CPMapTemplate, shouldShowNotificationFor maneuver: CPManeuver) -> Bool {
     true
+  }
+
+  func mapTemplate(_ mapTemplate: CPMapTemplate, shouldShowNotificationFor navigationAlert: CPNavigationAlert) -> Bool {
+    false
+  }
+
+  func mapTemplate(_ mapTemplate: CPMapTemplate, willShow navigationAlert: CPNavigationAlert) {
+    guidance?.routeChoiceAlertWillShow(navigationAlert)
+  }
+
+  func mapTemplate(
+    _ mapTemplate: CPMapTemplate, didDismiss navigationAlert: CPNavigationAlert,
+    dismissalContext: CPNavigationAlert.DismissalContext
+  ) {
+    guidance?.routeChoiceAlertDidDismiss(navigationAlert)
   }
 
   // ---- panning -------------------------------------------------------------------------------------------------------------

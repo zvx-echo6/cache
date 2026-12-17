@@ -9,6 +9,19 @@ Map<String, dynamic> _collection(List<Map<String, dynamic>> features) => {'type'
 
 List<List<double>> _coords(List<GeoPoint> pts) => [for (final p in pts) [p.lon, p.lat]];
 
+/// The whole-route view fits both lines. Close-up guidance still fits the active route.
+List<double> routeComparisonBounds(MapRoute active, Iterable<MapRoute> candidates) {
+  final a = active.bounds;
+  for (final candidate in candidates) {
+    final b = candidate.bounds;
+    a[0] = math.min(a[0], b[0]);
+    a[1] = math.min(a[1], b[1]);
+    a[2] = math.max(a[2], b[2]);
+    a[3] = math.max(a[3], b[3]);
+  }
+  return a;
+}
+
 /// The metres from ([lat], [lon]) to the nearest point of the line [pts] (flat-earth, which is close enough at a tap's reach).
 double metresToLine(List<GeoPoint> pts, double lat, double lon) {
   if (pts.isEmpty) return double.infinity;

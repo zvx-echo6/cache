@@ -116,6 +116,13 @@ void main() {
 
   for (final theme in CacheThemeId.values) {
     group('in the ${theme.label} theme', () {
+      testWidgets('route preview omits the internal acceptance closure row by default', (tester) async {
+        await nav.openDirections(hospital);
+        await tester.pumpWidget(host(theme, live(nav, () => RoutePanel(nav: nav, fmt: fmt))));
+        expect(find.byKey(const ValueKey('route-start')), findsOneWidget);
+        expect(find.text('Start with test closure'), findsNothing);
+      });
+
       testWidgets('search: typing lists names, kinds and distances; tapping a result chooses it', (tester) async {
         backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [
               hospital,

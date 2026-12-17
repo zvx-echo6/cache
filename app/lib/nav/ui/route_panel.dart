@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 
 import '../../maps/ui/map_widgets.dart';
 import '../../theme.dart';
+import '../../internal_acceptance.dart';
+import '../internal_acceptance_route.dart';
 import '../nav_state.dart';
 import '../street_names.dart';
 import '../units.dart';
@@ -298,6 +300,16 @@ class RoutePanel extends StatelessWidget {
                         if (start != null) Expanded(child: start),
                       ],
                     ),
+                    if (internalAcceptanceEnabled && start != null) ...[
+                      const SizedBox(height: 8),
+                      OutlinedButton(
+                        key: const ValueKey('route-start-test-closure'),
+                        onPressed: ready
+                            ? () => InternalAcceptanceRouteTrigger(enabled: internalAcceptanceEnabled).start(nav)
+                            : null,
+                        child: const Text('Start with test closure', maxLines: 1, softWrap: false),
+                      ),
+                    ],
                   ],
                 );
               }),

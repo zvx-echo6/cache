@@ -5,6 +5,7 @@ import androidx.car.app.model.DistanceSpan
 import androidx.car.app.model.DurationSpan
 import androidx.car.app.navigation.model.Maneuver
 import android.text.Spanned
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -41,6 +42,21 @@ class CarModelsTest {
         assertEquals("Road 1", t.step!!.road)
         assertEquals(90.0, t.heading!!, 0.0)
         assertEquals(1_794_200_000_000L, t.etaMs)
+    }
+
+    @Test
+    fun routeChoiceDecodesOnlyWithCompleteGuidanceFields() {
+        val json = JSONObject(javaClass.classLoader!!.getResourceAsStream("car/route_choice.json")!!.bufferedReader().use { it.readText() })
+        val block = json.keys().asSequence().associateWith(json::get)
+        val trip = CarTrip.from(guidingMap + ("routeChoice" to block))
+        assertEquals(CarRouteChoice(
+            "example-offer", 7, "Bypass Road", "closure", 240, "closure", 1_797_440_415_000,
+            "Take Bypass Road", "Avoids the reported closure · 4 min longer", "Take Bypass Road",
+        ), trip.routeChoice)
+        assertNull(trip.ended().routeChoice)
+        assertNull(CarTrip.from(guidingMap).routeChoice)
+        assertNull(CarTrip.from(guidingMap + ("routeChoice" to (block - "acceptLabel"))).routeChoice)
+        assertNull(CarTrip.from(guidingMap + ("routeChoice" to block) + ("arrived" to true)).routeChoice)
     }
 
     @Test

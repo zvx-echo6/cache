@@ -274,6 +274,7 @@ List<VoiceExtra> calloutCandidates(CalloutContext c) {
           startM: n.fromM,
           latestM: math.min(f.latestM, n.toM),
           pointM: at,
+          hazardId: n.detail,
           card: VoiceCard(kind: 'hazard', text: f.text, subtype: n.subtype, title: '${hazardKindWords(n.subtype)} · ${n.name}', detail: n.source),
         ));
       case VoiceNote.road:
